@@ -14,6 +14,8 @@ and gets one row here with the same source path and commit. The CI job "Release 
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `crates/sledgehammer-gate/src/lib.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |
+| `crates/sledgehammer-gate/src/probe.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |
 | `crates/sledgehammer-hook/src/lib.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 | `crates/sledgehammer-hook/src/minhook_backend.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 | `crates/sledgehammer-seh/src/seh_guard.c` | `crates/fablex-stage/src/seh_guard.c` | fb986d3 |
@@ -27,6 +29,14 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-proxy/defs/winhttp.def` | `crates/fablex-proxy/winhttp.def` | fb986d3 |
 | `tests/dummy-dx12-host/src/dx12.rs` | `tests/dummy-dx12-host/src/main.rs` | fb986d3 |
 | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | fb986d3 |
+
+## Code ported from backlot
+
+[backlot](https://github.com/fallenclocks/backlot) is already licensed `MIT OR Apache-2.0`.
+
+| Sledgehammer path | backlot source | backlot commit |
+| --- | --- | --- |
+| `crates/sledgehammer-gate` (anti-cheat module names and fragments, online launch flags) | `crates/backlot-loader/src/lib.rs`, `crates/backlot-native/src/safety_gate.rs` | `729b764` |
 
 ## Vendored and linked libraries
 
