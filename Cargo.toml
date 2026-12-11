@@ -4,6 +4,7 @@ members = [
     "crates/sledgehammer-abi",
     "crates/sledgehammer-proxy",
     "crates/sledgehammer-proxy-dll",
+    "crates/sledgehammer-seh",
 ]
 
 [workspace.package]

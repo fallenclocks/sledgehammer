@@ -1,0 +1,19 @@
+[package]
+name = "sledgehammer-seh"
+description = "SEH crash isolation for native callbacks: guarded calls, fault attribution hooks and panic catching at FFI boundaries."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+links = "sledgehammer_seh_guard"
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
