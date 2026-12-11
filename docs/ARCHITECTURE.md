@@ -56,13 +56,14 @@ The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may
 | --- | --- | --- | --- | --- |
 | T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 (done: `ShStatus`) | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
 | T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
+| T0 | `sledgehammer-trace` | No | 1b | Gameplay trace format, episodes and trace queries |
 | T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures, RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
 | T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
 | T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
 | T1 | `sledgehammer-emu` | No | 4 | Sandboxed x86-64 micro-emulator for pure functions |
 | T1 | `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
 | T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, plus the `sledgehammer-discover` command |
-| T3 | `sledgehammer-mcp` | No | 1b | MCP tool server for the AI naming stage |
+| T3 | `sledgehammer-mcp` | No | 1b | MCP tool server for the AI naming stage and trace queries |
 | T2 | `sledgehammer-seh` | Yes | 1 | SEH shim, guarded calls, panic catching, crashwatch |
 | T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends |
 | T2 | `sledgehammer-io` | Yes | 1 (DX12, files), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, `CreateFileW` and DirectStorage hooks |
@@ -99,6 +100,8 @@ flowchart TD
   mcp[sledgehammer-mcp T3]
   mcp --> discover
   mcp --> scan
+  trace[sledgehammer-trace T0]
+  mcp --> trace
 ```
 
 Release 1 and 1b crates and their dependencies. Arrows point from a crate to what it depends on.
@@ -146,7 +149,7 @@ Goal: no hand-mapping. Each stage feeds the next, and anything a verified stage 
 | --- | --- | --- |
 | 1. Harvest: RTTI classes, code-referenced strings, name/function registries (pointer tables and call-site registrations, string or hashed names) | `sledgehammer-discover::catalog`, CLI `catalog <exe> --out <file>` | Built |
 | 2. Name: call graph and globals for context; rules name registry entries and RTTI slots; an AI model names the rest through an MCP tool server; every name carries an evidence grade and better evidence always wins | `sledgehammer-discover::{callgraph, naming}`, crate `sledgehammer-mcp` (bin `sledgehammer-mcp <exe> --names <file>`) | Built |
-| 3. Verify in the running game: a background recorder while someone plays (compact binary columns, auto episodes) read by the AI through query tools, then scripted AI play replayed overnight; developer-only probes (`dev-*` features, `\\.\pipe\sledgehammer-<name>`) | planned | — |
+| 3. Verify in the running game. Part 1, built: the trace format (`sledgehammer-trace`: compact binary windows of sampled functions, inputs, events, screenshots), automatic episodes, and the queries the model asks through `sledgehammer-mcp --trace` (`trace_episodes`, `trace_contrast`, `trace_around`, `trace_timeline`), with names backed by a trace proposed as `live_traced`. Part 2: the in-game background recorder (a sampling thread in a developer-only `dev-*` build: no hooks). Part 3: scripted AI play replayed overnight by the self-test harness | `sledgehammer-trace`, `sledgehammer-mcp` | Part 1 built |
 | 4. Bind: typed bindings generated from verified anchors | planned | — |
 
 The catalog file holds game strings and class names and stays on the developer's machine; `Catalog::counts` is the shareable summary. Imports are not harvested yet (the PE import reader lives in `sledgehammer-rt`, a higher tier).

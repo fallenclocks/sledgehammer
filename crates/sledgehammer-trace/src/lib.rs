@@ -1,0 +1,19 @@
+//! Gameplay traces for the verify stage of the discovery pipeline. Developer-only.
+//!
+//! A background recorder samples which functions run while someone plays, together
+//! with their inputs, loading screens and markers, and writes it all with
+//! [`TraceWriter`] in a compact binary [format](mod@format). Nobody reads the file itself: an AI
+//! model asks [query](mod@query) questions through the MCP server and gets short ranked answers
+//! with function names attached.
+//!
+//! RVAs, counts and timings only. The trace holds no game code or strings; screenshots
+//! stay on the developer's machine.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod format;
+pub mod query;
+
+pub use format::{Event, Input, Screenshot, Trace, TraceError, TraceWriter, Window};
+pub use query::{around, contrast, episodes, timeline, Around, Contrast, Episode, Trigger};
