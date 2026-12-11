@@ -241,7 +241,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: selftest-latest
-      ZIP: sledgehammer-selftest-win64.zip
+      # Not named ZIP: zip(1) reads the ZIP variable as extra command-line options.
+      ASSET: sledgehammer-selftest-win64.zip
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -250,9 +251,9 @@ jobs:
       - name: Zip the bundle
         run: |
           set -euo pipefail
-          zip -r -q "$ZIP" sledgehammer-selftest
-          sha256sum "$ZIP" > "$ZIP.sha256"
-          cat "$ZIP.sha256"
+          zip -r -q "$ASSET" sledgehammer-selftest
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          cat "$ASSET.sha256"
       - name: Replace the selftest-latest pre-release
         run: |
           set -euo pipefail
@@ -265,16 +266,16 @@ jobs:
 
           Built by CI from \`main\` at ${GITHUB_SHA} and replaced on every push to main.
 
-          - Download \`${ZIP}\`, unblock it (right-click > Properties > Unblock) and extract it
+          - Download \`${ASSET}\`, unblock it (right-click > Properties > Unblock) and extract it
             to a normal folder, not the game folder.
           - Read \`README.txt\` inside before the first run, above all the Forza Horizon 6
             section: firewall-block the game and stay offline.
           - Step-by-step instructions and what to send back: see the self-test issue
             (label \`self-test\`).
 
-          SHA-256: \`$(cut -d' ' -f1 "$ZIP.sha256")\`
+          SHA-256: \`$(cut -d' ' -f1 "$ASSET.sha256")\`
           NOTES
           gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
-          gh release create "$TAG" "$ZIP" "$ZIP.sha256" \
+          gh release create "$TAG" "$ASSET" "$ASSET.sha256" \
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Self-test bundle (developer build, $short)" --notes-file notes.md
