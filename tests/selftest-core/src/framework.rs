@@ -225,10 +225,14 @@ impl TestCore {
         self.case(FILES_REDIRECT, status, &detail);
 
         let value = sledgehammer_seh::guarded(c"sledgehammer_selftest", c"guarded_call", -1, || 7);
+        // Keep the deliberate panic's message out of the game's stderr.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
         let caught =
             sledgehammer_seh::guarded(c"sledgehammer_selftest", c"guarded_panic", -2, || {
                 std::panic::panic_any("deliberate panic inside a guarded call")
             });
+        std::panic::set_hook(hook);
         let ok = value == 7 && caught == -2;
         let detail = format!("returned {value} (want 7); panic returned {caught} (want -2)");
         self.case(SEH_GUARDED_CALL, Status::from_ok(ok), &detail);

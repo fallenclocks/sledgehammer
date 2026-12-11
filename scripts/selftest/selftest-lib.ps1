@@ -46,6 +46,12 @@ function Read-JsonLines([string]$path) {
     return , (ConvertFrom-JsonLines (Read-SharedText $path))
 }
 
+function Select-Launch($lines, [string]$nonce) {
+    # The lines of one launch. Pass Read-JsonLines' result as an argument: piping it
+    # straight into Where-Object would hand over the whole list as one object.
+    return , @($lines | Where-Object { (Get-Prop $_ 'nonce') -eq $nonce })
+}
+
 function Write-Utf8([string]$path, [string]$text) {
     $enc = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($path, $text, $enc)
@@ -594,7 +600,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         $poll = if ($prof.LaunchVia -eq 'exe') { 500 } else { 2000 }
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds $poll
-            $mine = @(Read-JsonLines $resultsPath | Where-Object { (Get-Prop $_ 'nonce') -eq $nonce })
+            $mine = Select-Launch (Read-JsonLines $resultsPath) $nonce
             $hb = @($mine | Where-Object { $_.type -eq 'heartbeat' }) | Select-Object -Last 1
             if ($hb) {
                 if ($null -eq $firstHeartbeatAt) { $firstHeartbeatAt = Get-Date }
@@ -656,7 +662,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
 
     # Collect what this launch produced. It stays on this PC: a crash report holds part of
     # the game's memory (CLEAN_ROOM.md).
-    $mine = @(Read-JsonLines $resultsPath | Where-Object { (Get-Prop $_ 'nonce') -eq $nonce })
+    $mine = Select-Launch (Read-JsonLines $resultsPath) $nonce
     $mine | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 } | Set-Content -LiteralPath (Join-Path $launchDir 'core-results.jsonl') -Encoding UTF8
     $crashCheck = $null
     if ($zip) {

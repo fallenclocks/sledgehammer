@@ -60,6 +60,16 @@ Assert-That (Test-CrashExitCode ([int64]3221225477)) '0xC0000005 is a crash'
 Assert-That (-not (Test-CrashExitCode 0)) '0 is not a crash'
 Assert-That ((Format-ExitCode ([int64]3221225477)) -eq '0xC0000005') 'exit codes print as hex'
 
+Write-Host 'results file'
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sh-selftest-" + [guid]::NewGuid().ToString('N') + '.jsonl')
+Write-Utf8 $tmp ('{"type":"heartbeat","frame":1,"nonce":"old"}' + "`n" + '{"type":"run_start","cases":[],"nonce":"new"}' + "`n" + 'not json' + "`n" + '{"type":"done","frame":2,"nonce":"new"}' + "`n")
+$mine = Select-Launch (Read-JsonLines $tmp) 'new'
+Assert-That ($mine.Count -eq 2) 'a launch reads back its own lines from the file'
+Assert-That ($mine[0].type -eq 'run_start' -and $mine[1].type -eq 'done') 'in order, skipping bad lines'
+Assert-That ((Select-Launch (Read-JsonLines $tmp) 'none').Count -eq 0) 'another nonce reads nothing'
+Assert-That ((Select-Launch (Read-JsonLines (Join-Path $tmp 'missing')) 'new').Count -eq 0) 'a missing file reads nothing'
+Remove-Item -LiteralPath $tmp
+
 Write-Host 'evaluation'
 function Lines([string[]]$json) { return , (ConvertFrom-JsonLines ($json -join "`n")) }
 $fullLines = Lines @(
