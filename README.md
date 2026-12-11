@@ -1,0 +1,32 @@
+# Sledgehammer
+
+Sledgehammer is a shared Rust runtime for Windows x64 single-player game modding frameworks. It holds the engine-independent plumbing that each framework would otherwise build on its own: the proxy DLL bootstrap, the single-player safety gate, crash isolation, function hooks, and swapchain and file I/O hooks.
+
+It is a library for framework authors. Mods never see Sledgehammer: they build on their framework's own ABI, and `sledgehammer-abi` stays internal to frameworks.
+
+**Status:** early. The first release ports proven code from [fable-ext](https://github.com/fallenclocks/fable-ext) and is validated on several games before any framework depends on it.
+
+## What it is and isn't
+
+| Ships inside frameworks | Developer-only, never in a player download |
+| --- | --- |
+| `sledgehammer-abi`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt` | Recon, analysis and live-probe tooling (planned) |
+
+- **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
+- **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
+- **Never** bypasses or tampers with anti-cheat or DRM, and never modifies game files on disk.
+
+## Building
+
+Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates also build and test on Linux.
+
+```
+cargo test --workspace
+scripts/content-guard.sh
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Sledgehammer by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

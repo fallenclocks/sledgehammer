@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/sledgehammer-abi"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fallenclocks/sledgehammer"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+# Unsafe code is denied everywhere. FFI modules opt in with #[allow(unsafe_code)]
+# and a SAFETY note on every block.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# Panics unwind in every profile so FFI boundaries can catch them.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+panic = "unwind"

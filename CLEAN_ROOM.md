@@ -1,0 +1,43 @@
+# Clean-room policy
+
+Sledgehammer is built without any game's own code or files. That keeps it legal to publish, acceptable to Nexus Mods and GitHub, and auditable byte for byte. The rules below apply to every game Sledgehammer is tested on.
+
+## Never commit, upload or attach
+
+This applies to the repository, pull requests, issues, discussions, CI artifacts, CI logs, caches and release assets:
+
+- Game executables, DLLs or any part of them: `.exe`, `.dll`, memory or process dumps, PE snapshots, and `.dmp` minidumps from a real game.
+- Game assets, packed or extracted: archives, meshes, textures, shaders, audio, strings, data tables, script bytecode.
+- Plaintext buffers captured from a game's file or stream I/O, even partial ones.
+- Decryption keys, signing keys, licence or DRM data.
+- Decompiled or disassembled game code, and pseudo-code copied from a decompiler or emulator trace.
+- Screenshots or logs that show any of the above in readable form.
+
+## What is allowed
+
+- **IDs, addresses and short byte patterns**: RVAs and short signatures that locate code. These are facts about where code lives, not the code.
+- **Format descriptions** in our own words and code, and small hand-written test fixtures. A binary-looking fixture must be on the content guard's allow list with a note on how it was made.
+- **Names** of game functions, types and fields, and notes on what they do, written by us.
+- **Hashes** of game files, such as the SHA-256 of an EXE used to recognise a build.
+
+## Single player only
+
+Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags, and it re-checks at the first `Present`. It never bypasses or tampers with anti-cheat or DRM and never modifies game files on disk. Supporting protected builds means working alongside the protection, never getting around it.
+
+## Developer tooling stays out of player downloads
+
+Recon, analysis and live-probe tools are developer-only. Live probes and their IPC exist only behind a Cargo feature that release builds never enable. Their output goes to `.sledgehammer-local/`, which is gitignored and checked by CI.
+
+## How tools keep to it
+
+- Anything that touches a real game runs on a maintainer's own machine with a legally owned copy. Hosted CI never sees a game. This public repository never gets a self-hosted runner.
+- Real-game runs report results only: pass or fail, IDs, hashes and our own messages.
+- The CI job "Repo content guard" (`scripts/content-guard.sh`) fails a pull request that tracks a file with a game or binary extension, a file with a Windows or Linux executable header (`MZ`, `ELF`) under any name, any file over 1 MiB, or anything under `.sledgehammer-local/`. Run it locally before pushing.
+
+## If something slips through
+
+Deleting it in a new commit isn't enough, because it stays in history. Open a private security advisory (Security tab) and the maintainer will rewrite history and rotate anything affected. The same applies to release assets.
+
+## Contributors
+
+By opening a pull request you confirm the change is your own work, or properly licensed third-party work, and was not copied from a game, a leak, or a decompiler's output. Credit public research sources in `THIRD-PARTY.md`.
