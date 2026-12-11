@@ -75,3 +75,17 @@ jobs:
           cargo build --release --locked $crates
       - name: Release binaries carry no probe or pipe-server strings
         run: python scripts/release-guard.py binaries target/release
+
+  proxy-exports:
+    name: Proxy DLL exports (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Each proxy variant exports exactly its system DLL's names and forwards calls
+        shell: pwsh
+        run: ./scripts/check-proxy-exports.ps1

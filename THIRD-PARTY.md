@@ -14,6 +14,13 @@ and gets one row here with the same source path and commit. The CI job "Release 
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `crates/sledgehammer-proxy/src/lib.rs` | `crates/fablex-proxy/src/lib.rs` | fb986d3 |
+| `crates/sledgehammer-proxy/src/chain.rs` | `crates/fablex-proxy/src/chain.rs` | fb986d3 |
+| `crates/sledgehammer-proxy/src/iat.rs` | `crates/fablex-proxy/src/iat.rs` | fb986d3 |
+| `crates/sledgehammer-proxy/src/stubs.rs` | `crates/fablex-proxy/src/stubs.rs` | fb986d3 |
+| `crates/sledgehammer-proxy/src/macros.rs` | `crates/fablex-proxy/src/stubs.rs` | fb986d3 |
+| `crates/sledgehammer-proxy/defs/version.def` | `crates/fablex-proxy/version.def` | fb986d3 |
+| `crates/sledgehammer-proxy/defs/winhttp.def` | `crates/fablex-proxy/winhttp.def` | fb986d3 |
 
 ## Vendored and linked libraries
 
