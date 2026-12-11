@@ -1,0 +1,23 @@
+[package]
+name = "dummy-faulty-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Fixture plugin that raises a real access violation from the dummy host's frame loop"
+
+[lib]
+name = "dummy_faulty_plugin"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dummy-host-api = { path = "../api" }
+
+[lints]
+workspace = true
+
+[package.metadata.sledgehammer]
+# Test fixture: never in a player download.
+ships = "developer"
