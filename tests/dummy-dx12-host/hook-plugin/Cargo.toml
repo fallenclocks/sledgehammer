@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Fixture plugin that detours two dummy-host functions and restores them on unload"
+description = "Fixture plugin that hooks the dummy host through sledgehammer-hook and restores it on unload"
 
 [lib]
 name = "dummy_hook_plugin"
@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 dummy-host-api = { path = "../api" }
+sledgehammer-hook = { path = "../../../crates/sledgehammer-hook" }
 
 [lints]
 workspace = true

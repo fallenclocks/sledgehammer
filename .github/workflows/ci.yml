@@ -111,17 +111,21 @@ jobs:
             if ($code -ne 0) { throw "dummy-dx12-host $($argv -join ' ') failed with exit code $code" }
           }
 
-          # The fault fixture raises an access violation from on_present. Nothing
-          # catches it yet (sledgehammer-seh will), so the process must die with
-          # STATUS_ACCESS_VIOLATION rather than exit normally.
-          & $host_exe --mode seh-crash --plugin $faulty
+          # The fault fixture raises an access violation from on_present. The
+          # sledgehammer-seh guard must attribute it to the plugin and callback; the
+          # host then exits with code 3. A raw 0xC0000005 means nothing attributed it.
+          $out = & $host_exe --mode seh-crash --plugin $faulty 2>&1 | Out-String
           $code = $LASTEXITCODE
-          $expected = [int32]-1073741819  # 0xC0000005
-          if ($code -ne $expected) {
-            throw ("seh-crash: expected exit code 0xC0000005, got 0x{0:X8}" -f $code)
+          Write-Host $out
+          if ($code -ne 3) {
+            throw ("seh-crash: expected exit code 3 (fault attributed), got 0x{0:X8}" -f $code)
           }
-          Write-Host "seh-crash: host died with 0xC0000005 as expected"
-          # pwsh ends the step with the last native exit code, which is the expected crash.
+          $needle = "fault 0xC0000005 attributed to dummy_faulty_plugin.dll in on_present"
+          if ($out -notmatch [regex]::Escape($needle)) {
+            throw "seh-crash: output is missing '$needle'"
+          }
+          Write-Host "seh-crash: fault caught and attributed by sledgehammer-seh"
+          # pwsh ends the step with the last native exit code, which is the expected 3.
           exit 0
 
   proxy-exports:
