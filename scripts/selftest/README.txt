@@ -35,10 +35,13 @@ This is Sledgehammer's own test, run before the fable-ext self-test (the gate ru
 
 Getting the files
 -----------------
-Use the "selftest-bundle" artifact of the latest CI run on main (Actions > CI > the
-run > Artifacts). Extract the whole zip to a normal folder such as
-Documents\sledgehammer-selftest (not inside the game folder). If Windows downloaded it
-from a browser, right-click the zip > Properties > tick "Unblock" > OK first.
+Download sledgehammer-selftest-win64.zip from the "selftest-latest" pre-release:
+  https://github.com/fallenclocks/sledgehammer/releases/tag/selftest-latest
+CI replaces it on every push to main; BUILD.txt names the commit it was built from.
+(Each CI run also keeps a "selftest-bundle" artifact for 30 days: Actions > CI > the
+run > Artifacts.) If Windows downloaded the zip from a browser, right-click it >
+Properties > tick "Unblock" > OK first. Extract the whole zip to a normal folder such
+as Documents\sledgehammer-selftest (not inside the game folder).
 
 The bundle holds this folder plus bin\ with version.dll, sledgehammer_core.dll and
 sledgehammer-crashwatch.exe. To build them yourself instead (Rust with MSVC):

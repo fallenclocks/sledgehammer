@@ -35,7 +35,7 @@ pwsh -File scripts/selftest/tests/selftest-lib.tests.ps1
 
 ## Self-test
 
-`scripts/selftest` runs Sledgehammer's test core inside a real game (Cyberpunk 2077, Red Dead Redemption 2, Forza Horizon 6 offline) and checks the gate, the `Present` and file hooks and crash capture there. CI runs the same harness against `dummy-dx12-host` and publishes the bundle as the `selftest-bundle` artifact. See [scripts/selftest/README.txt](scripts/selftest/README.txt).
+`scripts/selftest` runs Sledgehammer's test core inside a real game (Cyberpunk 2077, Red Dead Redemption 2, Forza Horizon 6 offline) and checks the gate, the `Present` and file hooks and crash capture there. CI runs the same harness against `dummy-dx12-host` and publishes the bundle as the `selftest-bundle` artifact; every push to main also refreshes the [`selftest-latest` pre-release](https://github.com/fallenclocks/sledgehammer/releases/tag/selftest-latest) (a developer self-test build, not a player release). See [scripts/selftest/README.txt](scripts/selftest/README.txt).
 
 ## License
 
