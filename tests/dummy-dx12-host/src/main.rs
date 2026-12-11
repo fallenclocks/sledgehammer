@@ -15,6 +15,8 @@
 //!
 //! In every mode, `--plugin <dll>` loads a plugin whose `on_present` runs each frame,
 //! and `--expect-module <name>` fails unless that module is loaded (for a proxy DLL).
+//! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
+//! `--plugin-first` loads it before them, like a proxy loaded at startup.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
 //! it is loaded at startup.
 //!
@@ -65,6 +67,7 @@ struct Args {
     mode: Mode,
     frames: usize,
     plugin: Option<PathBuf>,
+    plugin_first: bool,
     expect_module: Option<String>,
 }
 
@@ -72,6 +75,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut mode = None;
     let mut frames = 8usize;
     let mut plugin = None;
+    let mut plugin_first = false;
     let mut expect_module = None;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
@@ -96,6 +100,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .ok_or_else(|| format!("--frames needs a positive number, got '{v}'"))?;
             }
             "--plugin" => plugin = Some(PathBuf::from(value()?)),
+            "--plugin-first" => plugin_first = true,
             "--expect-module" => expect_module = Some(value()?),
             _ => return Err(format!("unknown argument '{flag}'")),
         }
@@ -104,10 +109,14 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if matches!(mode, Mode::Hook | Mode::SehCrash) && plugin.is_none() {
         return Err(format!("--mode {mode:?} needs --plugin <dll>"));
     }
+    if plugin_first && plugin.is_none() {
+        return Err("--plugin-first needs --plugin <dll>".into());
+    }
     Ok(Args {
         mode,
         frames,
         plugin,
+        plugin_first,
         expect_module,
     })
 }
@@ -210,8 +219,10 @@ mod host {
             return crate::rtti::run();
         }
 
+        let load = || args.plugin.as_deref().map(Plugin::load).transpose();
+        let early = if args.plugin_first { load()? } else { None };
         let mut dx12 = WarpDx12Harness::create()?;
-        let plugin = args.plugin.as_deref().map(Plugin::load).transpose()?;
+        let plugin = if args.plugin_first { early } else { load()? };
 
         match args.mode {
             Mode::Present => {
@@ -334,6 +345,14 @@ mod tests {
         assert!(parse_args(argv("--mode present --frames 0")).is_err());
         assert!(parse_args(argv("--mode present --frames")).is_err());
         assert!(parse_args(argv("--mode present --bogus")).is_err());
+    }
+
+    #[test]
+    fn plugin_first_needs_a_plugin() {
+        assert!(parse_args(argv("--mode present --plugin-first")).is_err());
+        let a = parse_args(argv("--mode present --plugin p.dll --plugin-first")).unwrap();
+        assert!(a.plugin_first);
+        assert!(!parse_args(argv("--mode present")).unwrap().plugin_first);
     }
 
     #[test]

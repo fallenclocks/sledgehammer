@@ -1,0 +1,25 @@
+[package]
+name = "dummy-swapchain-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Fixture plugin that installs sledgehammer-io's swapchain hooks in the dummy host and checks what they report"
+
+[lib]
+name = "dummy_swapchain_plugin"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dummy-host-api = { path = "../api" }
+sledgehammer-hook = { path = "../../../crates/sledgehammer-hook" }
+sledgehammer-io = { path = "../../../crates/sledgehammer-io" }
+
+[lints]
+workspace = true
+
+[package.metadata.sledgehammer]
+# Test fixture: never in a player download.
+ships = "developer"

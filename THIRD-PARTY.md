@@ -32,6 +32,11 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-proxy/defs/winhttp.def` | `crates/fablex-proxy/winhttp.def` | fb986d3 |
 | `tests/dummy-dx12-host/src/dx12.rs` | `tests/dummy-dx12-host/src/main.rs` | fb986d3 |
 | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | fb986d3 |
+| `crates/sledgehammer-io/src/classify.rs` | `crates/forzatech-bridge/src/dxgi_classify.rs` | `fb986d3` |
+| `crates/sledgehammer-io/src/frame.rs` | `crates/forzatech-bridge/src/frame.rs` | `fb986d3` |
+| `crates/sledgehammer-io/src/multiplexer.rs` | `crates/forzatech-bridge/src/multiplexer.rs` | `fb986d3` |
+| `crates/sledgehammer-io/src/swapchain/mod.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
+| `crates/sledgehammer-io/src/swapchain/dxgi.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
 
 ## Code ported from backlot
 
