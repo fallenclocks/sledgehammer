@@ -1,22 +1,24 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
 //! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
-//! and `drill` print counts only, safe to paste into an issue or a chat. `find` and
-//! `rtti` print the game's own strings and class names: keep that output on your PC.
+//! and `drill` print counts only, safe to paste into an issue or a chat. `find`, `rtti`
+//! and `catalog` print or write the game's own strings and class names: keep that
+//! output on your PC.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
-use sledgehammer_discover::{discover, drill};
+use sledgehammer_discover::{catalog, discover, drill};
 use sledgehammer_scan::{enumerate_classes, PeImage};
 
 const USAGE: &str = "\
 usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
-  survey <game.exe>                     image, function, string and RTTI counts, plus
-                                        a discovery self-check (exit 2 if it fails)
+  survey <game.exe>                     image, function, string, RTTI and registry
+                                        counts, plus a discovery self-check (exit 2
+                                        if it fails)
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -27,6 +29,9 @@ Game strings and names (keep on your PC):
                                         that reference them (default 20)
   rtti <game.exe> [--limit N]           RTTI class names with vtable and base counts
                                         (default 50; 0 lists every class)
+  catalog <game.exe> --out <file.json>  harvest everything (classes, referenced
+                                        strings, name/function registries) into a
+                                        JSON catalog; prints counts only
 
 Add --json to any command for JSON output.";
 
@@ -49,6 +54,7 @@ struct Args {
     json: bool,
     samples: Option<usize>,
     limit: Option<usize>,
+    out: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -57,6 +63,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         json: false,
         samples: None,
         limit: None,
+        out: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -69,6 +76,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--json" => out.json = true,
             "--samples" => out.samples = Some(number("--samples")?),
             "--limit" => out.limit = Some(number("--limit")?),
+            "--out" => {
+                out.out = Some(it.next().ok_or("--out needs a file path")?.clone());
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => out.positional.push(a.clone()),
         }
@@ -134,6 +144,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             need(1)?;
             rtti(&a.positional[0], a.limit.unwrap_or(50), a.json)
         }
+        "catalog" => {
+            need(1)?;
+            let out = a.out.as_deref().ok_or("catalog needs --out <file.json>")?;
+            write_catalog(&a.positional[0], out, a.json)
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -150,6 +165,13 @@ struct Survey {
     runtime_functions: usize,
     rtti_classes: usize,
     rtti_classes_with_vtables: usize,
+    virtual_methods: usize,
+    referenced_strings: usize,
+    functions_with_strings: usize,
+    registries: usize,
+    hashed_registries: usize,
+    registry_entries: usize,
+    functions_named_by_registries: usize,
     self_check: discover::SelfCheckReport,
     self_check_passed: bool,
 }
@@ -157,15 +179,22 @@ struct Survey {
 fn survey(path: &str, json: bool) -> Result<ExitCode, String> {
     let bytes = read(path)?;
     let img = image(path, &bytes)?;
-    let classes = enumerate_classes(&img, MAX_SLOTS);
+    let c = catalog::harvest(&img).counts();
     let check = discover::self_check(&img, 200);
     let passed = check.passed();
     let report = Survey {
-        sections: img.sections().len(),
-        code_sections: img.code_sections().count(),
-        runtime_functions: img.runtime_function_count(),
-        rtti_classes: classes.len(),
-        rtti_classes_with_vtables: classes.iter().filter(|c| !c.vtables.is_empty()).count(),
+        sections: c.image.sections,
+        code_sections: c.image.code_sections,
+        runtime_functions: c.image.runtime_functions,
+        rtti_classes: c.classes,
+        rtti_classes_with_vtables: c.classes_with_vtables,
+        virtual_methods: c.virtual_methods,
+        referenced_strings: c.referenced_strings,
+        functions_with_strings: c.functions_with_strings,
+        registries: c.registries,
+        hashed_registries: c.hashed_registries,
+        registry_entries: c.registry_entries,
+        functions_named_by_registries: c.functions_named_by_registries,
         self_check: check,
         self_check_passed: passed,
     };
@@ -180,9 +209,37 @@ fn survey(path: &str, json: bool) -> Result<ExitCode, String> {
             "RTTI classes: {} ({} with vtables)",
             report.rtti_classes, report.rtti_classes_with_vtables
         );
+        print_registries(&c);
         print_self_check(&report.self_check);
     }
     Ok(exit(passed))
+}
+
+fn print_registries(c: &catalog::CatalogCounts) {
+    println!(
+        "registries: {} ({} hashed), {} entries naming {} functions",
+        c.registries, c.hashed_registries, c.registry_entries, c.functions_named_by_registries
+    );
+}
+
+fn write_catalog(path: &str, out: &str, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let cat = catalog::harvest(&img);
+    let text = serde_json::to_string(&cat).map_err(|e| e.to_string())?;
+    std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
+    let c = cat.counts();
+    if json {
+        print(&c)?;
+    } else {
+        println!(
+            "RTTI classes: {} ({} with vtables, {} virtual methods)\nreferenced strings: {} in {} functions",
+            c.classes, c.classes_with_vtables, c.virtual_methods, c.referenced_strings, c.functions_with_strings
+        );
+        print_registries(&c);
+        println!("catalog written to {out} (holds game strings: keep it on your PC)");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_self_check(r: &discover::SelfCheckReport) {

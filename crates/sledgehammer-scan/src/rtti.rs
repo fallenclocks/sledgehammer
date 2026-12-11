@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::pe::PeImage;
 use crate::rva::Rva;
@@ -30,7 +30,7 @@ const MAX_BASES: u32 = 64;
 const MAX_NAME: usize = 1024;
 
 /// One vtable of a class.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RttiVtable {
     /// RVA of slot 0.
     pub rva: Rva,
@@ -41,7 +41,7 @@ pub struct RttiVtable {
 }
 
 /// One class found through RTTI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RttiClass {
     /// Decorated name, for example `.?AVPlayer@ns@@`.
     pub decorated: String,

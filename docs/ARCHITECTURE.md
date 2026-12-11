@@ -134,6 +134,19 @@ Decided Dec 11, 2026: the generic half of fable-ext's address library moves to S
 
 A framework converts its own table into an `AnchorTable` (stable name, kind and signatures per anchor, plus known builds), calls `resolve` at startup, and calls `regenerate` or `patch` on a developer machine, then writes the results back into its own format. `sledgehammer-discover survey <exe>` prints counts that show how much a game gives the tools to work with (functions with unwind data, strings, RTTI classes, a discovery self-check); `drill <old.exe> <new.exe>` rehearses patch-day repair on two real builds of any game. Both print counts only.
 
+#### Discovery pipeline (developer only)
+
+Goal: no hand-mapping. Each stage feeds the next, and anything a verified stage confirms becomes a new anchor, so the anchor list grows from discovery.
+
+| Stage | Where | Status |
+| --- | --- | --- |
+| 1. Harvest: RTTI classes, code-referenced strings, name/function registries (pointer tables and call-site registrations, string or hashed names) | `sledgehammer-discover::catalog`, CLI `catalog <exe> --out <file>` | Built |
+| 2. Name: rules first, then an AI model through an MCP tool server, answers graded by evidence | planned | — |
+| 3. Verify in the running game: developer-only probes (`dev-*` features, `\\.\pipe\sledgehammer-<name>`) | planned | — |
+| 4. Bind: typed bindings generated from verified anchors | planned | — |
+
+The catalog file holds game strings and class names and stays on the developer's machine; `Catalog::counts` is the shareable summary. Imports are not harvested yet (the PE import reader lives in `sledgehammer-rt`, a higher tier).
+
 ### 5.2 `sledgehammer-proxy`: bootstrap
 
 The proxy is a `version.dll`, `winhttp.dll` or `dinput8.dll` stand-in that forwards every export to the system DLL. It must not do real work inside `DllMain`, because the loader lock is held there.

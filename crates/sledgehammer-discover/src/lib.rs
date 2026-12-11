@@ -1,6 +1,9 @@
 //! Discovery and patch-day tooling for any game. Developer-only: never linked into a
 //! framework download.
 //!
+//! * [`catalog`] harvests everything an image reveals without a hand-written list:
+//!   RTTI classes, code-referenced strings and name/function registries. It is the
+//!   first stage of the discovery pipeline.
 //! * [`discover`] finds candidate functions in a game EXE (strings and the code that
 //!   references them, vtable slots, field reads) and proposes signatures that resolve
 //!   back to them. [`discover::self_check`] proves the pipeline on a game before anyone
@@ -9,7 +12,7 @@
 //!   it against the last known build.
 //! * [`repair`] finds broken anchors again by comparing the old and new builds: pieces
 //!   of the old function body, the strings it used, and the shift of its neighbours.
-//! * [`patch`] runs patch day end to end (regenerate, check, repair, apply) and writes a
+//! * [`patch`](mod@patch) runs patch day end to end (regenerate, check, repair, apply) and writes a
 //!   report that holds names, RVAs and scores only. [`patch::drill`] rehearses repair on
 //!   two real builds of any game with no table at all.
 //!
@@ -25,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod catalog;
 pub mod discover;
 pub mod patch;
 pub mod regen;

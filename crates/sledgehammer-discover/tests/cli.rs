@@ -27,6 +27,24 @@ fn survey_rtti_find_and_drill_on_synthetic_builds() {
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert_eq!(survey["rtti_classes"], 4, "{out}");
     assert!(code == 0 || code == 2, "{code}: {out}");
+    assert!(survey["registries"].is_u64(), "{out}");
+
+    let catalog_path = dir.path().join("catalog.json");
+    let (code, out) = run(&[
+        "catalog",
+        world,
+        "--out",
+        catalog_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let counts: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(counts["classes"], 4, "{out}");
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    assert_eq!(written["format"], 1);
+    assert_eq!(written["classes"].as_array().unwrap().len(), 4);
 
     let (code, out) = run(&["rtti", world]);
     assert_eq!(code, 0, "{out}");
@@ -58,5 +76,6 @@ fn bad_usage_exits_1() {
     assert_eq!(run(&["survey"]).0, 1);
     assert_eq!(run(&["nope"]).0, 1);
     assert_eq!(run(&["survey", "/does/not/exist.exe"]).0, 1);
+    assert_eq!(run(&["catalog", "x.exe"]).0, 1);
     assert_eq!(run(&[]).0, 0);
 }
