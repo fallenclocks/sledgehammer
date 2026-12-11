@@ -41,6 +41,8 @@ pub const CRASH_GUARDED_FAULT: &str = "crash.guarded_fault";
 pub const RECORD_STARTED: &str = "record.started";
 /// Record scenario: the recorder is sampling game functions and writing windows.
 pub const RECORD_SAMPLING: &str = "record.sampling";
+/// Record scenario: the play script ran to the end (skipped without one).
+pub const RECORD_SCRIPT: &str = "record.script";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";
@@ -92,6 +94,7 @@ pub fn cases(scenario: Scenario) -> &'static [&'static str] {
             RECORD_STARTED,
             PRESENT_FRAMES,
             RECORD_SAMPLING,
+            RECORD_SCRIPT,
         ],
     }
 }

@@ -48,7 +48,22 @@ fn ai_names_a_function_through_the_tools() {
     );
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    let ok = call(
+        &mut rpc,
+        "check_play_script",
+        json!({ "script": { "name": "jump", "steps": [{ "repeat": 3, "steps": [{ "marker": "jump" }, { "press": "SPACE" }, { "wait_ms": 1000 }] }] } }),
+    );
+    assert_eq!(ok["markers"], 3, "{ok}");
+    let bad = rpc(
+        "tools/call",
+        json!({ "name": "check_play_script", "arguments": { "script": { "steps": [{ "press": "NOPE" }] } } }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    assert!(bad["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown key"));
 
     let overview = call(&mut rpc, "overview", json!({}));
     assert_eq!(

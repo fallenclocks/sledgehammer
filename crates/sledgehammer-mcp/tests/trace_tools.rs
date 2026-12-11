@@ -59,7 +59,7 @@ fn around_a_key_press_names_the_function() {
     let tools = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
 
     let eps = call(&mut s, "trace_episodes", json!({}));
     assert!(eps["total"].as_u64().unwrap() >= 1, "{eps}");

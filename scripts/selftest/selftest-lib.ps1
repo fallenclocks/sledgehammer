@@ -458,7 +458,7 @@ function Uninstall-Scratch($paths) {
     }
 }
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0) {
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false) {
     $plan = [ordered]@{
         nonce                   = $nonce
         scenario                = $scenario
@@ -476,11 +476,15 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
     if ($scenario -eq 'record') {
         $plan.record_seconds = $recordSeconds
         $plan.record_window_ms = 100
+        if ($playScript) {
+            $plan.play_script = 'play.json'
+            $plan.play_start_now = $playStartNow
+        }
     }
     return $plan
 }
 
-function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0) {
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false) {
     Uninstall-Scratch $paths
     $root = $paths.Root
     New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
@@ -493,7 +497,10 @@ function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce
         # launch through Steam.
         Write-Utf8 (Join-Path $root '_selftest\force_fallback') "1`r`n"
     }
-    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds
+    if ($scenario -eq 'record' -and $playScript) {
+        Copy-Item -LiteralPath $playScript -Destination (Join-Path $root '_selftest\play.json') -Force
+    }
+    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow
     Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
 }
 
@@ -624,7 +631,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         if ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
     $recordMinutes = if ($ctx.RecordMinutes) { [int]$ctx.RecordMinutes } else { 20 }
-    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60)
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow)
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
 
@@ -691,10 +698,15 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 break
             }
             if ($isDone -and $scenario -eq 'record') {
+                $scriptCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.script' }) | Select-Object -Last 1
                 if (-not $recordNoticeShown) {
-                    Write-Host "    recording: play normally (press Pause to drop a marker), then quit the game. Stops by itself after $recordMinutes min."
+                    if ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }
+                    elseif ($ctx.PlayScript) { Write-Host "    get into the game world, then press Pause to start the play script. Leave the game in focus; it closes when the script ends." }
+                    else { Write-Host "    recording: play normally (press Pause to drop a marker), then quit the game. Stops by itself after $recordMinutes min." }
                     $recordNoticeShown = $true
                 }
+                # A play script that ended (or failed) ends the launch; the trace is complete.
+                if ($ctx.PlayScript -and $scriptCase -and $scriptCase.status -ne 'started') { $outcome = 'done'; break }
                 continue
             }
             if ($isDone -and $scenario -ne 'crash') {
@@ -895,6 +907,7 @@ $CheckTitles = @{
     'record.started'      = 'The background recorder started'
     'record.sampling'     = 'The recorder finds game functions on thread stacks and writes windows'
     'record.file'         = 'The trace file was copied to the run folder'
+    'record.script'       = 'The play script ran to the end (SKIP without one)'
 }
 
 function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {

@@ -214,10 +214,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           $game = Join-Path $env:RUNNER_TEMP "dummy-game"
           $out = Join-Path $env:RUNNER_TEMP "selftest-record"
-          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -NoOpen
+          # Markers and waits only: a hosted runner's window may not have focus, and
+          # input steps wait for it.
+          $play = Join-Path $env:RUNNER_TEMP "play.json"
+          '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]}]}' | Set-Content $play
+          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -NoOpen
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
-          foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt) {
+          foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl) {
             Write-Host "::group::$($f.Directory.Name)/$($f.Name)"
             Get-Content $f.FullName | Write-Host
             Write-Host "::endgroup::"

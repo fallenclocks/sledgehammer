@@ -19,6 +19,7 @@ path = "src/main.rs"
 sledgehammer-discover = { path = "../sledgehammer-discover" }
 sledgehammer-scan = { path = "../sledgehammer-scan" }
 sledgehammer-trace = { path = "../sledgehammer-trace" }
+sledgehammer-recorder = { path = "../sledgehammer-recorder" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

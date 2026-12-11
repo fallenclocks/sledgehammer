@@ -447,6 +447,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sledgehammer-discover",
+ "sledgehammer-recorder",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",
@@ -470,6 +471,8 @@ dependencies = [
 name = "sledgehammer-recorder"
 version = "0.0.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "sha2",
  "sledgehammer-scan",
  "sledgehammer-seh",

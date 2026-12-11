@@ -101,6 +101,17 @@ addresses, counts, your key presses and timings only: no game files or memory. L
 it into the discovery tools with:
   sledgehammer-mcp <game EXE> --names names.json --trace <the .shtrace file>
 
+Play scripts (let the AI play, overnight)
+  An AI model using sledgehammer-mcp can write a play script: timed key presses, mouse
+  moves and markers, checked with its check_play_script tool. Save it as a .json file
+  and run, for example:
+    .\Record-RDR2.cmd -PlayScript jump-test.json -RecordMinutes 120
+  When the window says so, get into the game world (load your save, stand somewhere
+  safe), then press Pause: the script starts. Leave the game window in front; the
+  script pauses whenever the game loses focus. When it ends the recorder stops and the
+  game is closed, so a long script can run while you sleep. Each marker lands in the
+  trace as a "script" event.
+
 How it works: a background thread pauses each game thread for a few microseconds about
 200 times a second, copies its stack and lets it go, then works out which functions
 were running. It changes no game code and installs no hooks of its own. Expect a few
