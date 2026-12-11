@@ -87,14 +87,18 @@ pub fn boot_path(scenario: Scenario, path: Option<&str>) -> (Status, String) {
             "SLEDGEHAMMER_PROXY_BOOT is not set: the core was not loaded by the proxy".into(),
         );
     };
+    // With the force_fallback marker the proxy skips its IAT hooks; the fallback thread
+    // or a call to one of the proxy's own exports (whichever comes first) boots it.
     let ok = match scenario {
-        Scenario::LateBoot => path == "fallback-thread",
+        Scenario::LateBoot => matches!(path, "fallback-thread" | "export-stub"),
         _ => matches!(path, "iat" | "export-stub"),
     };
     let detail = if ok {
         path.to_string()
     } else if scenario == Scenario::LateBoot {
-        format!("{path} (want fallback-thread: is the force_fallback marker in place?)")
+        format!(
+            "{path} (want fallback-thread or export-stub: is the force_fallback marker in place?)"
+        )
     } else {
         format!("{path} (want iat or export-stub)")
     };
@@ -139,10 +143,12 @@ pub fn gate_refusal(verdict: &Verdict, simulated: &str) -> (Status, String) {
     }
 }
 
-/// `present.frames`: every tick came from a `Present` the hook counted.
+/// `present.frames`: every tick came from a `Present` the hook counted. The tick runs
+/// before the current frame's `Present` event is dispatched, so that one isn't counted
+/// yet.
 #[must_use]
 pub fn present_frames(ticks: u64, presents_seen: u64, path: &str) -> (Status, String) {
-    let ok = ticks > 0 && presents_seen >= ticks;
+    let ok = ticks > 0 && presents_seen + 1 >= ticks;
     (
         Status::from_ok(ok),
         format!("{ticks} ticks, {presents_seen} Present events, hooked from the {path}"),
@@ -182,6 +188,10 @@ mod tests {
         );
         assert_eq!(
             boot_path(Scenario::LateBoot, Some("fallback-thread")).0,
+            Status::Pass
+        );
+        assert_eq!(
+            boot_path(Scenario::LateBoot, Some("export-stub")).0,
             Status::Pass
         );
         assert_eq!(boot_path(Scenario::LateBoot, Some("iat")).0, Status::Fail);
@@ -224,6 +234,8 @@ mod tests {
     #[test]
     fn frame_and_open_counts() {
         assert_eq!(present_frames(600, 640, "creation").0, Status::Pass);
+        assert_eq!(present_frames(300, 299, "creation").0, Status::Pass);
+        assert_eq!(present_frames(300, 298, "creation").0, Status::Fail);
         assert_eq!(present_frames(600, 10, "probe").0, Status::Fail);
         assert_eq!(present_frames(0, 0, "probe").0, Status::Fail);
         assert_eq!(game_opens(3, true).0, Status::Pass);

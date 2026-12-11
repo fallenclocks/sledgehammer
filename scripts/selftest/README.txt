@@ -122,7 +122,7 @@ when nothing failed.
   launch               how the game ended (done, crashed as planned, or a timeout)
   plan.read            the core found the plan for this launch
   boot.proxy           which proxy path loaded the core (iat or export-stub; fallback-
-                       thread in the late-boot run)
+                       thread or export-stub in the late-boot run)
   gate.stage0          the safety gate's verdict at startup (warnings are listed)
   build.identity       SHA-256, file version and Steam build of the game EXE
   crashwatch.start     the crash watcher session started
