@@ -1,0 +1,304 @@
+//! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
+//!
+//! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
+//! and `drill` print counts only, safe to paste into an issue or a chat. `find` and
+//! `rtti` print the game's own strings and class names: keep that output on your PC.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use serde::Serialize;
+use sledgehammer_discover::{discover, drill};
+use sledgehammer_scan::{enumerate_classes, PeImage};
+
+const USAGE: &str = "\
+usage: sledgehammer-discover <command> [args]
+
+Counts only (safe to share):
+  survey <game.exe>                     image, function, string and RTTI counts, plus
+                                        a discovery self-check (exit 2 if it fails)
+  self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
+  drill <old.exe> <new.exe> [--samples N]
+                                        rehearse patch-day repair on two real builds
+                                        of a game (default 200 samples)
+
+Game strings and names (keep on your PC):
+  find <game.exe> <text> [--limit N]    strings containing <text> and the functions
+                                        that reference them (default 20)
+  rtti <game.exe> [--limit N]           RTTI class names with vtable and base counts
+                                        (default 50; 0 lists every class)
+
+Add --json to any command for JSON output.";
+
+/// Vtable slots read per class when counting RTTI.
+const MAX_SLOTS: u32 = 512;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("error: {msg}\n\n{USAGE}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+struct Args {
+    positional: Vec<String>,
+    json: bool,
+    samples: Option<usize>,
+    limit: Option<usize>,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut out = Args {
+        positional: Vec::new(),
+        json: false,
+        samples: None,
+        limit: None,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut number = |name: &str| -> Result<usize, String> {
+            it.next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("{name} needs a number"))
+        };
+        match a.as_str() {
+            "--json" => out.json = true,
+            "--samples" => out.samples = Some(number("--samples")?),
+            "--limit" => out.limit = Some(number("--limit")?),
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
+            _ => out.positional.push(a.clone()),
+        }
+    }
+    Ok(out)
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))
+}
+
+fn image<'a>(path: &str, bytes: &'a [u8]) -> Result<PeImage<'a>, String> {
+    PeImage::from_file_bytes(bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+fn print<T: Serialize>(value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<ExitCode, String> {
+    let Some((command, rest)) = args.split_first() else {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let a = parse(rest)?;
+    let need = |n: usize| -> Result<(), String> {
+        if a.positional.len() == n {
+            Ok(())
+        } else {
+            Err(format!("{command} takes {n} path or text argument(s)"))
+        }
+    };
+    match command.as_str() {
+        "survey" => {
+            need(1)?;
+            survey(&a.positional[0], a.json)
+        }
+        "self-check" => {
+            need(1)?;
+            self_check(&a.positional[0], a.samples.unwrap_or(200), a.json)
+        }
+        "drill" => {
+            need(2)?;
+            run_drill(
+                &a.positional[0],
+                &a.positional[1],
+                a.samples.unwrap_or(200),
+                a.json,
+            )
+        }
+        "find" => {
+            need(2)?;
+            find(
+                &a.positional[0],
+                &a.positional[1],
+                a.limit.unwrap_or(20),
+                a.json,
+            )
+        }
+        "rtti" => {
+            need(1)?;
+            rtti(&a.positional[0], a.limit.unwrap_or(50), a.json)
+        }
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!("unknown command '{other}'")),
+    }
+}
+
+/// Counts that say how much the discovery tools have to work with in one EXE.
+#[derive(Serialize)]
+struct Survey {
+    sections: usize,
+    code_sections: usize,
+    runtime_functions: usize,
+    rtti_classes: usize,
+    rtti_classes_with_vtables: usize,
+    self_check: discover::SelfCheckReport,
+    self_check_passed: bool,
+}
+
+fn survey(path: &str, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let classes = enumerate_classes(&img, MAX_SLOTS);
+    let check = discover::self_check(&img, 200);
+    let passed = check.passed();
+    let report = Survey {
+        sections: img.sections().len(),
+        code_sections: img.code_sections().count(),
+        runtime_functions: img.runtime_function_count(),
+        rtti_classes: classes.len(),
+        rtti_classes_with_vtables: classes.iter().filter(|c| !c.vtables.is_empty()).count(),
+        self_check: check,
+        self_check_passed: passed,
+    };
+    if json {
+        print(&report)?;
+    } else {
+        println!(
+            "sections: {} ({} code)\nfunctions with unwind data: {}",
+            report.sections, report.code_sections, report.runtime_functions
+        );
+        println!(
+            "RTTI classes: {} ({} with vtables)",
+            report.rtti_classes, report.rtti_classes_with_vtables
+        );
+        print_self_check(&report.self_check);
+    }
+    Ok(exit(passed))
+}
+
+fn print_self_check(r: &discover::SelfCheckReport) {
+    println!(
+        "strings: {}\ncandidate anchors: {}\nsampled {}: string_ref ok {}, pattern ok {}, covered {}",
+        r.strings, r.candidates, r.sampled, r.string_ref_ok, r.pattern_ok, r.covered
+    );
+    if !r.pattern_lengths.is_empty() {
+        let l = &r.pattern_lengths;
+        println!(
+            "pattern length: shortest {}, median {}, longest {} bytes",
+            l[0],
+            l[l.len() / 2],
+            l[l.len() - 1]
+        );
+    }
+    for (why, n) in &r.failures {
+        println!("  {n} x {why}");
+    }
+    println!("self-check: {}", if r.passed() { "PASS" } else { "FAIL" });
+}
+
+fn exit(passed: bool) -> ExitCode {
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
+}
+
+fn self_check(path: &str, samples: usize, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    if img.runtime_function_count() == 0 {
+        eprintln!("warning: the EXE has no exception directory, so function starts are unknown");
+    }
+    let report = discover::self_check(&img, samples);
+    if json {
+        print(&report)?;
+    } else {
+        println!("functions with unwind data: {}", report.runtime_functions);
+        print_self_check(&report);
+    }
+    Ok(exit(report.passed()))
+}
+
+fn run_drill(old: &str, new: &str, samples: usize, json: bool) -> Result<ExitCode, String> {
+    let (old_bytes, new_bytes) = (read(old)?, read(new)?);
+    let (old_img, new_img) = (image(old, &old_bytes)?, image(new, &new_bytes)?);
+    let report = drill(&old_img, &new_img, samples);
+    if json {
+        print(&report)?;
+    } else {
+        println!(
+            "functions: {} old, {} new\nsampled {}, with known answer {}, moved {}",
+            report.functions.0, report.functions.1, report.sampled, report.with_truth, report.moved
+        );
+        for (label, s) in [
+            ("all evidence", &report.full),
+            ("bytes only", &report.bytes_only),
+        ] {
+            println!(
+                "{label}: high {} ({} right), best candidate right {}, answer among candidates {}, no candidate {}",
+                s.high, s.high_correct, s.top1_correct, s.in_candidates, s.no_candidate
+            );
+        }
+        println!("drill: {}", if report.passed { "PASS" } else { "FAIL" });
+    }
+    Ok(exit(report.passed))
+}
+
+fn find(path: &str, text: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let hits = discover::grep_strings(&img, text, limit);
+    if json {
+        print(&hits)?;
+    } else {
+        for h in &hits {
+            let unique = if h.unique { "" } else { " (not unique)" };
+            println!("{} \"{}\"{unique}", h.rva, h.text);
+            for r in &h.refs {
+                match r.function {
+                    Some(f) => println!("    lea at {} in function {f}", r.insn),
+                    None => println!("    lea at {} (function unknown)", r.insn),
+                }
+            }
+        }
+        println!("{} strings contain \"{text}\"", hits.len());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn rtti(path: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let classes = enumerate_classes(&img, MAX_SLOTS);
+    let total = classes.len();
+    let shown: Vec<_> = if limit == 0 {
+        classes
+    } else {
+        classes.into_iter().take(limit).collect()
+    };
+    if json {
+        print(&shown)?;
+    } else {
+        for c in &shown {
+            let slots = c.primary().map_or(0, |v| v.slots.len());
+            println!(
+                "{}  vtables {}, primary slots {slots}, bases {}",
+                c.name,
+                c.vtables.len(),
+                c.bases.len()
+            );
+        }
+        println!("{} of {total} classes shown", shown.len());
+    }
+    Ok(ExitCode::SUCCESS)
+}

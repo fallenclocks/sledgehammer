@@ -1,0 +1,61 @@
+// Ported from fable-ext: crates/fablex-addrlib/src/lib.rs @ f52db8f
+//! Finds things in a game image, on any build, in any game.
+//!
+//! A framework names what it needs (an [`Anchor`]: a function, a global, a vtable or a
+//! struct field, with the [`Signature`]s that locate it) and this crate turns that name
+//! into an address on whatever game build is running:
+//!
+//! 1. **Known build** (the EXE's SHA-256 is listed in the [`AnchorTable`]): the stored
+//!    RVA is used directly after a bounds check.
+//! 2. **Cached build** (seen before on this machine): RVAs come from the
+//!    `addrlib/<sha256>.json` cache a previous scan wrote in the framework's runtime folder.
+//! 3. **Unknown build** (a game patch the table has not caught up with): every anchor
+//!    is rescanned with its signatures, in order, and the first signature that resolves
+//!    to exactly one location wins. Results are cached for the next boot.
+//!
+//! Every signature must match exactly once. A pattern that matches twice is an error,
+//! never a guess.
+//!
+//! Signature kinds: unique byte [patterns](sig::Signature::Pattern), the code that
+//! references a unique [string](sig::Signature::StringRef), a [vtable
+//! slot](sig::Signature::VtableSlot) found through MSVC RTTI, and the displacement of an
+//! instruction that reads a [field](sig::Signature::FieldDisp). [`rtti`] enumerates
+//! every RTTI class in an image, which is how an explorer browses an undocumented engine.
+//!
+//! The crate knows nothing about any particular game, and holds no file format: a
+//! framework keeps its own address table format and converts to [`AnchorTable`].
+//! Discovery and patch-day repair, which run only on a developer's PC, are in
+//! `sledgehammer-discover`.
+//!
+//! This crate forbids `unsafe` and has no OS dependencies. A framework hands it a byte
+//! view of the mapped game image ([`PeImage::from_mapped`]); tools hand it the EXE file
+//! from disk ([`PeImage::from_file_bytes`]).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod anchor;
+pub mod error;
+pub mod pattern;
+pub mod pe;
+pub mod resolver;
+pub mod rtti;
+pub mod rva;
+pub mod sig;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod mock_world;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
+
+pub use anchor::{is_valid_sha256, Anchor, AnchorTable, BuildEntry, TargetKind};
+pub use error::{Error, SigError};
+pub use pattern::{BytePattern, PatternError, ScanError};
+pub use pe::{PeImage, PeLayout, PeSection, RuntimeFunction};
+pub use resolver::{
+    missing_ids, resolve, scan_anchor, scan_id, CacheFile, Resolution, ResolveFailure,
+    ResolveOptions, Resolved, ResolvedSource,
+};
+pub use rtti::{enumerate_classes, undecorate_type_name, RttiClass, RttiVtable};
+pub use rva::Rva;
+pub use sig::{RipOperand, Signature, MAX_FIELD_OFFSET};

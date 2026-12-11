@@ -41,6 +41,7 @@ The first release exists to pass one gate. Everything that isn't needed for that
 | Release | Contents | Gate |
 | --- | --- | --- |
 | **1. Port** | `-abi`, `-seh` (with crashwatch), `-hook` (MinHook backend), `-io` (swapchain and file hooks), `-proxy` (with the safety gate), `-rt`, `tests/dummy-dx12-host`, a test core DLL and self-test profiles | fable-ext's self-test and overlay check pass on the Sledgehammer path in Cyberpunk 2077, RDR2 and Forza Horizon 6, with no regression against fable-ext's current path. Revision frozen Jan 8, 2027; decision by Jan 25, 2027. |
+| **1b. Discovery** (decided Dec 11, 2026: before launch) | `-scan` (player: PE parsing, byte patterns, string, vtable and field signatures, RTTI enumeration, startup resolution of named anchors with a per-build cache) and `-discover` (developer: discovery, regeneration, patch-day repair, drills, and the `sledgehammer-discover` command), ported from fable-ext's address library | Ported tests pass in CI; fable-ext's address library calls these crates with its `fablex-ids.json` format unchanged; `survey` and `drill` tried on RDR2, Cyberpunk 2077 and Forza Horizon 6 EXEs before Feb 18. |
 | **2. New hook engine** | Pure-Rust `iced-x86` hook backend behind the same trait, mid-function register-context hooks, detour chaining, VTable shadowing, Vulkan swapchain hooks | In-game reports on each framework. Swapped in for fable-ext only after Fable's first patch. |
 | **3. Hosting and address database** | C host ABI (`SledgehammerHostV1`) and guest lifecycle if hosting is chosen, hot-reload slots, `sledgehammer-mem`, `.shdb` | Decided before fablex ABI 1.0. `.shdb` may sit behind a framework's ID table as a backend, never replace it. |
 | **4. Developer tools** | `forge`, `cfg`, `dehash`, `emu`, `graph`, `mcp`, live probes | A separate developer release. Never in a framework download. |
@@ -55,10 +56,12 @@ The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may
 | --- | --- | --- | --- | --- |
 | T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 (done: `ShStatus`) | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
 | T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
-| T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer, RTTI and vtable crawler |
+| T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures, RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
+| T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
 | T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
 | T1 | `sledgehammer-emu` | No | 4 | Sandboxed x86-64 micro-emulator for pure functions |
 | T1 | `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
+| T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, plus the `sledgehammer-discover` command |
 | T2 | `sledgehammer-seh` | Yes | 1 | SEH shim, guarded calls, panic catching, crashwatch |
 | T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends |
 | T2 | `sledgehammer-io` | Yes | 1 (DX12, files), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, `CreateFileW` and DirectStorage hooks |
@@ -89,9 +92,12 @@ flowchart TD
   rt --> abi
   rt --> gate
   rt --> io
+  scan[sledgehammer-scan T1]
+  discover[sledgehammer-discover T2]
+  discover --> scan
 ```
 
-Release 1 crates and their dependencies. Arrows point from a crate to what it depends on.
+Release 1 and 1b crates and their dependencies. Arrows point from a crate to what it depends on.
 
 ## 5. Release 1 runtime
 
@@ -113,7 +119,20 @@ Release 1 copies code from fable-ext rather than moving it: fable-ext keeps its 
 | `tests/dummy-dx12-host` (with its faulty and hook plugins) | — | `tests/dummy-dx12-host` | Synthetic Win64 target for CI. |
 | `scripts/selftest/*`, `games/*.psd1` | — | Sledgehammer self-test | Per-game profiles. |
 
-**Stays in fable-ext:** the fablex ABI and SDK, Lua scripting, scene and load order, the character and morph layers, the address library ID table and its tooling (regeneration, patch-day repair, RTTI enumeration, the game object explorer, field-offset IDs, the installed-table override), the settings menu, console and overlay, input and clipboard code, ForzaTech formats and `.bxml`, the MO2 plugin, the Vortex extension, the docs, and all FX error codes. The overlay and input code (2,545 lines) may move to `sledgehammer-io` after launch.
+**Stays in fable-ext:** the fablex ABI and SDK, Lua scripting, scene and load order, the character and morph layers, the address library ID table (`fablex-ids.json`, its format and validation, ID names, field-offset ID metadata, the installed-table override) and the game object explorer, the settings menu, console and overlay, input and clipboard code, ForzaTech formats and `.bxml`, the MO2 plugin, the Vortex extension, the docs, and all FX error codes. The overlay and input code (2,545 lines) may move to `sledgehammer-io` after launch.
+
+### 5.1b Discovery: `sledgehammer-scan` and `sledgehammer-discover`
+
+Decided Dec 11, 2026: the generic half of fable-ext's address library moves to Sledgehammer before launch, so it can be tried on other games now and every framework shares one copy. Ported from fable-ext `main` at `f52db8f`.
+
+| fable-ext source | Sledgehammer target | Notes |
+| --- | --- | --- |
+| `crates/fablex-addrlib/src/{rva,pe,sig,rtti,resolver,error}.rs`, `fablex-bridge-api/src/pattern.rs` | `sledgehammer-scan` | Error messages carry no FX codes; a framework adds its own. |
+| `crates/fablex-addrlib/src/table.rs` (kinds, builds, fingerprint, baseline) | `sledgehammer-scan::anchor` | `TargetKind`, `Signature` and `BuildEntry` serialize exactly as fable-ext's table does. `AnchorTable` is an in-memory model, not a file format. |
+| `crates/fablex-addrlib/src/{testing,mockworld}.rs` | `sledgehammer-scan` feature `test-support` | Synthetic PE builder, sample games, the RTTI mock world. |
+| `crates/fablex-addrlib/src/{discover,regen,repair,patch}.rs` | `sledgehammer-discover` | Operate on `AnchorTable`. Patch reports keep fable-ext's JSON shape; a framework replaces the `schema` value. |
+
+A framework converts its own table into an `AnchorTable` (stable name, kind and signatures per anchor, plus known builds), calls `resolve` at startup, and calls `regenerate` or `patch` on a developer machine, then writes the results back into its own format. `sledgehammer-discover survey <exe>` prints counts that show how much a game gives the tools to work with (functions with unwind data, strings, RTTI classes, a discovery self-check); `drill <old.exe> <new.exe>` rehearses patch-day repair on two real builds of any game. Both print counts only.
 
 ### 5.2 `sledgehammer-proxy`: bootstrap
 
@@ -295,7 +314,7 @@ A compact binary database that maps stable names to addresses and struct field o
 - `SymbolId(u64)` for functions, globals and vtables, keyed by a hash of a stable name. Each entry carries an exact RVA for a known build hash, a normalized instruction pattern, data and string cross-references, and an RTTI vtable slot with call-graph fingerprint.
 - `FieldId(u64)` for struct field offsets, read from the displacement of a matched instruction.
 
-**`.shdb` does not replace a framework's address library.** fable-ext's `fablex-ids.json` is the contract its mods build on, and it already carries IDs, RVAs, short signatures and field-offset IDs. `.shdb` may later sit behind such a table as a backend.
+**`.shdb` does not replace a framework's address library.** fable-ext's `fablex-ids.json` is the contract its mods build on, and it already carries IDs, RVAs, short signatures and field-offset IDs. `.shdb` may later sit behind such a table as a backend, read through the same `AnchorTable` model `sledgehammer-scan` resolves today.
 
 ## 8. Protected builds
 

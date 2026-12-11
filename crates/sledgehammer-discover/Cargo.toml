@@ -1,0 +1,28 @@
+[package]
+name = "sledgehammer-discover"
+description = "Developer-only discovery and patch-day tooling: find functions in a game EXE and propose signatures, regenerate an anchor table for a new build, repair broken anchors by comparing builds, and rehearse it all on any game."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "developer"
+
+[[bin]]
+name = "sledgehammer-discover"
+path = "src/main.rs"
+
+[dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true
