@@ -2,13 +2,16 @@
 //!
 //! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat. `find`, `rtti`
-//! and `catalog` print or write the game's own strings and class names: keep that
+//! `catalog` and `bind` print or write the game's own strings and names: keep that
 //! output on your PC.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use sledgehammer_discover::bindings::{self, BindOptions};
+use sledgehammer_discover::naming::{Evidence, NameBook};
 use sledgehammer_discover::{catalog, discover, drill};
 use sledgehammer_scan::{enumerate_classes, PeImage};
 
@@ -32,6 +35,12 @@ Game strings and names (keep on your PC):
   catalog <game.exe> --out <file.json>  harvest everything (classes, referenced
                                         strings, name/function registries) into a
                                         JSON catalog; prints counts only
+  bind <game.exe> --names <names.json> --out <dir> [--min-evidence G]
+                                        turn named functions (from sledgehammer-mcp)
+                                        into anchors.json (checked signatures plus this
+                                        build's offsets) and bindings.rs (typed Rust
+                                        constants); G defaults to rtti_slot, which
+                                        leaves out unconfirmed AI names
 
 Add --json to any command for JSON output.";
 
@@ -55,6 +64,8 @@ struct Args {
     samples: Option<usize>,
     limit: Option<usize>,
     out: Option<String>,
+    names: Option<String>,
+    min_evidence: Option<Evidence>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -64,6 +75,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         samples: None,
         limit: None,
         out: None,
+        names: None,
+        min_evidence: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -78,6 +91,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--limit" => out.limit = Some(number("--limit")?),
             "--out" => {
                 out.out = Some(it.next().ok_or("--out needs a file path")?.clone());
+            }
+            "--names" => {
+                out.names = Some(it.next().ok_or("--names needs a file path")?.clone());
+            }
+            "--min-evidence" => {
+                let g = it.next().ok_or("--min-evidence needs a grade")?;
+                out.min_evidence = Some(Evidence::from_word(g).ok_or_else(|| {
+                    format!("unknown grade '{g}' (ai_proposed, rtti_slot, registry_hash, registry_name, archive_matched, live_traced, mutation_verified)")
+                })?);
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => out.positional.push(a.clone()),
@@ -148,6 +170,19 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             need(1)?;
             let out = a.out.as_deref().ok_or("catalog needs --out <file.json>")?;
             write_catalog(&a.positional[0], out, a.json)
+        }
+        "bind" => {
+            need(1)?;
+            let names = a
+                .names
+                .as_deref()
+                .ok_or("bind needs --names <names.json>")?;
+            let out = a.out.as_deref().ok_or("bind needs --out <dir>")?;
+            let mut options = BindOptions::default();
+            if let Some(g) = a.min_evidence {
+                options.min_evidence = g;
+            }
+            bind(&a.positional[0], names, out, &options, a.json)
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -238,6 +273,46 @@ fn write_catalog(path: &str, out: &str, json: bool) -> Result<ExitCode, String> 
         );
         print_registries(&c);
         println!("catalog written to {out} (holds game strings: keep it on your PC)");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bind(
+    path: &str,
+    names: &str,
+    out: &str,
+    options: &BindOptions,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let book: NameBook = serde_json::from_slice(&read(names)?)
+        .map_err(|e| format!("{names}: not a name book: {e}"))?;
+    let sha: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cat = catalog::harvest(&img);
+    let b = bindings::bind(&img, &sha, &cat, &book, options);
+    let dir = Path::new(out);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{out}: {e}"))?;
+    let table = serde_json::to_string_pretty(&b.table).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("anchors.json"), table).map_err(|e| format!("{out}: {e}"))?;
+    std::fs::write(dir.join("bindings.rs"), bindings::rust_bindings(&b, &sha))
+        .map_err(|e| format!("{out}: {e}"))?;
+    let c = b.counts();
+    if json {
+        print(&c)?;
+    } else {
+        println!(
+            "bound: {} ({} with a string signature, {} pattern only, {} typed)
+below the evidence floor: {}
+no working signature: {}",
+            c.bound, c.with_string_ref, c.pattern_only, c.typed, c.below_floor, c.skipped
+        );
+        println!(
+            "anchors.json and bindings.rs written to {out} (hold game names: keep them on your PC)"
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

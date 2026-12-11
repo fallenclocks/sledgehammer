@@ -12,7 +12,10 @@
 //!    replaces a name with better evidence; the verify stage later upgrades names it
 //!    confirms in the running game.
 //!
-//! `search_strings` and `search_names` help it find its way.
+//! `search_strings` and `search_names` help it find its way. `set_signature` (or the
+//! `signature` argument of `propose_name`) records a function's parameter and return
+//! types, which typed bindings (`sledgehammer-discover bind`) turn into function
+//! pointer types.
 //!
 //! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
 //! `trace_episodes`, `trace_contrast`, `trace_around` and `trace_timeline`: what ran
@@ -33,6 +36,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sledgehammer_discover::bindings::FnSig;
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::{harvest, Catalog};
 use sledgehammer_discover::naming::{
@@ -153,6 +157,7 @@ impl Session {
             "search_strings" => self.search_strings(&args),
             "search_names" => self.search_names(&args),
             "propose_name" => self.propose_name(&args),
+            "set_signature" => self.set_signature(&args),
             "check_play_script" => check_play_script(&args),
             "trace_episodes" => self.trace_episodes(&args),
             "trace_contrast" => self.trace_contrast(&args),
@@ -299,6 +304,7 @@ impl Session {
                 ))
             }
         };
+        let signature = signature_arg(args)?;
         let mut notes = Vec::new();
         if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
             notes.push(r.chars().take(500).collect());
@@ -310,13 +316,35 @@ impl Session {
             #[allow(clippy::cast_possible_truncation)]
             confidence: confidence as f32,
             notes,
+            signature: None,
         });
+        // The types describe the function, whichever name it keeps.
+        if signature.is_some() {
+            self.book.set_signature(rva, signature);
+        }
         self.save()?;
         let current = self
             .book
             .get(rva)
             .map(|n| json!({ "name": n.name, "evidence": evidence_name(n.evidence) }));
         Ok(json!({ "outcome": outcome, "current": current }))
+    }
+
+    fn set_signature(&mut self, args: &Value) -> Result<Value, String> {
+        let rva = rva_arg(args)?;
+        let signature = signature_arg(args)?.ok_or("signature is required")?;
+        if !self.book.set_signature(rva, Some(signature)) {
+            return Err(format!(
+                "{} has no name yet; name it with propose_name (which also takes a signature)",
+                hex(rva)
+            ));
+        }
+        self.save()?;
+        let current = self
+            .book
+            .get(rva)
+            .map(|n| json!({ "name": n.name, "signature": n.signature }));
+        Ok(json!({ "current": current }))
     }
 
     fn trace(&self, args: &Value) -> Result<&(String, Trace, Vec<Episode>), String> {
@@ -489,6 +517,7 @@ fn initialize(params: &Value) -> Value {
 fn tool_list(traces: bool) -> Value {
     let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
+    let sig = json!({ "type": "string", "description": "Parameter and return types, like fn(ptr, f32) -> bool. Words: void (return only), bool, i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, ptr, cstr. Give it only when callers and the body make the types clear." });
     let mut tools = json!([
         {
             "name": "overview",
@@ -525,10 +554,16 @@ fn tool_list(traces: bool) -> Value {
                     "name": { "type": "string", "description": "Like Ped::SetHealth or SpawnVehicle" },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
                     "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" },
-                    "evidence": { "type": "string", "enum": ["ai_proposed", "live_traced"], "description": "live_traced only when a trace query showed it runs when, and only when, the named action happens" }
+                    "evidence": { "type": "string", "enum": ["ai_proposed", "live_traced"], "description": "live_traced only when a trace query showed it runs when, and only when, the named action happens" },
+                    "signature": sig
                 },
                 "required": ["rva", "name", "confidence"]
             }
+        },
+        {
+            "name": "set_signature",
+            "description": "Record the parameter and return types of a function that already has a name (registry names have none). Typed bindings use them. Saved immediately.",
+            "inputSchema": { "type": "object", "properties": { "rva": rva, "signature": sig }, "required": ["rva", "signature"] }
         }
     ]);
     let check = json!({
@@ -611,6 +646,17 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{key} (string) is required"))
+}
+
+/// The optional `signature` argument, checked and written in canonical form.
+fn signature_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("signature") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => FnSig::parse(s)
+            .map(|sig| Some(sig.to_string()))
+            .map_err(|e| format!("signature: {e}")),
+        Some(other) => Err(format!("signature must be a string, not {other}")),
+    }
 }
 
 fn rva_arg(args: &Value) -> Result<Rva, String> {

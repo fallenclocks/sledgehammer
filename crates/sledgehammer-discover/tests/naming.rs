@@ -46,6 +46,7 @@ fn call_graph_rules_and_context() {
         evidence: Evidence::AiProposed,
         confidence: 0.7,
         notes: vec![],
+        signature: None,
     };
     assert_eq!(book.offer(ai(f(3), "Guess")), Offer::Kept);
     assert_eq!(book.offer(ai(f(8), "SpawnPed")), Offer::Added);

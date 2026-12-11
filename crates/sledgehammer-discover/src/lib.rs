@@ -6,6 +6,8 @@
 //!   first stage of the discovery pipeline.
 //! * [`callgraph`] and [`naming`] give every function context (callers, callees,
 //!   globals) and a name graded by its evidence: rules first, then AI, then the game.
+//! * [`bindings`] turns graded names into an [`AnchorTable`] with checked signatures
+//!   and generates typed Rust bindings for a framework: the last pipeline stage.
 //! * [`discover`] finds candidate functions in a game EXE (strings and the code that
 //!   references them, vtable slots, field reads) and proposes signatures that resolve
 //!   back to them. [`discover::self_check`] proves the pipeline on a game before anyone
@@ -30,6 +32,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
 pub mod discover;

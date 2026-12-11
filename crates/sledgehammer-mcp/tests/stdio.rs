@@ -48,7 +48,7 @@ fn ai_names_a_function_through_the_tools() {
     );
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
     let ok = call(
         &mut rpc,
         "check_play_script",
@@ -109,12 +109,38 @@ fn ai_names_a_function_through_the_tools() {
     let found = call(&mut rpc, "search_names", json!({ "query": "spawnped" }));
     assert_eq!(found["items"][0]["evidence"], "ai_proposed");
 
+    // Types for a registry-named function, written back in canonical form.
+    let typed = call(
+        &mut rpc,
+        "set_signature",
+        json!({ "rva": f3, "signature": "fn(ptr,f32)->bool" }),
+    );
+    assert_eq!(
+        typed["current"]["signature"], "fn(ptr, f32) -> bool",
+        "{typed}"
+    );
+    let f9 = format!("{:#x}", fx.f[9]);
+    let unnamed = rpc(
+        "tools/call",
+        json!({ "name": "set_signature", "arguments": { "rva": f9, "signature": "fn()" } }),
+    );
+    assert_eq!(unnamed["result"]["isError"], true, "{unnamed}");
+    let bad_type = rpc(
+        "tools/call",
+        json!({ "name": "propose_name", "arguments": { "rva": f9, "name": "X", "confidence": 0.5, "signature": "fn(Vector3)" } }),
+    );
+    assert_eq!(bad_type["result"]["isError"], true, "{bad_type}");
+
     drop(stdin);
     assert!(child.wait().unwrap().success());
 
     // The proposal was saved, and survives a restart without being overwritten by rules.
     let saved: Value = serde_json::from_slice(&std::fs::read(&names).unwrap()).unwrap();
     assert_eq!(saved["names"][fx.f[8].to_string()]["name"], "SpawnPed");
+    assert_eq!(
+        saved["names"][fx.f[3].to_string()]["signature"],
+        "fn(ptr, f32) -> bool"
+    );
     let session = sledgehammer_mcp::Session::open(&fx.file, Some(names)).unwrap();
     assert_eq!(
         session
