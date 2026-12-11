@@ -6,6 +6,7 @@ members = [
     "crates/sledgehammer-gate",
     "crates/sledgehammer-hook",
     "crates/sledgehammer-io",
+    "crates/sledgehammer-mcp",
     "crates/sledgehammer-proxy",
     "crates/sledgehammer-proxy-dll",
     "crates/sledgehammer-rt",

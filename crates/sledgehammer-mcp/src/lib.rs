@@ -1,0 +1,367 @@
+//! An MCP tool server over one game image: the AI handoff of the discovery pipeline.
+//!
+//! Rules name what the image states outright (see
+//! [`sledgehammer_discover::naming::rule_names`]). Everything else goes to an AI model,
+//! which connects to this server over stdio and works through it:
+//!
+//! 1. `overview` says how much is named and how.
+//! 2. `next_unnamed` lists unnamed functions whose context says the most.
+//! 3. `function_context` shows one function's strings, registry names, vtable slots,
+//!    callers, callees and shared globals, with the names already known.
+//! 4. `propose_name` records a name as [`Evidence::AiProposed`]. A proposal never
+//!    replaces a name with better evidence; the verify stage later upgrades names it
+//!    confirms in the running game.
+//!
+//! `search_strings` and `search_names` help it find its way. Every answer is compact
+//! JSON meant for a model, not a person.
+//!
+//! The server reads files and runs no game code. Its answers hold the game's strings and
+//! names: run it on the developer's own machine, with a model the developer chose.
+
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+use sledgehammer_discover::callgraph::CallGraph;
+use sledgehammer_discover::catalog::{harvest, Catalog};
+use sledgehammer_discover::naming::{
+    rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
+};
+use sledgehammer_scan::{PeImage, Rva};
+
+/// MCP protocol version this server implements when the client asks for none it knows.
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Default and largest page sizes for list tools.
+const DEFAULT_LIMIT: usize = 20;
+const MAX_LIMIT: usize = 200;
+
+/// One loaded image and its discovery state.
+pub struct Session {
+    catalog: Catalog,
+    graph: CallGraph,
+    index: ContextIndex,
+    book: NameBook,
+    names_path: Option<PathBuf>,
+}
+
+impl Session {
+    /// Harvests `exe_bytes`, applies the rules and merges any saved name book.
+    ///
+    /// # Errors
+    /// The bytes are not a PE32+ image, or the name book does not parse.
+    pub fn open(exe_bytes: &[u8], names_path: Option<PathBuf>) -> Result<Self, String> {
+        let image = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
+        let catalog = harvest(&image);
+        let graph = CallGraph::build(&image);
+        let index = ContextIndex::new(&catalog);
+        let mut book = match names_path.as_deref().filter(|p| p.exists()) {
+            Some(p) => {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?
+            }
+            None => NameBook::default(),
+        };
+        for record in rule_names(&catalog).names.into_values() {
+            book.offer(record);
+        }
+        Ok(Self {
+            catalog,
+            graph,
+            index,
+            book,
+            names_path,
+        })
+    }
+
+    /// The current name book.
+    #[must_use]
+    pub const fn names(&self) -> &NameBook {
+        &self.book
+    }
+
+    /// Handles one JSON-RPC message. Returns the response, or `None` for notifications.
+    pub fn handle(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let id = id?;
+        let result = match method {
+            "initialize" => Ok(initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_list() })),
+            "tools/call" => Ok(self.call(&params)),
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+            }
+        })
+    }
+
+    fn call(&mut self, params: &Value) -> Value {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let out = match name {
+            "overview" => Ok(self.overview()),
+            "next_unnamed" => Ok(self.next_unnamed(&args)),
+            "function_context" => self.function_context(&args),
+            "search_strings" => self.search_strings(&args),
+            "search_names" => self.search_names(&args),
+            "propose_name" => self.propose_name(&args),
+            other => Err(format!("unknown tool '{other}'")),
+        };
+        match out {
+            Ok(v) => json!({
+                "content": [{ "type": "text", "text": v.to_string() }],
+                "structuredContent": v,
+            }),
+            Err(e) => json!({
+                "content": [{ "type": "text", "text": e }],
+                "isError": true,
+            }),
+        }
+    }
+
+    fn overview(&self) -> Value {
+        let counts = self.catalog.counts();
+        let by_evidence: serde_json::Map<String, Value> = self
+            .book
+            .counts()
+            .into_iter()
+            .map(|(e, n)| (evidence_name(e), json!(n)))
+            .collect();
+        json!({
+            "functions_in_call_graph": self.graph.functions().len(),
+            "call_edges": self.graph.call_edges(),
+            "named": self.book.names.len(),
+            "named_by_evidence": by_evidence,
+            "catalog": counts,
+            "workflow": "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced",
+        })
+    }
+
+    fn next_unnamed(&self, args: &Value) -> Value {
+        let (limit, offset) = page(args);
+        let ranked = unnamed_by_richness(&self.index, &self.graph, &self.book);
+        let total = ranked.len();
+        let items: Vec<Value> = ranked
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(rva, score)| {
+                let ctx = self.index.context(rva, &self.graph, &self.book);
+                let hint: Vec<&str> = ctx
+                    .strings
+                    .iter()
+                    .map(String::as_str)
+                    .chain(ctx.callers.iter().filter_map(|n| n.name.as_deref()))
+                    .chain(ctx.callees.iter().filter_map(|n| n.name.as_deref()))
+                    .take(4)
+                    .collect();
+                json!({ "rva": hex(rva), "score": score, "hint": hint })
+            })
+            .collect();
+        json!({ "total": total, "offset": offset, "items": items })
+    }
+
+    fn function_context(&self, args: &Value) -> Result<Value, String> {
+        let rva = rva_arg(args)?;
+        let ctx = self.index.context(rva, &self.graph, &self.book);
+        serde_json::to_value(ctx).map_err(|e| e.to_string())
+    }
+
+    fn search_strings(&self, args: &Value) -> Result<Value, String> {
+        let query = str_arg(args, "query")?.to_ascii_lowercase();
+        let (limit, _) = page(args);
+        let items: Vec<Value> = self
+            .catalog
+            .strings
+            .iter()
+            .filter(|s| s.text.to_ascii_lowercase().contains(&query))
+            .take(limit)
+            .map(|s| {
+                let functions: Vec<Value> = s
+                    .uses
+                    .iter()
+                    .filter_map(|u| u.function)
+                    .map(|f| json!({ "rva": hex(f), "name": self.book.get(f).map(|n| &n.name) }))
+                    .collect();
+                json!({ "text": s.text, "functions": functions })
+            })
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
+    fn search_names(&self, args: &Value) -> Result<Value, String> {
+        let query = str_arg(args, "query")?.to_ascii_lowercase();
+        let (limit, _) = page(args);
+        let items: Vec<Value> = self
+            .book
+            .names
+            .values()
+            .filter(|n| n.name.to_ascii_lowercase().contains(&query))
+            .take(limit)
+            .map(|n| json!({ "rva": hex(n.rva), "name": n.name, "evidence": evidence_name(n.evidence) }))
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
+    fn propose_name(&mut self, args: &Value) -> Result<Value, String> {
+        let rva = rva_arg(args)?;
+        let name = str_arg(args, "name")?.trim().to_owned();
+        if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
+            return Err("name must be 1 to 200 printable characters".into());
+        }
+        let confidence = args
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .ok_or("confidence (0.0 to 1.0) is required")?;
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err("confidence must be between 0.0 and 1.0".into());
+        }
+        if self.graph.callers(rva).is_empty()
+            && self.graph.callees(rva).is_empty()
+            && self.book.get(rva).is_none()
+        {
+            return Err(format!("{} is not a known function", hex(rva)));
+        }
+        let mut notes = Vec::new();
+        if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
+            notes.push(r.chars().take(500).collect());
+        }
+        let outcome = self.book.offer(NameRecord {
+            rva,
+            name,
+            evidence: Evidence::AiProposed,
+            #[allow(clippy::cast_possible_truncation)]
+            confidence: confidence as f32,
+            notes,
+        });
+        self.save()?;
+        let current = self
+            .book
+            .get(rva)
+            .map(|n| json!({ "name": n.name, "evidence": evidence_name(n.evidence) }));
+        Ok(json!({ "outcome": outcome, "current": current }))
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(path) = &self.names_path else {
+            return Ok(());
+        };
+        let text = serde_json::to_string(&self.book).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params.get("protocolVersion").and_then(Value::as_str);
+    let version = match asked {
+        Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
+        _ => PROTOCOL_VERSION,
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals.",
+    })
+}
+
+fn tool_list() -> Value {
+    let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
+    let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
+    json!([
+        {
+            "name": "overview",
+            "description": "Counts: functions, call edges, names by evidence grade, catalog totals.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "next_unnamed",
+            "description": "Unnamed functions with the most informative context first, each with a short hint (strings and named neighbours).",
+            "inputSchema": { "type": "object", "properties": { "limit": limit, "offset": { "type": "integer", "minimum": 0 } } }
+        },
+        {
+            "name": "function_context",
+            "description": "One function: its name, strings, registry names, vtable slots, callers, callees (named first) and the globals it shares with named functions.",
+            "inputSchema": { "type": "object", "properties": { "rva": rva }, "required": ["rva"] }
+        },
+        {
+            "name": "search_strings",
+            "description": "Code-referenced strings containing the query (case-insensitive), with the functions that use them.",
+            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": limit }, "required": ["query"] }
+        },
+        {
+            "name": "search_names",
+            "description": "Named functions whose name contains the query (case-insensitive).",
+            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": limit }, "required": ["query"] }
+        },
+        {
+            "name": "propose_name",
+            "description": "Record a name for a function as an AI proposal. Kept only if the function has no name with better evidence. Saved immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rva": rva,
+                    "name": { "type": "string", "description": "Like Ped::SetHealth or SpawnVehicle" },
+                    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" }
+                },
+                "required": ["rva", "name", "confidence"]
+            }
+        }
+    ])
+}
+
+fn evidence_name(e: Evidence) -> String {
+    serde_json::to_value(e)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn hex(rva: Rva) -> String {
+    format!("{:#x}", rva.0)
+}
+
+fn page(args: &Value) -> (usize, usize) {
+    let get = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_u64)
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+    };
+    (
+        get("limit").unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+        get("offset").unwrap_or(0),
+    )
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{key} (string) is required"))
+}
+
+fn rva_arg(args: &Value) -> Result<Rva, String> {
+    let v = args.get("rva").ok_or("rva is required")?;
+    let parsed = match v {
+        Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+        Value::String(s) => {
+            let s = s.trim();
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .map_or_else(|| s.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
+        }
+        _ => None,
+    };
+    parsed.map(Rva).ok_or_else(|| format!("bad rva {v}"))
+}

@@ -4,6 +4,8 @@
 //! * [`catalog`] harvests everything an image reveals without a hand-written list:
 //!   RTTI classes, code-referenced strings and name/function registries. It is the
 //!   first stage of the discovery pipeline.
+//! * [`callgraph`] and [`naming`] give every function context (callers, callees,
+//!   globals) and a name graded by its evidence: rules first, then AI, then the game.
 //! * [`discover`] finds candidate functions in a game EXE (strings and the code that
 //!   references them, vtable slots, field reads) and proposes signatures that resolve
 //!   back to them. [`discover::self_check`] proves the pipeline on a game before anyone
@@ -28,8 +30,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod callgraph;
 pub mod catalog;
 pub mod discover;
+pub mod naming;
 pub mod patch;
 pub mod regen;
 pub mod repair;

@@ -1,0 +1,29 @@
+[package]
+name = "sledgehammer-mcp"
+description = "Developer-only MCP tool server: lets an AI model explore a game image's catalog, call graph and names, and propose names graded by evidence."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "developer"
+
+[[bin]]
+name = "sledgehammer-mcp"
+path = "src/main.rs"
+
+[dependencies]
+sledgehammer-discover = { path = "../sledgehammer-discover" }
+sledgehammer-scan = { path = "../sledgehammer-scan" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true
