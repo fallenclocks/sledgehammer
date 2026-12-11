@@ -182,11 +182,17 @@ Resolving IDs to addresses is the framework's job. Sledgehammer only ever receiv
 
 ### 5.7 `sledgehammer-rt`
 
-- **Build identity:** SHA-256 of the game EXE, used by the gate, logs and self-test results.
-- **Import scan:** reads the EXE's import table, for the gate and for diagnosing proxy conflicts.
-- **Staged boot,** for frameworks that link it:
-    - Stage 0 at bootstrap: gate, logging, crashwatch.
-    - Stage 1 at the first `Present`: gate re-check, then the framework's own init (for fable-ext: co-saves, native plugins, Lua, `on_init`, `on_world_pre_init`).
+Status: **in progress** (build identity, import scan and the stage machine are done; the `Present` hook from `sledgehammer-io` is wired in next).
+
+- **Build identity:** SHA-256, PE file version and Steam build of the game EXE, cached between launches in a folder the framework chooses. Used by logs, self-test results and a framework's address table.
+- **Import scan:** reads the EXE's import table, for diagnosing proxy conflicts.
+- **Executable filter:** crash reporters, anti-cheat installers and other helper processes that load the proxy never get the runtime. A framework can also name the only executables it boots in.
+- **Staged boot,** for frameworks that link it. A framework implements the `Framework` trait and keeps one `StagedBoot` for the process:
+    - Stage 0 at bootstrap, from the core DLL's bootstrap export: executable filter, gate, build identity, then the framework's own Stage 0 (logging, crashwatch, hooks).
+    - Stage 1 at the first `Present`, on the render thread: gate re-check, then the framework's own init (for fable-ext: co-saves, native plugins, Lua, `on_init`, `on_world_pre_init`). A fallback timer runs Stage 1 if no `Present` arrives (30 seconds by default).
+    - Every later `Present` ticks the framework. A `Present` never waits on the boot's lock; it skips the frame instead.
+    - The gate never loosens within a process. A stricter re-check (at Stage 1, or when the framework reports an online session) disarms the framework, and a panic in a framework callback stops the runtime. Both stay in force until the game restarts.
+    - The boot reports events and errors as values (`BootEvent`, `BootError`, `ShStatus`), never as player-facing codes.
 
 ## 6. Developer tooling
 

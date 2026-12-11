@@ -1,0 +1,26 @@
+[package]
+name = "sledgehammer-rt"
+description = "Build identity, PE import scan and staged boot (Stage 0 at bootstrap, Stage 1 at the first Present) for frameworks that link Sledgehammer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[dependencies]
+sledgehammer-abi = { path = "../sledgehammer-abi" }
+sledgehammer-gate = { path = "../sledgehammer-gate" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Same major as fable-ext, so the two unify when fable-ext links Sledgehammer.
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -18,6 +18,10 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-gate/src/probe.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |
 | `crates/sledgehammer-hook/src/lib.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 | `crates/sledgehammer-hook/src/minhook_backend.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
+| `crates/sledgehammer-rt/src/boot.rs` | `crates/fablex-stage/src/runtime.rs` | `fb986d3` |
+| `crates/sledgehammer-rt/src/build_id.rs` | `crates/forzatech-bridge/src/build_id.rs` | `fb986d3` |
+| `crates/sledgehammer-rt/src/exe_filter.rs` | `crates/fablex-stage/src/boot.rs` | `fb986d3` |
+| `crates/sledgehammer-rt/src/pe_imports.rs` | `crates/forzatech-bridge/src/pe_imports.rs` | `fb986d3` |
 | `crates/sledgehammer-io/src/files/guard.rs` | `crates/forzatech-bridge/src/vfs.rs` | `fb986d3` |
 | `crates/sledgehammer-io/src/files/suffix.rs` | `crates/forzatech-bridge/src/vfs.rs` | `fb986d3` |
 | `crates/sledgehammer-io/src/files/hooks.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
