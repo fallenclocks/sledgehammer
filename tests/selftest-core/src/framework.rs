@@ -1,0 +1,388 @@
+//! The test framework: what the core does at each boot stage (Windows only).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sledgehammer_hook::{HookBackend, MinHookBackend};
+use sledgehammer_io::files::{self, FileHookOptions, HookState};
+use sledgehammer_io::frame;
+use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
+use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
+use sledgehammer_seh::crashwatch::{self, Session};
+
+use crate::checks::{self, *};
+use crate::plan::{Plan, Scenario};
+use crate::policy::{SelftestRedirects, ORIGINAL_FILE, REDIRECTED_TEXT, REDIRECT_DIR};
+use crate::results::{ResultsLog, Status};
+
+/// How long the crash watcher may take to start before `crashwatch.watcher` fails.
+const WATCHER_GRACE: Duration = Duration::from_secs(20);
+
+/// Swapchains the game created after the hooks went in.
+static CREATED: AtomicU64 = AtomicU64::new(0);
+/// `Present` events since the hooks went in.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+fn on_swapchain_event(e: &SwapchainEvent) {
+    match e {
+        SwapchainEvent::Created { .. } => {
+            CREATED.fetch_add(1, Ordering::AcqRel);
+        }
+        SwapchainEvent::Present { .. } => {
+            PRESENTS.fetch_add(1, Ordering::AcqRel);
+        }
+        _ => {}
+    }
+}
+
+/// The core's state, owned by the staged boot.
+pub(crate) struct TestCore {
+    root: PathBuf,
+    plan: Plan,
+    plan_error: Option<String>,
+    /// Opened on the first line, so an executable the filter refuses writes nothing.
+    log: Option<ResultsLog>,
+    boot_path: Option<String>,
+    session: Option<Session>,
+    policy: Arc<SelftestRedirects>,
+    /// Hooked from the `creation` detour or the `probe` swapchain.
+    present_path: &'static str,
+    /// Until the watcher's handshake is in or this passes, `crashwatch.watcher` waits.
+    watcher_deadline: Option<Instant>,
+    ticks: u64,
+    done: bool,
+}
+
+impl TestCore {
+    pub(crate) fn new(root: PathBuf, plan: Plan, plan_error: Option<String>) -> Self {
+        let policy = Arc::new(SelftestRedirects::new(&root));
+        Self {
+            root,
+            plan,
+            plan_error,
+            log: None,
+            boot_path: None,
+            session: None,
+            policy,
+            present_path: "probe",
+            watcher_deadline: None,
+            ticks: 0,
+            done: false,
+        }
+    }
+
+    /// The results log, writing the launch's first lines on first use.
+    fn log(&mut self) -> &mut ResultsLog {
+        if self.log.is_none() {
+            let mut log = ResultsLog::open(&self.root, &self.plan.nonce);
+            log.run_start(self.plan.scenario.id(), checks::cases(self.plan.scenario));
+            match &self.plan_error {
+                None => log.case(PLAN_READ, Status::Pass, self.plan.scenario.id(), 0),
+                Some(e) => log.case(PLAN_READ, Status::Fail, e, 0),
+            }
+            let boot_path = std::env::var("SLEDGEHAMMER_PROXY_BOOT")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let (status, detail) = checks::boot_path(self.plan.scenario, boot_path.as_deref());
+            log.case(BOOT_PROXY, status, &detail, 0);
+            self.boot_path = boot_path;
+            self.log = Some(log);
+        }
+        self.log.as_mut().expect("opened above")
+    }
+
+    fn case(&mut self, id: &str, status: Status, detail: &str) {
+        let frame = self.ticks;
+        self.log().case(id, status, detail, frame);
+    }
+
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let frame = self.ticks;
+        self.log().done(frame);
+    }
+
+    /// Called by the bootstrap export after Stage 0 refused.
+    pub(crate) fn after_refusal(&mut self, err: &BootError) {
+        match err {
+            BootError::NotThisExe(_) => return,
+            BootError::GateRefused(_) if self.plan.scenario == Scenario::GateRefusal => {
+                let points = swapchain::hooked_points();
+                let file_hook = files::status().create_file_w;
+                let ok = points.is_empty() && file_hook == HookState::Off;
+                let detail =
+                    format!("swapchain hooks: {points:?}; CreateFileW hook: {file_hook:?}");
+                self.case(GATE_NOTHING_HOOKED, Status::from_ok(ok), &detail);
+            }
+            // The gate's event already wrote the failed case.
+            BootError::GateRefused(_) => {}
+            // `stage0` already wrote why it refused to boot.
+            BootError::Framework(_) if self.plan.scenario == Scenario::GateRefusal => {}
+            other => {
+                let detail = format!("Stage 0 failed: {other}");
+                self.case("boot.stage0", Status::Fail, &detail);
+            }
+        }
+        self.finish();
+    }
+
+    fn stage0_hooks(&mut self) {
+        // Crashwatch first, so a fault in the hooks below is already captured.
+        let mut cw = crashwatch::Config::new(self.root.join("_runtime/crashes"));
+        cw.search_dirs = vec![self.root.join("_bin")];
+        match Session::start(&cw) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.watcher_deadline = Some(Instant::now() + WATCHER_GRACE);
+                self.case(CRASHWATCH_START, Status::Pass, "session started");
+            }
+            Err(e) => {
+                self.case(CRASHWATCH_START, Status::Fail, &e.to_string());
+                self.case(CRASHWATCH_WATCHER, Status::Fail, "no crashwatch session");
+            }
+        }
+
+        if let Err(e) = SelftestRedirects::write_fixtures(&self.root) {
+            let detail = format!("cannot write the redirect fixtures: {e}");
+            self.case(FILES_REDIRECT, Status::Fail, &detail);
+        }
+
+        let backend: Arc<dyn HookBackend> = Arc::new(MinHookBackend);
+        swapchain::swapchain_events().register(0, Arc::new(on_swapchain_event));
+        match swapchain::install(backend.clone(), &SwapchainHookConfig::default()) {
+            Ok(report) => {
+                let hooked: Vec<&str> = report.hooked.iter().map(|p| p.name()).collect();
+                if report.failed.is_empty() {
+                    self.case(HOOKS_SWAPCHAIN, Status::Pass, &hooked.join(", "));
+                } else {
+                    let failed: Vec<String> = report
+                        .failed
+                        .iter()
+                        .map(|(p, e)| format!("{p}: {e}"))
+                        .collect();
+                    self.case(HOOKS_SWAPCHAIN, Status::Fail, &failed.join("; "));
+                }
+            }
+            Err(e) => self.case(HOOKS_SWAPCHAIN, Status::Fail, &e.to_string()),
+        }
+
+        let policy: Arc<dyn files::RedirectPolicy> = self.policy.clone();
+        match files::install(backend, policy, FileHookOptions::default()) {
+            Ok(status) => {
+                let ok = status.create_file_w == HookState::Installed;
+                let detail = format!(
+                    "CreateFileW {:?}, DirectStorage {:?}",
+                    status.create_file_w, status.direct_storage
+                );
+                self.case(HOOKS_FILES, Status::from_ok(ok), &detail);
+            }
+            Err(e) => self.case(HOOKS_FILES, Status::Fail, &e.to_string()),
+        }
+        frame::frame_hooks().register(
+            10,
+            Arc::new(|_| {
+                files::poll_late_directstorage();
+            }),
+        );
+    }
+
+    fn stage1_checks(&mut self, trigger: Stage1Trigger) {
+        self.present_path = if CREATED.load(Ordering::Acquire) > 0 {
+            "creation"
+        } else {
+            "probe"
+        };
+        let (status, detail) = checks::stage1_trigger(trigger);
+        let detail = format!("{detail}; Present hooked from the {}", self.present_path);
+        self.case(BOOT_STAGE1, status, &detail);
+
+        self.poll_watcher();
+
+        if self.plan.scenario == Scenario::Crash {
+            return;
+        }
+
+        let path = self.root.join(REDIRECT_DIR).join(ORIGINAL_FILE);
+        let (status, detail) = match std::fs::read_to_string(&path) {
+            Ok(text) if text == REDIRECTED_TEXT => (
+                Status::Pass,
+                "original.txt read back as redirected.txt".to_string(),
+            ),
+            Ok(text) => (
+                Status::Fail,
+                format!(
+                    "original.txt was not redirected (read {} bytes)",
+                    text.len()
+                ),
+            ),
+            Err(e) => (Status::Fail, format!("cannot read original.txt: {e}")),
+        };
+        self.case(FILES_REDIRECT, status, &detail);
+
+        let value = sledgehammer_seh::guarded(c"sledgehammer_selftest", c"guarded_call", -1, || 7);
+        // Keep the deliberate panic's message out of the game's stderr.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught =
+            sledgehammer_seh::guarded(c"sledgehammer_selftest", c"guarded_panic", -2, || {
+                std::panic::panic_any("deliberate panic inside a guarded call")
+            });
+        std::panic::set_hook(hook);
+        let ok = value == 7 && caught == -2;
+        let detail = format!("returned {value} (want 7); panic returned {caught} (want -2)");
+        self.case(SEH_GUARDED_CALL, Status::from_ok(ok), &detail);
+    }
+
+    /// Settles `crashwatch.watcher` once the watcher's handshake is in, or fails it when
+    /// the grace runs out. Returns `true` once settled.
+    fn poll_watcher(&mut self) -> bool {
+        let Some(deadline) = self.watcher_deadline else {
+            return true;
+        };
+        let alive = self.session.as_ref().is_some_and(Session::watcher_alive);
+        if alive {
+            self.case(
+                CRASHWATCH_WATCHER,
+                Status::Pass,
+                "sledgehammer-crashwatch.exe is running",
+            );
+        } else if Instant::now() >= deadline {
+            let detail = format!(
+                "the watcher did not start within {} s: no crash dump will be written",
+                WATCHER_GRACE.as_secs()
+            );
+            self.case(CRASHWATCH_WATCHER, Status::Fail, &detail);
+        } else {
+            return false;
+        }
+        self.watcher_deadline = None;
+        true
+    }
+
+    fn finish_live(&mut self) {
+        let (status, detail) = checks::present_frames(
+            self.ticks,
+            PRESENTS.load(Ordering::Acquire),
+            self.present_path,
+        );
+        self.case(PRESENT_FRAMES, status, &detail);
+        let (status, detail) =
+            checks::game_opens(self.policy.game_opens(), self.plan.expect_game_opens);
+        self.case(FILES_GAME_OPENS, status, &detail);
+        self.finish();
+    }
+}
+
+impl Framework for TestCore {
+    fn stage0(&mut self, cx: &Stage0Context<'_>) -> Result<(), String> {
+        let warnings = cx.verdict.warnings().count();
+        let detail = if warnings == 0 {
+            "armed".to_string()
+        } else {
+            format!("armed with {warnings} warning(s): {}", cx.verdict)
+        };
+        if self.plan.scenario == Scenario::GateRefusal {
+            self.case(
+                GATE_STAGE0,
+                Status::Fail,
+                &format!("{detail}, but the plan expects a refusal"),
+            );
+            // Undo nothing: no hooks were installed. Refuse so the boot stays passive.
+            return Err("gate-refusal scenario: the gate armed".into());
+        }
+        self.case(GATE_STAGE0, Status::Pass, &detail);
+
+        let info = &cx.identity.info;
+        let (status, detail) = match &info.exe_sha256 {
+            Some(sha) => (
+                Status::Pass,
+                format!(
+                    "sha256 {}…, version '{}', steam app {} build {}{}",
+                    sha.get(..16).unwrap_or(sha),
+                    info.exe_version,
+                    info.steam_app_id,
+                    info.steam_build_id,
+                    if cx.identity.hash_from_cache {
+                        ", cached"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+            None => (Status::Fail, "the game EXE could not be hashed".to_string()),
+        };
+        self.case(BUILD_IDENTITY, status, &detail);
+
+        self.stage0_hooks();
+        Ok(())
+    }
+
+    fn stage1(&mut self, trigger: Stage1Trigger) {
+        self.stage1_checks(trigger);
+    }
+
+    fn tick(&mut self, _dt_seconds: f32) {
+        self.ticks += 1;
+        if let Some(session) = &self.session {
+            session.reassert_filter();
+        }
+        let ticks = self.ticks;
+        if ticks % self.plan.heartbeat_frames == 0 {
+            self.log().heartbeat(ticks);
+        }
+        // The fault and the end of the run wait for the watcher check to settle.
+        if !self.poll_watcher() {
+            return;
+        }
+        match self.plan.scenario {
+            Scenario::Crash if ticks >= self.plan.fault_after_frames => {
+                self.case(CRASH_GUARDED_FAULT, Status::Started, "faulting on purpose");
+                crate::fault::deliberate_fault();
+            }
+            Scenario::Full | Scenario::LateBoot if ticks >= self.plan.live_frames && !self.done => {
+                self.finish_live();
+            }
+            _ => {}
+        }
+    }
+
+    fn disarm(&mut self, verdict: &sledgehammer_gate::Verdict) {
+        let detail = format!("a gate re-check disarmed the runtime: {verdict}");
+        self.case("gate.recheck", Status::Fail, &detail);
+        self.finish();
+    }
+
+    fn shutdown(&mut self) {
+        let ticks = self.ticks;
+        if self.log.is_some() {
+            self.log().shutdown(ticks);
+        }
+    }
+
+    fn event(&mut self, event: &BootEvent<'_>) {
+        match event {
+            BootEvent::GateRefused { check, verdict } => {
+                let (status, detail) = match (check, &self.plan.simulate_anti_cheat_module) {
+                    (GateCheck::Stage0, Some(module)) => checks::gate_refusal(verdict, module),
+                    _ => (Status::Fail, format!("the gate refused: {verdict}")),
+                };
+                let id = if *check == GateCheck::Stage0 {
+                    GATE_STAGE0
+                } else {
+                    "gate.recheck"
+                };
+                self.case(id, status, &detail);
+            }
+            BootEvent::FrameworkPanicked { callback } => {
+                let detail = format!("the {callback} callback panicked");
+                self.case("runtime.panic", Status::Fail, &detail);
+            }
+            _ => {}
+        }
+    }
+}

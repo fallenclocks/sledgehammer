@@ -1,0 +1,179 @@
+<#
+.SYNOPSIS
+  Sledgehammer standalone self-test: puts Sledgehammer's proxy and test core into a
+  game, launches it once per scenario, reads what the core reports, closes the game and
+  removes everything it installed.
+
+.DESCRIPTION
+  Double-click Run-SelfTest.cmd (Cyberpunk 2077), Run-SelfTest-RDR2.cmd or
+  Run-SelfTest-FH6.cmd instead of running this directly. See README.txt.
+
+  For each scenario the script:
+    1. checks the PC is safe to test on (Steam offline, no other mods hooking the game,
+       and for Forza Horizon 6 a firewall rule that blocks the game),
+    2. installs version.dll and a scratch Sledgehammer folder next to the game EXE,
+       with a plan for this launch,
+    3. launches the game and watches the core's results file and its heartbeat,
+    4. closes the game when the core says it is done (WM_CLOSE, then kills only the
+       process it launched),
+    5. removes everything it installed.
+  Then it writes local\selftest\<run>\results.jsonl (one line per check) and
+  summary.txt (safe to paste: IDs, statuses and short reasons only).
+
+  Scenarios:
+    full          boot through the proxy's early path: gate, build identity,
+                  crashwatch, Present hook, file hook and redirect, guarded calls
+    late-boot     the same, booted from the proxy's fallback thread
+    crash         a guarded call faults on purpose; the crash report must name it
+    gate-refusal  kernel32.dll is added to the gate's anti-cheat list: the gate must
+                  refuse at Stage 0 and nothing may be hooked
+
+  Nothing from the game is uploaded anywhere. Crash reports and logs stay in the run
+  folder on this PC.
+
+.PARAMETER Game
+  Game profile: the name of a file in the games folder next to this script
+  (cyberpunk, rdr2, fh6, or dummy for CI).
+
+.PARAMETER GameDir
+  Game install folder. Found from Steam when omitted (required for the dummy profile).
+
+.PARAMETER ExeRel
+  Game EXE path inside GameDir, overriding the profile.
+
+.PARAMETER BinDir
+  Folder holding version.dll (or sledgehammer_proxy_dll.dll), sledgehammer_core.dll and
+  sledgehammer-crashwatch.exe. Default: the bin folder next to this script.
+
+.PARAMETER OutDir
+  Where run folders go. Default: local\selftest next to this script.
+#>
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[a-z0-9-]+$')]
+    [string]$Game = 'cyberpunk',
+    [string]$GameDir = '',
+    [string]$ExeRel = '',
+    [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal')]
+    [string[]]$Scenario = @('full', 'late-boot', 'crash', 'gate-refusal'),
+    [string]$BinDir = '',
+    [string]$OutDir = '',
+    [switch]$SkipOfflineCheck,
+    [switch]$AllowOtherMods
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'selftest-lib.ps1')
+
+if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot 'bin' }
+if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'local\selftest' }
+
+$prof = Import-GameProfile (Join-Path $PSScriptRoot 'games') $Game
+Write-Step "Sledgehammer self-test: $($prof.Name)"
+foreach ($t in @($prof.Todo)) { Write-Warn2 "profile TODO: $t" }
+
+$refusal = Get-ScenarioRefusal $prof $Scenario
+if ($refusal) { Stop-WithMessage $refusal }
+$bins = Find-BundleBinaries $BinDir
+
+# Find the game.
+$steamRoot = $null
+if ($prof.LaunchVia -eq 'steam') { $steamRoot = Get-SteamRoot }
+if (-not $GameDir) {
+    $GameDir = Find-SteamGame $steamRoot ([string]$prof.SteamAppId)
+    if (-not $GameDir) { Stop-WithMessage "Could not find $($prof.Name) in Steam. Run again with -GameDir `"<install folder>`"." }
+}
+if (-not (Test-Path -LiteralPath $GameDir)) { Stop-WithMessage "Game folder not found: $GameDir" }
+$GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+$rel = Resolve-GameExe $prof $GameDir $(if ($ExeRel) { $ExeRel } else { [string]$prof.ExeRel })
+Set-ProfileExe $prof $rel
+$exePath = Join-Path $GameDir $rel
+$exeDir = Split-Path $exePath
+Write-Ok "game EXE: $exePath"
+
+# Safety checks before anything is installed.
+Write-Step 'Checking the PC is safe to test on'
+if ($prof.LaunchVia -eq 'steam' -and -not $SkipOfflineCheck) {
+    $st = Test-SteamOffline $steamRoot
+    if ($st.Offline) { Write-Ok 'Steam is in offline mode' }
+    else { Write-Warn2 "Could not confirm Steam is offline ($($st.Detail)). Steam menu > Go Offline is recommended." }
+}
+$others = Find-OtherMods $prof $GameDir $exeDir
+if ($others.Count -gt 0) {
+    $list = ($others | ForEach-Object { "  - $_" }) -join "`n"
+    if ($AllowOtherMods) { Write-Warn2 "other mods are installed (results may be spoiled):`n$list" }
+    else { Stop-WithMessage "Other mods are installed in the game folder ($($prof.OtherModHint)):`n$list`nMove them out for the run, or pass -AllowOtherMods." }
+} else { Write-Ok 'no other mods found' }
+foreach ($c in (Test-SettingsChecks $prof)) {
+    switch ($c.Status) {
+        'ok' { Write-Ok "setting checked: $($c.File)" }
+        'wrong' { Stop-WithMessage $c.Message }
+        'missing' { Write-Warn2 "settings file not found, not checked: $($c.File)" }
+    }
+}
+if ($prof.RequireFirewallBlock) {
+    # No switch skips this: the firewall rule is the safety gate for this game.
+    $fwExes = @($exePath) + @(@($prof.FirewallBlockAlso) | Where-Object { $_ -and -not (Test-Todo $_) } | ForEach-Object { Join-Path $GameDir $_ })
+    $fw = Test-FirewallBlock $fwExes (Get-FirewallState)
+    if (-not $fw.Ok) {
+        Stop-WithMessage ("$($prof.Name) is tested offline only, and Windows Firewall does not block it yet:`n" +
+            (($fw.Problems | ForEach-Object { "  - $_" }) -join "`n") + "`n" + (Get-FirewallFixText $prof $fwExes))
+    }
+    Write-Ok "Windows Firewall blocks $($prof.Name) from the network"
+}
+$paths = Get-InstallPaths $exeDir
+Assert-CanInstall $paths $prof
+if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $prof.CrashReporterHint }
+
+# Run.
+$runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
+$runDir = Join-Path $OutDir $runId
+New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir }
+$rows = @()
+try {
+    foreach ($sc in $Scenario) {
+        Write-Step "Scenario: $sc"
+        $launch = Invoke-Launch $ctx $sc
+        $launchRows = Get-LaunchRows $launch
+        foreach ($r in $launchRows) {
+            switch ($r.status) {
+                'PASS' { Write-Ok "$($r.id): $($r.detail)" }
+                'FAIL' { Write-Bad "$($r.id): $($r.detail)" }
+                default { Write-Warn2 "$($r.id) [$($r.status)]: $($r.detail)" }
+            }
+        }
+        $rows += $launchRows
+    }
+} finally {
+    Uninstall-Scratch $paths
+}
+
+# Report.
+$verdict = Get-RunVerdict $rows
+$meta = [ordered]@{
+    type      = 'run'
+    run       = $runId
+    game      = $Game
+    verdict   = $verdict
+    scenarios = @($Scenario)
+    exe_sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    core_sha256 = (Get-FileHash -LiteralPath $bins.Core -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$out = @(($meta | ConvertTo-Json -Compress -Depth 4))
+foreach ($r in $rows) {
+    $out += ([ordered]@{ type = 'check'; game = $Game; scenario = $r.scenario; id = $r.id; status = $r.status; detail = $r.detail } | ConvertTo-Json -Compress)
+}
+Write-Utf8 (Join-Path $runDir 'results.jsonl') (($out -join "`n") + "`n")
+
+$fails = @($rows | Where-Object { $_.status -eq 'FAIL' })
+$summary = @("Sledgehammer self-test: $($prof.Name), $verdict", "run $runId, scenarios $($Scenario -join ', ')",
+    "$(@($rows | Where-Object { $_.status -eq 'PASS' }).Count) passed, $($fails.Count) failed, $(@($rows | Where-Object { $_.status -eq 'WARN' }).Count) warnings, $(@($rows | Where-Object { $_.status -eq 'SKIP' }).Count) skipped")
+foreach ($r in $rows | Where-Object { $_.status -ne 'PASS' }) { $summary += "  $($r.status) $($r.scenario) $($r.id): $($r.detail)" }
+Write-Utf8 (Join-Path $runDir 'summary.txt') (($summary -join "`r`n") + "`r`n")
+
+Write-Step "Done: $verdict"
+$summary | ForEach-Object { Write-Host "    $_" }
+Write-Host "    results: $(Join-Path $runDir 'results.jsonl')"
+if ($verdict -ne 'PASS') { exit 1 }
+exit 0

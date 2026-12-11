@@ -15,6 +15,8 @@
 //!
 //! In every mode, `--plugin <dll>` loads a plugin whose `on_present` runs each frame,
 //! and `--expect-module <name>` fails unless that module is loaded (for a proxy DLL).
+//! `--frame-ms <n>` waits that long after each frame, so a run lasts like a game's
+//! (the self-test's late-boot probe waits for a window that stays up for 5 seconds).
 //! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
 //! `--plugin-first` loads it before them, like a proxy loaded at startup.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
@@ -69,6 +71,7 @@ struct Args {
     plugin: Option<PathBuf>,
     plugin_first: bool,
     expect_module: Option<String>,
+    frame_ms: u64,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -77,6 +80,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut plugin = None;
     let mut plugin_first = false;
     let mut expect_module = None;
+    let mut frame_ms = 0u64;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let (key, inline) = match flag.split_once('=') {
@@ -102,6 +106,14 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--plugin" => plugin = Some(PathBuf::from(value()?)),
             "--plugin-first" => plugin_first = true,
             "--expect-module" => expect_module = Some(value()?),
+            "--frame-ms" => {
+                let v = value()?;
+                frame_ms = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n <= 1000)
+                    .ok_or_else(|| format!("--frame-ms needs 0 to 1000, got '{v}'"))?;
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -118,6 +130,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         plugin,
         plugin_first,
         expect_module,
+        frame_ms,
     })
 }
 
@@ -180,10 +193,14 @@ mod host {
     fn present(
         dx12: &mut WarpDx12Harness,
         frames: usize,
+        frame_ms: u64,
         plugin: Option<&Plugin>,
         check_each_frame: &[(&str, u64)],
     ) -> Result<(), String> {
         dx12.submit_both_queues_and_present(frames, &mut |frame| {
+            if frame_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(frame_ms));
+            }
             if let Some(p) = plugin {
                 p.on_present(frame)?;
             }
@@ -226,7 +243,7 @@ mod host {
 
         match args.mode {
             Mode::Present => {
-                present(&mut dx12, args.frames, plugin.as_ref(), &[])?;
+                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
             }
             Mode::HdrResize => {
                 let steps = [
@@ -249,19 +266,25 @@ mod host {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     ),
                 ];
-                present(&mut dx12, 2, plugin.as_ref(), &[])?;
+                present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 for (w, h, format, colorspace) in steps {
                     dx12.resize_format(w, h, format, colorspace)?;
                     println!("dummy-dx12-host: resized to {w}x{h} format {}", format.0);
-                    present(&mut dx12, 2, plugin.as_ref(), &[])?;
+                    present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 }
             }
             Mode::Hook => {
                 targets::check(HOOKED, "after plugin load")?;
-                present(&mut dx12, args.frames, plugin.as_ref(), HOOKED)?;
+                present(
+                    &mut dx12,
+                    args.frames,
+                    args.frame_ms,
+                    plugin.as_ref(),
+                    HOOKED,
+                )?;
             }
             Mode::SehCrash => {
-                present(&mut dx12, args.frames, plugin.as_ref(), &[])?;
+                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
                 return Err(format!(
                     "presented {} frames but the plugin never faulted",
                     dx12.frames_presented()
@@ -353,6 +376,19 @@ mod tests {
         let a = parse_args(argv("--mode present --plugin p.dll --plugin-first")).unwrap();
         assert!(a.plugin_first);
         assert!(!parse_args(argv("--mode present")).unwrap().plugin_first);
+    }
+
+    #[test]
+    fn frame_ms_is_bounded() {
+        assert_eq!(parse_args(argv("--mode present")).unwrap().frame_ms, 0);
+        assert_eq!(
+            parse_args(argv("--mode present --frame-ms 16"))
+                .unwrap()
+                .frame_ms,
+            16
+        );
+        assert!(parse_args(argv("--mode present --frame-ms 5000")).is_err());
+        assert!(parse_args(argv("--mode present --frame-ms x")).is_err());
     }
 
     #[test]

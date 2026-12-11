@@ -30,7 +30,12 @@ scripts/content-guard.sh
 python3 scripts/release-guard.py deps
 python3 scripts/release-guard.py provenance
 pwsh -File scripts/check-proxy-exports.ps1   # Windows, MSVC developer prompt
+pwsh -File scripts/selftest/tests/selftest-lib.tests.ps1
 ```
+
+## Self-test
+
+`scripts/selftest` runs Sledgehammer's test core inside a real game (Cyberpunk 2077, Red Dead Redemption 2, Forza Horizon 6 offline) and checks the gate, the `Present` and file hooks and crash capture there. CI runs the same harness against `dummy-dx12-host` and publishes the bundle as the `selftest-bundle` artifact. See [scripts/selftest/README.txt](scripts/selftest/README.txt).
 
 ## License
 

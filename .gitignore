@@ -19,6 +19,8 @@
 
 # Self-test results from real-game runs stay on the maintainer's machine
 /results/
+/scripts/selftest/local/
+/scripts/selftest/bin/
 
 # OS and editor artifacts
 .DS_Store
