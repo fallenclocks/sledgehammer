@@ -27,9 +27,12 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 ```
 cargo run -p sledgehammer-discover -- survey "C:\path\to\Game.exe"
 cargo run -p sledgehammer-discover -- drill old\Game.exe new\Game.exe
+cargo run -p sledgehammer-discover -- catalog "C:\path\to\Game.exe" --out game-catalog.json
 ```
 
-`survey` and `drill` print counts only, safe to paste into an issue. `find` and `rtti` print the game's own strings and class names, so keep their output on your PC.
+`catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
+
+`survey`, `drill` and `catalog`'s printed summary are counts only, safe to paste into an issue. `find`, `rtti` and the catalog file hold the game's own strings and class names, so keep them on your PC.
 
 ## Building
 
