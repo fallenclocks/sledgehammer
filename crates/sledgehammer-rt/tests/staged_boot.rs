@@ -124,6 +124,7 @@ impl Fixture {
         BootOptions {
             exe_path: Some(self.exe.clone()),
             stage1_fallback: None,
+            io_callbacks: false,
             gate_probe: Some(Box::new(
                 move |exe: &Path, profile: &GateProfile, online: OnlineState| GateInputs {
                     exe_path: exe.to_path_buf(),
@@ -451,4 +452,33 @@ fn stopped_errors_map_to_status_values() {
         ShStatus::SehFaultCaught
     );
     let _ = GateCheck::Stage0;
+}
+
+#[test]
+fn present_and_exit_arrive_through_sledgehammer_io() {
+    use sledgehammer_io::frame;
+    let _serial = frame::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new("Game.exe");
+    let mut opts = fx.options();
+    opts.io_callbacks = true;
+    let (b, log) = boot(opts);
+
+    // Nothing is registered before Stage 0.
+    frame::on_present();
+    assert!(log.calls().is_empty());
+
+    b.stage0().unwrap();
+    frame::on_present();
+    frame::on_present();
+    assert_eq!(b.stage(), BootStage::Running);
+    assert_eq!(b.stage1_trigger(), Some(Stage1Trigger::Present));
+    assert_eq!(b.ticks(), 2);
+
+    frame::on_process_exit();
+    assert_eq!(b.stage(), BootStage::NotBooted);
+    assert_eq!(log.count("shutdown"), 1);
+    // The frame callback is gone after the shutdown.
+    frame::on_present();
+    assert_eq!(b.ticks(), 2);
+    frame::set_exit_callback(None);
 }
