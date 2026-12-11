@@ -20,7 +20,7 @@
 //! `__try` (Cyberpunk 2077 does both), so a mod fault never reaches a top-level filter.
 //! The guard's filter runs during the first-pass search, while the faulting context is
 //! still intact, so [`FaultHooks::on_fault`] is where a crash dump must be taken when
-//! [`FaultRecord::is_fatal`] is `true`. Crashwatch does that once it lands.
+//! [`FaultRecord::is_fatal`] is `true`. [`crashwatch`] does that.
 //!
 //! # Attribution lifetime
 //!
@@ -47,6 +47,8 @@
 
 use std::ffi::{c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub mod crashwatch;
 
 /// A native callback taking one pointer, such as a plugin's `on_init(ctx)`.
 pub type Ptr1Fn = unsafe extern "C" fn(*mut c_void) -> i32;

@@ -145,7 +145,13 @@ The gate returns a reason enum, never an FX code, and the framework maps it to i
 - **Panics are caught** at every FFI boundary and reported as a status, never unwound into game code.
 - **A caught fault is not a recovery.** Game state may be half-changed. Callers treat `SehFaultCaught` as "stop using this code path", and never continue into a save after it.
 
-Crashwatch is a small out-of-process supervisor, spawned with `CREATE_NO_WINDOW`, that writes the dump and a report when the game dies. The framework supplies the executable name (so two frameworks' crashwatch binaries never collide) and an attribution callback that names the faulting mod.
+Crashwatch (`sledgehammer_seh::crashwatch`) is a small out-of-process supervisor, spawned with `CREATE_NO_WINDOW`, that writes the dump and a report when the game dies. A framework starts a `crashwatch::Session` at Stage 0; the session installs the crate's fault hooks and an unhandled-exception filter, and calls `reassert_filter` from the frame tick when the game installs its own filter later. The report, `crash_report_<unix ms>.zip`, holds `crash.dmp`, `attribution.json`, up to four named snapshots the framework keeps current (for example `load_order.json`) and the last 250 log lines. The framework supplies:
+
+- **The watcher's file name,** so two frameworks' watchers never collide. A framework's watcher is a three-line binary that calls `crashwatch::watcher::run`; `sledgehammer-crashwatch.exe` is Sledgehammer's own.
+- **An attributor,** called on the crash path to name the owner of a fault: it can refine a guarded call's owner, or pin an unhandled fault on the module that holds the faulting address.
+- **Status labels.** Crashwatch reports a `CrashStatus` (`guarded_fault`, `unhandled_fault`, `attribution_cleared`, `watcher_unavailable`); the framework maps each one to its own code, such as an FX code.
+
+A crash report from a real game holds part of the game's memory. It stays on the player's machine or goes privately to the mod's author, never into a public issue, pull request or CI run.
 
 ### 5.5 `sledgehammer-hook`
 
