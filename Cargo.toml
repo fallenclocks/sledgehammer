@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/sledgehammer-abi"]
+members = [
+    "crates/sledgehammer-abi",
+    "tests/dummy-dx12-host",
+    "tests/dummy-dx12-host/api",
+    "tests/dummy-dx12-host/faulty-plugin",
+    "tests/dummy-dx12-host/hook-plugin",
+]
 
 [workspace.package]
 version = "0.0.0"

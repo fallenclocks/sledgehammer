@@ -14,6 +14,8 @@ and gets one row here with the same source path and commit. The CI job "Release 
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `tests/dummy-dx12-host/src/dx12.rs` | `tests/dummy-dx12-host/src/main.rs` | `fb986d3` |
+| `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `fb986d3` |
 
 ## Vendored and linked libraries
 

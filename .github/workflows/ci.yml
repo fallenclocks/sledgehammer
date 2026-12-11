@@ -75,3 +75,49 @@ jobs:
           cargo build --release --locked $crates
       - name: Release binaries carry no probe or pipe-server strings
         run: python scripts/release-guard.py binaries target/release
+
+  dummy-host:
+    name: Dummy DX12 host (Windows, WARP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dummy-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the host and its fixture plugins
+        run: cargo build --locked -p dummy-dx12-host -p dummy-hook-plugin -p dummy-faulty-plugin
+      - name: Run host scenarios
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Resolve-Path target/debug
+          $host_exe = Join-Path $bin "dummy-dx12-host.exe"
+          $hook = Join-Path $bin "dummy_hook_plugin.dll"
+          $faulty = Join-Path $bin "dummy_faulty_plugin.dll"
+
+          $scenarios = @(
+            @("--mode", "present", "--frames", "16"),
+            @("--mode", "hdr-resize"),
+            @("--mode", "hook", "--plugin", $hook),
+            @("--mode", "rtti")
+          )
+          foreach ($argv in $scenarios) {
+            Write-Host "::group::dummy-dx12-host $($argv -join ' ')"
+            & $host_exe @argv
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { throw "dummy-dx12-host $($argv -join ' ') failed with exit code $code" }
+          }
+
+          # The fault fixture raises an access violation from on_present. Nothing
+          # catches it yet (sledgehammer-seh will), so the process must die with
+          # STATUS_ACCESS_VIOLATION rather than exit normally.
+          & $host_exe --mode seh-crash --plugin $faulty
+          $code = $LASTEXITCODE
+          $expected = [int32]-1073741819  # 0xC0000005
+          if ($code -ne $expected) {
+            throw ("seh-crash: expected exit code 0xC0000005, got 0x{0:X8}" -f $code)
+          }
+          Write-Host "seh-crash: host died with 0xC0000005 as expected"

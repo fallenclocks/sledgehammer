@@ -1,0 +1,336 @@
+//! `dummy-dx12-host`: a synthetic Win64 "game" for CI. It renders on DX12 with the
+//! WARP software adapter, carries hook targets with known results, a few RTTI
+//! classes, and loads fixture plugins that hook it or fault inside it, so the proxy,
+//! hook, SEH and swapchain code can be tested on a hosted runner with no real game.
+//!
+//! Modes (`--mode`):
+//! - `present`: target self-check, then presents `--frames` frames (default 8).
+//! - `hdr-resize`: presents through SDR -> HDR10 -> scRGB -> SDR swapchain resizes.
+//! - `hook`: loads `--plugin` (the hook fixture), checks the hooked results while
+//!   presenting, unloads it and checks the targets are restored.
+//! - `seh-crash`: loads `--plugin` (the fault fixture) and presents; the plugin must
+//!   raise an access violation from `on_present`, so returning at all is a failure.
+//! - `rtti`: walks MSVC RTTI for the fixture classes.
+//!
+//! In every mode, `--plugin <dll>` loads a plugin whose `on_present` runs each frame,
+//! and `--expect-module <name>` fails unless that module is loaded (for a proxy DLL).
+//! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
+//! it is loaded at startup.
+//!
+//! Exit codes: 0 pass, 1 check failed, 2 bad arguments. A fault that nothing catches
+//! ends the process with the exception code (`0xC0000005` for the fault fixture).
+
+#[cfg(windows)]
+mod dx12;
+#[cfg(windows)]
+mod plugin;
+#[cfg(windows)]
+mod rtti;
+#[cfg(windows)]
+mod targets;
+
+use std::path::PathBuf;
+
+/// What the host does after its self-check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Present,
+    HdrResize,
+    Hook,
+    SehCrash,
+    Rtti,
+}
+
+impl Mode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "present" => Ok(Self::Present),
+            "hdr-resize" => Ok(Self::HdrResize),
+            "hook" => Ok(Self::Hook),
+            "seh-crash" => Ok(Self::SehCrash),
+            "rtti" => Ok(Self::Rtti),
+            other => Err(format!(
+                "unknown --mode '{other}' (expected present, hdr-resize, hook, seh-crash or rtti)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    mode: Mode,
+    frames: usize,
+    plugin: Option<PathBuf>,
+    expect_module: Option<String>,
+}
+
+fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut mode = None;
+    let mut frames = 8usize;
+    let mut plugin = None;
+    let mut expect_module = None;
+    let mut it = argv.into_iter();
+    while let Some(flag) = it.next() {
+        let (key, inline) = match flag.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (flag.clone(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("missing value for {key}"))
+        };
+        match key.as_str() {
+            "--mode" => mode = Some(Mode::parse(&value()?)?),
+            "--frames" => {
+                let v = value()?;
+                frames = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("--frames needs a positive number, got '{v}'"))?;
+            }
+            "--plugin" => plugin = Some(PathBuf::from(value()?)),
+            "--expect-module" => expect_module = Some(value()?),
+            _ => return Err(format!("unknown argument '{flag}'")),
+        }
+    }
+    let mode = mode.ok_or("missing --mode <present|hdr-resize|hook|seh-crash|rtti>")?;
+    if matches!(mode, Mode::Hook | Mode::SehCrash) && plugin.is_none() {
+        return Err(format!("--mode {mode:?} needs --plugin <dll>"));
+    }
+    Ok(Args {
+        mode,
+        frames,
+        plugin,
+        expect_module,
+    })
+}
+
+#[cfg(windows)]
+mod host {
+    #![allow(unsafe_code)]
+
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    use windows::Win32::System::Diagnostics::Debug::{
+        SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    use super::{Args, Mode};
+    use crate::dx12::WarpDx12Harness;
+    use crate::plugin::Plugin;
+    use crate::targets;
+
+    // Static import from `version.dll`, so Windows loads a `version.dll` proxy placed
+    // next to the exe at startup, before `main`.
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
+    }
+
+    /// Results the hook fixture produces while it is loaded.
+    const HOOKED: &[(&str, u64)] = &[("get_health", 1000), ("apply_damage", 25)];
+
+    fn touch_version_import() {
+        let mut handle = 0u32;
+        let k32 = w!("kernel32.dll");
+        // SAFETY: `k32` is a NUL-terminated wide string and `handle` is writable.
+        let size = unsafe { GetFileVersionInfoSizeW(k32.as_ptr(), &mut handle) };
+        println!("dummy-dx12-host: GetFileVersionInfoSizeW(kernel32.dll) = {size}");
+    }
+
+    fn check_module(name: &str) -> Result<(), String> {
+        // SAFETY: Only queries whether a module of that name is loaded.
+        match unsafe { GetModuleHandleW(&HSTRING::from(name)) } {
+            Ok(_) => {
+                println!("dummy-dx12-host: module {name} is loaded");
+                Ok(())
+            }
+            Err(e) => Err(format!("expected module {name} to be loaded: {e}")),
+        }
+    }
+
+    fn present(
+        dx12: &mut WarpDx12Harness,
+        frames: usize,
+        plugin: Option<&Plugin>,
+        check_each_frame: &[(&str, u64)],
+    ) -> Result<(), String> {
+        dx12.submit_both_queues_and_present(frames, &mut |frame| {
+            if let Some(p) = plugin {
+                p.on_present(frame)?;
+            }
+            if !check_each_frame.is_empty() {
+                let wrong: Vec<String> = check_each_frame
+                    .iter()
+                    .filter_map(|(name, want)| {
+                        let got = targets::find(name)?.call();
+                        (got != *want).then(|| format!("{name}={got} (want {want})"))
+                    })
+                    .collect();
+                if !wrong.is_empty() {
+                    return Err(format!("frame {frame}: {}", wrong.join(", ")));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn run(args: &Args) -> Result<(), String> {
+        // SAFETY: Process-wide error-mode flags; no pointers involved.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        }
+        touch_version_import();
+        if let Some(name) = &args.expect_module {
+            check_module(name)?;
+        }
+        targets::check(&[], "baseline")?;
+
+        if args.mode == Mode::Rtti {
+            return crate::rtti::run();
+        }
+
+        let mut dx12 = WarpDx12Harness::create()?;
+        let plugin = args.plugin.as_deref().map(Plugin::load).transpose()?;
+
+        match args.mode {
+            Mode::Present => {
+                present(&mut dx12, args.frames, plugin.as_ref(), &[])?;
+            }
+            Mode::HdrResize => {
+                let steps = [
+                    (
+                        640,
+                        360,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    ),
+                    (
+                        800,
+                        450,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                    ),
+                    (
+                        320,
+                        240,
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    ),
+                ];
+                present(&mut dx12, 2, plugin.as_ref(), &[])?;
+                for (w, h, format, colorspace) in steps {
+                    dx12.resize_format(w, h, format, colorspace)?;
+                    println!("dummy-dx12-host: resized to {w}x{h} format {}", format.0);
+                    present(&mut dx12, 2, plugin.as_ref(), &[])?;
+                }
+            }
+            Mode::Hook => {
+                targets::check(HOOKED, "after plugin load")?;
+                present(&mut dx12, args.frames, plugin.as_ref(), HOOKED)?;
+            }
+            Mode::SehCrash => {
+                present(&mut dx12, args.frames, plugin.as_ref(), &[])?;
+                return Err(format!(
+                    "presented {} frames but the plugin never faulted",
+                    dx12.frames_presented()
+                ));
+            }
+            Mode::Rtti => unreachable!("handled above"),
+        }
+
+        if let Some(p) = plugin {
+            p.unload()?;
+        }
+        targets::check(&[], "after unload")?;
+        println!(
+            "dummy-dx12-host: {:?} passed after {} frames",
+            args.mode,
+            dx12.frames_presented()
+        );
+        Ok(())
+    }
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("dummy-dx12-host: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    #[cfg(windows)]
+    if let Err(err) = host::run(&args) {
+        eprintln!("dummy-dx12-host: FAILED: {err}");
+        std::process::exit(1);
+    }
+
+    #[cfg(not(windows))]
+    {
+        eprintln!(
+            "dummy-dx12-host: {:?} needs Windows x64 with DX12 (WARP)",
+            args.mode
+        );
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_every_mode() {
+        for (s, m) in [
+            ("present", Mode::Present),
+            ("hdr-resize", Mode::HdrResize),
+            ("rtti", Mode::Rtti),
+        ] {
+            assert_eq!(parse_args(argv(&format!("--mode {s}"))).unwrap().mode, m);
+        }
+        let hook = parse_args(argv("--mode=hook --plugin=x.dll")).unwrap();
+        assert_eq!(hook.mode, Mode::Hook);
+        assert_eq!(hook.plugin, Some(PathBuf::from("x.dll")));
+        let seh = parse_args(argv("--mode seh-crash --plugin f.dll --frames 4")).unwrap();
+        assert_eq!((seh.mode, seh.frames), (Mode::SehCrash, 4));
+    }
+
+    #[test]
+    fn plugin_modes_need_a_plugin() {
+        assert!(parse_args(argv("--mode hook")).is_err());
+        assert!(parse_args(argv("--mode seh-crash")).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse_args(argv("")).is_err());
+        assert!(parse_args(argv("--mode warp")).is_err());
+        assert!(parse_args(argv("--mode present --frames 0")).is_err());
+        assert!(parse_args(argv("--mode present --frames")).is_err());
+        assert!(parse_args(argv("--mode present --bogus")).is_err());
+    }
+
+    #[test]
+    fn expect_module_is_optional() {
+        let a = parse_args(argv("--mode present --expect-module version.dll")).unwrap();
+        assert_eq!(a.expect_module.as_deref(), Some("version.dll"));
+        assert_eq!(
+            parse_args(argv("--mode present")).unwrap().expect_module,
+            None
+        );
+    }
+}
