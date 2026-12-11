@@ -16,6 +16,8 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | --- | --- | --- |
 | `crates/sledgehammer-gate/src/lib.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |
 | `crates/sledgehammer-gate/src/probe.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |
+| `crates/sledgehammer-seh/src/seh_guard.c` | `crates/fablex-stage/src/seh_guard.c` | fb986d3 |
+| `crates/sledgehammer-seh/src/lib.rs` | `crates/fablex-stage/src/crash_protocol.rs` | fb986d3 |
 
 ## Code ported from backlot
 
