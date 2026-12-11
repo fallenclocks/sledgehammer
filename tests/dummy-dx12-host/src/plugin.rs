@@ -1,9 +1,11 @@
 //! Loads one fixture plugin through the test-only ABI in `dummy-host-api`, drives
-//! its `on_present` from the frame loop and unloads it.
+//! its `on_present` from the frame loop and unloads it. Every call into the plugin
+//! runs inside `sledgehammer-seh`'s guard, named after the plugin and the callback.
 
 #![allow(unsafe_code)]
 
 use core::ffi::c_void;
+use std::ffi::{CStr, CString};
 use std::path::Path;
 
 use dummy_host_api::{
@@ -57,6 +59,15 @@ pub struct Plugin {
     module: HMODULE,
     vtable: DummyPluginVTable,
     name: String,
+    /// Owner name for fault attribution; must outlive every guarded call.
+    owner: CString,
+}
+
+/// Status a guarded call returns when the callback panics instead of returning.
+const PANICKED: i32 = -2;
+
+fn guarded(owner: &CStr, site: &CStr, f: impl FnOnce() -> u32) -> u32 {
+    sledgehammer_seh::guarded(owner, site, PANICKED, || f() as i32) as u32
 }
 
 impl Plugin {
@@ -81,9 +92,12 @@ impl Plugin {
         let entry = unsafe {
             core::mem::transmute::<unsafe extern "system" fn() -> isize, PluginEntryFn>(entry)
         };
+        let owner = CString::new(name.clone()).unwrap_or_else(|_| c"plugin".to_owned());
         let mut vtable = DummyPluginVTable::empty();
         // SAFETY: `HOST_API` is static and `vtable` is writable storage.
-        let rc = unsafe { entry(&HOST_API.0, &mut vtable) };
+        let rc = guarded(&owner, c"entry", || unsafe {
+            entry(&HOST_API.0, &mut vtable)
+        });
         if rc != status::OK {
             // SAFETY: As above.
             let _ = unsafe { FreeLibrary(module) };
@@ -106,7 +120,7 @@ impl Plugin {
     pub fn on_present(&self, frame: u64) -> Result<(), String> {
         if let Some(f) = self.vtable.on_present {
             // SAFETY: The plugin is loaded and filled in this callback itself.
-            let rc = unsafe { f(frame) };
+            let rc = guarded(&self.owner, c"on_present", || unsafe { f(frame) });
             if rc != status::OK {
                 return Err(format!("{} on_present({frame}) returned {rc}", self.name));
             }
@@ -118,7 +132,7 @@ impl Plugin {
     pub fn unload(self) -> Result<(), String> {
         let rc = match self.vtable.on_unload {
             // SAFETY: The plugin is still loaded.
-            Some(f) => unsafe { f() },
+            Some(f) => guarded(&self.owner, c"on_unload", || unsafe { f() }),
             None => status::OK,
         };
         // SAFETY: `module` came from `LoadLibraryW` and nothing calls into it after this.

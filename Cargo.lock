@@ -18,6 +18,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "dummy-host-api",
+ "sledgehammer-seh",
  "windows",
 ]
 
@@ -33,6 +34,7 @@ name = "dummy-hook-plugin"
 version = "0.0.0"
 dependencies = [
  "dummy-host-api",
+ "sledgehammer-hook",
 ]
 
 [[package]]
