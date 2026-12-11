@@ -1,0 +1,28 @@
+# Rust build output (Cargo.lock stays committed for reproducible DLL builds)
+/target
+**/*.rs.bk
+
+# Local recon scratchpad: dumps, plaintext buffers, scratch databases.
+# Never commit anything from here (CLEAN_ROOM.md).
+/.sledgehammer-local/
+
+# Compiled native binaries, debug symbols and crash dumps
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.exp
+*.lib
+*.ilk
+*.dmp
+
+# Self-test results from real-game runs stay on the maintainer's machine
+/results/
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
