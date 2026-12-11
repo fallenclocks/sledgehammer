@@ -88,6 +88,9 @@ Red Dead Redemption 2
 - RDR2 is slow to close. Between scenarios the self-test waits until RDR2.exe and
   Steam's PlayRDR2.exe have exited (up to 5 minutes), then 30 seconds more, before
   starting the next one. Don't start the game yourself in between.
+- At the end of each run the self-test asks RDR2 to close, and RDR2 asks whether you
+  want to quit. Confirming is fine but not needed: after 60 seconds the game is
+  closed anyway, and exit.shutdown shows WARN instead of PASS (it does not fail the run).
 - RDR2 must run on DirectX 12: Settings > Graphics > Advanced Settings > Graphics API >
   DirectX 12. The self-test refuses to start on Vulkan.
 - Backlot (version.dll and the Backlot folder), ScriptHookRDR2 (dinput8.dll,
