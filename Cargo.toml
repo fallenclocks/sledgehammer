@@ -9,6 +9,7 @@ members = [
     "crates/sledgehammer-mcp",
     "crates/sledgehammer-proxy",
     "crates/sledgehammer-proxy-dll",
+    "crates/sledgehammer-recorder",
     "crates/sledgehammer-rt",
     "crates/sledgehammer-scan",
     "crates/sledgehammer-seh",

@@ -27,6 +27,9 @@
     crash         a guarded call faults on purpose; the crash report must name it
     gate-refusal  kernel32.dll is added to the gate's anti-cheat list: the gate must
                   refuse at Stage 0 and nothing may be hooked
+    record        not in the default run: boot, then keep a background recorder
+                  sampling which game functions run while you play; quit the game
+                  when done and the trace is copied to the run folder
 
   Nothing from the game is uploaded anywhere. Crash reports and logs stay in the run
   folder on this PC.
@@ -48,6 +51,10 @@
 .PARAMETER OutDir
   Where run folders go. Default: local\selftest next to this script.
 
+.PARAMETER RecordMinutes
+  Record scenario: stop recording after this many minutes (default 20). The game is
+  closed if it is still running 3 minutes after that.
+
 .PARAMETER NoOpen
   Do not open report.html in the browser at the end (CI never opens it).
 #>
@@ -57,12 +64,14 @@ param(
     [string]$Game = 'cyberpunk',
     [string]$GameDir = '',
     [string]$ExeRel = '',
-    [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal')]
+    [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal', 'record')]
     [string[]]$Scenario = @('full', 'late-boot', 'crash', 'gate-refusal'),
     [string]$BinDir = '',
     [string]$OutDir = '',
     [switch]$SkipOfflineCheck,
     [switch]$AllowOtherMods,
+    [ValidateRange(1, 240)]
+    [int]$RecordMinutes = 20,
     [switch]$NoOpen
 )
 
@@ -135,7 +144,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {

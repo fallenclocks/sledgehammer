@@ -458,7 +458,7 @@ function Uninstall-Scratch($paths) {
     }
 }
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName) {
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0) {
     $plan = [ordered]@{
         nonce                   = $nonce
         scenario                = $scenario
@@ -473,10 +473,14 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName) {
         # Always loaded in every Windows process: the gate must refuse at Stage 0.
         $plan.simulate_anti_cheat_module = 'kernel32.dll'
     }
+    if ($scenario -eq 'record') {
+        $plan.record_seconds = $recordSeconds
+        $plan.record_window_ms = 100
+    }
     return $plan
 }
 
-function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName) {
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0) {
     Uninstall-Scratch $paths
     $root = $paths.Root
     New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
@@ -489,7 +493,7 @@ function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce
         # launch through Steam.
         Write-Utf8 (Join-Path $root '_selftest\force_fallback') "1`r`n"
     }
-    $plan = New-Plan $prof $scenario $nonce $exeName
+    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds
     Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
 }
 
@@ -619,7 +623,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
         }
         if ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
-    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath)
+    $recordMinutes = if ($ctx.RecordMinutes) { [int]$ctx.RecordMinutes } else { 20 }
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60)
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
 
@@ -642,6 +647,9 @@ function Invoke-Launch($ctx, [string]$scenario) {
         $faultAt = $null
         $limits = $prof.Timeouts
         $deadline = $started.AddMinutes([int]$limits.TotalMinutes)
+        # Recording runs as long as the player plays, up to the limit, plus time to quit.
+        if ($scenario -eq 'record') { $deadline = $started.AddMinutes([int]$limits.TotalMinutes + $recordMinutes) }
+        $recordNoticeShown = $false
         $poll = if ($prof.LaunchVia -eq 'exe') { 500 } else { 2000 }
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds $poll
@@ -682,6 +690,13 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 else { $outcome = 'exited-early' }
                 break
             }
+            if ($isDone -and $scenario -eq 'record') {
+                if (-not $recordNoticeShown) {
+                    Write-Host "    recording: play normally (press Pause to drop a marker), then quit the game. Stops by itself after $recordMinutes min."
+                    $recordNoticeShown = $true
+                }
+                continue
+            }
             if ($isDone -and $scenario -ne 'crash') {
                 # A host that closes itself is left to exit, so its shutdown line is written.
                 if (-not $prof.ClosesItself) { $outcome = 'done'; break }
@@ -696,6 +711,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 if ($firstHeartbeatAt -and ((Get-Date) - $lastHeartbeatChange).TotalSeconds -gt [int]$limits.HangSeconds) { $outcome = 'hang'; break }
             }
         }
+        if ($scenario -eq 'record' -and $outcome -eq 'timeout' -and $doneAt) { $outcome = 'done' }
         $closeNote = Close-Game $proc ([int]$prof.CloseSeconds)
         if ($proc.HasExited -and $null -eq $exitCode) { try { $exitCode = $proc.ExitCode } catch { } }
         $left = Find-GameProcess $prof $ctx.ExePath $started
@@ -714,6 +730,15 @@ function Invoke-Launch($ctx, [string]$scenario) {
     # the game's memory (CLEAN_ROOM.md).
     $mine = Select-Launch (Read-JsonLines $resultsPath) $nonce
     $mine | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 } | Set-Content -LiteralPath (Join-Path $launchDir 'core-results.jsonl') -Encoding UTF8
+    # Record scenario: keep the traces (function RVAs, counts and inputs; no game data).
+    $traces = @()
+    $traceDir = Join-Path $ctx.Paths.Root '_runtime\traces'
+    if ($scenario -eq 'record' -and (Test-Path -LiteralPath $traceDir)) {
+        foreach ($t in @(Get-ChildItem -LiteralPath $traceDir -Filter '*.shtrace' -File -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $t.FullName -Destination $launchDir -Force
+            $traces += Get-Item -LiteralPath (Join-Path $launchDir $t.Name)
+        }
+    }
     $crashCheck = $null
     if ($zip) {
         Copy-Item -LiteralPath $zip -Destination $launchDir -Force
@@ -731,6 +756,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         Lines      = $mine
         CrashCheck = $crashCheck
         Dir        = $launchDir
+        Traces     = $traces
     }
 }
 
@@ -830,6 +856,15 @@ function Get-LaunchRows($launch) {
         }
     }
 
+    if ($sc -eq 'record') {
+        $t = @($launch.Traces) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
+        if ($t) {
+            $rows += New-Row $sc 'record.file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $t.Name, ($t.Length / 1KB), $launch.Dir)
+        } else {
+            $rows += New-Row $sc 'record.file' 'FAIL' 'no trace file was written'
+        }
+    }
+
     if ($sc -eq 'full' -or $sc -eq 'late-boot') {
         $shut = @($lines | Where-Object { $_.type -eq 'shutdown' }).Count -gt 0
         $rows += New-Row $sc 'exit.shutdown' $(if ($shut) { 'PASS' } else { 'WARN' }) $(if ($shut) { 'the ExitProcess hook ran the shutdown' } else { "no shutdown line ($($launch.Close)): the game may end without ExitProcess" })
@@ -857,6 +892,9 @@ $CheckTitles = @{
     'exit.shutdown'       = 'The ExitProcess hook ran when the game closed (WARN if not)'
     'crash.guarded_fault' = 'The crash report names the test core as the owner'
     'gate.nothing_hooked' = 'After the gate refused, nothing was hooked'
+    'record.started'      = 'The background recorder started'
+    'record.sampling'     = 'The recorder finds game functions on thread stacks and writes windows'
+    'record.file'         = 'The trace file was copied to the run folder'
 }
 
 function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {

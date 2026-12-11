@@ -84,6 +84,29 @@ banner and every check. Add -NoOpen to skip that.
 -GameDir "<install folder>" helps when Steam can't find the game.
 
 
+Record gameplay for the discovery tools
+---------------------------------------
+Separate from the self-test: you play, Sledgehammer watches which game functions run.
+Double-click the Record file for the game:
+  Record-Cyberpunk.cmd   Record-RDR2.cmd   Record-FH6.cmd
+The same safety checks run first (the FH6 firewall rule included). The game starts;
+once the window says "recording", play normally and do the things you want the tools
+to learn about (walk, jump, ride, drive, open menus), ideally a few times each with
+some quiet time in between. Press Pause to drop a marker before something
+interesting. Quit the game when you are done; recording also stops by itself after
+20 minutes (add -RecordMinutes 45 to the .cmd for longer).
+
+The trace lands in local\selftest\<run>\record\<id>.shtrace. It holds function
+addresses, counts, your key presses and timings only: no game files or memory. Load
+it into the discovery tools with:
+  sledgehammer-mcp <game EXE> --names names.json --trace <the .shtrace file>
+
+How it works: a background thread pauses each game thread for a few microseconds about
+200 times a second, copies its stack and lets it go, then works out which functions
+were running. It changes no game code and installs no hooks of its own. Expect a few
+percent of extra CPU while recording.
+
+
 Red Dead Redemption 2
 ---------------------
 - Story Mode only. Keep Steam online: with Steam offline the Rockstar Games Launcher

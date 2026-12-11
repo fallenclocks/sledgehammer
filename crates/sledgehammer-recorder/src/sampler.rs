@@ -1,0 +1,555 @@
+//! The sampling thread (Windows only).
+
+#![allow(unsafe_code)] // Thread suspension, context capture and stack unwinding are FFI.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use sledgehammer_scan::PeImage;
+use sledgehammer_trace::TraceWriter;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, CONTEXT_CONTROL_AMD64,
+    CONTEXT_INTEGER_AMD64,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+use crate::{rebase, Aggregator, KeyTracker};
+
+/// Extra zeroed bytes after the stack copy, so an unwind step that reads a little past
+/// the copied part reads zeros, not someone else's memory.
+const SLACK: usize = 4096;
+/// How often the thread list is refreshed.
+const THREAD_REFRESH: Duration = Duration::from_secs(2);
+/// How often keys are polled.
+const KEY_POLL: Duration = Duration::from_millis(10);
+
+/// What to record and where.
+#[derive(Debug, Clone)]
+pub struct RecorderConfig {
+    /// The trace file to write.
+    pub out: PathBuf,
+    /// The game EXE on disk, hashed into the trace header so traces match their build.
+    pub exe: PathBuf,
+    /// Window length in milliseconds.
+    pub window_ms: u32,
+    /// Pause between sampling passes over all threads. Windows sleeps at least one
+    /// timer tick (often 15.6 ms) unless the game raised the timer resolution.
+    pub interval: Duration,
+    /// Bytes of each stack copied per sample.
+    pub stack_copy: usize,
+    /// Most frames walked per sample.
+    pub max_depth: usize,
+    /// Stop after this long; `None` records until [`Recorder::stop`] or process exit.
+    pub duration: Option<Duration>,
+    /// A key that writes a `marker` event when pressed (default Pause, `0x13`).
+    pub marker_key: Option<u32>,
+}
+
+impl RecorderConfig {
+    /// Defaults: 100 ms windows, a pass every 5 ms, 32 KiB of stack, 64 frames, Pause
+    /// as the marker key, no time limit.
+    #[must_use]
+    pub fn new(out: PathBuf, exe: PathBuf) -> Self {
+        Self {
+            out,
+            exe,
+            window_ms: 100,
+            interval: Duration::from_millis(5),
+            stack_copy: 32 * 1024,
+            max_depth: 64,
+            duration: None,
+            marker_key: Some(0x13),
+        }
+    }
+}
+
+/// Counters, readable while recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecorderStats {
+    /// Thread samples taken.
+    pub samples: u64,
+    /// Samples with at least one game function on the stack.
+    pub game_samples: u64,
+    /// Windows written.
+    pub windows: u64,
+    /// Threads sampled in the last pass.
+    pub threads: u64,
+    /// Input changes written.
+    pub inputs: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    samples: AtomicU64,
+    game_samples: AtomicU64,
+    windows: AtomicU64,
+    threads: AtomicU64,
+    inputs: AtomicU64,
+}
+
+impl Counters {
+    fn snapshot(&self) -> RecorderStats {
+        RecorderStats {
+            samples: self.samples.load(Ordering::Relaxed),
+            game_samples: self.game_samples.load(Ordering::Relaxed),
+            windows: self.windows.load(Ordering::Relaxed),
+            threads: self.threads.load(Ordering::Relaxed),
+            inputs: self.inputs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A running recorder.
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+    counters: Arc<Counters>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Recorder {
+    /// Starts recording on a new thread.
+    ///
+    /// # Errors
+    /// The thread could not be started. Errors after that (the file, the EXE) end the
+    /// recording and are returned by [`Recorder::stop`].
+    pub fn start(config: RecorderConfig) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(Counters::default());
+        let (s, c) = (Arc::clone(&stop), Arc::clone(&counters));
+        let thread = std::thread::Builder::new()
+            .name("sledgehammer-recorder".into())
+            .spawn(move || run(&config, &s, &c))?;
+        Ok(Self {
+            stop,
+            counters,
+            thread: Some(thread),
+        })
+    }
+
+    /// Counters so far.
+    #[must_use]
+    pub fn stats(&self) -> RecorderStats {
+        self.counters.snapshot()
+    }
+
+    /// `true` until the time limit passed, [`Recorder::stop`] was called, or it failed.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Stops, writes the last window and closes the file.
+    ///
+    /// # Errors
+    /// What ended the recording, if it failed.
+    pub fn stop(mut self) -> io::Result<RecorderStats> {
+        self.stop.store(true, Ordering::Release);
+        let result = match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(io::Error::other("the recorder thread panicked")),
+            None => Ok(()),
+        };
+        result.map(|()| self.counters.snapshot())
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// The game module: where it is mapped and its exception directory.
+struct Module {
+    base: u64,
+    size: u64,
+    image: PeImage<'static>,
+}
+
+impl Module {
+    fn current() -> io::Result<Self> {
+        // SAFETY: A null name returns the EXE's own module handle, which stays mapped for
+        // the life of the process.
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+        if base == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The headers of a loaded module are mapped and readable: e_lfanew at
+        // 0x3C, SizeOfImage at offset 0x50 of the NT headers (PE32+).
+        let size = unsafe {
+            let nt = base + u64::from((base as *const u8).add(0x3C).cast::<u32>().read_unaligned());
+            u64::from((nt as *const u8).add(0x50).cast::<u32>().read_unaligned())
+        };
+        // SAFETY: The module is mapped for `size` bytes for the life of the process.
+        // `PeImage` only reads the headers, the exception directory and unwind info.
+        let bytes: &'static [u8] = unsafe {
+            std::slice::from_raw_parts(base as *const u8, usize::try_from(size).unwrap_or(0))
+        };
+        let image =
+            PeImage::from_mapped(bytes, base).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(Self { base, size, image })
+    }
+
+    fn function_of(&self, pc: u64) -> Option<u32> {
+        if pc < self.base || pc - self.base >= self.size {
+            return None;
+        }
+        let rva = u32::try_from(pc - self.base).ok()?;
+        self.image.function_start(rva).map(|r| r.0)
+    }
+}
+
+/// `CONTEXT` must be 16-byte aligned for `GetThreadContext`.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
+struct Sampler<'a> {
+    module: &'a Module,
+    max_depth: usize,
+    /// u128 for 16-byte alignment; `stack_copy + SLACK` bytes.
+    stack: Vec<u128>,
+    stack_copy: usize,
+    frames: Vec<u32>,
+}
+
+impl Sampler<'_> {
+    /// Takes one sample of `thread`. Returns the game functions on its stack, innermost
+    /// first (possibly none), or `None` if the thread could not be sampled.
+    fn sample(&mut self, thread: HANDLE) -> Option<&[u32]> {
+        let mut ctx = AlignedContext(CONTEXT::default());
+        ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+        let copy = self.stack.as_mut_ptr().cast::<u8>();
+
+        // While the thread is stopped: registers, one VirtualQuery, one copy into a
+        // buffer allocated beforehand. Nothing here takes a user-mode lock or allocates.
+        // SAFETY: `thread` was opened with THREAD_SUSPEND_RESUME.
+        if unsafe { SuspendThread(thread) } == u32::MAX {
+            return None;
+        }
+        let mut len = 0u64;
+        // SAFETY: `ctx` is aligned and its flags are set; `thread` has THREAD_GET_CONTEXT.
+        let ok = unsafe { GetThreadContext(thread, &raw mut ctx.0) } != 0;
+        if ok {
+            let rsp = ctx.0.Rsp;
+            // SAFETY: A plain C struct; all zeros is a valid value.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: VirtualQuery only reads the address space map.
+            let got = unsafe {
+                VirtualQuery(
+                    rsp as *const _,
+                    &raw mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got != 0 {
+                let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+                len = end.saturating_sub(rsp).min(self.stack_copy as u64);
+                // SAFETY: [rsp, rsp + len) lies in the committed region that holds rsp (the
+                // thread's stack above its stack pointer), and `copy` has room for
+                // `stack_copy` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, copy, len as usize) };
+            }
+        }
+        // SAFETY: Balances the SuspendThread above.
+        unsafe { ResumeThread(thread) };
+        if !ok || len < 8 {
+            return None;
+        }
+
+        // The thread runs again; walk the copy.
+        self.frames.clear();
+        let orig = ctx.0.Rsp;
+        let copy_lo = copy as u64;
+        let module = self.module;
+        let max_depth = self.max_depth;
+        let frames = &mut self.frames;
+        let walk = || {
+            let c = &mut ctx.0;
+            let relocate = |c: &mut CONTEXT| {
+                for r in [
+                    &mut c.Rsp, &mut c.Rbp, &mut c.Rbx, &mut c.Rsi, &mut c.Rdi, &mut c.R12,
+                    &mut c.R13, &mut c.R14, &mut c.R15,
+                ] {
+                    *r = rebase(*r, orig, len, copy_lo);
+                }
+            };
+            relocate(c);
+            let in_copy = |sp: u64| sp >= copy_lo && sp + 8 <= copy_lo + len;
+            for depth in 0..max_depth {
+                let pc = c.Rip;
+                // A return address points after the call; look up the call itself.
+                let at = if depth == 0 { pc } else { pc.wrapping_sub(1) };
+                if let Some(f) = module.function_of(at) {
+                    frames.push(f);
+                }
+                let mut image_base = 0u64;
+                // SAFETY: A lookup in the loaded modules' exception tables; no thread is
+                // stopped now, so its locks cannot be held by a suspended thread.
+                let entry = unsafe {
+                    RtlLookupFunctionEntry(at, &raw mut image_base, std::ptr::null_mut())
+                };
+                if entry.is_null() {
+                    // Leaf function: the return address is on top of the stack.
+                    if !in_copy(c.Rsp) {
+                        break;
+                    }
+                    // SAFETY: In the copied range, checked above.
+                    c.Rip = unsafe { (c.Rsp as *const u64).read_unaligned() };
+                    c.Rsp += 8;
+                } else {
+                    let mut handler_data = std::ptr::null_mut();
+                    let mut establisher = 0u64;
+                    // SAFETY: `entry` belongs to `image_base`; the context's stack pointer
+                    // and frame registers point into the copy (plus slack). Faults from
+                    // a bad frame are caught by the guard around this walk.
+                    unsafe {
+                        RtlVirtualUnwind(
+                            0,
+                            image_base,
+                            pc,
+                            entry,
+                            c,
+                            &raw mut handler_data,
+                            &raw mut establisher,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                    relocate(c);
+                }
+                if c.Rip == 0 || !in_copy(c.Rsp) {
+                    break;
+                }
+            }
+            0
+        };
+        let status = sledgehammer_seh::guarded(c"sledgehammer_recorder", c"unwind", -1, walk);
+        if status != 0 && self.frames.is_empty() {
+            return None;
+        }
+        Some(&self.frames)
+    }
+}
+
+/// Thread handles of the process, refreshed now and then.
+struct Threads {
+    open: HashMap<u32, HANDLE>,
+    me: u32,
+}
+
+impl Threads {
+    fn refresh(&mut self) {
+        // SAFETY: No preconditions.
+        let pid = unsafe { GetCurrentProcessId() };
+        // SAFETY: A snapshot of the system's threads; closed below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return;
+        }
+        let mut alive = Vec::new();
+        // SAFETY: A plain C struct; all zeros is a valid value.
+        let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: `te` has its size set; the snapshot handle is valid.
+        let mut more = unsafe { Thread32First(snap, &raw mut te) } != 0;
+        while more {
+            if te.th32OwnerProcessID == pid && te.th32ThreadID != self.me {
+                alive.push(te.th32ThreadID);
+            }
+            // SAFETY: As above.
+            more = unsafe { Thread32Next(snap, &raw mut te) } != 0;
+        }
+        // SAFETY: Our own snapshot handle.
+        unsafe { CloseHandle(snap) };
+
+        self.open.retain(|tid, h| {
+            let keep = alive.contains(tid);
+            if !keep {
+                // SAFETY: A handle we opened.
+                unsafe { CloseHandle(*h) };
+            }
+            keep
+        });
+        for tid in alive {
+            if self.open.contains_key(&tid) {
+                continue;
+            }
+            // SAFETY: Opening a thread of our own process.
+            let h = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    0,
+                    tid,
+                )
+            };
+            if !h.is_null() {
+                self.open.insert(tid, h);
+            }
+        }
+    }
+}
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        for h in self.open.values() {
+            // SAFETY: Handles we opened.
+            unsafe { CloseHandle(*h) };
+        }
+    }
+}
+
+fn game_has_focus() -> bool {
+    // SAFETY: Plain queries with no preconditions.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+fn key_down(vk: u32) -> bool {
+    // SAFETY: No preconditions.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+fn sha256_file(path: &std::path::Path) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn run(cfg: &RecorderConfig, stop: &AtomicBool, counters: &Counters) -> io::Result<()> {
+    let module = Module::current()?;
+    let sha = sha256_file(&cfg.exe)?;
+    if let Some(dir) = cfg.out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut out = TraceWriter::new(BufWriter::new(File::create(&cfg.out)?), cfg.window_ms, &sha)?;
+    let started = Instant::now();
+    out.event(
+        0,
+        "record",
+        &format!(
+            "window {} ms, pass every {} ms, {} KiB of stack, {} frames",
+            cfg.window_ms,
+            cfg.interval.as_millis(),
+            cfg.stack_copy / 1024,
+            cfg.max_depth
+        ),
+    )?;
+
+    let words = (cfg.stack_copy + SLACK).div_ceil(16);
+    let mut sampler = Sampler {
+        module: &module,
+        max_depth: cfg.max_depth.max(1),
+        stack: vec![0u128; words],
+        stack_copy: cfg.stack_copy,
+        frames: Vec::with_capacity(cfg.max_depth.max(1)),
+    };
+    let mut threads = Threads {
+        open: HashMap::new(),
+        // SAFETY: No preconditions.
+        me: unsafe { GetCurrentThreadId() },
+    };
+    let mut agg = Aggregator::new(cfg.window_ms);
+    let mut keys = KeyTracker::default();
+    let mut focused = false;
+    let mut markers = 0u64;
+    let mut last_refresh: Option<Instant> = None;
+    let mut last_keys = Instant::now();
+    let mut handles: Vec<HANDLE> = Vec::new();
+
+    while !stop.load(Ordering::Acquire) && cfg.duration.is_none_or(|d| started.elapsed() < d) {
+        if last_refresh.is_none_or(|t| t.elapsed() >= THREAD_REFRESH) {
+            threads.refresh();
+            handles.clear();
+            handles.extend(threads.open.values().copied());
+            counters
+                .threads
+                .store(handles.len() as u64, Ordering::Relaxed);
+            last_refresh = Some(Instant::now());
+        }
+        for &h in &handles {
+            if let Some(frames) = sampler.sample(h) {
+                counters.samples.fetch_add(1, Ordering::Relaxed);
+                if !frames.is_empty() {
+                    counters.game_samples.fetch_add(1, Ordering::Relaxed);
+                    agg.add_stack(frames);
+                }
+            }
+        }
+
+        if last_keys.elapsed() >= KEY_POLL {
+            last_keys = Instant::now();
+            let now = ms(started);
+            let has_focus = game_has_focus();
+            if has_focus != focused {
+                focused = has_focus;
+                out.event(now, "focus", if focused { "gained" } else { "lost" })?;
+                if !focused {
+                    for (k, d) in keys.release_all() {
+                        out.input(now, k, d)?;
+                    }
+                }
+            }
+            if focused {
+                for (k, d) in keys.poll(key_down) {
+                    out.input(now, k, d)?;
+                    counters.inputs.fetch_add(1, Ordering::Relaxed);
+                    if d && Some(k) == cfg.marker_key {
+                        markers += 1;
+                        out.event(now, "marker", &markers.to_string())?;
+                    }
+                }
+            }
+        }
+
+        let before = agg.windows_written();
+        agg.roll(ms(started), &mut out)?;
+        if agg.windows_written() != before {
+            counters
+                .windows
+                .store(agg.windows_written(), Ordering::Relaxed);
+            // Once a window: a crash loses at most the window in progress.
+            out.flush()?;
+        }
+        std::thread::sleep(cfg.interval);
+    }
+    agg.flush(&mut out)?;
+    out.event(ms(started), "record_end", "")?;
+    let mut w = out.finish()?;
+    w.flush()
+}

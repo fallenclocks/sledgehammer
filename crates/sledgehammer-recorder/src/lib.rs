@@ -1,0 +1,155 @@
+//! The background recorder of the verify stage. Developer-only.
+//!
+//! While someone plays, a sampling thread stops each game thread for a few
+//! microseconds, copies its registers and the top of its stack, lets it go, and then
+//! walks the copy to find every game function on the stack. Each sample counts every
+//! function on the stack once (inclusive), so a short function that runs only when the
+//! player jumps shows up together with its callers. Keys and buttons are polled on the
+//! same thread. Everything goes to a [`sledgehammer_trace`] file, one window at a time.
+//!
+//! No hooks, no patched bytes: the game's code is never modified. While a thread is
+//! stopped, the recorder only reads its registers and copies memory into a buffer it
+//! allocated beforehand, so it can never wait on a lock the stopped thread holds.
+//!
+//! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`]) are platform-neutral and
+//! tested on any OS; the sampler itself is Windows-only.
+
+#![deny(missing_docs)]
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+
+use sledgehammer_trace::TraceWriter;
+
+#[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
+pub use sampler::{Recorder, RecorderConfig, RecorderStats};
+
+/// Collects samples into windows and writes each window when it closes.
+#[derive(Debug)]
+pub struct Aggregator {
+    window_ms: u64,
+    start: u64,
+    samples: u32,
+    counts: HashMap<u32, u32>,
+    seen: Vec<u32>,
+    windows_written: u64,
+}
+
+impl Aggregator {
+    /// A new aggregator for windows of `window_ms` starting at time 0.
+    #[must_use]
+    pub fn new(window_ms: u32) -> Self {
+        Self {
+            window_ms: u64::from(window_ms.max(1)),
+            start: 0,
+            samples: 0,
+            counts: HashMap::new(),
+            seen: Vec::with_capacity(64),
+            windows_written: 0,
+        }
+    }
+
+    /// Adds one stack sample: the function starts found on it, outermost or innermost
+    /// first. A function on the stack twice (recursion) counts once.
+    pub fn add_stack(&mut self, functions: &[u32]) {
+        self.samples = self.samples.saturating_add(1);
+        self.seen.clear();
+        for &f in functions {
+            if !self.seen.contains(&f) {
+                self.seen.push(f);
+                *self.counts.entry(f).or_default() += 1;
+            }
+        }
+    }
+
+    /// Closes every window that ended before `now_ms` and writes it. Empty windows in a
+    /// gap are skipped.
+    ///
+    /// # Errors
+    /// The writer failed.
+    pub fn roll<W: Write>(&mut self, now_ms: u64, out: &mut TraceWriter<W>) -> io::Result<()> {
+        if now_ms < self.start + self.window_ms {
+            return Ok(());
+        }
+        self.flush(out)?;
+        self.start = now_ms - (now_ms - self.start) % self.window_ms;
+        Ok(())
+    }
+
+    /// Writes the current window if it holds anything.
+    ///
+    /// # Errors
+    /// The writer failed.
+    pub fn flush<W: Write>(&mut self, out: &mut TraceWriter<W>) -> io::Result<()> {
+        if self.samples > 0 {
+            let mut hits: Vec<(u32, u32)> = self.counts.drain().collect();
+            out.window(self.start, self.samples, &mut hits)?;
+            self.windows_written += 1;
+        }
+        self.samples = 0;
+        self.counts.clear();
+        Ok(())
+    }
+
+    /// Windows written so far.
+    #[must_use]
+    pub const fn windows_written(&self) -> u64 {
+        self.windows_written
+    }
+}
+
+/// Turns polled key states into press and release records.
+#[derive(Debug, Clone)]
+pub struct KeyTracker {
+    down: [bool; 256],
+}
+
+impl Default for KeyTracker {
+    fn default() -> Self {
+        Self { down: [false; 256] }
+    }
+}
+
+impl KeyTracker {
+    /// Feeds the current state of every key (`is_down(vk)` for 1..=254) and returns the
+    /// changes since the last call, as `(key, down)`.
+    pub fn poll(&mut self, mut is_down: impl FnMut(u32) -> bool) -> Vec<(u32, bool)> {
+        let mut changes = Vec::new();
+        for vk in 1u32..=254 {
+            let now = is_down(vk);
+            let slot = &mut self.down[vk as usize];
+            if now != *slot {
+                *slot = now;
+                changes.push((vk, now));
+            }
+        }
+        changes
+    }
+
+    /// Releases every key that is down (when the game loses focus) and returns the
+    /// releases.
+    pub fn release_all(&mut self) -> Vec<(u32, bool)> {
+        let mut changes = Vec::new();
+        for (vk, d) in self.down.iter_mut().enumerate() {
+            if *d {
+                *d = false;
+                changes.push((vk as u32, false));
+            }
+        }
+        changes
+    }
+}
+
+/// Moves a value that points into the copied part of a stack (`[orig_lo, orig_lo +
+/// len)`) to the same place in the copy at `copy_lo`. Other values are returned as they
+/// are.
+#[must_use]
+pub const fn rebase(value: u64, orig_lo: u64, len: u64, copy_lo: u64) -> u64 {
+    if value >= orig_lo && value - orig_lo < len {
+        copy_lo + (value - orig_lo)
+    } else {
+        value
+    }
+}

@@ -57,6 +57,7 @@ The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may
 | T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 (done: `ShStatus`) | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
 | T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
 | T0 | `sledgehammer-trace` | No | 1b | Gameplay trace format, episodes and trace queries |
+| T3 | `sledgehammer-recorder` | No | 1b | Background sampling recorder that writes traces (Windows) |
 | T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures, RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
 | T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
 | T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
@@ -102,6 +103,10 @@ flowchart TD
   mcp --> scan
   trace[sledgehammer-trace T0]
   mcp --> trace
+  recorder[sledgehammer-recorder T3]
+  recorder --> trace
+  recorder --> scan
+  recorder --> seh
 ```
 
 Release 1 and 1b crates and their dependencies. Arrows point from a crate to what it depends on.
@@ -149,7 +154,7 @@ Goal: no hand-mapping. Each stage feeds the next, and anything a verified stage 
 | --- | --- | --- |
 | 1. Harvest: RTTI classes, code-referenced strings, name/function registries (pointer tables and call-site registrations, string or hashed names) | `sledgehammer-discover::catalog`, CLI `catalog <exe> --out <file>` | Built |
 | 2. Name: call graph and globals for context; rules name registry entries and RTTI slots; an AI model names the rest through an MCP tool server; every name carries an evidence grade and better evidence always wins | `sledgehammer-discover::{callgraph, naming}`, crate `sledgehammer-mcp` (bin `sledgehammer-mcp <exe> --names <file>`) | Built |
-| 3. Verify in the running game. Part 1, built: the trace format (`sledgehammer-trace`: compact binary windows of sampled functions, inputs, events, screenshots), automatic episodes, and the queries the model asks through `sledgehammer-mcp --trace` (`trace_episodes`, `trace_contrast`, `trace_around`, `trace_timeline`), with names backed by a trace proposed as `live_traced`. Part 2: the in-game background recorder (a sampling thread in a developer-only `dev-*` build: no hooks). Part 3: scripted AI play replayed overnight by the self-test harness | `sledgehammer-trace`, `sledgehammer-mcp` | Part 1 built |
+| 3. Verify in the running game. Part 1, built: the trace format (`sledgehammer-trace`: compact binary windows of sampled functions, inputs, events, screenshots), automatic episodes, and the queries the model asks through `sledgehammer-mcp --trace` (`trace_episodes`, `trace_contrast`, `trace_around`, `trace_timeline`), with names backed by a trace proposed as `live_traced`. Part 2, built: the in-game background recorder (`sledgehammer-recorder`: a sampling thread suspends each game thread for microseconds, copies registers and the top of the stack into a preallocated buffer, resumes it, then unwinds the copy; no hooks, no patched bytes), run by the self-test harness as the `record` scenario (`Record-<game>.cmd`). Part 3: scripted AI play replayed overnight by the self-test harness | `sledgehammer-trace`, `sledgehammer-recorder`, `sledgehammer-mcp`, self-test `record` scenario | Parts 1 and 2 built |
 | 4. Bind: typed bindings generated from verified anchors | planned | — |
 
 The catalog file holds game strings and class names and stays on the developer's machine; `Catalog::counts` is the shareable summary. Imports are not harvested yet (the PE import reader lives in `sledgehammer-rt`, a higher tier).

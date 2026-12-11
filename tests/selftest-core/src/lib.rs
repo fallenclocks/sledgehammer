@@ -17,6 +17,9 @@
 //! results and the crash report, closes the game and removes everything it installed.
 //! The `gate-refusal` scenario adds a module that is always loaded to the gate's
 //! anti-cheat list and checks that the gate refuses at Stage 0 and nothing is hooked.
+//! The `record` scenario (not part of the default run) boots the same way, starts the
+//! background recorder from `sledgehammer-recorder` at Stage 1 and keeps it running
+//! while someone plays, writing `Sledgehammer\_runtime\traces\<nonce>.shtrace`.
 //!
 //! This DLL is a developer tool. It never ships inside a framework.
 
