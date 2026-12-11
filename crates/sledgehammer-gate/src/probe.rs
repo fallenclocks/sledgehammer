@@ -1,3 +1,5 @@
+// Ported from fable-ext: crates/fablex-stage/src/safety_gate.rs @ fb986d3
+
 //! Gathers [`GateInputs`] from the running process.
 
 use std::path::{Path, PathBuf};

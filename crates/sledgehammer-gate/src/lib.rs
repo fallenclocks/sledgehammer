@@ -1,3 +1,7 @@
+// Ported from fable-ext: crates/fablex-stage/src/safety_gate.rs @ fb986d3
+// Also merges backlot's anti-cheat module names and online launch flags from
+// crates/backlot-loader/src/lib.rs @ 729b764 (backlot is MIT OR Apache-2.0).
+
 //! Single-player safety gate.
 //!
 //! The gate decides whether a framework may arm: install hooks, patch memory and load
