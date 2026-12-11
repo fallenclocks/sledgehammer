@@ -452,6 +452,7 @@ dependencies = [
  "sha2",
  "sledgehammer-abi",
  "sledgehammer-gate",
+ "sledgehammer-io",
  "tempfile",
 ]
 

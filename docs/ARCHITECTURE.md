@@ -84,9 +84,10 @@ flowchart TD
   io --> hook
   proxy --> abi
   proxy --> seh
-  rt --> proxy
-  rt --> seh
-  rt --> hook
+  gate[sledgehammer-gate T2]
+  gate --> abi
+  rt --> abi
+  rt --> gate
   rt --> io
 ```
 
@@ -184,7 +185,7 @@ Status: **done** for hosted CI (`sledgehammer-io::swapchain`, tested on WARP in 
 
 ### 5.7 `sledgehammer-rt`
 
-Status: **in progress** (build identity, import scan and the stage machine are done; the `Present` hook from `sledgehammer-io` is wired in next).
+Status: **done** for release 1. The core DLL's bootstrap export calls Stage 0; `Present` and `ExitProcess` reach the boot through `sledgehammer-io`'s frame and exit callbacks, which Stage 0 registers. The framework installs the swapchain hooks in its own Stage 0 with its hook backend. `-rt` doesn't depend on `-proxy`: the proxy config's boot-path variable name is passed in as an option.
 
 - **Build identity:** SHA-256, PE file version and Steam build of the game EXE, cached between launches in a folder the framework chooses. Used by logs, self-test results and a framework's address table.
 - **Import scan:** reads the EXE's import table, for diagnosing proxy conflicts.

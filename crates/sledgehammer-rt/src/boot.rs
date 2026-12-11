@@ -16,14 +16,21 @@
 //!   [`Framework::stage1`], the framework's own init. If no `Present` arrives within
 //!   [`BootOptions::stage1_fallback`], a timer thread runs Stage 1 anyway.
 //! * Every later `Present` calls [`Framework::tick`].
+//! * When the game calls `ExitProcess`, [`Framework::shutdown`] runs.
+//!
+//! The `Present` and `ExitProcess` calls arrive through `sledgehammer-io`: after Stage 0,
+//! the boot registers [`StagedBoot::on_present`] and [`StagedBoot::on_process_exit`] as
+//! the frame and exit callbacks in [`sledgehammer_io::frame`] (turn that off with
+//! [`BootOptions::io_callbacks`]). The framework installs the hooks themselves in its
+//! [`Framework::stage0`], with [`sledgehammer_io::swapchain::install`] and its own
+//! hook backend.
 //!
 //! The gate never loosens within a process. When a re-check is stricter than the verdict in
 //! force, the boot moves to [`BootStage::Disarmed`] and calls [`Framework::disarm`], and the
 //! framework is never called again except for [`Framework::shutdown`].
 //!
 //! A framework keeps one [`StagedBoot`] for the life of the process, usually in a
-//! `static OnceLock<Arc<StagedBoot<MyFramework>>>`, and calls [`StagedBoot::on_present`]
-//! from its frame callback. Nothing here returns player-facing codes: the framework maps
+//! `static OnceLock<Arc<StagedBoot<MyFramework>>>`. Nothing here returns player-facing codes: the framework maps
 //! [`BootError`], [`BootEvent`] and gate reasons to its own messages.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use sledgehammer_abi::ShStatus;
 use sledgehammer_gate::{self as gate, GateInputs, GateProfile, OnlineState, Verdict};
+use sledgehammer_io::frame;
 
 use crate::build_id::{probe_build_identity, BuildIdentity};
 use crate::exe_filter::{ExeFilter, ExeRefusal};
@@ -43,6 +51,9 @@ pub const DEFAULT_STAGE1_FALLBACK: Duration = Duration::from_secs(30);
 
 /// How often the fallback timer thread checks whether it is still needed.
 const FALLBACK_POLL: Duration = Duration::from_millis(200);
+
+/// How long [`StagedBoot::on_process_exit`] waits for a frame in flight before giving up.
+const EXIT_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Boot progress, as [`StagedBoot::stage`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -193,6 +204,9 @@ pub trait Framework: Send + 'static {
     }
 
     /// A gate re-check refused after Stage 0: remove hooks and stop running mods.
+    ///
+    /// The boot has already stopped calling [`Framework::tick`], so `Present` hooks that
+    /// stay installed do nothing for the framework.
     fn disarm(&mut self, verdict: &Verdict) {
         let _ = verdict;
     }
@@ -228,6 +242,11 @@ pub struct BootOptions {
     /// How gate inputs are gathered. `None` probes the current process
     /// ([`sledgehammer_gate::probe`]); tests and tools pass their own.
     pub gate_probe: Option<GateProbe>,
+    /// After Stage 0, register [`StagedBoot::on_present`] and
+    /// [`StagedBoot::on_process_exit`] as the process-wide frame and exit callbacks in
+    /// [`sledgehammer_io::frame`]. Default `true`. Turn it off when the framework drives
+    /// the boot from its own hooks or from [`StagedBoot::tick`].
+    pub io_callbacks: bool,
 }
 
 impl Default for BootOptions {
@@ -240,6 +259,7 @@ impl Default for BootOptions {
             boot_path_env: None,
             exe_path: None,
             gate_probe: None,
+            io_callbacks: true,
         }
     }
 }
@@ -254,6 +274,7 @@ impl std::fmt::Debug for BootOptions {
             .field("boot_path_env", &self.boot_path_env)
             .field("exe_path", &self.exe_path)
             .field("gate_probe", &self.gate_probe.as_ref().map(|_| "custom"))
+            .field("io_callbacks", &self.io_callbacks)
             .finish()
     }
 }
@@ -470,6 +491,9 @@ impl<F: Framework> StagedBoot<F> {
         st.framework.event(&BootEvent::Stage0Complete);
         drop(st);
 
+        if self.opts.io_callbacks {
+            self.attach_io_callbacks();
+        }
         if let Some(after) = self.opts.stage1_fallback.filter(|d| !d.is_zero()) {
             self.spawn_stage1_fallback(generation, after);
         }
@@ -537,14 +561,58 @@ impl<F: Framework> StagedBoot<F> {
         self.recheck_locked(&mut st, GateCheck::OnlineChange, online)
     }
 
-    /// Shuts the framework down (for example from an `ExitProcess` hook). A stale fallback
-    /// timer does nothing afterwards. The gate verdict stays in force if Stage 0 runs again.
+    /// Shuts the framework down. A stale fallback timer does nothing afterwards, and the
+    /// `sledgehammer-io` callbacks are removed. The gate verdict stays in force if Stage 0
+    /// runs again.
     pub fn shutdown(&self) {
         let mut st = self.lock();
+        self.shutdown_locked(&mut st);
+    }
+
+    /// Call when the game calls `ExitProcess` (the boot registers this with
+    /// `sledgehammer-io`). Gives a frame in flight up to two seconds to finish, then shuts
+    /// down. If the lock is still busy after that, it returns without shutting down rather
+    /// than hang the exit.
+    pub fn on_process_exit(&self) {
+        let deadline = Instant::now() + EXIT_LOCK_WAIT;
+        let mut st = loop {
+            match self.state.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return,
+            }
+        };
+        self.shutdown_locked(&mut st);
+    }
+
+    /// Registers this boot's `Present` and `ExitProcess` handlers with `sledgehammer-io`.
+    /// Stage 0 does this itself when [`BootOptions::io_callbacks`] is set.
+    pub fn attach_io_callbacks(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        frame::set_frame_callback(Some(Arc::new(move |dt| {
+            if let Some(boot) = weak.upgrade() {
+                boot.on_present(dt);
+            }
+        })));
+        let weak = Arc::downgrade(self);
+        frame::set_exit_callback(Some(Arc::new(move || {
+            if let Some(boot) = weak.upgrade() {
+                boot.on_process_exit();
+            }
+        })));
+    }
+
+    fn shutdown_locked(&self, st: &mut MutexGuard<'_, State<F>>) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let stage = self.stage();
         if stage == BootStage::NotBooted {
             return;
+        }
+        if self.opts.io_callbacks {
+            frame::set_frame_callback(None);
         }
         if stage != BootStage::Faulted {
             let _ = catch_unwind(AssertUnwindSafe(|| st.framework.shutdown()));
