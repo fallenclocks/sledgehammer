@@ -20,6 +20,8 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-hook/src/minhook_backend.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 | `crates/sledgehammer-seh/src/seh_guard.c` | `crates/fablex-stage/src/seh_guard.c` | fb986d3 |
 | `crates/sledgehammer-seh/src/lib.rs` | `crates/fablex-stage/src/crash_protocol.rs` | fb986d3 |
+| `tests/dummy-dx12-host/src/dx12.rs` | `tests/dummy-dx12-host/src/main.rs` | fb986d3 |
+| `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | fb986d3 |
 
 ## Code ported from backlot
 

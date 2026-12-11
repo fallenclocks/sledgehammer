@@ -5,6 +5,10 @@ members = [
     "crates/sledgehammer-gate",
     "crates/sledgehammer-hook",
     "crates/sledgehammer-seh",
+    "tests/dummy-dx12-host",
+    "tests/dummy-dx12-host/api",
+    "tests/dummy-dx12-host/faulty-plugin",
+    "tests/dummy-dx12-host/hook-plugin",
 ]
 
 [workspace.package]
