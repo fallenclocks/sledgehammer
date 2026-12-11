@@ -13,6 +13,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "dummy-dx12-host"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "dummy-host-api",
+ "windows",
+]
+
+[[package]]
+name = "dummy-faulty-plugin"
+version = "0.0.0"
+dependencies = [
+ "dummy-host-api",
+]
+
+[[package]]
+name = "dummy-hook-plugin"
+version = "0.0.0"
+dependencies = [
+ "dummy-host-api",
+]
+
+[[package]]
+name = "dummy-host-api"
+version = "0.0.0"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -25,6 +25,8 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-proxy/src/macros.rs` | `crates/fablex-proxy/src/stubs.rs` | fb986d3 |
 | `crates/sledgehammer-proxy/defs/version.def` | `crates/fablex-proxy/version.def` | fb986d3 |
 | `crates/sledgehammer-proxy/defs/winhttp.def` | `crates/fablex-proxy/winhttp.def` | fb986d3 |
+| `tests/dummy-dx12-host/src/dx12.rs` | `tests/dummy-dx12-host/src/main.rs` | fb986d3 |
+| `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | `tests/dummy-dx12-host/faulty-plugin/src/lib.rs` | fb986d3 |
 
 ## Vendored and linked libraries
 
