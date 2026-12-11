@@ -113,6 +113,7 @@ impl Plugin {
             module,
             vtable,
             name,
+            owner,
         })
     }
 
