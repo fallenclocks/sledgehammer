@@ -6,6 +6,8 @@ Parts of Sledgehammer are ported from [fable-ext](https://github.com/fallenclock
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `crates/sledgehammer-hook/src/lib.rs` (`HookBackend`, `UnsupportedBackend`) | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
+| `crates/sledgehammer-hook/src/minhook_backend.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 
 ## Vendored and linked libraries
 
@@ -13,3 +15,4 @@ Dependency licenses are checked by `cargo deny` (see `deny.toml`). Vendored C co
 
 | Library | License | Used by |
 | --- | --- | --- |
+| [MinHook](https://github.com/TsudaKageyu/minhook), via the [`minhook`](https://crates.io/crates/minhook) crate `=0.9.0` (Windows only, built from source by the crate) | BSD-2-Clause (MinHook), MIT (crate) | `sledgehammer-hook` |
