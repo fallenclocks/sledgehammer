@@ -4,6 +4,14 @@
 
 Parts of Sledgehammer are ported from [fable-ext](https://github.com/fallenclocks/fable-ext), where they are licensed MPL-2.0. That code was written by the same author, who relicenses it here under `MIT OR Apache-2.0`. Each port records its source below with the fable-ext commit it was copied from.
 
+Every ported file starts with a header comment in its first 20 lines:
+
+```
+// Ported from fable-ext: crates/fablex-proxy/src/iat.rs @ fb986d3
+```
+
+and gets one row here with the same source path and commit. The CI job "Release guards" (`scripts/release-guard.py provenance`) fails when a header has no row, a row has no header or no tracked file, or the two disagree. A file merged from several fable-ext files names its main source in the header and the row, and lists the others in its header comment below that line.
+
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
 | `crates/sledgehammer-gate/src/lib.rs` | `crates/fablex-stage/src/safety_gate.rs` | `fb986d3` |

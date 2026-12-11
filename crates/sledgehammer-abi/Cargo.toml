@@ -8,5 +8,8 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.sledgehammer]
+ships = "player"
+
 [lints]
 workspace = true
