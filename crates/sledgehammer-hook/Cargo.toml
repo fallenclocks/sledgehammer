@@ -1,0 +1,36 @@
+[package]
+name = "sledgehammer-hook"
+description = "Function hooks by resolved address: the HookBackend trait and its MinHook backend."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[dependencies]
+tracing = "0.1"
+
+# The minhook crate's build script only supports Windows targets. Keep it on the
+# exact version fable-ext uses so Cargo unifies the two and a process links one
+# MinHook state, not two.
+[target.'cfg(windows)'.dependencies]
+minhook = "=0.9.0"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+] }
+
+[lints]
+workspace = true

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/sledgehammer-abi", "crates/sledgehammer-gate", "crates/sledgehammer-seh"]
+members = [
+    "crates/sledgehammer-abi",
+    "crates/sledgehammer-gate",
+    "crates/sledgehammer-hook",
+    "crates/sledgehammer-seh",
+]
 
 [workspace.package]
 version = "0.0.0"
