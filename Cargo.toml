@@ -6,6 +6,7 @@ members = [
     "crates/sledgehammer-hook",
     "crates/sledgehammer-proxy",
     "crates/sledgehammer-proxy-dll",
+    "crates/sledgehammer-rt",
     "crates/sledgehammer-seh",
     "tests/dummy-dx12-host",
     "tests/dummy-dx12-host/api",
