@@ -12,6 +12,7 @@ members = [
     "crates/sledgehammer-rt",
     "crates/sledgehammer-scan",
     "crates/sledgehammer-seh",
+    "crates/sledgehammer-trace",
     "tests/dummy-dx12-host",
     "tests/dummy-dx12-host/api",
     "tests/dummy-dx12-host/faulty-plugin",

@@ -12,8 +12,14 @@
 //!    replaces a name with better evidence; the verify stage later upgrades names it
 //!    confirms in the running game.
 //!
-//! `search_strings` and `search_names` help it find its way. Every answer is compact
-//! JSON meant for a model, not a person.
+//! `search_strings` and `search_names` help it find its way.
+//!
+//! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
+//! `trace_episodes`, `trace_contrast`, `trace_around` and `trace_timeline`: what ran
+//! while the player did what. A name backed by a trace can be proposed as
+//! [`Evidence::LiveTraced`].
+//!
+//! Every answer is compact JSON meant for a model, not a person.
 //!
 //! The server reads files and runs no game code. Its answers hold the game's strings and
 //! names: run it on the developer's own machine, with a model the developer chose.
@@ -21,12 +27,15 @@
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::{harvest, Catalog};
 use sledgehammer_discover::naming::{
     rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
 };
 use sledgehammer_scan::{PeImage, Rva};
+use sledgehammer_trace::query::{key_code, key_name, was_seen};
+use sledgehammer_trace::{around, contrast, episodes, timeline, Episode, Trace, Trigger};
 
 /// MCP protocol version this server implements when the client asks for none it knows.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -42,6 +51,8 @@ pub struct Session {
     index: ContextIndex,
     book: NameBook,
     names_path: Option<PathBuf>,
+    exe_sha256: String,
+    traces: Vec<(String, Trace, Vec<Episode>)>,
 }
 
 impl Session {
@@ -65,13 +76,36 @@ impl Session {
         for record in rule_names(&catalog).names.into_values() {
             book.offer(record);
         }
+        let exe_sha256 = Sha256::digest(exe_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Ok(Self {
             catalog,
             graph,
             index,
             book,
             names_path,
+            exe_sha256,
+            traces: Vec::new(),
         })
+    }
+
+    /// Adds a gameplay trace, labelled `label` (usually its file name).
+    ///
+    /// # Errors
+    /// The trace was recorded on a different EXE.
+    pub fn add_trace(&mut self, label: &str, trace: Trace) -> Result<(), String> {
+        if !trace.exe_sha256.is_empty() && !trace.exe_sha256.eq_ignore_ascii_case(&self.exe_sha256)
+        {
+            return Err(format!(
+                "{label}: recorded on EXE {} but this is {}",
+                trace.exe_sha256, self.exe_sha256
+            ));
+        }
+        let eps = episodes(&trace);
+        self.traces.push((label.to_owned(), trace, eps));
+        Ok(())
     }
 
     /// The current name book.
@@ -89,7 +123,7 @@ impl Session {
         let result = match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_list() })),
+            "tools/list" => Ok(json!({ "tools": tool_list(!self.traces.is_empty()) })),
             "tools/call" => Ok(self.call(&params)),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -114,6 +148,10 @@ impl Session {
             "search_strings" => self.search_strings(&args),
             "search_names" => self.search_names(&args),
             "propose_name" => self.propose_name(&args),
+            "trace_episodes" => self.trace_episodes(&args),
+            "trace_contrast" => self.trace_contrast(&args),
+            "trace_around" => self.trace_around(&args),
+            "trace_timeline" => self.trace_timeline(&args),
             other => Err(format!("unknown tool '{other}'")),
         };
         match out {
@@ -142,6 +180,12 @@ impl Session {
             "named": self.book.names.len(),
             "named_by_evidence": by_evidence,
             "catalog": counts,
+            "traces": self.traces.iter().map(|(l, t, e)| json!({
+                "label": l,
+                "duration_ms": t.duration_ms(),
+                "episodes": e.len(),
+                "truncated": t.truncated,
+            })).collect::<Vec<_>>(),
             "workflow": "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced",
         })
     }
@@ -228,9 +272,27 @@ impl Session {
         if self.graph.callers(rva).is_empty()
             && self.graph.callees(rva).is_empty()
             && self.book.get(rva).is_none()
+            && !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0))
         {
             return Err(format!("{} is not a known function", hex(rva)));
         }
+        let evidence = match args.get("evidence").and_then(Value::as_str) {
+            None | Some("ai_proposed") => Evidence::AiProposed,
+            Some("live_traced") => {
+                if !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0)) {
+                    return Err(format!(
+                        "live_traced needs a loaded trace in which {} ran",
+                        hex(rva)
+                    ));
+                }
+                Evidence::LiveTraced
+            }
+            Some(other) => {
+                return Err(format!(
+                    "evidence must be ai_proposed or live_traced, not {other}"
+                ))
+            }
+        };
         let mut notes = Vec::new();
         if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
             notes.push(r.chars().take(500).collect());
@@ -238,7 +300,7 @@ impl Session {
         let outcome = self.book.offer(NameRecord {
             rva,
             name,
-            evidence: Evidence::AiProposed,
+            evidence,
             #[allow(clippy::cast_possible_truncation)]
             confidence: confidence as f32,
             notes,
@@ -249,6 +311,131 @@ impl Session {
             .get(rva)
             .map(|n| json!({ "name": n.name, "evidence": evidence_name(n.evidence) }));
         Ok(json!({ "outcome": outcome, "current": current }))
+    }
+
+    fn trace(&self, args: &Value) -> Result<&(String, Trace, Vec<Episode>), String> {
+        if self.traces.is_empty() {
+            return Err("no trace loaded (start the server with --trace <file>)".into());
+        }
+        let i = args.get("trace").and_then(Value::as_u64).unwrap_or(0);
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| self.traces.get(i))
+            .ok_or_else(|| format!("trace {i} is not loaded"))
+    }
+
+    fn named(&self, rva: u32) -> Value {
+        let n = self.book.get(Rva(rva));
+        json!({
+            "rva": hex(Rva(rva)),
+            "name": n.map(|n| &n.name),
+            "evidence": n.map(|n| evidence_name(n.evidence)),
+        })
+    }
+
+    fn rates(&self, list: &[sledgehammer_trace::Contrast]) -> Vec<Value> {
+        list.iter()
+            .map(|c| {
+                let mut v = self.named(c.rva);
+                v["a"] = json!((c.a * 100.0).round() / 100.0);
+                v["b"] = json!((c.b * 100.0).round() / 100.0);
+                v
+            })
+            .collect()
+    }
+
+    fn trace_episodes(&self, args: &Value) -> Result<Value, String> {
+        let (_, _, eps) = self.trace(args)?;
+        let (limit, offset) = page(args);
+        let items: Vec<Value> = eps
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| json!({ "id": e.id, "start_ms": e.start, "end_ms": e.end, "keys": e.keys, "events": e.events }))
+            .collect();
+        Ok(json!({ "total": eps.len(), "items": items }))
+    }
+
+    fn trace_contrast(&self, args: &Value) -> Result<Value, String> {
+        let (_, trace, eps) = self.trace(args)?;
+        let ids = |key: &str| -> Result<Option<Vec<usize>>, String> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|i| *i < eps.len())
+                            .ok_or_else(|| format!("bad episode id {v}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some),
+                Some(v) => Err(format!("{key} must be a list of episode ids, not {v}")),
+            }
+        };
+        let a = ids("a")?.ok_or("a (episode ids) is required")?;
+        let b = ids("b")?.unwrap_or_else(|| (0..eps.len()).filter(|i| !a.contains(i)).collect());
+        if a.is_empty() || b.is_empty() {
+            return Err("a and b each need at least one episode".into());
+        }
+        let ranges = |ids: &[usize]| {
+            ids.iter()
+                .map(|&i| eps[i].windows.clone())
+                .collect::<Vec<_>>()
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let min = args.get("min_rate").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+        let (limit, _) = page(args);
+        let list = contrast(trace, &ranges(&a), &ranges(&b), min, limit);
+        Ok(json!({ "a": a, "b": b, "functions": self.rates(&list) }))
+    }
+
+    fn trace_around(&self, args: &Value) -> Result<Value, String> {
+        let (_, trace, _) = self.trace(args)?;
+        let trigger = if let Some(k) = args.get("key").and_then(Value::as_str) {
+            Trigger::Key(key_code(k).ok_or_else(|| format!("unknown key {k}"))?)
+        } else if let Some(kind) = args.get("event").and_then(Value::as_str) {
+            let detail = args.get("detail").and_then(Value::as_str).unwrap_or("");
+            Trigger::Event(kind.to_owned(), detail.to_owned())
+        } else {
+            return Err("give key (like SPACE or W) or event (like load)".into());
+        };
+        let before = args
+            .get("before_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(1000);
+        let after = args.get("after_ms").and_then(Value::as_u64).unwrap_or(500);
+        let (limit, _) = page(args);
+        let r = around(trace, &trigger, before, after, limit);
+        Ok(json!({
+            "trigger": match &trigger { Trigger::Key(k) => key_name(*k), Trigger::Event(k, d) => format!("{k} {d}").trim().to_owned() },
+            "occurrences": r.occurrences,
+            "functions": self.rates(&r.functions),
+            "legend": "a = share of windows after the trigger in which it ran, b = before",
+        }))
+    }
+
+    fn trace_timeline(&self, args: &Value) -> Result<Value, String> {
+        let (_, trace, eps) = self.trace(args)?;
+        let rva = rva_arg(args)?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(50, |v| usize::try_from(v).unwrap_or(50))
+            .clamp(1, MAX_LIMIT);
+        let points = timeline(trace, rva.0, limit);
+        let in_episodes: Vec<usize> = eps
+            .iter()
+            .filter(|e| points.iter().any(|(t, _)| *t >= e.start && *t < e.end))
+            .map(|e| e.id)
+            .collect();
+        Ok(json!({
+            "function": self.named(rva.0),
+            "points": points.iter().map(|(t, c)| json!([t, c])).collect::<Vec<_>>(),
+            "episodes": in_episodes,
+            "legend": "points are [ms, samples]",
+        }))
     }
 
     fn save(&self) -> Result<(), String> {
@@ -276,10 +463,10 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tool_list() -> Value {
+fn tool_list(traces: bool) -> Value {
     let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
-    json!([
+    let mut tools = json!([
         {
             "name": "overview",
             "description": "Counts: functions, call edges, names by evidence grade, catalog totals.",
@@ -314,12 +501,56 @@ fn tool_list() -> Value {
                     "rva": rva,
                     "name": { "type": "string", "description": "Like Ped::SetHealth or SpawnVehicle" },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" }
+                    "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" },
+                    "evidence": { "type": "string", "enum": ["ai_proposed", "live_traced"], "description": "live_traced only when a trace query showed it runs when, and only when, the named action happens" }
                 },
                 "required": ["rva", "name", "confidence"]
             }
         }
-    ])
+    ]);
+    if traces {
+        let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });
+        let more = json!([
+            {
+                "name": "trace_episodes",
+                "description": "Stretches of steady play in a gameplay trace: time span, keys held, events (loads, markers, script steps).",
+                "inputSchema": { "type": "object", "properties": { "trace": trace, "limit": limit, "offset": { "type": "integer", "minimum": 0 } } }
+            },
+            {
+                "name": "trace_contrast",
+                "description": "Functions that run in episodes a but rarely in episodes b (default: all other episodes), ranked, with names.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "a": { "type": "array", "items": { "type": "integer" } },
+                    "b": { "type": "array", "items": { "type": "integer" } },
+                    "min_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "limit": limit
+                }, "required": ["a"] }
+            },
+            {
+                "name": "trace_around",
+                "description": "Functions that start running right after a key press or an event, averaged over every occurrence.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "key": { "type": "string", "description": "Key name like SPACE, W, MOUSE_LEFT, PAD_0" },
+                    "event": { "type": "string", "description": "Event kind like load, marker, script" },
+                    "detail": { "type": "string" },
+                    "before_ms": { "type": "integer", "minimum": 0 },
+                    "after_ms": { "type": "integer", "minimum": 1 },
+                    "limit": limit
+                } }
+            },
+            {
+                "name": "trace_timeline",
+                "description": "When one function ran during the trace, and in which episodes.",
+                "inputSchema": { "type": "object", "properties": { "trace": trace, "rva": rva, "limit": limit }, "required": ["rva"] }
+            }
+        ]);
+        if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), more) {
+            a.extend(b);
+        }
+    }
+    tools
 }
 
 fn evidence_name(e: Evidence) -> String {

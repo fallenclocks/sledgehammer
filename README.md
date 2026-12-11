@@ -40,6 +40,8 @@ claude mcp add sledgehammer -- cargo run -q -p sledgehammer-mcp -- "C:\path\to\G
 
 Rules fill in what the game states outright (registry names, RTTI vtable slots). The model gets `next_unnamed`, `function_context`, `search_strings`, `search_names` and `propose_name`. Each name records its evidence grade, and an AI proposal never overwrites a name with better evidence. The name book holds game names, so keep it on your PC.
 
+Add `--trace session.shtrace` (as many as you like) to give the model gameplay traces: what ran while the player did what. It can then ask which functions run only while a key is held, what starts right after a key press or a loading screen, and when one function ran, and it can mark names backed by a trace as `live_traced`. The in-game recorder that writes these traces comes next.
+
 `survey`, `drill` and `catalog`'s printed summary are counts only, safe to paste into an issue. `find`, `rtti` and the catalog file hold the game's own strings and class names, so keep them on your PC.
 
 ## Building

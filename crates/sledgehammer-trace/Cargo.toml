@@ -1,0 +1,22 @@
+[package]
+name = "sledgehammer-trace"
+description = "Developer-only gameplay traces: a compact recording of which functions ran, inputs and events while someone plays, cut into episodes, with the queries an AI model asks of it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "developer"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
