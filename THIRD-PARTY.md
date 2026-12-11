@@ -14,7 +14,7 @@ and gets one row here with the same source path and commit. The CI job "Release 
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
-| `crates/sledgehammer-hook/src/lib.rs` (`HookBackend`, `UnsupportedBackend`) | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
+| `crates/sledgehammer-hook/src/lib.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 | `crates/sledgehammer-hook/src/minhook_backend.rs` | `crates/fablex-stage/src/addressing.rs` | `fb986d3` |
 
 ## Vendored and linked libraries
