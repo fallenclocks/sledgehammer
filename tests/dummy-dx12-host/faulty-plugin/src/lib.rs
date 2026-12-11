@@ -3,9 +3,9 @@
 
 //! Fixture plugin that raises a genuine hardware `STATUS_ACCESS_VIOLATION`
 //! (`0xC0000005`) from `on_present` once the host has presented [`FAULT_AT_FRAME`]
-//! frames. It tests crash isolation and attribution: today CI checks the host dies
-//! with that exception code; once `sledgehammer-seh` lands, the guarded call path
-//! must catch it and name this plugin instead.
+//! frames. It tests crash isolation and attribution: the host calls `on_present`
+//! inside `sledgehammer-seh`'s guard, and CI checks the fault is attributed to this
+//! plugin and callback.
 
 #![allow(unsafe_code)]
 

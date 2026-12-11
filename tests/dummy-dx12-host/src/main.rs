@@ -10,6 +10,7 @@
 //!   presenting, unloads it and checks the targets are restored.
 //! - `seh-crash`: loads `--plugin` (the fault fixture) and presents; the plugin must
 //!   raise an access violation from `on_present`, so returning at all is a failure.
+//!   `sledgehammer-seh` attributes the fault and the host exits with code 3.
 //! - `rtti`: walks MSVC RTTI for the fixture classes.
 //!
 //! In every mode, `--plugin <dll>` loads a plugin whose `on_present` runs each frame,
@@ -17,9 +18,12 @@
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
 //! it is loaded at startup.
 //!
-//! Exit codes: 0 pass, 1 check failed, 2 bad arguments. A fault that nothing catches
-//! ends the process with the exception code (`0xC0000005` for the fault fixture).
+//! Exit codes: 0 pass, 1 check failed, 2 bad arguments, 3 a plugin callback faulted
+//! and the SEH guard attributed it (see `crash.rs`). A fault with no attribution
+//! ends the process with the raw exception code, such as `0xC0000005`.
 
+#[cfg(windows)]
+mod crash;
 #[cfg(windows)]
 mod dx12;
 #[cfg(windows)]
@@ -135,8 +139,15 @@ mod host {
         fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
     }
 
-    /// Results the hook fixture produces while it is loaded.
-    const HOOKED: &[(&str, u64)] = &[("get_health", 1000), ("apply_damage", 25)];
+    /// Results the hook fixture produces while it is loaded. `short_ret` and
+    /// `short_neighbor` must be unchanged: the fixture expects the hook engine to
+    /// refuse the 3-byte function rather than corrupt its neighbour.
+    const HOOKED: &[(&str, u64)] = &[
+        ("get_health", 1000),
+        ("apply_damage", 25),
+        ("pre_detoured", 1012),
+        ("rip_relative", 142),
+    ];
 
     fn touch_version_import() {
         let mut handle = 0u32;
@@ -188,6 +199,7 @@ mod host {
         unsafe {
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
         }
+        crate::crash::install();
         touch_version_import();
         if let Some(name) = &args.expect_module {
             check_module(name)?;

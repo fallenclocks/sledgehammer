@@ -13,7 +13,8 @@
 //! - `rip_relative`: starts with a RIP-relative load, so a trampoline must fix up
 //!   the displacement when it relocates the prologue.
 //!
-//! All use the Win64 calling convention with four integer arguments.
+//! All use the Win64 calling convention with four integer arguments. The hook
+//! fixture (`hook-plugin`) hooks all but the short pair through `sledgehammer-hook`.
 
 #![allow(unsafe_code)]
 
