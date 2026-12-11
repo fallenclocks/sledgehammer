@@ -10,6 +10,23 @@ repository = "https://github.com/fallenclocks/sledgehammer"
 rust-version = "1.85"
 publish = false
 
+# Release guards (scripts/release-guard.py, CI job "Release guards").
+# Every crate sets [package.metadata.sledgehammer] ships = "player" or "developer".
+# Player crates are linked into framework downloads; developer crates never are.
+[workspace.metadata.sledgehammer.release-guard]
+# Developer-only Cargo features (live probes, the probe pipe server) start with this
+# prefix. A player release build must not enable any of them.
+developer-feature-prefix = "dev-"
+# Strings that must not appear in a release .dll or .exe, as ASCII or UTF-16LE.
+# Probe pipes are named \\.\pipe\sledgehammer-<name>.
+forbidden-binary-strings = [
+  "invoke_sandbox",
+  "inspect_object",
+  "diff_watch",
+  "ConnectNamedPipe",
+  "\\\\.\\pipe\\sledgehammer",
+]
+
 [workspace.lints.rust]
 # Unsafe code is denied everywhere. FFI modules opt in with #[allow(unsafe_code)]
 # and a SAFETY note on every block.
