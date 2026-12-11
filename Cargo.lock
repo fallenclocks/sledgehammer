@@ -440,6 +440,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sledgehammer-mcp"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sledgehammer-discover",
+ "sledgehammer-scan",
+ "tempfile",
+]
+
+[[package]]
 name = "sledgehammer-proxy"
 version = "0.0.0"
 dependencies = [

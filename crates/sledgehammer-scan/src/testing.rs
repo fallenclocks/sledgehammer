@@ -678,3 +678,67 @@ pub fn patch_pair() -> PatchPair {
         new_rvas,
     }
 }
+
+/// Functions in [`call_graph_game`].
+pub const CALL_GRAPH_FUNCTIONS: usize = 12;
+
+/// A small game for call-graph and naming tests.
+#[derive(Debug, Clone)]
+pub struct CallGraphGame {
+    /// The EXE file.
+    pub file: Vec<u8>,
+    /// Function RVAs F0..F11.
+    pub f: Vec<u32>,
+    /// The global F8 and F10 share.
+    pub global: u32,
+}
+
+/// F0..F7 are named by a pointer table. F8 calls F0, loads a string and writes a
+/// global. F9 calls F8. F10 reads the same global. F11 is slot 0 of `game::Actor`.
+#[must_use]
+pub fn call_graph_game() -> CallGraphGame {
+    let mut text = Blob::code(section_rva(0), 0x2000);
+    let mut rdata = Blob::data(section_rva(1), 0x2000);
+    let data = Blob::data(section_rva(2), 0x100);
+    let global = data.rva + 0x40;
+    let f: Vec<u32> = (0..CALL_GRAPH_FUNCTIONS)
+        .map(|i| text.rva + 0x100 * (i as u32 + 1))
+        .collect();
+    for i in 0..CALL_GRAPH_FUNCTIONS {
+        text.put(0x100 * (i + 1) + 0x70, &[0xC3]);
+    }
+    // Pointer table naming F0..F7.
+    for (i, &func) in f.iter().take(8).enumerate() {
+        let name = rdata.put_cstr(0x20 * i, &format!("NATIVE_{i}"));
+        rdata.put_u64(0x400 + 16 * i, DEFAULT_IMAGE_BASE + u64::from(name));
+        rdata.put_u64(0x408 + 16 * i, DEFAULT_IMAGE_BASE + u64::from(func));
+    }
+    let msg = rdata.put_cstr(0x300, "spawn failed: %s");
+    // F8
+    text.put_lea_rcx(0x900, msg);
+    text.put_call(0x907, f[0]);
+    text.put_mov_rax_rip(0x90C, global);
+    // F9
+    text.put_call(0xA00, f[8]);
+    // F10
+    text.put_mov_rax_rip(0xB00, global);
+    // F11 in a vtable.
+    rdata.put_rtti_vtable(0x800, DEFAULT_IMAGE_BASE, ".?AVActor@game@@", &[f[11]]);
+    // Unwind info and the exception directory.
+    rdata.put(0x1F00, &[0x01, 0x04, 0x00, 0x00]);
+    let pdata_rva = section_rva(3);
+    let mut pdata = Blob::data(pdata_rva, CALL_GRAPH_FUNCTIONS * 12);
+    for (i, &b) in f.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, b + 0x71);
+        pdata.put_u32(i * 12 + 8, rdata.rva + 0x1F00);
+    }
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (CALL_GRAPH_FUNCTIONS * 12) as u32)
+        .build_file();
+    CallGraphGame { file, f, global }
+}

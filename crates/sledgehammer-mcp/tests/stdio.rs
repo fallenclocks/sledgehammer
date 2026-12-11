@@ -1,0 +1,112 @@
+//! The server over stdio, the way an MCP client drives it.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+use sledgehammer_scan::testing::call_graph_game;
+
+#[test]
+fn ai_names_a_function_through_the_tools() {
+    let fx = call_graph_game();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("game.exe");
+    let names = dir.path().join("names.json");
+    std::fs::write(&exe, &fx.file).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+        .arg(&exe)
+        .arg("--names")
+        .arg(&names)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut next_id = 0;
+    let mut rpc = |method: &str, params: Value| -> Value {
+        next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": next_id, "method": method, "params": params });
+        writeln!(stdin, "{msg}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], next_id, "{reply}");
+        reply
+    };
+    let call = |rpc: &mut dyn FnMut(&str, Value) -> Value, name: &str, args: Value| -> Value {
+        let r = rpc("tools/call", json!({ "name": name, "arguments": args }));
+        assert!(r["result"]["isError"].is_null(), "{r}");
+        r["result"]["structuredContent"].clone()
+    };
+
+    let init = rpc(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let tools = rpc("tools/list", json!({}));
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+
+    let overview = call(&mut rpc, "overview", json!({}));
+    assert_eq!(
+        overview["named_by_evidence"]["registry_name"], 8,
+        "{overview}"
+    );
+    assert_eq!(overview["named_by_evidence"]["rtti_slot"], 1, "{overview}");
+
+    let f8 = format!("{:#x}", fx.f[8]);
+    let next = call(&mut rpc, "next_unnamed", json!({ "limit": 5 }));
+    assert_eq!(next["items"][0]["rva"], f8.as_str(), "{next}");
+
+    let ctx = call(&mut rpc, "function_context", json!({ "rva": f8 }));
+    assert_eq!(ctx["strings"][0], "spawn failed: %s");
+    assert_eq!(ctx["callees"][0]["name"], "NATIVE_0");
+
+    let found = call(&mut rpc, "search_strings", json!({ "query": "SPAWN" }));
+    assert_eq!(found["items"][0]["functions"][0]["rva"], f8.as_str());
+
+    let p = call(
+        &mut rpc,
+        "propose_name",
+        json!({ "rva": f8, "name": "SpawnPed", "confidence": 0.7, "reasoning": "logs spawn failed, calls NATIVE_0" }),
+    );
+    assert_eq!(p["outcome"], "added", "{p}");
+    let f3 = format!("{:#x}", fx.f[3]);
+    let kept = call(
+        &mut rpc,
+        "propose_name",
+        json!({ "rva": f3, "name": "Guess", "confidence": 0.99 }),
+    );
+    assert_eq!(kept["outcome"], "kept");
+    assert_eq!(kept["current"]["name"], "NATIVE_3");
+
+    let bad = rpc(
+        "tools/call",
+        json!({ "name": "propose_name", "arguments": { "rva": f8, "name": "X", "confidence": 3 } }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    let unknown = rpc("nope", json!({}));
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let found = call(&mut rpc, "search_names", json!({ "query": "spawnped" }));
+    assert_eq!(found["items"][0]["evidence"], "ai_proposed");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // The proposal was saved, and survives a restart without being overwritten by rules.
+    let saved: Value = serde_json::from_slice(&std::fs::read(&names).unwrap()).unwrap();
+    assert_eq!(saved["names"][fx.f[8].to_string()]["name"], "SpawnPed");
+    let session = sledgehammer_mcp::Session::open(&fx.file, Some(names)).unwrap();
+    assert_eq!(
+        session
+            .names()
+            .get(sledgehammer_scan::Rva(fx.f[8]))
+            .unwrap()
+            .name,
+        "SpawnPed"
+    );
+}
