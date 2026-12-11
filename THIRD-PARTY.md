@@ -27,6 +27,9 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-io/src/files/hooks.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
 | `crates/sledgehammer-seh/src/seh_guard.c` | `crates/fablex-stage/src/seh_guard.c` | fb986d3 |
 | `crates/sledgehammer-seh/src/lib.rs` | `crates/fablex-stage/src/crash_protocol.rs` | fb986d3 |
+| `crates/sledgehammer-seh/src/crashwatch/shm.rs` | `crates/fablex-stage/src/crash_protocol.rs` | `fb986d3` |
+| `crates/sledgehammer-seh/src/crashwatch/host.rs` | `crates/fablex-stage/src/crash_protocol.rs` | `fb986d3` |
+| `crates/sledgehammer-seh/src/crashwatch/watcher.rs` | `crates/fablex-stage/src/bin/crashwatch.rs` | `fb986d3` |
 | `crates/sledgehammer-proxy/src/lib.rs` | `crates/fablex-proxy/src/lib.rs` | fb986d3 |
 | `crates/sledgehammer-proxy/src/chain.rs` | `crates/fablex-proxy/src/chain.rs` | fb986d3 |
 | `crates/sledgehammer-proxy/src/iat.rs` | `crates/fablex-proxy/src/iat.rs` | fb986d3 |
