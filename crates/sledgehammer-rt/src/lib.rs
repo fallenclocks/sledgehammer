@@ -19,7 +19,7 @@ pub mod pe_imports;
 
 pub use boot::{
     BootError, BootEvent, BootOptions, BootStage, Framework, GateCheck, GateProbe, Stage0Context,
-    Stage1Trigger, StagedBoot, DEFAULT_STAGE1_FALLBACK,
+    Stage1Trigger, StagedBoot, DEFAULT_STAGE1_FALLBACK, STAGE1_FALLBACK_STACK_SIZE,
 };
 pub use build_id::{
     gating_build_string, probe_build_identity, probe_current_process, BuildIdentity, GameBuild,

@@ -55,6 +55,11 @@ const FALLBACK_POLL: Duration = Duration::from_millis(200);
 /// How long [`StagedBoot::on_process_exit`] waits for a frame in flight before giving up.
 const EXIT_LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// Stack size of the Stage 1 fallback thread. Stage 1 is a framework's whole init (script
+/// VMs, plugin loads), which can need more than a spawned thread's default 2 MiB; the
+/// render thread that runs it after a `Present` has the game's own, larger stack.
+pub const STAGE1_FALLBACK_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Boot progress, as [`StagedBoot::stage`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -710,6 +715,7 @@ impl<F: Framework> StagedBoot<F> {
         let boot = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("sledgehammer-stage1-fallback".to_owned())
+            .stack_size(STAGE1_FALLBACK_STACK_SIZE)
             .spawn(move || {
                 let deadline = Instant::now() + after;
                 while Instant::now() < deadline {
