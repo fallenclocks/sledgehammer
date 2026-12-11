@@ -25,6 +25,9 @@ pub enum Scenario {
     /// The plan names a module that is always loaded as an anti-cheat module; the gate
     /// must refuse at Stage 0 and nothing may be hooked.
     GateRefusal,
+    /// Run the full checks without the file redirect, then keep the background
+    /// recorder running while someone plays; the harness waits for the game to exit.
+    Record,
 }
 
 impl Scenario {
@@ -36,6 +39,7 @@ impl Scenario {
             Self::LateBoot => "late-boot",
             Self::Crash => "crash",
             Self::GateRefusal => "gate-refusal",
+            Self::Record => "record",
         }
     }
 }
@@ -62,6 +66,10 @@ const fn default_heartbeat_frames() -> u64 {
 
 const fn default_stage1_fallback_seconds() -> u64 {
     90
+}
+
+const fn default_record_window_ms() -> u32 {
+    100
 }
 
 const fn default_true() -> bool {
@@ -105,6 +113,12 @@ pub struct Plan {
     /// one that is always loaded, such as `kernel32.dll`.
     #[serde(default)]
     pub simulate_anti_cheat_module: Option<String>,
+    /// Record scenario: stop recording after this many seconds (0: until the game exits).
+    #[serde(default)]
+    pub record_seconds: u64,
+    /// Record scenario: window length in milliseconds.
+    #[serde(default = "default_record_window_ms")]
+    pub record_window_ms: u32,
 }
 
 impl Default for Plan {
@@ -119,6 +133,8 @@ impl Default for Plan {
             stage1_fallback_seconds: default_stage1_fallback_seconds(),
             expect_game_opens: true,
             simulate_anti_cheat_module: None,
+            record_seconds: 0,
+            record_window_ms: default_record_window_ms(),
         }
     }
 }
@@ -187,6 +203,9 @@ impl Plan {
         if self.scenario == Scenario::Crash && self.fault_after_frames == 0 {
             return Err(PlanError::Invalid("fault_after_frames must be at least 1"));
         }
+        if !(10..=10_000).contains(&self.record_window_ms) {
+            return Err(PlanError::Invalid("record_window_ms must be 10 to 10000"));
+        }
         let simulated = self
             .simulate_anti_cheat_module
             .as_deref()
@@ -247,10 +266,21 @@ mod tests {
             r#"{"scenario":"gate-refusal"}"#,
             r#"{"scenario":"full","simulate_anti_cheat_module":"kernel32.dll"}"#,
             r#"{"typo_field":1}"#,
+            r#"{"scenario":"record","record_window_ms":1}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn record_plan_parses() {
+        let plan =
+            Plan::parse(r#"{"scenario":"record","record_seconds":1200,"record_window_ms":50}"#)
+                .unwrap();
+        assert_eq!(plan.scenario, Scenario::Record);
+        assert_eq!(plan.record_seconds, 1200);
+        assert_eq!(plan.record_window_ms, 50);
     }
 
     #[test]

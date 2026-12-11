@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 sledgehammer-gate = { path = "../../crates/sledgehammer-gate" }
 sledgehammer-hook = { path = "../../crates/sledgehammer-hook" }
 sledgehammer-io = { path = "../../crates/sledgehammer-io" }
+sledgehammer-recorder = { path = "../../crates/sledgehammer-recorder" }
 sledgehammer-rt = { path = "../../crates/sledgehammer-rt" }
 sledgehammer-seh = { path = "../../crates/sledgehammer-seh" }
 serde = { version = "1.0", features = ["derive"] }

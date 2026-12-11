@@ -9,6 +9,7 @@ use sledgehammer_hook::{HookBackend, MinHookBackend};
 use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
+use sledgehammer_recorder::{Recorder, RecorderConfig};
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
 
@@ -53,6 +54,8 @@ pub(crate) struct TestCore {
     watcher_deadline: Option<Instant>,
     ticks: u64,
     done: bool,
+    /// Record scenario: the background recorder, kept running after the checks finish.
+    recorder: Option<Recorder>,
 }
 
 impl TestCore {
@@ -70,6 +73,7 @@ impl TestCore {
             watcher_deadline: None,
             ticks: 0,
             done: false,
+            recorder: None,
         }
     }
 
@@ -206,6 +210,10 @@ impl TestCore {
         if self.plan.scenario == Scenario::Crash {
             return;
         }
+        if self.plan.scenario == Scenario::Record {
+            self.start_recorder();
+            return;
+        }
 
         let path = self.root.join(REDIRECT_DIR).join(ORIGINAL_FILE);
         let (status, detail) = match std::fs::read_to_string(&path) {
@@ -236,6 +244,64 @@ impl TestCore {
         let ok = value == 7 && caught == -2;
         let detail = format!("returned {value} (want 7); panic returned {caught} (want -2)");
         self.case(SEH_GUARDED_CALL, Status::from_ok(ok), &detail);
+    }
+
+    /// Record scenario: starts the background recorder writing
+    /// `_runtime/traces/<nonce>.shtrace`.
+    fn start_recorder(&mut self) {
+        let out = self
+            .root
+            .join("_runtime/traces")
+            .join(format!("{}.shtrace", self.plan.nonce));
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                self.case(RECORD_STARTED, Status::Fail, &format!("no EXE path: {e}"));
+                return;
+            }
+        };
+        let mut cfg = RecorderConfig::new(out.clone(), exe);
+        cfg.window_ms = self.plan.record_window_ms;
+        if self.plan.record_seconds > 0 {
+            cfg.duration = Some(Duration::from_secs(self.plan.record_seconds));
+        }
+        match Recorder::start(cfg) {
+            Ok(r) => {
+                self.recorder = Some(r);
+                let detail = format!(
+                    "writing {} ({} ms windows, {}); press Pause to drop a marker",
+                    out.display(),
+                    self.plan.record_window_ms,
+                    if self.plan.record_seconds > 0 {
+                        format!("{} s", self.plan.record_seconds)
+                    } else {
+                        "until the game exits".to_string()
+                    }
+                );
+                self.case(RECORD_STARTED, Status::Pass, &detail);
+            }
+            Err(e) => self.case(RECORD_STARTED, Status::Fail, &format!("{e}")),
+        }
+    }
+
+    /// Record scenario: reports the frames and whether the recorder is sampling, then
+    /// writes `done`. The recorder keeps going until its time limit or the game exits.
+    fn finish_record(&mut self) {
+        let (status, detail) = checks::present_frames(
+            self.ticks,
+            PRESENTS.load(Ordering::Acquire),
+            self.present_path,
+        );
+        self.case(PRESENT_FRAMES, status, &detail);
+        let (status, detail) = match &self.recorder {
+            Some(r) => {
+                let s = r.stats();
+                checks::record_sampling(s.samples, s.game_samples, s.windows)
+            }
+            None => (Status::Fail, "the recorder is not running".to_string()),
+        };
+        self.case(RECORD_SAMPLING, status, &detail);
+        self.finish();
     }
 
     /// Settles `crashwatch.watcher` once the watcher's handshake is in, or fails it when
@@ -347,6 +413,9 @@ impl Framework for TestCore {
             Scenario::Full | Scenario::LateBoot if ticks >= self.plan.live_frames && !self.done => {
                 self.finish_live();
             }
+            Scenario::Record if ticks >= self.plan.live_frames && !self.done => {
+                self.finish_record();
+            }
             _ => {}
         }
     }
@@ -358,6 +427,9 @@ impl Framework for TestCore {
     }
 
     fn shutdown(&mut self) {
+        // Ask the recorder to stop without waiting: at process exit its thread may
+        // already be gone. It flushes every window, so at most one is lost.
+        drop(self.recorder.take());
         let ticks = self.ticks;
         if self.log.is_some() {
             self.log().shutdown(ticks);

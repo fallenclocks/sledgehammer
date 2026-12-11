@@ -348,6 +348,14 @@ impl<W: Write> TraceWriter<W> {
         self.end()
     }
 
+    /// Flushes the underlying writer, so what was written so far survives a crash.
+    ///
+    /// # Errors
+    /// The flush failed.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+
     /// Flushes and returns the writer.
     ///
     /// # Errors

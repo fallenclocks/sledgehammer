@@ -37,6 +37,10 @@ pub const FILES_GAME_OPENS: &str = "files.game_opens";
 /// Crash scenario: the deliberate fault. The core only writes `started`; the harness
 /// judges it from the crash report.
 pub const CRASH_GUARDED_FAULT: &str = "crash.guarded_fault";
+/// Record scenario: the background recorder started.
+pub const RECORD_STARTED: &str = "record.started";
+/// Record scenario: the recorder is sampling game functions and writing windows.
+pub const RECORD_SAMPLING: &str = "record.sampling";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";
@@ -75,6 +79,20 @@ pub fn cases(scenario: Scenario) -> &'static [&'static str] {
             CRASH_GUARDED_FAULT,
         ],
         Scenario::GateRefusal => &[PLAN_READ, BOOT_PROXY, GATE_STAGE0, GATE_NOTHING_HOOKED],
+        Scenario::Record => &[
+            PLAN_READ,
+            BOOT_PROXY,
+            GATE_STAGE0,
+            BUILD_IDENTITY,
+            CRASHWATCH_START,
+            HOOKS_SWAPCHAIN,
+            HOOKS_FILES,
+            BOOT_STAGE1,
+            CRASHWATCH_WATCHER,
+            RECORD_STARTED,
+            PRESENT_FRAMES,
+            RECORD_SAMPLING,
+        ],
     }
 }
 
@@ -170,6 +188,16 @@ pub fn game_opens(seen: u64, expected: bool) -> (Status, String) {
     )
 }
 
+/// `record.sampling`: the recorder took samples, found game functions on the stacks
+/// and wrote windows.
+#[must_use]
+pub fn record_sampling(samples: u64, game_samples: u64, windows: u64) -> (Status, String) {
+    let detail = format!(
+        "{samples} thread samples, {game_samples} with game functions on the stack, {windows} windows written"
+    );
+    (Status::from_ok(game_samples > 0 && windows > 0), detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,11 +278,21 @@ mod tests {
             Scenario::LateBoot,
             Scenario::Crash,
             Scenario::GateRefusal,
+            Scenario::Record,
         ] {
             let c = cases(s);
             assert_eq!(&c[..3], &[PLAN_READ, BOOT_PROXY, GATE_STAGE0]);
         }
         assert!(cases(Scenario::Crash).contains(&CRASH_GUARDED_FAULT));
         assert!(!cases(Scenario::GateRefusal).contains(&HOOKS_SWAPCHAIN));
+        assert!(cases(Scenario::Record).contains(&RECORD_SAMPLING));
+    }
+
+    #[test]
+    fn sampling_needs_game_frames_and_windows() {
+        assert_eq!(record_sampling(500, 120, 30).0, Status::Pass);
+        assert_eq!(record_sampling(500, 0, 30).0, Status::Fail);
+        assert_eq!(record_sampling(0, 0, 0).0, Status::Fail);
+        assert_eq!(record_sampling(500, 120, 0).0, Status::Fail);
     }
 }

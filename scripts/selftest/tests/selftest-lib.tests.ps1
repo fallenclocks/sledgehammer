@@ -56,6 +56,11 @@ $full = New-Plan $dummy 'full' 'abc' 'x.exe'
 Assert-That (-not $full.Contains('simulate_anti_cheat_module')) 'full simulates nothing'
 $json = $full | ConvertTo-Json | ConvertFrom-Json
 Assert-That ($json.live_frames -eq 300 -and $json.scenario -eq 'full') 'the plan serialises'
+Assert-That (-not $full.Contains('record_seconds')) 'full records nothing'
+$rec = New-Plan $dummy 'record' 'abc' 'x.exe' 600
+Assert-That ($rec.record_seconds -eq 600 -and $rec.record_window_ms -eq 100) 'record sets its time limit and window'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @() })
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a record run without a trace fails record.file'
 
 Write-Host 'firewall'
 $exe = 'C:\Games\FH6\ForzaHorizon6.exe'

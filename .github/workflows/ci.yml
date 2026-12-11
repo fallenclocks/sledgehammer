@@ -208,6 +208,25 @@ jobs:
           if ($code -ne 0) { throw "the self-test failed in the dummy host (exit code $code)" }
           if (Test-Path (Join-Path $game "version.dll")) { throw "the harness left version.dll in the game folder" }
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
+      - name: Record scenario in the dummy host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $game = Join-Path $env:RUNNER_TEMP "dummy-game"
+          $out = Join-Path $env:RUNNER_TEMP "selftest-record"
+          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -NoOpen
+          $code = $LASTEXITCODE
+          $run = Get-ChildItem $out -Directory | Select-Object -Last 1
+          foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt) {
+            Write-Host "::group::$($f.Directory.Name)/$($f.Name)"
+            Get-Content $f.FullName | Write-Host
+            Write-Host "::endgroup::"
+          }
+          if ($code -ne 0) { throw "the record scenario failed in the dummy host (exit code $code)" }
+          $trace = Get-ChildItem $run.FullName -Recurse -Filter *.shtrace | Select-Object -First 1
+          if (-not $trace -or $trace.Length -lt 64) { throw "no trace was written" }
+          Write-Host "trace: $($trace.Name), $($trace.Length) bytes"
+          if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
       - name: Assemble the self-test bundle
         shell: pwsh
         run: |

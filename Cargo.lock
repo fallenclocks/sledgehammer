@@ -467,6 +467,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sledgehammer-recorder"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+ "sledgehammer-scan",
+ "sledgehammer-seh",
+ "sledgehammer-trace",
+ "windows-sys",
+]
+
+[[package]]
 name = "sledgehammer-rt"
 version = "0.0.0"
 dependencies = [
@@ -509,6 +520,7 @@ dependencies = [
  "sledgehammer-gate",
  "sledgehammer-hook",
  "sledgehammer-io",
+ "sledgehammer-recorder",
  "sledgehammer-rt",
  "sledgehammer-seh",
  "tempfile",
