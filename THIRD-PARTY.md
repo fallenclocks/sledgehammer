@@ -6,6 +6,15 @@ Parts of Sledgehammer are ported from [fable-ext](https://github.com/fallenclock
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `crates/sledgehammer-gate` | `crates/fablex-stage/src/safety_gate.rs` (FX codes replaced by `GateReason`; kill-switch names and config moved to the framework's `GateProfile`) | `fb986d3` |
+
+## Code ported from backlot
+
+[backlot](https://github.com/fallenclocks/backlot) is already licensed `MIT OR Apache-2.0`.
+
+| Sledgehammer path | backlot source | backlot commit |
+| --- | --- | --- |
+| `crates/sledgehammer-gate` (anti-cheat module names and fragments, online launch flags) | `crates/backlot-loader/src/lib.rs`, `crates/backlot-native/src/safety_gate.rs` | `729b764` |
 
 ## Vendored and linked libraries
 
