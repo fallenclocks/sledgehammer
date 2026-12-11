@@ -174,6 +174,8 @@ Resolving IDs to addresses is the framework's job. Sledgehammer only ever receiv
 
 **Swapchain.** Hooks on DXGI and D3D12 swapchain creation, `Present`, `Present1`, `ResizeBuffers`, `ResizeBuffers1` and `SetColorSpace1`, with HDR10/scRGB classification and a frame clock. The first `Present` is also where Stage 1 boot runs.
 
+Status: **done** for hosted CI (`sledgehammer-io::swapchain`, tested on WARP in its own tests and inside the dummy host, both when the hooks go in before the swapchain exists and when they arrive late and use a probe swapchain). Real-game runs come with Phase 2. The framework gets `SwapchainEvent`s (created, present, before and after resize, color space) through the multiplexer instead of fable-ext's direct overlay calls, and per-frame callbacks through `frame::frame_hooks`.
+
 **Callback ordering.** Every engine-facing callback goes through a lock-free priority multiplexer (`ArcSwap`, ascending priority), ported unchanged so fable-ext's ordering doesn't change.
 
 **Files.** `CreateFileW` and DirectStorage `IDStorageFactory::OpenFile` hooks, with a per-thread re-entrancy guard so they stay safe under MO2's USVFS. The framework supplies the redirect policy as a callback; Sledgehammer only provides the mechanism. Hot reload polls rather than using `ReadDirectoryChangesW`.

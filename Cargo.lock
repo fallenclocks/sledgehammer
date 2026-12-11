@@ -137,6 +137,15 @@ name = "dummy-host-api"
 version = "0.0.0"
 
 [[package]]
+name = "dummy-swapchain-plugin"
+version = "0.0.0"
+dependencies = [
+ "dummy-host-api",
+ "sledgehammer-hook",
+ "sledgehammer-io",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,8 +422,10 @@ name = "sledgehammer-io"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "serde",
  "sledgehammer-hook",
  "tracing",
+ "windows",
  "windows-sys",
 ]
 

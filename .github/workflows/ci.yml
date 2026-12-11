@@ -87,7 +87,7 @@ jobs:
           key: dummy-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the host and its fixture plugins
-        run: cargo build --locked -p dummy-dx12-host -p dummy-hook-plugin -p dummy-faulty-plugin
+        run: cargo build --locked -p dummy-dx12-host -p dummy-hook-plugin -p dummy-faulty-plugin -p dummy-swapchain-plugin
       - name: Run host scenarios
         shell: pwsh
         run: |
@@ -96,6 +96,7 @@ jobs:
           $host_exe = Join-Path $bin "dummy-dx12-host.exe"
           $hook = Join-Path $bin "dummy_hook_plugin.dll"
           $faulty = Join-Path $bin "dummy_faulty_plugin.dll"
+          $swapchain = Join-Path $bin "dummy_swapchain_plugin.dll"
 
           $scenarios = @(
             @("--mode", "present", "--frames", "16"),
@@ -110,6 +111,32 @@ jobs:
             Write-Host "::endgroup::"
             if ($code -ne 0) { throw "dummy-dx12-host $($argv -join ' ') failed with exit code $code" }
           }
+
+          # sledgehammer-io swapchain hooks inside the host. --plugin-first installs them
+          # before the host creates its swapchain (the creation detour hooks it); without
+          # it the swapchain exists first and Present is hooked from a probe swapchain.
+          # The plugin checks every frame and fails on unload unless what it saw matches
+          # SH_SWAPCHAIN_EXPECT (28 = R8G8B8A8_UNORM, the host's SDR format).
+          $swapchain_scenarios = @(
+            @{ expect = "path=creation,resizes=0,color_spaces=0,final_format=28";
+               argv = @("--mode", "present", "--frames", "16", "--plugin", $swapchain, "--plugin-first") },
+            @{ expect = "path=probe,resizes=0,color_spaces=0";
+               argv = @("--mode", "present", "--frames", "16", "--plugin", $swapchain) },
+            @{ expect = "path=creation,resizes=3,color_spaces=3,final_format=28";
+               argv = @("--mode", "hdr-resize", "--plugin", $swapchain, "--plugin-first") },
+            @{ expect = "path=probe,resizes=3,color_spaces=3,final_format=28";
+               argv = @("--mode", "hdr-resize", "--plugin", $swapchain) }
+          )
+          foreach ($s in $swapchain_scenarios) {
+            $env:SH_SWAPCHAIN_EXPECT = $s.expect
+            Write-Host "::group::dummy-dx12-host $($s.argv -join ' ') [$($s.expect)]"
+            $argv = $s.argv
+            & $host_exe @argv
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { throw "swapchain scenario $($s.argv -join ' ') failed with exit code $code" }
+          }
+          Remove-Item Env:SH_SWAPCHAIN_EXPECT
 
           # The fault fixture raises an access violation from on_present. The
           # sledgehammer-seh guard must attribute it to the plugin and callback; the
