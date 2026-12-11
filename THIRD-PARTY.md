@@ -48,6 +48,25 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `scripts/selftest/games/cyberpunk.psd1` | `scripts/selftest/games/cyberpunk.psd1` | `430dff0` |
 | `scripts/selftest/games/rdr2.psd1` | `scripts/selftest/games/rdr2.psd1` | `430dff0` |
 | `scripts/selftest/games/fh6.psd1` | `scripts/selftest/games/fh6.psd1` | `430dff0` |
+| `crates/sledgehammer-discover/src/discover.rs` | `crates/fablex-addrlib/src/discover.rs` | `f52db8f` |
+| `crates/sledgehammer-discover/src/patch.rs` | `crates/fablex-addrlib/src/patch.rs` | `f52db8f` |
+| `crates/sledgehammer-discover/src/regen.rs` | `crates/fablex-addrlib/src/regen.rs` | `f52db8f` |
+| `crates/sledgehammer-discover/src/repair.rs` | `crates/fablex-addrlib/src/repair.rs` | `f52db8f` |
+| `crates/sledgehammer-discover/tests/regen.rs` | `crates/fablex-addrlib/tests/regen.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/anchor.rs` | `crates/fablex-addrlib/src/table.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/error.rs` | `crates/fablex-addrlib/src/error.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/lib.rs` | `crates/fablex-addrlib/src/lib.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/mock_world.rs` | `crates/fablex-addrlib/src/mockworld.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/pattern.rs` | `crates/fablex-bridge-api/src/pattern.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/pe.rs` | `crates/fablex-addrlib/src/pe.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/resolver.rs` | `crates/fablex-addrlib/src/resolver.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/rtti.rs` | `crates/fablex-addrlib/src/rtti.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/rva.rs` | `crates/fablex-addrlib/src/rva.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/sig.rs` | `crates/fablex-addrlib/src/sig.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/src/testing.rs` | `crates/fablex-addrlib/src/testing.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/field_ids.rs` | `crates/fablex-addrlib/tests/field_ids.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/pattern.rs` | `crates/fablex-bridge-api/tests/bridge_api.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/resolver.rs` | `crates/fablex-addrlib/tests/resolver.rs` | `f52db8f` |
 
 ## Code ported from backlot
 

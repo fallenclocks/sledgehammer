@@ -1,0 +1,28 @@
+[package]
+name = "sledgehammer-scan"
+description = "Finds things in a game image on any build: PE parsing, byte patterns, string and vtable signatures, MSVC RTTI enumeration, and startup resolution of named anchors with a per-build cache."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[features]
+# Synthetic PE images and sample games for tests in this and downstream crates.
+test-support = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+sledgehammer-scan = { path = ".", features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true

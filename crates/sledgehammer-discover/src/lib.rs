@@ -1,0 +1,38 @@
+//! Discovery and patch-day tooling for any game. Developer-only: never linked into a
+//! framework download.
+//!
+//! * [`discover`] finds candidate functions in a game EXE (strings and the code that
+//!   references them, vtable slots, field reads) and proposes signatures that resolve
+//!   back to them. [`discover::self_check`] proves the pipeline on a game before anyone
+//!   needs it.
+//! * [`regen`] rescans every anchor of an [`AnchorTable`] against a new build and diffs
+//!   it against the last known build.
+//! * [`repair`] finds broken anchors again by comparing the old and new builds: pieces
+//!   of the old function body, the strings it used, and the shift of its neighbours.
+//! * [`patch`] runs patch day end to end (regenerate, check, repair, apply) and writes a
+//!   report that holds names, RVAs and scores only. [`patch::drill`] rehearses repair on
+//!   two real builds of any game with no table at all.
+//!
+//! Everything reads images through `sledgehammer-scan`; nothing here runs game code.
+//! Outputs that hold the game's strings or byte patterns (proposals, drill tables) are
+//! for the developer's own machine. Reports and drill scores are counts and RVAs, safe
+//! to share.
+//!
+//! The `sledgehammer-discover` binary wraps these for quick runs against any EXE.
+//!
+//! [`AnchorTable`]: sledgehammer_scan::AnchorTable
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod discover;
+pub mod patch;
+pub mod regen;
+pub mod repair;
+
+pub use patch::{
+    drill, drill_table, patch, Accept, ApplyPolicy, DrillReport, DrillScore, PatchEntry,
+    PatchOptions, PatchReport, PatchStatus, PATCH_REPORT_SCHEMA,
+};
+pub use regen::{regenerate, DiffEntry, DiffReport, DiffStatus, NewBuild};
+pub use repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions};

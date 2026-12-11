@@ -1,0 +1,62 @@
+//! The `sledgehammer-discover` binary on synthetic EXEs (no game files involved).
+
+use std::process::Command;
+
+use sledgehammer_scan::mock_world::MockWorld;
+use sledgehammer_scan::testing::patch_pair;
+
+fn run(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .args(args)
+        .output()
+        .expect("binary runs");
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.code().unwrap_or(-1), text)
+}
+
+#[test]
+fn survey_rtti_find_and_drill_on_synthetic_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world.exe");
+    std::fs::write(&world, MockWorld::new(0, 0).image_file()).unwrap();
+    let world = world.to_str().unwrap();
+
+    let (code, out) = run(&["survey", world, "--json"]);
+    let survey: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(survey["rtti_classes"], 4, "{out}");
+    assert!(code == 0 || code == 2, "{code}: {out}");
+
+    let (code, out) = run(&["rtti", world]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("game::PlayerCharacter"), "{out}");
+    assert!(out.contains("4 of 4 classes shown"), "{out}");
+
+    let (code, out) = run(&["find", world, "Damage"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"ApplyDamage\""), "{out}");
+
+    let pair = patch_pair();
+    let old = dir.path().join("old.exe");
+    let new = dir.path().join("new.exe");
+    std::fs::write(&old, &pair.old).unwrap();
+    std::fs::write(&new, &pair.new).unwrap();
+    let (_, out) = run(&[
+        "drill",
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--json",
+    ]);
+    let drill: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert!(drill["sampled"].as_u64().unwrap() > 0, "{out}");
+}
+
+#[test]
+fn bad_usage_exits_1() {
+    assert_eq!(run(&["survey"]).0, 1);
+    assert_eq!(run(&["nope"]).0, 1);
+    assert_eq!(run(&["survey", "/does/not/exist.exe"]).0, 1);
+    assert_eq!(run(&[]).0, 0);
+}
