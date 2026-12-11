@@ -59,6 +59,9 @@ Assert-That ($json.live_frames -eq 300 -and $json.scenario -eq 'full') 'the plan
 Assert-That (-not $full.Contains('record_seconds')) 'full records nothing'
 $rec = New-Plan $dummy 'record' 'abc' 'x.exe' 600
 Assert-That ($rec.record_seconds -eq 600 -and $rec.record_window_ms -eq 100) 'record sets its time limit and window'
+Assert-That (-not $rec.Contains('play_script')) 'no play script unless given'
+$scripted = New-Plan $dummy 'record' 'abc' 'x.exe' 600 'C:\scripts\jump.json'
+Assert-That ($scripted.play_script -eq 'play.json' -and $scripted.play_start_now -eq $false) 'a play script is installed as play.json and waits for Pause'
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @() })
 Assert-That (@($rows | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a record run without a trace fails record.file'
 

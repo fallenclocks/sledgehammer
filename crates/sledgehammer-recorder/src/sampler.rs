@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -117,10 +117,34 @@ impl Counters {
     }
 }
 
+/// Events other threads (the play-script player, the framework) want in the trace.
+/// Written with the time they reach the recorder thread (within one pass).
+#[derive(Debug, Clone, Default)]
+pub struct EventSink(Arc<Mutex<Vec<(String, String)>>>);
+
+impl EventSink {
+    /// Queues an event.
+    pub fn push(&self, kind: &str, detail: &str) {
+        if let Ok(mut q) = self.0.lock() {
+            if q.len() < 10_000 {
+                q.push((kind.to_owned(), detail.to_owned()));
+            }
+        }
+    }
+
+    fn drain(&self) -> Vec<(String, String)> {
+        self.0
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+}
+
 /// A running recorder.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
+    events: EventSink,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -133,15 +157,23 @@ impl Recorder {
     pub fn start(config: RecorderConfig) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
-        let (s, c) = (Arc::clone(&stop), Arc::clone(&counters));
+        let events = EventSink::default();
+        let (s, c, e) = (Arc::clone(&stop), Arc::clone(&counters), events.clone());
         let thread = std::thread::Builder::new()
             .name("sledgehammer-recorder".into())
-            .spawn(move || run(&config, &s, &c))?;
+            .spawn(move || run(&config, &s, &c, &e))?;
         Ok(Self {
             stop,
             counters,
+            events,
             thread: Some(thread),
         })
+    }
+
+    /// Where other threads queue events for the trace.
+    #[must_use]
+    pub fn events(&self) -> EventSink {
+        self.events.clone()
     }
 
     /// Counters so far.
@@ -415,7 +447,8 @@ impl Drop for Threads {
     }
 }
 
-fn game_has_focus() -> bool {
+/// `true` when the foreground window belongs to this process.
+pub(crate) fn game_has_focus() -> bool {
     // SAFETY: Plain queries with no preconditions.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -428,7 +461,8 @@ fn game_has_focus() -> bool {
     }
 }
 
-fn key_down(vk: u32) -> bool {
+/// `true` while `vk` is down.
+pub(crate) fn key_down(vk: u32) -> bool {
     // SAFETY: No preconditions.
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
@@ -451,7 +485,12 @@ fn ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn run(cfg: &RecorderConfig, stop: &AtomicBool, counters: &Counters) -> io::Result<()> {
+fn run(
+    cfg: &RecorderConfig,
+    stop: &AtomicBool,
+    counters: &Counters,
+    events: &EventSink,
+) -> io::Result<()> {
     let module = Module::current()?;
     let sha = sha256_file(&cfg.exe)?;
     if let Some(dir) = cfg.out.parent() {
@@ -537,6 +576,10 @@ fn run(cfg: &RecorderConfig, stop: &AtomicBool, counters: &Counters) -> io::Resu
             }
         }
 
+        for (kind, detail) in events.drain() {
+            out.event(ms(started), &kind, &detail)?;
+        }
+
         let before = agg.windows_written();
         agg.roll(ms(started), &mut out)?;
         if agg.windows_written() != before {
@@ -549,6 +592,9 @@ fn run(cfg: &RecorderConfig, stop: &AtomicBool, counters: &Counters) -> io::Resu
         std::thread::sleep(cfg.interval);
     }
     agg.flush(&mut out)?;
+    for (kind, detail) in events.drain() {
+        out.event(ms(started), &kind, &detail)?;
+    }
     out.event(ms(started), "record_end", "")?;
     let mut w = out.finish()?;
     w.flush()

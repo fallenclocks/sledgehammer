@@ -19,6 +19,11 @@
 //! while the player did what. A name backed by a trace can be proposed as
 //! [`Evidence::LiveTraced`].
 //!
+//! To run its own experiments, the model writes a play script (timed key presses with
+//! markers) and checks it with `check_play_script`; the developer replays it overnight
+//! with the self-test harness (`-Scenario record -PlayScript`), and the resulting trace
+//! comes back through `--trace`.
+//!
 //! Every answer is compact JSON meant for a model, not a person.
 //!
 //! The server reads files and runs no game code. Its answers hold the game's strings and
@@ -148,6 +153,7 @@ impl Session {
             "search_strings" => self.search_strings(&args),
             "search_names" => self.search_names(&args),
             "propose_name" => self.propose_name(&args),
+            "check_play_script" => check_play_script(&args),
             "trace_episodes" => self.trace_episodes(&args),
             "trace_contrast" => self.trace_contrast(&args),
             "trace_around" => self.trace_around(&args),
@@ -449,6 +455,23 @@ impl Session {
     }
 }
 
+fn check_play_script(args: &Value) -> Result<Value, String> {
+    let script = args.get("script").ok_or("script is required")?;
+    let text = match script {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let t = sledgehammer_recorder::script::parse(&text)?;
+    Ok(json!({
+        "ok": true,
+        "name": t.name,
+        "actions": t.actions.len(),
+        "markers": t.markers,
+        "duration_s": t.duration_ms as f64 / 1000.0,
+        "next": "save it as a .json file; the developer runs Record-<game>.cmd -PlayScript <file> (overnight is fine) and loads the trace with --trace; then use trace_around with event=script and detail=<marker>",
+    }))
+}
+
 fn initialize(params: &Value) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = match asked {
@@ -508,6 +531,14 @@ fn tool_list(traces: bool) -> Value {
             }
         }
     ]);
+    let check = json!({
+        "name": "check_play_script",
+        "description": "Validate a play script before the developer replays it into the game while recording. Steps (exactly one action each): wait_ms; press (key or A+B combo, optional ms, default 80); hold (key, ms required); mouse_move [dx,dy]; click left|right; marker (label written to the trace as a script event); repeat N with steps. Keys: W, SPACE, SHIFT, CTRL, E, F5, MOUSE_LEFT... Plan experiments as marker + action + quiet wait, repeated 5-10 times, so trace_around can average them.",
+        "inputSchema": { "type": "object", "properties": { "script": { "type": "object", "description": "{\"name\":\"jump\",\"steps\":[{\"wait_ms\":3000},{\"repeat\":8,\"steps\":[{\"marker\":\"jump\"},{\"press\":\"SPACE\"},{\"wait_ms\":2000}]}]}" } }, "required": ["script"] }
+    });
+    if let Some(a) = tools.as_array_mut() {
+        a.push(check);
+    }
     if traces {
         let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });
         let more = json!([

@@ -55,6 +55,14 @@
   Record scenario: stop recording after this many minutes (default 20). The game is
   closed if it is still running 3 minutes after that.
 
+.PARAMETER PlayScript
+  Record scenario: a play script (JSON, see README.txt) replayed into the game once it
+  is running. The recorder stops and the game is closed when the script ends, so a
+  long script can run unattended (overnight).
+
+.PARAMETER PlayStartNow
+  Start the play script as soon as the game is up instead of waiting for Pause.
+
 .PARAMETER NoOpen
   Do not open report.html in the browser at the end (CI never opens it).
 #>
@@ -72,6 +80,8 @@ param(
     [switch]$AllowOtherMods,
     [ValidateRange(1, 240)]
     [int]$RecordMinutes = 20,
+    [string]$PlayScript = '',
+    [switch]$PlayStartNow,
     [switch]$NoOpen
 )
 
@@ -85,6 +95,11 @@ $prof = Import-GameProfile (Join-Path $PSScriptRoot 'games') $Game
 Write-Step "Sledgehammer self-test: $($prof.Name)"
 foreach ($t in @($prof.Todo)) { Write-Warn2 "profile TODO: $t" }
 
+if ($PlayScript) {
+    if (-not ($Scenario -contains 'record')) { Stop-WithMessage '-PlayScript goes with -Scenario record.' }
+    if (-not (Test-Path -LiteralPath $PlayScript)) { Stop-WithMessage "Play script not found: $PlayScript" }
+    $PlayScript = (Resolve-Path -LiteralPath $PlayScript).Path
+}
 $refusal = Get-ScenarioRefusal $prof $Scenario
 if ($refusal) { Stop-WithMessage $refusal }
 $bins = Find-BundleBinaries $BinDir
@@ -144,7 +159,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {

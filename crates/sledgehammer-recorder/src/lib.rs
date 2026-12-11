@@ -11,8 +11,12 @@
 //! stopped, the recorder only reads its registers and copies memory into a buffer it
 //! allocated beforehand, so it can never wait on a lock the stopped thread holds.
 //!
-//! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`]) are platform-neutral and
-//! tested on any OS; the sampler itself is Windows-only.
+//! A [`script`] (timed input an AI model wrote) can be replayed into the game while
+//! recording, so the model can run its own experiments overnight and read the trace
+//! afterwards; each `marker` step lands in the trace as a `script` event.
+//!
+//! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`]) are
+//! platform-neutral and tested on any OS; the sampler and the player are Windows-only.
 
 #![deny(missing_docs)]
 
@@ -21,10 +25,16 @@ use std::io::{self, Write};
 
 use sledgehammer_trace::TraceWriter;
 
+pub mod script;
+
+#[cfg(windows)]
+mod player;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
-pub use sampler::{Recorder, RecorderConfig, RecorderStats};
+pub use player::{PlayOutcome, Player};
+#[cfg(windows)]
+pub use sampler::{EventSink, Recorder, RecorderConfig, RecorderStats};
 
 /// Collects samples into windows and writes each window when it closes.
 #[derive(Debug)]

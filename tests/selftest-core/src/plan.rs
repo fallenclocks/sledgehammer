@@ -119,6 +119,15 @@ pub struct Plan {
     /// Record scenario: window length in milliseconds.
     #[serde(default = "default_record_window_ms")]
     pub record_window_ms: u32,
+    /// Record scenario: a play script (file name in `_selftest`) to replay into the game
+    /// once the checks are done. When it ends, the recorder stops and the harness
+    /// closes the game.
+    #[serde(default)]
+    pub play_script: Option<String>,
+    /// Record scenario: start the play script as soon as the checks are done instead of
+    /// waiting for the player to press Pause in the game world.
+    #[serde(default)]
+    pub play_start_now: bool,
 }
 
 impl Default for Plan {
@@ -135,6 +144,8 @@ impl Default for Plan {
             simulate_anti_cheat_module: None,
             record_seconds: 0,
             record_window_ms: default_record_window_ms(),
+            play_script: None,
+            play_start_now: false,
         }
     }
 }
@@ -206,6 +217,16 @@ impl Plan {
         if !(10..=10_000).contains(&self.record_window_ms) {
             return Err(PlanError::Invalid("record_window_ms must be 10 to 10000"));
         }
+        if let Some(p) = &self.play_script {
+            if self.scenario != Scenario::Record {
+                return Err(PlanError::Invalid(
+                    "play_script is only for the record scenario",
+                ));
+            }
+            if p.trim().is_empty() || p.contains(['/', '\\']) || p.contains("..") {
+                return Err(PlanError::Invalid("play_script must be a file name"));
+            }
+        }
         let simulated = self
             .simulate_anti_cheat_module
             .as_deref()
@@ -267,6 +288,8 @@ mod tests {
             r#"{"scenario":"full","simulate_anti_cheat_module":"kernel32.dll"}"#,
             r#"{"typo_field":1}"#,
             r#"{"scenario":"record","record_window_ms":1}"#,
+            r#"{"scenario":"full","play_script":"play.json"}"#,
+            r#"{"scenario":"record","play_script":"../x.json"}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
@@ -281,6 +304,8 @@ mod tests {
         assert_eq!(plan.scenario, Scenario::Record);
         assert_eq!(plan.record_seconds, 1200);
         assert_eq!(plan.record_window_ms, 50);
+        let plan = Plan::parse(r#"{"scenario":"record","play_script":"play.json"}"#).unwrap();
+        assert_eq!(plan.play_script.as_deref(), Some("play.json"));
     }
 
     #[test]

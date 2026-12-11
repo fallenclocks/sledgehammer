@@ -9,7 +9,8 @@ use sledgehammer_hook::{HookBackend, MinHookBackend};
 use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
-use sledgehammer_recorder::{Recorder, RecorderConfig};
+use sledgehammer_recorder::script::{self as play_script, Timeline};
+use sledgehammer_recorder::{Player, Recorder, RecorderConfig};
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
 
@@ -17,6 +18,9 @@ use crate::checks::{self, *};
 use crate::plan::{Plan, Scenario};
 use crate::policy::{SelftestRedirects, ORIGINAL_FILE, REDIRECTED_TEXT, REDIRECT_DIR};
 use crate::results::{ResultsLog, Status};
+
+/// Pause: drops a marker while recording, and starts a play script.
+const PAUSE_KEY: u32 = 0x13;
 
 /// How long the crash watcher may take to start before `crashwatch.watcher` fails.
 const WATCHER_GRACE: Duration = Duration::from_secs(20);
@@ -56,6 +60,9 @@ pub(crate) struct TestCore {
     done: bool,
     /// Record scenario: the background recorder, kept running after the checks finish.
     recorder: Option<Recorder>,
+    /// Record scenario: the play script, read at Stage 1 and replayed after the checks.
+    script: Option<Timeline>,
+    player: Option<Player>,
 }
 
 impl TestCore {
@@ -74,6 +81,8 @@ impl TestCore {
             ticks: 0,
             done: false,
             recorder: None,
+            script: None,
+            player: None,
         }
     }
 
@@ -265,6 +274,18 @@ impl TestCore {
         if self.plan.record_seconds > 0 {
             cfg.duration = Some(Duration::from_secs(self.plan.record_seconds));
         }
+        if let Some(name) = self.plan.play_script.clone() {
+            let path = self.root.join("_selftest").join(&name);
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| play_script::parse(&text))
+            {
+                Ok(t) => self.script = Some(t),
+                Err(e) => {
+                    self.case(RECORD_SCRIPT, Status::Fail, &format!("{name}: {e}"));
+                }
+            }
+        }
         match Recorder::start(cfg) {
             Ok(r) => {
                 self.recorder = Some(r);
@@ -302,6 +323,69 @@ impl TestCore {
         };
         self.case(RECORD_SAMPLING, status, &detail);
         self.finish();
+        self.start_script();
+    }
+
+    /// Record scenario: replays the play script, if the plan has one.
+    fn start_script(&mut self) {
+        let Some(t) = self.script.take() else {
+            if self.plan.play_script.is_none() {
+                self.case(
+                    RECORD_SCRIPT,
+                    Status::Skip,
+                    "no play script: recording free play",
+                );
+            }
+            return;
+        };
+        let Some(rec) = &self.recorder else {
+            self.case(RECORD_SCRIPT, Status::Fail, "the recorder is not running");
+            return;
+        };
+        let start_key = if self.plan.play_start_now {
+            None
+        } else {
+            Some(PAUSE_KEY)
+        };
+        let detail = format!(
+            "'{}': {} actions, {} markers, {} s; {}",
+            t.name,
+            t.actions.len(),
+            t.markers,
+            t.duration_ms / 1000,
+            if start_key.is_some() {
+                "starts when Pause is pressed in the game"
+            } else {
+                "playing now"
+            }
+        );
+        match Player::start(t, rec.events(), start_key) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.case(RECORD_SCRIPT, Status::Started, &detail);
+            }
+            Err(e) => self.case(RECORD_SCRIPT, Status::Fail, &format!("{e}")),
+        }
+    }
+
+    /// Record scenario: once the play script has ended, reports it and stops the
+    /// recorder; the harness then closes the game.
+    fn poll_script(&mut self) {
+        if !self.player.as_ref().is_some_and(Player::is_finished) {
+            return;
+        }
+        let Some(p) = self.player.take() else { return };
+        let out = p.stop();
+        let detail = format!(
+            "{} actions sent, {} s paused while the game was not in focus",
+            out.actions,
+            out.paused_ms / 1000
+        );
+        if let Some(r) = self.recorder.take() {
+            // Joins the recorder: the trace is complete before the harness closes the game.
+            let _ = r.stop();
+        }
+        self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
     }
 
     /// Settles `crashwatch.watcher` once the watcher's handshake is in, or fails it when
@@ -416,6 +500,7 @@ impl Framework for TestCore {
             Scenario::Record if ticks >= self.plan.live_frames && !self.done => {
                 self.finish_record();
             }
+            Scenario::Record => self.poll_script(),
             _ => {}
         }
     }
@@ -429,6 +514,7 @@ impl Framework for TestCore {
     fn shutdown(&mut self) {
         // Ask the recorder to stop without waiting: at process exit its thread may
         // already be gone. It flushes every window, so at most one is lost.
+        drop(self.player.take());
         drop(self.recorder.take());
         let ticks = self.ticks;
         if self.log.is_some() {
