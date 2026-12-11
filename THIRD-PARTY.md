@@ -44,6 +44,10 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-io/src/multiplexer.rs` | `crates/forzatech-bridge/src/multiplexer.rs` | `fb986d3` |
 | `crates/sledgehammer-io/src/swapchain/mod.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
 | `crates/sledgehammer-io/src/swapchain/dxgi.rs` | `crates/forzatech-bridge/src/win32/hooks.rs` | `fb986d3` |
+| `scripts/selftest/selftest-lib.ps1` | `scripts/selftest/selftest.ps1` | `430dff0` |
+| `scripts/selftest/games/cyberpunk.psd1` | `scripts/selftest/games/cyberpunk.psd1` | `430dff0` |
+| `scripts/selftest/games/rdr2.psd1` | `scripts/selftest/games/rdr2.psd1` | `430dff0` |
+| `scripts/selftest/games/fh6.psd1` | `scripts/selftest/games/fh6.psd1` | `430dff0` |
 
 ## Code ported from backlot
 

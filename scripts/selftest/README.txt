@@ -1,0 +1,154 @@
+Sledgehammer standalone self-test (Cyberpunk 2077, Red Dead Redemption 2 and
+Forza Horizon 6)
+================================================================================
+
+What this does
+--------------
+It puts Sledgehammer's proxy (version.dll) and its test core next to a game, starts the
+game four times and checks, inside the real game, the parts of Sledgehammer that
+frameworks build on:
+
+  full          the proxy boots early, the single-player safety gate arms, the game
+                EXE's build identity is read, crashwatch starts, the Present hook and
+                the file hook go in, a file the core opens is redirected, and frames
+                tick through the Present hook
+  late-boot     the same, with the proxy's fallback boot thread forced
+  crash         the test core crashes the game on purpose inside a guarded call; the
+                crash report must name it as the owner
+  gate-refusal  the safety gate is told that kernel32.dll is an anti-cheat module, so
+                it must refuse to arm and nothing may be hooked
+
+The game opens and closes by itself each time. A run takes about 10-20 minutes and you
+do not need to touch anything while it runs. Everything it puts in the game folder
+(version.dll and a Sledgehammer folder next to the game EXE) is removed after every
+launch.
+
+Nothing is uploaded. Results stay in local\selftest\<run> next to this file:
+  results.jsonl   one line per check (safe to share: IDs, statuses, short reasons)
+  summary.txt     the same as text (safe to paste)
+  <scenario>\     the core's own results and, for the crash run, the crash report.
+                  A crash report holds part of the game's memory: keep it on this PC,
+                  never attach it to an issue or pull request.
+
+This is Sledgehammer's own test, run before the fable-ext self-test (the gate runs).
+
+
+Getting the files
+-----------------
+Use the "selftest-bundle" artifact of the latest CI run on main (Actions > CI > the
+run > Artifacts). Extract the whole zip to a normal folder such as
+Documents\sledgehammer-selftest (not inside the game folder). If Windows downloaded it
+from a browser, right-click the zip > Properties > tick "Unblock" > OK first.
+
+The bundle holds this folder plus bin\ with version.dll, sledgehammer_core.dll and
+sledgehammer-crashwatch.exe. To build them yourself instead (Rust with MSVC):
+
+  cargo build --release -p sledgehammer-proxy-dll -p sledgehammer-selftest-core
+  cargo build --release -p sledgehammer-seh --bin sledgehammer-crashwatch
+
+and run the script with -BinDir <repo>\target\release.
+
+
+Before the first run (one time)
+-------------------------------
+1. Steam: Steam menu > Go Offline. Keep Steam open.
+2. No other mods in the game folder: the self-test refuses to start if it finds any
+   and tells you which files are in the way. Purge them in your mod manager, or move
+   them out for the run.
+3. Turn off HDR, frame generation and in-game overlays (Steam, AMD, NVIDIA) for the
+   automated run.
+
+
+Run it
+------
+Double-click the file for the game:
+  Run-SelfTest.cmd        Cyberpunk 2077
+  Run-SelfTest-RDR2.cmd   Red Dead Redemption 2
+  Run-SelfTest-FH6.cmd    Forza Horizon 6 (read the section below first)
+If Windows shows "Windows protected your PC", click "More info" > "Run anyway".
+
+Leave the PC alone until the window says Done. During the crash run the game is
+crashed on purpose; if the game's own crash reporter pops up, close it without sending.
+
+To run only some scenarios, run selftest.ps1 from PowerShell, for example:
+  .\selftest.ps1 -Game rdr2 -Scenario full,crash
+-GameDir "<install folder>" helps when Steam can't find the game.
+
+
+Red Dead Redemption 2
+---------------------
+- Story Mode only. Steam starts the Rockstar Games Launcher first; sign in to it once
+  beforehand (it has its own offline mode after that).
+- RDR2 must run on DirectX 12: Settings > Graphics > Advanced Settings > Graphics API >
+  DirectX 12. The self-test refuses to start on Vulkan.
+- Backlot (version.dll and the Backlot folder), ScriptHookRDR2 (dinput8.dll,
+  ScriptHookRDR2.dll), Lenny's Mod Loader (lml, vfs.asi) and ReShade all count as other
+  mods. Move them out of the game folder for the run.
+
+
+Forza Horizon 6 (offline only)
+------------------------------
+FH6 has its own anti-cheat, which Sledgehammer's safety gate does not recognise yet,
+and players have been banned for modding it. Run it offline only. Run-SelfTest-FH6.cmd
+refuses to start unless Windows Firewall blocks the game from the network.
+
+One time, before the first run:
+1. Launch FH6 once online with no mods, get past the intro, quit.
+2. If it asks for an Xbox sign-in, use a separate Microsoft account, not the one you
+   will use for Fable.
+3. Turn off Steam Cloud for FH6 (Steam > right-click FH6 > Properties > General), and
+   keep test saves separate.
+4. Block the game in Windows Firewall. In an administrator PowerShell window, with the
+   path of the game EXE in your install (Steam > right-click FH6 > Manage > Browse
+   local files):
+     New-NetFirewallRule -DisplayName "Forza Horizon 6 offline (Sledgehammer self-test)" -Direction Outbound -Action Block -Profile Any -Program "<install folder>\ForzaHorizon6.exe"
+   If the self-test still refuses, it prints the exact command for your install.
+5. Switch Steam to offline mode, start FH6 once without mods and check it says it is
+   offline.
+
+Only run the self-test; don't play for progression. Before going online again (for
+example to take a game update): check that version.dll and the Sledgehammer folder are
+gone from the game folder (the self-test removes them after every launch), run Steam's
+Verify integrity of game files, remove or disable the firewall rule, then reconnect.
+Never start FH6 online with the proxy installed.
+
+
+What the results mean
+---------------------
+Each line in summary.txt is a check: PASS, FAIL, SKIP (could not run here, the reason
+says why) or WARN (worth a look, does not fail the run). The window ends with PASS only
+when nothing failed.
+
+  launch               how the game ended (done, crashed as planned, or a timeout)
+  plan.read            the core found the plan for this launch
+  boot.proxy           which proxy path loaded the core (iat or export-stub; fallback-
+                       thread in the late-boot run)
+  gate.stage0          the safety gate's verdict at startup (warnings are listed)
+  build.identity       SHA-256, file version and Steam build of the game EXE
+  crashwatch.start     the crash watcher session started
+  hooks.swapchain      the DXGI swapchain-creation hooks went in
+  hooks.files          the CreateFileW hook went in (DirectStorage is reported too)
+  boot.stage1          Stage 1 ran at the first Present, after the gate re-check, and
+                       whether Present was hooked at swapchain creation or from a probe
+  crashwatch.watcher   the watcher process is running
+  files.redirect       a file the core opens is swapped by the file hook
+  seh.guarded_call     a guarded call returns its value and catches a panic
+  present.frames       frames ticked through the Present hook
+  files.game_opens     the game's own file opens went through the hook
+  exit.shutdown        the ExitProcess hook ran when the game closed (WARN if not)
+  crash.guarded_fault  the crash report names sledgehammer_selftest / deliberate_fault
+  gate.nothing_hooked  after the gate refused, no swapchain or file hook exists
+
+
+If something goes wrong
+-----------------------
+- "Windows blocked ..." or "Access is denied" on a Sledgehammer file: Windows Security
+  flagged it. The test files load into the game the same way many mods do and are not
+  code-signed, so antivirus can mistake them for malware. Windows Security > Virus &
+  threat protection > Protection history, pick the entry and choose Allow on device.
+  Then delete the extracted folder and extract the zip again.
+- "Another mod already uses version.dll": move that mod out of the game folder.
+- The game stays open for more than 20 minutes: close it normally; the files are still
+  removed.
+- "Could not remove the self-test files": delete version.dll and the Sledgehammer
+  folder next to the game EXE by hand before starting the game again.

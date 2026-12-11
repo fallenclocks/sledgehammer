@@ -467,6 +467,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sledgehammer-selftest-core"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sledgehammer-gate",
+ "sledgehammer-hook",
+ "sledgehammer-io",
+ "sledgehammer-rt",
+ "sledgehammer-seh",
+ "tempfile",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

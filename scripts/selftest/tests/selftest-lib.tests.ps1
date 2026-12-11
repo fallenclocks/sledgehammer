@@ -1,0 +1,113 @@
+# Tests for selftest-lib.ps1 that need no game and no Windows: profiles, the plan, the
+# firewall rule logic and the evaluation of a launch. Run with:
+#   pwsh -NoProfile -File scripts/selftest/tests/selftest-lib.tests.ps1
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\selftest-lib.ps1')
+
+$script:failures = 0
+$script:count = 0
+function Assert-That([bool]$cond, [string]$what) {
+    $script:count++
+    if ($cond) { Write-Host "  ok   $what" }
+    else { Write-Host "  FAIL $what" -ForegroundColor Red; $script:failures++ }
+}
+
+Write-Host 'profiles'
+$gamesDir = Join-Path $PSScriptRoot '..\games'
+foreach ($name in @('cyberpunk', 'rdr2', 'fh6', 'dummy')) {
+    $p = Import-GameProfile $gamesDir $name
+    Assert-That ($p.LiveFrames -gt 0) "$name has LiveFrames"
+    Assert-That ($p.FaultAfterFrames -lt $p.LiveFrames) "$name faults before LiveFrames would end the run"
+    Assert-That ($p.LaunchVia -eq 'exe' -or $p.SteamAppId -match '^\d+$') "$name has a Steam app ID or launches its EXE"
+}
+Assert-That ((Import-GameProfile $gamesDir 'fh6').RequireFirewallBlock) 'fh6 requires the firewall rule'
+Assert-That (-not (Import-GameProfile $gamesDir 'cyberpunk').RequireFirewallBlock) 'cyberpunk does not'
+$threw = $false
+try { Import-GameProfile $gamesDir 'nope' | Out-Null } catch { $threw = $true }
+Assert-That $threw 'an unknown profile stops the run'
+
+Write-Host 'plan'
+$dummy = Import-GameProfile $gamesDir 'dummy'
+$plan = New-Plan $dummy 'gate-refusal' 'abc' 'dummy-dx12-host.exe'
+Assert-That ($plan.simulate_anti_cheat_module -eq 'kernel32.dll') 'gate-refusal names kernel32.dll'
+Assert-That ($plan.exe -eq 'dummy-dx12-host.exe') 'the plan names the EXE'
+Assert-That ($plan.expect_game_opens -eq $false) 'dummy expects no game file opens'
+$full = New-Plan $dummy 'full' 'abc' 'x.exe'
+Assert-That (-not $full.Contains('simulate_anti_cheat_module')) 'full simulates nothing'
+$json = $full | ConvertTo-Json | ConvertFrom-Json
+Assert-That ($json.live_frames -eq 300 -and $json.scenario -eq 'full') 'the plan serialises'
+
+Write-Host 'firewall'
+$exe = 'C:\Games\FH6\ForzaHorizon6.exe'
+$rule = @{ Enabled = $true; Direction = 'Outbound'; Action = 'Block'; Program = $exe; Profiles = @('Any')
+    Protocol = 'Any'; RemoteAddress = 'Any'; LocalAddress = 'Any'; InterfaceType = 'Any'; Service = 'Any' }
+$state = @{ Available = $true; Error = ''; Rules = @($rule); ActiveProfiles = @('Private'); ProfileEnabled = @{ Private = $true } }
+if ($IsLinux -or $IsMacOS) {
+    # GetFullPath doesn't know drive letters off Windows; compare the logic only.
+    $exe = '/games/fh6/ForzaHorizon6.exe'; $rule.Program = $exe
+}
+Assert-That ((Test-FirewallBlock @($exe) $state).Ok) 'a full block rule passes'
+$narrow = $rule.Clone(); $narrow.RemoteAddress = '10.0.0.0/8'
+Assert-That (-not (Test-FirewallBlock @($exe) @{ Available = $true; Rules = @($narrow); ActiveProfiles = @('Private'); ProfileEnabled = @{ Private = $true } }).Ok) 'a narrowed rule fails'
+$off = @{ Available = $true; Rules = @($rule); ActiveProfiles = @('Public'); ProfileEnabled = @{ Public = $false } }
+Assert-That (-not (Test-FirewallBlock @($exe) $off).Ok) 'a firewall that is off fails'
+Assert-That (-not (Test-FirewallBlock @($exe) @{ Available = $false; Error = 'x' }).Ok) 'an unreadable firewall fails closed'
+$disabled = $rule.Clone(); $disabled.Enabled = $false
+Assert-That (-not (Test-FirewallBlock @($exe) @{ Available = $true; Rules = @($disabled); ActiveProfiles = @(); ProfileEnabled = @{ Domain = $true; Private = $true; Public = $true } }).Ok) 'a disabled rule fails'
+
+Write-Host 'exit codes'
+Assert-That (Test-CrashExitCode ([int64]3221225477)) '0xC0000005 is a crash'
+Assert-That (-not (Test-CrashExitCode 0)) '0 is not a crash'
+Assert-That ((Format-ExitCode ([int64]3221225477)) -eq '0xC0000005') 'exit codes print as hex'
+
+Write-Host 'evaluation'
+function Lines([string[]]$json) { return , (ConvertFrom-JsonLines ($json -join "`n")) }
+$fullLines = Lines @(
+    '{"type":"run_start","scenario":"full","cases":["plan.read","boot.proxy","present.frames","files.game_opens"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"full","nonce":"n"}',
+    '{"type":"case","id":"boot.proxy","status":"PASS","detail":"iat","nonce":"n"}',
+    '{"type":"case","id":"present.frames","status":"PASS","detail":"300 ticks","nonce":"n"}',
+    '{"type":"case","id":"files.game_opens","status":"SKIP","detail":"0 opens","nonce":"n"}',
+    '{"type":"heartbeat","frame":30,"nonce":"n"}',
+    '{"type":"done","frame":300,"nonce":"n"}',
+    '{"type":"shutdown","frame":900,"nonce":"n"}'
+)
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'full'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'already exited'; Lines = $fullLines; CrashCheck = $null })
+Assert-That ((Get-RunVerdict $rows) -eq 'PASS') 'a clean full run passes'
+Assert-That (@($rows | Where-Object { $_.id -eq 'exit.shutdown' -and $_.status -eq 'PASS' }).Count -eq 1) 'the shutdown line is checked'
+Assert-That (@($rows | Where-Object { $_.id -eq 'files.game_opens' -and $_.status -eq 'SKIP' }).Count -eq 1) 'a skipped case stays skipped'
+
+$missing = Lines @(
+    '{"type":"run_start","scenario":"full","cases":["plan.read","boot.stage1"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"","nonce":"n"}',
+    '{"type":"case","id":"runtime.panic","status":"FAIL","detail":"the tick callback panicked","nonce":"n"}'
+)
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'full'; Outcome = 'hang'; ExitCode = $null; Note = ''; Close = 'killed'; Lines = $missing; CrashCheck = $null })
+Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'a hung run fails'
+Assert-That (@($rows | Where-Object { $_.id -eq 'boot.stage1' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a case with no result fails'
+Assert-That (@($rows | Where-Object { $_.id -eq 'runtime.panic' }).Count -eq 1) 'failures outside the case list are reported'
+Assert-That (@($rows | Where-Object { $_.id -eq 'exit.shutdown' -and $_.status -eq 'WARN' }).Count -eq 1) 'a missing shutdown line only warns'
+
+$crashLines = Lines @(
+    '{"type":"run_start","scenario":"crash","cases":["plan.read","crash.guarded_fault"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"","nonce":"n"}',
+    '{"type":"case","id":"crash.guarded_fault","status":"started","detail":"faulting on purpose","nonce":"n"}'
+)
+$good = @{ Owner = 'sledgehammer_selftest'; Site = 'deliberate_fault'; Status = 'guarded_fault'; DumpBytes = 4096; Error = '' }
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $crashLines; CrashCheck = $good })
+Assert-That ((Get-RunVerdict $rows) -eq 'PASS') 'an attributed crash passes'
+$bad = $good.Clone(); $bad.Owner = 'unknown'; $bad.Status = 'unhandled_fault'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $crashLines; CrashCheck = $bad })
+Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'an unattributed crash fails'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $crashLines; CrashCheck = $null })
+Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'a crash with no report fails'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = $crashLines; CrashCheck = $good })
+Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'a crash run that exits cleanly fails'
+
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'gate-refusal'; Outcome = 'no-boot'; ExitCode = 0; Note = ''; Close = ''; Lines = (Lines @()); CrashCheck = $null })
+Assert-That (@($rows | Where-Object { $_.id -eq 'run_start' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a core that never wrote fails'
+
+Write-Host ''
+Write-Host "$($script:count - $script:failures) of $($script:count) passed"
+if ($script:failures -gt 0) { exit 1 }
+exit 0

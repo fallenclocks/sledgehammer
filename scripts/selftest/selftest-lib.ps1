@@ -1,0 +1,788 @@
+# Ported from fable-ext: scripts/selftest/selftest.ps1 @ 430dff0
+# Helper functions of the Sledgehammer self-test (selftest.ps1 dot-sources this file).
+# Steam discovery, the other-mods check, the settings checks, the firewall gate and the
+# launch-and-watch loop come from fable-ext's self-test; the install layout, the plan,
+# the scenarios and the evaluation are Sledgehammer's own.
+# Windows PowerShell 5.1 compatible.
+
+Set-StrictMode -Version 2.0
+
+# ------------------------------------------------------------------------------------
+# Output and small helpers
+# ------------------------------------------------------------------------------------
+function Write-Step([string]$msg) { Write-Host ''; Write-Host "==> $msg" -ForegroundColor Cyan }
+function Write-Ok([string]$msg) { Write-Host "    OK  $msg" -ForegroundColor Green }
+function Write-Warn2([string]$msg) { Write-Host "    !!  $msg" -ForegroundColor Yellow }
+function Write-Bad([string]$msg) { Write-Host "    XX  $msg" -ForegroundColor Red }
+
+function Stop-WithMessage([string]$msg) {
+    Write-Host ''
+    Write-Host $msg -ForegroundColor Red
+    Write-Host ''
+    throw 'Self-test stopped before launching the game (see the message above).'
+}
+
+function Read-SharedText([string]$path) {
+    # The game holds the results file open; read it without locking it.
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    try {
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        return $sr.ReadToEnd()
+    } finally { $fs.Dispose() }
+}
+
+function ConvertFrom-JsonLines([string]$text) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($line in ($text -split "`n")) {
+        $t = $line.Trim()
+        if ($t.Length -eq 0) { continue }
+        try { [void]$out.Add(($t | ConvertFrom-Json)) } catch { }
+    }
+    return , $out
+}
+
+function Read-JsonLines([string]$path) {
+    return , (ConvertFrom-JsonLines (Read-SharedText $path))
+}
+
+function Write-Utf8([string]$path, [string]$text) {
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($path, $text, $enc)
+}
+
+function Get-Prop($obj, [string]$name, $default = $null) {
+    if ($null -eq $obj) { return $default }
+    if ($obj -is [hashtable]) {
+        if ($obj.ContainsKey($name) -and $null -ne $obj[$name]) { return $obj[$name] }
+        return $default
+    }
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p -or $null -eq $p.Value) { return $default }
+    return $p.Value
+}
+
+# ------------------------------------------------------------------------------------
+# Game profiles (games\<name>.psd1)
+# ------------------------------------------------------------------------------------
+$AllScenarios = @('full', 'late-boot', 'crash', 'gate-refusal')
+
+function Test-Todo($value) {
+    # Profile values starting with TODO are unknown and are never used as they are.
+    return ($value -is [string]) -and ($value -like 'TODO*')
+}
+
+function Import-GameProfile([string]$gamesDir, [string]$name) {
+    $file = Join-Path $gamesDir "$name.psd1"
+    if (-not (Test-Path -LiteralPath $file)) {
+        $known = @(Get-ChildItem -LiteralPath $gamesDir -Filter '*.psd1' -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName })
+        Stop-WithMessage "There is no game profile '$name'. Known profiles: $($known -join ', ')."
+    }
+    $p = Import-PowerShellDataFile -LiteralPath $file
+    foreach ($k in @('Name', 'ExeRel', 'LaunchVia', 'Timeouts', 'LiveFrames')) {
+        if (-not $p.ContainsKey($k)) { Stop-WithMessage "Game profile $file is missing $k." }
+    }
+    $defaults = @{
+        SteamAppId = ''; ExeCandidates = @(); Args = @(); OtherModFiles = @(); OtherModFilesNextToExe = @()
+        OtherModDirsNonEmpty = @(); IgnoreInModDirs = @(); OtherModHint = 'other mod tools'
+        VersionDllOwnerHint = 'another mod loader'; CrashReporterHint = ''; SettingsChecks = @()
+        RefuseScenarios = @{}; RequireFirewallBlock = $false; FirewallBlockAlso = @()
+        ExpectGameFileOpens = $true; ClosesItself = $false; Stage1FallbackSeconds = 300
+        FaultAfterFrames = 120; HeartbeatFrames = 60; Todo = @()
+    }
+    foreach ($k in $defaults.Keys) { if (-not $p.ContainsKey($k)) { $p[$k] = $defaults[$k] } }
+    foreach ($k in @('StartSeconds', 'NoBootSeconds', 'NoFramesSeconds', 'HangSeconds', 'TotalMinutes', 'CrashWaitSeconds')) {
+        if (-not $p.Timeouts.ContainsKey($k)) { Stop-WithMessage "Game profile $file is missing Timeouts.$k." }
+    }
+    if ($p.LaunchVia -notin @('steam', 'exe')) { Stop-WithMessage "Game profile $file has LaunchVia '$($p.LaunchVia)' (steam or exe)." }
+    $p.Key = $name
+    $p.File = $file
+    $p.ProcessName = ''
+    $p.ExeRelUsed = ''
+    return $p
+}
+
+function Set-ProfileExe($prof, [string]$rel) {
+    $prof.ExeRelUsed = $rel
+    $prof.ProcessName = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+}
+
+function Resolve-GameExe($prof, [string]$gameDir, [string]$rel) {
+    # Returns the EXE path inside $gameDir, or stops. $rel is -ExeRel or the profile value.
+    if ($rel -and -not (Test-Todo $rel)) {
+        if (Test-Path -LiteralPath (Join-Path $gameDir $rel)) { return $rel }
+        Stop-WithMessage ("Game EXE not found: $(Join-Path $gameDir $rel)`n" +
+            "Check -GameDir, or fix ExeRel in $($prof.File).")
+    }
+    foreach ($c in @($prof.ExeCandidates)) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $gameDir $c))) { return $c }
+    }
+    Stop-WithMessage ("The $($prof.Name) profile does not name the game EXE yet (ExeRel is TODO) and none of its candidates exist.`n" +
+        "Run again with -ExeRel `"<path of the EXE inside the install folder>`", and write it into ExeRel in $($prof.File).")
+}
+
+function Get-ScenarioRefusal($prof, [string[]]$scenarios) {
+    # Message for the first scenario the profile refuses, or $null.
+    $refuse = $prof.RefuseScenarios
+    if ($null -eq $refuse) { return $null }
+    foreach ($sc in @($scenarios)) {
+        if ($refuse.ContainsKey($sc)) { return "The $($prof.Name) profile does not run the $sc scenario: $($refuse[$sc])" }
+    }
+    return $null
+}
+
+# ------------------------------------------------------------------------------------
+# Steam discovery and safety checks
+# ------------------------------------------------------------------------------------
+function Get-VdfValues([string]$text, [string]$key) {
+    $rx = '"' + [regex]::Escape($key) + '"\s+"([^"]*)"'
+    $opts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    return @([regex]::Matches($text, $rx, $opts) | ForEach-Object { $_.Groups[1].Value })
+}
+
+function Get-SteamRoot {
+    foreach ($k in @('HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam', 'HKLM:\SOFTWARE\Valve\Steam')) {
+        try {
+            $item = Get-ItemProperty -Path $k -ErrorAction Stop
+            foreach ($name in @('SteamPath', 'InstallPath')) {
+                $v = Get-Prop $item $name
+                if ($v -and (Test-Path -LiteralPath $v)) { return ($v -replace '/', '\') }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Find-SteamGame([string]$steamRoot, [string]$appId) {
+    if (-not $steamRoot -or -not $appId) { return $null }
+    $libs = @($steamRoot)
+    $vdf = Join-Path $steamRoot 'steamapps\libraryfolders.vdf'
+    if (Test-Path -LiteralPath $vdf) {
+        $libs += Get-VdfValues (Get-Content -LiteralPath $vdf -Raw) 'path' | ForEach-Object { $_ -replace '\\\\', '\' }
+    }
+    foreach ($lib in ($libs | Select-Object -Unique)) {
+        $acf = Join-Path $lib "steamapps\appmanifest_$appId.acf"
+        if (Test-Path -LiteralPath $acf) {
+            $dir = (Get-VdfValues (Get-Content -LiteralPath $acf -Raw) 'installdir') | Select-Object -First 1
+            if ($dir) { return (Join-Path $lib "steamapps\common\$dir") }
+        }
+    }
+    return $null
+}
+
+function Test-SteamOffline([string]$steamRoot) {
+    # Returns @{ Running; Offline; Detail }.
+    $running = $null -ne (Get-Process -Name steam -ErrorAction SilentlyContinue)
+    $offline = $false
+    $detail = 'Steam not found'
+    if ($steamRoot) {
+        $users = Join-Path $steamRoot 'config\loginusers.vdf'
+        if (Test-Path -LiteralPath $users) {
+            $text = Get-Content -LiteralPath $users -Raw
+            # Each user block holds MostRecent and WantsOfflineMode.
+            foreach ($m in [regex]::Matches($text, '"\d{17}"\s*\{([^}]*)\}')) {
+                $block = $m.Groups[1].Value
+                if (((Get-VdfValues $block 'MostRecent') -contains '1')) {
+                    $offline = ((Get-VdfValues $block 'WantsOfflineMode') -contains '1')
+                }
+            }
+            $detail = "Steam running=$running, offline mode=$offline"
+        }
+    }
+    return @{ Running = $running; Offline = $offline; Detail = $detail }
+}
+
+function Find-OtherMods($prof, [string]$gameDir, [string]$exeDir) {
+    $found = @()
+    foreach ($rel in @($prof.OtherModFiles)) {
+        if ($rel -and (Test-Path -LiteralPath (Join-Path $gameDir $rel))) { $found += $rel }
+    }
+    # Proxy DLLs and loaders sit next to the game EXE, wherever it is in the install.
+    foreach ($name in @($prof.OtherModFilesNextToExe)) {
+        if ($name -and (Test-Path -LiteralPath (Join-Path $exeDir $name))) { $found += "$name (next to the game EXE)" }
+    }
+    foreach ($rel in @($prof.OtherModDirsNonEmpty)) {
+        if (-not $rel) { continue }
+        $p = Join-Path $gameDir $rel
+        if ((Test-Path -LiteralPath $p) -and (Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Where-Object { @($prof.IgnoreInModDirs) -notcontains $_.Name } | Select-Object -First 1)) {
+            $found += "$rel\ (not empty)"
+        }
+    }
+    return , $found
+}
+
+function Expand-ProfilePath([string]$path) {
+    # {Documents} follows a Documents folder moved to OneDrive or another drive.
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    return [Environment]::ExpandEnvironmentVariables($path.Replace('{Documents}', $docs).Replace('{LocalAppData}', $local))
+}
+
+function Test-SettingsChecks($prof) {
+    # Game settings the run depends on (RDR2: DirectX 12, not Vulkan). Returns one entry
+    # per check: @{ Status = 'ok' | 'wrong' | 'missing'; File; Message }.
+    $out = @()
+    foreach ($c in @($prof.SettingsChecks)) {
+        if ($null -eq $c) { continue }
+        $file = Expand-ProfilePath ([string]$c.File)
+        if (-not (Test-Path -LiteralPath $file)) {
+            $out += @{ Status = 'missing'; File = $file; Message = [string]$c.Message }
+            continue
+        }
+        $text = Get-Content -LiteralPath $file -Raw
+        $ok = $text -match [string]$c.MustMatch
+        $out += @{ Status = $(if ($ok) { 'ok' } else { 'wrong' }); File = $file; Message = [string]$c.Message }
+    }
+    return , $out
+}
+
+# ------------------------------------------------------------------------------------
+# Firewall gate (profiles with RequireFirewallBlock, such as Forza Horizon 6)
+# ------------------------------------------------------------------------------------
+# The game's own anti-cheat is not one Sledgehammer's safety gate recognises, so for
+# these games the self-test only runs while Windows Firewall blocks the game from the
+# network.
+
+function Test-AnyValue($value) {
+    # Firewall filter values: 'Any' (or nothing) means the rule is not narrowed.
+    $vals = @(@($value) | Where-Object { $null -ne $_ -and [string]$_ -ne '' })
+    if ($vals.Count -eq 0) { return $true }
+    return ($vals.Count -eq 1) -and ([string]$vals[0] -ieq 'Any')
+}
+
+function ConvertTo-FullPath([string]$path) {
+    $p = [Environment]::ExpandEnvironmentVariables($path.Trim().Trim('"'))
+    try { $p = [System.IO.Path]::GetFullPath($p) } catch { }
+    return $p.TrimEnd('\', '/')
+}
+
+function Test-FirewallRuleBlocks($rule, [string]$exePath, [string[]]$needProfiles) {
+    # $rule: Enabled, Direction, Action, Program, Profiles (names, or 'Any'), Protocol,
+    # RemoteAddress, LocalAddress, InterfaceType, Service. True when the rule blocks every
+    # outbound connection of $exePath on each profile in $needProfiles.
+    if (-not $rule.Enabled) { return $false }
+    if ([string]$rule.Direction -ne 'Outbound' -or [string]$rule.Action -ne 'Block') { return $false }
+    $prog = [string]$rule.Program
+    if (-not (Test-AnyValue $prog)) {
+        if ((ConvertTo-FullPath $prog) -ine (ConvertTo-FullPath $exePath)) { return $false }
+    }
+    foreach ($k in @('Protocol', 'RemoteAddress', 'LocalAddress', 'InterfaceType', 'Service')) {
+        if (-not (Test-AnyValue $rule[$k])) { return $false }
+    }
+    $profiles = @(@($rule.Profiles) | ForEach-Object { [string]$_ })
+    if (($profiles.Count -eq 0) -or ($profiles -contains 'Any')) { return $true }
+    foreach ($n in $needProfiles) { if ($profiles -notcontains $n) { return $false } }
+    return $true
+}
+
+function Test-FirewallBlock([string[]]$exePaths, $state) {
+    # $state from Get-FirewallState: @{ Available; Error; Rules; ActiveProfiles; ProfileEnabled }.
+    # Returns @{ Ok; Problems }: fail-closed, anything unknown is a problem.
+    $problems = @()
+    if (-not $state.Available) {
+        return @{ Ok = $false; Problems = @("Windows Firewall could not be read ($($state.Error)). A third-party firewall cannot be checked; use Windows Firewall for this game.") }
+    }
+    # With no active network the rule must cover every profile the PC could join.
+    $need = @($state.ActiveProfiles)
+    if ($need.Count -eq 0) { $need = @('Domain', 'Private', 'Public') }
+    foreach ($n in $need) {
+        if (-not ($state.ProfileEnabled.ContainsKey($n) -and $state.ProfileEnabled[$n])) {
+            $problems += "Windows Firewall is off for the $n network profile. Turn it on (Windows Security > Firewall & network protection)."
+        }
+    }
+    foreach ($exe in $exePaths) {
+        $hit = @($state.Rules | Where-Object { Test-FirewallRuleBlocks $_ $exe $need }) | Select-Object -First 1
+        if (-not $hit) {
+            $problems += "No enabled outbound Block rule covers $exe for all traffic on the $($need -join ', ') profile(s)."
+        }
+    }
+    return @{ Ok = ($problems.Count -eq 0); Problems = $problems }
+}
+
+function Get-FirewallState {
+    # Reads Windows Firewall's effective (ActiveStore) policy. Never throws.
+    $state = @{ Available = $false; Error = ''; Rules = @(); ActiveProfiles = @(); ProfileEnabled = @{} }
+    if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
+        $state.Error = 'the NetSecurity module is not available'
+        return $state
+    }
+    try {
+        foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {
+            $state.ProfileEnabled[[string]$p.Name] = ([string]$p.Enabled -eq 'True')
+        }
+        foreach ($c in @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
+            $cat = [string]$c.NetworkCategory
+            if ($cat -eq 'DomainAuthenticated') { $cat = 'Domain' }
+            if ($cat -and $state.ActiveProfiles -notcontains $cat) { $state.ActiveProfiles += $cat }
+        }
+        $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue)
+        foreach ($r in $rules) {
+            $app = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+            $port = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+            $addr = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+            $itf = $r | Get-NetFirewallInterfaceTypeFilter -ErrorAction SilentlyContinue
+            $svc = $r | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
+            $state.Rules += @{
+                Name          = [string]$r.DisplayName
+                Enabled       = ([string]$r.Enabled -eq 'True')
+                Direction     = [string]$r.Direction
+                Action        = [string]$r.Action
+                Program       = $(if ($app) { [string]$app.Program } else { 'Any' })
+                Profiles      = @(([string]$r.Profile) -split ',\s*' | Where-Object { $_ })
+                Protocol      = $(if ($port) { $port.Protocol } else { 'Any' })
+                RemoteAddress = $(if ($addr) { $addr.RemoteAddress } else { 'Any' })
+                LocalAddress  = $(if ($addr) { $addr.LocalAddress } else { 'Any' })
+                InterfaceType = $(if ($itf) { $itf.InterfaceType } else { 'Any' })
+                Service       = $(if ($svc) { $svc.Service } else { 'Any' })
+            }
+        }
+        $state.Available = $true
+    } catch {
+        $state.Error = $_.Exception.Message
+    }
+    return $state
+}
+
+function Get-FirewallFixText($prof, [string[]]$exePaths) {
+    $lines = @("Add the rule from an administrator PowerShell window:")
+    $i = 0
+    foreach ($exe in $exePaths) {
+        $i++
+        $label = if ($exePaths.Count -gt 1) { "$($prof.Name) offline $i" } else { "$($prof.Name) offline" }
+        $lines += "  New-NetFirewallRule -DisplayName `"$label (Sledgehammer self-test)`" -Direction Outbound -Action Block -Profile Any -Program `"$exe`""
+    }
+    $lines += 'Then make sure the game cannot connect (it should say it is offline) before the first run.'
+    return ($lines -join "`n")
+}
+
+# ------------------------------------------------------------------------------------
+# Install / uninstall the scratch copy
+# ------------------------------------------------------------------------------------
+# Layout next to the game EXE (the proxy's default config):
+#   version.dll                                  sledgehammer-proxy-dll
+#   Sledgehammer\_bin\sledgehammer_core.dll      the test core
+#   Sledgehammer\_bin\sledgehammer-crashwatch.exe
+#   Sledgehammer\_selftest\plan.json             written per launch
+#   Sledgehammer\_selftest\force_fallback        late-boot scenario only
+#   Sledgehammer\.sledgehammer-selftest          marker: hash of the version.dll we placed
+$MarkerName = '.sledgehammer-selftest'
+$ResultsRel = '_runtime\selftest\results.jsonl'
+$CrashRel = '_runtime\crashes'
+
+function Find-BundleBinaries([string]$binDir) {
+    # The bundle names the proxy version.dll; a cargo target folder names it after the crate.
+    $proxy = @('version.dll', 'sledgehammer_proxy_dll.dll') | ForEach-Object { Join-Path $binDir $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $core = Join-Path $binDir 'sledgehammer_core.dll'
+    $watcher = Join-Path $binDir 'sledgehammer-crashwatch.exe'
+    $missing = @()
+    if (-not $proxy) { $missing += 'version.dll (or sledgehammer_proxy_dll.dll)' }
+    if (-not (Test-Path -LiteralPath $core)) { $missing += 'sledgehammer_core.dll' }
+    if (-not (Test-Path -LiteralPath $watcher)) { $missing += 'sledgehammer-crashwatch.exe' }
+    if ($missing.Count -gt 0) {
+        Stop-WithMessage ("The self-test binaries are missing from $binDir`:`n" + (($missing | ForEach-Object { "  - $_" }) -join "`n") +
+            "`nUse the self-test bundle from CI, or build them (see README.txt) and pass -BinDir.")
+    }
+    return @{ Proxy = $proxy; Core = $core; Watcher = $watcher }
+}
+
+function Get-InstallPaths([string]$exeDir) {
+    $root = Join-Path $exeDir 'Sledgehammer'
+    return @{
+        Proxy  = Join-Path $exeDir 'version.dll'
+        Root   = $root
+        Marker = Join-Path $root $MarkerName
+    }
+}
+
+function Test-OurInstall($paths) {
+    # Our scratch install leaves a marker with the hash of the version.dll it placed.
+    if (-not (Test-Path -LiteralPath $paths.Marker)) { return $false }
+    $want = (Get-Content -LiteralPath $paths.Marker -Raw).Trim()
+    if (-not (Test-Path -LiteralPath $paths.Proxy)) { return $true }
+    return ((Get-FileHash -LiteralPath $paths.Proxy -Algorithm SHA256).Hash -eq $want)
+}
+
+function Assert-CanInstall($paths, $prof) {
+    if (Test-OurInstall $paths) { return }
+    if (Test-Path -LiteralPath $paths.Proxy) {
+        Stop-WithMessage ("Another mod already uses version.dll in the game folder:`n  $($paths.Proxy)`n" +
+            "That is usually $($prof.VersionDllOwnerHint). Move it out of the game folder (or purge it in your mod manager), " +
+            "then run the self-test again.")
+    }
+    if (Test-Path -LiteralPath $paths.Root) {
+        Stop-WithMessage ("A Sledgehammer folder that the self-test did not create is in the game folder:`n  $($paths.Root)`n" +
+            "Move it somewhere else first; the self-test will not overwrite it.")
+    }
+}
+
+function Stop-OurWatcher($paths) {
+    # The crash watcher exits after the game; one still running from our folder holds
+    # its files open.
+    $prefix = (Join-Path $paths.Root '_bin') + '\'
+    foreach ($p in @(Get-Process -Name 'sledgehammer-crashwatch' -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $p.Path } catch { }
+        if ($path -and $path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if (-not $p.WaitForExit(15000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+function Uninstall-Scratch($paths) {
+    if (-not (Test-OurInstall $paths)) { return }
+    Stop-OurWatcher $paths
+    # Files can stay locked for a moment after the game exits.
+    for ($i = 1; $i -le 10; $i++) {
+        try {
+            if (Test-Path -LiteralPath $paths.Proxy) { Remove-Item -LiteralPath $paths.Proxy -Force }
+            if (Test-Path -LiteralPath $paths.Root) { Remove-Item -LiteralPath $paths.Root -Recurse -Force }
+            return
+        } catch {
+            if ($i -eq 10) { throw "Could not remove the self-test files from the game folder: $($_.Exception.Message). Delete version.dll and the Sledgehammer folder next to the game EXE by hand." }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName) {
+    $plan = [ordered]@{
+        nonce                   = $nonce
+        scenario                = $scenario
+        exe                     = $exeName
+        live_frames             = [int]$prof.LiveFrames
+        fault_after_frames      = [int]$prof.FaultAfterFrames
+        heartbeat_frames        = [int]$prof.HeartbeatFrames
+        stage1_fallback_seconds = [int]$prof.Stage1FallbackSeconds
+        expect_game_opens       = [bool]$prof.ExpectGameFileOpens
+    }
+    if ($scenario -eq 'gate-refusal') {
+        # Always loaded in every Windows process: the gate must refuse at Stage 0.
+        $plan.simulate_anti_cheat_module = 'kernel32.dll'
+    }
+    return $plan
+}
+
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName) {
+    Uninstall-Scratch $paths
+    $root = $paths.Root
+    New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
+    Copy-Item -LiteralPath $bins.Proxy -Destination $paths.Proxy -Force
+    Write-Utf8 $paths.Marker (Get-FileHash -LiteralPath $paths.Proxy -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $bins.Core -Destination (Join-Path $root '_bin\sledgehammer_core.dll') -Force
+    Copy-Item -LiteralPath $bins.Watcher -Destination (Join-Path $root '_bin\sledgehammer-crashwatch.exe') -Force
+    if ($scenario -eq 'late-boot') {
+        # Read by version.dll at load. An environment variable would not survive a
+        # launch through Steam.
+        Write-Utf8 (Join-Path $root '_selftest\force_fallback') "1`r`n"
+    }
+    $plan = New-Plan $prof $scenario $nonce $exeName
+    Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
+}
+
+# ------------------------------------------------------------------------------------
+# Launch and watch
+# ------------------------------------------------------------------------------------
+function Find-GameProcess($prof, [string]$exePath, [datetime]$after) {
+    foreach ($p in @(Get-Process -Name $prof.ProcessName -ErrorAction SilentlyContinue)) {
+        try {
+            if ($p.StartTime -lt $after.AddSeconds(-2)) { continue }
+            $path = $null
+            try { $path = $p.Path } catch { }
+            if ((-not $path) -or ($path -ieq $exePath)) { return $p }
+        } catch { }
+    }
+    return $null
+}
+
+# Hex literals such as 0xC0000000 are negative Int32 values in PowerShell, so these
+# are written in decimal.
+$UInt32Mask = [int64]4294967295
+$NtStatusError = [int64]3221225472   # 0xC0000000
+
+function Format-ExitCode($code) {
+    if ($null -eq $code) { return 'unknown' }
+    return ('0x{0:X8}' -f ([int64]$code -band $UInt32Mask))
+}
+
+function Test-CrashExitCode($code) {
+    # NTSTATUS error codes (0xC0000005 access violation, 0xC0000409 fail-fast and so on)
+    # mean the process died; 0 or a small number is a normal exit.
+    if ($null -eq $code) { return $true }
+    return (([int64]$code -band $UInt32Mask) -ge $NtStatusError)
+}
+
+function Start-Game($ctx, [datetime]$started, [string]$launchDir) {
+    # Returns the game process, or $null if it never appears.
+    #   steam: steam.exe -applaunch <id>, the way players start it.
+    #   exe:   the EXE directly (the dummy host in CI); its output goes to the launch folder.
+    $prof = $ctx.Profile
+    $gameArgs = @($prof.Args)
+    if ($prof.LaunchVia -eq 'exe' -or -not $ctx.SteamRoot) {
+        $p = Start-Process -FilePath $ctx.ExePath -ArgumentList $gameArgs -WorkingDirectory (Split-Path $ctx.ExePath) -PassThru `
+            -RedirectStandardOutput (Join-Path $launchDir 'stdout.txt') -RedirectStandardError (Join-Path $launchDir 'stderr.txt')
+        $null = $p.Handle   # keeps ExitCode readable after exit (Windows PowerShell 5.1)
+        return $p
+    }
+    $steamExe = Join-Path $ctx.SteamRoot 'steam.exe'
+    Start-Process -FilePath $steamExe -ArgumentList (@('-applaunch', $prof.SteamAppId) + $gameArgs) | Out-Null
+    $until = (Get-Date).AddSeconds([int]$prof.Timeouts.StartSeconds)
+    while ((Get-Date) -lt $until) {
+        $p = Find-GameProcess $prof $ctx.ExePath $started
+        if ($p) { $null = $p.Handle; return $p }
+        Start-Sleep -Seconds 1
+    }
+    return $null
+}
+
+function Close-Game($proc) {
+    if ($null -eq $proc -or $proc.HasExited) { return 'already exited' }
+    try { [void]$proc.CloseMainWindow() } catch { }
+    if ($proc.WaitForExit(20000)) { return 'closed (WM_CLOSE)' }
+    # Kill only the process this script launched.
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    [void]$proc.WaitForExit(10000)
+    return 'killed after WM_CLOSE timed out'
+}
+
+function Wait-CrashReport([string]$crashDir, [int]$seconds) {
+    # The watcher writes the dump and the zip while the game dies.
+    $until = (Get-Date).AddSeconds($seconds)
+    do {
+        $zips = @(Get-ChildItem -LiteralPath $crashDir -Filter 'crash_report_*.zip' -ErrorAction SilentlyContinue)
+        if ($zips.Count -gt 0) {
+            # Wait until the newest zip stops growing.
+            $z = $zips | Sort-Object LastWriteTime | Select-Object -Last 1
+            $size = $z.Length
+            Start-Sleep -Seconds 1
+            $z.Refresh()
+            if ($z.Length -eq $size -and $size -gt 0) { return $z.FullName }
+        } else {
+            Start-Sleep -Seconds 1
+        }
+    } while ((Get-Date) -lt $until)
+    return $null
+}
+
+function Invoke-Launch($ctx, [string]$scenario) {
+    $prof = $ctx.Profile
+    $nonce = [guid]::NewGuid().ToString('N')
+    $launchDir = Join-Path $ctx.RunDir $scenario
+    New-Item -ItemType Directory -Force -Path $launchDir | Out-Null
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath)
+    $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
+    $crashDir = Join-Path $ctx.Paths.Root $CrashRel
+
+    $started = Get-Date
+    Write-Host "    launching $($prof.Name) ($scenario)..."
+    $proc = Start-Game $ctx $started $launchDir
+    $outcome = 'timeout'
+    $note = ''
+    $exitCode = $null
+    $closeNote = ''
+    if ($null -eq $proc) {
+        $outcome = 'no-start'
+        $note = "the game process never appeared within $($prof.Timeouts.StartSeconds) s"
+    } else {
+        $relaunched = $false
+        $firstHeartbeatAt = $null
+        $lastHeartbeat = $null
+        $lastHeartbeatChange = Get-Date
+        $doneAt = $null
+        $faultAt = $null
+        $limits = $prof.Timeouts
+        $deadline = $started.AddMinutes([int]$limits.TotalMinutes)
+        $poll = if ($prof.LaunchVia -eq 'exe') { 500 } else { 2000 }
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds $poll
+            $mine = @(Read-JsonLines $resultsPath | Where-Object { (Get-Prop $_ 'nonce') -eq $nonce })
+            $hb = @($mine | Where-Object { $_.type -eq 'heartbeat' }) | Select-Object -Last 1
+            if ($hb) {
+                if ($null -eq $firstHeartbeatAt) { $firstHeartbeatAt = Get-Date }
+                if ($null -eq $lastHeartbeat -or $hb.frame -ne $lastHeartbeat) {
+                    $lastHeartbeat = $hb.frame
+                    $lastHeartbeatChange = Get-Date
+                }
+            }
+            $isDone = @($mine | Where-Object { $_.type -eq 'done' }).Count -gt 0
+            if ($isDone -and $null -eq $doneAt) { $doneAt = Get-Date }
+            if ($null -eq $faultAt -and @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'crash.guarded_fault' }).Count -gt 0) { $faultAt = Get-Date }
+
+            if ($proc.HasExited) {
+                try { $exitCode = $proc.ExitCode } catch { }
+                # Steam can restart the game through itself; follow the new process once.
+                $other = $null
+                if (-not $relaunched -and $prof.LaunchVia -eq 'steam') {
+                    $waitUntil = (Get-Date).AddSeconds(60)
+                    while ((Get-Date) -lt $waitUntil) {
+                        $other = Find-GameProcess $prof $ctx.ExePath $started
+                        if ($other -and $other.Id -ne $proc.Id) { break }
+                        $other = $null
+                        Start-Sleep -Seconds 2
+                    }
+                }
+                if ($other) {
+                    $proc = $other
+                    $relaunched = $true
+                    $note = "The game exited (code $(Format-ExitCode $exitCode)) and Steam started it again."
+                    continue
+                }
+                if (Test-CrashExitCode $exitCode) { $outcome = 'crashed' }
+                elseif ($isDone) { $outcome = 'done' }
+                else { $outcome = 'exited-early' }
+                break
+            }
+            if ($isDone -and $scenario -ne 'crash') {
+                # A host that closes itself is left to exit, so its shutdown line is written.
+                if (-not $prof.ClosesItself) { $outcome = 'done'; break }
+                if (((Get-Date) - $doneAt).TotalSeconds -gt [int]$limits.HangSeconds) { $outcome = 'done'; break }
+                continue
+            }
+            if ($faultAt -and ((Get-Date) - $faultAt).TotalSeconds -gt [int]$limits.CrashWaitSeconds) { $outcome = 'no-crash'; break }
+            $sinceStart = ((Get-Date) - $started).TotalSeconds
+            if ($mine.Count -eq 0 -and $sinceStart -gt [int]$limits.NoBootSeconds) { $outcome = 'no-boot'; break }
+            if ($scenario -ne 'gate-refusal') {
+                if ($null -eq $firstHeartbeatAt -and $sinceStart -gt [int]$limits.NoFramesSeconds) { $outcome = 'no-frames'; break }
+                if ($firstHeartbeatAt -and ((Get-Date) - $lastHeartbeatChange).TotalSeconds -gt [int]$limits.HangSeconds) { $outcome = 'hang'; break }
+            }
+        }
+        $closeNote = Close-Game $proc
+        if ($proc.HasExited -and $null -eq $exitCode) { try { $exitCode = $proc.ExitCode } catch { } }
+        $left = Find-GameProcess $prof $ctx.ExePath $started
+        if ($left -and $left.Id -ne $proc.Id) { $closeNote += "; another game process was still running: $(Close-Game $left)" }
+    }
+
+    $zip = $null
+    if ($scenario -eq 'crash') { $zip = Wait-CrashReport $crashDir 30 }
+
+    # Collect what this launch produced. It stays on this PC: a crash report holds part of
+    # the game's memory (CLEAN_ROOM.md).
+    $mine = @(Read-JsonLines $resultsPath | Where-Object { (Get-Prop $_ 'nonce') -eq $nonce })
+    $mine | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 } | Set-Content -LiteralPath (Join-Path $launchDir 'core-results.jsonl') -Encoding UTF8
+    $crashCheck = $null
+    if ($zip) {
+        Copy-Item -LiteralPath $zip -Destination $launchDir -Force
+        $crashCheck = Read-CrashReport $zip
+    }
+    Uninstall-Scratch $ctx.Paths
+
+    return [pscustomobject]@{
+        Scenario   = $scenario
+        Nonce      = $nonce
+        Outcome    = $outcome
+        ExitCode   = $exitCode
+        Note       = $note
+        Close      = $closeNote
+        Lines      = $mine
+        CrashCheck = $crashCheck
+        Dir        = $launchDir
+    }
+}
+
+function Read-CrashReport([string]$zip) {
+    # Returns @{ Owner; Site; Status; DumpBytes; Error }.
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $dmp = $z.GetEntry('crash.dmp')
+            $e = $z.GetEntry('attribution.json')
+            $attr = $null
+            if ($e) {
+                $sr = New-Object System.IO.StreamReader($e.Open())
+                try { $attr = $sr.ReadToEnd() | ConvertFrom-Json } finally { $sr.Dispose() }
+            }
+            return @{
+                Owner     = [string](Get-Prop $attr 'owner' '')
+                Site      = [string](Get-Prop $attr 'site' '')
+                Status    = [string](Get-Prop $attr 'status' '')
+                DumpBytes = $(if ($dmp) { [int64]$dmp.Length } else { 0 })
+                Error     = $(if ($null -eq $attr) { 'attribution.json is missing' } else { '' })
+            }
+        } finally { $z.Dispose() }
+    } catch {
+        return @{ Owner = ''; Site = ''; Status = ''; DumpBytes = 0; Error = "the crash report could not be read: $($_.Exception.Message)" }
+    }
+}
+
+# ------------------------------------------------------------------------------------
+# Evaluation: turns a launch into result rows
+# ------------------------------------------------------------------------------------
+# Statuses: PASS, FAIL, SKIP (the core could not run the case here), WARN (worth a look,
+# does not fail the run).
+function New-Row([string]$scenario, [string]$id, [string]$status, [string]$detail) {
+    return [pscustomobject]@{ scenario = $scenario; id = $id; status = $status; detail = $detail }
+}
+
+function Get-LaunchRows($launch) {
+    $sc = $launch.Scenario
+    $rows = @()
+    $lines = @($launch.Lines)
+    $exit = Format-ExitCode $launch.ExitCode
+
+    # How the launch ended.
+    $want = if ($sc -eq 'crash') { 'crashed' } else { 'done' }
+    $ok = $launch.Outcome -eq $want
+    $detail = "$($launch.Outcome), exit code $exit"
+    if ($launch.Note) { $detail += ". $($launch.Note)" }
+    $rows += New-Row $sc 'launch' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+
+    # Every case the core announced, by its last status.
+    $start = @($lines | Where-Object { $_.type -eq 'run_start' }) | Select-Object -First 1
+    $cases = @()
+    if ($start) { $cases = @($start.cases) } else { $rows += New-Row $sc 'run_start' 'FAIL' 'the core never wrote its first line: was it loaded?' }
+    $last = @{}
+    $lastStarted = $null
+    foreach ($l in $lines) {
+        if ($l.type -ne 'case') { continue }
+        if ($l.status -eq 'started') { $lastStarted = $l.id; if (-not $last.ContainsKey($l.id)) { $last[$l.id] = $l } }
+        else { $last[$l.id] = $l }
+    }
+    foreach ($id in $cases) {
+        if ($id -eq 'crash.guarded_fault') { continue }
+        if ($last.ContainsKey($id) -and $last[$id].status -ne 'started') {
+            $rows += New-Row $sc $id ([string]$last[$id].status) ([string]$last[$id].detail)
+        } else {
+            $why = if ($lastStarted) { "no result; the last case started was $lastStarted" } else { 'no result' }
+            $rows += New-Row $sc $id 'FAIL' $why
+        }
+    }
+    # Failures the core reported outside its case list (a panic, a gate re-check).
+    foreach ($id in $last.Keys) {
+        if ($cases -contains $id) { continue }
+        $l = $last[$id]
+        if ($l.status -eq 'FAIL') { $rows += New-Row $sc $id 'FAIL' ([string]$l.detail) }
+    }
+
+    if ($sc -eq 'crash') {
+        $c = $launch.CrashCheck
+        if (-not $last.ContainsKey('crash.guarded_fault')) {
+            $rows += New-Row $sc 'crash.guarded_fault' 'FAIL' 'the core never reached the deliberate fault'
+        } elseif ($null -eq $c) {
+            $rows += New-Row $sc 'crash.guarded_fault' 'FAIL' 'no crash report was written'
+        } else {
+            $problems = @()
+            if ($c.Error) { $problems += $c.Error }
+            if ($c.Owner -ne 'sledgehammer_selftest') { $problems += "owner '$($c.Owner)' (want sledgehammer_selftest)" }
+            if ($c.Site -ne 'deliberate_fault') { $problems += "site '$($c.Site)' (want deliberate_fault)" }
+            if ($c.Status -ne 'guarded_fault') { $problems += "status '$($c.Status)' (want guarded_fault)" }
+            if ($c.DumpBytes -le 0) { $problems += 'crash.dmp is empty or missing' }
+            if ($problems.Count -eq 0) {
+                $rows += New-Row $sc 'crash.guarded_fault' 'PASS' "crash report attributes the fault to sledgehammer_selftest in deliberate_fault; dump $($c.DumpBytes) bytes"
+            } else {
+                $rows += New-Row $sc 'crash.guarded_fault' 'FAIL' ($problems -join '; ')
+            }
+        }
+    }
+
+    if ($sc -eq 'full' -or $sc -eq 'late-boot') {
+        $shut = @($lines | Where-Object { $_.type -eq 'shutdown' }).Count -gt 0
+        $rows += New-Row $sc 'exit.shutdown' $(if ($shut) { 'PASS' } else { 'WARN' }) $(if ($shut) { 'the ExitProcess hook ran the shutdown' } else { "no shutdown line ($($launch.Close)): the game may end without ExitProcess" })
+    }
+    return , $rows
+}
+
+function Get-RunVerdict($rows) {
+    $fail = @($rows | Where-Object { $_.status -eq 'FAIL' }).Count
+    if ($fail -gt 0) { return 'FAIL' }
+    return 'PASS'
+}

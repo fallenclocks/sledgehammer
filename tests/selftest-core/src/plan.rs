@@ -1,0 +1,270 @@
+//! The run plan the harness writes to `Sledgehammer/_selftest/plan.json`.
+//!
+//! The plan is a file, not an environment variable, because a game started through
+//! Steam doesn't inherit the harness's environment.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+/// Plan file, relative to the Sledgehammer root folder.
+pub const PLAN_RELATIVE_PATH: &str = "_selftest/plan.json";
+
+/// What one launch tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scenario {
+    /// Boot through the proxy's early path and run every check.
+    Full,
+    /// Same checks, booted from the proxy's fallback thread (the harness writes the
+    /// proxy's `force_fallback` marker).
+    LateBoot,
+    /// Fault on purpose inside a guarded call after a few frames; the harness checks
+    /// the crash report.
+    Crash,
+    /// The plan names a module that is always loaded as an anti-cheat module; the gate
+    /// must refuse at Stage 0 and nothing may be hooked.
+    GateRefusal,
+}
+
+impl Scenario {
+    /// The name used in the plan and the results.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::LateBoot => "late-boot",
+            Self::Crash => "crash",
+            Self::GateRefusal => "gate-refusal",
+        }
+    }
+}
+
+fn default_nonce() -> String {
+    "none".to_string()
+}
+
+const fn default_scenario() -> Scenario {
+    Scenario::Full
+}
+
+const fn default_live_frames() -> u64 {
+    600
+}
+
+const fn default_fault_after_frames() -> u64 {
+    30
+}
+
+const fn default_heartbeat_frames() -> u64 {
+    60
+}
+
+const fn default_stage1_fallback_seconds() -> u64 {
+    90
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// One launch's plan.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    /// Tags every result line, so lines from an earlier launch are never mistaken for
+    /// this one's.
+    #[serde(default = "default_nonce")]
+    pub nonce: String,
+    /// What to test.
+    #[serde(default = "default_scenario")]
+    pub scenario: Scenario,
+    /// The game EXE's file name. When set, the core boots only in that executable, so a
+    /// launcher that sits in the same folder and loads the same proxy stays passive and
+    /// writes nothing.
+    #[serde(default)]
+    pub exe: Option<String>,
+    /// Frames to tick after Stage 1 before the run is done.
+    #[serde(default = "default_live_frames")]
+    pub live_frames: u64,
+    /// In the crash scenario, the tick on which the deliberate fault happens.
+    #[serde(default = "default_fault_after_frames")]
+    pub fault_after_frames: u64,
+    /// A heartbeat line every this many ticks.
+    #[serde(default = "default_heartbeat_frames")]
+    pub heartbeat_frames: u64,
+    /// Stage 1 runs from the fallback timer if no `Present` arrives this long after
+    /// Stage 0. Games that compile shaders on launch need minutes.
+    #[serde(default = "default_stage1_fallback_seconds")]
+    pub stage1_fallback_seconds: u64,
+    /// Require the file hook to see the game open files of its own. Off for hosts that
+    /// open nothing after boot.
+    #[serde(default = "default_true")]
+    pub expect_game_opens: bool,
+    /// Gate-refusal scenario: a module name added to the gate's anti-cheat list. Pick
+    /// one that is always loaded, such as `kernel32.dll`.
+    #[serde(default)]
+    pub simulate_anti_cheat_module: Option<String>,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            nonce: default_nonce(),
+            scenario: default_scenario(),
+            exe: None,
+            live_frames: default_live_frames(),
+            fault_after_frames: default_fault_after_frames(),
+            heartbeat_frames: default_heartbeat_frames(),
+            stage1_fallback_seconds: default_stage1_fallback_seconds(),
+            expect_game_opens: true,
+            simulate_anti_cheat_module: None,
+        }
+    }
+}
+
+/// Why a plan file couldn't be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// The file isn't valid plan JSON.
+    Parse(String),
+    /// The values don't make sense together.
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(e) => write!(f, "plan.json is not valid: {e}"),
+            Self::Invalid(e) => write!(f, "plan.json is not valid: {e}"),
+        }
+    }
+}
+
+impl Plan {
+    /// Parses and checks a plan.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError`] when the JSON is malformed or the values don't fit together.
+    pub fn parse(text: &str) -> Result<Self, PlanError> {
+        let plan: Self = serde_json::from_str(text).map_err(|e| PlanError::Parse(e.to_string()))?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Reads the plan from `root`. A missing file is the default plan; an unreadable or
+    /// invalid one is an error, reported as a failed case.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError`] when the file exists but can't be used.
+    pub fn load(root: &Path) -> Result<Self, PlanError> {
+        match std::fs::read_to_string(root.join(PLAN_RELATIVE_PATH)) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(PlanError::Parse(e.to_string())),
+        }
+    }
+
+    fn validate(&self) -> Result<(), PlanError> {
+        if self.nonce.is_empty() || self.nonce.len() > 64 {
+            return Err(PlanError::Invalid("nonce must be 1 to 64 characters"));
+        }
+        if self
+            .exe
+            .as_deref()
+            .is_some_and(|e| e.trim().is_empty() || e.contains(['/', '\\']))
+        {
+            return Err(PlanError::Invalid("exe must be a file name"));
+        }
+        if self.live_frames == 0 {
+            return Err(PlanError::Invalid("live_frames must be at least 1"));
+        }
+        if self.heartbeat_frames == 0 {
+            return Err(PlanError::Invalid("heartbeat_frames must be at least 1"));
+        }
+        if self.scenario == Scenario::Crash && self.fault_after_frames == 0 {
+            return Err(PlanError::Invalid("fault_after_frames must be at least 1"));
+        }
+        let simulated = self
+            .simulate_anti_cheat_module
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+        match (self.scenario, simulated) {
+            (Scenario::GateRefusal, false) => Err(PlanError::Invalid(
+                "the gate-refusal scenario needs simulate_anti_cheat_module",
+            )),
+            (Scenario::GateRefusal, true) | (_, false) => Ok(()),
+            (_, true) => Err(PlanError::Invalid(
+                "simulate_anti_cheat_module is only for the gate-refusal scenario",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_plan_takes_defaults() {
+        let plan = Plan::parse(r#"{"nonce":"abc"}"#).unwrap();
+        assert_eq!(plan.nonce, "abc");
+        assert_eq!(plan.scenario, Scenario::Full);
+        assert_eq!(plan.live_frames, 600);
+        assert!(plan.expect_game_opens);
+        assert_eq!(Plan::parse("{}").unwrap(), Plan::default());
+    }
+
+    #[test]
+    fn harness_plan_parses() {
+        let plan = Plan::parse(
+            r#"{"nonce":"0f3c","scenario":"gate-refusal","exe":"Game.exe","live_frames":120,
+                "fault_after_frames":10,"heartbeat_frames":30,"stage1_fallback_seconds":20,
+                "expect_game_opens":false,"simulate_anti_cheat_module":"kernel32.dll"}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.scenario, Scenario::GateRefusal);
+        assert_eq!(plan.scenario.id(), "gate-refusal");
+        assert_eq!(plan.exe.as_deref(), Some("Game.exe"));
+        assert_eq!(
+            plan.simulate_anti_cheat_module.as_deref(),
+            Some("kernel32.dll")
+        );
+        assert!(!plan.expect_game_opens);
+    }
+
+    #[test]
+    fn bad_plans_are_refused() {
+        for bad in [
+            r#"{"scenario":"bogus"}"#,
+            r#"{"live_frames":0}"#,
+            r#"{"heartbeat_frames":0}"#,
+            r#"{"nonce":""}"#,
+            r#"{"exe":"bin/x64/Game.exe"}"#,
+            r#"{"scenario":"crash","fault_after_frames":0}"#,
+            r#"{"scenario":"gate-refusal"}"#,
+            r#"{"scenario":"full","simulate_anti_cheat_module":"kernel32.dll"}"#,
+            r#"{"typo_field":1}"#,
+            "not json",
+        ] {
+            assert!(Plan::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn missing_file_is_the_default_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Plan::load(dir.path()).unwrap(), Plan::default());
+        std::fs::create_dir_all(dir.path().join("_selftest")).unwrap();
+        std::fs::write(
+            dir.path().join(PLAN_RELATIVE_PATH),
+            r#"{"scenario":"crash"}"#,
+        )
+        .unwrap();
+        assert_eq!(Plan::load(dir.path()).unwrap().scenario, Scenario::Crash);
+        std::fs::write(dir.path().join(PLAN_RELATIVE_PATH), "{").unwrap();
+        assert!(Plan::load(dir.path()).is_err());
+    }
+}

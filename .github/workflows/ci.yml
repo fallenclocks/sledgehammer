@@ -168,3 +168,58 @@ jobs:
       - name: Each proxy variant exports exactly its system DLL's names and forwards calls
         shell: pwsh
         run: ./scripts/check-proxy-exports.ps1
+
+  selftest:
+    name: Self-test harness (Windows, dummy host)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: selftest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Harness unit tests
+        shell: pwsh
+        run: ./scripts/selftest/tests/selftest-lib.tests.ps1
+      - name: Build the proxy, the test core, the crash watcher and the dummy host
+        shell: bash
+        run: |
+          cargo build --release --locked -p sledgehammer-proxy-dll -p sledgehammer-selftest-core -p dummy-dx12-host
+          cargo build --release --locked -p sledgehammer-seh --bin sledgehammer-crashwatch
+      - name: Run every scenario in the dummy host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The dummy host stands in for a game: a folder holding its EXE, where the
+          # harness installs version.dll and the Sledgehammer folder.
+          $game = Join-Path $env:RUNNER_TEMP "dummy-game"
+          New-Item -ItemType Directory -Force -Path $game | Out-Null
+          Copy-Item target/release/dummy-dx12-host.exe $game
+          $out = Join-Path $env:RUNNER_TEMP "selftest"
+          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out
+          $code = $LASTEXITCODE
+          $run = Get-ChildItem $out -Directory | Select-Object -Last 1
+          foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, stdout.txt, stderr.txt) {
+            Write-Host "::group::$($f.Directory.Name)/$($f.Name)"
+            Get-Content $f.FullName | Write-Host
+            Write-Host "::endgroup::"
+          }
+          if ($code -ne 0) { throw "the self-test failed in the dummy host (exit code $code)" }
+          if (Test-Path (Join-Path $game "version.dll")) { throw "the harness left version.dll in the game folder" }
+          if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
+      - name: Assemble the self-test bundle
+        shell: pwsh
+        run: |
+          $b = "selftest-bundle"
+          New-Item -ItemType Directory -Force -Path "$b/bin" | Out-Null
+          Copy-Item scripts/selftest/* $b -Recurse -Exclude tests, local
+          Copy-Item target/release/sledgehammer_proxy_dll.dll "$b/bin/version.dll"
+          Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
+          Write-Output "commit $env:GITHUB_SHA" | Set-Content "$b/BUILD.txt"
+      - name: Upload the self-test bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: selftest-bundle
+          path: selftest-bundle
+          retention-days: 30
