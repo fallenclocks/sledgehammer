@@ -16,6 +16,10 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
 - **Never** bypasses or tampers with anti-cheat or DRM, and never modifies game files on disk.
 
+## Proxy DLL
+
+`sledgehammer-proxy` stands in for `version.dll`, `winhttp.dll` or `dinput8.dll`, forwards every export to the real DLL, and loads the framework's core DLL once the Windows loader lock is released. Each framework builds a thin `cdylib` with its own `ProxyConfig` (core DLL path, bootstrap export, environment variable names); `sledgehammer-proxy-dll` is the one for Sledgehammer's own layout.
+
 ## Building
 
 Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates also build and test on Linux.
@@ -25,6 +29,7 @@ cargo test --workspace
 scripts/content-guard.sh
 python3 scripts/release-guard.py deps
 python3 scripts/release-guard.py provenance
+pwsh -File scripts/check-proxy-exports.ps1   # Windows, MSVC developer prompt
 ```
 
 ## License

@@ -105,6 +105,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sledgehammer-proxy"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "sledgehammer-proxy-dll"
+version = "0.0.0"
+dependencies = [
+ "sledgehammer-proxy",
+]
+
+[[package]]
 name = "sledgehammer-seh"
 version = "0.0.0"
 dependencies = [
