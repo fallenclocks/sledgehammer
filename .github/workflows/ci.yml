@@ -75,3 +75,69 @@ jobs:
           cargo build --release --locked $crates
       - name: Release binaries carry no probe or pipe-server strings
         run: python scripts/release-guard.py binaries target/release
+
+  dummy-host:
+    name: Dummy DX12 host (Windows, WARP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dummy-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the host and its fixture plugins
+        run: cargo build --locked -p dummy-dx12-host -p dummy-hook-plugin -p dummy-faulty-plugin
+      - name: Run host scenarios
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Resolve-Path target/debug
+          $host_exe = Join-Path $bin "dummy-dx12-host.exe"
+          $hook = Join-Path $bin "dummy_hook_plugin.dll"
+          $faulty = Join-Path $bin "dummy_faulty_plugin.dll"
+
+          $scenarios = @(
+            @("--mode", "present", "--frames", "16"),
+            @("--mode", "hdr-resize"),
+            @("--mode", "hook", "--plugin", $hook),
+            @("--mode", "rtti")
+          )
+          foreach ($argv in $scenarios) {
+            Write-Host "::group::dummy-dx12-host $($argv -join ' ')"
+            & $host_exe @argv
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { throw "dummy-dx12-host $($argv -join ' ') failed with exit code $code" }
+          }
+
+          # The fault fixture raises an access violation from on_present. The
+          # sledgehammer-seh guard must attribute it to the plugin and callback; the
+          # host then exits with code 3. A raw 0xC0000005 means nothing attributed it.
+          $out = & $host_exe --mode seh-crash --plugin $faulty 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 3) {
+            throw ("seh-crash: expected exit code 3 (fault attributed), got 0x{0:X8}" -f $code)
+          }
+          $needle = "fault 0xC0000005 attributed to dummy_faulty_plugin.dll in on_present"
+          if ($out -notmatch [regex]::Escape($needle)) {
+            throw "seh-crash: output is missing '$needle'"
+          }
+          Write-Host "seh-crash: fault caught and attributed by sledgehammer-seh"
+          # pwsh ends the step with the last native exit code, which is the expected 3.
+          exit 0
+
+  proxy-exports:
+    name: Proxy DLL exports (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Each proxy variant exports exactly its system DLL's names and forwards calls
+        shell: pwsh
+        run: ./scripts/check-proxy-exports.ps1

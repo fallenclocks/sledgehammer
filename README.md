@@ -10,11 +10,15 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 | Ships inside frameworks | Developer-only, never in a player download |
 | --- | --- |
-| `sledgehammer-abi`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt` | Recon, analysis and live-probe tooling (planned) |
+| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt` | Recon, analysis and live-probe tooling (planned) |
 
 - **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
 - **Never** bypasses or tampers with anti-cheat or DRM, and never modifies game files on disk.
+
+## Proxy DLL
+
+`sledgehammer-proxy` stands in for `version.dll`, `winhttp.dll` or `dinput8.dll`, forwards every export to the real DLL, and loads the framework's core DLL once the Windows loader lock is released. Each framework builds a thin `cdylib` with its own `ProxyConfig` (core DLL path, bootstrap export, environment variable names); `sledgehammer-proxy-dll` is the one for Sledgehammer's own layout.
 
 ## Building
 
@@ -25,6 +29,7 @@ cargo test --workspace
 scripts/content-guard.sh
 python3 scripts/release-guard.py deps
 python3 scripts/release-guard.py provenance
+pwsh -File scripts/check-proxy-exports.ps1   # Windows, MSVC developer prompt
 ```
 
 ## License

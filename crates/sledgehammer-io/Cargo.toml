@@ -1,0 +1,26 @@
+[package]
+name = "sledgehammer-io"
+description = "Engine-independent I/O hooks: file opens (CreateFileW, DirectStorage) with a redirect policy the framework supplies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[dependencies]
+arc-swap = "1.9"
+sledgehammer-hook = { path = "../sledgehammer-hook" }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[lints]
+workspace = true
