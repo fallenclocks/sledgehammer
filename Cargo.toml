@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
     "crates/sledgehammer-abi",
+    "crates/sledgehammer-gate",
     "crates/sledgehammer-hook",
     "crates/sledgehammer-io",
+    "crates/sledgehammer-proxy",
+    "crates/sledgehammer-proxy-dll",
     "crates/sledgehammer-seh",
     "tests/dummy-dx12-host",
     "tests/dummy-dx12-host/api",
@@ -35,6 +38,9 @@ forbidden-binary-strings = [
   "ConnectNamedPipe",
   "\\\\.\\pipe\\sledgehammer",
 ]
+
+[workspace.dependencies]
+windows = "0.62"
 
 [workspace.lints.rust]
 # Unsafe code is denied everywhere. FFI modules opt in with #[allow(unsafe_code)]

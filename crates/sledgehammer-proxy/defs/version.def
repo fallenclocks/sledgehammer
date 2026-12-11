@@ -1,0 +1,20 @@
+; Ported from fable-ext: crates/fablex-proxy/version.def @ fb986d3
+LIBRARY version
+EXPORTS
+    GetFileVersionInfoA=sh_stub_0
+    GetFileVersionInfoByHandle=sh_stub_1
+    GetFileVersionInfoExA=sh_stub_2
+    GetFileVersionInfoExW=sh_stub_3
+    GetFileVersionInfoSizeA=sh_stub_4
+    GetFileVersionInfoSizeExA=sh_stub_5
+    GetFileVersionInfoSizeExW=sh_stub_6
+    GetFileVersionInfoSizeW=sh_stub_7
+    GetFileVersionInfoW=sh_stub_8
+    VerFindFileA=sh_stub_9
+    VerFindFileW=sh_stub_10
+    VerInstallFileA=sh_stub_11
+    VerInstallFileW=sh_stub_12
+    VerLanguageNameA=sh_stub_13
+    VerLanguageNameW=sh_stub_14
+    VerQueryValueA=sh_stub_15
+    VerQueryValueW=sh_stub_16

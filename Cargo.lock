@@ -111,6 +111,13 @@ name = "sledgehammer-abi"
 version = "0.0.0"
 
 [[package]]
+name = "sledgehammer-gate"
+version = "0.0.0"
+dependencies = [
+ "sledgehammer-abi",
+]
+
+[[package]]
 name = "sledgehammer-hook"
 version = "0.0.0"
 dependencies = [
@@ -127,6 +134,20 @@ dependencies = [
  "sledgehammer-hook",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "sledgehammer-proxy"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "sledgehammer-proxy-dll"
+version = "0.0.0"
+dependencies = [
+ "sledgehammer-proxy",
 ]
 
 [[package]]

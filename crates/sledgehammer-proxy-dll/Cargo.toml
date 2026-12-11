@@ -1,0 +1,32 @@
+[package]
+name = "sledgehammer-proxy-dll"
+description = "Sledgehammer's own proxy DLL: sledgehammer-proxy with the Sledgehammer layout, as a cdylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "player"
+
+[lib]
+name = "sledgehammer_proxy_dll"
+crate-type = ["cdylib"]
+
+[features]
+default = ["proxy-version"]
+# Exactly one: which system DLL the proxy stands in for.
+proxy-version = []
+proxy-winhttp = []
+proxy-dinput8 = []
+
+[dependencies]
+sledgehammer-proxy = { path = "../sledgehammer-proxy" }
+
+[build-dependencies]
+sledgehammer-proxy = { path = "../sledgehammer-proxy" }
+
+[lints]
+workspace = true

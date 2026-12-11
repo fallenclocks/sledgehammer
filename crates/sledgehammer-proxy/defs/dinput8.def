@@ -1,0 +1,8 @@
+LIBRARY dinput8
+EXPORTS
+    DirectInput8Create=sh_stub_0
+    DllCanUnloadNow=sh_stub_1 PRIVATE
+    DllGetClassObject=sh_stub_2 PRIVATE
+    DllRegisterServer=sh_stub_3 PRIVATE
+    DllUnregisterServer=sh_stub_4 PRIVATE
+    GetdfDIJoystick=sh_stub_5
