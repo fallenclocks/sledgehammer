@@ -1,6 +1,6 @@
 [package]
 name = "sledgehammer-seh"
-description = "SEH crash isolation for native callbacks: guarded calls, fault attribution hooks and panic catching at FFI boundaries."
+description = "SEH crash isolation for native callbacks: guarded calls, fault attribution hooks, panic catching at FFI boundaries, and crashwatch crash reports."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,29 @@ links = "sledgehammer_seh_guard"
 
 [package.metadata.sledgehammer]
 ships = "player"
+
+# The crash watcher a framework spawns next to its core DLL. Frameworks that ship their
+# own watcher name build a three-line binary that calls `crashwatch::watcher::run`.
+[[bin]]
+name = "sledgehammer-crashwatch"
+path = "src/bin/crashwatch.rs"
+
+[dependencies]
+serde_json = "1"
+# Same version and features as fable-ext, so the two unify in one build.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 cc = "1"
