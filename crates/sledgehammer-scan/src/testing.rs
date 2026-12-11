@@ -705,6 +705,11 @@ pub fn call_graph_game() -> CallGraphGame {
         .map(|i| text.rva + 0x100 * (i as u32 + 1))
         .collect();
     for i in 0..CALL_GRAPH_FUNCTIONS {
+        // `mov eax, 0x5A00 + i` gives every body a unique byte pattern.
+        let tag = 0x5A00 + i as u32;
+        let mut mov = vec![0xB8];
+        mov.extend_from_slice(&tag.to_le_bytes());
+        text.put(0x100 * (i + 1) + 0x60, &mov);
         text.put(0x100 * (i + 1) + 0x70, &[0xC3]);
     }
     // Pointer table naming F0..F7.

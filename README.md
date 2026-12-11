@@ -28,6 +28,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 cargo run -p sledgehammer-discover -- survey "C:\path\to\Game.exe"
 cargo run -p sledgehammer-discover -- drill old\Game.exe new\Game.exe
 cargo run -p sledgehammer-discover -- catalog "C:\path\to\Game.exe" --out game-catalog.json
+cargo run -p sledgehammer-discover -- bind "C:\path\to\Game.exe" --names names.json --out bindings
 ```
 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
@@ -38,9 +39,11 @@ The naming stage is an MCP server. Add it to any MCP client (Claude Code, Claude
 claude mcp add sledgehammer -- cargo run -q -p sledgehammer-mcp -- "C:\path\to\Game.exe" --names game-names.json
 ```
 
-Rules fill in what the game states outright (registry names, RTTI vtable slots). The model gets `next_unnamed`, `function_context`, `search_strings`, `search_names` and `propose_name`. Each name records its evidence grade, and an AI proposal never overwrites a name with better evidence. The name book holds game names, so keep it on your PC.
+Rules fill in what the game states outright (registry names, RTTI vtable slots). The model gets `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name` and `set_signature`. Each name records its evidence grade, and an AI proposal never overwrites a name with better evidence. The name book holds game names, so keep it on your PC.
 
 Add `--trace session.shtrace` (as many as you like) to give the model gameplay traces: what ran while the player did what. It can then ask which functions run only while a key is held, what starts right after a key press or a loading screen, and when one function ran, and it can mark names backed by a trace as `live_traced`. Record a trace by playing: run the self-test bundle's `Record-<game>.cmd`, play, and quit (see `scripts/selftest/README.txt`). Or let the model run its own experiments: it writes a play script (timed key presses with markers) and checks it with `check_play_script`, and you replay it unattended with `Record-<game>.cmd -PlayScript <file>`; the game closes when the script ends.
+
+`bind` is the last stage. It turns every name with confirmed evidence (registry and RTTI names, plus anything the traces verified; add `--min-evidence ai_proposed` to include unconfirmed AI names) into an anchor table with checked signatures and this build's offsets, and writes `bindings.rs`: one typed constant per anchor, with the parameter and return types the model recorded through `set_signature`. Both files hold game names, so keep them on your PC.
 
 `survey`, `drill` and `catalog`'s printed summary are counts only, safe to paste into an issue. `find`, `rtti` and the catalog file hold the game's own strings and class names, so keep them on your PC.
 

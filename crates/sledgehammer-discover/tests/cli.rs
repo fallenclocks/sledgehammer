@@ -3,7 +3,7 @@
 use std::process::Command;
 
 use sledgehammer_scan::mock_world::MockWorld;
-use sledgehammer_scan::testing::patch_pair;
+use sledgehammer_scan::testing::{call_graph_game, patch_pair};
 
 fn run(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
@@ -72,10 +72,75 @@ fn survey_rtti_find_and_drill_on_synthetic_builds() {
 }
 
 #[test]
+fn bind_writes_an_anchor_table_and_rust() {
+    let fx = call_graph_game();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("game.exe");
+    std::fs::write(&exe, &fx.file).unwrap();
+    let img = sledgehammer_scan::PeImage::from_file_bytes(&fx.file).unwrap();
+    let book =
+        sledgehammer_discover::naming::rule_names(&sledgehammer_discover::catalog::harvest(&img));
+    let names = dir.path().join("names.json");
+    std::fs::write(&names, serde_json::to_vec(&book).unwrap()).unwrap();
+    let out_dir = dir.path().join("out");
+    let (code, out) = run(&[
+        "bind",
+        exe.to_str().unwrap(),
+        "--names",
+        names.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let counts: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(counts["bound"], 9, "{out}");
+    let table: sledgehammer_scan::AnchorTable =
+        serde_json::from_slice(&std::fs::read(out_dir.join("anchors.json")).unwrap()).unwrap();
+    assert_eq!(table.anchors.len(), 9);
+    assert_eq!(table.builds.len(), 1);
+    let rust = std::fs::read_to_string(out_dir.join("bindings.rs")).unwrap();
+    assert!(
+        rust.contains("pub const NATIVE_0: Binding<fns::NATIVE_0>"),
+        "{rust}"
+    );
+
+    let (code, out) = run(&[
+        "bind",
+        exe.to_str().unwrap(),
+        "--names",
+        names.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--min-evidence",
+        "registry_name",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"bound\": 8"), "{out}");
+    assert_eq!(
+        run(&[
+            "bind",
+            exe.to_str().unwrap(),
+            "--names",
+            "x",
+            "--out",
+            "y",
+            "--min-evidence",
+            "best"
+        ])
+        .0,
+        1
+    );
+}
+
+#[test]
 fn bad_usage_exits_1() {
     assert_eq!(run(&["survey"]).0, 1);
     assert_eq!(run(&["nope"]).0, 1);
     assert_eq!(run(&["survey", "/does/not/exist.exe"]).0, 1);
     assert_eq!(run(&["catalog", "x.exe"]).0, 1);
+    assert_eq!(run(&["bind", "x.exe", "--out", "d"]).0, 1);
     assert_eq!(run(&[]).0, 0);
 }

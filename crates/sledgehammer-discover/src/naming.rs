@@ -46,6 +46,36 @@ impl Evidence {
     pub const fn is_live(self) -> bool {
         matches!(self, Self::LiveTraced | Self::MutationVerified)
     }
+
+    /// The grade's name as written in JSON, for example `registry_name`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::AiProposed => "ai_proposed",
+            Self::RttiSlot => "rtti_slot",
+            Self::RegistryHash => "registry_hash",
+            Self::RegistryName => "registry_name",
+            Self::ArchiveMatched => "archive_matched",
+            Self::LiveTraced => "live_traced",
+            Self::MutationVerified => "mutation_verified",
+        }
+    }
+
+    /// Parses [`Evidence::word`].
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [
+            Self::AiProposed,
+            Self::RttiSlot,
+            Self::RegistryHash,
+            Self::RegistryName,
+            Self::ArchiveMatched,
+            Self::LiveTraced,
+            Self::MutationVerified,
+        ]
+        .into_iter()
+        .find(|e| e.word() == word)
+    }
 }
 
 /// One function's name and why.
@@ -62,6 +92,10 @@ pub struct NameRecord {
     /// Short notes: which registry, which callers, which experiment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Parameter and return types, `fn(ptr, f32) -> bool` (see
+    /// [`crate::bindings::FnSig`]), when known. Typed bindings use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Every named function of one build.
@@ -104,10 +138,26 @@ impl NameBook {
                 Offer::Added
             }
             Some(old) if (record.evidence, record.confidence) > (old.evidence, old.confidence) => {
+                let mut record = record;
+                if record.signature.is_none() {
+                    record.signature.clone_from(&old.signature);
+                }
                 self.names.insert(record.rva.0, record);
                 Offer::Replaced
             }
             Some(_) => Offer::Kept,
+        }
+    }
+
+    /// Records the parameter and return types of a named function. `false` if `rva`
+    /// has no name.
+    pub fn set_signature(&mut self, rva: Rva, signature: Option<String>) -> bool {
+        match self.names.get_mut(&rva.0) {
+            Some(r) => {
+                r.signature = signature;
+                true
+            }
+            None => false,
         }
     }
 
@@ -151,6 +201,7 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
                 evidence,
                 confidence,
                 notes: vec![format!("registry #{index}")],
+                signature: None,
             });
         }
     }
@@ -183,6 +234,7 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
             evidence: Evidence::RttiSlot,
             confidence: 0.8,
             notes: Vec::new(),
+            signature: None,
         });
     }
     book
