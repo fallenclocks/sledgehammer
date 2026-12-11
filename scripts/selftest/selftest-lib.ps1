@@ -554,17 +554,17 @@ function Get-GameProcesses($prof) {
     foreach ($n in (@($prof.ProcessName) + @($prof.HelperProcesses) | Where-Object { $_ })) {
         $found += @(Get-Process -Name $n -ErrorAction SilentlyContinue)
     }
-    return , $found
+    return $found
 }
 
 function Wait-GameExit($prof, [int]$seconds) {
     # Waits until no process of the game is left. Returns what is still running after
-    # $seconds ("name (pid N)"), or an empty list.
+    # $seconds ("name (pid N)"), or nothing. Callers wrap it in @().
     $until = (Get-Date).AddSeconds($seconds)
     while ($true) {
         $left = @(Get-GameProcesses $prof)
-        if ($left.Count -eq 0) { return , @() }
-        if ((Get-Date) -ge $until) { return , @($left | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) }
+        if ($left.Count -eq 0) { return }
+        if ((Get-Date) -ge $until) { return ($left | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) }
         Start-Sleep -Seconds 2
     }
 }
@@ -609,7 +609,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
     $left = @(Get-GameProcesses $prof)
     if ($left.Count -gt 0) {
         Write-Host "    waiting for $($prof.Name) to finish closing..."
-        $left = Wait-GameExit $prof ([int]$prof.ExitWaitSeconds)
+        $left = @(Wait-GameExit $prof ([int]$prof.ExitWaitSeconds))
         if ($left.Count -gt 0) {
             return [pscustomobject]@{
                 Scenario = $scenario; Nonce = $nonce; Outcome = 'no-start'; ExitCode = $null
@@ -702,7 +702,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         if ($left -and $left.Id -ne $proc.Id) { $closeNote += "; another game process was still running: $(Close-Game $left ([int]$prof.CloseSeconds))" }
         # The game's launcher and helpers can take a while longer; the next scenario
         # starts only once they have gone, and its files are removed only then.
-        $still = Wait-GameExit $prof ([int]$prof.ExitWaitSeconds)
+        $still = @(Wait-GameExit $prof ([int]$prof.ExitWaitSeconds))
         if ($still.Count -gt 0) { $closeNote += "; still running after $($prof.ExitWaitSeconds) s: $($still -join ', ')" }
         elseif ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
