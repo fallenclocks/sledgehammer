@@ -6,6 +6,8 @@ Parts of Sledgehammer are ported from [fable-ext](https://github.com/fallenclock
 
 | Sledgehammer path | fable-ext source | fable-ext commit |
 | --- | --- | --- |
+| `crates/sledgehammer-seh/src/seh_guard.c` | `crates/fablex-stage/src/seh_guard.c` | fb986d3 |
+| `crates/sledgehammer-seh/src/lib.rs` | `crates/fablex-stage/src/crash_protocol.rs` | fb986d3 |
 
 ## Vendored and linked libraries
 
