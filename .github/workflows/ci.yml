@@ -223,3 +223,58 @@ jobs:
           name: selftest-bundle
           path: selftest-bundle
           retention-days: 30
+
+  # Actions artifacts expire, so every push to main also publishes the bundle as the
+  # rolling "selftest-latest" pre-release (a developer self-test build, not a player
+  # release). The tag moves to the new commit each time; BUILD.txt in the zip names it.
+  selftest-prerelease:
+    name: Publish the self-test pre-release
+    needs: [content-guard, licenses, rust, release-guard, release-binaries, selftest]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: selftest-prerelease
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: selftest-latest
+      ZIP: sledgehammer-selftest-win64.zip
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: selftest-bundle
+          path: sledgehammer-selftest
+      - name: Zip the bundle
+        run: |
+          set -euo pipefail
+          zip -r -q "$ZIP" sledgehammer-selftest
+          sha256sum "$ZIP" > "$ZIP.sha256"
+          cat "$ZIP.sha256"
+      - name: Replace the selftest-latest pre-release
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA:0:7}"
+          cat > notes.md <<NOTES
+          **Developer self-test build. Not for players.** This is not a Sledgehammer release.
+          It holds a test core that crashes the game on purpose and refuses to arm on purpose,
+          and it is only meant for running the standalone self-test in Cyberpunk 2077,
+          Red Dead Redemption 2 (Story Mode) and Forza Horizon 6 (offline only).
+
+          Built by CI from \`main\` at ${GITHUB_SHA} and replaced on every push to main.
+
+          - Download \`${ZIP}\`, unblock it (right-click > Properties > Unblock) and extract it
+            to a normal folder, not the game folder.
+          - Read \`README.txt\` inside before the first run, above all the Forza Horizon 6
+            section: firewall-block the game and stay offline.
+          - Step-by-step instructions and what to send back: see the self-test issue
+            (label \`self-test\`).
+
+          SHA-256: \`$(cut -d' ' -f1 "$ZIP.sha256")\`
+          NOTES
+          gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" "$ZIP" "$ZIP.sha256" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Self-test bundle (developer build, $short)" --notes-file notes.md
