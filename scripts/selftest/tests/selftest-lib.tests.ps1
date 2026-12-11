@@ -22,6 +22,13 @@ foreach ($name in @('cyberpunk', 'rdr2', 'fh6', 'dummy')) {
 }
 Assert-That ((Import-GameProfile $gamesDir 'fh6').RequireFirewallBlock) 'fh6 requires the firewall rule'
 Assert-That (-not (Import-GameProfile $gamesDir 'cyberpunk').RequireFirewallBlock) 'cyberpunk does not'
+$rdr2 = Import-GameProfile $gamesDir 'rdr2'
+Assert-That ($rdr2.SteamMode -eq 'online') 'rdr2 runs with Steam online'
+Assert-That (@($rdr2.HelperProcesses) -contains 'PlayRDR2' -and $rdr2.SettleSeconds -ge 10) 'rdr2 waits for PlayRDR2 and settles between launches'
+$cp = Import-GameProfile $gamesDir 'cyberpunk'
+Assert-That ($cp.SteamMode -eq 'recommended' -and $cp.ExitWaitSeconds -gt 0 -and $cp.CloseSeconds -gt 0) 'profiles get the between-launch defaults'
+$fake = @{ ProcessName = 'sh-selftest-no-such-process'; HelperProcesses = @() }
+Assert-That (@(Wait-GameExit $fake 0).Count -eq 0) 'Wait-GameExit returns at once when nothing runs'
 $threw = $false
 try { Import-GameProfile $gamesDir 'nope' | Out-Null } catch { $threw = $true }
 Assert-That $threw 'an unknown profile stops the run'

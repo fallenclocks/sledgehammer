@@ -54,7 +54,8 @@ and run the script with -BinDir <repo>\target\release.
 
 Before the first run (one time)
 -------------------------------
-1. Steam: Steam menu > Go Offline. Keep Steam open.
+1. Steam: Steam menu > Go Offline (Cyberpunk 2077 and FH6). Keep Steam open. RDR2 is
+   the exception: keep Steam online for it (see its section).
 2. No other mods in the game folder: the self-test refuses to start if it finds any
    and tells you which files are in the way. Purge them in your mod manager, or move
    them out for the run.
@@ -80,8 +81,13 @@ To run only some scenarios, run selftest.ps1 from PowerShell, for example:
 
 Red Dead Redemption 2
 ---------------------
-- Story Mode only. Steam starts the Rockstar Games Launcher first; sign in to it once
-  beforehand (it has its own offline mode after that).
+- Story Mode only. Keep Steam online: with Steam offline the Rockstar Games Launcher
+  can refuse to start the game ("couldn't validate the game offline") even after an
+  online sign-in. Sign in to the launcher once beforehand. The self-test never starts
+  Red Dead Online.
+- RDR2 is slow to close. Between scenarios the self-test waits until RDR2.exe and
+  Steam's PlayRDR2.exe have exited (up to 5 minutes), then 30 seconds more, before
+  starting the next one. Don't start the game yourself in between.
 - RDR2 must run on DirectX 12: Settings > Graphics > Advanced Settings > Graphics API >
   DirectX 12. The self-test refuses to start on Vulkan.
 - Backlot (version.dll and the Backlot folder), ScriptHookRDR2 (dinput8.dll,
