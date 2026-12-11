@@ -28,6 +28,12 @@ Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft St
 
 Recon, analysis and live-probe tools are developer-only. Live probes and their IPC exist only behind a Cargo feature that release builds never enable. Their output goes to `.sledgehammer-local/`, which is gitignored and checked by CI.
 
+CI enforces it with the job "Release guards" (`scripts/release-guard.py`):
+
+- Every crate declares `[package.metadata.sledgehammer] ships = "player"` or `"developer"`. The release build of the player crates (default features, `x86_64-pc-windows-msvc`) must not pull in a developer crate, and must not enable any feature whose name starts with `dev-` on a Sledgehammer crate. Developer crates may use player crates and their `dev-` features; player crates may use developer crates only as dev-dependencies or behind a `dev-` feature.
+- Live probes, their IPC and anything else that must never reach a player go behind a `dev-` feature (for example `dev-probes`). Probe pipes are named `\\.\pipe\sledgehammer-<name>`.
+- On Windows, CI builds the player crates in release and fails if any `.dll` or `.exe` contains a probe entry point (`invoke_sandbox`, `inspect_object`, `diff_watch`), a pipe-server import (`ConnectNamedPipe`) or a Sledgehammer pipe name. The list lives in `[workspace.metadata.sledgehammer.release-guard]` in the root `Cargo.toml`.
+
 ## How tools keep to it
 
 - Anything that touches a real game runs on a maintainer's own machine with a legally owned copy. Hosted CI never sees a game. This public repository never gets a self-hosted runner.
