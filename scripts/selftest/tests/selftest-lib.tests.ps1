@@ -31,6 +31,19 @@ $fake = @{ ProcessName = 'sh-selftest-no-such-process'; HelperProcesses = @() }
 Assert-That (@(Wait-GameExit $fake 0).Count -eq 0) 'Wait-GameExit returns at once when nothing runs'
 $threw = $false
 try { Import-GameProfile $gamesDir 'nope' | Out-Null } catch { $threw = $true }
+Write-Host 'report'
+$rmeta = [ordered]@{ run = 'r1'; verdict = 'FAIL'; scenarios = @('full', 'late-boot'); exe_sha256 = 'abcdef0123456789'; core_sha256 = '0123' }
+$rrows = @(
+    (New-Row 'full' 'present.frames' 'PASS' '1200 ticks'),
+    (New-Row 'late-boot' 'launch' 'FAIL' 'exited-early <x>'),
+    (New-Row 'late-boot' 'exit.shutdown' 'WARN' 'no shutdown line')
+)
+$html = ConvertTo-ReportHtml $rmeta $rrows 'Red Dead Redemption 2'
+Assert-That ($html -match 'FAILED: Sledgehammer self-test in Red Dead Redemption 2') 'the report shows the verdict'
+Assert-That ($html -match '1 passed, 1 failed, 1 warnings') 'the report counts the checks'
+Assert-That ($html -match 'exited-early &lt;x&gt;' -and $html -notmatch '<x>') 'the report escapes details'
+Assert-That ($html -match 'Frames ticked through the Present hook') 'the report explains known checks'
+Assert-That (($html -split '<table>').Count -eq 3) 'one table per scenario'
 Assert-That $threw 'an unknown profile stops the run'
 
 Write-Host 'plan'

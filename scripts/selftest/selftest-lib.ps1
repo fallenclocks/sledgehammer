@@ -837,6 +837,71 @@ function Get-LaunchRows($launch) {
     return , $rows
 }
 
+# What each check means, for the HTML report (same wording as README.txt).
+$CheckTitles = @{
+    'launch'              = 'How the game ended (done, crashed as planned, or a timeout)'
+    'run_start'           = 'The test core wrote its first line'
+    'plan.read'           = 'The core found the plan for this launch'
+    'boot.proxy'          = 'Which proxy path loaded the core'
+    'gate.stage0'         = "The safety gate's verdict at startup"
+    'build.identity'      = 'SHA-256, file version and Steam build of the game EXE'
+    'crashwatch.start'    = 'The crash watcher session started'
+    'hooks.swapchain'     = 'The DXGI swapchain-creation hooks went in'
+    'hooks.files'         = 'The CreateFileW hook went in'
+    'boot.stage1'         = 'Stage 1 ran at the first Present, after the gate re-check'
+    'crashwatch.watcher'  = 'The watcher process is running'
+    'files.redirect'      = 'A file the core opens is swapped by the file hook'
+    'seh.guarded_call'    = 'A guarded call returns its value and catches a panic'
+    'present.frames'      = 'Frames ticked through the Present hook'
+    'files.game_opens'    = "The game's own file opens went through the hook"
+    'exit.shutdown'       = 'The ExitProcess hook ran when the game closed (WARN if not)'
+    'crash.guarded_fault' = 'The crash report names the test core as the owner'
+    'gate.nothing_hooked' = 'After the gate refused, nothing was hooked'
+}
+
+function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {
+    # One self-contained page: verdict banner, counts, then a table per scenario.
+    # Rows hold only IDs, statuses and short reasons, so the page is safe to share.
+    $enc = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
+    $count = { param($st) @($rows | Where-Object { $_.status -eq $st }).Count }
+    $ok = $meta.verdict -eq 'PASS'
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append(@"
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sledgehammer self-test: $(& $enc $gameName) $(& $enc $meta.verdict)</title>
+<style>
+body{font-family:Segoe UI,system-ui,sans-serif;margin:2rem auto;max-width:960px;padding:0 1rem;color:#1b1b1f;background:#fafafa}
+.banner{padding:1rem 1.25rem;border-radius:8px;color:#fff;font-size:1.4rem;font-weight:600}
+.pass{background:#1f7a3f}.fail{background:#b3261e}
+.sub{color:#555;margin:.5rem 0 1.5rem;font-size:.9rem}
+h2{font-size:1.1rem;margin:1.75rem 0 .5rem}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid #e3e3e8;vertical-align:top;font-size:.9rem}
+th{background:#f0f0f4}
+td.s{font-weight:600;white-space:nowrap}
+.PASS{color:#1f7a3f}.FAIL{color:#b3261e}.WARN{color:#8a5a00}.SKIP{color:#555}
+tr.FAIL td{background:#fdecea}
+code{font-size:.85em}
+</style></head><body>
+<div class="banner $(if ($ok) { 'pass' } else { 'fail' })">$(if ($ok) { 'PASSED' } else { 'FAILED' }): Sledgehammer self-test in $(& $enc $gameName)</div>
+<div class="sub">run <code>$(& $enc $meta.run)</code> &middot; $(& $count 'PASS') passed, $(& $count 'FAIL') failed, $(& $count 'WARN') warnings, $(& $count 'SKIP') skipped &middot; exe <code>$(& $enc ([string]$meta.exe_sha256).Substring(0, [Math]::Min(12, ([string]$meta.exe_sha256).Length)))</code> &middot; core <code>$(& $enc ([string]$meta.core_sha256).Substring(0, [Math]::Min(12, ([string]$meta.core_sha256).Length)))</code></div>
+"@)
+    foreach ($sc in @($meta.scenarios)) {
+        $mine = @($rows | Where-Object { $_.scenario -eq $sc })
+        $bad = @($mine | Where-Object { $_.status -eq 'FAIL' }).Count
+        [void]$sb.Append("<h2>$(& $enc $sc) <span class=`"$(if ($bad) { 'FAIL' } else { 'PASS' })`">$(if ($bad) { "$bad failed" } else { 'passed' })</span></h2>`n")
+        [void]$sb.Append("<table><tr><th>Status</th><th>Check</th><th>Details</th></tr>`n")
+        foreach ($r in $mine) {
+            $title = $CheckTitles[[string]$r.id]
+            $label = if ($title) { "<code>$(& $enc $r.id)</code><br>$(& $enc $title)" } else { "<code>$(& $enc $r.id)</code>" }
+            [void]$sb.Append("<tr class=`"$(& $enc $r.status)`"><td class=`"s $(& $enc $r.status)`">$(& $enc $r.status)</td><td>$label</td><td>$(& $enc $r.detail)</td></tr>`n")
+        }
+        [void]$sb.Append("</table>`n")
+    }
+    [void]$sb.Append("<p class=`"sub`">PASS: the check passed. FAIL: it failed. WARN: worth a look, does not fail the run. SKIP: could not run here. Paste summary.txt from this folder on the self-test issue; never attach crash reports.</p>`n</body></html>`n")
+    return $sb.ToString()
+}
+
 function Get-RunVerdict($rows) {
     $fail = @($rows | Where-Object { $_.status -eq 'FAIL' }).Count
     if ($fail -gt 0) { return 'FAIL' }

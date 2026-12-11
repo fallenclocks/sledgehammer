@@ -74,8 +74,13 @@ If Windows shows "Windows protected your PC", click "More info" > "Run anyway".
 Leave the PC alone until the window says Done. During the crash run the game is
 crashed on purpose; if the game's own crash reporter pops up, close it without sending.
 
-To run only some scenarios, run selftest.ps1 from PowerShell, for example:
-  .\selftest.ps1 -Game rdr2 -Scenario full,crash
+To run only some scenarios, add -Scenario to the game's .cmd file in a PowerShell or
+Command Prompt window opened in this folder, for example:
+  .\Run-SelfTest-RDR2.cmd -Scenario late-boot
+  .\Run-SelfTest-RDR2.cmd -Scenario full,crash
+(Running .\selftest.ps1 directly fails where Windows disables scripts; the .cmd files
+work around that.) A run ends by opening report.html in your browser: a PASS/FAIL
+banner and every check. Add -NoOpen to skip that.
 -GameDir "<install folder>" helps when Steam can't find the game.
 
 

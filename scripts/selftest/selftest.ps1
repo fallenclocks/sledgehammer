@@ -47,6 +47,9 @@
 
 .PARAMETER OutDir
   Where run folders go. Default: local\selftest next to this script.
+
+.PARAMETER NoOpen
+  Do not open report.html in the browser at the end (CI never opens it).
 #>
 [CmdletBinding()]
 param(
@@ -59,7 +62,8 @@ param(
     [string]$BinDir = '',
     [string]$OutDir = '',
     [switch]$SkipOfflineCheck,
-    [switch]$AllowOtherMods
+    [switch]$AllowOtherMods,
+    [switch]$NoOpen
 )
 
 $ErrorActionPreference = 'Stop'
@@ -174,8 +178,15 @@ $summary = @("Sledgehammer self-test: $($prof.Name), $verdict", "run $runId, sce
 foreach ($r in $rows | Where-Object { $_.status -ne 'PASS' }) { $summary += "  $($r.status) $($r.scenario) $($r.id): $($r.detail)" }
 Write-Utf8 (Join-Path $runDir 'summary.txt') (($summary -join "`r`n") + "`r`n")
 
+$reportPath = Join-Path $runDir 'report.html'
+Write-Utf8 $reportPath (ConvertTo-ReportHtml $meta $rows $prof.Name)
+
 Write-Step "Done: $verdict"
 $summary | ForEach-Object { Write-Host "    $_" }
+Write-Host "    report:  $reportPath"
 Write-Host "    results: $(Join-Path $runDir 'results.jsonl')"
+if (-not $NoOpen -and -not $env:CI) {
+    try { Start-Process -FilePath $reportPath } catch { Write-Warn2 "could not open the report: $($_.Exception.Message)" }
+}
 if ($verdict -ne 'PASS') { exit 1 }
 exit 0
