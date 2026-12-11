@@ -14,6 +14,17 @@
     # and must be signed in once beforehand (it has its own offline mode after that).
     LaunchVia     = 'steam'
     Args          = @()
+    # With Steam offline the launcher can fail with "couldn't validate the game offline"
+    # even after an online sign-in, so RDR2 runs with Steam online (Story Mode only;
+    # the self-test never touches Red Dead Online).
+    SteamMode     = 'online'
+
+    # RDR2 takes a while to close, and Steam's PlayRDR2.exe stays until it has. A launch
+    # started before both are gone gets stuck, so wait for them and then settle.
+    HelperProcesses = @('PlayRDR2')
+    CloseSeconds    = 60
+    ExitWaitSeconds = 300
+    SettleSeconds   = 30
 
     # The self-test hooks DX12 Present, so the game must run on DirectX 12, not Vulkan.
     # Checked before any launch; a missing settings file is only a warning.

@@ -95,11 +95,19 @@ function Import-GameProfile([string]$gamesDir, [string]$name) {
         RefuseScenarios = @{}; RequireFirewallBlock = $false; FirewallBlockAlso = @()
         ExpectGameFileOpens = $true; ClosesItself = $false; Stage1FallbackSeconds = 300
         FaultAfterFrames = 120; HeartbeatFrames = 60; Todo = @()
+        # Between launches: other processes of the game to wait for (besides the EXE),
+        # how long WM_CLOSE gets, how long to wait for everything to exit, and a pause
+        # after that so Steam and the game's launcher notice the game has gone.
+        HelperProcesses = @(); CloseSeconds = 30; ExitWaitSeconds = 180; SettleSeconds = 10
+        # 'recommended': warn when Steam is not offline. 'online': the game needs Steam
+        # online (RDR2: the Rockstar Games Launcher must validate the copy).
+        SteamMode = 'recommended'
     }
     foreach ($k in $defaults.Keys) { if (-not $p.ContainsKey($k)) { $p[$k] = $defaults[$k] } }
     foreach ($k in @('StartSeconds', 'NoBootSeconds', 'NoFramesSeconds', 'HangSeconds', 'TotalMinutes', 'CrashWaitSeconds')) {
         if (-not $p.Timeouts.ContainsKey($k)) { Stop-WithMessage "Game profile $file is missing Timeouts.$k." }
     }
+    if ($p.SteamMode -notin @('recommended', 'online')) { Stop-WithMessage "Game profile $file has SteamMode '$($p.SteamMode)' (recommended or online)." }
     if ($p.LaunchVia -notin @('steam', 'exe')) { Stop-WithMessage "Game profile $file has LaunchVia '$($p.LaunchVia)' (steam or exe)." }
     $p.Key = $name
     $p.File = $file
@@ -540,10 +548,31 @@ function Start-Game($ctx, [datetime]$started, [string]$launchDir) {
     return $null
 }
 
-function Close-Game($proc) {
+function Get-GameProcesses($prof) {
+    # Every running process of the game: its EXE (whoever started it) and its helpers.
+    $found = @()
+    foreach ($n in (@($prof.ProcessName) + @($prof.HelperProcesses) | Where-Object { $_ })) {
+        $found += @(Get-Process -Name $n -ErrorAction SilentlyContinue)
+    }
+    return $found
+}
+
+function Wait-GameExit($prof, [int]$seconds) {
+    # Waits until no process of the game is left. Returns what is still running after
+    # $seconds ("name (pid N)"), or nothing. Callers wrap it in @().
+    $until = (Get-Date).AddSeconds($seconds)
+    while ($true) {
+        $left = @(Get-GameProcesses $prof)
+        if ($left.Count -eq 0) { return }
+        if ((Get-Date) -ge $until) { return ($left | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) }
+        Start-Sleep -Seconds 2
+    }
+}
+
+function Close-Game($proc, [int]$closeSeconds = 30) {
     if ($null -eq $proc -or $proc.HasExited) { return 'already exited' }
     try { [void]$proc.CloseMainWindow() } catch { }
-    if ($proc.WaitForExit(20000)) { return 'closed (WM_CLOSE)' }
+    if ($proc.WaitForExit($closeSeconds * 1000)) { return 'closed (WM_CLOSE)' }
     # Kill only the process this script launched.
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void]$proc.WaitForExit(10000)
@@ -574,6 +603,22 @@ function Invoke-Launch($ctx, [string]$scenario) {
     $nonce = [guid]::NewGuid().ToString('N')
     $launchDir = Join-Path $ctx.RunDir $scenario
     New-Item -ItemType Directory -Force -Path $launchDir | Out-Null
+
+    # A game that is still shutting down (from the previous scenario, or left open)
+    # makes Steam refuse or stall the next launch: wait until it has really gone.
+    $left = @(Get-GameProcesses $prof)
+    if ($left.Count -gt 0) {
+        Write-Host "    waiting for $($prof.Name) to finish closing..."
+        $left = @(Wait-GameExit $prof ([int]$prof.ExitWaitSeconds))
+        if ($left.Count -gt 0) {
+            return [pscustomobject]@{
+                Scenario = $scenario; Nonce = $nonce; Outcome = 'no-start'; ExitCode = $null
+                Note = "not launched: $($prof.Name) was still running after $($prof.ExitWaitSeconds) s ($($left -join ', ')). Close it and run this scenario again."
+                Close = ''; Lines = @(); CrashCheck = $null; Dir = $launchDir
+            }
+        }
+        if ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
+    }
     Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath)
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
@@ -651,10 +696,15 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 if ($firstHeartbeatAt -and ((Get-Date) - $lastHeartbeatChange).TotalSeconds -gt [int]$limits.HangSeconds) { $outcome = 'hang'; break }
             }
         }
-        $closeNote = Close-Game $proc
+        $closeNote = Close-Game $proc ([int]$prof.CloseSeconds)
         if ($proc.HasExited -and $null -eq $exitCode) { try { $exitCode = $proc.ExitCode } catch { } }
         $left = Find-GameProcess $prof $ctx.ExePath $started
-        if ($left -and $left.Id -ne $proc.Id) { $closeNote += "; another game process was still running: $(Close-Game $left)" }
+        if ($left -and $left.Id -ne $proc.Id) { $closeNote += "; another game process was still running: $(Close-Game $left ([int]$prof.CloseSeconds))" }
+        # The game's launcher and helpers can take a while longer; the next scenario
+        # starts only once they have gone, and its files are removed only then.
+        $still = @(Wait-GameExit $prof ([int]$prof.ExitWaitSeconds))
+        if ($still.Count -gt 0) { $closeNote += "; still running after $($prof.ExitWaitSeconds) s: $($still -join ', ')" }
+        elseif ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
 
     $zip = $null

@@ -93,7 +93,9 @@ Write-Ok "game EXE: $exePath"
 
 # Safety checks before anything is installed.
 Write-Step 'Checking the PC is safe to test on'
-if ($prof.LaunchVia -eq 'steam' -and -not $SkipOfflineCheck) {
+if ($prof.LaunchVia -eq 'steam' -and $prof.SteamMode -eq 'online') {
+    Write-Ok "Steam can stay online for $($prof.Name) (its launcher validates the game online)"
+} elseif ($prof.LaunchVia -eq 'steam' -and -not $SkipOfflineCheck) {
     $st = Test-SteamOffline $steamRoot
     if ($st.Offline) { Write-Ok 'Steam is in offline mode' }
     else { Write-Warn2 "Could not confirm Steam is offline ($($st.Detail)). Steam menu > Go Offline is recommended." }

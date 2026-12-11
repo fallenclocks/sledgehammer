@@ -14,6 +14,7 @@
     # The host presents its frames and exits by itself; it opens no files of its own.
     ClosesItself        = $true
     ExpectGameFileOpens = $false
+    SettleSeconds       = 0
 
     Timeouts = @{
         StartSeconds     = 30
