@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use serde_json::{json, Value};
 use sledgehammer_recorder::memscan::ValueType;
 use sledgehammer_recorder::protocol::PIPE_NAME;
+use sledgehammer_scan::rtti::undecorate_type_name;
 use sledgehammer_scan::Rva;
 
 use crate::{evidence_name, hex, Session};
@@ -248,19 +249,35 @@ impl Session {
                     })
                     .collect();
                 let bits = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
-                json!({
+                let mut v = json!({
                     "watch": h.get("slot"),
                     "count": h.get("count"),
                     "functions": functions,
                     "old": decode(ty, bits("old_bits")),
                     "new": decode(ty, bits("last_bits")),
-                })
+                });
+                if let Some(a) = h.get("access").filter(|a| a.is_object()) {
+                    let mut a = a.clone();
+                    if let Some(c) = a.get("class").and_then(Value::as_str) {
+                        a["class"] = json!(undecorate_type_name(c));
+                    }
+                    for k in ["insn_rva", "global_rva", "vtable_rva"] {
+                        if let Some(r) = a.get(k).and_then(Value::as_u64) {
+                            a[k] = json!(format!("{r:#x}"));
+                        }
+                    }
+                    if let Some(o) = a.get("offset").and_then(Value::as_i64) {
+                        a["offset"] = json!(format!("{o:#x}"));
+                    }
+                    v["access"] = a;
+                }
+                v
             })
             .collect();
         Ok(json!({
             "state": r.get("state"),
             "hits": hits,
-            "legend": "each hit is one call path that touched the watched value: functions[0] did the access, the rest are its callers. The first function is often a shared setter; the callers tell damage from healing. These may be proposed as live_traced",
+            "legend": "each hit is one call path that touched the watched value: functions[0] did the access, the rest are its callers. The first function is often a shared setter; the callers tell damage from healing. access: the instruction that did it; form field = [object + offset] (class = the object's RTTI class when it has a vtable), array = [base + index*scale + offset] (one entity's slot in a per-property array), global = a global of the EXE. Name the data too (Ped field +0x280 = health) in the reasoning. These may be proposed as live_traced",
         }))
     }
 }

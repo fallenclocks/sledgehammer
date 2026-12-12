@@ -42,7 +42,8 @@ fn scan_watch_and_name() {
             "scan_next" => json!({ "ok": true, "candidates": 1 }),
             "watch" => json!({ "ok": true, "armed": 1 }),
             "hits" => json!({ "ok": true, "state": { "totals": [2] }, "hits": [
-                { "slot": 0, "count": 2, "frames": [f3 + 0x10], "functions": [f3], "last_bits": 4, "old_bits": 5 }
+                { "slot": 0, "count": 2, "frames": [f3 + 0x10], "functions": [f3], "last_bits": 4, "old_bits": 5,
+                  "access": { "insn_rva": f3 + 8, "text": "mov [rbx+280h],eax", "form": "field", "base": ["rbx", 4096], "scale": 1, "offset": 640, "class": ".?AVPed@game@@", "vtable_rva": 8192 } }
             ] }),
             _ => json!({ "ok": false, "error": "no" }),
         })
@@ -71,6 +72,9 @@ fn scan_watch_and_name() {
     assert_eq!(h["hits"][0]["functions"][0]["rva"], f3h.as_str(), "{h}");
     assert_eq!(h["hits"][0]["old"], 5.0);
     assert_eq!(h["hits"][0]["new"], 4.0);
+    assert_eq!(h["hits"][0]["access"]["class"], "game::Ped", "{h}");
+    assert_eq!(h["hits"][0]["access"]["offset"], "0x280");
+    assert_eq!(h["hits"][0]["access"]["form"], "field");
     let r = ok(
         &mut s,
         "propose_name",

@@ -240,6 +240,11 @@ impl Module {
         Ok(Self { base, size, image })
     }
 
+    /// `len` bytes of the mapped module at `rva`.
+    pub(crate) fn bytes(&self, rva: u32, len: usize) -> Option<&[u8]> {
+        self.image.read(sledgehammer_scan::Rva(rva), len)
+    }
+
     pub(crate) fn function_of(&self, pc: u64) -> Option<u32> {
         if pc < self.base || pc - self.base >= self.size {
             return None;

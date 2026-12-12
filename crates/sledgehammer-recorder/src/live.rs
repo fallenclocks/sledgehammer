@@ -93,16 +93,7 @@ impl Memory for ProcessMemory {
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
-        let (dst, len) = (buf.as_mut_ptr(), buf.len());
-        // A page can go away between the query and the read; the guard turns that fault
-        // into a status instead of a crash.
-        sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_read", -1, || {
-            // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`. A
-            // scan of the whole heap also reaches the scanner's own buffer, so the ranges
-            // may overlap: `copy` allows that.
-            unsafe { std::ptr::copy(addr as *const u8, dst, len) };
-            0
-        }) == 0
+        guarded_read(addr, buf)
     }
 
     fn exclude(&self) -> Vec<(u64, u64)> {
@@ -111,6 +102,17 @@ impl Memory for ProcessMemory {
         unsafe { GetCurrentThreadStackLimits(&raw mut lo, &raw mut hi) };
         vec![(lo as u64, hi as u64)]
     }
+}
+
+/// Copies `buf.len()` bytes from `addr` of this process; `false` if any of it faults.
+pub(crate) fn guarded_read(addr: u64, buf: &mut [u8]) -> bool {
+    let (dst, len) = (buf.as_mut_ptr(), buf.len());
+    sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_read", -1, || {
+        // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`. The
+        // ranges may overlap (a scan reaches its own buffer): `copy` allows that.
+        unsafe { std::ptr::copy(addr as *const u8, dst, len) };
+        0
+    }) == 0
 }
 
 fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
