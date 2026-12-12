@@ -7,11 +7,23 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
 /// `IMAGE_SCN_MEM_WRITE`.
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// A [`CallGraph`] as plain edge lists, for saving it to a file (see
+/// [`crate::live::Harvest`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdges {
+    /// `(caller, callee)` function starts.
+    pub calls: Vec<(u32, u32)>,
+    /// `(function, global)`: the function reads, writes or takes the address of the
+    /// writable data address.
+    pub globals: Vec<(u32, u32)>,
+}
 
 /// Calls and global references, keyed by function start.
 #[derive(Debug, Clone, Default)]
@@ -86,6 +98,38 @@ impl CallGraph {
                 }
                 i += 1;
             }
+        }
+        g
+    }
+
+    /// The graph as edge lists, sorted.
+    #[must_use]
+    pub fn to_edges(&self) -> GraphEdges {
+        let flat = |m: &HashMap<u32, BTreeSet<u32>>| {
+            let mut v: Vec<(u32, u32)> = m
+                .iter()
+                .flat_map(|(k, s)| s.iter().map(move |x| (*k, *x)))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        GraphEdges {
+            calls: flat(&self.callees),
+            globals: flat(&self.globals),
+        }
+    }
+
+    /// Rebuilds a graph from [`CallGraph::to_edges`].
+    #[must_use]
+    pub fn from_edges(edges: &GraphEdges) -> Self {
+        let mut g = Self::default();
+        for &(from, to) in &edges.calls {
+            g.callees.entry(from).or_default().insert(to);
+            g.callers.entry(to).or_default().insert(from);
+        }
+        for &(from, global) in &edges.globals {
+            g.globals.entry(from).or_default().insert(global);
+            g.users.entry(global).or_default().insert(from);
         }
         g
     }

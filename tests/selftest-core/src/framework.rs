@@ -10,7 +10,7 @@ use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
-use sledgehammer_recorder::{Player, Recorder, RecorderConfig};
+use sledgehammer_recorder::{Harvester, Player, Recorder, RecorderConfig};
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
 
@@ -63,6 +63,8 @@ pub(crate) struct TestCore {
     /// Record scenario: the play script, read at Stage 1 and replayed after the checks.
     script: Option<Timeline>,
     player: Option<Player>,
+    /// Record scenario: the in-process harvest, when the plan asks for one.
+    harvester: Option<Harvester>,
 }
 
 impl TestCore {
@@ -83,6 +85,7 @@ impl TestCore {
             recorder: None,
             script: None,
             player: None,
+            harvester: None,
         }
     }
 
@@ -269,6 +272,22 @@ impl TestCore {
                 return;
             }
         };
+        if self.plan.record_harvest_seconds > 0 {
+            let secs = self.plan.record_harvest_seconds;
+            let file = self
+                .root
+                .join("_runtime/harvest")
+                .join(format!("{}.json", self.plan.nonce));
+            let taken = format!("in-process, {secs} s after the first frame");
+            match Harvester::start(file, exe.clone(), Duration::from_secs(secs), taken) {
+                Ok(h) => self.harvester = Some(h),
+                Err(e) => self.case(
+                    RECORD_HARVEST,
+                    Status::Fail,
+                    &format!("could not start: {e}"),
+                ),
+            }
+        }
         let mut cfg = RecorderConfig::new(out.clone(), exe);
         cfg.window_ms = self.plan.record_window_ms;
         if self.plan.record_seconds > 0 {
@@ -388,6 +407,32 @@ impl TestCore {
         self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
     }
 
+    /// Record scenario: reports the harvest once it has finished.
+    fn poll_harvest(&mut self) {
+        if !self.harvester.as_ref().is_some_and(Harvester::is_finished) {
+            return;
+        }
+        let Some(h) = self.harvester.take() else {
+            return;
+        };
+        match h.join() {
+            Ok(s) => {
+                let detail = format!(
+                    "{} strings, {} classes, {} registries, {} call edges; {} MB copied ({} KB unreadable) in {} s",
+                    s.strings,
+                    s.classes,
+                    s.registries,
+                    s.call_edges,
+                    s.image_bytes >> 20,
+                    s.unreadable_bytes >> 10,
+                    s.millis / 1000
+                );
+                self.case(RECORD_HARVEST, Status::Pass, &detail);
+            }
+            Err(e) => self.case(RECORD_HARVEST, Status::Fail, &e),
+        }
+    }
+
     /// Settles `crashwatch.watcher` once the watcher's handshake is in, or fails it when
     /// the grace runs out. Returns `true` once settled.
     fn poll_watcher(&mut self) -> bool {
@@ -499,8 +544,12 @@ impl Framework for TestCore {
             }
             Scenario::Record if ticks >= self.plan.live_frames && !self.done => {
                 self.finish_record();
+                self.poll_harvest();
             }
-            Scenario::Record => self.poll_script(),
+            Scenario::Record => {
+                self.poll_harvest();
+                self.poll_script();
+            }
             _ => {}
         }
     }
@@ -516,6 +565,7 @@ impl Framework for TestCore {
         // already be gone. It flushes every window, so at most one is lost.
         drop(self.player.take());
         drop(self.recorder.take());
+        drop(self.harvester.take());
         let ticks = self.ticks;
         if self.log.is_some() {
             self.log().shutdown(ticks);

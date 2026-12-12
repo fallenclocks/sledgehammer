@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use sledgehammer_discover::bindings::FnSig;
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::{harvest, Catalog};
+use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{
     rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
 };
@@ -63,6 +64,8 @@ pub struct Session {
     names_path: Option<PathBuf>,
     exe_sha256: String,
     traces: Vec<(String, Trace, Vec<Episode>)>,
+    /// How the harvest in use was taken, when it came from the running game.
+    harvest_source: Option<String>,
 }
 
 impl Session {
@@ -98,7 +101,27 @@ impl Session {
             names_path,
             exe_sha256,
             traces: Vec::new(),
+            harvest_source: None,
         })
+    }
+
+    /// Replaces the harvest of the EXE file with one taken inside the running game (see
+    /// [`sledgehammer_discover::live`]), for EXEs whose code is protected on disk. The
+    /// rules run again on it; names already in the book keep their place unless the new
+    /// evidence is better.
+    ///
+    /// # Errors
+    /// The harvest is of another format or another EXE.
+    pub fn use_harvest(&mut self, harvest: Harvest) -> Result<(), String> {
+        harvest.check(&self.exe_sha256)?;
+        self.graph = harvest.call_graph();
+        self.catalog = harvest.catalog;
+        self.index = ContextIndex::new(&self.catalog);
+        for record in rule_names(&self.catalog).names.into_values() {
+            self.book.offer(record);
+        }
+        self.harvest_source = Some(harvest.taken);
+        Ok(())
     }
 
     /// Adds a gameplay trace, labelled `label` (usually its file name).
@@ -188,6 +211,7 @@ impl Session {
             .map(|(e, n)| (evidence_name(e), json!(n)))
             .collect();
         json!({
+            "harvest": self.harvest_source.as_deref().unwrap_or("the EXE file on disk"),
             "functions_in_call_graph": self.graph.functions().len(),
             "call_edges": self.graph.call_edges(),
             "named": self.book.names.len(),

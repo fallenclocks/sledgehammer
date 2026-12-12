@@ -60,6 +60,12 @@
   is running. The recorder stops and the game is closed when the script ends, so a
   long script can run unattended (overnight).
 
+.PARAMETER HarvestSeconds
+  Record scenario: this many seconds after the first frame (default 120), harvest the
+  running game module (strings, names and call edges, no code) for the discovery tools.
+  Games whose EXE is protected on disk show their real code only while running. 0 turns
+  it off.
+
 .PARAMETER PlayStartNow
   Start the play script as soon as the game is up instead of waiting for Pause.
 
@@ -82,6 +88,8 @@ param(
     [int]$RecordMinutes = 20,
     [string]$PlayScript = '',
     [switch]$PlayStartNow,
+    [ValidateRange(0, 3600)]
+    [int]$HarvestSeconds = 120,
     [switch]$NoOpen
 )
 
@@ -159,7 +167,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {

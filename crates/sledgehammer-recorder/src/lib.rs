@@ -15,6 +15,9 @@
 //! recording, so the model can run its own experiments overnight and read the trace
 //! afterwards; each `marker` step lands in the trace as a `script` event.
 //!
+//! A `Harvester` (Windows) runs the discovery harvest over a copy of the running game
+//! module, for EXEs whose code is protected on disk, and writes only what it derives.
+//!
 //! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`]) are
 //! platform-neutral and tested on any OS; the sampler and the player are Windows-only.
 
@@ -28,9 +31,13 @@ use sledgehammer_trace::TraceWriter;
 pub mod script;
 
 #[cfg(windows)]
+mod harvest;
+#[cfg(windows)]
 mod player;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+pub use harvest::{HarvestSummary, Harvester};
 #[cfg(windows)]
 pub use player::{PlayOutcome, Player};
 #[cfg(windows)]

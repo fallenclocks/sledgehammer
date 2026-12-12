@@ -467,7 +467,7 @@ pub(crate) fn key_down(vk: u32) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
-fn sha256_file(path: &std::path::Path) -> io::Result<String> {
+pub(crate) fn sha256_file(path: &std::path::Path) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

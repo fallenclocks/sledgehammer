@@ -128,6 +128,10 @@ pub struct Plan {
     /// waiting for the player to press Pause in the game world.
     #[serde(default)]
     pub play_start_now: bool,
+    /// Record scenario: harvest the running game module this many seconds after the
+    /// first frame, for EXEs whose code is protected on disk (0: no harvest).
+    #[serde(default)]
+    pub record_harvest_seconds: u64,
 }
 
 impl Default for Plan {
@@ -146,6 +150,7 @@ impl Default for Plan {
             record_window_ms: default_record_window_ms(),
             play_script: None,
             play_start_now: false,
+            record_harvest_seconds: 0,
         }
     }
 }
@@ -216,6 +221,11 @@ impl Plan {
         }
         if !(10..=10_000).contains(&self.record_window_ms) {
             return Err(PlanError::Invalid("record_window_ms must be 10 to 10000"));
+        }
+        if self.record_harvest_seconds > 3600 {
+            return Err(PlanError::Invalid(
+                "record_harvest_seconds must be at most 3600",
+            ));
         }
         if let Some(p) = &self.play_script {
             if self.scenario != Scenario::Record {
@@ -290,6 +300,7 @@ mod tests {
             r#"{"scenario":"record","record_window_ms":1}"#,
             r#"{"scenario":"full","play_script":"play.json"}"#,
             r#"{"scenario":"record","play_script":"../x.json"}"#,
+            r#"{"scenario":"record","record_harvest_seconds":4000}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
@@ -306,6 +317,9 @@ mod tests {
         assert_eq!(plan.record_window_ms, 50);
         let plan = Plan::parse(r#"{"scenario":"record","play_script":"play.json"}"#).unwrap();
         assert_eq!(plan.play_script.as_deref(), Some("play.json"));
+        assert_eq!(plan.record_harvest_seconds, 0);
+        let plan = Plan::parse(r#"{"scenario":"record","record_harvest_seconds":120}"#).unwrap();
+        assert_eq!(plan.record_harvest_seconds, 120);
     }
 
     #[test]

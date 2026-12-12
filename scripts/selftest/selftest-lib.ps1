@@ -458,7 +458,7 @@ function Uninstall-Scratch($paths) {
     }
 }
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false) {
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0) {
     $plan = [ordered]@{
         nonce                   = $nonce
         scenario                = $scenario
@@ -476,6 +476,7 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
     if ($scenario -eq 'record') {
         $plan.record_seconds = $recordSeconds
         $plan.record_window_ms = 100
+        $plan.record_harvest_seconds = $harvestSeconds
         if ($playScript) {
             $plan.play_script = 'play.json'
             $plan.play_start_now = $playStartNow
@@ -484,7 +485,7 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
     return $plan
 }
 
-function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false) {
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0) {
     Uninstall-Scratch $paths
     $root = $paths.Root
     New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
@@ -500,7 +501,7 @@ function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce
     if ($scenario -eq 'record' -and $playScript) {
         Copy-Item -LiteralPath $playScript -Destination (Join-Path $root '_selftest\play.json') -Force
     }
-    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow
+    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds
     Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
 }
 
@@ -631,7 +632,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
         if ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
     $recordMinutes = if ($ctx.RecordMinutes) { [int]$ctx.RecordMinutes } else { 20 }
-    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow)
+    $harvestSeconds = [int](Get-Prop $ctx 'HarvestSeconds' 0)
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow) $harvestSeconds
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
 
@@ -751,6 +753,16 @@ function Invoke-Launch($ctx, [string]$scenario) {
             $traces += Get-Item -LiteralPath (Join-Path $launchDir $t.Name)
         }
     }
+    # Record scenario: the in-process harvest (strings, names and call edges; no code).
+    $harvests = @()
+    $harvestDir = Join-Path $ctx.Paths.Root '_runtime\harvest'
+    if ($scenario -eq 'record' -and (Test-Path -LiteralPath $harvestDir)) {
+        foreach ($h in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            $dest = Join-Path $launchDir ("harvest-" + $h.Name)
+            Copy-Item -LiteralPath $h.FullName -Destination $dest -Force
+            $harvests += Get-Item -LiteralPath $dest
+        }
+    }
     $crashCheck = $null
     if ($zip) {
         Copy-Item -LiteralPath $zip -Destination $launchDir -Force
@@ -769,6 +781,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
         CrashCheck = $crashCheck
         Dir        = $launchDir
         Traces     = $traces
+        Harvests   = $harvests
+        HarvestSeconds = $harvestSeconds
     }
 }
 
@@ -875,6 +889,13 @@ function Get-LaunchRows($launch) {
         } else {
             $rows += New-Row $sc 'record.file' 'FAIL' 'no trace file was written'
         }
+        $hs = [int](Get-Prop $launch 'HarvestSeconds' 0)
+        $h = @(Get-Prop $launch 'Harvests' @()) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
+        if ($h) {
+            $rows += New-Row $sc 'record.harvest_file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $h.Name, ($h.Length / 1KB), $launch.Dir)
+        } elseif ($hs -gt 0) {
+            $rows += New-Row $sc 'record.harvest_file' 'WARN' "no harvest file: it starts $hs s after the first frame, so the game may have closed first (play longer, or lower -HarvestSeconds)"
+        }
     }
 
     if ($sc -eq 'full' -or $sc -eq 'late-boot') {
@@ -908,6 +929,8 @@ $CheckTitles = @{
     'record.sampling'     = 'The recorder finds game functions on thread stacks and writes windows'
     'record.file'         = 'The trace file was copied to the run folder'
     'record.script'       = 'The play script ran to the end (SKIP without one)'
+    'record.harvest'      = 'The in-process harvest of the running game finished (counts only)'
+    'record.harvest_file' = 'The harvest file (strings, names, call edges; no code) was copied to the run folder'
 }
 
 function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {
