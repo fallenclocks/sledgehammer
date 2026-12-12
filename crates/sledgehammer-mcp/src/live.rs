@@ -49,7 +49,6 @@ impl Live {
 }
 
 /// The named-pipe link to `\\.\pipe\<name>` (Windows; elsewhere every call fails).
-#[must_use]
 pub fn pipe_link(name: String) -> LiveLink {
     Box::new(move |req: &Value| {
         let path = format!(r"\\.\pipe\{name}");
