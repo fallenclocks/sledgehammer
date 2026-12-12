@@ -92,7 +92,13 @@ pub fn episodes(trace: &Trace) -> Vec<Episode> {
         let start = trace.windows[range.start].t;
         let end = trace.windows[range.end - 1].t + w;
         let short = end - start < MIN_EPISODE_MS;
-        let names: Vec<String> = keys.iter().map(|k| key_name(*k)).collect();
+        // VK_SHIFT and VK_LSHIFT (and the like) share a name: list it once.
+        let mut names: Vec<String> = Vec::new();
+        for n in keys.iter().map(|k| key_name(*k)) {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
         match out.last_mut() {
             Some(prev) if evs.is_empty() && (short || prev.keys == names) => {
                 prev.end = end;

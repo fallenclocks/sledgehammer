@@ -18,7 +18,8 @@
 //! pointer types.
 //!
 //! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
-//! `trace_episodes`, `trace_contrast`, `trace_around` and `trace_timeline`: what ran
+//! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around` and
+//! `trace_timeline`: what ran
 //! while the player did what. A name backed by a trace can be proposed as
 //! [`Evidence::LiveTraced`].
 //!
@@ -162,6 +163,7 @@ impl Session {
             "trace_episodes" => self.trace_episodes(&args),
             "trace_contrast" => self.trace_contrast(&args),
             "trace_around" => self.trace_around(&args),
+            "trace_leads" => self.trace_leads(&args),
             "trace_timeline" => self.trace_timeline(&args),
             other => Err(format!("unknown tool '{other}'")),
         };
@@ -191,13 +193,22 @@ impl Session {
             "named": self.book.names.len(),
             "named_by_evidence": by_evidence,
             "catalog": counts,
-            "traces": self.traces.iter().map(|(l, t, e)| json!({
-                "label": l,
-                "duration_ms": t.duration_ms(),
-                "episodes": e.len(),
-                "truncated": t.truncated,
-            })).collect::<Vec<_>>(),
-            "workflow": "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced",
+            "traces": self.traces.iter().map(|(l, t, e)| {
+                let seen = seen_functions(t);
+                json!({
+                    "label": l,
+                    "duration_ms": t.duration_ms(),
+                    "episodes": e.len(),
+                    "functions_seen": seen.len(),
+                    "unnamed_seen": seen.iter().filter(|r| self.book.get(Rva(**r)).is_none()).count(),
+                    "truncated": t.truncated,
+                })
+            }).collect::<Vec<_>>(),
+            "workflow": if self.traces.is_empty() {
+                "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced"
+            } else {
+                "trace_leads -> function_context and trace_timeline -> trace_around or trace_contrast to confirm -> propose_name (live_traced only when it runs when, and only when, the action happens); then next_unnamed for static leads. A protected EXE can show little static context: the traces are the main evidence then. For crisp results, write a play script (check_play_script) that repeats one action with quiet gaps"
+            },
         })
     }
 
@@ -228,7 +239,24 @@ impl Session {
     fn function_context(&self, args: &Value) -> Result<Value, String> {
         let rva = rva_arg(args)?;
         let ctx = self.index.context(rva, &self.graph, &self.book);
-        serde_json::to_value(ctx).map_err(|e| e.to_string())
+        let mut v = serde_json::to_value(ctx).map_err(|e| e.to_string())?;
+        if !self.traces.is_empty() {
+            v["trace_presence"] = self
+                .traces
+                .iter()
+                .map(|(label, t, _)| {
+                    let ran = t
+                        .windows
+                        .iter()
+                        .filter(|w| w.hits.binary_search_by_key(&rva.0, |h| h.0).is_ok())
+                        .count();
+                    #[allow(clippy::cast_precision_loss)]
+                    let share = if t.windows.is_empty() { 0.0 } else { ran as f64 / t.windows.len() as f64 };
+                    json!({ "trace": label, "windows": ran, "share": (share * 1000.0).round() / 1000.0 })
+                })
+                .collect();
+        }
+        Ok(v)
     }
 
     fn search_strings(&self, args: &Value) -> Result<Value, String> {
@@ -425,6 +453,96 @@ impl Session {
         Ok(json!({ "a": a, "b": b, "functions": self.rates(&list) }))
     }
 
+    /// Where to start in a trace: for each set of keys held long enough, the unnamed
+    /// functions that run far more while it is held than during play with none of those
+    /// keys; for each key tapped a few times, the unnamed functions that start after it.
+    fn trace_leads(&self, args: &Value) -> Result<Value, String> {
+        let (_, trace, eps) = self.trace(args)?;
+        let per = args
+            .get("per_group")
+            .and_then(Value::as_u64)
+            .map_or(5, |v| usize::try_from(v).unwrap_or(5))
+            .clamp(1, 20);
+        let min_windows = args
+            .get("min_windows")
+            .and_then(Value::as_u64)
+            .map_or(20, |v| usize::try_from(v).unwrap_or(20))
+            .max(1);
+        let unnamed =
+            |list: Vec<sledgehammer_trace::Contrast>| -> Vec<sledgehammer_trace::Contrast> {
+                list.into_iter()
+                    .filter(|c| self.book.get(Rva(c.rva)).is_none())
+                    .take(per)
+                    .collect()
+            };
+        // Episodes grouped by the keys held.
+        let mut groups: std::collections::BTreeMap<Vec<String>, Vec<std::ops::Range<usize>>> =
+            std::collections::BTreeMap::new();
+        for e in eps {
+            let mut k = e.keys.clone();
+            k.sort();
+            k.dedup();
+            groups.entry(k).or_default().push(e.windows.clone());
+        }
+        let keyless: Vec<_> = groups.get(&Vec::new()).cloned().unwrap_or_default();
+        let mut held: Vec<(usize, Value)> = Vec::new();
+        for (keys, ranges) in &groups {
+            let windows: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+            if keys.is_empty() || windows < min_windows {
+                continue;
+            }
+            // Baseline: play while none of these keys is held, so what all movement
+            // shares cancels out; keyless stretches only when there is no such play.
+            let mut base: Vec<_> = eps
+                .iter()
+                .filter(|e| !e.keys.is_empty() && e.keys.iter().all(|k| !keys.contains(k)))
+                .map(|e| e.windows.clone())
+                .collect();
+            if base.is_empty() {
+                base.clone_from(&keyless);
+            }
+            if base.is_empty() {
+                continue;
+            }
+            let list = unnamed(contrast(trace, ranges, &base, 0.5, 400));
+            if !list.is_empty() {
+                held.push((
+                    windows,
+                    json!({
+                        "keys": keys.join("+"),
+                        "episodes": ranges.len(),
+                        "windows": windows,
+                        "functions": self.rates(&list),
+                    }),
+                ));
+            }
+        }
+        held.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        held.truncate(15);
+        // Keys tapped at least three times.
+        let mut presses: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for i in trace.inputs.iter().filter(|i| i.down) {
+            *presses.entry(i.key).or_default() += 1;
+        }
+        let mut tapped: Vec<(u32, usize)> = presses.into_iter().filter(|(_, n)| *n >= 3).collect();
+        tapped.sort_by_key(|(k, n)| (std::cmp::Reverse(*n), *k));
+        let mut taps = Vec::new();
+        for (key, n) in tapped.into_iter().take(15) {
+            let r = around(trace, &Trigger::Key(key), 1000, 500, 400);
+            let list = unnamed(r.functions);
+            if !list.is_empty() {
+                taps.push(
+                    json!({ "key": key_name(key), "presses": n, "functions": self.rates(&list) }),
+                );
+            }
+        }
+        Ok(json!({
+            "held": held.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+            "taps": taps,
+            "legend": "held: a = share of windows with these keys held in which it ran, b = share during play with none of them. taps: a = share of the 500 ms after a press, b = the 1000 ms before. Leads only: free play mixes actions, so confirm a lead with a play script that repeats one action before naming it live_traced",
+        }))
+    }
+
     fn trace_around(&self, args: &Value) -> Result<Value, String> {
         let (_, trace, _) = self.trace(args)?;
         let trigger = if let Some(k) = args.get("key").and_then(Value::as_str) {
@@ -510,7 +628,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals.",
+        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence.",
     })
 }
 
@@ -577,6 +695,11 @@ fn tool_list(traces: bool) -> Value {
     if traces {
         let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });
         let more = json!([
+            {
+                "name": "trace_leads",
+                "description": "Start here with a trace. For each set of keys held long enough, the unnamed functions that run far more while it is held than during other play; for each key tapped a few times, the unnamed functions that start right after it. Leads to check, not names.",
+                "inputSchema": { "type": "object", "properties": { "trace": trace, "per_group": { "type": "integer", "minimum": 1, "maximum": 20 }, "min_windows": { "type": "integer", "minimum": 1, "description": "Least 100 ms windows a key set needs (default 20)" } } }
+            },
             {
                 "name": "trace_episodes",
                 "description": "Stretches of steady play in a gameplay trace: time span, keys held, events (loads, markers, script steps).",
@@ -657,6 +780,14 @@ fn signature_arg(args: &Value) -> Result<Option<String>, String> {
             .map_err(|e| format!("signature: {e}")),
         Some(other) => Err(format!("signature must be a string, not {other}")),
     }
+}
+
+/// Every function RVA that ran in at least one window of `t`.
+fn seen_functions(t: &Trace) -> std::collections::BTreeSet<u32> {
+    t.windows
+        .iter()
+        .flat_map(|w| w.hits.iter().map(|h| h.0))
+        .collect()
 }
 
 fn rva_arg(args: &Value) -> Result<Rva, String> {

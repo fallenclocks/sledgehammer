@@ -59,7 +59,7 @@ fn around_a_key_press_names_the_function() {
     let tools = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
 
     let eps = call(&mut s, "trace_episodes", json!({}));
     assert!(eps["total"].as_u64().unwrap() >= 1, "{eps}");
@@ -78,6 +78,27 @@ fn around_a_key_press_names_the_function() {
         .handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "trace_contrast", "arguments": { "a": [0] } } }))
         .unwrap();
     assert_eq!(c["result"]["isError"], true, "{c}");
+
+    // Leads: the tapped key points at F8; F0 is named already, so it is left out.
+    let leads = call(&mut s, "trace_leads", json!({}));
+    assert_eq!(leads["taps"][0]["key"], "SPACE", "{leads}");
+    assert_eq!(leads["taps"][0]["presses"], 4, "{leads}");
+    assert_eq!(
+        leads["taps"][0]["functions"][0]["rva"],
+        f8.as_str(),
+        "{leads}"
+    );
+    assert_eq!(
+        leads["taps"][0]["functions"].as_array().unwrap().len(),
+        1,
+        "{leads}"
+    );
+    let ctx = call(&mut s, "function_context", json!({ "rva": f8 }));
+    assert_eq!(ctx["trace_presence"][0]["windows"], 12, "{ctx}");
+    let o = call(&mut s, "overview", json!({}));
+    assert_eq!(o["traces"][0]["functions_seen"], 2, "{o}");
+    assert_eq!(o["traces"][0]["unnamed_seen"], 1, "{o}");
+    assert!(o["workflow"].as_str().unwrap().starts_with("trace_leads"));
 
     // Live-traced beats an AI guess, and needs the function to be in a trace.
     let p = call(
