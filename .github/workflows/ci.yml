@@ -187,6 +187,7 @@ jobs:
         run: |
           cargo build --release --locked -p sledgehammer-proxy-dll -p sledgehammer-selftest-core -p dummy-dx12-host
           cargo build --release --locked -p sledgehammer-seh --bin sledgehammer-crashwatch
+          cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp
       - name: Run every scenario in the dummy host
         shell: pwsh
         run: |
@@ -239,6 +240,9 @@ jobs:
           Copy-Item scripts/selftest/* $b -Recurse -Exclude tests, local
           Copy-Item target/release/sledgehammer_proxy_dll.dll "$b/bin/version.dll"
           Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
+          # The discovery pipeline's developer tools, so a run needs no Rust toolchain.
+          New-Item -ItemType Directory -Force -Path "$b/tools" | Out-Null
+          Copy-Item target/release/sledgehammer-discover.exe, target/release/sledgehammer-mcp.exe "$b/tools"
           Write-Output "commit $env:GITHUB_SHA" | Set-Content "$b/BUILD.txt"
       - name: Upload the self-test bundle
         uses: actions/upload-artifact@v7
