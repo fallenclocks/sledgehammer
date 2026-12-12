@@ -58,6 +58,19 @@ Add `--trace session.shtrace` (as many as you like) to give the model gameplay t
 
 `survey`, `drill` and `catalog`'s printed summary are counts only, safe to paste into an issue. `find`, `rtti` and the catalog file hold the game's own strings and class names, so keep them on your PC.
 
+### Index an installation offline
+
+Keep the game closed and choose a project directory outside the installation. Replace `NATIVE_0` with an exact function name or alias.
+
+```powershell
+cargo run -p sledgehammer-discover -- index "D:\Games\Example" --exe "D:\Games\Example\Game.exe" --out "D:\Research\Example" --json
+cargo run -p sledgehammer-discover -- search --project "D:\Research\Example" --query "NATIVE_0" --json
+```
+
+Omit `--exe` when the installation has one eligible EXE. Repeat `index` to reuse unchanged modules. Use `--workers` to limit parallel work and `--max-bytes` to limit input bytes held by workers. Each search hit includes the module SHA-256 and relative virtual address so addresses in different modules stay distinct.
+
+The project's `project.json` identifies the active revision. Keep the project, cached catalogs and search results private. Only the counts printed by `index` and the revision's `summary.json` are safe to share.
+
 ## Building
 
 Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates also build and test on Linux.

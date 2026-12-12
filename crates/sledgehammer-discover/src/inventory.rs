@@ -91,14 +91,14 @@ impl Entry {
 }
 
 #[cfg(windows)]
-fn linked(meta: &Metadata) -> bool {
+pub(crate) fn linked(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn linked(meta: &Metadata) -> bool {
+pub(crate) fn linked(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
