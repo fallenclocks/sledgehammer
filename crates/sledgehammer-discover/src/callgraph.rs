@@ -2,11 +2,13 @@
 //!
 //! Context is what lets the naming stage label functions that reveal nothing on their
 //! own: an unnamed function called only from a named one, or one that writes the same
-//! global as a named one, is no longer a blank. [`CallGraph::build`] reads every
-//! `call rel32` and every RIP-relative `mov`/`lea` into writable data in the code once.
+//! global as a named one, is no longer a blank. [`CallGraph::build`] decodes the code
+//! once and records every direct call, every tail call, and every RIP-relative
+//! reference to writable data, noting which of those write it.
 
 use std::collections::{BTreeSet, HashMap};
 
+use iced_x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
@@ -23,6 +25,10 @@ pub struct GraphEdges {
     /// `(function, global)`: the function reads, writes or takes the address of the
     /// writable data address.
     pub globals: Vec<(u32, u32)>,
+    /// `(function, global)`: the subset of `globals` the function writes. Empty in files
+    /// written before it was recorded.
+    #[serde(default)]
+    pub global_writes: Vec<(u32, u32)>,
 }
 
 /// Calls and global references, keyed by function start.
@@ -32,73 +38,74 @@ pub struct CallGraph {
     callers: HashMap<u32, BTreeSet<u32>>,
     globals: HashMap<u32, BTreeSet<u32>>,
     users: HashMap<u32, BTreeSet<u32>>,
+    /// The subset of `globals` the function writes.
+    writes: HashMap<u32, BTreeSet<u32>>,
 }
 
 impl CallGraph {
-    /// Reads every direct call and RIP-relative data reference in `image`.
+    /// Reads every direct call, tail call (`jmp` to another function's start) and
+    /// RIP-relative reference to writable data in `image`, decoding each function from
+    /// its start (see [`crate::decode::walk`]).
     ///
     /// Callers and global users are known only for code inside a function with unwind
     /// data; a call from a leaf function without unwind data is skipped.
     #[must_use]
     pub fn build(image: &PeImage<'_>) -> Self {
         let mut g = Self::default();
-        for (section, bytes) in image.code_sections() {
-            let base = i64::from(section.virtual_address);
-            let mut i = 0usize;
-            while i + 5 <= bytes.len() {
-                let insn = base + i as i64;
-                if bytes[i] == 0xE8 {
-                    let disp = i32::from_le_bytes([
-                        bytes[i + 1],
-                        bytes[i + 2],
-                        bytes[i + 3],
-                        bytes[i + 4],
-                    ]);
-                    if let Ok(target) = u32::try_from(insn + 5 + i64::from(disp)) {
-                        if image.is_code(u64::from(target)) {
-                            if let Some(from) = image.function_start(insn as u32) {
-                                g.callees.entry(from.0).or_default().insert(target);
-                                g.callers.entry(target).or_default().insert(from.0);
-                                i += 5;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                // REX.W mov r64,[rip+d] / mov [rip+d],r64 / lea r64,[rip+d], and the
-                // 32-bit forms without REX.
-                let (op_at, len) = if matches!(bytes[i], 0x48 | 0x4C) {
-                    (i + 1, 7)
-                } else {
-                    (i, 6)
+        let mut info = InstructionInfoFactory::new();
+        crate::decode::walk(image, |insn, owner| {
+            let Some(from) = owner else { return };
+            let flow = insn.flow_control();
+            if matches!(flow, FlowControl::Call | FlowControl::UnconditionalBranch)
+                && insn.op0_kind() == OpKind::NearBranch64
+            {
+                let Ok(target) = u32::try_from(insn.near_branch_target()) else {
+                    return;
                 };
-                if op_at + 5 < bytes.len()
-                    && matches!(bytes[op_at], 0x8B | 0x89 | 0x8D)
-                    && bytes[op_at + 1] & 0xC7 == 0x05
-                    && i + len <= bytes.len()
-                {
-                    let d = op_at + 2;
-                    let disp =
-                        i32::from_le_bytes([bytes[d], bytes[d + 1], bytes[d + 2], bytes[d + 3]]);
-                    if let Ok(target) = u32::try_from(insn + len as i64 + i64::from(disp)) {
-                        // Writable data only: mutable state. Constants and strings in
-                        // read-only sections are not "globals".
-                        let data = image.section_for(u64::from(target)).is_some_and(|s| {
-                            !s.is_executable() && s.characteristics & SCN_MEM_WRITE != 0
-                        });
-                        if data {
-                            if let Some(from) = image.function_start(insn as u32) {
-                                g.globals.entry(from.0).or_default().insert(target);
-                                g.users.entry(target).or_default().insert(from.0);
-                            }
-                        }
-                    }
-                    i += len;
-                    continue;
+                let call = flow == FlowControl::Call && image.is_code(u64::from(target));
+                // A jmp is a tail call when it lands on the start of another function.
+                let tail = flow == FlowControl::UnconditionalBranch
+                    && target != from.0
+                    && image.function_start(target) == Some(Rva(target))
+                    && image.function_start(target) != image.function_start(insn.ip() as u32);
+                if call || tail {
+                    g.callees.entry(from.0).or_default().insert(target);
+                    g.callers.entry(target).or_default().insert(from.0);
                 }
-                i += 1;
+                return;
             }
-        }
+            if !insn.is_ip_rel_memory_operand() {
+                return;
+            }
+            let Ok(target) = u32::try_from(insn.ip_rel_memory_address()) else {
+                return;
+            };
+            // Writable data only: mutable state. Constants and strings in read-only
+            // sections are not "globals".
+            let data = image
+                .section_for(u64::from(target))
+                .is_some_and(|s| !s.is_executable() && s.characteristics & SCN_MEM_WRITE != 0);
+            if !data {
+                return;
+            }
+            g.globals.entry(from.0).or_default().insert(target);
+            g.users.entry(target).or_default().insert(from.0);
+            if insn.mnemonic() == Mnemonic::Lea {
+                return;
+            }
+            let writes = info.info(insn).used_memory().iter().any(|m| {
+                matches!(
+                    m.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                )
+            });
+            if writes {
+                g.writes.entry(from.0).or_default().insert(target);
+            }
+        });
         g
     }
 
@@ -116,6 +123,7 @@ impl CallGraph {
         GraphEdges {
             calls: flat(&self.callees),
             globals: flat(&self.globals),
+            global_writes: flat(&self.writes),
         }
     }
 
@@ -130,6 +138,9 @@ impl CallGraph {
         for &(from, global) in &edges.globals {
             g.globals.entry(from).or_default().insert(global);
             g.users.entry(global).or_default().insert(from);
+        }
+        for &(from, global) in &edges.global_writes {
+            g.writes.entry(from).or_default().insert(global);
         }
         g
     }
@@ -156,6 +167,14 @@ impl CallGraph {
     #[must_use]
     pub fn users(&self, global: Rva) -> Vec<Rva> {
         Self::get(&self.users, global)
+    }
+
+    /// `true` when `function` writes `global` (not only reads it or takes its address).
+    #[must_use]
+    pub fn writes(&self, function: Rva, global: Rva) -> bool {
+        self.writes
+            .get(&function.0)
+            .is_some_and(|s| s.contains(&global.0))
     }
 
     /// Every function that calls or is called by something, in RVA order.

@@ -12,8 +12,10 @@
 //!   * a **pointer table** in data: entries of a fixed size holding a pointer to a
 //!     string and a pointer to code, repeated;
 //!   * **call sites**: one function called many times, each time with a name (a string
-//!     `lea` or a 64-bit hash `mov`) and a function (`lea` of code) loaded just before
-//!     the call.
+//!     `lea`, or a 64-bit or hash-like 32-bit immediate `mov`) and a function (`lea` of
+//!     code) loaded just before the call.
+//!
+//! Strings are read as UTF-8/ASCII and as UTF-16LE (`wchar_t`).
 //!
 //! Everything is found by reading bytes; nothing runs game code. The full catalog holds
 //! the game's strings and class names, so it stays on the developer's machine.
@@ -25,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rtti::{enumerate_classes, RttiClass};
 use sledgehammer_scan::rva::Rva;
+
+use iced_x86::{Mnemonic, OpKind};
 
 use crate::discover::data_strings;
 
@@ -73,6 +77,10 @@ pub struct CatalogString {
     pub rva: Rva,
     /// The text.
     pub text: String,
+    /// `true` for a UTF-16LE (`wchar_t`) string, common for paths and keys in Windows
+    /// engines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wide: bool,
     /// Every instruction that loads its address.
     pub uses: Vec<StringUse>,
 }
@@ -83,7 +91,8 @@ pub struct CatalogString {
 pub enum EntryName {
     /// A string in the image.
     Text(String),
-    /// A 64-bit immediate, typically a hash of a name the image does not contain.
+    /// An immediate (64-bit, or a hash-like 32-bit one), typically a hash of a name the
+    /// image does not contain.
     Hash(u64),
 }
 
@@ -218,8 +227,13 @@ impl Catalog {
 /// Harvests everything from `image`.
 #[must_use]
 pub fn harvest(image: &PeImage<'_>) -> Catalog {
-    let strings = data_strings(image);
-    let by_rva: HashMap<u32, &str> = strings.iter().map(|(r, t)| (r.0, t.as_str())).collect();
+    let narrow = data_strings(image);
+    let wide = wide_strings(image);
+    let mut by_rva: HashMap<u32, &str> = narrow.iter().map(|(r, t)| (r.0, t.as_str())).collect();
+    let wide_rvas: HashSet<u32> = wide.iter().map(|(r, _)| r.0).collect();
+    for (r, t) in &wide {
+        by_rva.entry(r.0).or_insert(t.as_str());
+    }
 
     let mut uses: BTreeMap<u32, Vec<StringUse>> = BTreeMap::new();
     let mut calls = Vec::new();
@@ -231,6 +245,7 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
             by_rva.get(&rva).map(|t| CatalogString {
                 rva: Rva(rva),
                 text: (*t).to_owned(),
+                wide: wide_rvas.contains(&rva),
                 uses: u,
             })
         })
@@ -262,88 +277,120 @@ enum Load {
     Code(u32),
 }
 
-/// A `call rel32` with the loads seen in the window before it.
+/// A direct call with the loads seen in the window before it.
 #[derive(Debug)]
 struct Call {
     callee: u32,
     loads: Vec<Load>,
 }
 
-/// One pass over the code: string uses (`lea` of a string) and calls with the name and
-/// function loads in the window before each.
+/// One decoding pass over the code (see [`crate::decode::walk`]): string uses (`lea`
+/// of a string) and calls with the name and function loads in the window before each.
 fn scan_code(
     image: &PeImage<'_>,
     strings: &HashMap<u32, &str>,
     uses: &mut BTreeMap<u32, Vec<StringUse>>,
     calls: &mut Vec<Call>,
 ) {
-    for (section, bytes) in image.code_sections() {
-        let base = i64::from(section.virtual_address);
-        // (offset just past the instruction, what it loaded)
-        let mut recent: Vec<(usize, Load)> = Vec::new();
-        let mut i = 0usize;
-        while i + 5 <= bytes.len() {
-            // lea r64, [rip+disp32]
-            if i + 7 <= bytes.len()
-                && matches!(bytes[i], 0x48 | 0x4C)
-                && bytes[i + 1] == 0x8D
-                && bytes[i + 2] & 0xC7 == 0x05
-            {
-                let disp =
-                    i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]);
-                let insn = base + i as i64;
-                if let Ok(t) = u32::try_from(insn + 7 + i64::from(disp)) {
-                    if strings.contains_key(&t) {
-                        uses.entry(t).or_default().push(StringUse {
-                            insn: Rva(insn as u32),
-                            function: image.function_start(insn as u32),
-                        });
-                        recent.push((i + 7, Load::Text(t)));
-                    } else if image.is_code(u64::from(t)) {
-                        recent.push((i + 7, Load::Code(t)));
-                    }
+    // (address just past the instruction, what it loaded), within the current function.
+    let mut recent: Vec<(u64, Load)> = Vec::new();
+    let mut current: Option<Option<Rva>> = None;
+    crate::decode::walk(image, |insn, owner| {
+        if current != Some(owner) {
+            recent.clear();
+            current = Some(owner);
+        }
+        let next = insn.next_ip();
+        match insn.mnemonic() {
+            Mnemonic::Lea if insn.is_ip_rel_memory_operand() => {
+                let Ok(t) = u32::try_from(insn.ip_rel_memory_address()) else {
+                    return;
+                };
+                if strings.contains_key(&t) {
+                    uses.entry(t).or_default().push(StringUse {
+                        insn: Rva(insn.ip() as u32),
+                        function: owner,
+                    });
+                    recent.push((next, Load::Text(t)));
+                } else if image.is_code(u64::from(t)) {
+                    recent.push((next, Load::Code(t)));
                 }
-                i += 7;
-                continue;
             }
-            // mov r64, imm64 (REX.W B8+r)
-            if i + 10 <= bytes.len()
-                && matches!(bytes[i], 0x48 | 0x49)
-                && (0xB8..=0xBF).contains(&bytes[i + 1])
-            {
-                let mut imm = [0u8; 8];
-                imm.copy_from_slice(&bytes[i + 2..i + 10]);
-                let value = u64::from_le_bytes(imm);
+            Mnemonic::Mov if insn.op0_kind() == OpKind::Register => match insn.op1_kind() {
                 // Hashes use the whole width; small values are counters and sizes.
-                if value > u64::from(u32::MAX) {
-                    recent.push((i + 10, Load::Hash(value)));
+                OpKind::Immediate64 if insn.immediate64() > u64::from(u32::MAX) => {
+                    recent.push((next, Load::Hash(insn.immediate64())));
                 }
-                i += 10;
-                continue;
-            }
-            // call rel32
-            if bytes[i] == 0xE8 {
-                let disp =
-                    i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
-                let insn = base + i as i64;
-                if let Ok(t) = u32::try_from(insn + 5 + i64::from(disp)) {
-                    if image.is_code(u64::from(t)) {
-                        recent.retain(|(end, _)| *end + CALL_WINDOW > i);
-                        if !recent.is_empty() {
-                            calls.push(Call {
-                                callee: t,
-                                loads: recent.iter().map(|(_, l)| *l).collect(),
-                            });
-                        }
+                OpKind::Immediate32 | OpKind::Immediate32to64
+                    if plausible_hash32(insn.immediate32()) =>
+                {
+                    recent.push((next, Load::Hash(u64::from(insn.immediate32()))));
+                }
+                _ => {}
+            },
+            Mnemonic::Call if insn.op0_kind() == OpKind::NearBranch64 => {
+                let Ok(t) = u32::try_from(insn.near_branch_target()) else {
+                    return;
+                };
+                if image.is_code(u64::from(t)) {
+                    let ip = insn.ip();
+                    recent.retain(|(end, _)| *end + CALL_WINDOW as u64 > ip);
+                    if !recent.is_empty() {
+                        calls.push(Call {
+                            callee: t,
+                            loads: recent.iter().map(|(_, l)| *l).collect(),
+                        });
                     }
                 }
                 recent.clear();
-                i += 5;
-                continue;
             }
-            i += 1;
+            _ => {}
+        }
+    });
+}
+
+/// `true` when a 32-bit immediate looks like a hash (RAGE's joaat, CRC32, FNV-1a 32,
+/// Murmur3): large, with roughly half its bits set. Sizes, counts, flags and masks fail.
+fn plausible_hash32(v: u32) -> bool {
+    v >= 0x0100_0000 && (8..=24).contains(&v.count_ones()) && v != u32::MAX
+}
+
+/// UTF-16LE strings in data sections: 2-aligned runs of printable ASCII-range code
+/// units between NUL code units, [`crate::discover::MIN_STRING_LEN`] to
+/// [`crate::discover::MAX_STRING_LEN`] characters.
+#[must_use]
+pub fn wide_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
+    use crate::discover::{MAX_STRING_LEN, MIN_STRING_LEN};
+    let mut out = Vec::new();
+    for (section, bytes) in image.data_sections() {
+        let mut start = Some(0usize);
+        let mut text = String::new();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            let unit = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            if unit == 0 {
+                if let Some(st) = start {
+                    if (MIN_STRING_LEN..=MAX_STRING_LEN).contains(&text.len()) {
+                        out.push((Rva(section.virtual_address + st as u32), text.clone()));
+                    }
+                }
+                start = Some(i + 2);
+                text.clear();
+            } else if let Some(c) = u8::try_from(unit)
+                .ok()
+                .filter(|b| b.is_ascii_graphic() || *b == b' ')
+            {
+                if start.is_some() {
+                    text.push(char::from(c));
+                }
+            } else {
+                start = None;
+                text.clear();
+            }
+            i += 2;
         }
     }
+    out
 }
 
 /// Groups calls by callee and keeps callees called with a name and a function at least
