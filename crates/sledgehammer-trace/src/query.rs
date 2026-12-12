@@ -11,7 +11,9 @@
 //! * [`timeline`]: when one function ran.
 //!
 //! Rates are the share of windows in which a function was seen at all, which is robust
-//! to sampling noise and to how long each episode lasted.
+//! to sampling noise and to how long each episode lasted. They can come from the stack
+//! counts or, in traces that have them, the leaf counts ([`Count`]): leaf rates ignore
+//! callers that are on the stack for everything, so actions separate much more cleanly.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -128,8 +130,25 @@ pub struct Contrast {
     pub b: f32,
 }
 
+/// Which counts a query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Count {
+    /// Every function on a sampled stack.
+    #[default]
+    Stack,
+    /// Only the innermost game function of each sample.
+    Leaf,
+}
+
+/// `true` when the trace carries leaf counts (written by a version 2 recorder).
+#[must_use]
+pub fn has_leaf(trace: &Trace) -> bool {
+    trace.windows.iter().any(|w| !w.leaf.is_empty())
+}
+
 /// Functions that run in at least `min_a` of set A's windows, ranked by how much more
-/// often they run in A than in B. At most `limit` results.
+/// often they run in A than in B. At most `limit` results. Reads the stack counts.
 #[must_use]
 pub fn contrast(
     trace: &Trace,
@@ -138,8 +157,21 @@ pub fn contrast(
     min_a: f32,
     limit: usize,
 ) -> Vec<Contrast> {
-    let ra = presence(trace, a);
-    let rb = presence(trace, b);
+    contrast_by(trace, a, b, min_a, limit, Count::Stack)
+}
+
+/// [`contrast`] on the chosen counts.
+#[must_use]
+pub fn contrast_by(
+    trace: &Trace,
+    a: &[Range<usize>],
+    b: &[Range<usize>],
+    min_a: f32,
+    limit: usize,
+    count: Count,
+) -> Vec<Contrast> {
+    let ra = presence(trace, a, count);
+    let rb = presence(trace, b, count);
     let mut out: Vec<Contrast> = ra
         .into_iter()
         .filter(|(_, r)| *r >= min_a)
@@ -175,8 +207,13 @@ pub struct Around {
     pub functions: Vec<Contrast>,
 }
 
+/// Least rate after the trigger for [`around`] on stack counts.
+pub const AROUND_MIN_STACK: f32 = 0.3;
+/// Least rate after the trigger for [`around_by`] on leaf counts, which are sparser.
+pub const AROUND_MIN_LEAF: f32 = 0.15;
+
 /// Functions that start running within `after_ms` of the trigger compared with the
-/// `before_ms` leading up to it, over every occurrence.
+/// `before_ms` leading up to it, over every occurrence. Reads the stack counts.
 #[must_use]
 pub fn around(
     trace: &Trace,
@@ -184,6 +221,19 @@ pub fn around(
     before_ms: u64,
     after_ms: u64,
     limit: usize,
+) -> Around {
+    around_by(trace, trigger, before_ms, after_ms, limit, Count::Stack)
+}
+
+/// [`around`] on the chosen counts.
+#[must_use]
+pub fn around_by(
+    trace: &Trace,
+    trigger: &Trigger,
+    before_ms: u64,
+    after_ms: u64,
+    limit: usize,
+    count: Count,
 ) -> Around {
     let times: Vec<u64> = match trigger {
         Trigger::Key(k) => trace
@@ -212,7 +262,17 @@ pub fn around(
         .collect();
     Around {
         occurrences: times.len(),
-        functions: contrast(trace, &after, &before, 0.3, limit),
+        functions: contrast_by(
+            trace,
+            &after,
+            &before,
+            match count {
+                Count::Stack => AROUND_MIN_STACK,
+                Count::Leaf => AROUND_MIN_LEAF,
+            },
+            limit,
+            count,
+        ),
     }
 }
 
@@ -257,13 +317,17 @@ pub fn was_seen(trace: &Trace, rva: u32) -> bool {
         .any(|w| w.hits.binary_search_by_key(&rva, |h| h.0).is_ok())
 }
 
-fn presence(trace: &Trace, ranges: &[Range<usize>]) -> HashMap<u32, f32> {
+fn presence(trace: &Trace, ranges: &[Range<usize>], count: Count) -> HashMap<u32, f32> {
     let mut seen: HashMap<u32, u32> = HashMap::new();
     let mut total = 0u32;
     for r in ranges {
         for w in &trace.windows[r.start.min(trace.windows.len())..r.end.min(trace.windows.len())] {
             total += 1;
-            for &(rva, _) in &w.hits {
+            let hits = match count {
+                Count::Stack => &w.hits,
+                Count::Leaf => &w.leaf,
+            };
+            for &(rva, _) in hits {
                 *seen.entry(rva).or_default() += 1;
             }
         }

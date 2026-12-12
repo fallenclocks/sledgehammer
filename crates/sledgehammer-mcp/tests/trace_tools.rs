@@ -156,3 +156,49 @@ fn binary_loads_traces() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(1));
 }
+
+/// F0 is on the stack everywhere and calls F8; F8 does its own work only after Space.
+/// Stack counts see F8 everywhere, leaf counts see the press.
+#[test]
+fn leaf_counts_find_what_stack_counts_miss() {
+    let fx = call_graph_game();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let (f0, f8) = (fx.f[0], fx.f[8]);
+    let mut w = TraceWriter::new(Vec::new(), 100, &sha(&fx.file)).unwrap();
+    let presses = [4_000u64, 8_000, 12_000, 16_000];
+    for i in 0..200u64 {
+        let t = i * 100;
+        if presses.contains(&t) {
+            w.input(t, SPACE, true).unwrap();
+            w.input(t + 30, SPACE, false).unwrap();
+        }
+        let mut hits = vec![(f0, 10), (f8, 10)];
+        let mut leaf = if presses.iter().any(|p| (*p..p + 300).contains(&t)) {
+            vec![(f8, 5), (f0, 5)]
+        } else {
+            vec![(f0, 10)]
+        };
+        w.window_with_leaf(t, 10, &mut hits, &mut leaf).unwrap();
+    }
+    s.add_trace("leaf.shtrace", Trace::read(&w.finish().unwrap()).unwrap())
+        .unwrap();
+    let f8 = format!("{f8:#x}");
+
+    let stack = call(
+        &mut s,
+        "trace_around",
+        json!({ "key": "SPACE", "count": "stack" }),
+    );
+    assert_eq!(stack["count"], "stack");
+    assert!(stack["functions"].as_array().unwrap().is_empty(), "{stack}");
+    let leaf = call(&mut s, "trace_around", json!({ "key": "SPACE" }));
+    assert_eq!(leaf["count"], "leaf", "{leaf}");
+    assert_eq!(leaf["functions"][0]["rva"], f8.as_str(), "{leaf}");
+    let leads = call(&mut s, "trace_leads", json!({}));
+    assert_eq!(leads["count"], "leaf");
+    assert_eq!(
+        leads["taps"][0]["functions"][0]["rva"],
+        f8.as_str(),
+        "{leads}"
+    );
+}
