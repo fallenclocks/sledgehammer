@@ -66,6 +66,106 @@ pub struct Session {
     traces: Vec<(String, Trace, Vec<Episode>)>,
     /// How the harvest in use was taken, when it came from the running game.
     harvest_source: Option<String>,
+    /// Files skipped while loading, and why (shown in `overview`).
+    notes: Vec<String>,
+}
+
+/// What [`scan_recordings`] found in a folder of self-test runs.
+#[derive(Default)]
+pub struct Recordings {
+    /// Traces of this build, labelled by their path under the folder, oldest run first.
+    pub traces: Vec<(String, Trace)>,
+    /// Every harvest of this build, merged into one.
+    pub harvest: Option<Harvest>,
+    /// How many harvest files were merged.
+    pub harvest_files: usize,
+    /// Files left out, and why.
+    pub skipped: Vec<String>,
+}
+
+/// Most folder levels [`scan_recordings`] descends.
+const MAX_SCAN_DEPTH: usize = 6;
+
+/// Finds every trace (`*.shtrace`) and in-game harvest (`harvest-*.json`) under `dir`
+/// (normally `local\selftest` of the self-test bundle), keeps those of the EXE with
+/// `exe_sha256`, and merges the harvests (see
+/// [`sledgehammer_discover::live::Harvest::merge`]). Run folders are named by date, so
+/// path order is time order.
+#[must_use]
+pub fn scan_recordings(dir: &std::path::Path, exe_sha256: &str) -> Recordings {
+    let mut files = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut out = Recordings::default();
+    let label = |p: &std::path::Path| {
+        p.strip_prefix(dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_trace = name.ends_with(".shtrace");
+        let is_harvest = name.starts_with("harvest") && name.ends_with(".json");
+        if !is_trace && !is_harvest {
+            continue;
+        }
+        let l = label(&path);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                out.skipped.push(format!("{l}: {e}"));
+                continue;
+            }
+        };
+        if is_trace {
+            match Trace::read(&bytes) {
+                Ok(t)
+                    if !t.exe_sha256.is_empty()
+                        && !t.exe_sha256.eq_ignore_ascii_case(exe_sha256) =>
+                {
+                    out.skipped.push(format!("{l}: recorded on another build"));
+                }
+                Ok(t) => out.traces.push((l, t)),
+                Err(e) => out.skipped.push(format!("{l}: {e}")),
+            }
+        } else {
+            match serde_json::from_slice::<Harvest>(&bytes) {
+                Ok(h) => match h.check(exe_sha256) {
+                    Ok(()) => {
+                        out.harvest_files += 1;
+                        match &mut out.harvest {
+                            Some(m) => {
+                                m.merge(h);
+                            }
+                            None => out.harvest = Some(h),
+                        }
+                    }
+                    Err(e) => out.skipped.push(format!("{l}: {e}")),
+                },
+                Err(e) => out.skipped.push(format!("{l}: not a harvest file: {e}")),
+            }
+        }
+    }
+    out
 }
 
 impl Session {
@@ -102,6 +202,7 @@ impl Session {
             exe_sha256,
             traces: Vec::new(),
             harvest_source: None,
+            notes: Vec::new(),
         })
     }
 
@@ -139,6 +240,17 @@ impl Session {
         let eps = episodes(&trace);
         self.traces.push((label.to_owned(), trace, eps));
         Ok(())
+    }
+
+    /// Lowercase hex SHA-256 of the EXE.
+    #[must_use]
+    pub fn exe_sha256(&self) -> &str {
+        &self.exe_sha256
+    }
+
+    /// Adds a line to `overview`'s notes (for example a file that was skipped).
+    pub fn add_note(&mut self, note: String) {
+        self.notes.push(note);
     }
 
     /// The current name book.
@@ -212,6 +324,7 @@ impl Session {
             .collect();
         json!({
             "harvest": self.harvest_source.as_deref().unwrap_or("the EXE file on disk"),
+            "notes": self.notes,
             "functions_in_call_graph": self.graph.functions().len(),
             "call_edges": self.graph.call_edges(),
             "named": self.book.names.len(),
