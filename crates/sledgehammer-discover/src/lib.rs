@@ -44,6 +44,7 @@ pub mod inventory;
 pub mod live;
 pub mod module_index;
 pub mod naming;
+pub mod observations;
 pub mod patch;
 pub mod project;
 pub mod regen;
