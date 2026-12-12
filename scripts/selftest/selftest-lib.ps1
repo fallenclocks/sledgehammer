@@ -458,7 +458,7 @@ function Uninstall-Scratch($paths) {
     }
 }
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0) {
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
     $plan = [ordered]@{
         nonce                   = $nonce
         scenario                = $scenario
@@ -477,6 +477,7 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         $plan.record_seconds = $recordSeconds
         $plan.record_window_ms = 100
         $plan.record_harvest_seconds = $harvestSeconds
+        $plan.record_harvest_every_seconds = $harvestEverySeconds
         if ($playScript) {
             $plan.play_script = 'play.json'
             $plan.play_start_now = $playStartNow
@@ -485,7 +486,7 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
     return $plan
 }
 
-function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0) {
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
     Uninstall-Scratch $paths
     $root = $paths.Root
     New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
@@ -501,7 +502,7 @@ function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce
     if ($scenario -eq 'record' -and $playScript) {
         Copy-Item -LiteralPath $playScript -Destination (Join-Path $root '_selftest\play.json') -Force
     }
-    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds
+    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds
     Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
 }
 
@@ -633,7 +634,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
     }
     $recordMinutes = if ($ctx.RecordMinutes) { [int]$ctx.RecordMinutes } else { 20 }
     $harvestSeconds = [int](Get-Prop $ctx 'HarvestSeconds' 0)
-    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow) $harvestSeconds
+    $harvestEverySeconds = 60 * [int](Get-Prop $ctx 'HarvestEvery' 0)
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow) $harvestSeconds $harvestEverySeconds
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
 

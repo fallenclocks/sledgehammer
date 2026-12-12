@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sledgehammer_discover::bindings::{self, BindOptions};
+use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{Evidence, NameBook};
 use sledgehammer_discover::{catalog, discover, drill};
 use sledgehammer_scan::{enumerate_classes, PeImage};
@@ -41,6 +42,10 @@ Game strings and names (keep on your PC):
                                         build's offsets) and bindings.rs (typed Rust
                                         constants); G defaults to rtti_slot, which
                                         leaves out unconfirmed AI names
+  merge-harvest <a.json> <b.json>... --out <all.json>
+                                        combine in-game harvests of the same EXE build
+                                        (from several recordings) into one; prints
+                                        what each file added
 
 Add --json to any command for JSON output.";
 
@@ -184,6 +189,16 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             bind(&a.positional[0], names, out, &options, a.json)
         }
+        "merge-harvest" => {
+            if a.positional.is_empty() {
+                return Err("merge-harvest needs at least one harvest file".into());
+            }
+            let out = a
+                .out
+                .as_deref()
+                .ok_or("merge-harvest needs --out <file.json>")?;
+            merge_harvests(&a.positional, out, a.json)
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -312,6 +327,49 @@ no working signature: {}",
         );
         println!(
             "anchors.json and bindings.rs written to {out} (hold game names: keep them on your PC)"
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn merge_harvests(files: &[String], out: &str, json: bool) -> Result<ExitCode, String> {
+    let mut merged: Option<Harvest> = None;
+    let mut report = Vec::new();
+    for f in files {
+        let h: Harvest = serde_json::from_slice(&read(f)?)
+            .map_err(|e| format!("{f}: not a harvest file: {e}"))?;
+        match &mut merged {
+            None => {
+                h.check(&h.exe_sha256.clone())
+                    .map_err(|e| format!("{f}: {e}"))?;
+                report.push(serde_json::json!({ "file": f, "first": true }));
+                merged = Some(h);
+            }
+            Some(m) => {
+                h.check(&m.exe_sha256).map_err(|e| format!("{f}: {e}"))?;
+                let added = m.merge(h);
+                report.push(serde_json::json!({ "file": f, "added": added }));
+            }
+        }
+    }
+    let m = merged.ok_or("no harvest files")?;
+    let text = serde_json::to_string(&m).map_err(|e| e.to_string())?;
+    std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
+    let c = m.catalog.counts();
+    if json {
+        print(
+            &serde_json::json!({ "files": report, "strings": c.referenced_strings, "classes": c.classes, "registries": c.registries, "call_edges": m.graph.calls.len() }),
+        )?;
+    } else {
+        for r in &report {
+            println!("{r}");
+        }
+        println!(
+            "merged: {} strings, {} classes, {} registries, {} call edges, written to {out} (holds game strings: keep it on your PC)",
+            c.referenced_strings,
+            c.classes,
+            c.registries,
+            m.graph.calls.len()
         );
     }
     Ok(ExitCode::SUCCESS)

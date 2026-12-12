@@ -66,6 +66,11 @@
   Games whose EXE is protected on disk show their real code only while running. 0 turns
   it off.
 
+.PARAMETER HarvestEvery
+  Record scenario: after the first harvest, harvest again every this many minutes and
+  merge what each pass adds into the same file (code some protections decode only
+  when first used shows up later). Default 0: once.
+
 .PARAMETER PlayStartNow
   Start the play script as soon as the game is up instead of waiting for Pause.
 
@@ -90,6 +95,8 @@ param(
     [switch]$PlayStartNow,
     [ValidateRange(0, 3600)]
     [int]$HarvestSeconds = 120,
+    [ValidateRange(0, 240)]
+    [int]$HarvestEvery = 0,
     [switch]$NoOpen
 )
 
@@ -167,7 +174,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {

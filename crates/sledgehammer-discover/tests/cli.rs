@@ -136,6 +136,55 @@ fn bind_writes_an_anchor_table_and_rust() {
 }
 
 #[test]
+fn merge_harvest_combines_files_of_one_build() {
+    let fx = call_graph_game();
+    let mapped = sledgehammer_scan::PeImage::from_mapped(
+        &fx.mapped,
+        sledgehammer_scan::testing::DEFAULT_IMAGE_BASE,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let full = sledgehammer_discover::live::harvest_image(&mapped, &"ab".repeat(32), "b");
+    let mut early = full.clone();
+    early.graph.calls.clear();
+    let a = dir.path().join("a.json");
+    let b = dir.path().join("b.json");
+    std::fs::write(&a, serde_json::to_vec(&early).unwrap()).unwrap();
+    std::fs::write(&b, serde_json::to_vec(&full).unwrap()).unwrap();
+    let out = dir.path().join("all.json");
+    let (code, text) = run(&[
+        "merge-harvest",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["call_edges"], full.graph.calls.len(), "{text}");
+    assert_eq!(
+        v["files"][1]["added"]["call_edges"],
+        full.graph.calls.len(),
+        "{text}"
+    );
+
+    // Another build is refused.
+    let other = sledgehammer_discover::live::harvest_image(&mapped, &"cd".repeat(32), "c");
+    let c = dir.path().join("c.json");
+    std::fs::write(&c, serde_json::to_vec(&other).unwrap()).unwrap();
+    let (code, text) = run(&[
+        "merge-harvest",
+        a.to_str().unwrap(),
+        c.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("harvested from"), "{text}");
+}
+
+#[test]
 fn bad_usage_exits_1() {
     assert_eq!(run(&["survey"]).0, 1);
     assert_eq!(run(&["nope"]).0, 1);
