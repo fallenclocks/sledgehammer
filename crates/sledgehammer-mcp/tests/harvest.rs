@@ -51,9 +51,13 @@ fn a_recordings_folder_loads_traces_and_merges_harvests() {
         .map(|b| format!("{b:02x}"))
         .collect();
     let mapped = PeImage::from_mapped(&fx.mapped, DEFAULT_IMAGE_BASE).unwrap();
-    let full = harvest_image(&mapped, &sha, "run 2");
+    let mut full = harvest_image(&mapped, &sha, "run 2");
+    let write = (fx.f[8], fx.global);
+    assert!(full.graph.globals.contains(&write));
+    full.graph.global_writes.push(write);
     let mut early = full.clone();
     early.graph.calls.clear();
+    early.graph.global_writes.clear();
 
     let dir = tempfile::tempdir().unwrap();
     let run1 = dir.path().join("20261211-180000-rdr2/record");
@@ -68,6 +72,13 @@ fn a_recordings_folder_loads_traces_and_merges_harvests() {
     std::fs::write(
         run2.join("harvest-b.json"),
         serde_json::to_vec(&full).unwrap(),
+    )
+    .unwrap();
+    let mut invalid = full.clone();
+    invalid.graph.globals.clear();
+    std::fs::write(
+        run2.join("harvest-invalid.json"),
+        serde_json::to_vec(&invalid).unwrap(),
     )
     .unwrap();
     std::fs::write(run1.join("a.shtrace"), trace_bytes(&sha, fx.f[8])).unwrap();
@@ -87,10 +98,12 @@ fn a_recordings_folder_loads_traces_and_merges_harvests() {
         found.traces[0].0
     );
     assert_eq!(found.harvest_files, 2);
-    assert_eq!(found.skipped.len(), 1, "{:?}", found.skipped);
-    assert!(found.skipped[0].contains("another build"));
+    assert_eq!(found.skipped.len(), 2, "{:?}", found.skipped);
+    assert!(found.skipped[0].contains("without a matching reference"));
+    assert!(found.skipped[1].contains("another build"));
     let h = found.harvest.unwrap();
     assert_eq!(h.graph, full.graph);
+    assert_eq!(h.graph.global_writes, vec![write]);
 
     // The binary takes the folder.
     let exe = dir.path().join("game.exe");
@@ -105,7 +118,7 @@ fn a_recordings_folder_loads_traces_and_merges_harvests() {
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("2 trace(s), 2 harvest file(s), 1 skipped"),
+        err.contains("2 trace(s), 2 harvest file(s), 2 skipped"),
         "{err}"
     );
 }

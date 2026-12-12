@@ -144,9 +144,13 @@ fn merge_harvest_combines_files_of_one_build() {
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let full = sledgehammer_discover::live::harvest_image(&mapped, &"ab".repeat(32), "b");
+    let mut full = sledgehammer_discover::live::harvest_image(&mapped, &"ab".repeat(32), "b");
+    let write = (fx.f[8], fx.global);
+    assert!(full.graph.globals.contains(&write));
+    full.graph.global_writes.push(write);
     let mut early = full.clone();
     early.graph.calls.clear();
+    early.graph.global_writes.clear();
     let a = dir.path().join("a.json");
     let b = dir.path().join("b.json");
     std::fs::write(&a, serde_json::to_vec(&early).unwrap()).unwrap();
@@ -163,16 +167,22 @@ fn merge_harvest_combines_files_of_one_build() {
     assert_eq!(code, 0, "{text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["call_edges"], full.graph.calls.len(), "{text}");
+    assert_eq!(v["global_writes"], 1, "{text}");
     assert_eq!(
         v["files"][1]["added"]["call_edges"],
         full.graph.calls.len(),
         "{text}"
     );
+    assert_eq!(v["files"][1]["added"]["global_writes"], 1, "{text}");
+    let merged: sledgehammer_discover::live::Harvest =
+        serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(merged.graph.global_writes, vec![write]);
 
     // Another build is refused.
     let other = sledgehammer_discover::live::harvest_image(&mapped, &"cd".repeat(32), "c");
     let c = dir.path().join("c.json");
     std::fs::write(&c, serde_json::to_vec(&other).unwrap()).unwrap();
+    let output_before = std::fs::read(&out).unwrap();
     let (code, text) = run(&[
         "merge-harvest",
         a.to_str().unwrap(),
@@ -182,6 +192,7 @@ fn merge_harvest_combines_files_of_one_build() {
     ]);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("harvested from"), "{text}");
+    assert_eq!(std::fs::read(&out).unwrap(), output_before);
 }
 
 #[test]

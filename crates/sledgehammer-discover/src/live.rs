@@ -15,7 +15,7 @@
 //! [`catalog::harvest`]: crate::catalog::harvest
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_scan::PeImage;
+use sledgehammer_scan::{is_valid_sha256, PeImage};
 
 use crate::callgraph::{CallGraph, GraphEdges};
 use crate::catalog::{harvest, Catalog};
@@ -46,7 +46,8 @@ impl Harvest {
         CallGraph::from_edges(&self.graph)
     }
 
-    /// Checks the format and that it belongs to the EXE with `exe_sha256`.
+    /// Checks the format, graph consistency and that it belongs to the EXE with
+    /// `exe_sha256`.
     ///
     /// # Errors
     ///
@@ -58,11 +59,26 @@ impl Harvest {
                 self.format
             ));
         }
+        if !is_valid_sha256(&self.exe_sha256.to_ascii_lowercase()) {
+            return Err("harvest has an invalid EXE SHA-256".into());
+        }
         if !self.exe_sha256.eq_ignore_ascii_case(exe_sha256) {
             return Err(format!(
                 "harvested from EXE {} but this is {exe_sha256}",
                 self.exe_sha256
             ));
+        }
+        if self.graph.global_writes.is_empty() {
+            return Ok(());
+        }
+        let globals: std::collections::BTreeSet<_> = self.graph.globals.iter().copied().collect();
+        if self
+            .graph
+            .global_writes
+            .iter()
+            .any(|write| !globals.contains(write))
+        {
+            return Err("harvest has a global write without a matching reference".into());
         }
         Ok(())
     }
@@ -94,6 +110,9 @@ pub struct MergeCounts {
     pub call_edges: usize,
     /// Global references not seen before.
     pub globals: usize,
+    /// Global writes not seen before.
+    #[serde(default)]
+    pub global_writes: usize,
 }
 
 impl MergeCounts {
@@ -105,6 +124,7 @@ impl MergeCounts {
             && self.registries == 0
             && self.call_edges == 0
             && self.globals == 0
+            && self.global_writes == 0
     }
 }
 
@@ -112,8 +132,15 @@ impl Harvest {
     /// Adds what a later harvest of the same image found: code decoded only once it is
     /// first used shows up in later passes. Nothing already found is dropped. `taken`
     /// and the image summary come from `later`.
-    pub fn merge(&mut self, later: Self) -> MergeCounts {
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported formats, invalid digests, writes without a corresponding
+    /// reference and mismatched EXE builds before changing the current harvest.
+    pub fn merge(&mut self, later: Self) -> Result<MergeCounts, String> {
         use std::collections::{BTreeMap, BTreeSet};
+        self.check(&self.exe_sha256)?;
+        later.check(&self.exe_sha256)?;
         let mut added = MergeCounts::default();
         self.taken = later.taken;
         self.catalog.image = later.catalog.image;
@@ -205,6 +232,7 @@ impl Harvest {
         };
         added.call_edges = union(&mut self.graph.calls, later.graph.calls);
         added.globals = union(&mut self.graph.globals, later.graph.globals);
-        added
+        added.global_writes = union(&mut self.graph.global_writes, later.graph.global_writes);
+        Ok(added)
     }
 }

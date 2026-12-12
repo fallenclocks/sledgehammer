@@ -162,20 +162,19 @@ pub fn scan_recordings(dir: &std::path::Path, exe_sha256: &str) -> Recordings {
                 Err(e) => out.skipped.push(format!("{l}: {e}")),
             }
         } else {
-            match serde_json::from_slice::<Harvest>(&bytes) {
-                Ok(h) => match h.check(exe_sha256) {
-                    Ok(()) => {
-                        out.harvest_files += 1;
-                        match &mut out.harvest {
-                            Some(m) => {
-                                m.merge(h);
-                            }
-                            None => out.harvest = Some(h),
-                        }
+            let result = serde_json::from_slice::<Harvest>(&bytes)
+                .map_err(|e| format!("not a harvest file: {e}"))
+                .and_then(|h| match &mut out.harvest {
+                    Some(m) => m.merge(h).map(|_| ()),
+                    None => {
+                        h.check(exe_sha256)?;
+                        out.harvest = Some(h);
+                        Ok(())
                     }
-                    Err(e) => out.skipped.push(format!("{l}: {e}")),
-                },
-                Err(e) => out.skipped.push(format!("{l}: not a harvest file: {e}")),
+                });
+            match result {
+                Ok(()) => out.harvest_files += 1,
+                Err(e) => out.skipped.push(format!("{l}: {e}")),
             }
         }
     }
