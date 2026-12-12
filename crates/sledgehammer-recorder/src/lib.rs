@@ -18,8 +18,13 @@
 //! A `Harvester` (Windows) runs the discovery harvest over a copy of the running game
 //! module, for EXEs whose code is protected on disk, and writes only what it derives.
 //!
-//! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`]) are
-//! platform-neutral and tested on any OS; the sampler and the player are Windows-only.
+//! A `LiveServer` (Windows) opens a named pipe the MCP server talks to while someone
+//! plays: [`memscan`] value scans ("which address holds the ammo?") and hardware
+//! watchpoints ("which function writes it?"), in [`protocol`] messages.
+//!
+//! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`], [`memscan`],
+//! [`protocol`]) are platform-neutral and tested on any OS; the sampler, the player, the
+//! harvester and the live link are Windows-only.
 
 #![deny(missing_docs)]
 
@@ -28,16 +33,24 @@ use std::io::{self, Write};
 
 use sledgehammer_trace::TraceWriter;
 
+pub mod memscan;
+pub mod protocol;
 pub mod script;
 
 #[cfg(windows)]
 mod harvest;
 #[cfg(windows)]
+mod live;
+#[cfg(windows)]
 mod player;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+mod watch;
+#[cfg(windows)]
 pub use harvest::{HarvestSummary, Harvester};
+#[cfg(windows)]
+pub use live::LiveServer;
 #[cfg(windows)]
 pub use player::{PlayOutcome, Player};
 #[cfg(windows)]

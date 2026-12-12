@@ -932,6 +932,7 @@ $CheckTitles = @{
     'record.file'         = 'The trace file was copied to the run folder'
     'record.script'       = 'The play script ran to the end (SKIP without one)'
     'record.harvest'      = 'The in-process harvest of the running game finished (counts only)'
+    'record.live'         = 'The live link for the MCP live_* tools (value scans, watchpoints) is open while recording'
     'record.harvest_file' = 'The harvest file (strings, names, call edges; no code) was copied to the run folder'
 }
 

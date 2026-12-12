@@ -142,6 +142,12 @@ names and strings: keep those files on this PC (local\ is a good place).
      --recordings loads every trace and harvest of that game build each time the
      server starts (new recordings included) and merges the harvests.
      then ask it to name functions with the sledgehammer tools.
+  Live tools: while a recording runs, the AI can also look inside the game. Keep the
+  AI chat open next to the game. It asks you to do something simple (fire once, take a
+  hit, buy something) and finds where the game keeps that value (live_scan), then which
+  functions change it (live_watch, live_hits). It can also set a value to check it
+  found the right one (live_write): single player only. The link is a local pipe that
+  exists only while the recording runs.
   4. tools\sledgehammer-discover.exe bind "<game EXE>" --names local\names.json --out local\bindings
        writes anchors.json and bindings.rs and prints counts (safe to paste)
 

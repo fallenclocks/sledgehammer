@@ -28,10 +28,20 @@
 //! with the self-test harness (`-Scenario record -PlayScript`), and the resulting trace
 //! comes back through `--trace`.
 //!
+//! While the developer plays with the recorder running, the `live_*` tools talk to the
+//! game over the recorder's live link (a local named pipe): `live_scan` finds where a
+//! value the player can change is kept, `live_write` confirms it, and `live_watch` with
+//! `live_hits` catches the functions that write it with hardware watchpoints. Those can
+//! be proposed as [`Evidence::LiveTraced`] too.
+//!
 //! Every answer is compact JSON meant for a model, not a person.
 //!
-//! The server reads files and runs no game code. Its answers hold the game's strings and
-//! names: run it on the developer's own machine, with a model the developer chose.
+//! The server reads files and runs no game code; the live tools ask the recorder inside
+//! the game, and `live_write` changes the running game's memory on request (single
+//! player, developer only). Its answers hold the game's strings and names: run it on the developer's own machine, with a model the developer chose.
+
+mod live;
+pub use live::{pipe_link, LiveLink};
 
 use std::path::PathBuf;
 
@@ -70,6 +80,8 @@ pub struct Session {
     harvest_source: Option<String>,
     /// Files skipped while loading, and why (shown in `overview`).
     notes: Vec<String>,
+    /// The live link to the running game.
+    live: live::Live,
 }
 
 /// What [`scan_recordings`] found in a folder of self-test runs.
@@ -205,6 +217,7 @@ impl Session {
             traces: Vec::new(),
             harvest_source: None,
             notes: Vec::new(),
+            live: live::Live::default(),
         })
     }
 
@@ -302,6 +315,12 @@ impl Session {
             "trace_around" => self.trace_around(&args),
             "trace_leads" => self.trace_leads(&args),
             "trace_timeline" => self.trace_timeline(&args),
+            "live_status" => self.live_status(),
+            "live_scan" => self.live_scan(&args),
+            "live_candidates" => self.live_candidates(&args),
+            "live_write" => self.live_write(&args),
+            "live_watch" => self.live_watch(&args),
+            "live_hits" => self.live_hits(),
             other => Err(format!("unknown tool '{other}'")),
         };
         match out {
@@ -451,15 +470,18 @@ impl Session {
             && self.graph.callees(rva).is_empty()
             && self.book.get(rva).is_none()
             && !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0))
+            && !self.live.seen.contains(&rva.0)
         {
             return Err(format!("{} is not a known function", hex(rva)));
         }
         let evidence = match args.get("evidence").and_then(Value::as_str) {
             None | Some("ai_proposed") => Evidence::AiProposed,
             Some("live_traced") => {
-                if !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0)) {
+                if !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0))
+                    && !self.live.seen.contains(&rva.0)
+                {
                     return Err(format!(
-                        "live_traced needs a loaded trace in which {} ran",
+                        "live_traced needs a loaded trace in which {} ran, or a live_hits result that caught it",
                         hex(rva)
                     ));
                 }
@@ -785,7 +807,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence.",
+        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features.",
     })
 }
 
@@ -848,6 +870,9 @@ fn tool_list(traces: bool) -> Value {
     });
     if let Some(a) = tools.as_array_mut() {
         a.push(check);
+    }
+    if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), live::tools()) {
+        a.extend(b);
     }
     if traces {
         let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });

@@ -47,6 +47,9 @@ pub const RECORD_SCRIPT: &str = "record.script";
 /// the case list: it can finish after the checks, or not at all if the player quits
 /// first; the harness judges the harvest file.
 pub const RECORD_HARVEST: &str = "record.harvest";
+/// Record scenario: the live link (the pipe the MCP `live_*` tools use) is open. Not in
+/// the case list, like [`RECORD_HARVEST`].
+pub const RECORD_LIVE: &str = "record.live";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";

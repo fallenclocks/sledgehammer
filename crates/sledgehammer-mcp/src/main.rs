@@ -1,5 +1,6 @@
 //! `sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>]
-//! [--harvest <harvest.json>] [--trace <file.shtrace>]...`: an MCP server on stdio.
+//! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>]`: an MCP
+//! server on stdio.
 //!
 //! `--recordings` (normally the self-test bundle's `local\selftest`) loads every trace
 //! and in-game harvest of this EXE build found under the folder at startup and merges
@@ -8,6 +9,9 @@
 //! `--harvest` loads a harvest taken inside the running game (the self-test `record`
 //! scenario writes one) in place of a harvest of the EXE file, for EXEs whose code is
 //! protected on disk.
+//!
+//! `--live-pipe` names the recorder's live-link pipe, if not the default
+//! `sledgehammer-live` (the `live_*` tools).
 //!
 //! Point an MCP client (Claude Code, Claude Desktop, any MCP host) at this command. The
 //! name book is loaded from and saved to `--names` after every accepted proposal.
@@ -20,7 +24,7 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]...";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,12 +33,14 @@ fn main() -> ExitCode {
     let mut traces = Vec::new();
     let mut harvest = None;
     let mut recordings: Option<PathBuf> = None;
+    let mut live_pipe: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--names" => names = it.next().map(PathBuf::from),
             "--harvest" => harvest = it.next().cloned(),
             "--recordings" => recordings = it.next().map(PathBuf::from),
+            "--live-pipe" => live_pipe = it.next().cloned(),
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -69,6 +75,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(name) = live_pipe {
+        session.set_live_link(sledgehammer_mcp::pipe_link(name));
+    }
     // Harvests: the one given, then every one under --recordings, merged.
     let mut merged: Option<sledgehammer_discover::live::Harvest> = None;
     if let Some(path) = &harvest {

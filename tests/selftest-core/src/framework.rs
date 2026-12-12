@@ -10,7 +10,7 @@ use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
-use sledgehammer_recorder::{Harvester, Player, Recorder, RecorderConfig};
+use sledgehammer_recorder::{Harvester, LiveServer, Player, Recorder, RecorderConfig};
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
 
@@ -65,6 +65,7 @@ pub(crate) struct TestCore {
     player: Option<Player>,
     /// Record scenario: the in-process harvest, when the plan asks for one.
     harvester: Option<Harvester>,
+    live: Option<LiveServer>,
 }
 
 impl TestCore {
@@ -86,6 +87,7 @@ impl TestCore {
             script: None,
             player: None,
             harvester: None,
+            live: None,
         }
     }
 
@@ -288,6 +290,17 @@ impl TestCore {
                     &format!("could not start: {e}"),
                 ),
             }
+        }
+        match LiveServer::start(sledgehammer_recorder::protocol::PIPE_NAME, exe.clone()) {
+            Ok(l) => {
+                self.live = Some(l);
+                let detail = format!(
+                    "\\\\.\\pipe\\{} open for the MCP live_* tools",
+                    sledgehammer_recorder::protocol::PIPE_NAME
+                );
+                self.case(RECORD_LIVE, Status::Pass, &detail);
+            }
+            Err(e) => self.case(RECORD_LIVE, Status::Fail, &format!("could not start: {e}")),
         }
         let mut cfg = RecorderConfig::new(out.clone(), exe);
         cfg.window_ms = self.plan.record_window_ms;

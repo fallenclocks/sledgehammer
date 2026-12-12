@@ -210,14 +210,14 @@ impl Drop for Recorder {
 }
 
 /// The game module: where it is mapped and its exception directory.
-struct Module {
-    base: u64,
-    size: u64,
+pub(crate) struct Module {
+    pub(crate) base: u64,
+    pub(crate) size: u64,
     image: PeImage<'static>,
 }
 
 impl Module {
-    fn current() -> io::Result<Self> {
+    pub(crate) fn current() -> io::Result<Self> {
         // SAFETY: A null name returns the EXE's own module handle, which stays mapped for
         // the life of the process.
         let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
@@ -240,7 +240,7 @@ impl Module {
         Ok(Self { base, size, image })
     }
 
-    fn function_of(&self, pc: u64) -> Option<u32> {
+    pub(crate) fn function_of(&self, pc: u64) -> Option<u32> {
         if pc < self.base || pc - self.base >= self.size {
             return None;
         }
@@ -251,7 +251,7 @@ impl Module {
 
 /// `CONTEXT` must be 16-byte aligned for `GetThreadContext`.
 #[repr(C, align(16))]
-struct AlignedContext(CONTEXT);
+pub(crate) struct AlignedContext(pub(crate) CONTEXT);
 
 struct Sampler<'a> {
     module: &'a Module,

@@ -1,0 +1,163 @@
+//! The live link's messages: one JSON request per line, one JSON reply per line, over
+//! the named pipe `\\.\pipe\sledgehammer-live` the recorder opens inside the game.
+//! `sledgehammer-mcp` is the client. Platform-neutral so both sides share it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::memscan::{Filter, ValueType};
+
+/// Default pipe name (without the `\\.\pipe\` prefix).
+pub const PIPE_NAME: &str = "sledgehammer-live";
+/// Hardware watchpoints a CPU has.
+pub const WATCH_SLOTS: usize = 4;
+/// Most frames kept per watchpoint hit.
+pub const HIT_FRAMES: usize = 8;
+
+/// What a watchpoint fires on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchKind {
+    /// Writes only.
+    #[default]
+    Write,
+    /// Reads and writes.
+    Access,
+}
+
+/// One address to watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchSpec {
+    /// Address in the game process, aligned to `len`.
+    pub addr: u64,
+    /// 1, 2, 4 or 8 bytes.
+    pub len: u8,
+    /// Writes or any access.
+    #[serde(default)]
+    pub kind: WatchKind,
+}
+
+impl WatchSpec {
+    /// Why the CPU cannot watch this, if it cannot.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        if !matches!(self.len, 1 | 2 | 4 | 8) {
+            return Some(format!("len {} must be 1, 2, 4 or 8", self.len));
+        }
+        if self.addr == 0 || self.addr % u64::from(self.len) != 0 {
+            return Some(format!(
+                "address {:#x} must be non-zero and aligned to {}",
+                self.addr, self.len
+            ));
+        }
+        None
+    }
+}
+
+/// The DR7 value that arms `slots` (index = debug register 0 to 3), local enables only.
+#[must_use]
+pub fn dr7(slots: &[Option<WatchSpec>]) -> u64 {
+    let mut v = 0u64;
+    for (i, s) in slots.iter().take(WATCH_SLOTS).enumerate() {
+        let Some(s) = s else { continue };
+        let rw: u64 = match s.kind {
+            WatchKind::Write => 0b01,
+            WatchKind::Access => 0b11,
+        };
+        let len: u64 = match s.len {
+            1 => 0b00,
+            2 => 0b01,
+            8 => 0b10,
+            _ => 0b11,
+        };
+        v |= 1 << (2 * i);
+        v |= (rw | (len << 2)) << (16 + 4 * i);
+    }
+    v
+}
+
+/// A request to the game.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "cmd")]
+pub enum Request {
+    /// The game's build, the scan and the watch in progress.
+    Status,
+    /// Starts a scan over the game's writable memory.
+    ScanFirst {
+        /// What the value is stored as.
+        ty: ValueType,
+        /// Exact, range or any.
+        filter: Filter,
+        /// How close floats must be to count as equal (default 0.01).
+        #[serde(default)]
+        tolerance: Option<f64>,
+    },
+    /// Narrows the scan.
+    ScanNext {
+        /// Any filter.
+        filter: Filter,
+    },
+    /// Lists candidates with what they hold now.
+    Candidates {
+        /// First one.
+        #[serde(default)]
+        offset: usize,
+        /// How many (at most 200).
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Writes a value, to confirm a candidate is what it seems (set ammo to 99, look).
+    Write {
+        /// Address.
+        addr: u64,
+        /// What it is stored as.
+        ty: ValueType,
+        /// The new value.
+        value: f64,
+    },
+    /// Arms hardware watchpoints on every game thread (replacing any) and clears hits.
+    Watch {
+        /// At most four.
+        specs: Vec<WatchSpec>,
+    },
+    /// What has touched the watched addresses so far.
+    Hits,
+    /// Disarms the watchpoints (the hits stay readable).
+    Unwatch,
+}
+
+/// One distinct place that touched a watched address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    /// Which watchpoint.
+    pub slot: usize,
+    /// How many times.
+    pub count: u64,
+    /// RVA of the instruction right after the access (the CPU reports a data
+    /// watchpoint once the instruction has run), then return addresses, innermost
+    /// first; game module only.
+    pub frames: Vec<u32>,
+    /// Function start of each frame, where the exception table knows it.
+    pub functions: Vec<Option<u32>>,
+    /// The watched value after the latest hit here, as raw little-endian bits.
+    pub last_bits: u64,
+    /// The value just before that hit (after the hit before it, from any place).
+    pub old_bits: u64,
+}
+
+/// Counters of a watch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchState {
+    /// What is armed (index = slot).
+    pub specs: Vec<Option<WatchSpec>>,
+    /// Hits per slot, including ones outside the game module.
+    pub totals: Vec<u64>,
+    /// Hits whose place did not fit in the table.
+    pub dropped: u64,
+    /// Threads the watchpoints are set on.
+    pub threads: u64,
+    /// Times a thread's debug registers had been cleared by something else and were set
+    /// again (the game or its protection may reset them).
+    pub rearmed: u64,
+    /// Slots disarmed because they were hit too often (a value written every frame).
+    pub over_budget: Vec<usize>,
+}
