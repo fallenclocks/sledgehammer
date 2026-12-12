@@ -9,7 +9,7 @@
 //!
 //! The name book holds game names and stays on the developer's machine.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::rva::Rva;
@@ -96,6 +96,58 @@ pub struct NameRecord {
     /// [`crate::bindings::FnSig`]), when known. Typed bindings use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// What the function does, when the name itself is only a placeholder (see
+    /// [`NameRecord::is_placeholder`]) and the meaning rests on weaker evidence than the
+    /// placeholder: `hash_1A2B..` from a registry, or `Ped::vf7` from a vtable, with an
+    /// AI's `Ped::TakeDamage`. The placeholder keeps its grade; the alias has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<Alias>,
+}
+
+/// A meaning for a placeholder name, with its own evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alias {
+    /// The meaningful name.
+    pub name: String,
+    /// What it rests on.
+    pub evidence: Evidence,
+    /// 0.0 to 1.0.
+    pub confidence: f32,
+    /// Short notes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl NameRecord {
+    /// `true` when the name says where the function is, not what it does: a registry
+    /// hash (`hash_…`) or a bare vtable slot (`Class::vfN`).
+    #[must_use]
+    pub fn is_placeholder(&self) -> bool {
+        is_placeholder_name(&self.name)
+    }
+
+    /// `true` when the function still needs a meaningful name: a placeholder with no
+    /// alias.
+    #[must_use]
+    pub fn needs_meaning(&self) -> bool {
+        self.is_placeholder() && self.alias.is_none()
+    }
+
+    /// The alias when there is one, else the name.
+    #[must_use]
+    pub fn display(&self) -> &str {
+        self.alias.as_ref().map_or(&self.name, |a| &a.name)
+    }
+}
+
+/// See [`NameRecord::is_placeholder`].
+#[must_use]
+pub fn is_placeholder_name(name: &str) -> bool {
+    if let Some(h) = name.strip_prefix("hash_") {
+        return !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    name.rsplit_once("::vf")
+        .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Every named function of one build.
@@ -126,6 +178,9 @@ pub enum Offer {
     Replaced,
     /// The existing name has better evidence and stays.
     Kept,
+    /// The existing name is a placeholder with better evidence: it stays, and the new
+    /// name became (or replaced) its alias.
+    Aliased,
 }
 
 impl NameBook {
@@ -142,8 +197,30 @@ impl NameBook {
                 if record.signature.is_none() {
                     record.signature.clone_from(&old.signature);
                 }
+                // A placeholder replacing a placeholder keeps the meaning found so far.
+                if record.alias.is_none() && record.is_placeholder() {
+                    record.alias.clone_from(&old.alias);
+                }
                 self.names.insert(record.rva.0, record);
                 Offer::Replaced
+            }
+            Some(old) if old.is_placeholder() && !record.is_placeholder() => {
+                let better = old.alias.as_ref().is_none_or(|a| {
+                    (record.evidence, record.confidence) > (a.evidence, a.confidence)
+                });
+                if !better {
+                    return Offer::Kept;
+                }
+                let alias = Alias {
+                    name: record.name,
+                    evidence: record.evidence,
+                    confidence: record.confidence,
+                    notes: record.notes,
+                };
+                if let Some(old) = self.names.get_mut(&record.rva.0) {
+                    old.alias = Some(alias);
+                }
+                Offer::Aliased
             }
             Some(_) => Offer::Kept,
         }
@@ -202,6 +279,7 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
                 confidence,
                 notes: vec![format!("registry #{index}")],
                 signature: None,
+                alias: None,
             });
         }
     }
@@ -235,9 +313,40 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
             confidence: 0.8,
             notes: Vec::new(),
             signature: None,
+            alias: None,
         });
     }
     book
+}
+
+/// Override families: `(root class, slot)` -> the functions at that slot of the root's
+/// primary vtable and of every class derived from it. The root is the farthest base
+/// whose primary vtable already has the slot, i.e. the class that introduced the
+/// virtual method. Single inheritance through primary vtables only.
+#[must_use]
+pub fn override_families(catalog: &Catalog) -> HashMap<(String, usize), BTreeSet<u32>> {
+    let slots_of: HashMap<&str, usize> = catalog
+        .classes
+        .iter()
+        .filter_map(|c| c.primary().map(|v| (c.decorated.as_str(), v.slots.len())))
+        .collect();
+    let mut out: HashMap<(String, usize), BTreeSet<u32>> = HashMap::new();
+    for class in &catalog.classes {
+        let Some(vt) = class.primary() else { continue };
+        for (slot, target) in vt.slots.iter().enumerate() {
+            // Bases are nearest first: the last one that has the slot introduced it.
+            let root = class
+                .bases
+                .iter()
+                .filter(|b| b.as_str() != class.decorated)
+                .rfind(|b| slots_of.get(b.as_str()).is_some_and(|n| *n > slot))
+                .map_or(class.decorated.as_str(), String::as_str);
+            out.entry((root.to_owned(), slot))
+                .or_default()
+                .insert(target.0);
+        }
+    }
+    out
 }
 
 /// A neighbouring function and its name, if it has one.
@@ -251,6 +360,9 @@ pub struct Neighbour {
     /// Its evidence grade, when named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// What it does, when its name is a placeholder with an alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 /// Everything known about one function: what the naming stage (and an AI model)
@@ -272,6 +384,9 @@ pub struct FunctionContext {
     pub callers: Vec<Neighbour>,
     /// Functions it calls.
     pub callees: Vec<Neighbour>,
+    /// Overrides of the same virtual method in related classes (and the method it
+    /// overrides): one name usually fits them all, with the class changed.
+    pub overrides: Vec<Neighbour>,
     /// Data addresses it touches, with the other functions that touch each one.
     pub globals: Vec<GlobalUse>,
 }
@@ -298,6 +413,9 @@ pub struct ContextIndex {
     strings: HashMap<u32, Vec<String>>,
     registry: HashMap<u32, Vec<String>>,
     slots: HashMap<u32, Vec<String>>,
+    /// Function -> the other functions in the same override family: the same vtable
+    /// slot of classes that share the base class that introduced the slot.
+    overrides: HashMap<u32, BTreeSet<u32>>,
 }
 
 /// Most neighbours listed per direction, so contexts stay small for hub functions.
@@ -339,7 +457,34 @@ impl ContextIndex {
                 }
             }
         }
+        for members in override_families(catalog).into_values() {
+            if members.len() < 2 || members.len() > 4 * MAX_NEIGHBOURS {
+                continue;
+            }
+            for &m in &members {
+                let others = idx.overrides.entry(m).or_default();
+                others.extend(members.iter().filter(|o| **o != m));
+            }
+        }
         idx
+    }
+
+    /// The class whose primary vtable holds `rva` (the first one, when several do).
+    #[must_use]
+    pub fn primary_class(&self, rva: Rva) -> Option<String> {
+        self.slots.get(&rva.0)?.iter().find_map(|label| {
+            let (class, _) = label.rsplit_once("::vf")?;
+            (!class.contains('@')).then(|| class.to_owned())
+        })
+    }
+
+    /// The other functions in `rva`'s override families (see [`override_families`]).
+    #[must_use]
+    pub fn overrides(&self, rva: Rva) -> Vec<Rva> {
+        self.overrides
+            .get(&rva.0)
+            .map(|s| s.iter().copied().map(Rva).collect())
+            .unwrap_or_default()
     }
 
     /// Builds the context of `rva`.
@@ -351,6 +496,7 @@ impl ContextIndex {
                 rva: r,
                 name: n.map(|n| n.name.clone()),
                 evidence: n.map(|n| n.evidence),
+                alias: n.and_then(|n| n.alias.as_ref().map(|a| a.name.clone())),
             }
         };
         let list = |rvas: Vec<Rva>| -> Vec<Neighbour> {
@@ -389,6 +535,7 @@ impl ContextIndex {
             vtable_slots: self.slots.get(&rva.0).cloned().unwrap_or_default(),
             callers: list(graph.callers(rva)),
             callees: list(graph.callees(rva)),
+            overrides: list(self.overrides(rva)),
             globals,
         }
     }
@@ -398,14 +545,23 @@ impl ContextIndex {
     #[must_use]
     pub fn richness(&self, rva: Rva, graph: &CallGraph, book: &NameBook) -> usize {
         let named = |v: Vec<Rva>| v.into_iter().filter(|r| book.get(*r).is_some()).count();
+        // An override whose method has a real name (not just Class::vfN) nearly names
+        // this one.
+        let meaningful = self
+            .overrides(rva)
+            .into_iter()
+            .filter(|r| book.get(*r).is_some_and(|n| !n.needs_meaning()))
+            .count();
         3 * self.strings.get(&rva.0).map_or(0, Vec::len)
             + 2 * named(graph.callers(rva))
             + named(graph.callees(rva))
             + self.slots.get(&rva.0).map_or(0, |_| 1)
+            + 4 * meaningful
     }
 }
 
-/// Unnamed functions in the call graph, richest context first.
+/// Functions in the call graph that still need a meaningful name (none, or a placeholder
+/// without an alias), richest context first.
 #[must_use]
 pub fn unnamed_by_richness(
     index: &ContextIndex,
@@ -415,7 +571,7 @@ pub fn unnamed_by_richness(
     let mut v: Vec<(Rva, usize)> = graph
         .functions()
         .into_iter()
-        .filter(|f| book.get(*f).is_none())
+        .filter(|f| book.get(*f).is_none_or(NameRecord::needs_meaning))
         .map(|f| (f, index.richness(f, graph, book)))
         .filter(|(_, score)| *score > 0)
         .collect();

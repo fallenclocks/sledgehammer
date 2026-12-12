@@ -62,6 +62,7 @@ fn confirmed_names_become_anchors_that_resolve() {
         confidence: 0.7,
         notes: vec!["logs spawn failed".into()],
         signature: Some("fn(cstr) -> ptr".into()),
+        alias: None,
     });
 
     let b = bind(&img, SHA, &cat, &book, &BindOptions::default());

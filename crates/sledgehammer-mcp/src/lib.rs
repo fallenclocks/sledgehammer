@@ -358,7 +358,7 @@ impl Session {
                     "duration_ms": t.duration_ms(),
                     "episodes": e.len(),
                     "functions_seen": seen.len(),
-                    "unnamed_seen": seen.iter().filter(|r| self.book.get(Rva(**r)).is_none()).count(),
+                    "unnamed_seen": seen.iter().filter(|r| self.needs_name(Rva(**r))).count(),
                     "truncated": t.truncated,
                 })
             }).collect::<Vec<_>>(),
@@ -498,25 +498,59 @@ impl Session {
         if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
             notes.push(r.chars().take(500).collect());
         }
+        let method = name.rsplit("::").next().unwrap_or(&name).to_owned();
         let outcome = self.book.offer(NameRecord {
             rva,
-            name,
+            name: name.clone(),
             evidence,
             #[allow(clippy::cast_possible_truncation)]
             confidence: confidence as f32,
             notes,
             signature: None,
+            alias: None,
         });
         // The types describe the function, whichever name it keeps.
         if signature.is_some() {
             self.book.set_signature(rva, signature);
         }
+        // Overrides of the same virtual method: the same name with their own class, as
+        // an AI proposal with less confidence. Better names stay.
+        let mut overrides = Vec::new();
+        if args.get("apply_to_overrides").and_then(Value::as_bool) == Some(true) {
+            for o in self.index.overrides(rva) {
+                let class = self.index.primary_class(o).unwrap_or_else(|| "?".into());
+                let proposed = format!("{class}::{method}");
+                let out = self.book.offer(NameRecord {
+                    rva: o,
+                    name: proposed.clone(),
+                    evidence: Evidence::AiProposed,
+                    #[allow(clippy::cast_possible_truncation)]
+                    confidence: (confidence * 0.8) as f32,
+                    notes: vec![format!("override family of {} ({name})", hex(rva))],
+                    signature: None,
+                    alias: None,
+                });
+                overrides.push(json!({ "rva": hex(o), "name": proposed, "outcome": out }));
+            }
+        }
         self.save()?;
-        let current = self
-            .book
-            .get(rva)
-            .map(|n| json!({ "name": n.name, "evidence": evidence_name(n.evidence) }));
-        Ok(json!({ "outcome": outcome, "current": current }))
+        let current = self.book.get(rva).map(|n| {
+            json!({
+                "name": n.name,
+                "evidence": evidence_name(n.evidence),
+                "alias": n.alias.as_ref().map(|a| json!({ "name": a.name, "evidence": evidence_name(a.evidence) })),
+            })
+        });
+        let mut out = json!({ "outcome": outcome, "current": current });
+        if !overrides.is_empty() {
+            out["overrides"] = json!(overrides);
+        } else if !self.index.overrides(rva).is_empty() {
+            out["hint"] = json!(format!(
+                "{} other override(s) of this virtual method; propose again with apply_to_overrides: true to name them too",
+                self.index.overrides(rva).len()
+            ));
+        }
+        Ok(out)
     }
 
     fn set_signature(&mut self, args: &Value) -> Result<Value, String> {
@@ -549,11 +583,21 @@ impl Session {
 
     fn named(&self, rva: u32) -> Value {
         let n = self.book.get(Rva(rva));
-        json!({
+        let mut v = json!({
             "rva": hex(Rva(rva)),
             "name": n.map(|n| &n.name),
             "evidence": n.map(|n| evidence_name(n.evidence)),
-        })
+        });
+        if let Some(a) = n.and_then(|n| n.alias.as_ref()) {
+            v["alias"] = json!(a.name);
+        }
+        v
+    }
+
+    /// `true` when `rva` has no name, or only a placeholder (`hash_…`, `Class::vfN`)
+    /// with no alias yet.
+    fn needs_name(&self, rva: Rva) -> bool {
+        self.book.get(rva).is_none_or(NameRecord::needs_meaning)
     }
 
     fn rates(&self, list: &[sledgehammer_trace::Contrast]) -> Vec<Value> {
@@ -647,7 +691,7 @@ impl Session {
         let unnamed =
             |list: Vec<sledgehammer_trace::Contrast>| -> Vec<sledgehammer_trace::Contrast> {
                 list.into_iter()
-                    .filter(|c| self.book.get(Rva(c.rva)).is_none())
+                    .filter(|c| self.needs_name(Rva(c.rva)))
                     .take(per)
                     .collect()
             };
@@ -843,7 +887,7 @@ fn tool_list(traces: bool) -> Value {
         },
         {
             "name": "propose_name",
-            "description": "Record a name for a function as an AI proposal. Kept only if the function has no name with better evidence. Saved immediately.",
+            "description": "Record a name for a function as an AI proposal. Kept only if the function has no name with better evidence; a placeholder name (hash_… from a registry, Class::vfN from a vtable) keeps its grade and takes the proposal as its alias (what it does). Saved immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -851,6 +895,7 @@ fn tool_list(traces: bool) -> Value {
                     "name": { "type": "string", "description": "Like Ped::SetHealth or SpawnVehicle" },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
                     "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" },
+                    "apply_to_overrides": { "type": "boolean", "description": "Also name the other overrides of this virtual method (function_context lists them) as <TheirClass>::<method>, with less confidence" },
                     "evidence": { "type": "string", "enum": ["ai_proposed", "live_traced"], "description": "live_traced only when a trace query showed it runs when, and only when, the named action happens" },
                     "signature": sig
                 },
