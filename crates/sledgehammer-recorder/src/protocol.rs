@@ -142,6 +142,67 @@ pub struct Hit {
     pub last_bits: u64,
     /// The value just before that hit (after the hit before it, from any place).
     pub old_bits: u64,
+    /// The accessing instruction and what it says about the data, when it could be
+    /// decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+}
+
+/// How the accessing instruction addressed the watched value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessForm {
+    /// `[reg + offset]`: a field of an object (a class when `class` is set).
+    Field,
+    /// `[base + index * scale + offset]`: an element of an array (often one of several
+    /// parallel arrays, one per property, indexed by entity).
+    Array,
+    /// `[rip + d]`: a global in the game module.
+    Global,
+    /// Anything else (string instructions, absolute addresses).
+    Other,
+}
+
+/// The instruction that touched a watched value, decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    /// RVA of the instruction.
+    pub insn_rva: u32,
+    /// The instruction in Intel syntax.
+    pub text: String,
+    /// The addressing form.
+    pub form: AccessForm,
+    /// Base register and its value at the first hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<(String, u64)>,
+    /// Index register and its value at the first hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<(String, u64)>,
+    /// Index scale (1 when there is no index).
+    pub scale: u32,
+    /// Displacement: the field offset for [`AccessForm::Field`].
+    pub offset: i64,
+    /// For [`AccessForm::Global`]: the global's RVA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_rva: Option<u32>,
+    /// For [`AccessForm::Field`]: the object's class (decorated RTTI name), when its
+    /// first pointer is a vtable of the game module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// That vtable's RVA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vtable_rva: Option<u32>,
+}
+
+/// Classifies a memory operand. `base` is `None` for RIP-relative or absolute forms.
+#[must_use]
+pub fn access_form(rip_relative: bool, has_base: bool, has_index: bool) -> AccessForm {
+    match (rip_relative, has_base, has_index) {
+        (true, _, _) => AccessForm::Global,
+        (false, true, false) => AccessForm::Field,
+        (false, _, true) => AccessForm::Array,
+        _ => AccessForm::Other,
+    }
 }
 
 /// Counters of a watch.

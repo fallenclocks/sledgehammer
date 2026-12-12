@@ -113,6 +113,14 @@ fn scan_then_watch_names_the_writer() {
     // the function the exception table names, which starts at or near it.
     assert!(start <= at && at < start + 0x400, "{h}");
     assert!(start == f || f.abs_diff(start) < 0x10_0000, "{f:#x} {h}");
+    // The writing instruction, decoded: a field write through a register holding the
+    // box's address.
+    let access = &hit["access"];
+    assert_eq!(access["form"], "field", "{h}");
+    assert_eq!(access["base"][1], addr, "{h}");
+    assert_eq!(access["offset"], 0, "{h}");
+    assert!(access["text"].as_str().unwrap().starts_with("mov"), "{h}");
+    assert!(access["insn_rva"].as_u64().unwrap() < at, "{h}");
 
     ask(&json!({ "cmd": "unwatch" }));
     let bad = {

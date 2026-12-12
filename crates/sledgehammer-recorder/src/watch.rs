@@ -30,7 +30,12 @@ use windows_sys::Win32::System::Threading::{
     THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
 };
 
-use crate::protocol::{dr7, Hit, WatchSpec, WatchState, HIT_FRAMES, WATCH_SLOTS};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, OpKind, Register};
+
+use crate::live::guarded_read;
+use crate::protocol::{
+    access_form, dr7, Access, AccessForm, Hit, WatchSpec, WatchState, HIT_FRAMES, WATCH_SLOTS,
+};
 use crate::sampler::{AlignedContext, Module};
 
 /// Distinct places remembered.
@@ -49,6 +54,8 @@ struct Entry {
     nframes: AtomicU32,
     last: AtomicU64,
     old: AtomicU64,
+    /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 at the first hit.
+    regs: [AtomicU64; 16],
 }
 
 impl Entry {
@@ -61,6 +68,7 @@ impl Entry {
             nframes: AtomicU32::new(0),
             last: AtomicU64::new(0),
             old: AtomicU64::new(0),
+            regs: [const { AtomicU64::new(0) }; 16],
         }
     }
 }
@@ -198,6 +206,13 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
                 .is_ok()
         {
             e.slot.store(slot as u32, Ordering::Relaxed);
+            let regs = [
+                ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8,
+                ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
+            ];
+            for (dst, src) in e.regs.iter().zip(regs) {
+                dst.store(src, Ordering::Relaxed);
+            }
             for (dst, src) in e.frames.iter().zip(&frames[..n]) {
                 dst.store(*src, Ordering::Relaxed);
             }
@@ -366,7 +381,7 @@ impl Watcher {
                 .iter()
                 .map(|f| f.load(Ordering::Relaxed))
                 .collect();
-            let functions = frames
+            let functions: Vec<Option<u32>> = frames
                 .iter()
                 .enumerate()
                 .map(|(i, &rva)| {
@@ -374,7 +389,14 @@ impl Watcher {
                     self.module.function_of(if i == 0 { pc } else { pc - 1 })
                 })
                 .collect();
+            let regs: [u64; 16] = std::array::from_fn(|i| e.regs[i].load(Ordering::Relaxed));
+            let access = functions
+                .first()
+                .copied()
+                .flatten()
+                .and_then(|f: u32| describe_access(&self.module, f, frames[0], &regs));
             out.push(Hit {
+                access,
                 slot: e.slot.load(Ordering::Relaxed) as usize,
                 count: e.count.load(Ordering::Relaxed),
                 frames,
@@ -512,4 +534,121 @@ fn apply(want: Registers, armed: &mut HashSet<u32>) -> (u64, u64) {
     }
     armed.retain(|t| tids.contains(t));
     (seen, rearmed)
+}
+
+/// Longest function prefix decoded to find the accessing instruction.
+const MAX_DECODE: u32 = 64 * 1024;
+
+/// Finds the instruction that ends at `after` (the CPU reports a data watchpoint once
+/// the instruction has run, so the address is the next one) by decoding forward from
+/// the function start (decoding backward is ambiguous on x86), and reads its memory
+/// operand: field, array element or global, with the object's class when its first
+/// pointer is one of the module's vtables.
+fn describe_access(module: &Module, function: u32, after: u32, regs: &[u64; 16]) -> Option<Access> {
+    if after <= function || after - function > MAX_DECODE {
+        return None;
+    }
+    let bytes = module.bytes(function, (after - function) as usize)?;
+    let mut d = Decoder::with_ip(64, bytes, u64::from(function), DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut found = None;
+    while d.can_decode() {
+        d.decode_out(&mut insn);
+        if insn.next_ip() == u64::from(after) {
+            found = Some(insn);
+        }
+    }
+    let insn = found?;
+    if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
+        return None;
+    }
+    let mut text = String::new();
+    IntelFormatter::new().format(&insn, &mut text);
+    let reg = |r: Register| -> Option<(String, u64)> {
+        let full = r.full_register();
+        let i = match full {
+            Register::RAX => 0,
+            Register::RCX => 1,
+            Register::RDX => 2,
+            Register::RBX => 3,
+            Register::RSP => 4,
+            Register::RBP => 5,
+            Register::RSI => 6,
+            Register::RDI => 7,
+            Register::R8 => 8,
+            Register::R9 => 9,
+            Register::R10 => 10,
+            Register::R11 => 11,
+            Register::R12 => 12,
+            Register::R13 => 13,
+            Register::R14 => 14,
+            Register::R15 => 15,
+            _ => return None,
+        };
+        Some((format!("{full:?}").to_ascii_lowercase(), regs[i]))
+    };
+    let rip_rel = insn.is_ip_rel_memory_operand();
+    let base = (!rip_rel && insn.memory_base() != Register::None)
+        .then(|| reg(insn.memory_base()))
+        .flatten();
+    let index = (insn.memory_index() != Register::None)
+        .then(|| reg(insn.memory_index()))
+        .flatten();
+    let form = access_form(rip_rel, base.is_some(), index.is_some());
+    #[allow(clippy::cast_possible_wrap)]
+    let offset = if rip_rel {
+        0
+    } else {
+        insn.memory_displacement64() as i64
+    };
+    let global_rva = rip_rel
+        .then(|| u32::try_from(insn.ip_rel_memory_address()).ok())
+        .flatten();
+    let (class, vtable_rva) = match (&form, &base) {
+        (AccessForm::Field, Some((_, obj))) => class_of(module, *obj),
+        _ => (None, None),
+    };
+    Some(Access {
+        insn_rva: insn.ip() as u32,
+        text,
+        form,
+        base,
+        index,
+        scale: insn.memory_index_scale(),
+        offset,
+        global_rva,
+        class,
+        vtable_rva,
+    })
+}
+
+/// The decorated RTTI name of the object at `obj`, when its first pointer is a vtable of
+/// the game module: vtable[-1] points at the complete object locator, whose type
+/// descriptor holds the name 16 bytes in.
+fn class_of(module: &Module, obj: u64) -> (Option<String>, Option<u32>) {
+    let inside = |a: u64| a >= module.base && a - module.base < module.size;
+    let mut q = [0u8; 8];
+    if !guarded_read(obj, &mut q) {
+        return (None, None);
+    }
+    let vptr = u64::from_le_bytes(q);
+    if !inside(vptr) || !guarded_read(vptr - 8, &mut q) {
+        return (None, None);
+    }
+    let vtable_rva = u32::try_from(vptr - module.base).ok();
+    let col = u64::from_le_bytes(q);
+    let mut td = [0u8; 4];
+    if !inside(col) || !guarded_read(col + 12, &mut td) {
+        return (None, vtable_rva);
+    }
+    let td = module.base + u64::from(u32::from_le_bytes(td));
+    let mut name = [0u8; 128];
+    if !inside(td) || !guarded_read(td + 16, &mut name) {
+        return (None, vtable_rva);
+    }
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    let text = std::str::from_utf8(&name[..end])
+        .ok()
+        .filter(|t| t.starts_with(".?A"));
+    (text.map(str::to_owned), vtable_rva)
 }

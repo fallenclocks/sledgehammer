@@ -488,6 +488,7 @@ dependencies = [
 name = "sledgehammer-recorder"
 version = "0.0.0"
 dependencies = [
+ "iced-x86",
  "serde",
  "serde_json",
  "sha2",
