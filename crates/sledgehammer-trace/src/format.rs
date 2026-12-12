@@ -6,7 +6,9 @@
 //! records, each a tag byte then fields (all integers are LEB128 varints; dt is the
 //! zigzag-coded signed difference in milliseconds from the previous record's time, so
 //! a window written when it closes may carry its start time):
-//!   0x01 window:     dt, samples, n, then n x (rva delta from the previous rva, count)
+//!   0x01 window:     dt, samples, n, then n x (rva delta from the previous rva, count);
+//!                    from version 2 also m, then m x (rva delta, count) for the leaf
+//!                    counts (the innermost game function of each sample only)
 //!   0x02 input:      dt, key, down (0 or 1)
 //!   0x03 event:      dt, str kind, str detail
 //!   0x04 screenshot: dt, str file name (stored next to the trace)
@@ -14,7 +16,10 @@
 //! ```
 //!
 //! A window holds the functions seen during `window_ms` of play and how often each was
-//! seen (sample counts: proportional to time spent there). RVAs are sorted and
+//! seen (sample counts: proportional to time spent there). Stack counts credit every
+//! function on a sampled stack, so callers high up (the main loop, the task scheduler)
+//! show in nearly every window; leaf counts credit only the function that was running,
+//! which singles out the code doing the work. RVAs are sorted and
 //! delta-coded, so a window of a few hundred functions is a few hundred bytes. A trace
 //! cut short by a crash reads up to its last whole record.
 
@@ -25,7 +30,7 @@ use serde::{Deserialize, Serialize};
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"SHTRACE1";
 /// Format version written by [`TraceWriter`].
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 const TAG_WINDOW: u8 = 0x01;
 const TAG_INPUT: u8 = 0x02;
@@ -56,8 +61,12 @@ pub struct Window {
     pub t: u64,
     /// Samples taken in the window (0 when the source counts calls, not samples).
     pub samples: u32,
-    /// Functions seen and how often, by RVA, sorted.
+    /// Functions seen anywhere on a sampled stack and how often, by RVA, sorted.
     pub hits: Vec<(u32, u32)>,
+    /// Functions that were the innermost game function of a sample and how often, by
+    /// RVA, sorted. Empty in version 1 traces.
+    #[serde(default)]
+    pub leaf: Vec<(u32, u32)>,
 }
 
 /// A key or button changing state.
@@ -124,11 +133,13 @@ impl Trace {
         let mut r = Reader {
             b: bytes,
             at: MAGIC.len(),
+            version: 0,
         };
         let version = r.varint().ok_or(TraceError::Header)?;
         if version > VERSION {
             return Err(TraceError::Version(version));
         }
+        r.version = version;
         let window_ms = r
             .varint()
             .and_then(|v| u32::try_from(v).ok())
@@ -171,6 +182,7 @@ impl Trace {
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    version: u64,
 }
 
 impl Reader<'_> {
@@ -206,6 +218,20 @@ impl Reader<'_> {
         String::from_utf8(s.to_vec()).ok()
     }
 
+    fn pairs(&mut self) -> Option<Vec<(u32, u32)>> {
+        let n = usize::try_from(self.varint()?).ok()?;
+        if n > self.b.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut rva = 0u32;
+        for _ in 0..n {
+            rva = rva.checked_add(self.u32()?)?;
+            out.push((rva, self.u32()?));
+        }
+        Some(out)
+    }
+
     fn record(&mut self, trace: &mut Trace, t: &mut u64) -> Option<()> {
         let tag = self.byte()?;
         let z = self.varint()?;
@@ -215,20 +241,17 @@ impl Reader<'_> {
         match tag {
             TAG_WINDOW => {
                 let samples = self.u32()?;
-                let n = usize::try_from(self.varint()?).ok()?;
-                if n > self.b.len() {
-                    return None;
-                }
-                let mut hits = Vec::with_capacity(n);
-                let mut rva = 0u32;
-                for _ in 0..n {
-                    rva = rva.checked_add(self.u32()?)?;
-                    hits.push((rva, self.u32()?));
-                }
+                let hits = self.pairs()?;
+                let leaf = if self.version >= 2 {
+                    self.pairs()?
+                } else {
+                    Vec::new()
+                };
                 trace.windows.push(Window {
                     t: at,
                     samples,
                     hits,
+                    leaf,
                 });
             }
             TAG_INPUT => {
@@ -298,21 +321,29 @@ impl<W: Write> TraceWriter<W> {
         self.out.write_all(&self.buf)
     }
 
-    /// Writes one window. `hits` need not be sorted.
+    /// Writes one window with no leaf counts. `hits` need not be sorted.
     ///
     /// # Errors
     /// The writer failed.
     pub fn window(&mut self, t: u64, samples: u32, hits: &mut [(u32, u32)]) -> io::Result<()> {
-        hits.sort_unstable_by_key(|h| h.0);
+        self.window_with_leaf(t, samples, hits, &mut [])
+    }
+
+    /// Writes one window: stack counts and leaf counts. Neither need be sorted.
+    ///
+    /// # Errors
+    /// The writer failed.
+    pub fn window_with_leaf(
+        &mut self,
+        t: u64,
+        samples: u32,
+        hits: &mut [(u32, u32)],
+        leaf: &mut [(u32, u32)],
+    ) -> io::Result<()> {
         self.begin(TAG_WINDOW, t);
         put_varint(&mut self.buf, u64::from(samples));
-        put_varint(&mut self.buf, hits.len() as u64);
-        let mut prev = 0u32;
-        for &(rva, count) in hits.iter() {
-            put_varint(&mut self.buf, u64::from(rva - prev));
-            put_varint(&mut self.buf, u64::from(count));
-            prev = rva;
-        }
+        put_pairs(&mut self.buf, hits);
+        put_pairs(&mut self.buf, leaf);
         self.end()
     }
 
@@ -363,6 +394,17 @@ impl<W: Write> TraceWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         self.out.flush()?;
         Ok(self.out)
+    }
+}
+
+fn put_pairs(buf: &mut Vec<u8>, pairs: &mut [(u32, u32)]) {
+    pairs.sort_unstable_by_key(|h| h.0);
+    put_varint(buf, pairs.len() as u64);
+    let mut prev = 0u32;
+    for &(rva, count) in pairs.iter() {
+        put_varint(buf, u64::from(rva - prev));
+        put_varint(buf, u64::from(count));
+        prev = rva;
     }
 }
 

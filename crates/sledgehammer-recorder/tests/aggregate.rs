@@ -22,6 +22,8 @@ fn windows_count_each_function_once_per_sample() {
     assert_eq!(t.windows[0].t, 0);
     assert_eq!(t.windows[0].samples, 2);
     assert_eq!(t.windows[0].hits, vec![(0x10, 1), (0x20, 2)]);
+    // Leaf counts: only the innermost function of each sample.
+    assert_eq!(t.windows[0].leaf, vec![(0x10, 1), (0x20, 1)]);
     assert_eq!(t.windows[1].t, 100);
     assert_eq!(t.windows[2].t, 400);
     assert_eq!(t.windows[2].hits, vec![(0x40, 1)]);

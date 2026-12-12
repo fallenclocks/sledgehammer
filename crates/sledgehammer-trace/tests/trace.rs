@@ -1,7 +1,9 @@
 //! A synthetic play session: write it, read it back, cut it and query it.
 
 use sledgehammer_trace::query::{functions_seen, key_code, key_name, was_seen};
-use sledgehammer_trace::{around, contrast, episodes, timeline, Trace, TraceWriter, Trigger};
+use sledgehammer_trace::{
+    around, contrast, contrast_by, episodes, has_leaf, timeline, Count, Trace, TraceWriter, Trigger,
+};
 
 const MAIN: u32 = 0x1000;
 const WALK: u32 = 0x2000;
@@ -142,4 +144,45 @@ fn key_names_round_trip() {
         assert_eq!(key_code(&key_name(k)), Some(k), "{}", key_name(k));
     }
     assert_eq!(key_code("space"), Some(0x20));
+}
+
+#[test]
+fn version_1_traces_read_with_no_leaf_counts() {
+    // magic, version 1, window_ms 100, empty sha, one window: dt 0, 1 sample, 1 hit.
+    let mut bytes = b"SHTRACE1".to_vec();
+    bytes.extend([1, 100, 0, 0x01, 0, 1, 1, 5, 1]);
+    let t = Trace::read(&bytes).unwrap();
+    assert!(!t.truncated);
+    assert_eq!(t.windows[0].hits, vec![(5, 1)]);
+    assert!(t.windows[0].leaf.is_empty());
+    assert!(!has_leaf(&t));
+}
+
+/// A worker function on the stack in every window (it calls everything), which does its
+/// own work only while W is held: stack counts cannot tell, leaf counts can.
+#[test]
+fn leaf_counts_separate_what_stack_counts_cannot() {
+    let mut w = TraceWriter::new(Vec::new(), 100, SHA).unwrap();
+    for i in 0..200u64 {
+        let t = i * 100;
+        let walking = i >= 100;
+        let mut hits = vec![(MAIN, 10), (WALK, 10)];
+        let mut leaf = if walking {
+            vec![(WALK, 6), (MAIN, 4)]
+        } else {
+            vec![(MAIN, 10)]
+        };
+        w.window_with_leaf(t, 10, &mut hits, &mut leaf).unwrap();
+    }
+    let t = Trace::read(&w.finish().unwrap()).unwrap();
+    assert!(has_leaf(&t));
+    let (a, b) = (
+        std::slice::from_ref(&(100..200)),
+        std::slice::from_ref(&(0..100)),
+    );
+    assert!(contrast(&t, a, b, 0.5, 10).is_empty());
+    let leaf = contrast_by(&t, a, b, 0.25, 10, Count::Leaf);
+    assert_eq!(leaf.len(), 1);
+    assert_eq!(leaf[0].rva, WALK);
+    assert!((leaf[0].a - 1.0).abs() < 1e-6 && leaf[0].b.abs() < 1e-6);
 }

@@ -46,7 +46,9 @@ use sledgehammer_discover::naming::{
 };
 use sledgehammer_scan::{PeImage, Rva};
 use sledgehammer_trace::query::{key_code, key_name, was_seen};
-use sledgehammer_trace::{around, contrast, episodes, timeline, Episode, Trace, Trigger};
+use sledgehammer_trace::{
+    around_by, contrast_by, episodes, has_leaf, timeline, Count, Episode, Trace, Trigger,
+};
 
 /// MCP protocol version this server implements when the client asks for none it knows.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -584,10 +586,18 @@ impl Session {
                 .collect::<Vec<_>>()
         };
         #[allow(clippy::cast_possible_truncation)]
-        let min = args.get("min_rate").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+        let count = count_arg(args, trace)?;
+        let default_min = match count {
+            Count::Stack => 0.5,
+            Count::Leaf => 0.25,
+        };
+        let min = args
+            .get("min_rate")
+            .and_then(Value::as_f64)
+            .unwrap_or(default_min) as f32;
         let (limit, _) = page(args);
-        let list = contrast(trace, &ranges(&a), &ranges(&b), min, limit);
-        Ok(json!({ "a": a, "b": b, "functions": self.rates(&list) }))
+        let list = contrast_by(trace, &ranges(&a), &ranges(&b), min, limit, count);
+        Ok(json!({ "a": a, "b": b, "count": count_word(count), "functions": self.rates(&list) }))
     }
 
     /// Where to start in a trace: for each set of keys held long enough, the unnamed
@@ -595,6 +605,13 @@ impl Session {
     /// keys; for each key tapped a few times, the unnamed functions that start after it.
     fn trace_leads(&self, args: &Value) -> Result<Value, String> {
         let (_, trace, eps) = self.trace(args)?;
+        let count = count_arg(args, trace)?;
+        // Leaf rates are lower across the board: a function is the innermost one in
+        // fewer windows than it is anywhere on the stack.
+        let min_held = match count {
+            Count::Stack => 0.5,
+            Count::Leaf => 0.25,
+        };
         let per = args
             .get("per_group")
             .and_then(Value::as_u64)
@@ -641,7 +658,7 @@ impl Session {
             if base.is_empty() {
                 continue;
             }
-            let list = unnamed(contrast(trace, ranges, &base, 0.5, 400));
+            let list = unnamed(contrast_by(trace, ranges, &base, min_held, 400, count));
             if !list.is_empty() {
                 held.push((
                     windows,
@@ -665,7 +682,7 @@ impl Session {
         tapped.sort_by_key(|(k, n)| (std::cmp::Reverse(*n), *k));
         let mut taps = Vec::new();
         for (key, n) in tapped.into_iter().take(15) {
-            let r = around(trace, &Trigger::Key(key), 1000, 500, 400);
+            let r = around_by(trace, &Trigger::Key(key), 1000, 500, 400, count);
             let list = unnamed(r.functions);
             if !list.is_empty() {
                 taps.push(
@@ -674,9 +691,10 @@ impl Session {
             }
         }
         Ok(json!({
+            "count": count_word(count),
             "held": held.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
             "taps": taps,
-            "legend": "held: a = share of windows with these keys held in which it ran, b = share during play with none of them. taps: a = share of the 500 ms after a press, b = the 1000 ms before. Leads only: free play mixes actions, so confirm a lead with a play script that repeats one action before naming it live_traced",
+            "legend": "count leaf = rates of being the function actually running (sharper), stack = anywhere on the stack (includes callers). held: a = share of windows with these keys held in which it ran, b = share during play with none of them. taps: a = share of the 500 ms after a press, b = the 1000 ms before. Leads only: free play mixes actions, so confirm a lead with a play script that repeats one action before naming it live_traced",
         }))
     }
 
@@ -696,8 +714,10 @@ impl Session {
             .unwrap_or(1000);
         let after = args.get("after_ms").and_then(Value::as_u64).unwrap_or(500);
         let (limit, _) = page(args);
-        let r = around(trace, &trigger, before, after, limit);
+        let count = count_arg(args, trace)?;
+        let r = around_by(trace, &trigger, before, after, limit, count);
         Ok(json!({
+            "count": count_word(count),
             "trigger": match &trigger { Trigger::Key(k) => key_name(*k), Trigger::Event(k, d) => format!("{k} {d}").trim().to_owned() },
             "occurrences": r.occurrences,
             "functions": self.rates(&r.functions),
@@ -831,11 +851,12 @@ fn tool_list(traces: bool) -> Value {
     }
     if traces {
         let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });
+        let count = json!({ "type": "string", "enum": ["auto", "leaf", "stack"], "description": "leaf: rates of being the function actually running (sharper; newer traces only). stack: anywhere on the stack, callers included. auto (default): leaf when the trace has it" });
         let more = json!([
             {
                 "name": "trace_leads",
                 "description": "Start here with a trace. For each set of keys held long enough, the unnamed functions that run far more while it is held than during other play; for each key tapped a few times, the unnamed functions that start right after it. Leads to check, not names.",
-                "inputSchema": { "type": "object", "properties": { "trace": trace, "per_group": { "type": "integer", "minimum": 1, "maximum": 20 }, "min_windows": { "type": "integer", "minimum": 1, "description": "Least 100 ms windows a key set needs (default 20)" } } }
+                "inputSchema": { "type": "object", "properties": { "trace": trace, "count": count, "per_group": { "type": "integer", "minimum": 1, "maximum": 20 }, "min_windows": { "type": "integer", "minimum": 1, "description": "Least 100 ms windows a key set needs (default 20)" } } }
             },
             {
                 "name": "trace_episodes",
@@ -850,6 +871,7 @@ fn tool_list(traces: bool) -> Value {
                     "a": { "type": "array", "items": { "type": "integer" } },
                     "b": { "type": "array", "items": { "type": "integer" } },
                     "min_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "count": count,
                     "limit": limit
                 }, "required": ["a"] }
             },
@@ -863,6 +885,7 @@ fn tool_list(traces: bool) -> Value {
                     "detail": { "type": "string" },
                     "before_ms": { "type": "integer", "minimum": 0 },
                     "after_ms": { "type": "integer", "minimum": 1 },
+                    "count": count,
                     "limit": limit
                 } }
             },
@@ -940,4 +963,28 @@ fn rva_arg(args: &Value) -> Result<Rva, String> {
         _ => None,
     };
     parsed.map(Rva).ok_or_else(|| format!("bad rva {v}"))
+}
+
+/// The `count` argument: `auto` (default) reads leaf counts when the trace has them.
+fn count_arg(args: &Value, trace: &Trace) -> Result<Count, String> {
+    match args.get("count").and_then(Value::as_str).unwrap_or("auto") {
+        "auto" => Ok(if has_leaf(trace) {
+            Count::Leaf
+        } else {
+            Count::Stack
+        }),
+        "stack" => Ok(Count::Stack),
+        "leaf" if has_leaf(trace) => Ok(Count::Leaf),
+        "leaf" => {
+            Err("this trace has no leaf counts (recorded before they were added); use stack".into())
+        }
+        other => Err(format!("count must be auto, leaf or stack, not {other}")),
+    }
+}
+
+const fn count_word(count: Count) -> &'static str {
+    match count {
+        Count::Stack => "stack",
+        Count::Leaf => "leaf",
+    }
 }

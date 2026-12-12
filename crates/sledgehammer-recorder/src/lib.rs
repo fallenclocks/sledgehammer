@@ -50,6 +50,7 @@ pub struct Aggregator {
     start: u64,
     samples: u32,
     counts: HashMap<u32, u32>,
+    leaf: HashMap<u32, u32>,
     seen: Vec<u32>,
     windows_written: u64,
 }
@@ -63,15 +64,20 @@ impl Aggregator {
             start: 0,
             samples: 0,
             counts: HashMap::new(),
+            leaf: HashMap::new(),
             seen: Vec::with_capacity(64),
             windows_written: 0,
         }
     }
 
-    /// Adds one stack sample: the function starts found on it, outermost or innermost
-    /// first. A function on the stack twice (recursion) counts once.
+    /// Adds one stack sample: the function starts found on it, innermost first. Every
+    /// function counts toward the stack counts (once, even when recursion puts it on the
+    /// stack twice); the first one also counts toward the leaf counts.
     pub fn add_stack(&mut self, functions: &[u32]) {
         self.samples = self.samples.saturating_add(1);
+        if let Some(&f) = functions.first() {
+            *self.leaf.entry(f).or_default() += 1;
+        }
         self.seen.clear();
         for &f in functions {
             if !self.seen.contains(&f) {
@@ -102,11 +108,13 @@ impl Aggregator {
     pub fn flush<W: Write>(&mut self, out: &mut TraceWriter<W>) -> io::Result<()> {
         if self.samples > 0 {
             let mut hits: Vec<(u32, u32)> = self.counts.drain().collect();
-            out.window(self.start, self.samples, &mut hits)?;
+            let mut leaf: Vec<(u32, u32)> = self.leaf.drain().collect();
+            out.window_with_leaf(self.start, self.samples, &mut hits, &mut leaf)?;
             self.windows_written += 1;
         }
         self.samples = 0;
         self.counts.clear();
+        self.leaf.clear();
         Ok(())
     }
 
