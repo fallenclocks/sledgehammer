@@ -284,6 +284,31 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
         }
     }
 
+    // Hashed entries whose name the game's own words give back.
+    for d in crate::dehash::dehash(catalog) {
+        let Some(registry) = catalog.registries.get(d.registry) else {
+            continue;
+        };
+        for e in registry
+            .entries
+            .iter()
+            .filter(|e| e.name == EntryName::Hash(d.hash))
+        {
+            book.offer(NameRecord {
+                rva: e.target,
+                name: d.name.clone(),
+                evidence: Evidence::RegistryName,
+                confidence: if d.algorithm.is_32() { 0.8 } else { 0.85 },
+                notes: vec![format!(
+                    "registry #{}, hash {:#x} = {:?}(name), name from the game's own strings",
+                    d.registry, d.hash, d.algorithm
+                )],
+                signature: None,
+                alias: None,
+            });
+        }
+    }
+
     // target -> (bases, class, slot), and the slot indices each target appears at.
     let mut owner: HashMap<u32, (usize, &str, usize)> = HashMap::new();
     let mut slots_of: HashMap<u32, HashSet<usize>> = HashMap::new();
