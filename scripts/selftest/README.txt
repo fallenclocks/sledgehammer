@@ -138,7 +138,9 @@ names and strings: keep those files on this PC (local\ is a good place).
        counts only, safe to paste
   2. Record a session (above), and later play scripts.
   3. Let an AI model name functions over MCP, for example in Claude Code:
-       claude mcp add sledgehammer -- "<this folder>\tools\sledgehammer-mcp.exe" "<game EXE>" --names "<this folder>\local\names.json" --harvest "<the harvest-*.json file>" --trace "<the .shtrace file>"
+       claude mcp add -s user sledgehammer -- "<this folder>\tools\sledgehammer-mcp.exe" "<game EXE>" --names "<this folder>\local\names.json" --recordings "<this folder>\local\selftest"
+     --recordings loads every trace and harvest of that game build each time the
+     server starts (new recordings included) and merges the harvests.
      then ask it to name functions with the sledgehammer tools.
   4. tools\sledgehammer-discover.exe bind "<game EXE>" --names local\names.json --out local\bindings
        writes anchors.json and bindings.rs and prints counts (safe to paste)

@@ -1,5 +1,9 @@
-//! `sledgehammer-mcp <game.exe> [--names <names.json>] [--harvest <harvest.json>]
-//! [--trace <file.shtrace>]...`: an MCP server on stdio.
+//! `sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>]
+//! [--harvest <harvest.json>] [--trace <file.shtrace>]...`: an MCP server on stdio.
+//!
+//! `--recordings` (normally the self-test bundle's `local\selftest`) loads every trace
+//! and in-game harvest of this EXE build found under the folder at startup and merges
+//! the harvests; files of other builds are skipped and listed in `overview`.
 //!
 //! `--harvest` loads a harvest taken inside the running game (the self-test `record`
 //! scenario writes one) in place of a harvest of the EXE file, for EXEs whose code is
@@ -16,7 +20,7 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--harvest <harvest.json>] [--trace <file.shtrace>]...";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,11 +28,13 @@ fn main() -> ExitCode {
     let mut names = None;
     let mut traces = Vec::new();
     let mut harvest = None;
+    let mut recordings: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--names" => names = it.next().map(PathBuf::from),
             "--harvest" => harvest = it.next().cloned(),
+            "--recordings" => recordings = it.next().map(PathBuf::from),
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -63,6 +69,8 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Harvests: the one given, then every one under --recordings, merged.
+    let mut merged: Option<sledgehammer_discover::live::Harvest> = None;
     if let Some(path) = &harvest {
         let loaded = std::fs::read(path)
             .map_err(|e| e.to_string())
@@ -70,9 +78,44 @@ fn main() -> ExitCode {
                 serde_json::from_slice::<sledgehammer_discover::live::Harvest>(&b)
                     .map_err(|e| format!("not a harvest file: {e}"))
             })
-            .and_then(|h| session.use_harvest(h));
-        if let Err(e) = loaded {
-            eprintln!("error: {path}: {e}");
+            .and_then(|h| h.check(session.exe_sha256()).map(|()| h));
+        match loaded {
+            Ok(h) => merged = Some(h),
+            Err(e) => {
+                eprintln!("error: {path}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(dir) = &recordings {
+        let found = sledgehammer_mcp::scan_recordings(dir, session.exe_sha256());
+        eprintln!(
+            "sledgehammer-mcp: {}: {} trace(s), {} harvest file(s), {} skipped",
+            dir.display(),
+            found.traces.len(),
+            found.harvest_files,
+            found.skipped.len()
+        );
+        for note in found.skipped {
+            session.add_note(note);
+        }
+        if let Some(h) = found.harvest {
+            match &mut merged {
+                Some(m) => {
+                    m.merge(h);
+                }
+                None => merged = Some(h),
+            }
+        }
+        for (label, t) in found.traces {
+            if let Err(e) = session.add_trace(&label, t) {
+                session.add_note(e);
+            }
+        }
+    }
+    if let Some(h) = merged {
+        if let Err(e) = session.use_harvest(h) {
+            eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     }
