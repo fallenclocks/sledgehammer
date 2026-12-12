@@ -1,0 +1,170 @@
+{
+  "schema": "sledgehammer.observations/1",
+  "fixture": true,
+  "build": "fixture-A",
+  "sources": [
+    {
+      "id": "dialogue_fixture",
+      "kind": "content",
+      "locator": "fixture/dialogue"
+    },
+    {
+      "id": "action_fixture",
+      "kind": "content",
+      "locator": "fixture/actions"
+    },
+    {
+      "id": "registry_fixture",
+      "kind": "registration",
+      "locator": "fixture/registrations"
+    },
+    {
+      "id": "ui_fixture",
+      "kind": "registration",
+      "locator": "fixture/presentation"
+    },
+    {
+      "id": "flow_fixture",
+      "kind": "access",
+      "locator": "fixture/effects"
+    }
+  ],
+  "records": [
+    {
+      "id": "o1",
+      "source": "dialogue_fixture",
+      "subject": "choice.7",
+      "predicate": "requests",
+      "object": "action.advance",
+      "scope": "quest"
+    },
+    {
+      "id": "o2",
+      "source": "action_fixture",
+      "subject": "action.advance",
+      "predicate": "uses_selector",
+      "object": "0x002A",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o3",
+      "source": "registry_fixture",
+      "subject": "0x002A",
+      "predicate": "routes_to",
+      "object": "module_a+0x1020",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o4",
+      "source": "ui_fixture",
+      "subject": "0x002A",
+      "predicate": "routes_to",
+      "object": "module_a+0x2030",
+      "scope": "journal_ui.u16"
+    },
+    {
+      "id": "o5",
+      "source": "flow_fixture",
+      "subject": "module_a+0x1020",
+      "predicate": "calls",
+      "object": "module_a+0x1200",
+      "scope": "module_a"
+    },
+    {
+      "id": "o6",
+      "source": "flow_fixture",
+      "subject": "module_a+0x1200",
+      "predicate": "writes",
+      "object": "quest_instance+0x28:u16",
+      "scope": "module_a"
+    },
+    {
+      "id": "o7",
+      "source": "flow_fixture",
+      "subject": "module_a+0x2030",
+      "predicate": "reads",
+      "object": "journal_view+0x28:u16",
+      "scope": "module_a"
+    },
+    {
+      "id": "o8",
+      "source": "dialogue_fixture",
+      "subject": "choice.8",
+      "predicate": "requests",
+      "object": "action.missing",
+      "scope": "quest"
+    },
+    {
+      "id": "o9",
+      "source": "action_fixture",
+      "subject": "action.missing",
+      "predicate": "uses_selector",
+      "object": "0x002B",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o10",
+      "source": "dialogue_fixture",
+      "subject": "choice.9",
+      "predicate": "requests",
+      "object": "action.preview",
+      "scope": "quest"
+    },
+    {
+      "id": "o11",
+      "source": "action_fixture",
+      "subject": "action.preview",
+      "predicate": "uses_selector",
+      "object": "0x002C",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o12",
+      "source": "registry_fixture",
+      "subject": "0x002C",
+      "predicate": "routes_to",
+      "object": "module_a+0x1100",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o13",
+      "source": "registry_fixture",
+      "subject": "0x002C",
+      "predicate": "routes_to",
+      "object": "module_a+0x1140",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "o14",
+      "source": "dialogue_fixture",
+      "subject": "choice.10",
+      "predicate": "requests",
+      "object": "action.read_entry",
+      "scope": "quest"
+    },
+    {
+      "id": "o15",
+      "source": "action_fixture",
+      "subject": "action.read_entry",
+      "predicate": "content_only",
+      "object": "record.entry.7",
+      "scope": "quest"
+    },
+    {
+      "id": "o16",
+      "source": "dialogue_fixture",
+      "subject": "choice.7",
+      "predicate": "display_text",
+      "object": "Advance",
+      "scope": "en"
+    },
+    {
+      "id": "o17",
+      "source": "ui_fixture",
+      "subject": "journal.page",
+      "predicate": "display_text",
+      "object": "Advance",
+      "scope": "en"
+    }
+  ]
+}
