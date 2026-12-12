@@ -1,0 +1,243 @@
+//! Known-answer checks: discovery and the live link run against the mini game compiled
+//! into this test binary, and every result is compared with the game's own answer key.
+//! Prints one `known-answer:` JSON line with precision and recall.
+#![cfg(all(windows, target_env = "msvc"))]
+#![allow(unsafe_code)] // Calls into the mini game and reads its module.
+
+use std::collections::BTreeSet;
+use std::ffi::CStr;
+use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sledgehammer_discover::catalog::{harvest, Catalog, EntryName};
+use sledgehammer_discover::naming::{override_families, rule_names, Evidence};
+use sledgehammer_known_answer::ffi;
+use sledgehammer_recorder::LiveServer;
+use sledgehammer_scan::PeImage;
+
+const PLAYER: &str = ".?AVPlayer@ka@@";
+const ENTITY: &str = ".?AVEntity@ka@@";
+const HORSE: &str = ".?AVHorse@ka@@";
+/// `TakeDamage`'s slot: after the virtual destructor.
+const TAKE_DAMAGE: usize = 1;
+
+fn base() -> u64 {
+    // SAFETY: Returns the address of a linker symbol.
+    unsafe { ffi::ka_module_base() as u64 }
+}
+
+/// Follows an incremental-linking thunk (`jmp rel32`) to the function it stands for.
+fn resolve(rva: u32) -> u32 {
+    let at = base() + u64::from(rva);
+    // SAFETY: `rva` lies in this module's code, which stays mapped.
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
+    if bytes[0] == 0xE9 {
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        (i64::from(rva) + 5 + i64::from(rel)) as u32
+    } else {
+        rva
+    }
+}
+
+/// name -> RVA of each native, from the game itself.
+fn answer_key() -> Vec<(String, u32)> {
+    let mut buf = [ffi::KaEntry {
+        name: std::ptr::null(),
+        addr: std::ptr::null(),
+    }; 32];
+    // SAFETY: The buffer holds 32 entries.
+    let n = unsafe { ffi::ka_answer_key(buf.as_mut_ptr(), buf.len()) };
+    buf[..n]
+        .iter()
+        .map(|e| {
+            // SAFETY: The names are static C strings.
+            let name = unsafe { CStr::from_ptr(e.name) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            (name, (e.addr as u64 - base()) as u32)
+        })
+        .collect()
+}
+
+fn catalog() -> Catalog {
+    static START: std::sync::Once = std::sync::Once::new();
+    // SAFETY: Starts the game once (the tests run in parallel); keeps the help text and
+    // the registration code reachable.
+    START.call_once(|| unsafe {
+        ffi::ka_start();
+        assert!(!ffi::ka_help(0).is_null());
+    });
+    let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    harvest(&image)
+}
+
+#[test]
+fn static_discovery_matches_the_answer_key() {
+    let catalog = catalog();
+    let key = answer_key();
+    assert_eq!(key.len(), 9);
+
+    // The native table: one call-site registry holding every native, by hash.
+    let targets: BTreeSet<u32> = key.iter().map(|(_, r)| *r).collect();
+    let registry = catalog
+        .registries
+        .iter()
+        .find(|r| r.entries.iter().any(|e| targets.contains(&e.target.0)))
+        .expect("the native table is found");
+    assert!(registry.hashed(), "{registry:?}");
+    let found: BTreeSet<u32> = registry.entries.iter().map(|e| e.target.0).collect();
+    assert!(targets.is_subset(&found), "{targets:?} vs {found:?}");
+    for e in &registry.entries {
+        assert!(matches!(e.name, EntryName::Hash(_)), "{e:?}");
+    }
+
+    // Names: from the game's own help text, through the hash.
+    let book = rule_names(&catalog);
+    let mut right = 0usize;
+    let mut wrong = Vec::new();
+    for (name, rva) in &key {
+        match book.get(sledgehammer_scan::Rva(*rva)) {
+            Some(r) if r.name == *name => {
+                assert_eq!(r.evidence, Evidence::RegistryName, "{r:?}");
+                right += 1;
+            }
+            other => wrong.push(format!("{name}: {other:?}")),
+        }
+    }
+    // Every name the dehasher gave to a function of the native table, right or not.
+    let offered = registry
+        .entries
+        .iter()
+        .filter_map(|e| book.get(e.target))
+        .filter(|r| r.evidence == Evidence::RegistryName)
+        .count();
+    let recall = right as f64 / key.len() as f64;
+    let precision = if offered == 0 {
+        0.0
+    } else {
+        right as f64 / offered as f64
+    };
+
+    // Classes and the override family of TakeDamage.
+    let class = |d: &str| {
+        catalog
+            .classes
+            .iter()
+            .find(|c| c.decorated == d)
+            .unwrap_or_else(|| panic!("class {d} found"))
+    };
+    let slot = |d: &str| resolve(class(d).primary().expect("a vtable").slots[TAKE_DAMAGE].0);
+    let (p, h, e) = (slot(PLAYER), slot(HORSE), slot(ENTITY));
+    assert!(class(PLAYER).bases.iter().any(|b| b == ENTITY));
+    let families = override_families(&catalog);
+    let family: BTreeSet<u32> = families
+        .get(&(ENTITY.to_owned(), TAKE_DAMAGE))
+        .expect("TakeDamage's family, rooted at Entity")
+        .iter()
+        .map(|r| resolve(*r))
+        .collect();
+    assert_eq!(family, BTreeSet::from([p, h, e]), "{families:?}");
+
+    println!(
+        "known-answer: {}",
+        json!({
+            "natives": key.len(),
+            "named": right,
+            "offered": offered,
+            "recall": recall,
+            "precision": precision,
+            "classes": catalog.classes.len(),
+            "registries": catalog.registries.len(),
+        })
+    );
+    assert!(wrong.is_empty(), "misnamed: {wrong:#?}");
+    assert!((recall - 1.0).abs() < f64::EPSILON && (precision - 1.0).abs() < f64::EPSILON);
+}
+
+const PIPE: &str = "sledgehammer-live-known-answer";
+
+fn ask(req: &Value) -> Value {
+    let path = format!(r"\\.\pipe\{PIPE}");
+    let started = Instant::now();
+    let mut f = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(f) => break f,
+            Err(_) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{path}: {e}"),
+        }
+    };
+    let mut line = serde_json::to_vec(req).unwrap();
+    line.push(b'\n');
+    f.write_all(&line).unwrap();
+    let mut reply = String::new();
+    BufReader::new(f).read_line(&mut reply).unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["ok"], true, "{req} -> {v}");
+    v
+}
+
+#[test]
+fn a_health_watchpoint_names_the_class_field_and_override() {
+    let catalog = catalog();
+    // SAFETY: The player exists after ka_start (in catalog()).
+    let (health, offset) = unsafe { (ffi::ka_player_health() as u64, ffi::ka_health_offset()) };
+    let player = health - offset as u64;
+
+    let mut server = LiveServer::start(PIPE, std::env::current_exe().unwrap()).unwrap();
+    ask(&json!({ "cmd": "watch", "specs": [{ "addr": health, "len": 4 }] }));
+    // The maintenance thread arms every thread on its first pass; the hurting thread is
+    // started after it, so it is armed on the next one.
+    std::thread::sleep(Duration::from_millis(1500));
+    let hurt = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        // SAFETY: The player outlives this thread.
+        unsafe {
+            ffi::ka_hurt_player(10.0);
+            ffi::ka_hurt_player(10.0);
+        }
+    });
+    hurt.join().unwrap();
+    let h = ask(&json!({ "cmd": "hits" }));
+    ask(&json!({ "cmd": "unwatch" }));
+    server.stop();
+
+    // Two calls from two call sites: two remembered places, two writes in all.
+    assert_eq!(h["state"]["totals"][0], 2, "{h}");
+    let families = override_families(&catalog);
+    let family: BTreeSet<u32> = families[&(ENTITY.to_owned(), TAKE_DAMAGE)]
+        .iter()
+        .map(|r| resolve(*r))
+        .collect();
+    let slot_of = |d: &str| -> u32 {
+        let c = catalog.classes.iter().find(|c| c.decorated == d).unwrap();
+        resolve(c.primary().unwrap().slots[TAKE_DAMAGE].0)
+    };
+    let player_take_damage = slot_of(PLAYER);
+    for hit in h["hits"].as_array().unwrap() {
+        let access = &hit["access"];
+        assert_eq!(access["form"], "field", "{h}");
+        assert_eq!(access["offset"], offset as u64, "{h}");
+        assert_eq!(access["base"][1], player, "{h}");
+        assert_eq!(access["class"], PLAYER, "{h}");
+        // The writing instruction lies in Player::TakeDamage, a member of TakeDamage's
+        // override family (a leaf function: it may have no unwind data, so the hit's
+        // function can be unknown and only the instruction tells).
+        let insn = access["insn_rva"].as_u64().unwrap() as u32;
+        let owner = family.range(..=insn).next_back().copied();
+        assert_eq!(
+            owner,
+            Some(player_take_damage),
+            "{insn:#x} in {family:x?}: {h}"
+        );
+        assert!(insn - player_take_damage < 0x100, "{h}");
+    }
+}

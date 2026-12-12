@@ -357,6 +357,7 @@ What compatibility means in practice:
 | Target | Where | What it proves |
 | --- | --- | --- |
 | `tests/dummy-dx12-host` | Hosted Windows CI on every PR (WARP) | Hooks on short functions and on already-detoured functions, caught faults, swapchain hooks, RTTI |
+| `tests/known-answer` | Hosted Windows CI on every PR | Discovery and the live link against a tiny C++ game (MSVC, RTTI) with an answer key: the hashed native table is found and every native named from the game's own help text (precision and recall printed and required to be 1.0), `TakeDamage`'s override family, and a watchpoint on the player's health naming `Player`, the field offset and the overriding writer |
 | Cyberpunk 2077 (Steam) | Maintainer's PC | Proxy chain alongside other mod loaders, a game that replaces the exception filter, overlay with frame generation |
 | Red Dead Redemption 2, Story Mode | Maintainer's PC | `dinput8` proxy, the gate (Story Mode vs Online), DX12. The Vulkan path waits for release 2. |
 | Forza Horizon 6 (Steam) | Maintainer's PC, offline only | Closest stand-in for Fable: same engine family and likely the same protection |
