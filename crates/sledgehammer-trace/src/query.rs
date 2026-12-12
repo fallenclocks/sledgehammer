@@ -147,8 +147,8 @@ pub fn has_leaf(trace: &Trace) -> bool {
     trace.windows.iter().any(|w| !w.leaf.is_empty())
 }
 
-/// Functions that run in at least `min_a` of set A's windows, ranked by how much more
-/// often they run in A than in B. At most `limit` results. Reads the stack counts.
+/// Functions that run in at least `min_a` of set A's windows, ranked by how specific
+/// they are to A ([`specificity`]). At most `limit` results. Reads the stack counts.
 #[must_use]
 pub fn contrast(
     trace: &Trace,
@@ -341,8 +341,25 @@ fn presence(trace: &Trace, ranges: &[Range<usize>], count: Count) -> HashMap<u32
         .collect()
 }
 
+/// How specific a function is to set A: `a * ln((a + 0.01) / (b + 0.01))`, so a
+/// function that goes from never to sometimes outranks a busy one that goes from often
+/// to more often; never seen in B scores half again.
+#[must_use]
+pub fn specificity(a: f32, b: f32) -> f32 {
+    let s = a * ((a + 0.01) / (b + 0.01)).ln();
+    if b == 0.0 {
+        s * 1.5
+    } else {
+        s
+    }
+}
+
 fn sort_by_gap(v: &mut [Contrast]) {
-    v.sort_by(|x, y| (y.a - y.b).total_cmp(&(x.a - x.b)).then(x.rva.cmp(&y.rva)));
+    v.sort_by(|x, y| {
+        specificity(y.a, y.b)
+            .total_cmp(&specificity(x.a, x.b))
+            .then(x.rva.cmp(&y.rva))
+    });
 }
 
 /// A readable name for a virtual-key code or controller button.

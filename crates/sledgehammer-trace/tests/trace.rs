@@ -186,3 +186,12 @@ fn leaf_counts_separate_what_stack_counts_cannot() {
     assert_eq!(leaf[0].rva, WALK);
     assert!((leaf[0].a - 1.0).abs() < 1e-6 && leaf[0].b.abs() < 1e-6);
 }
+
+#[test]
+fn rare_handlers_outrank_busy_systems() {
+    use sledgehammer_trace::query::specificity;
+    // 0% -> 35% beats 50% -> 95%.
+    assert!(specificity(0.35, 0.0) > specificity(0.95, 0.5));
+    assert!(specificity(0.5, 0.5).abs() < 1e-6);
+    assert!(specificity(0.9, 0.1) > specificity(0.9, 0.3));
+}
