@@ -182,13 +182,18 @@ pub fn vocabulary(catalog: &Catalog) -> Vec<String> {
         .collect();
     sources.extend(class_names.iter().map(String::as_str));
     const PREFIXES: [&str; 7] = ["get", "set", "is", "has", "on", "can", "should"];
-    for text in sources {
-        push(text.to_owned(), &mut out);
+    // Words as the game spells them come first, so that a case-insensitive hash
+    // (joaat) whose name matches both `set_x` (in the text) and `SET_X` (made up) gets
+    // the spelling the game uses: on equal length the earlier word wins.
+    for text in &sources {
+        push((*text).to_owned(), &mut out);
         for piece in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if piece.len() >= 3 {
                 push(piece.to_owned(), &mut out);
             }
         }
+    }
+    for text in sources {
         let ws = words(text);
         for n in 1..=3usize {
             for run in ws.windows(n) {
@@ -232,7 +237,8 @@ pub struct Dehashed {
 
 /// Matches the vocabulary against every hashed registry. Returns the matches of each
 /// registry's confirmed algorithms (see [`MIN_CONFIRMING`]); when several names give the
-/// same hash, the shortest wins.
+/// same hash, the shortest wins, then the earliest in [`vocabulary`] order (spellings
+/// found in the image before made-up ones).
 #[must_use]
 pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
     // Every hash the registries hold, and where.

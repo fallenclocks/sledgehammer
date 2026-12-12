@@ -56,6 +56,8 @@ struct Entry {
     old: AtomicU64,
     /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 at the first hit.
     regs: [AtomicU64; 16],
+    /// The watched address at the first hit.
+    addr: AtomicU64,
 }
 
 impl Entry {
@@ -69,6 +71,7 @@ impl Entry {
             last: AtomicU64::new(0),
             old: AtomicU64::new(0),
             regs: [const { AtomicU64::new(0) }; 16],
+            addr: AtomicU64::new(0),
         }
     }
 }
@@ -206,6 +209,8 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
                 .is_ok()
         {
             e.slot.store(slot as u32, Ordering::Relaxed);
+            e.addr
+                .store(ADDR[slot].load(Ordering::Relaxed), Ordering::Relaxed);
             let regs = [
                 ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8,
                 ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
@@ -390,11 +395,16 @@ impl Watcher {
                 })
                 .collect();
             let regs: [u64; 16] = std::array::from_fn(|i| e.regs[i].load(Ordering::Relaxed));
-            let access = functions
-                .first()
-                .copied()
-                .flatten()
-                .and_then(|f: u32| describe_access(&self.module, f, frames[0], &regs));
+            let watched = e.addr.load(Ordering::Relaxed);
+            let access = frames.first().and_then(|&after| {
+                let insn = match functions.first().copied().flatten() {
+                    Some(f) => insn_ending_at(&self.module, f, after),
+                    // A leaf function without unwind data: find the instruction from
+                    // its end, checked against the address it touched.
+                    None => insn_before(&self.module, after, &regs, watched),
+                }?;
+                describe_access(&self.module, &insn, &regs)
+            });
             out.push(Hit {
                 access,
                 slot: e.slot.load(Ordering::Relaxed) as usize,
@@ -544,7 +554,8 @@ const MAX_DECODE: u32 = 64 * 1024;
 /// the function start (decoding backward is ambiguous on x86), and reads its memory
 /// operand: field, array element or global, with the object's class when its first
 /// pointer is one of the module's vtables.
-fn describe_access(module: &Module, function: u32, after: u32, regs: &[u64; 16]) -> Option<Access> {
+/// The instruction of `function` that ends at `after`, decoding forward from its start.
+fn insn_ending_at(module: &Module, function: u32, after: u32) -> Option<Instruction> {
     if after <= function || after - function > MAX_DECODE {
         return None;
     }
@@ -558,34 +569,97 @@ fn describe_access(module: &Module, function: u32, after: u32, regs: &[u64; 16])
             found = Some(insn);
         }
     }
-    let insn = found?;
+    found
+}
+
+/// The register's value in `regs` (rax, rcx, .. r15 order), by its full register.
+fn reg_index(r: Register) -> Option<usize> {
+    Some(match r.full_register() {
+        Register::RAX => 0,
+        Register::RCX => 1,
+        Register::RDX => 2,
+        Register::RBX => 3,
+        Register::RSP => 4,
+        Register::RBP => 5,
+        Register::RSI => 6,
+        Register::RDI => 7,
+        Register::R8 => 8,
+        Register::R9 => 9,
+        Register::R10 => 10,
+        Register::R11 => 11,
+        Register::R12 => 12,
+        Register::R13 => 13,
+        Register::R14 => 14,
+        Register::R15 => 15,
+        _ => return None,
+    })
+}
+
+/// Where the instruction's memory operand points, with the registers after it ran
+/// (a write rarely changes its own address registers).
+fn effective_address(insn: &Instruction, regs: &[u64; 16]) -> Option<u64> {
+    if insn.is_ip_rel_memory_operand() {
+        return Some(insn.ip_rel_memory_address());
+    }
+    let value = |r: Register| -> Option<u64> {
+        if r == Register::None {
+            Some(0)
+        } else {
+            reg_index(r).map(|i| regs[i])
+        }
+    };
+    let base = value(insn.memory_base())?;
+    let index = value(insn.memory_index())?;
+    Some(
+        base.wrapping_add(index.wrapping_mul(u64::from(insn.memory_index_scale())))
+            .wrapping_add(insn.memory_displacement64()),
+    )
+}
+
+/// The instruction that ends at `after` without knowing where its function starts:
+/// every start up to 15 bytes back is tried, and only a decoding whose memory operand
+/// points at `watched` (within 8 bytes) is accepted; the longest such wins.
+fn insn_before(module: &Module, after: u32, regs: &[u64; 16], watched: u64) -> Option<Instruction> {
+    if watched == 0 {
+        return None;
+    }
+    let mut best: Option<Instruction> = None;
+    for back in 1..=15u32 {
+        let Some(start) = after.checked_sub(back) else {
+            break;
+        };
+        let Some(bytes) = module.bytes(start, back as usize) else {
+            continue;
+        };
+        let mut d = Decoder::with_ip(64, bytes, u64::from(start), DecoderOptions::NONE);
+        let insn = d.decode();
+        if insn.is_invalid() || insn.len() != back as usize {
+            continue;
+        }
+        if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
+            continue;
+        }
+        if effective_address(&insn, regs).is_some_and(|a| a.abs_diff(watched) < 8) {
+            best = Some(insn);
+        }
+    }
+    best
+}
+
+/// Describes the access `insn` made, with the registers at the first hit.
+fn describe_access(module: &Module, insn: &Instruction, regs: &[u64; 16]) -> Option<Access> {
+    let insn = *insn;
     if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
         return None;
     }
     let mut text = String::new();
     IntelFormatter::new().format(&insn, &mut text);
     let reg = |r: Register| -> Option<(String, u64)> {
-        let full = r.full_register();
-        let i = match full {
-            Register::RAX => 0,
-            Register::RCX => 1,
-            Register::RDX => 2,
-            Register::RBX => 3,
-            Register::RSP => 4,
-            Register::RBP => 5,
-            Register::RSI => 6,
-            Register::RDI => 7,
-            Register::R8 => 8,
-            Register::R9 => 9,
-            Register::R10 => 10,
-            Register::R11 => 11,
-            Register::R12 => 12,
-            Register::R13 => 13,
-            Register::R14 => 14,
-            Register::R15 => 15,
-            _ => return None,
-        };
-        Some((format!("{full:?}").to_ascii_lowercase(), regs[i]))
+        let i = reg_index(r)?;
+        Some((
+            format!("{:?}", r.full_register()).to_ascii_lowercase(),
+            regs[i],
+        ))
     };
     let rip_rel = insn.is_ip_rel_memory_operand();
     let base = (!rip_rel && insn.memory_base() != Register::None)

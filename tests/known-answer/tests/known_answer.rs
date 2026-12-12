@@ -4,7 +4,7 @@
 #![cfg(all(windows, target_env = "msvc"))]
 #![allow(unsafe_code)] // Calls into the mini game and reads its module.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -210,31 +210,34 @@ fn a_health_watchpoint_names_the_class_field_and_override() {
     ask(&json!({ "cmd": "unwatch" }));
     server.stop();
 
-    let hit = &h["hits"][0];
-    assert_eq!(hit["count"], 2, "{h}");
-    let access = &hit["access"];
-    assert_eq!(access["form"], "field", "{h}");
-    assert_eq!(access["offset"], offset as u64, "{h}");
-    assert_eq!(access["base"][1], player, "{h}");
-    assert_eq!(access["class"], PLAYER, "{h}");
-
-    // The writer is Player::TakeDamage: a member of TakeDamage's override family.
-    let writer = hit["functions"][0].as_u64().expect("a function start") as u32;
+    // Two calls from two call sites: two remembered places, two writes in all.
+    assert_eq!(h["state"]["totals"][0], 2, "{h}");
     let families = override_families(&catalog);
     let family: BTreeSet<u32> = families[&(ENTITY.to_owned(), TAKE_DAMAGE)]
         .iter()
         .map(|r| resolve(*r))
         .collect();
-    let player_slot: HashMap<&str, u32> = catalog
-        .classes
-        .iter()
-        .filter_map(|c| {
-            Some((
-                c.decorated.as_str(),
-                resolve(c.primary()?.slots.get(TAKE_DAMAGE)?.0),
-            ))
-        })
-        .collect();
-    assert!(family.contains(&writer), "{writer:#x} not in {family:x?}");
-    assert_eq!(player_slot[PLAYER], writer, "{h}");
+    let slot_of = |d: &str| -> u32 {
+        let c = catalog.classes.iter().find(|c| c.decorated == d).unwrap();
+        resolve(c.primary().unwrap().slots[TAKE_DAMAGE].0)
+    };
+    let player_take_damage = slot_of(PLAYER);
+    for hit in h["hits"].as_array().unwrap() {
+        let access = &hit["access"];
+        assert_eq!(access["form"], "field", "{h}");
+        assert_eq!(access["offset"], offset as u64, "{h}");
+        assert_eq!(access["base"][1], player, "{h}");
+        assert_eq!(access["class"], PLAYER, "{h}");
+        // The writing instruction lies in Player::TakeDamage, a member of TakeDamage's
+        // override family (a leaf function: it may have no unwind data, so the hit's
+        // function can be unknown and only the instruction tells).
+        let insn = access["insn_rva"].as_u64().unwrap() as u32;
+        let owner = family.range(..=insn).next_back().copied();
+        assert_eq!(
+            owner,
+            Some(player_take_damage),
+            "{insn:#x} in {family:x?}: {h}"
+        );
+        assert!(insn - player_take_damage < 0x100, "{h}");
+    }
 }
