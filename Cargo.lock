@@ -457,6 +457,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sledgehammer-known-answer"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "serde_json",
+ "sledgehammer-discover",
+ "sledgehammer-recorder",
+ "sledgehammer-scan",
+]
+
+[[package]]
 name = "sledgehammer-mcp"
 version = "0.0.0"
 dependencies = [
