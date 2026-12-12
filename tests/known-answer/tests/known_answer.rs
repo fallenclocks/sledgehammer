@@ -52,7 +52,10 @@ fn answer_key() -> Vec<(String, u32)> {
         .iter()
         .map(|e| {
             // SAFETY: The names are static C strings.
-            let name = unsafe { CStr::from_ptr(e.name) }.to_str().unwrap().to_owned();
+            let name = unsafe { CStr::from_ptr(e.name) }
+                .to_str()
+                .unwrap()
+                .to_owned();
             (name, (e.addr as u64 - base()) as u32)
         })
         .collect()
@@ -112,7 +115,11 @@ fn static_discovery_matches_the_answer_key() {
         .filter(|r| r.evidence == Evidence::RegistryName)
         .count();
     let recall = right as f64 / key.len() as f64;
-    let precision = if offered == 0 { 0.0 } else { right as f64 / offered as f64 };
+    let precision = if offered == 0 {
+        0.0
+    } else {
+        right as f64 / offered as f64
+    };
 
     // Classes and the override family of TakeDamage.
     let class = |d: &str| {
@@ -156,7 +163,11 @@ fn ask(req: &Value) -> Value {
     let path = format!(r"\\.\pipe\{PIPE}");
     let started = Instant::now();
     let mut f = loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
             Ok(f) => break f,
             Err(_) if started.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -217,7 +228,12 @@ fn a_health_watchpoint_names_the_class_field_and_override() {
     let player_slot: HashMap<&str, u32> = catalog
         .classes
         .iter()
-        .filter_map(|c| Some((c.decorated.as_str(), resolve(c.primary()?.slots[TAKE_DAMAGE].0))))
+        .filter_map(|c| {
+            Some((
+                c.decorated.as_str(),
+                resolve(c.primary()?.slots.get(TAKE_DAMAGE)?.0),
+            ))
+        })
         .collect();
     assert!(family.contains(&writer), "{writer:#x} not in {family:x?}");
     assert_eq!(player_slot[PLAYER], writer, "{h}");
