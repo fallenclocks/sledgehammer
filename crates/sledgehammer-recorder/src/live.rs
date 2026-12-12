@@ -97,8 +97,10 @@ impl Memory for ProcessMemory {
         // A page can go away between the query and the read; the guard turns that fault
         // into a status instead of a crash.
         sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_read", -1, || {
-            // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`.
-            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, dst, len) };
+            // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`. A
+            // scan of the whole heap also reaches the scanner's own buffer, so the ranges
+            // may overlap: `copy` allows that.
+            unsafe { std::ptr::copy(addr as *const u8, dst, len) };
             0
         }) == 0
     }
