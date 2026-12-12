@@ -1,5 +1,9 @@
-//! `sledgehammer-mcp <game.exe> [--names <names.json>] [--trace <file.shtrace>]...`:
-//! an MCP server on stdio.
+//! `sledgehammer-mcp <game.exe> [--names <names.json>] [--harvest <harvest.json>]
+//! [--trace <file.shtrace>]...`: an MCP server on stdio.
+//!
+//! `--harvest` loads a harvest taken inside the running game (the self-test `record`
+//! scenario writes one) in place of a harvest of the EXE file, for EXEs whose code is
+//! protected on disk.
 //!
 //! Point an MCP client (Claude Code, Claude Desktop, any MCP host) at this command. The
 //! name book is loaded from and saved to `--names` after every accepted proposal.
@@ -12,17 +16,19 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--trace <file.shtrace>]...";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--harvest <harvest.json>] [--trace <file.shtrace>]...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut exe = None;
     let mut names = None;
     let mut traces = Vec::new();
+    let mut harvest = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--names" => names = it.next().map(PathBuf::from),
+            "--harvest" => harvest = it.next().cloned(),
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -57,6 +63,19 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(path) = &harvest {
+        let loaded = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                serde_json::from_slice::<sledgehammer_discover::live::Harvest>(&b)
+                    .map_err(|e| format!("not a harvest file: {e}"))
+            })
+            .and_then(|h| session.use_harvest(h));
+        if let Err(e) = loaded {
+            eprintln!("error: {path}: {e}");
+            return ExitCode::from(1);
+        }
+    }
     for path in &traces {
         let loaded = std::fs::read(path)
             .map_err(|e| e.to_string())

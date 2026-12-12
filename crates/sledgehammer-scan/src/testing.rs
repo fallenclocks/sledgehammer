@@ -687,6 +687,9 @@ pub const CALL_GRAPH_FUNCTIONS: usize = 12;
 pub struct CallGraphGame {
     /// The EXE file.
     pub file: Vec<u8>,
+    /// The same image as the Windows loader maps it (sections at their RVAs), loaded at
+    /// [`DEFAULT_IMAGE_BASE`].
+    pub mapped: Vec<u8>,
     /// Function RVAs F0..F11.
     pub f: Vec<u32>,
     /// The global F8 and F10 share.
@@ -738,12 +741,16 @@ pub fn call_graph_game() -> CallGraphGame {
         pdata.put_u32(i * 12 + 4, b + 0x71);
         pdata.put_u32(i * 12 + 8, rdata.rva + 0x1F00);
     }
-    let file = PeBuilder::new()
+    let builder = PeBuilder::new()
         .section(".text", SCN_CODE, text.bytes)
         .section(".rdata", SCN_RDATA, rdata.bytes)
         .section(".data", SCN_DATA, data.bytes)
         .section(".pdata", SCN_RDATA, pdata.bytes)
-        .data_directory(3, pdata_rva, (CALL_GRAPH_FUNCTIONS * 12) as u32)
-        .build_file();
-    CallGraphGame { file, f, global }
+        .data_directory(3, pdata_rva, (CALL_GRAPH_FUNCTIONS * 12) as u32);
+    CallGraphGame {
+        file: builder.build_file(),
+        mapped: builder.build_mapped(),
+        f,
+        global,
+    }
 }

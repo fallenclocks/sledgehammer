@@ -8,6 +8,8 @@
 //!   globals) and a name graded by its evidence: rules first, then AI, then the game.
 //! * [`bindings`] turns graded names into an [`AnchorTable`] with checked signatures
 //!   and generates typed Rust bindings for a framework: the last pipeline stage.
+//! * [`live`] harvests an image as mapped in a running game, for EXEs whose code is
+//!   protected on disk, and saves only what the harvest derives.
 //! * [`discover`] finds candidate functions in a game EXE (strings and the code that
 //!   references them, vtable slots, field reads) and proposes signatures that resolve
 //!   back to them. [`discover::self_check`] proves the pipeline on a game before anyone
@@ -36,6 +38,7 @@ pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
 pub mod discover;
+pub mod live;
 pub mod naming;
 pub mod patch;
 pub mod regen;

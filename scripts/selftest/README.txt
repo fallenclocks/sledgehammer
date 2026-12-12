@@ -96,6 +96,13 @@ some quiet time in between. Press Pause to drop a marker before something
 interesting. Quit the game when you are done; recording also stops by itself after
 20 minutes (add -RecordMinutes 45 to the .cmd for longer).
 
+Two minutes after the game's first frame (change it with -HarvestSeconds N, or 0 to
+turn it off) Sledgehammer also scans the running game once, in the background: some
+EXEs (RDR2's among them) keep their code scrambled on disk and only show it while the
+game runs. It writes harvest-<id>.json next to the trace: strings, class names and
+which function calls which, no code. Stay in the game for at least 3 minutes so it
+finishes.
+
 The trace lands in local\selftest\<run>\record\<id>.shtrace. It holds function
 addresses, counts, your key presses and timings only: no game files or memory. Load
 it into the discovery tools with:
@@ -127,7 +134,7 @@ names and strings: keep those files on this PC (local\ is a good place).
        counts only, safe to paste
   2. Record a session (above), and later play scripts.
   3. Let an AI model name functions over MCP, for example in Claude Code:
-       claude mcp add sledgehammer -- "<this folder>\tools\sledgehammer-mcp.exe" "<game EXE>" --names "<this folder>\local\names.json" --trace "<the .shtrace file>"
+       claude mcp add sledgehammer -- "<this folder>\tools\sledgehammer-mcp.exe" "<game EXE>" --names "<this folder>\local\names.json" --harvest "<the harvest-*.json file>" --trace "<the .shtrace file>"
      then ask it to name functions with the sledgehammer tools.
   4. tools\sledgehammer-discover.exe bind "<game EXE>" --names local\names.json --out local\bindings
        writes anchors.json and bindings.rs and prints counts (safe to paste)

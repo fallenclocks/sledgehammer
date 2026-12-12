@@ -64,6 +64,11 @@ $scripted = New-Plan $dummy 'record' 'abc' 'x.exe' 600 'C:\scripts\jump.json'
 Assert-That ($scripted.play_script -eq 'play.json' -and $scripted.play_start_now -eq $false) 'a play script is installed as play.json and waits for Pause'
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @() })
 Assert-That (@($rows | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a record run without a trace fails record.file'
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' }).Count -eq 0) 'no harvest row when no harvest was asked for'
+$harvested = New-Plan $dummy 'record' 'abc' 'x.exe' 600 '' $false 120
+Assert-That ($harvested.record_harvest_seconds -eq 120) 'the harvest delay goes into the plan'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @(); Harvests = @(); HarvestSeconds = 120 })
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' -and $_.status -eq 'WARN' }).Count -eq 1) 'a missing harvest file warns'
 
 Write-Host 'firewall'
 $exe = 'C:\Games\FH6\ForzaHorizon6.exe'

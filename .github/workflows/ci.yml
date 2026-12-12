@@ -218,8 +218,9 @@ jobs:
           # Markers and waits only: a hosted runner's window may not have focus, and
           # input steps wait for it.
           $play = Join-Path $env:RUNNER_TEMP "play.json"
-          '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]}]}' | Set-Content $play
-          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -NoOpen
+          '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":8000}]}' | Set-Content $play
+          # Harvest 1 s after the first frame; the script's last wait leaves time for it.
+          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -NoOpen
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
           foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl) {
@@ -231,6 +232,11 @@ jobs:
           $trace = Get-ChildItem $run.FullName -Recurse -Filter *.shtrace | Select-Object -First 1
           if (-not $trace -or $trace.Length -lt 64) { throw "no trace was written" }
           Write-Host "trace: $($trace.Name), $($trace.Length) bytes"
+          $harvest = Get-ChildItem $run.FullName -Recurse -Filter harvest-*.json | Select-Object -First 1
+          if (-not $harvest) { throw "no harvest file was written" }
+          $h = Get-Content $harvest.FullName -Raw | ConvertFrom-Json
+          if ($h.format -ne 1 -or $h.graph.calls.Count -lt 1) { throw "the harvest file has no call edges" }
+          Write-Host "harvest: $($harvest.Name), $($harvest.Length) bytes, $($h.graph.calls.Count) call edges"
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
       - name: Assemble the self-test bundle
         shell: pwsh

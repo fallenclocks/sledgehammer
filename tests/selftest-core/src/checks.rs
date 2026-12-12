@@ -43,6 +43,10 @@ pub const RECORD_STARTED: &str = "record.started";
 pub const RECORD_SAMPLING: &str = "record.sampling";
 /// Record scenario: the play script ran to the end (skipped without one).
 pub const RECORD_SCRIPT: &str = "record.script";
+/// Record scenario: the in-process harvest of the running game module finished. Not in
+/// the case list: it can finish after the checks, or not at all if the player quits
+/// first; the harness judges the harvest file.
+pub const RECORD_HARVEST: &str = "record.harvest";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";

@@ -475,6 +475,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sledgehammer-discover",
  "sledgehammer-scan",
  "sledgehammer-seh",
  "sledgehammer-trace",
