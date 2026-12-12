@@ -101,7 +101,11 @@ turn it off) Sledgehammer also scans the running game once, in the background: s
 EXEs (RDR2's among them) keep their code scrambled on disk and only show it while the
 game runs. It writes harvest-<id>.json next to the trace: strings, class names and
 which function calls which, no code. Stay in the game for at least 3 minutes so it
-finishes.
+finishes. Some protections decode parts of the code only when they are first
+used; add -HarvestEvery 10 to scan again every 10 minutes and merge what each pass
+finds into the same file. To combine harvests from several recordings of the same
+game build:
+  tools\sledgehammer-discover.exe merge-harvest <a.json> <b.json> ... --out <all.json>
 
 The trace lands in local\selftest\<run>\record\<id>.shtrace. It holds function
 addresses, counts, your key presses and timings only: no game files or memory. Load

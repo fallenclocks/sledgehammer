@@ -80,3 +80,131 @@ pub fn harvest_image(image: &PeImage<'_>, exe_sha256: &str, taken: &str) -> Harv
         graph: CallGraph::build(image).to_edges(),
     }
 }
+
+/// What [`Harvest::merge`] added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeCounts {
+    /// Strings not seen before, or new uses of known ones.
+    pub strings: usize,
+    /// Classes not seen before, or with more vtables than before.
+    pub classes: usize,
+    /// Registries not seen before, or with more entries than before.
+    pub registries: usize,
+    /// Call edges not seen before.
+    pub call_edges: usize,
+    /// Global references not seen before.
+    pub globals: usize,
+}
+
+impl MergeCounts {
+    /// `true` when nothing was added.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.strings == 0
+            && self.classes == 0
+            && self.registries == 0
+            && self.call_edges == 0
+            && self.globals == 0
+    }
+}
+
+impl Harvest {
+    /// Adds what a later harvest of the same image found: code decoded only once it is
+    /// first used shows up in later passes. Nothing already found is dropped. `taken`
+    /// and the image summary come from `later`.
+    pub fn merge(&mut self, later: Self) -> MergeCounts {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut added = MergeCounts::default();
+        self.taken = later.taken;
+        self.catalog.image = later.catalog.image;
+
+        let mut classes: BTreeMap<String, usize> = self
+            .catalog
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.decorated.clone(), i))
+            .collect();
+        for c in later.catalog.classes {
+            match classes.get(&c.decorated) {
+                Some(&i) => {
+                    if c.vtables.len() > self.catalog.classes[i].vtables.len() {
+                        self.catalog.classes[i] = c;
+                        added.classes += 1;
+                    }
+                }
+                None => {
+                    classes.insert(c.decorated.clone(), self.catalog.classes.len());
+                    self.catalog.classes.push(c);
+                    added.classes += 1;
+                }
+            }
+        }
+
+        let mut strings: BTreeMap<(u32, String), usize> = self
+            .catalog
+            .strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((s.rva.0, s.text.clone()), i))
+            .collect();
+        for s in later.catalog.strings {
+            match strings.get(&(s.rva.0, s.text.clone())) {
+                Some(&i) => {
+                    let known = &mut self.catalog.strings[i].uses;
+                    let before = known.len();
+                    for u in s.uses {
+                        if !known.iter().any(|k| k.insn == u.insn) {
+                            known.push(u);
+                        }
+                    }
+                    if known.len() > before {
+                        known.sort_by_key(|u| u.insn);
+                        added.strings += 1;
+                    }
+                }
+                None => {
+                    strings.insert((s.rva.0, s.text.clone()), self.catalog.strings.len());
+                    self.catalog.strings.push(s);
+                    added.strings += 1;
+                }
+            }
+        }
+        self.catalog.strings.sort_by_key(|s| s.rva);
+
+        for r in later.catalog.registries {
+            match self
+                .catalog
+                .registries
+                .iter_mut()
+                .find(|k| k.shape == r.shape)
+            {
+                Some(k) => {
+                    if r.entries.len() > k.entries.len() {
+                        *k = r;
+                        added.registries += 1;
+                    }
+                }
+                None => {
+                    self.catalog.registries.push(r);
+                    added.registries += 1;
+                }
+            }
+        }
+        self.catalog
+            .registries
+            .sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
+
+        let union = |mine: &mut Vec<(u32, u32)>, theirs: Vec<(u32, u32)>| -> usize {
+            let mut set: BTreeSet<(u32, u32)> = mine.drain(..).collect();
+            let before = set.len();
+            set.extend(theirs);
+            let n = set.len() - before;
+            *mine = set.into_iter().collect();
+            n
+        };
+        added.call_edges = union(&mut self.graph.calls, later.graph.calls);
+        added.globals = union(&mut self.graph.globals, later.graph.globals);
+        added
+    }
+}

@@ -5,18 +5,19 @@
 //! copies the game's own module from memory into a private buffer (pages it cannot read
 //! stay zero), and runs [`sledgehammer_discover::live::harvest_image`] on the copy on a
 //! low-priority background thread. Only the result is written: strings, class names,
-//! registries and call edges. The copy itself never leaves memory.
+//! registries and call edges. The copy itself never leaves memory. Later passes (code
+//! some protections decode only on first use) are merged into the same file.
 
 #![allow(unsafe_code)] // Module and page queries are FFI; the copy reads game memory.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sledgehammer_discover::live::harvest_image;
+use sledgehammer_discover::live::{harvest_image, Harvest, MergeCounts};
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -28,35 +29,43 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::sampler::sha256_file;
 
-/// What a harvest found, in counts (safe to share).
+/// One harvest pass, in counts (safe to share).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HarvestSummary {
+    /// 1 for the first pass.
+    pub pass: u32,
     /// Bytes of the module copied.
     pub image_bytes: u64,
     /// Bytes that could not be read (left zero).
     pub unreadable_bytes: u64,
-    /// RTTI classes.
+    /// RTTI classes in the file after this pass.
     pub classes: usize,
-    /// Code-referenced strings.
+    /// Code-referenced strings in the file after this pass.
     pub strings: usize,
-    /// Name/function registries.
+    /// Name/function registries in the file after this pass.
     pub registries: usize,
-    /// Distinct call edges.
+    /// Distinct call edges in the file after this pass.
     pub call_edges: usize,
+    /// What this pass added to the earlier ones (all of it for the first pass).
+    pub added: MergeCounts,
     /// Milliseconds the copy and harvest took.
     pub millis: u64,
 }
 
-/// A harvest running on its own thread.
+type Results = Arc<Mutex<Vec<Result<HarvestSummary, String>>>>;
+
+/// Harvest passes running on their own thread.
 pub struct Harvester {
     cancel: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<HarvestSummary, String>>>,
+    results: Results,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Harvester {
-    /// Waits `delay` (cancellable), then harvests the main module of this process into
-    /// `out` (JSON, see [`sledgehammer_discover::live::Harvest`]). `exe` is hashed so the
-    /// file matches its build; `taken` says when, in words.
+    /// Waits `first` (cancellable), then harvests the main module of this process into
+    /// `out` (JSON, see [`sledgehammer_discover::live::Harvest`]); with `every`, harvests
+    /// again at that interval until cancelled, merging what each pass adds into the same
+    /// file. `exe` is hashed so the file matches its build.
     ///
     /// # Errors
     ///
@@ -64,11 +73,12 @@ impl Harvester {
     pub fn start(
         out: PathBuf,
         exe: PathBuf,
-        delay: Duration,
-        taken: String,
+        first: Duration,
+        every: Option<Duration>,
     ) -> std::io::Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
+        let results: Results = Arc::default();
+        let (flag, sink) = (Arc::clone(&cancel), Arc::clone(&results));
         let thread = std::thread::Builder::new()
             .name("sledgehammer-harvest".into())
             .spawn(move || {
@@ -76,38 +86,70 @@ impl Harvester {
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                 }
-                let until = Instant::now() + delay;
-                while Instant::now() < until {
-                    if flag.load(Ordering::Acquire) {
-                        return Err("cancelled before it started".into());
+                let begun = Instant::now();
+                let push = |r| {
+                    if let Ok(mut v) = sink.lock() {
+                        v.push(r);
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                };
+                let sha = match sha256_file(&exe) {
+                    Ok(s) => s,
+                    Err(e) => return push(Err(format!("{}: {e}", exe.display()))),
+                };
+                let mut merged: Option<Harvest> = None;
+                let mut next = first;
+                let mut pass = 0u32;
+                loop {
+                    while begun.elapsed() < next {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    pass += 1;
+                    let taken = format!(
+                        "in-process, {pass} pass(es), the last {} s after the first frame",
+                        begun.elapsed().as_secs()
+                    );
+                    push(run(&out, &sha, &taken, pass, &mut merged));
+                    match every {
+                        Some(e) if !e.is_zero() => next = begun.elapsed() + e,
+                        _ => return,
+                    }
                 }
-                run(&out, &exe, &taken)
             })?;
         Ok(Self {
             cancel,
+            results,
             thread: Some(thread),
         })
     }
 
-    /// `true` once the harvest has finished (or failed).
+    /// Results of the passes finished since the last call.
+    #[must_use]
+    pub fn drain(&self) -> Vec<Result<HarvestSummary, String>> {
+        self.results
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    /// `true` once no more passes will run.
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Waits for the result.
-    ///
-    /// # Errors
-    ///
-    /// Why the harvest failed.
-    pub fn join(mut self) -> Result<HarvestSummary, String> {
-        self.thread
-            .take()
-            .ok_or_else(|| "already joined".to_owned())?
-            .join()
-            .map_err(|_| "the harvest thread panicked".to_owned())?
+    /// Waits until no more passes will run (only returns on its own without `every`),
+    /// then returns every result not yet drained.
+    #[must_use]
+    pub fn join(mut self) -> Vec<Result<HarvestSummary, String>> {
+        if let Some(t) = self.thread.take() {
+            if t.join().is_err() {
+                return vec![Err("the harvest thread panicked".to_owned())];
+            }
+        }
+        self.drain()
     }
 }
 
@@ -120,35 +162,54 @@ impl Drop for Harvester {
 
 fn run(
     out: &std::path::Path,
-    exe: &std::path::Path,
+    sha: &str,
     taken: &str,
+    pass: u32,
+    merged: &mut Option<Harvest>,
 ) -> Result<HarvestSummary, String> {
     let started = Instant::now();
-    let sha = sha256_file(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     let (base, copy, unreadable) = copy_main_module()?;
     let image = PeImage::from_mapped(&copy, base).map_err(|e| e.to_string())?;
-    let h = harvest_image(&image, &sha, taken);
-    let counts = h.catalog.counts();
-    let summary = HarvestSummary {
-        image_bytes: copy.len() as u64,
-        unreadable_bytes: unreadable,
-        classes: counts.classes,
-        strings: counts.referenced_strings,
-        registries: counts.registries,
-        call_edges: h.graph.calls.len(),
-        millis: 0,
-    };
+    let h = harvest_image(&image, sha, taken);
+    let image_bytes = copy.len() as u64;
+    drop(image);
     drop(copy);
+    let added = match merged {
+        Some(m) => m.merge(h),
+        None => {
+            let counts = h.catalog.counts();
+            let first = MergeCounts {
+                strings: counts.referenced_strings,
+                classes: counts.classes,
+                registries: counts.registries,
+                call_edges: h.graph.calls.len(),
+                globals: h.graph.globals.len(),
+            };
+            *merged = Some(h);
+            first
+        }
+    };
+    let Some(m) = merged.as_ref() else {
+        return Err("nothing harvested".into());
+    };
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let tmp = out.with_extension("tmp");
     let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    serde_json::to_writer(std::io::BufWriter::new(file), &h).map_err(|e| e.to_string())?;
+    serde_json::to_writer(std::io::BufWriter::new(file), m).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let counts = m.catalog.counts();
     Ok(HarvestSummary {
+        pass,
+        image_bytes,
+        unreadable_bytes: unreadable,
+        classes: counts.classes,
+        strings: counts.referenced_strings,
+        registries: counts.registries,
+        call_edges: m.graph.calls.len(),
+        added,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        ..summary
     })
 }
 

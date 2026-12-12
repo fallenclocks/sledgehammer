@@ -132,6 +132,10 @@ pub struct Plan {
     /// first frame, for EXEs whose code is protected on disk (0: no harvest).
     #[serde(default)]
     pub record_harvest_seconds: u64,
+    /// Record scenario: after the first harvest, harvest again this often and merge
+    /// what each pass adds into the same file (0: once).
+    #[serde(default)]
+    pub record_harvest_every_seconds: u64,
 }
 
 impl Default for Plan {
@@ -151,6 +155,7 @@ impl Default for Plan {
             play_script: None,
             play_start_now: false,
             record_harvest_seconds: 0,
+            record_harvest_every_seconds: 0,
         }
     }
 }
@@ -221,6 +226,11 @@ impl Plan {
         }
         if !(10..=10_000).contains(&self.record_window_ms) {
             return Err(PlanError::Invalid("record_window_ms must be 10 to 10000"));
+        }
+        if self.record_harvest_every_seconds != 0 && self.record_harvest_every_seconds < 60 {
+            return Err(PlanError::Invalid(
+                "record_harvest_every_seconds must be 0 or at least 60",
+            ));
         }
         if self.record_harvest_seconds > 3600 {
             return Err(PlanError::Invalid(
@@ -301,6 +311,7 @@ mod tests {
             r#"{"scenario":"full","play_script":"play.json"}"#,
             r#"{"scenario":"record","play_script":"../x.json"}"#,
             r#"{"scenario":"record","record_harvest_seconds":4000}"#,
+            r#"{"scenario":"record","record_harvest_every_seconds":5}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");

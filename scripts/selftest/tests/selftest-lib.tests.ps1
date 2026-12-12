@@ -67,6 +67,8 @@ Assert-That (@($rows | Where-Object { $_.id -eq 'record.file' -and $_.status -eq
 Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' }).Count -eq 0) 'no harvest row when no harvest was asked for'
 $harvested = New-Plan $dummy 'record' 'abc' 'x.exe' 600 '' $false 120
 Assert-That ($harvested.record_harvest_seconds -eq 120) 'the harvest delay goes into the plan'
+$repeated = New-Plan $dummy 'record' 'abc' 'x.exe' 600 '' $false 120 600
+Assert-That ($repeated.record_harvest_every_seconds -eq 600) 'the harvest interval goes into the plan'
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @(); Harvests = @(); HarvestSeconds = 120 })
 Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' -and $_.status -eq 'WARN' }).Count -eq 1) 'a missing harvest file warns'
 

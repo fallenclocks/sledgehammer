@@ -278,8 +278,9 @@ impl TestCore {
                 .root
                 .join("_runtime/harvest")
                 .join(format!("{}.json", self.plan.nonce));
-            let taken = format!("in-process, {secs} s after the first frame");
-            match Harvester::start(file, exe.clone(), Duration::from_secs(secs), taken) {
+            let every = Some(Duration::from_secs(self.plan.record_harvest_every_seconds))
+                .filter(|d| !d.is_zero());
+            match Harvester::start(file, exe.clone(), Duration::from_secs(secs), every) {
                 Ok(h) => self.harvester = Some(h),
                 Err(e) => self.case(
                     RECORD_HARVEST,
@@ -407,29 +408,34 @@ impl TestCore {
         self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
     }
 
-    /// Record scenario: reports the harvest once it has finished.
+    /// Record scenario: reports each harvest pass as it finishes.
     fn poll_harvest(&mut self) {
-        if !self.harvester.as_ref().is_some_and(Harvester::is_finished) {
-            return;
-        }
-        let Some(h) = self.harvester.take() else {
-            return;
-        };
-        match h.join() {
-            Ok(s) => {
-                let detail = format!(
-                    "{} strings, {} classes, {} registries, {} call edges; {} MB copied ({} KB unreadable) in {} s",
-                    s.strings,
-                    s.classes,
-                    s.registries,
-                    s.call_edges,
-                    s.image_bytes >> 20,
-                    s.unreadable_bytes >> 10,
-                    s.millis / 1000
-                );
-                self.case(RECORD_HARVEST, Status::Pass, &detail);
+        let Some(h) = &self.harvester else { return };
+        let results = h.drain();
+        let finished = h.is_finished();
+        for r in results {
+            match r {
+                Ok(s) => {
+                    let detail = format!(
+                        "pass {}: {} strings, {} classes, {} registries, {} call edges (added {} strings, {} call edges); {} MB copied ({} KB unreadable) in {} s",
+                        s.pass,
+                        s.strings,
+                        s.classes,
+                        s.registries,
+                        s.call_edges,
+                        s.added.strings,
+                        s.added.call_edges,
+                        s.image_bytes >> 20,
+                        s.unreadable_bytes >> 10,
+                        s.millis / 1000
+                    );
+                    self.case(RECORD_HARVEST, Status::Pass, &detail);
+                }
+                Err(e) => self.case(RECORD_HARVEST, Status::Fail, &e),
             }
-            Err(e) => self.case(RECORD_HARVEST, Status::Fail, &e),
+        }
+        if finished {
+            self.harvester = None;
         }
     }
 
