@@ -61,7 +61,7 @@ fn answer_key() -> Vec<(String, u32)> {
         .collect()
 }
 
-fn catalog() -> Catalog {
+fn catalog() -> (Catalog, String) {
     static START: std::sync::Once = std::sync::Once::new();
     // SAFETY: Starts the game once (the tests run in parallel); keeps the help text and
     // the registration code reachable.
@@ -71,12 +71,15 @@ fn catalog() -> Catalog {
     });
     let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     let image = PeImage::from_file_bytes(&bytes).unwrap();
-    harvest(&image)
+    (
+        harvest(&image),
+        sledgehammer_discover::naming::file_sha256(&bytes),
+    )
 }
 
 #[test]
 fn static_discovery_matches_the_answer_key() {
-    let catalog = catalog();
+    let (catalog, sha) = catalog();
     let key = answer_key();
     assert_eq!(key.len(), 9);
 
@@ -95,7 +98,7 @@ fn static_discovery_matches_the_answer_key() {
     }
 
     // Names: from the game's own help text, through the hash.
-    let book = rule_names(&catalog);
+    let book = rule_names(&catalog, &sha).unwrap();
     let mut right = 0usize;
     let mut wrong = Vec::new();
     for (name, rva) in &key {
@@ -187,7 +190,7 @@ fn ask(req: &Value) -> Value {
 
 #[test]
 fn a_health_watchpoint_names_the_class_field_and_override() {
-    let catalog = catalog();
+    let (catalog, _) = catalog();
     // SAFETY: The player exists after ka_start (in catalog()).
     let (health, offset) = unsafe { (ffi::ka_player_health() as u64, ffi::ka_health_offset()) };
     let player = health - offset as u64;

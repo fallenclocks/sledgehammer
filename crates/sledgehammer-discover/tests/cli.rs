@@ -78,8 +78,11 @@ fn bind_writes_an_anchor_table_and_rust() {
     let exe = dir.path().join("game.exe");
     std::fs::write(&exe, &fx.file).unwrap();
     let img = sledgehammer_scan::PeImage::from_file_bytes(&fx.file).unwrap();
-    let book =
-        sledgehammer_discover::naming::rule_names(&sledgehammer_discover::catalog::harvest(&img));
+    let book = sledgehammer_discover::naming::rule_names(
+        &sledgehammer_discover::catalog::harvest(&img),
+        &sledgehammer_discover::naming::file_sha256(&fx.file),
+    )
+    .unwrap();
     let names = dir.path().join("names.json");
     std::fs::write(&names, serde_json::to_vec(&book).unwrap()).unwrap();
     let out_dir = dir.path().join("out");
@@ -203,4 +206,70 @@ fn bad_usage_exits_1() {
     assert_eq!(run(&["catalog", "x.exe"]).0, 1);
     assert_eq!(run(&["bind", "x.exe", "--out", "d"]).0, 1);
     assert_eq!(run(&[]).0, 0);
+}
+
+#[test]
+fn legacy_names_require_explicit_migration_and_a_fresh_destination() {
+    let fx = call_graph_game();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("original.exe");
+    let source = dir.path().join("legacy.json");
+    let target = dir.path().join("new.json");
+    let out = dir.path().join("bindings");
+    std::fs::write(&exe, &fx.file).unwrap();
+    let exe = exe.to_str().unwrap();
+    let source = source.to_str().unwrap();
+    let target = target.to_str().unwrap();
+    let legacy = serde_json::json!({
+        "format": 1, "names": { (fx.f[8].to_string()): {
+            "rva": sledgehammer_scan::Rva(fx.f[8]), "name": "Spawn", "confidence": 0.9, "evidence": "ai_proposed"
+        }}
+    });
+    let original = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(source, &original).unwrap();
+    let bind = |names: &str| {
+        run(&[
+            "bind",
+            exe,
+            "--names",
+            names,
+            "--out",
+            out.to_str().unwrap(),
+        ])
+    };
+    let migrate =
+        |from: &str, to: &str| run(&["migrate-names", from, "--original-exe", exe, "--out", to]);
+
+    let (code, text) = run(&["inspect-names", source, "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        legacy
+    );
+    assert_eq!(bind(source).0, 1);
+    assert!(!out.exists());
+    assert_eq!(run(&["migrate-names", source, "--out", target]).0, 1);
+    assert!(!std::path::Path::new(target).exists());
+    assert_eq!(migrate(source, source).0, 1);
+    let (code, text) = migrate(source, target);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    let migrated = std::fs::read(target).unwrap();
+    let book: serde_json::Value = serde_json::from_slice(&migrated).unwrap();
+    assert_eq!(book["names"], legacy["names"]);
+    assert_eq!(book["format"], 2);
+    assert_eq!(bind(target).0, 0);
+    assert_eq!(migrate(source, target).0, 1);
+
+    let table = out.join("anchors.json");
+    std::fs::write(&table, "original").unwrap();
+    let mut other = fx.file.clone();
+    other.push(0);
+    std::fs::write(exe, other).unwrap();
+    assert_eq!(bind(target).0, 1);
+    assert_eq!(std::fs::read_to_string(&table).unwrap(), "original");
+    let another = dir.path().join("another.json");
+    assert_eq!(migrate(target, another.to_str().unwrap()).0, 1);
+    assert!(!another.exists());
+    assert_eq!(std::fs::read(target).unwrap(), migrated);
 }

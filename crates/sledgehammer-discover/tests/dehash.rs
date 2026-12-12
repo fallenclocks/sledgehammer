@@ -78,7 +78,7 @@ fn registry_names_come_back() {
         );
     }
 
-    let book = rule_names(&catalog);
+    let book = rule_names(&catalog, &"ab".repeat(32)).unwrap();
     let r = book.get(Rva(0x1000)).unwrap();
     assert!(r.name.eq_ignore_ascii_case("weapon_pistol"));
     assert_eq!(r.evidence, Evidence::RegistryName);

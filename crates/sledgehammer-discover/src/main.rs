@@ -9,10 +9,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sledgehammer_discover::bindings::{self, BindOptions};
 use sledgehammer_discover::live::Harvest;
-use sledgehammer_discover::naming::{Evidence, NameBook};
+use sledgehammer_discover::naming::{file_sha256, Evidence, NameBook};
 use sledgehammer_discover::{catalog, discover, drill};
 use sledgehammer_scan::{enumerate_classes, PeImage};
 
@@ -36,6 +35,10 @@ Game strings and names (keep on your PC):
   catalog <game.exe> --out <file.json>  harvest everything (classes, referenced
                                         strings, name/function registries) into a
                                         JSON catalog; prints counts only
+  inspect-names <names.json>            read an unbound legacy or current name book
+  migrate-names <legacy.json> --original-exe <game.exe> --out <new.json>
+                                        associate legacy names with the original
+                                        build and create a separate name book
   bind <game.exe> --names <names.json> --out <dir> [--min-evidence G]
                                         turn named functions (from sledgehammer-mcp)
                                         into anchors.json (checked signatures plus this
@@ -70,6 +73,7 @@ struct Args {
     limit: Option<usize>,
     out: Option<String>,
     names: Option<String>,
+    original_exe: Option<String>,
     min_evidence: Option<Evidence>,
 }
 
@@ -81,6 +85,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         limit: None,
         out: None,
         names: None,
+        original_exe: None,
         min_evidence: None,
     };
     let mut it = args.iter();
@@ -96,6 +101,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--limit" => out.limit = Some(number("--limit")?),
             "--out" => {
                 out.out = Some(it.next().ok_or("--out needs a file path")?.clone());
+            }
+            "--original-exe" => {
+                out.original_exe =
+                    Some(it.next().ok_or("--original-exe needs a file path")?.clone());
             }
             "--names" => {
                 out.names = Some(it.next().ok_or("--names needs a file path")?.clone());
@@ -175,6 +184,31 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             need(1)?;
             let out = a.out.as_deref().ok_or("catalog needs --out <file.json>")?;
             write_catalog(&a.positional[0], out, a.json)
+        }
+        "inspect-names" => {
+            need(1)?;
+            let book = NameBook::inspect(&read(&a.positional[0])?)?;
+            print(&book)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "migrate-names" => {
+            need(1)?;
+            let original = a
+                .original_exe
+                .as_deref()
+                .ok_or("migrate-names needs --original-exe <game.exe>")?;
+            let out = a
+                .out
+                .as_deref()
+                .ok_or("migrate-names needs --out <new.json>")?;
+            let book = NameBook::inspect(&read(&a.positional[0])?)?.migrate(&read(original)?)?;
+            book.save(Path::new(out), &book.exe_sha256, None)?;
+            if a.json {
+                print(&serde_json::json!({"format": book.format, "names": book.names.len()}))?;
+            } else {
+                println!("migrated {} names to {out}", book.names.len());
+            }
+            Ok(ExitCode::SUCCESS)
         }
         "bind" => {
             need(1)?;
@@ -301,14 +335,10 @@ fn bind(
 ) -> Result<ExitCode, String> {
     let bytes = read(path)?;
     let img = image(path, &bytes)?;
-    let book: NameBook = serde_json::from_slice(&read(names)?)
-        .map_err(|e| format!("{names}: not a name book: {e}"))?;
-    let sha: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha = file_sha256(&bytes);
+    let book = NameBook::open(&read(names)?, &sha).map_err(|e| format!("{names}: {e}"))?;
     let cat = catalog::harvest(&img);
-    let b = bindings::bind(&img, &sha, &cat, &book, options);
+    let b = bindings::bind(&img, &sha, &cat, &book, options)?;
     let dir = Path::new(out);
     std::fs::create_dir_all(dir).map_err(|e| format!("{out}: {e}"))?;
     let table = serde_json::to_string_pretty(&b.table).map_err(|e| e.to_string())?;
