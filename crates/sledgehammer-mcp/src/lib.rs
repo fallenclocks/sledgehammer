@@ -828,7 +828,7 @@ fn tool_list(traces: bool) -> Value {
         },
         {
             "name": "function_context",
-            "description": "One function: its name, strings, registry names, vtable slots, callers, callees (named first) and the globals it shares with named functions.",
+            "description": "One function: its name, strings, registry names, vtable slots, callers, callees (named first, tail calls included) and the globals it shares with named functions, with who writes each.",
             "inputSchema": { "type": "object", "properties": { "rva": rva }, "required": ["rva"] }
         },
         {

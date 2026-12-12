@@ -285,6 +285,11 @@ pub struct GlobalUse {
     pub named_users: Vec<Neighbour>,
     /// How many functions touch it in all.
     pub users: usize,
+    /// `true` when this function writes it (rather than only reading it or taking its
+    /// address).
+    pub writes: bool,
+    /// How many functions write it in all.
+    pub writers: usize,
 }
 
 /// Lookups the context builder needs, built once per catalog.
@@ -370,6 +375,8 @@ impl ContextIndex {
                 GlobalUse {
                     rva: g,
                     named_users: named,
+                    writes: graph.writes(rva, g),
+                    writers: users.iter().filter(|u| graph.writes(**u, g)).count(),
                     users: users.len(),
                 }
             })
