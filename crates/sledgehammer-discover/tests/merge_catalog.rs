@@ -94,7 +94,7 @@ fn contradictory_targets_do_not_produce_rule_names() {
     assert_eq!(added.registries, 1);
     assert_eq!(merged.catalog.registries[0].entries.len(), 5);
 
-    let names = rule_names(&merged.catalog);
+    let names = rule_names(&merged.catalog, &merged.exe_sha256).unwrap();
     assert_eq!(merged.catalog.registries[0].conflicts().len(), 2);
     let index = ContextIndex::new(&merged.catalog);
     assert!(index.primary_class(original).is_none());

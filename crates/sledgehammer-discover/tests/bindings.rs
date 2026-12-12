@@ -53,7 +53,7 @@ fn confirmed_names_become_anchors_that_resolve() {
     let fx = call_graph_game();
     let img = PeImage::from_file_bytes(&fx.file).unwrap();
     let cat = harvest(&img);
-    let mut book = rule_names(&cat);
+    let mut book = rule_names(&cat, SHA).unwrap();
     book.set_signature(Rva(fx.f[0]), Some("fn(ptr, f32) -> bool".into()));
     book.offer(NameRecord {
         rva: Rva(fx.f[8]),
@@ -65,7 +65,8 @@ fn confirmed_names_become_anchors_that_resolve() {
         alias: None,
     });
 
-    let b = bind(&img, SHA, &cat, &book, &BindOptions::default());
+    assert!(bind(&img, &"00".repeat(32), &cat, &book, &BindOptions::default()).is_err());
+    let b = bind(&img, SHA, &cat, &book, &BindOptions::default()).unwrap();
     let c = b.counts();
     assert_eq!(c.below_floor, 1, "the AI guess stays out: {c:?}");
     assert_eq!((c.bound, c.skipped), (9, 0), "{:?}", b.skipped);
@@ -102,7 +103,8 @@ fn confirmed_names_become_anchors_that_resolve() {
             min_evidence: Evidence::AiProposed,
             min_confidence: 0.0,
         },
-    );
+    )
+    .unwrap();
     let spawn = all
         .bound
         .iter()
