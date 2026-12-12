@@ -48,7 +48,7 @@ fn ai_names_a_function_through_the_tools() {
     );
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 14);
     let ok = call(
         &mut rpc,
         "check_play_script",
