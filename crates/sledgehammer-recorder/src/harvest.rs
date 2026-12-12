@@ -175,7 +175,7 @@ fn run(
     drop(image);
     drop(copy);
     let added = match merged {
-        Some(m) => m.merge(h),
+        Some(m) => m.merge(h)?,
         None => {
             let counts = h.catalog.counts();
             let first = MergeCounts {
@@ -184,6 +184,7 @@ fn run(
                 registries: counts.registries,
                 call_edges: h.graph.calls.len(),
                 globals: h.graph.globals.len(),
+                global_writes: h.graph.global_writes.len(),
             };
             *merged = Some(h);
             first

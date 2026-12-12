@@ -111,7 +111,10 @@ fn main() -> ExitCode {
         if let Some(h) = found.harvest {
             match &mut merged {
                 Some(m) => {
-                    m.merge(h);
+                    if let Err(e) = m.merge(h) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
                 None => merged = Some(h),
             }

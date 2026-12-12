@@ -340,14 +340,12 @@ fn merge_harvests(files: &[String], out: &str, json: bool) -> Result<ExitCode, S
             .map_err(|e| format!("{f}: not a harvest file: {e}"))?;
         match &mut merged {
             None => {
-                h.check(&h.exe_sha256.clone())
-                    .map_err(|e| format!("{f}: {e}"))?;
+                h.check(&h.exe_sha256).map_err(|e| format!("{f}: {e}"))?;
                 report.push(serde_json::json!({ "file": f, "first": true }));
                 merged = Some(h);
             }
             Some(m) => {
-                h.check(&m.exe_sha256).map_err(|e| format!("{f}: {e}"))?;
-                let added = m.merge(h);
+                let added = m.merge(h).map_err(|e| format!("{f}: {e}"))?;
                 report.push(serde_json::json!({ "file": f, "added": added }));
             }
         }
@@ -358,18 +356,28 @@ fn merge_harvests(files: &[String], out: &str, json: bool) -> Result<ExitCode, S
     let c = m.catalog.counts();
     if json {
         print(
-            &serde_json::json!({ "files": report, "strings": c.referenced_strings, "classes": c.classes, "registries": c.registries, "call_edges": m.graph.calls.len() }),
+            &serde_json::json!({
+                "files": report,
+                "strings": c.referenced_strings,
+                "classes": c.classes,
+                "registries": c.registries,
+                "call_edges": m.graph.calls.len(),
+                "globals": m.graph.globals.len(),
+                "global_writes": m.graph.global_writes.len(),
+            }),
         )?;
     } else {
         for r in &report {
             println!("{r}");
         }
         println!(
-            "merged: {} strings, {} classes, {} registries, {} call edges, written to {out} (holds game strings: keep it on your PC)",
+            "merged: {} strings, {} classes, {} registries, {} call edges, {} globals, {} global writes, written to {out} (holds game strings: keep it on your PC)",
             c.referenced_strings,
             c.classes,
             c.registries,
-            m.graph.calls.len()
+            m.graph.calls.len(),
+            m.graph.globals.len(),
+            m.graph.global_writes.len()
         );
     }
     Ok(ExitCode::SUCCESS)
