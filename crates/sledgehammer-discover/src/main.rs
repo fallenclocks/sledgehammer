@@ -355,17 +355,15 @@ fn merge_harvests(files: &[String], out: &str, json: bool) -> Result<ExitCode, S
     std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
     let c = m.catalog.counts();
     if json {
-        print(
-            &serde_json::json!({
-                "files": report,
-                "strings": c.referenced_strings,
-                "classes": c.classes,
-                "registries": c.registries,
-                "call_edges": m.graph.calls.len(),
-                "globals": m.graph.globals.len(),
-                "global_writes": m.graph.global_writes.len(),
-            }),
-        )?;
+        print(&serde_json::json!({
+            "files": report,
+            "strings": c.referenced_strings,
+            "classes": c.classes,
+            "registries": c.registries,
+            "call_edges": m.graph.calls.len(),
+            "globals": m.graph.globals.len(),
+            "global_writes": m.graph.global_writes.len(),
+        }))?;
     } else {
         for r in &report {
             println!("{r}");
