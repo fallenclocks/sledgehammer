@@ -118,6 +118,21 @@ were running. It changes no game code and installs no hooks of its own. Expect a
 percent of extra CPU while recording.
 
 
+Run the whole discovery pipeline on a game
+------------------------------------------
+The tools folder holds the developer tools. Open a terminal in this folder. Apart from
+"survey" and the counts the tools print, every file they write holds the game's own
+names and strings: keep those files on this PC (local\ is a good place).
+  1. tools\sledgehammer-discover.exe survey "<game EXE>"
+       counts only, safe to paste
+  2. Record a session (above), and later play scripts.
+  3. Let an AI model name functions over MCP, for example in Claude Code:
+       claude mcp add sledgehammer -- "<this folder>\tools\sledgehammer-mcp.exe" "<game EXE>" --names "<this folder>\local\names.json" --trace "<the .shtrace file>"
+     then ask it to name functions with the sledgehammer tools.
+  4. tools\sledgehammer-discover.exe bind "<game EXE>" --names local\names.json --out local\bindings
+       writes anchors.json and bindings.rs and prints counts (safe to paste)
+
+
 Red Dead Redemption 2
 ---------------------
 - Story Mode only. Keep Steam online: with Steam offline the Rockstar Games Launcher
