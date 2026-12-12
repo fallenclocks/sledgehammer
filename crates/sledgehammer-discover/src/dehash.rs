@@ -244,7 +244,7 @@ pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
     // Every hash the registries hold, and where.
     let mut wanted: HashMap<u64, Vec<usize>> = HashMap::new();
     for (i, r) in catalog.registries.iter().enumerate() {
-        for e in &r.entries {
+        for e in r.unambiguous_entries() {
             if let EntryName::Hash(h) = e.name {
                 let list = wanted.entry(h).or_default();
                 if !list.contains(&i) {
