@@ -383,15 +383,32 @@ $MarkerName = '.sledgehammer-selftest'
 $ResultsRel = '_runtime\selftest\results.jsonl'
 $CrashRel = '_runtime\crashes'
 
+# Test-Path that explains "Access is denied": antivirus (Windows Defender) blocks or
+# quarantines a file it flags, and then even an existence check is refused. A proxy DLL
+# named version.dll is a common false positive.
+function Test-BundleFile([string]$path) {
+    try {
+        return (Test-Path -LiteralPath $path -ErrorAction Stop)
+    } catch {
+        $denied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+            ($_.FullyQualifiedErrorId -like '*Unauthorized*')
+        if (-not $denied) { throw }
+        Stop-WithMessage ("Windows refused access to $path.`n" +
+            "This usually means Windows Defender (or another antivirus) blocked or quarantined it.`n" +
+            "Open Windows Security > Virus & threat protection > Protection history and allow the file,`n" +
+            "or add this folder as an exclusion, then unzip the bundle again.")
+    }
+}
+
 function Find-BundleBinaries([string]$binDir) {
     # The bundle names the proxy version.dll; a cargo target folder names it after the crate.
-    $proxy = @('version.dll', 'sledgehammer_proxy_dll.dll') | ForEach-Object { Join-Path $binDir $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $proxy = @('version.dll', 'sledgehammer_proxy_dll.dll') | ForEach-Object { Join-Path $binDir $_ } | Where-Object { Test-BundleFile $_ } | Select-Object -First 1
     $core = Join-Path $binDir 'sledgehammer_core.dll'
     $watcher = Join-Path $binDir 'sledgehammer-crashwatch.exe'
     $missing = @()
     if (-not $proxy) { $missing += 'version.dll (or sledgehammer_proxy_dll.dll)' }
-    if (-not (Test-Path -LiteralPath $core)) { $missing += 'sledgehammer_core.dll' }
-    if (-not (Test-Path -LiteralPath $watcher)) { $missing += 'sledgehammer-crashwatch.exe' }
+    if (-not (Test-BundleFile $core)) { $missing += 'sledgehammer_core.dll' }
+    if (-not (Test-BundleFile $watcher)) { $missing += 'sledgehammer-crashwatch.exe' }
     if ($missing.Count -gt 0) {
         Stop-WithMessage ("The self-test binaries are missing from $binDir`:`n" + (($missing | ForEach-Object { "  - $_" }) -join "`n") +
             "`nUse the self-test bundle from CI, or build them (see README.txt) and pass -BinDir.")
