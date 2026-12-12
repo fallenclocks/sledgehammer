@@ -21,7 +21,7 @@
 //! the game's strings and class names, so it stays on the developer's machine.
 //! [`Catalog::counts`] is a summary of numbers only, safe to share.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
@@ -97,7 +97,7 @@ pub enum EntryName {
 }
 
 /// One name/function pair of a registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RegistryEntry {
     /// The name.
     pub name: EntryName,
@@ -106,7 +106,7 @@ pub struct RegistryEntry {
 }
 
 /// Where a registry was found.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "shape")]
 pub enum RegistryShape {
     /// A table in a data section.
@@ -133,11 +133,35 @@ pub struct Registry {
     /// Where and how.
     #[serde(flatten)]
     pub shape: RegistryShape,
-    /// Entries in image order.
+    /// Entries in image order for individual captures. Merged entries are sorted
+    /// by typed name and target. The original order survives in each source catalog.
     pub entries: Vec<RegistryEntry>,
 }
 
 impl Registry {
+    /// Keys with more than one target in this registry. Repeated identical rows
+    /// agree, and a text key and a numeric hash are distinct.
+    #[must_use]
+    pub fn conflicts(&self) -> BTreeSet<&EntryName> {
+        let mut first = HashMap::new();
+        let mut conflicts = BTreeSet::new();
+        for entry in &self.entries {
+            let target = first.entry(&entry.name).or_insert(entry.target);
+            if *target != entry.target {
+                conflicts.insert(&entry.name);
+            }
+        }
+        conflicts
+    }
+
+    /// Rows whose key resolves to a single target in this registry.
+    pub fn unambiguous_entries(&self) -> impl Iterator<Item = &RegistryEntry> {
+        let conflicts = self.conflicts();
+        self.entries
+            .iter()
+            .filter(move |e| !conflicts.contains(&e.name))
+    }
+
     /// `true` when the entries name functions by hash rather than by string.
     #[must_use]
     pub fn hashed(&self) -> bool {
@@ -145,6 +169,27 @@ impl Registry {
             .iter()
             .any(|e| matches!(e.name, EntryName::Hash(_)))
     }
+}
+
+/// Slot targets by subobject offset. An absent suffix means no observation. A
+/// `None` slot means conflicting targets, all retained in `class.vtables`. A
+/// conflict at one position leaves later positions at their original indices.
+#[must_use]
+pub fn vtable_slots(class: &RttiClass) -> BTreeMap<u32, Vec<Option<Rva>>> {
+    let mut by_offset = BTreeMap::<u32, Vec<Option<Rva>>>::new();
+    for table in &class.vtables {
+        let slots = by_offset.entry(table.offset).or_default();
+        for (i, &target) in table.slots.iter().enumerate() {
+            if let Some(prev) = slots.get_mut(i) {
+                if *prev != Some(target) {
+                    *prev = None;
+                }
+            } else {
+                slots.push(Some(target));
+            }
+        }
+    }
+    by_offset
 }
 
 /// Everything harvested from one image.
@@ -171,7 +216,7 @@ pub struct CatalogCounts {
     pub classes: usize,
     /// RTTI classes with at least one vtable.
     pub classes_with_vtables: usize,
-    /// Virtual methods across primary vtables.
+    /// Unambiguous virtual methods across primary vtables.
     pub virtual_methods: usize,
     /// Strings that code references.
     pub referenced_strings: usize,
@@ -212,7 +257,8 @@ impl Catalog {
             virtual_methods: self
                 .classes
                 .iter()
-                .filter_map(|c| c.primary().map(|v| v.slots.len()))
+                .filter_map(|c| vtable_slots(c).remove(&0))
+                .map(|slots| slots.iter().flatten().count())
                 .sum(),
             referenced_strings: self.strings.len(),
             functions_with_strings: functions_with_strings.len(),
