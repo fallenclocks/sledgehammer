@@ -1,0 +1,879 @@
+//! Import existing recordings without launching the game.
+//!
+//! The self-test bundle leaves each run in `local/selftest/<run>/` with a
+//! `results.jsonl` and, for the `record` scenario, `record/<id>.shtrace` plus
+//! `record/harvest-<id>.json`. [`import`] accepts that folder, one run, or one record
+//! directory, and sorts every file it finds into:
+//!
+//! * sessions: one per distinct trace file (by content digest), with its build
+//!   identity, coverage and warnings kept apart from its file stem and run;
+//! * harvests: paired with a trace of the same run and stem, or kept as build context
+//!   when nothing pairs them;
+//! * skipped files, each with a reason code.
+//!
+//! A trace whose header names no build is unverified and isolated: it is listed but
+//! never mixed into the build's sessions. A trace or harvest of another build is
+//! skipped. Copies of one file are counted once, and a copy collected again by a later
+//! run (the harness copies everything left in its trace folder) is marked stale there.
+//! Nothing here reads the game, and repeating an import of unchanged files gives the
+//! same result.
+//!
+//! [`compare`] then counts what each harvest adds over the disk index and how the
+//! sampled functions of each session overlap both. Disk, each harvest and the combined
+//! view stay separately countable; a function seen on a sampled stack is never
+//! confused with one only found in a catalog.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sledgehammer_scan::is_valid_sha256;
+use sledgehammer_trace::format::header_version;
+use sledgehammer_trace::{Trace, TraceError};
+
+use crate::live::Harvest;
+use crate::naming::file_sha256;
+
+/// Version of the records [`import`] and [`compare`] produce.
+pub const SCHEMA: u32 = 1;
+
+/// Most folder levels [`import`] descends below the folder it was given.
+pub const MAX_DEPTH: usize = 6;
+
+/// The self-test check that marks a recorder's first written windows.
+pub const SAMPLING_CHECK: &str = "record.sampling";
+
+/// How far a trace's build identity was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Identity {
+    /// The header names the selected EXE.
+    Verified,
+    /// The header names no build. Listed, never mixed with verified sessions.
+    Unverified,
+    /// No EXE was selected, so nothing could be checked (trace-only inspection).
+    Unchecked,
+}
+
+/// Why a file was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// Recorded or harvested on a different EXE.
+    OtherBuild,
+    /// The file could not be read.
+    Unreadable,
+    /// Not a trace, or its header is damaged.
+    DamagedHeader,
+    /// Written by a newer trace format.
+    NewerFormat,
+    /// Not valid harvest JSON.
+    BadJson,
+    /// A harvest that fails its own consistency checks or cannot merge.
+    InvalidHarvest,
+    /// A harvest whose build cannot be checked because no EXE was selected.
+    NoExe,
+}
+
+/// A file left out, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    /// Path under the imported folder, with `/` separators.
+    pub locator: String,
+    /// Reason code.
+    pub reason: Reason,
+    /// Short detail.
+    pub detail: String,
+}
+
+/// What the harness wrote about one run, if it wrote anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResults {
+    /// The run's own identifier.
+    pub run: Option<String>,
+    /// EXE the harness says it ran.
+    pub exe_sha256: Option<String>,
+    /// Status of the [`SAMPLING_CHECK`] check: an early checkpoint, not a count.
+    pub sampling: Option<String>,
+    /// Lines that were not valid JSON objects.
+    pub bad_lines: usize,
+}
+
+/// Counts that describe how complete a trace is. Every flag is independent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// Header format version (1: stack counts only, 2: leaf counts too).
+    pub version: u64,
+    /// Window length in milliseconds.
+    pub window_ms: u32,
+    /// Complete windows read.
+    pub windows: usize,
+    /// End of the last window or record, in milliseconds.
+    pub duration_ms: u64,
+    /// The file ended inside a record. Complete records before it are kept.
+    pub truncated: bool,
+    /// The recorder wrote its closing `record_end` event.
+    pub record_end: bool,
+    /// Gaps between consecutive windows longer than one window.
+    pub gaps: usize,
+    /// Milliseconds inside those gaps.
+    pub gap_ms: u64,
+    /// No window has leaf counts, so stack counts are the only count type.
+    pub missing_leaf: bool,
+    /// Input changes recorded (counts only; the inputs stay private).
+    pub inputs: usize,
+    /// Events recorded.
+    pub events: usize,
+}
+
+/// One distinct trace file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// SHA-256 of the trace file: the session's identity.
+    pub trace_sha256: String,
+    /// First location of the file, path order.
+    pub locator: String,
+    /// File name without `.shtrace`. Pairs it with `harvest-<stem>.json`.
+    pub stem: String,
+    /// Run folder it came from (the folder holding `results.jsonl`, else its own).
+    pub run: String,
+    /// Build named by the trace header (empty when it names none).
+    pub exe_sha256: String,
+    /// How far the build was checked.
+    pub identity: Identity,
+    /// The paired harvest's digest, when one matched run and stem.
+    pub harvest_sha256: Option<String>,
+    /// What the run's `results.jsonl` said.
+    pub results: Option<RunResults>,
+    /// How complete the trace is.
+    pub coverage: Coverage,
+    /// Further copies of the same file. Copies in a later run are stale collections.
+    pub copies: Vec<String>,
+    /// Later runs that collected this file again.
+    pub stale_in: Vec<String>,
+    /// Anything that limits what the trace can support.
+    pub warnings: Vec<String>,
+}
+
+/// How a harvest relates to the sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestRole {
+    /// Same run and stem as a trace of this build.
+    Paired,
+    /// Same build, no matching trace: build context only.
+    Context,
+}
+
+/// One distinct harvest file of the selected build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestSource {
+    /// SHA-256 of the file.
+    pub sha256: String,
+    /// First location of the file.
+    pub locator: String,
+    /// `<stem>` of `harvest-<stem>.json`.
+    pub stem: String,
+    /// Run folder.
+    pub run: String,
+    /// Paired or context.
+    pub role: HarvestRole,
+    /// The paired trace's digest.
+    pub trace_sha256: Option<String>,
+    /// When and how the harvest says it was taken.
+    pub taken: String,
+    /// Functions the harvest names in calls, globals or registries.
+    pub functions: usize,
+    /// Further copies of the same file.
+    pub copies: Vec<String>,
+}
+
+/// Everything found under one folder.
+#[derive(Debug, Default)]
+pub struct Import {
+    /// The selected EXE, when one was given.
+    pub exe_sha256: Option<String>,
+    /// Distinct traces in path order, verified and isolated alike.
+    pub sessions: Vec<Session>,
+    /// Distinct harvests of the selected build, in path order.
+    pub harvests: Vec<HarvestSource>,
+    /// Files left out.
+    pub skipped: Vec<Skipped>,
+    /// Trace contents, parallel to [`Import::sessions`].
+    pub traces: Vec<Trace>,
+    /// Harvest contents, parallel to [`Import::harvests`].
+    pub harvest_data: Vec<Harvest>,
+    /// Every harvest of the selected build merged in path order.
+    pub combined: Option<Harvest>,
+}
+
+impl Import {
+    /// Sessions of the selected build whose identity was verified.
+    pub fn verified(&self) -> impl Iterator<Item = (&Session, &Trace)> {
+        self.sessions
+            .iter()
+            .zip(&self.traces)
+            .filter(|(s, _)| s.identity == Identity::Verified)
+    }
+}
+
+/// Functions a harvest knows of: call endpoints, global users and registry targets.
+#[must_use]
+pub fn harvest_functions(h: &Harvest) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for &(a, b) in &h.graph.calls {
+        out.insert(a);
+        out.insert(b);
+    }
+    out.extend(h.graph.globals.iter().map(|g| g.0));
+    for r in &h.catalog.registries {
+        out.extend(r.entries.iter().map(|e| e.target.0));
+    }
+    out
+}
+
+/// Functions a trace saw, and which count type it used.
+#[must_use]
+pub fn sampled_functions(t: &Trace) -> (BTreeSet<u32>, &'static str) {
+    let leaf = t.windows.iter().any(|w| !w.leaf.is_empty());
+    let set = t
+        .windows
+        .iter()
+        .flat_map(|w| if leaf { &w.leaf } else { &w.hits })
+        .map(|h| h.0)
+        .collect();
+    (set, if leaf { "leaf" } else { "stack" })
+}
+
+fn label(root: &Path, p: &Path) -> String {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    let s = rel
+        .iter()
+        .map(|c| c.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if s.is_empty() {
+        ".".into()
+    } else {
+        s
+    }
+}
+
+// Regular files only, no links, path order (run folders are named by date).
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((e.path(), depth + 1));
+                }
+            } else if meta.is_file() {
+                files.push(e.path());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Reads one `results.jsonl`. Bad lines are counted, never fatal.
+#[must_use]
+pub fn read_results(text: &str) -> RunResults {
+    let mut out = RunResults::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(Value::Object(v)) =
+            serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}'))
+        else {
+            out.bad_lines += 1;
+            continue;
+        };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        match v.get("type").and_then(Value::as_str) {
+            Some("run") => {
+                out.run = out.run.take().or_else(|| s("run"));
+                out.exe_sha256 = out
+                    .exe_sha256
+                    .take()
+                    .or_else(|| s("exe_sha256").map(|h| h.to_ascii_lowercase()));
+            }
+            Some("check" | "case") if s("id").as_deref() == Some(SAMPLING_CHECK) => {
+                out.sampling = s("status");
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// The folder that holds a `results.jsonl` for this file: the nearest ancestor up to
+// the imported folder, or the folder just above it (a record directory was given).
+fn run_dir(root: &Path, file: &Path, has_results: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let mut d = file.parent();
+    while let Some(dir) = d {
+        if has_results(dir) {
+            return dir.to_path_buf();
+        }
+        if dir == root {
+            break;
+        }
+        d = dir.parent();
+    }
+    if let Some(up) = root.parent().filter(|p| has_results(p)) {
+        return up.to_path_buf();
+    }
+    file.parent().unwrap_or(root).to_path_buf()
+}
+
+fn coverage(t: &Trace, version: u64) -> Coverage {
+    let mut c = Coverage {
+        version,
+        window_ms: t.window_ms,
+        windows: t.windows.len(),
+        duration_ms: t.duration_ms(),
+        truncated: t.truncated,
+        record_end: t.events.iter().any(|e| e.kind == "record_end"),
+        missing_leaf: !t.windows.iter().any(|w| !w.leaf.is_empty()),
+        inputs: t.inputs.len(),
+        events: t.events.len(),
+        ..Coverage::default()
+    };
+    let step = u64::from(t.window_ms.max(1));
+    for pair in t.windows.windows(2) {
+        let end = pair[0].t + step;
+        if pair[1].t > end {
+            c.gaps += 1;
+            c.gap_ms += pair[1].t - end;
+        }
+    }
+    c
+}
+
+fn warnings(c: &Coverage, results: Option<&RunResults>, header: &str) -> Vec<String> {
+    let mut w = Vec::new();
+    if c.version < 2 || c.missing_leaf {
+        w.push("stack counts only (no leaf data)".into());
+    }
+    if c.truncated {
+        w.push("damaged tail: complete records kept".into());
+    }
+    if !c.record_end {
+        w.push("no record_end event: the recording did not close normally".into());
+    }
+    if c.gaps > 0 {
+        w.push(format!(
+            "{} time gap(s), {} ms without windows",
+            c.gaps, c.gap_ms
+        ));
+    }
+    if c.windows == 0 {
+        w.push("no windows".into());
+    }
+    if let Some(r) = results {
+        if r.bad_lines > 0 {
+            w.push(format!("results.jsonl: {} unreadable line(s)", r.bad_lines));
+        }
+        if let Some(exe) = &r.exe_sha256 {
+            if !header.is_empty() && !exe.eq_ignore_ascii_case(header) {
+                w.push("results.jsonl names a different EXE than the trace header".into());
+            }
+        }
+    }
+    w
+}
+
+/// Imports every trace and harvest under `dir` (a self-test folder, one run, or one
+/// record directory). With `exe_sha256`, traces and harvests are checked against that
+/// build; without it, traces are listed for inspection and harvests are skipped.
+///
+/// The result depends only on the files' contents and relative paths.
+#[must_use]
+pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
+    let exe = exe_sha256.map(str::to_ascii_lowercase);
+    let files = walk(dir);
+    let mut results_cache: BTreeMap<PathBuf, Option<RunResults>> = BTreeMap::new();
+    let mut load_results = |d: &Path| -> Option<RunResults> {
+        results_cache
+            .entry(d.to_path_buf())
+            .or_insert_with(|| {
+                let p = d.join("results.jsonl");
+                fs::symlink_metadata(&p)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .and_then(|_| fs::read(&p).ok())
+                    .map(|b| read_results(&String::from_utf8_lossy(&b)))
+            })
+            .clone()
+    };
+    let has_results =
+        |d: &Path| fs::symlink_metadata(d.join("results.jsonl")).is_ok_and(|m| m.is_file());
+    let run_label = |run: &Path| {
+        if run.starts_with(dir) {
+            label(dir, run)
+        } else {
+            // A record directory was given: name the run by its folder.
+            run.file_name()
+                .map_or_else(|| ".".into(), |n| n.to_string_lossy().into_owned())
+        }
+    };
+
+    let mut out = Import {
+        exe_sha256: exe.clone(),
+        ..Import::default()
+    };
+    let mut by_digest: BTreeMap<String, usize> = BTreeMap::new();
+    let mut harvest_digest: BTreeMap<String, usize> = BTreeMap::new();
+    // (run, stem) -> session index, for pairing.
+    let mut stems: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut pending_harvests = Vec::new();
+
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        let is_trace = lower.ends_with(".shtrace");
+        let is_harvest = lower.starts_with("harvest") && lower.ends_with(".json");
+        if !is_trace && !is_harvest {
+            continue;
+        }
+        let locator = label(dir, &path);
+        let skip = |reason, detail: String| Skipped {
+            locator: locator.clone(),
+            reason,
+            detail,
+        };
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                out.skipped.push(skip(Reason::Unreadable, e.to_string()));
+                continue;
+            }
+        };
+        let digest = file_sha256(&bytes);
+        let run_path = run_dir(dir, &path, &has_results);
+        let run = run_label(&run_path);
+        if is_harvest {
+            pending_harvests.push((locator, run, name, digest, bytes));
+            continue;
+        }
+        if let Some(&i) = by_digest.get(&digest) {
+            let s = &mut out.sessions[i];
+            s.copies.push(locator);
+            if s.run != run && !s.stale_in.contains(&run) {
+                s.stale_in.push(run);
+            }
+            continue;
+        }
+        let read = header_version(&bytes).and_then(|v| Trace::read(&bytes).map(|t| (v, t)));
+        let (version, trace) = match read {
+            Ok(x) => x,
+            Err(e @ TraceError::Version(_)) => {
+                out.skipped.push(skip(Reason::NewerFormat, e.to_string()));
+                continue;
+            }
+            Err(e) => {
+                out.skipped.push(skip(Reason::DamagedHeader, e.to_string()));
+                continue;
+            }
+        };
+        let header = trace.exe_sha256.to_ascii_lowercase();
+        let identity = match (&exe, header.is_empty()) {
+            (_, true) => Identity::Unverified,
+            (None, false) => Identity::Unchecked,
+            (Some(e), false) if *e == header => Identity::Verified,
+            (Some(_), false) => {
+                out.skipped.push(skip(
+                    Reason::OtherBuild,
+                    format!("recorded on another build ({header})"),
+                ));
+                continue;
+            }
+        };
+        let results = load_results(&run_path);
+        let cov = coverage(&trace, version);
+        let mut warn = warnings(&cov, results.as_ref(), &header);
+        if identity == Identity::Unverified {
+            warn.push("header names no build: isolated from verified sessions".into());
+        }
+        let stem = name[..name.len() - ".shtrace".len()].to_owned();
+        stems
+            .entry((run.clone(), stem.clone()))
+            .or_insert(out.sessions.len());
+        by_digest.insert(digest.clone(), out.sessions.len());
+        out.sessions.push(Session {
+            trace_sha256: digest,
+            locator,
+            stem,
+            run,
+            exe_sha256: header,
+            identity,
+            harvest_sha256: None,
+            results,
+            coverage: cov,
+            copies: Vec::new(),
+            stale_in: Vec::new(),
+            warnings: warn,
+        });
+        out.traces.push(trace);
+    }
+
+    for (locator, run, name, digest, bytes) in pending_harvests {
+        let skip = |reason, detail: String| Skipped {
+            locator: locator.clone(),
+            reason,
+            detail,
+        };
+        if let Some(&i) = harvest_digest.get(&digest) {
+            out.harvests[i].copies.push(locator);
+            continue;
+        }
+        let Some(exe) = &exe else {
+            out.skipped.push(skip(
+                Reason::NoExe,
+                "no EXE selected to check the build".into(),
+            ));
+            continue;
+        };
+        let h = match serde_json::from_slice::<Harvest>(&bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                out.skipped
+                    .push(skip(Reason::BadJson, format!("not a harvest file: {e}")));
+                continue;
+            }
+        };
+        if is_valid_sha256(&h.exe_sha256.to_ascii_lowercase())
+            && !h.exe_sha256.eq_ignore_ascii_case(exe)
+        {
+            out.skipped.push(skip(
+                Reason::OtherBuild,
+                format!("harvested from another build ({})", h.exe_sha256),
+            ));
+            continue;
+        }
+        if let Err(e) = h.check(exe) {
+            out.skipped.push(skip(Reason::InvalidHarvest, e));
+            continue;
+        }
+        let merged = match &mut out.combined {
+            Some(m) => m.merge(h.clone()).map(|_| ()),
+            None => {
+                out.combined = Some(h.clone());
+                Ok(())
+            }
+        };
+        if let Err(e) = merged {
+            out.skipped.push(skip(Reason::InvalidHarvest, e));
+            continue;
+        }
+        let stem = name
+            .get("harvest-".len()..name.len() - ".json".len())
+            .unwrap_or_default()
+            .to_owned();
+        let paired = stems
+            .get(&(run.clone(), stem.clone()))
+            .copied()
+            .filter(|&i| out.sessions[i].identity == Identity::Verified);
+        let trace_sha256 = paired.map(|i| {
+            let s = &mut out.sessions[i];
+            s.harvest_sha256.get_or_insert_with(|| digest.clone());
+            s.trace_sha256.clone()
+        });
+        harvest_digest.insert(digest.clone(), out.harvests.len());
+        out.harvests.push(HarvestSource {
+            sha256: digest,
+            locator,
+            stem,
+            run,
+            role: if paired.is_some() {
+                HarvestRole::Paired
+            } else {
+                HarvestRole::Context
+            },
+            trace_sha256,
+            taken: h.taken.clone(),
+            functions: harvest_functions(&h).len(),
+            copies: Vec::new(),
+        });
+        out.harvest_data.push(h);
+    }
+    for s in &mut out.sessions {
+        if s.identity == Identity::Verified && s.harvest_sha256.is_none() {
+            s.warnings.push("no paired harvest".into());
+        }
+    }
+    out
+}
+
+/// What one source adds over the disk index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCounts {
+    /// Functions this source knows of.
+    pub functions: usize,
+    /// Of those, also in the disk index.
+    pub on_disk: usize,
+    /// Of those, absent from the disk index.
+    pub unique_vs_disk: usize,
+    /// Of those, absent from every other harvest and from disk.
+    pub unique_overall: usize,
+    /// Of those, sampled in at least one verified session.
+    pub sampled: usize,
+}
+
+/// How one session's sampled functions overlap the catalogs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCounts {
+    /// The session.
+    pub trace_sha256: String,
+    /// `leaf` or `stack`: the count type used.
+    pub count: String,
+    /// Distinct functions seen on a sampled stack (or as the leaf).
+    pub sampled: usize,
+    /// Of those, in the disk index.
+    pub on_disk: usize,
+    /// Of those, in the combined harvest.
+    pub in_harvest: usize,
+    /// Of those, in no catalog at all: seen on a stack only.
+    pub stack_only: usize,
+}
+
+/// Disk, each harvest and the combined view, counted separately.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comparison {
+    /// [`SCHEMA`].
+    pub schema: u32,
+    /// Functions in the disk index (`None` when no project was given).
+    pub disk_functions: Option<usize>,
+    /// Per harvest, by digest.
+    pub harvests: BTreeMap<String, SourceCounts>,
+    /// The merged harvest.
+    pub combined: Option<SourceCounts>,
+    /// Disk functions sampled in no verified session: found in a catalog only.
+    pub catalog_only: Option<usize>,
+    /// Per verified session.
+    pub sessions: Vec<SessionCounts>,
+}
+
+/// Counts what each source adds. `disk` is the main module's function starts from
+/// the project index, when there is one.
+#[must_use]
+pub fn compare(import: &Import, disk: Option<&BTreeSet<u32>>) -> Comparison {
+    let empty = BTreeSet::new();
+    let disk_set = disk.unwrap_or(&empty);
+    let per: Vec<BTreeSet<u32>> = import.harvest_data.iter().map(harvest_functions).collect();
+    let combined = import.combined.as_ref().map(harvest_functions);
+    let mut sampled_all = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for (s, t) in import.verified() {
+        let (set, count) = sampled_functions(t);
+        let in_h = combined.as_ref().unwrap_or(&empty);
+        sessions.push(SessionCounts {
+            trace_sha256: s.trace_sha256.clone(),
+            count: count.into(),
+            sampled: set.len(),
+            on_disk: set.intersection(disk_set).count(),
+            in_harvest: set.intersection(in_h).count(),
+            stack_only: set
+                .iter()
+                .filter(|f| !disk_set.contains(f) && !in_h.contains(f))
+                .count(),
+        });
+        sampled_all.extend(set);
+    }
+    let counts = |set: &BTreeSet<u32>, others: &[&BTreeSet<u32>]| SourceCounts {
+        functions: set.len(),
+        on_disk: set.intersection(disk_set).count(),
+        unique_vs_disk: set.difference(disk_set).count(),
+        unique_overall: set
+            .iter()
+            .filter(|f| !disk_set.contains(f) && others.iter().all(|o| !o.contains(f)))
+            .count(),
+        sampled: set.intersection(&sampled_all).count(),
+    };
+    let harvests = import
+        .harvests
+        .iter()
+        .zip(&per)
+        .enumerate()
+        .map(|(i, (h, set))| {
+            let others: Vec<_> = per
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, o)| o)
+                .collect();
+            (h.sha256.clone(), counts(set, &others))
+        })
+        .collect();
+    Comparison {
+        schema: SCHEMA,
+        disk_functions: disk.map(BTreeSet::len),
+        harvests,
+        combined: combined.as_ref().map(|c| counts(c, &[])),
+        catalog_only: disk.map(|d| d.difference(&sampled_all).count()),
+        sessions,
+    }
+}
+
+/// The summary [`write`] stores beside `sessions.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// [`SCHEMA`].
+    pub schema: u32,
+    /// Digest of the stored records: equal for equal imports.
+    pub import_sha256: String,
+    /// The selected EXE.
+    pub exe_sha256: Option<String>,
+    /// Project revision the comparison used.
+    pub revision: Option<String>,
+    /// Sessions by identity.
+    pub sessions: BTreeMap<String, usize>,
+    /// Harvests by role.
+    pub harvests: BTreeMap<String, usize>,
+    /// Skipped files by reason.
+    pub skipped: BTreeMap<String, usize>,
+    /// Source counts.
+    pub comparison: Comparison,
+}
+
+fn word<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Builds the summary of an import and its comparison.
+#[must_use]
+pub fn summarize(import: &Import, comparison: Comparison, revision: Option<&str>) -> Summary {
+    let mut sessions = BTreeMap::new();
+    for s in &import.sessions {
+        *sessions.entry(word(&s.identity)).or_insert(0) += 1;
+    }
+    let mut harvests = BTreeMap::new();
+    for h in &import.harvests {
+        *harvests.entry(word(&h.role)).or_insert(0) += 1;
+    }
+    let mut skipped = BTreeMap::new();
+    for s in &import.skipped {
+        *skipped.entry(word(&s.reason)).or_insert(0) += 1;
+    }
+    Summary {
+        schema: SCHEMA,
+        import_sha256: file_sha256(&records(import)),
+        exe_sha256: import.exe_sha256.clone(),
+        revision: revision.map(str::to_owned),
+        sessions,
+        harvests,
+        skipped,
+        comparison,
+    }
+}
+
+fn records(import: &Import) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for s in &import.sessions {
+        serde_json::to_writer(&mut bytes, s).expect("serializable");
+        bytes.push(b'\n');
+    }
+    for h in &import.harvests {
+        serde_json::to_writer(&mut bytes, &serde_json::json!({ "harvest": h }))
+            .expect("serializable");
+        bytes.push(b'\n');
+    }
+    for s in &import.skipped {
+        serde_json::to_writer(&mut bytes, &serde_json::json!({ "skipped": s }))
+            .expect("serializable");
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("missing output directory")?;
+    if fs::read(path).is_ok_and(|old| old == data) {
+        return Ok(());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    temp.write_all(data).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Stores the import privately under `<project>/recordings/`: `sessions.jsonl`
+/// (sessions, then harvests, then skipped files), `summary.json`, and the combined
+/// harvest as `harvest.json`. Unchanged files are left alone, so a repeated import
+/// rewrites nothing.
+///
+/// # Errors
+/// The folder cannot be created or a file cannot be written.
+pub fn write(project: &Path, import: &Import, summary: &Summary) -> Result<(), String> {
+    let dir = project.join("recordings");
+    if fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+        return Err("project recordings path is not a directory".into());
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    atomic(&dir.join("sessions.jsonl"), &records(import))?;
+    atomic(
+        &dir.join("summary.json"),
+        &serde_json::to_vec_pretty(summary).map_err(|e| e.to_string())?,
+    )?;
+    let harvest = dir.join("harvest.json");
+    match &import.combined {
+        Some(h) => atomic(&harvest, &serde_json::to_vec(h).map_err(|e| e.to_string())?)?,
+        None => {
+            if harvest.exists() {
+                fs::remove_file(&harvest).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Imports `dir` against a project's selected build, compares it with the project's
+/// disk index and stores the result under the project (see [`write`]). Without a
+/// project, imports against `exe_sha256` (or nothing, for trace-only inspection) and
+/// stores nothing.
+///
+/// # Errors
+/// The project cannot be opened or written, or `dir` is not a folder.
+pub fn analyze(
+    project: Option<&Path>,
+    dir: &Path,
+    exe_sha256: Option<&str>,
+) -> Result<(Import, Summary), String> {
+    if !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{}: not a folder", dir.display()));
+    }
+    let Some(out) = project else {
+        let found = import(dir, exe_sha256);
+        let comparison = compare(&found, None);
+        let summary = summarize(&found, comparison, None);
+        return Ok((found, summary));
+    };
+    let active = crate::project::Project::open(out)?;
+    if let Some(exe) = exe_sha256 {
+        if !exe.eq_ignore_ascii_case(&active.main_sha256) {
+            return Err("--exe is not the project's selected main executable".into());
+        }
+    }
+    let disk = active.main_functions(out)?;
+    let found = import(dir, Some(&active.main_sha256));
+    let comparison = compare(&found, Some(&disk));
+    let summary = summarize(&found, comparison, Some(&active.revision));
+    write(out, &found, &summary)?;
+    Ok((found, summary))
+}

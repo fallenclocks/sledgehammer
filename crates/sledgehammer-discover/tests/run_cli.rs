@@ -122,7 +122,12 @@ fn unavailable_features_and_bad_secondary_modules_keep_search_usable() {
         2,
     );
     assert_eq!(result["partial"], true);
-    assert_eq!(result["deferred"], json!(["recordings", "local-model"]));
+    assert_eq!(result["deferred"], json!(["local-model"]));
+    // A missing recordings folder is reported after the disk revision is active.
+    assert!(result["recordings_error"]
+        .as_str()
+        .unwrap()
+        .contains("not a folder"));
     assert_eq!(f.cli("search", &[], 0)[0]["name"], "NATIVE_0");
     fs::write(f.input("broken.dll"), b"MZ").unwrap();
     let partial = f.cli("run", &["--resume"], 2);
@@ -301,7 +306,6 @@ fn ledger_records_states_and_requeues_interrupted_jobs() {
     let revision = format!("revision:{}", f.manifest()["revision"].as_str().unwrap());
     assert_eq!(state(&decode), "done");
     assert_eq!(state(&revision), "done");
-    assert_eq!(state("deferred:recordings"), "deferred");
     let observed: Vec<_> = jobs
         .keys()
         .filter(|k| k.starts_with("observations:"))

@@ -484,6 +484,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sledgehammer-scan",
+ "sledgehammer-trace",
  "tempfile",
 ]
 

@@ -83,7 +83,18 @@ The `run` command does not yet infer paths from native code. The library module 
 | 1 | Blocking input, verification or storage error | Fix the cause and repeat with `--resume` if the project contains checkpoints or an active revision. |
 | 2 | Partial result | Check `index.failed` and `deferred` in the JSON response. The completed disk pass remains searchable. |
 
-The `--recordings` and `--local-model` flags each require a value. The tool reports those capabilities as deferred and leaves both paths unopened. It runs no model and imports no recordings.
+The `--recordings` and `--local-model` flags each require a value. `--local-model` is reported as deferred and its path is never opened. `--recordings` imports existing traces and harvests once the disk revision is active, exactly as `analyze` does below. A failed import leaves the disk revision in place and exits 2 with `recordings_error`.
+
+### Import existing recordings
+
+```text
+sledgehammer-discover analyze --project <project> --recordings <folder> --json
+sledgehammer-discover analyze --recordings <folder> [--exe <game.exe>] --json
+```
+
+The folder can be the self-test bundle's `local/selftest`, one run, or one `record` directory. Nothing is launched. Each `.shtrace` is checked against the project's selected EXE. A trace of another build is skipped with `other_build`. A trace whose header names no build is listed as `unverified` and kept apart from verified sessions. A harvest pairs with a trace of the same run and stem (`harvest-<id>.json` with `<id>.shtrace`); a same-build harvest without a trace adds build context only. Copies of one file count once, and a copy that a later run collected again is listed under `stale_in`. Each session reports the format version, window count, duration, a damaged tail (`truncated`), whether `record_end` was written, time gaps and missing leaf data separately. `record.sampling` in `results.jsonl` is shown as an early checkpoint only.
+
+With `--project`, the result is stored privately under `<project>/recordings/`: `sessions.jsonl` (sessions, then harvests, then skipped files), `summary.json` (counts by identity, role and reason, plus what each harvest adds over the disk index and how each session's sampled functions overlap disk and harvests), and the merged `harvest.json`. Repeating the import of unchanged files writes nothing new. Without `--project`, nothing is stored: pass `--exe` to check builds, or omit it to list traces for inspection only (harvests are then skipped with `no_exe`).
 
 Both `index` and `run` use a single writer lock per project. If interrupted, check the PID in `.writer.lock` and confirm that no writer still owns the project before manually removing a stale lock. Then pass `--resume` to `run` to reuse verified module objects. A hard stop has no dedicated exit code yet. The library's `run_until` supports cooperative cancellation. Allow space for new revisions and objects, as the tool has no free-space preflight or persistent per-job queue yet.
 

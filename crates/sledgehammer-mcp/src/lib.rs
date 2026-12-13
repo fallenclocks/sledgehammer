@@ -97,87 +97,45 @@ pub struct Recordings {
     pub skipped: Vec<String>,
 }
 
-/// Most folder levels [`scan_recordings`] descends.
-const MAX_SCAN_DEPTH: usize = 6;
-
 /// Finds every trace (`*.shtrace`) and in-game harvest (`harvest-*.json`) under `dir`
 /// (normally `local\selftest` of the self-test bundle), keeps those of the EXE with
 /// `exe_sha256`, and merges the harvests (see
 /// [`sledgehammer_discover::live::Harvest::merge`]). Run folders are named by date, so
 /// path order is time order.
+///
+/// A wrapper over [`sledgehammer_discover::recordings::import`]: copies of one file are
+/// loaded once, and a trace whose header names no build is isolated (listed in
+/// `skipped`; load it explicitly with `--trace` to inspect it).
 #[must_use]
 pub fn scan_recordings(dir: &std::path::Path, exe_sha256: &str) -> Recordings {
-    let mut files = Vec::new();
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((d, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
-                    stack.push((path, depth + 1));
-                }
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    let mut out = Recordings::default();
-    let label = |p: &std::path::Path| {
-        p.strip_prefix(dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/")
+    use sledgehammer_discover::recordings::{import, Identity};
+
+    let found = import(dir, Some(exe_sha256));
+    let mut out = Recordings {
+        harvest_files: found.harvests.len(),
+        ..Recordings::default()
     };
-    for path in files {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_trace = name.ends_with(".shtrace");
-        let is_harvest = name.starts_with("harvest") && name.ends_with(".json");
-        if !is_trace && !is_harvest {
-            continue;
-        }
-        let l = label(&path);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                out.skipped.push(format!("{l}: {e}"));
-                continue;
-            }
-        };
-        if is_trace {
-            match Trace::read(&bytes) {
-                Ok(t)
-                    if !t.exe_sha256.is_empty()
-                        && !t.exe_sha256.eq_ignore_ascii_case(exe_sha256) =>
-                {
-                    out.skipped.push(format!("{l}: recorded on another build"));
-                }
-                Ok(t) => out.traces.push((l, t)),
-                Err(e) => out.skipped.push(format!("{l}: {e}")),
-            }
+    let mut skipped: Vec<(String, String)> = found
+        .skipped
+        .iter()
+        .map(|s| (s.locator.clone(), format!("{}: {}", s.locator, s.detail)))
+        .collect();
+    for (s, t) in found.sessions.into_iter().zip(found.traces) {
+        if s.identity == Identity::Verified {
+            out.traces.push((s.locator, t));
         } else {
-            let result = serde_json::from_slice::<Harvest>(&bytes)
-                .map_err(|e| format!("not a harvest file: {e}"))
-                .and_then(|h| match &mut out.harvest {
-                    Some(m) => m.merge(h).map(|_| ()),
-                    None => {
-                        h.check(exe_sha256)?;
-                        out.harvest = Some(h);
-                        Ok(())
-                    }
-                });
-            match result {
-                Ok(()) => out.harvest_files += 1,
-                Err(e) => out.skipped.push(format!("{l}: {e}")),
-            }
+            skipped.push((
+                s.locator.clone(),
+                format!(
+                    "{}: build identity missing; isolated (load it with --trace to inspect)",
+                    s.locator
+                ),
+            ));
         }
     }
+    skipped.sort();
+    out.skipped = skipped.into_iter().map(|(_, m)| m).collect();
+    out.harvest = found.combined;
     out
 }
 
