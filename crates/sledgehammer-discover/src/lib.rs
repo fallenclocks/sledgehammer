@@ -25,6 +25,8 @@
 //!   for the CLI and the MCP server.
 //! * [`audit`] checks a naming proposal against those facts without a model:
 //!   cited IDs, selectors, field shapes and the Windows x64 argument registers.
+//! * [`worker`] optionally asks a local loopback model to name every queued function
+//!   from bounded packets, checkpointing each audited answer for review.
 //! * [`trace`] joins stored registration sites and field accesses into routes
 //!   and writes the observation query can follow, from explicit bindings.
 //!
@@ -61,6 +63,7 @@ pub mod project;
 pub mod regen;
 pub mod repair;
 pub mod trace;
+pub mod worker;
 
 pub use patch::{
     drill, drill_table, patch, Accept, ApplyPolicy, DrillReport, DrillScore, PatchEntry,

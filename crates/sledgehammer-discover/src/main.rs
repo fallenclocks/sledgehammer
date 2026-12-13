@@ -49,6 +49,10 @@ Game strings and names (keep on your PC):
                                         bounded, paged evidence packets (private)
   audit --project <p> --proposal <proposal.json> [--exe <game.exe>] [--critiques <c.json>]
                                         check a naming proposal against the facts; no model
+  name-local --project <p> --exe <game.exe> --model <name> --base-url http://127.0.0.1:<port>/v1
+        [--timeout-ms N] [--max-context N] [--max-output N] [--attempts N] [--budget N]
+        [--names <book.json>]           ask a local loopback model to label every queued
+                                        function; resumable, results under <p>/naming
   search --project <project> --query <text>
                                         find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
@@ -178,6 +182,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "audit" {
         return run_audit(rest);
+    }
+    if command == "name-local" {
+        return run_name_local(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -666,6 +673,93 @@ fn run_evidence(command: &str, args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::from(1))
         }
     }
+}
+
+fn run_name_local(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::naming::NameBook;
+    use sledgehammer_discover::worker::{self, Config};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if !matches!(
+            flag.as_str(),
+            "--project"
+                | "--exe"
+                | "--model"
+                | "--base-url"
+                | "--timeout-ms"
+                | "--max-context"
+                | "--max-output"
+                | "--attempts"
+                | "--budget"
+                | "--names"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!("unexpected argument for name-local: {flag}"));
+        }
+    }
+    let need = |k: &str| {
+        flags
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("name-local needs {k}"))
+    };
+    let number = |k: &str| -> Result<Option<u64>, String> {
+        flags
+            .get(k)
+            .map(|v| v.parse().map_err(|_| format!("{k} needs a number")))
+            .transpose()
+    };
+    let project = Path::new(need("--project")?);
+    let exe = read(need("--exe")?)?;
+    let mut config = Config::new(need("--model")?, need("--base-url")?);
+    if let Some(v) = number("--timeout-ms")? {
+        config.timeout_ms = v;
+    }
+    if let Some(v) = number("--max-context")? {
+        config.max_context_bytes = usize::try_from(v).map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = number("--max-output")? {
+        config.max_output_tokens = u32::try_from(v).map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = number("--attempts")? {
+        config.attempts = u32::try_from(v).map_err(|e| e.to_string())?;
+    }
+    config.budget = number("--budget")?
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let names = flags
+        .get("--names")
+        .map(|p| -> Result<NameBook, String> {
+            let book = NameBook::inspect(&read(p)?)?;
+            Ok(book)
+        })
+        .transpose()?;
+    let stopped = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stopped);
+    // Ctrl-C stops before the next request; answered jobs stay checkpointed.
+    ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    })
+    .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
+    let totals = worker::run(project, &exe, names.as_ref(), &config, &stopped)?;
+    print(&totals)?;
+    // 3: interrupted. 2: the server was unavailable, so work stays pending.
+    Ok(if stopped.load(Ordering::SeqCst) {
+        ExitCode::from(3)
+    } else if totals.stopped.is_some() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn run_audit(args: &[String]) -> Result<ExitCode, String> {
