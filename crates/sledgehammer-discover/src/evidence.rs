@@ -273,7 +273,7 @@ pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
     )
 }
 
-fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
+pub(crate) fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
     let (owner, rest) = key.split_once('+')?;
     let (offset, width) = rest.split_once(':')?;
     let offset = u32::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;

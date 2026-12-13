@@ -207,3 +207,38 @@ To inspect a match, use its zero-based `evidence` index to find the source recor
 For each domain, the matcher sorts distinct eligible IDs and reserves every third ID for validation. Literal IDs and IDs with conflicting handlers are excluded. A source can contribute to support only once. The matcher requires at least three training hits and one held-out hit. Their sum must exceed the largest overlap across all compatible algorithms and 16 independently generated sets of unrelated IDs of the same size and width. This screening rule cannot establish that a name is correct.
 
 To run the standalone synthetic check on Linux or Windows, use `cargo test --locked -p sledgehammer-known-answer --test external_keys -- --nocapture`. The test compares full, withheld and empty vocabularies with a separate numeric registry. It does not read a game installation.
+
+## Produce private review candidates
+
+Run `export-review` on an existing project. The command writes one private JSON bundle to stdout. It never installs anything, changes the project, updates a framework table, or emits callable pointers. Use a fresh destination outside the installation and repository if saving stdout. The bundle includes signatures and review notes, so keep it local.
+
+```text
+sledgehammer-discover export-review --project <project> --exe <main.exe>
+    --selection <selection.json> --review <review.json> [--names <book.json>]
+```
+
+1. Prepare UTF-8 selection JSON with schema 1. Copy `build` from the active manifest's `main_sha256` and `revision` from its `revision`. Include 1–256 entries. Each needs a stable lowercase dotted `id`, `kind`, unsigned numeric `expected` (RVA or byte offset), and 1–16 `signatures` in the scanner's existing format. Keep an ID stable when the location or display name changes. Optional `aliases` are descriptive only. Supply an optional `previous` array of objects with `id`, `kind`, `expected` and `contract_revision` for a location diff. Prior entries cannot fill missing approvals or locations.
+2. Have a reviewer check the exact file and independently verify the role, alternatives and use contract. Compute SHA-256 of the selection file's actual bytes, including its final newline. In PowerShell use `(Get-FileHash $selection -Algorithm SHA256).Hash.ToLowerInvariant()`. Any edit requires another review. Keep decisions separate from proposals. The digest binds the inputs but does not authenticate the reviewer.
+3. Supply a second document shaped like this synthetic example. Replace the placeholder digest. For generated fixtures use `independent_fixture`. For an independent human review use `independent_review`. Neither a model suggestion, a name grade, an incidental trace hit nor a UI label constitutes independent review. If a name book is supplied, it must match the selected build. Its aliases and grades never confer approval.
+
+```json
+{
+  "schema": 1,
+  "selection_sha256": "<exact selection SHA-256>",
+  "decisions": [{
+    "id": "demo.counter",
+    "reviewer": "fixture-maintainer",
+    "contract_revision": 1,
+    "decision": "approve",
+    "basis": "independent_fixture",
+    "rationale": "The generated answer key identifies the counter.",
+    "alternatives": "The display copy belongs to a different location."
+  }]
+}
+```
+
+Every locator must resolve uniquely to the selected target. A registration reference must identify the handler. A reference to the shared registrar fails if it resolves elsewhere. Data must be outside code and known vtables. Vtables require RTTI evidence. A `field_offset` accepts only `field_disp` signatures and requires `owner` and `scalar` matching an observed span in the main module. Scalar storage labels are `u8`, `u16`, `u32` or `u64`. A conflicting overlapping span blocks the entry.
+
+For a `function`, put the naming audit's `proposal` and the `proposed` contract in the selection entry. Put the separate `reviewed` contract in its decision. Use the canonical subject with lowercase module digest and uppercase RVA digits. This first version handles simple instance writes returning void and read-only wrappers with an explicit float output pointer. It checks receiver-relative accesses, cited fields, output destination and width. A four-byte access alone cannot prove float semantics. The independent reviewer must establish the type and behavior. Other transports, incomplete graphs and unresolved counterevidence are withheld. See the generated cases in `tests/export_review.rs` and `tests/choice_trace.rs` under the discovery crate.
+
+The `sledgehammer.review-candidates/1` result separates candidates, their approval records, rejected reasons and a per-ID diff. A moved entry takes precedence over a changed revision in the diff. An unselected ID is never a deletion instruction. Exit 0 means every selected item passed, 2 means some or all were withheld, and 1 means invalid input or a blocking failure. Treat the bundle as developer evidence only. FableExt remains authoritative for its own table.
