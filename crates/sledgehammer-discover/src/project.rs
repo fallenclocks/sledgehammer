@@ -217,6 +217,66 @@ fn io_error(error: impl std::fmt::Display) -> String {
     format!("project: {error}")
 }
 
+/// Hash the content files an exchange names, such as packages, string tables
+/// and databases that no Sledgehammer reader opens. Only regular files the
+/// inventory skipped for lack of a reader qualify; links and failures stay
+/// skipped. Hashing every asset on every run would be costly, so files no
+/// exchange names are left alone. The importer still checks every digest.
+fn fingerprint_named(
+    root: &Path,
+    exchange: &Path,
+    sources: &mut [Source],
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Named {
+        locator: String,
+    }
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        sources: Vec<Named>,
+    }
+    let meta = fs::symlink_metadata(exchange).map_err(io_error)?;
+    if !meta.is_file() || inventory::linked(&meta) {
+        return Err("expected a regular observation file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(exchange)
+        .map_err(io_error)?
+        .take(Limits::default().bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    // A malformed or oversized exchange is reported by the importer itself.
+    let Ok(head) = serde_json::from_slice::<Head>(&bytes) else {
+        return Ok(());
+    };
+    let named: BTreeSet<_> = head.sources.into_iter().map(|s| s.locator).collect();
+    for source in sources.iter_mut() {
+        if cancelled() {
+            return Err("index cancelled".into());
+        }
+        let unread = matches!(source.kind, Kind::Archive | Kind::Unsupported)
+            && source.status == Status::Skipped
+            && matches!(source.reason, Some(Issue::Inventory(Reason::NoReader)));
+        if !unread || !named.contains(&source.locator) {
+            continue;
+        }
+        match inventory::open_file(root, Path::new(&source.locator)).and_then(stream_hash) {
+            Ok(hash) => {
+                source.sha256 = Some(hash);
+                source.status = Status::Metadata;
+                source.reason = None;
+            }
+            Err(_) => {
+                source.status = Status::Failed;
+                source.reason = Some(Issue::ReadError);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verified_sources(sources: &[Source]) -> Inventory {
     sources
         .iter()
@@ -778,6 +838,9 @@ fn execute(
     batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
     if cancelled() {
         return Err("index cancelled".into());
+    }
+    if let Some(path) = &options.observations {
+        fingerprint_named(root, path, &mut sources, &mut cancelled)?;
     }
     for source in &mut sources {
         if source.status == Status::Indexed {

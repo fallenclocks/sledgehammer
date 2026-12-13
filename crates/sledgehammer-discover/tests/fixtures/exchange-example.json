@@ -25,7 +25,7 @@
       "id": "s3",
       "kind": "content",
       "locator": "quest/quest.zip",
-      "sha256": "ee33c952b42c23bb170d59e561dfb70bcf9c4c9292c4cffb62f134630e0f3b52",
+      "sha256": "5103731c21e2466708863ccc0605c42353b2fc8d750787c3e6eb3cc284b6f4cd",
       "reader": "fablex.bxml",
       "version": "1",
       "domain": "quest",
@@ -35,7 +35,7 @@
       "id": "s4",
       "kind": "content",
       "locator": "quest/quest.zip",
-      "sha256": "ee33c952b42c23bb170d59e561dfb70bcf9c4c9292c4cffb62f134630e0f3b52",
+      "sha256": "5103731c21e2466708863ccc0605c42353b2fc8d750787c3e6eb3cc284b6f4cd",
       "reader": "fablex.bxml",
       "version": "1",
       "domain": "quest",
@@ -48,7 +48,7 @@
       "sha256": "9f834d1ef67025874221c363426bbc86a046c4a364dab31248912bb65b34405c",
       "reader": "fablex.str",
       "version": "1",
-      "domain": "quest"
+      "domain": "ui"
     }
   ],
   "records": [
@@ -142,6 +142,14 @@
     },
     {
       "id": "r12",
+      "source": "s3",
+      "subject": "action.wide",
+      "predicate": "bxml.ancestry",
+      "object": "Actions",
+      "scope": "quest"
+    },
+    {
+      "id": "r13",
       "source": "s4",
       "subject": "choice.10",
       "predicate": "bxml.ancestry",
@@ -149,7 +157,7 @@
       "scope": "quest"
     },
     {
-      "id": "r13",
+      "id": "r14",
       "source": "s4",
       "subject": "choice.10",
       "predicate": "requests",
@@ -157,7 +165,7 @@
       "scope": "quest"
     },
     {
-      "id": "r14",
+      "id": "r15",
       "source": "s4",
       "subject": "choice.7",
       "predicate": "bxml.ancestry",
@@ -165,7 +173,7 @@
       "scope": "quest"
     },
     {
-      "id": "r15",
+      "id": "r16",
       "source": "s4",
       "subject": "choice.7",
       "predicate": "labelled_by",
@@ -173,7 +181,7 @@
       "scope": "quest"
     },
     {
-      "id": "r16",
+      "id": "r17",
       "source": "s4",
       "subject": "choice.7",
       "predicate": "requests",
@@ -181,7 +189,7 @@
       "scope": "quest"
     },
     {
-      "id": "r17",
+      "id": "r18",
       "source": "s4",
       "subject": "choice.8",
       "predicate": "bxml.ancestry",
@@ -189,7 +197,7 @@
       "scope": "quest"
     },
     {
-      "id": "r18",
+      "id": "r19",
       "source": "s4",
       "subject": "choice.8",
       "predicate": "requests",
@@ -197,7 +205,7 @@
       "scope": "quest"
     },
     {
-      "id": "r19",
+      "id": "r20",
       "source": "s4",
       "subject": "choice.9",
       "predicate": "bxml.ancestry",
@@ -205,7 +213,7 @@
       "scope": "quest"
     },
     {
-      "id": "r20",
+      "id": "r21",
       "source": "s4",
       "subject": "choice.9",
       "predicate": "requests",
@@ -213,7 +221,7 @@
       "scope": "quest"
     },
     {
-      "id": "r21",
+      "id": "r22",
       "source": "s5",
       "subject": "journal.page",
       "predicate": "display_text",

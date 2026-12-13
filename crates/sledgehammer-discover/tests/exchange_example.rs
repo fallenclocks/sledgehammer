@@ -11,7 +11,7 @@ use sledgehammer_discover::observations::{
 
 const EXAMPLE: &str = include_str!("fixtures/exchange-example.json");
 /// SHA-256 of the example with `\r` removed. Change both repositories together.
-const EXAMPLE_SHA256: &str = "35ed2379bef83c92cc80a782289a44b5f96a7bd65ac6e067e79b29e125c49f14";
+const EXAMPLE_SHA256: &str = "2f16af378f531c244e252b8761d07a14594f9a656b5a95a3a6d5bfe3fec57159";
 
 fn example() -> Value {
     serde_json::from_str(EXAMPLE).unwrap()
@@ -116,6 +116,12 @@ fn unknown_versions_and_escaping_members_are_refused() {
         edit(&schema("sledgehammer.observations/x")).0,
         Status::Unsupported
     );
+    for bad in [
+        "sledgehammer.observations/01.1",
+        "sledgehammer.observations/1.01",
+    ] {
+        assert_eq!(edit(&schema(bad)).0, Status::Unsupported, "{bad}");
+    }
     // Members exist only from 1.1.
     assert_eq!(
         edit(&schema("sledgehammer.observations/1")).0,

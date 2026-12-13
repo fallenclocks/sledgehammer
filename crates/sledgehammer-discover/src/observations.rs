@@ -39,10 +39,14 @@ pub const SCHEMA_MINOR: u32 = 1;
 pub fn schema_version(schema: &str) -> Option<(u32, u32)> {
     let version = schema.strip_prefix(SCHEMA_FAMILY)?.strip_prefix('/')?;
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    // Canonical decimal only: no sign, no leading zero, at most nine digits.
     let number = |s: &str| {
-        (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse().ok())
-            .flatten()
+        (!s.is_empty()
+            && s.len() <= 9
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s == "0" || !s.starts_with('0')))
+        .then(|| s.parse().ok())
+        .flatten()
     };
     Some((number(major)?, number(minor)?))
 }
@@ -237,6 +241,10 @@ impl Source {
         )?;
         check_path(&self.locator, limits)?;
         if let Some(member) = &self.member {
+            // Native sources are modules; only content can live inside a package.
+            if self.kind != "content" {
+                return Err("archive member on a native observation source".into());
+            }
             // Members are checked like locators, so none can climb out of its package.
             check_fields(&[member], limits)?;
             check_path(member, limits)?;
