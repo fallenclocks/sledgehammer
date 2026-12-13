@@ -463,3 +463,32 @@ fn review_finds_moments_by_stable_digest() {
     );
     assert_eq!(o["functions"][0]["score"], 1.0);
 }
+
+#[test]
+fn groups_search_every_session_of_the_build() {
+    let g = game();
+    let dir = tempfile::tempdir().unwrap();
+    for (run, at) in [("r1", [25_000u64, 35_000]), ("r2", [28_000, 41_000])] {
+        let mut w = TraceWriter::new(Vec::new(), 100, &g.sha).unwrap();
+        for i in 0..600u64 {
+            let t = i * 100;
+            let mut hits: Vec<(u32, u32)> = (0..16).map(|j| (0x200 + j, 1)).collect();
+            if at.contains(&t) {
+                hits.extend((0..5).map(|j| (0x300 + j, 1)));
+            }
+            let mut leaf = hits.clone();
+            w.window_with_leaf(t, 0, &mut hits, &mut leaf).unwrap();
+        }
+        put(
+            &dir.path().join(run).join("record/s.shtrace"),
+            &w.finish().unwrap(),
+        );
+    }
+    let found = import(dir.path(), Some(&g.sha));
+    let groups = sledgehammer_discover::recordings::group_moments(&found);
+    assert_eq!(groups.sessions, 2);
+    let best = &groups.groups[0];
+    assert_eq!(best.members.len(), 4, "{:#?}", groups.groups);
+    assert_eq!(best.sessions, 2);
+    assert!(serde_json::to_string(&groups).is_ok());
+}

@@ -30,11 +30,14 @@ Counts only (safe to share):
                                         sessions privately in the project, and count
                                         what each source adds (no project: list only)
   review [--project <project> | --exe <game.exe>] --recordings <path>
-        (--trace <N|digest> [--at-ms T] [--span-ms S] | --labels <labels.json>)
+        (--trace <N|digest> [--at-ms T] [--span-ms S] | --labels <labels.json>
+        | --groups)
                                         moments where distinct activity changes in
                                         one session (no keys needed); with --at-ms,
                                         that moment beside its neighbors; with
-                                        --labels, brief actions scored by occurrence
+                                        --labels, brief actions scored by occurrence;
+                                        with --groups, repeated moments grouped
+                                        across all sessions of the build
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
@@ -693,6 +696,7 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
     let mut exe = None;
     let mut trace = None;
     let mut labels = None;
+    let mut groups = false;
     let mut at = None;
     let mut span = 3000u64;
     let mut json = false;
@@ -710,6 +714,7 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
             "--exe" => exe = Some(Path::new(value()?)),
             "--trace" => trace = Some(value()?.to_owned()),
             "--labels" => labels = Some(Path::new(value()?)),
+            "--groups" => groups = true,
             "--at-ms" => {
                 at = Some(
                     value()?
@@ -739,6 +744,10 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
         }
         None => (analyze(None, dir, exe_sha.as_deref())?.0, None),
     };
+    if groups {
+        print(&sledgehammer_discover::recordings::group_moments(&found))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(path) = labels {
         use sledgehammer_trace::occurrence::{score, Label, Params};
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

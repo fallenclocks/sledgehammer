@@ -14,6 +14,7 @@
 
 pub mod format;
 pub mod occurrence;
+pub mod profiles;
 pub mod query;
 pub mod transitions;
 

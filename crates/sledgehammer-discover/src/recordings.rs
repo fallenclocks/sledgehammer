@@ -1022,3 +1022,65 @@ pub fn review_moment(
         open_questions: open,
     }
 }
+
+/// Repeated moments across every usable session of one build, grouped by profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Groups {
+    /// Count type used for every session (never mixed).
+    pub count: sledgehammer_trace::Count,
+    /// Sessions searched.
+    pub sessions: usize,
+    /// Sessions left out because their count type differs.
+    pub other_count: usize,
+    /// Every change found, with its session.
+    pub members: Vec<sledgehammer_trace::profiles::Member>,
+    /// Groups, best first; one-offs last and never upgraded.
+    pub groups: Vec<sledgehammer_trace::profiles::Group>,
+}
+
+/// Finds sustained transitions and bursts in every usable session and groups them.
+/// Sessions are grouped only with others of the same count type: leaf when most
+/// sessions have it.
+#[must_use]
+pub fn group_moments(import: &Import) -> Groups {
+    use sledgehammer_trace::profiles::{changes, group, idf, Member, Params};
+    use sledgehammer_trace::{has_leaf, Count};
+
+    let usable: Vec<(&Session, &Trace)> = import
+        .sessions
+        .iter()
+        .zip(&import.traces)
+        .filter(|(s, _)| matches!(s.identity, Identity::Verified | Identity::Unchecked))
+        .collect();
+    let leaf = usable.iter().filter(|(_, t)| has_leaf(t)).count();
+    let count = if leaf * 2 >= usable.len() && leaf > 0 {
+        Count::Leaf
+    } else {
+        Count::Stack
+    };
+    let same: Vec<_> = usable
+        .iter()
+        .filter(|(_, t)| count == Count::Stack || has_leaf(t))
+        .collect();
+    let traces: Vec<&Trace> = same.iter().map(|(_, t)| *t).collect();
+    let weights = idf(&traces, count);
+    let members: Vec<Member> = same
+        .iter()
+        .flat_map(|(s, t)| {
+            changes(t, Some(count), &weights, &Params::default())
+                .into_iter()
+                .map(|change| Member {
+                    session: s.trace_sha256.clone(),
+                    change,
+                })
+        })
+        .collect();
+    let groups = group(&members, 0.3, &[]);
+    Groups {
+        count,
+        sessions: same.len(),
+        other_count: usable.len() - same.len(),
+        members,
+        groups,
+    }
+}
