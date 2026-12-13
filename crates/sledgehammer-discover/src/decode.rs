@@ -61,16 +61,18 @@ pub fn walk(image: &PeImage<'_>, mut f: impl FnMut(&Instruction, Option<Rva>)) {
 
 /// Collect branch destinations before tracing operands so a backward edge
 /// cannot silently join an already-processed straight-line block.
-pub(crate) fn branch_targets(image: &PeImage<'_>) -> std::collections::HashSet<u64> {
+/// Scope each destination to its source function. In particular, linear
+/// decoding of unowned bytes must not split an unrelated unwind range.
+pub(crate) fn branch_targets(image: &PeImage<'_>) -> std::collections::HashSet<(Option<Rva>, u64)> {
     use iced_x86::{FlowControl, OpKind};
     let mut targets = std::collections::HashSet::new();
-    walk(image, |i, _| {
+    walk(image, |i, owner| {
         if matches!(
             i.flow_control(),
             FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
         ) && i.op0_kind() == OpKind::NearBranch64
         {
-            targets.insert(i.near_branch_target());
+            targets.insert((owner, i.near_branch_target()));
         }
     });
     targets

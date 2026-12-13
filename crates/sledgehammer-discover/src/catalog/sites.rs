@@ -186,7 +186,7 @@ pub(super) fn scan(
     let mut factory = InstructionInfoFactory::new();
     let mut previous = None;
     crate::decode::walk(image, |i, caller| {
-        if previous != Some((i.ip(), caller)) || boundaries.contains(&i.ip()) {
+        if previous != Some((i.ip(), caller)) || boundaries.contains(&(caller, i.ip())) {
             block.clear();
         }
         previous = Some((i.next_ip(), caller));

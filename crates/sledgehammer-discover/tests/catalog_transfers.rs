@@ -28,6 +28,10 @@ fn arguments(code: &mut Vec<u8>, i: u32) {
 /// Establish the argument positions with eight distinct direct calls. The last
 /// block is supplied by the test. Its end defines the runtime function boundary.
 fn catalog(last: impl FnOnce(&mut Vec<u8>)) -> Catalog {
+    fixture(last, false)
+}
+
+fn fixture(last: impl FnOnce(&mut Vec<u8>), stray_branch: bool) -> Catalog {
     let mut code = Vec::new();
     for i in 0..8 {
         arguments(&mut code, i);
@@ -39,6 +43,13 @@ fn catalog(last: impl FnOnce(&mut Vec<u8>)) -> Catalog {
     text.put((REGISTRAR - text.rva) as usize, &[0xC3]);
     for i in 0..9 {
         text.put((handler(i) - text.rva) as usize, &[0xC3]);
+    }
+    if stray_branch {
+        // Linear decoding between runtime ranges can interpret padding or
+        // embedded data as a jump into the middle of the second registration.
+        let mut gap = vec![0xE9];
+        gap.extend_from_slice(&(START + 17 + 5 - (text.rva + 5)).to_le_bytes());
+        text.put(0, &gap);
     }
     let mut pdata = Blob::data(section_rva(1), 0x100);
     pdata.put_u32(0, START);
@@ -157,4 +168,11 @@ fn site_evidence_preserves_both_origins_and_indirect_alternatives() {
     assert_eq!(tail.handler_source, Some(Rva(tail.site.0 - 7)));
     assert_eq!(tail.target, Some(Rva(handler(8))));
     assert_eq!(tail.uncertainty, None);
+}
+
+#[test]
+fn unowned_bytes_do_not_split_an_unrelated_runtime_function() {
+    let cat = fixture(|code| code.push(0xc3), true);
+    assert_eq!(cat.registries.len(), 1);
+    assert_eq!(cat.registries[0].entries.len(), 8);
 }
