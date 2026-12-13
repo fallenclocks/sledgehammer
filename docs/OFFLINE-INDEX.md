@@ -244,3 +244,35 @@ Every locator must resolve uniquely to the selected target. A registration refer
 For a `function`, put the naming audit's `proposal` and the `proposed` contract in the selection entry. Put the separate `reviewed` contract in its decision. Use the canonical subject with lowercase module digest and uppercase RVA digits. This first version handles simple instance writes returning void and read-only wrappers with an explicit float output pointer. It checks receiver-relative accesses, cited fields, output destination and width. A four-byte access alone cannot prove float semantics. The independent reviewer must establish the type and behavior. Other transports, incomplete graphs and unresolved counterevidence are withheld. See the generated cases in `tests/export_review.rs` and `tests/choice_trace.rs` under the discovery crate.
 
 The `sledgehammer.review-candidates/1` result separates candidates, their approval records, rejected reasons and a per-ID diff. A moved entry takes precedence over a changed revision in the diff. An unselected ID is never a deletion instruction. Exit 0 means every selected item passed, 2 means some or all were withheld, and 1 means invalid input or a blocking failure. Treat the bundle as developer evidence only. FableExt remains authoritative for its own table.
+
+### Rehearse a patch with generated data
+
+With Python 3.10+, Rust and an adjacent FableExt checkout supporting
+`addrlib preview-review`, run from the Sledgehammer checkout on Windows:
+
+```powershell
+py -3 scripts/check-reviewed-patch.py --fable-ext ../fable-ext
+```
+
+Use `python3` on Linux. The driver creates a temporary directory, generates
+three synthetic images and reviews, and checks the converted tables against
+a separate answer key. It also runs validation, scans, two patch previews
+with automatic repair disabled, the read-only Lua tests and mock quest replay.
+The images are read as data. No game, installed table or live process is used.
+A rejected stale build is an expected control. A missing test or an unexpected
+CLI exit fails the rehearsal.
+
+For the standalone exporter drill, run
+`cargo test --locked -p sledgehammer-discover --test patch_review -- --nocapture`.
+The getter replaces the old setter in B. Only the field moves in C.
+Located counts include uniquely located candidates subsequently blocked.
+Missing and ambiguous signatures count as unresolved. Any wrong accepted
+role fails the test.
+
+Frameworks that have pending review decisions can call
+`sledgehammer_scan::resolver::resolve_with_holds` with the exact build SHA-256,
+anchor fingerprint, table revision and held IDs. A scope mismatch fails the
+whole pass. A held ID cannot use a stored offset, cached result or fresh scan.
+Active holds leave the ordinary cache untouched. The caller must supply the
+correct image digest and retain the holds across calls. The existing
+`resolve` entry point has no review policy.
