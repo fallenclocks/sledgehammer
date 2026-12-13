@@ -827,10 +827,10 @@ pub fn review(out: &Path, audit: Audit, critiques: Vec<Critique>) -> Result<Revi
             Some("a critique cannot repeat a fact".into())
         } else {
             c.facts.iter().find_map(|id| {
-                index
-                    .check(id)
-                    .err()
-                    .map(|kind| format!("invalid citation {id}: {kind:?}"))
+                index.check(id).err().map(|kind| match kind {
+                    Kind::UnknownEvidence => format!("cites unknown fact {id}"),
+                    _ => format!("invalid citation {id}: {kind:?}"),
+                })
             })
         };
         match why {
