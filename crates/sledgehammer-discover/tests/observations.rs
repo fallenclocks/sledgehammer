@@ -286,3 +286,19 @@ fn reverse_field_key_does_not_imply_one_layout_across_modules() {
     assert_eq!(result.outcome, Outcome::Ambiguous);
     assert_eq!(result.writers.len(), 2);
 }
+
+#[test]
+fn archive_members_are_content_only() {
+    let (mut doc, inventory) = data();
+    doc["schema"] = json!("sledgehammer.observations/1.1");
+    assert!(parse(&doc, &inventory).is_ok());
+    let native = doc["sources"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["kind"] == "registration")
+        .unwrap();
+    native["member"] = json!("registry.bin");
+    let error = parse(&doc, &inventory).unwrap_err();
+    assert!(error.contains("native"), "{error}");
+}

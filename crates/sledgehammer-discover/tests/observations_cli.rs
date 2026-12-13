@@ -171,3 +171,112 @@ fn content_only_walkthrough_needs_no_native_registration() {
         assert_eq!(result["exportable"], false);
     }
 }
+
+#[test]
+fn content_sources_without_a_sledgehammer_reader_are_fingerprinted_when_named() {
+    // Generated stand-ins for the files a FableExt export names. Sledgehammer never
+    // parses them; it only checks that each named file still has the stated digest.
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("game");
+    let input = tmp.path().join("facts.json");
+    for dir in ["quest", "loc/en", "db", "other"] {
+        fs::create_dir_all(install.join(dir)).unwrap();
+    }
+    let exe = call_graph_game().file;
+    fs::write(install.join("game.exe"), &exe).unwrap();
+    let files: [(&str, &[u8]); 4] = [
+        ("quest/quest.zip", b"PK generated package"),
+        ("loc/en/strings.str", b"LSB2 generated table"),
+        ("db/items.slt", b"generated database"),
+        ("quest/extra.bxml", b"BXML generated document"),
+    ];
+    for (path, bytes) in files {
+        fs::write(install.join(path), bytes).unwrap();
+    }
+    fs::write(install.join("other/unnamed.zip"), b"PK never named").unwrap();
+    let source = |id: &str, path: &str, bytes: &[u8], member: Option<&str>| {
+        let mut s = json!({"id": id, "kind": "content", "locator": path,
+            "sha256": file_sha256(bytes), "reader": "fablex.test", "version": "1",
+            "domain": "quest"});
+        if let Some(m) = member {
+            s["member"] = json!(m);
+        }
+        s
+    };
+    let facts = json!({
+        "schema": "sledgehammer.observations/1.1", "fixture": false, "build": file_sha256(&exe),
+        "sources": [
+            source("dialogue", files[0].0, files[0].1, Some("dialogue.bxml")),
+            source("actions", files[0].0, files[0].1, Some("actions.bxml")),
+            source("text", files[1].0, files[1].1, None),
+            source("db", files[2].0, files[2].1, None),
+            source("extra", files[3].0, files[3].1, None),
+        ],
+        "records": [
+            {"id":"r1", "source":"dialogue", "subject":"choice.10", "predicate":"requests",
+             "object":"action.read_entry", "scope":"quest"},
+            {"id":"r2", "source":"actions", "subject":"action.read_entry",
+             "predicate":"content_only", "object":"record.entry.7", "scope":"quest"},
+            {"id":"r3", "source":"text", "subject":"str.read", "predicate":"display_text",
+             "object":"Read", "scope":"en"},
+            {"id":"r4", "source":"db", "subject":"table.items", "predicate":"slt.column",
+             "object":"id", "scope":"quest"},
+            {"id":"r5", "source":"extra", "subject":"choice.11", "predicate":"bxml.ancestry",
+             "object":"Quest", "scope":"quest"}
+        ]
+    });
+    fs::write(&input, serde_json::to_vec(&facts).unwrap()).unwrap();
+    let root = install.to_str().unwrap();
+    for command in ["index", "run"] {
+        let project = tmp.path().join(command);
+        let out = project.to_str().unwrap();
+        let summary = success(run(&[
+            command,
+            root,
+            "--out",
+            out,
+            "--observations",
+            input.to_str().unwrap(),
+            "--json",
+        ]));
+        let summary = summary.get("index").unwrap_or(&summary);
+        assert_eq!(summary["observations"], 5, "{command}");
+        let result = success(run(&["explain", "--project", out, "--query", "choice.10"]));
+        assert_eq!(result["outcome"], "content_only", "{command}");
+        assert_eq!(result["sources"].as_array().unwrap().len(), 2, "{command}");
+        // Files no exchange names are still skipped, not hashed.
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(project.join("project.json")).unwrap()).unwrap();
+        let revision = manifest["revision"].as_str().unwrap();
+        let rows = fs::read_to_string(
+            project
+                .join("revisions")
+                .join(revision)
+                .join("sources.jsonl"),
+        )
+        .unwrap();
+        let rows: Vec<Value> = rows
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let row = |path: &str| rows.iter().find(|r| r["locator"] == path).unwrap();
+        assert_eq!(row("other/unnamed.zip")["status"], "skipped");
+        assert!(row("other/unnamed.zip")["sha256"].is_null());
+        for (path, _) in files {
+            assert_eq!(row(path)["status"], "metadata", "{command} {path}");
+        }
+    }
+    // A stale digest for a named file is refused and nothing is activated.
+    fs::write(install.join("loc/en/strings.str"), b"changed").unwrap();
+    let project = tmp.path().join("stale");
+    let output = run(&[
+        "index",
+        root,
+        "--out",
+        project.to_str().unwrap(),
+        "--observations",
+        input.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(!project.join("project.json").exists());
+}

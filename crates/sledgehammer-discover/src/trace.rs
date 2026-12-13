@@ -330,6 +330,7 @@ impl Derived {
                 reader: format!("derived.{kind}"),
                 version: self.version.into(),
                 domain: domain.into(),
+                member: None,
             });
             id
         };
