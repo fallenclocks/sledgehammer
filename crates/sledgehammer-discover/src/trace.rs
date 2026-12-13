@@ -23,7 +23,7 @@ use crate::{
     flow::Kind,
     module_index::ModuleIndex,
     naming::file_sha256,
-    observations::{Record, Source},
+    observations::{Observations, Record, Source},
 };
 
 /// Version of the join rules. Change it whenever a derived fact could differ.
@@ -369,4 +369,229 @@ impl Derived {
         }
         (sources.into_values().collect(), records)
     }
+}
+
+/// Selectors one content domain declares in one registry scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    /// Selector scope, a registry name and width.
+    pub scope: String,
+    /// Domain of the declaring content source.
+    pub domain: String,
+    /// Distinct declared selector values.
+    pub selectors: BTreeSet<u64>,
+}
+
+/// Group `uses_selector` records by source domain and scope.
+#[must_use]
+pub fn claims(set: &Observations) -> Vec<Claim> {
+    let domains: BTreeMap<_, _> = set
+        .sources()
+        .iter()
+        .map(|s| (s.id.as_str(), s.domain.as_str()))
+        .collect();
+    let mut groups = BTreeMap::<(&str, &str), BTreeSet<u64>>::new();
+    for r in set
+        .records()
+        .iter()
+        .filter(|r| r.predicate == "uses_selector")
+    {
+        // The reader normalized every selector to 0x-prefixed hexadecimal.
+        let Some(value) = r
+            .object
+            .strip_prefix("0x")
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+        else {
+            continue;
+        };
+        groups
+            .entry((domains[r.source.as_str()], r.scope.as_str()))
+            .or_default()
+            .insert(value);
+    }
+    groups
+        .into_iter()
+        .map(|((domain, scope), selectors)| Claim {
+            scope: scope.into(),
+            domain: domain.into(),
+            selectors,
+        })
+        .collect()
+}
+
+/// One registrar compared with one claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    /// Registrar RVA.
+    pub registrar: Rva,
+    /// Distinct certain keys of the scope's width at this registrar.
+    pub keys: usize,
+    /// Claimed selectors registered here, outside the held-out third.
+    pub training: usize,
+    /// Claimed selectors registered here, in the held-out third.
+    pub held_out: usize,
+    /// Overlap of the claim with random key sets of the same size and width.
+    pub controls: Vec<usize>,
+    /// Passed training and held-out minimums and beat every control.
+    pub supported: bool,
+}
+
+/// What the overlap evidence supports for one claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// Exactly one registrar is supported.
+    Bound,
+    /// More than one registrar is supported.
+    Ambiguous,
+    /// No registrar is supported.
+    Unknown,
+}
+
+/// The result for one claim, keeping every overlapping registrar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Inference {
+    /// Claimed scope.
+    pub scope: String,
+    /// Claimed domain.
+    pub domain: String,
+    /// Distinct claimed selectors.
+    pub selectors: usize,
+    /// Registrars sharing at least one selector, by RVA.
+    pub candidates: Vec<Candidate>,
+    /// Outcome.
+    pub decision: Decision,
+    /// The binding, only when bound.
+    pub binding: Option<Binding>,
+}
+
+/// Minimum independent training hits before a registrar can be bound.
+pub const MIN_TRAINING: usize = 3;
+const CONTROL_ROUNDS: u64 = 16;
+
+// SplitMix64 with a fixed seed so null trials are reproducible.
+fn control_keys(bits: u8, count: usize, round: u64) -> BTreeSet<u64> {
+    let space = if bits >= 64 {
+        usize::MAX
+    } else {
+        usize::try_from(1u64 << bits).unwrap_or(usize::MAX)
+    };
+    let count = count.min(space);
+    let mut state = (round + 1) << 48;
+    let mut keys = BTreeSet::new();
+    while keys.len() < count {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        keys.insert(if bits >= 64 { z } else { z & ((1 << bits) - 1) });
+    }
+    keys
+}
+
+/// Propose registrar bindings from the overlap between declared selectors
+/// and registered keys. A registrar is supported only with at least
+/// [`MIN_TRAINING`] hits outside a held-out third of the claim, at least one
+/// held-out hit, and more hits than any random key set of the same size and
+/// width. Two supported registrars leave the claim ambiguous. Only sites
+/// with no uncertainty and a key of the scope's width count.
+///
+/// # Errors
+/// Rejects a module indexed without registration sites.
+pub fn infer_bindings(module: &ModuleIndex, claims: &[Claim]) -> Result<Vec<Inference>, String> {
+    let sites = module
+        .harvest
+        .catalog
+        .registration_sites
+        .as_ref()
+        .ok_or("module was indexed without registration sites")?;
+    let mut keys = BTreeMap::<(u8, Rva), BTreeSet<u64>>::new();
+    for s in sites {
+        if let (None, Some(EntryName::Hash(key)), Some(width), Some(_)) =
+            (s.uncertainty, &s.key, s.width, s.target)
+        {
+            if s.transfer != TransferKind::Indirect {
+                keys.entry((width, s.registrar)).or_default().insert(*key);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for claim in claims {
+        let Some(bits) = scope_bits(&claim.scope) else {
+            continue;
+        };
+        let held: BTreeSet<_> = claim
+            .selectors
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == 2)
+            .map(|(_, &k)| k)
+            .collect();
+        let mut candidates = Vec::new();
+        for (&(width, registrar), registered) in &keys {
+            let shared: Vec<_> = claim.selectors.intersection(registered).collect();
+            if width != bits || shared.is_empty() {
+                continue;
+            }
+            let held_out = shared.iter().filter(|k| held.contains(k)).count();
+            candidates.push(Candidate {
+                registrar,
+                keys: registered.len(),
+                training: shared.len() - held_out,
+                held_out,
+                controls: (0..CONTROL_ROUNDS)
+                    .map(|round| {
+                        control_keys(bits, registered.len(), round)
+                            .intersection(&claim.selectors)
+                            .count()
+                    })
+                    .collect(),
+                supported: false,
+            });
+        }
+        let ceiling = candidates
+            .iter()
+            .flat_map(|c| &c.controls)
+            .copied()
+            .max()
+            .unwrap_or_default();
+        for c in &mut candidates {
+            c.supported =
+                c.training >= MIN_TRAINING && c.held_out > 0 && c.training + c.held_out > ceiling;
+        }
+        let supported: Vec<_> = candidates.iter().filter(|c| c.supported).collect();
+        let (decision, binding) = match supported.as_slice() {
+            [] => (Decision::Unknown, None),
+            [one] => (
+                Decision::Bound,
+                Some(Binding {
+                    registrar: one.registrar,
+                    scope: claim.scope.clone(),
+                    domain: claim.domain.clone(),
+                }),
+            ),
+            _ => (Decision::Ambiguous, None),
+        };
+        out.push(Inference {
+            scope: claim.scope.clone(),
+            domain: claim.domain.clone(),
+            selectors: claim.selectors.len(),
+            candidates,
+            decision,
+            binding,
+        });
+    }
+    // A registrar claimed by two scopes or domains serves neither for certain.
+    let mut bound = BTreeMap::<Rva, usize>::new();
+    for b in out.iter().filter_map(|i| i.binding.as_ref()) {
+        *bound.entry(b.registrar).or_default() += 1;
+    }
+    for i in &mut out {
+        if i.binding.as_ref().is_some_and(|b| bound[&b.registrar] > 1) {
+            i.decision = Decision::Ambiguous;
+            i.binding = None;
+        }
+    }
+    Ok(out)
 }

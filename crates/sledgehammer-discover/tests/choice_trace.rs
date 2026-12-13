@@ -18,7 +18,9 @@ use sledgehammer_discover::{
     module_index::ModuleIndex,
     naming::file_sha256,
     observations::{Inventory, Observations, VerifiedSource},
-    trace::{self, Binding, Derived, Reason, Signature, Unresolved, Write},
+    trace::{
+        self, Binding, Claim, Decision, Derived, Inference, Reason, Signature, Unresolved, Write,
+    },
 };
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
 use sledgehammer_scan::Rva;
@@ -36,6 +38,20 @@ const SELECTOR: &str = "0xA55A0003";
 const FIELD: &str = "quest_instance+0x28:u16";
 const VIEW: &str = "journal_view+0x28:u16";
 
+/// The same eight selector values in both registries.
+fn shared(i: u32) -> u32 {
+    KEY + i
+}
+
+/// The UI registry shares only the chosen value with the quest registry.
+fn distinct(i: u32) -> u32 {
+    if i == CHOSEN {
+        KEY + i
+    } else {
+        0x5AA5_0000 + i
+    }
+}
+
 fn quest_handler(i: u32) -> u32 {
     TEXT + 0x900 + i * 16
 }
@@ -52,11 +68,11 @@ fn relative(code: &mut Vec<u8>, start: u32, opcode: &[u8], target: u32) {
 }
 
 /// Eight direct registrations establish the registrar and its argument layout.
-fn setup(start: u32, registrar: u32, handler: fn(u32) -> u32) -> Vec<u8> {
+fn setup(start: u32, registrar: u32, handler: fn(u32) -> u32, key: fn(u32) -> u32) -> Vec<u8> {
     let mut code = Vec::new();
     for i in 0..8 {
         code.push(0xB9); // mov ecx, key
-        code.extend_from_slice(&(KEY + i).to_le_bytes());
+        code.extend_from_slice(&key(i).to_le_bytes());
         relative(&mut code, start, &[0x48, 0x8D, 0x15], handler(i)); // lea rdx, handler
         relative(&mut code, start, &[0xE8], registrar);
     }
@@ -68,10 +84,10 @@ fn setup(start: u32, registrar: u32, handler: fn(u32) -> u32) -> Vec<u8> {
 /// chosen quest handler calls a helper that stores a u16 into its object
 /// argument. The UI handler for the same selector value copies that field
 /// into an output view, which must never count as a state write.
-fn module() -> Vec<u8> {
+fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
     let mut text = Blob::code(TEXT, 0x1000);
-    let quest = setup(QUEST_SETUP, QUEST_REGISTRAR, quest_handler);
-    let ui = setup(UI_SETUP, UI_REGISTRAR, ui_handler);
+    let quest = setup(QUEST_SETUP, QUEST_REGISTRAR, quest_handler, shared);
+    let ui = setup(UI_SETUP, UI_REGISTRAR, ui_handler, ui_key);
     text.put((QUEST_SETUP - TEXT) as usize, &quest);
     text.put((UI_SETUP - TEXT) as usize, &ui);
     text.put((QUEST_REGISTRAR - TEXT) as usize, &[0xC3]);
@@ -114,23 +130,41 @@ fn module() -> Vec<u8> {
 }
 
 const CONTENT: &[u8] = b"choice.7,action.advance\nchoice.10,action.read_entry,record.entry.7\n";
+const CATALOG: &[u8] = b"action.0..action.7 use quest selectors 0..7\n";
 
 struct Fixture {
     tmp: tempfile::TempDir,
     exe: Vec<u8>,
     build: String,
+    /// The pack also declares the other seven quest actions and selectors.
+    catalog: bool,
+    pack: Vec<u8>,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(shared, false)
+    }
+
+    fn with(ui_key: fn(u32) -> u32, catalog: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("install");
         fs::create_dir(&root).unwrap();
-        let exe = module();
+        let exe = module(ui_key);
+        let mut pack = CONTENT.to_vec();
+        if catalog {
+            pack.extend_from_slice(CATALOG);
+        }
         fs::write(root.join("game.exe"), &exe).unwrap();
-        fs::write(root.join("choices.csv"), CONTENT).unwrap();
+        fs::write(root.join("choices.csv"), &pack).unwrap();
         let build = file_sha256(&exe);
-        Self { tmp, exe, build }
+        Self {
+            tmp,
+            exe,
+            build,
+            catalog,
+            pack,
+        }
     }
 
     fn project(&self) -> PathBuf {
@@ -206,7 +240,7 @@ impl Fixture {
             (
                 "choices.csv".to_owned(),
                 VerifiedSource {
-                    sha256: file_sha256(CONTENT),
+                    sha256: file_sha256(&self.pack),
                     is_module: false,
                 },
             ),
@@ -238,11 +272,11 @@ impl Fixture {
 
     /// Content facts only. No route, call or write is supplied.
     fn content(&self) -> Value {
-        json!({
+        let mut doc = json!({
             "schema": "sledgehammer.observations/1", "fixture": false, "build": self.build,
             "sources": [
                 {"id":"pack", "kind":"content", "locator":"choices.csv",
-                 "sha256":file_sha256(CONTENT), "reader":"sample", "version":"1", "domain":"quest"}
+                 "sha256":file_sha256(&self.pack), "reader":"sample", "version":"1", "domain":"quest"}
             ],
             "records": [
                 {"id":"c1", "source":"pack", "subject":"choice.7", "predicate":"requests",
@@ -254,7 +288,18 @@ impl Fixture {
                 {"id":"c4", "source":"pack", "subject":"action.read_entry",
                  "predicate":"content_only", "object":"record.entry.7", "scope":"quest"}
             ]
-        })
+        });
+        if self.catalog {
+            let rows = doc["records"].as_array_mut().unwrap();
+            for i in (0..8).filter(|&i| i != CHOSEN) {
+                rows.push(json!({
+                    "id": format!("k{i}"), "source": "pack", "subject": format!("action.{i}"),
+                    "predicate": "uses_selector", "object": format!("0x{:X}", KEY + i),
+                    "scope": "quest_vm.u32"
+                }));
+            }
+        }
+        doc
     }
 }
 
@@ -603,4 +648,82 @@ fn each_missing_or_competing_link_is_reported_not_guessed() {
     assert!(trace::derive(&module, &f.exe, &[bind(QUEST_REGISTRAR, "quest_vm")], &[]).is_err());
     let twice = [signatures().remove(0), signatures().remove(0)];
     assert!(trace::derive(&module, &f.exe, &[quest()], &twice).is_err());
+}
+
+fn inferred(f: &Fixture) -> Vec<Inference> {
+    let claims = trace::claims(&f.parse(&f.content()));
+    trace::infer_bindings(&f.indexed(), &claims).unwrap()
+}
+
+#[test]
+fn registry_binding_is_inferred_only_when_one_registrar_fits() {
+    // Eight declared selectors that match the quest registrar only.
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    assert_eq!(f.candidates()["choice.7"], "missing_route");
+    let result = inferred(&f);
+    assert_eq!(result.len(), 1);
+    let quest_vm = &result[0];
+    assert_eq!(quest_vm.selectors, 8);
+    assert_eq!(quest_vm.decision, Decision::Bound);
+    assert_eq!(quest_vm.binding, Some(quest()));
+    let summary: Vec<_> = quest_vm
+        .candidates
+        .iter()
+        .map(|c| (c.registrar.0, c.keys, c.training, c.held_out, c.supported))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (QUEST_REGISTRAR, 8, 6, 2, true),
+            (UI_REGISTRAR, 8, 1, 0, false)
+        ]
+    );
+    assert!(quest_vm.candidates[0].controls.iter().all(|&c| c == 0));
+
+    // The inferred binding replaces the hand-written one end to end.
+    let binding = quest_vm.binding.clone().unwrap();
+    let derived = derive(&f, &[binding], &signatures());
+    let warm = f.run(&exchange(&f, &derived), true);
+    assert_eq!(warm["index"]["decoded"], 0);
+    assert_eq!(f.candidates()["choice.7"], "supported_path");
+    assert_eq!(f.explain("choice.7")["fields"], json!([FIELD]));
+    assert_eq!(inferred(&f), result);
+
+    // Both registries carry all eight values: no registrar is preferred.
+    let f = Fixture::with(shared, true);
+    f.run(&f.content(), false);
+    let result = inferred(&f);
+    assert_eq!(result[0].decision, Decision::Ambiguous);
+    assert_eq!(result[0].binding, None);
+    assert!(result[0].candidates.iter().all(|c| c.supported));
+
+    // One declared selector is too little evidence for any registrar.
+    let f = Fixture::new();
+    f.run(&f.content(), false);
+    let result = inferred(&f);
+    assert_eq!(result[0].decision, Decision::Unknown);
+    assert_eq!(result[0].candidates.len(), 2);
+    assert!(result[0].candidates.iter().all(|c| !c.supported));
+
+    // A scope of another width, or with no width, matches nothing.
+    let module = f.indexed();
+    let claim = |scope: &str| Claim {
+        scope: scope.into(),
+        domain: "quest".into(),
+        selectors: (0..8).map(|i| u64::from(KEY + i)).collect(),
+    };
+    let other = trace::infer_bindings(&module, &[claim("quest_vm.u16"), claim("quest_vm")]);
+    let other = other.unwrap();
+    assert_eq!(other.len(), 1);
+    assert!(other[0].candidates.is_empty());
+    assert_eq!(other[0].decision, Decision::Unknown);
+
+    // Two scopes claiming the same registrar cannot both bind it.
+    let mut twice = claim("quest_vm.u32");
+    twice.domain = "journal".into();
+    let both = trace::infer_bindings(&module, &[claim("quest_vm.u32"), twice]).unwrap();
+    assert!(both
+        .iter()
+        .all(|i| i.decision == Decision::Ambiguous && i.binding.is_none()));
 }
