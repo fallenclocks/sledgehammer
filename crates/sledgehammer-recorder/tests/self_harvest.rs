@@ -22,6 +22,10 @@ fn harvests_its_own_module() {
     let back: Harvest = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(back.graph.calls.len(), summary.call_edges);
     assert_eq!(back.graph.global_writes.len(), summary.added.global_writes);
+    assert_eq!(
+        back.catalog.registration_sites.as_ref().unwrap().len(),
+        summary.added.registration_sites
+    );
     assert_eq!(back.exe_sha256.len(), 64);
     let _ = std::fs::remove_dir_all(dir);
 }

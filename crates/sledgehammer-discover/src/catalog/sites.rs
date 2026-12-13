@@ -1,0 +1,341 @@
+//! Conservative Windows x64 argument tracking within one straight-line block.
+use super::{
+    plausible_hash32, EntryName, Registry, RegistryEntry, RegistryShape, StringUse,
+    MIN_REGISTRY_ENTRIES,
+};
+use iced_x86::{
+    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
+use serde::{Deserialize, Serialize};
+use sledgehammer_scan::{PeImage, Rva};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// How control reached a candidate registrar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferKind {
+    /// Direct call.
+    Call,
+    /// Terminal jump leaving the caller's runtime range.
+    Tail,
+    /// A register held a candidate destination. Never promoted to a row.
+    Indirect,
+}
+
+/// Why a transfer could not establish a registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Uncertainty {
+    /// Multiple argument layouts have independent support.
+    AmbiguousLayout,
+    /// One or both incoming arguments are unknown at the transfer.
+    MissingArgument,
+    /// An indirect target needs independent corroboration.
+    IndirectTarget,
+}
+
+/// Local evidence for one possible registration, not proof of execution.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RegistrationSite {
+    /// Enclosing function, when known.
+    pub caller: Option<Rva>,
+    /// Transfer instruction.
+    pub site: Rva,
+    /// Form of transfer.
+    pub transfer: TransferKind,
+    /// Called registrar, distinct from the registered function.
+    pub registrar: Rva,
+    /// Established key, if available.
+    pub key: Option<EntryName>,
+    /// Original key operand width in bits.
+    pub width: Option<u8>,
+    /// Instruction that defined the key.
+    pub key_source: Option<Rva>,
+    /// Instruction that defined the handler pointer.
+    pub handler_source: Option<Rva>,
+    /// Immediate registered target, which may itself be a wrapper.
+    pub target: Option<Rva>,
+    /// Unresolved candidates are excluded from registry rows.
+    pub uncertainty: Option<Uncertainty>,
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Data(u32),
+    Hash(u64),
+    Code(Rva),
+}
+
+#[derive(Clone, Copy)]
+struct Load {
+    value: Value,
+    source: Rva,
+    width: u8,
+}
+
+impl Load {
+    fn key(self, strings: &HashMap<u32, &str>) -> Option<EntryName> {
+        match self.value {
+            Value::Data(r) => Some(EntryName::Text(strings.get(&r)?.to_string())),
+            Value::Hash(h) => Some(EntryName::Hash(h)),
+            Value::Code(_) => None,
+        }
+    }
+    fn target(self) -> Option<Rva> {
+        if let Value::Code(r) = self.value {
+            Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+const ARGS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+#[derive(Default)]
+struct Block {
+    regs: HashMap<Register, Load>,
+    stack: HashMap<u64, Load>,
+}
+
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+impl Block {
+    fn clear(&mut self) {
+        self.regs.clear();
+        self.stack.clear();
+    }
+
+    fn step(&mut self, i: &Instruction, lea: Option<Value>, factory: &mut InstructionInfoFactory) {
+        let slot = (i.memory_base() == Register::RSP && i.memory_index() == Register::None)
+            .then(|| i.memory_displacement64());
+        let new = |value, width| Load {
+            value,
+            width,
+            source: Rva(i.ip() as u32),
+        };
+        let load = match (i.mnemonic(), i.op1_kind()) {
+            (Mnemonic::Lea, _) => lea.map(|v| new(v, 64)),
+            (Mnemonic::Mov, OpKind::Immediate64) if i.immediate64() > u64::from(u32::MAX) => {
+                Some(new(Value::Hash(i.immediate64()), 64))
+            }
+            (Mnemonic::Mov, OpKind::Immediate32 | OpKind::Immediate32to64)
+                if plausible_hash32(i.immediate32()) =>
+            {
+                Some(new(Value::Hash(u64::from(i.immediate32())), 32))
+            }
+            (Mnemonic::Mov, OpKind::Register) => {
+                self.regs.get(&i.op1_register().full_register()).copied()
+            }
+            (Mnemonic::Mov, OpKind::Memory) => slot.and_then(|s| self.stack.get(&s).copied()),
+            _ => None,
+        };
+        let info = factory.info(i);
+        for r in info.used_registers().iter().filter(|r| writes(r.access())) {
+            let reg = r.register().full_register();
+            self.regs.remove(&reg);
+            if reg == Register::RSP {
+                self.stack.clear();
+            }
+        }
+        if info.used_memory().iter().any(|m| writes(m.access())) {
+            // Conservatively forget older spills even for possibly aliasing stores.
+            self.stack.clear();
+            if let (Some(s), Some(v)) = (slot, load) {
+                if i.op0_kind() == OpKind::Memory
+                    && i.memory_size().size() * 8 >= usize::from(v.width)
+                {
+                    self.stack.insert(s, v);
+                }
+            }
+        }
+        if let Some(v) = load {
+            let dest = i.op0_register();
+            if dest.is_gpr()
+                && dest.full_register() != Register::RSP
+                && dest.size() * 8 >= usize::from(v.width)
+            {
+                self.regs.insert(dest.full_register(), v);
+            }
+        }
+    }
+}
+
+struct Transfer {
+    caller: Option<Rva>,
+    site: Rva,
+    kind: TransferKind,
+    args: [Option<Load>; 4],
+}
+
+pub(super) fn scan(
+    image: &PeImage<'_>,
+    strings: &HashMap<u32, &str>,
+    uses: &mut BTreeMap<u32, Vec<StringUse>>,
+    consumers: &mut BTreeSet<u32>,
+    bases: &mut BTreeSet<u32>,
+) -> (Vec<Registry>, Vec<RegistrationSite>) {
+    let boundaries = crate::decode::branch_targets(image);
+    let mut calls = BTreeMap::<Rva, Vec<Transfer>>::new();
+    let mut block = Block::default();
+    let mut factory = InstructionInfoFactory::new();
+    let mut previous = None;
+    crate::decode::walk(image, |i, caller| {
+        if previous != Some((i.ip(), caller)) || boundaries.contains(&i.ip()) {
+            block.clear();
+        }
+        previous = Some((i.next_ip(), caller));
+        let site = Rva(i.ip() as u32);
+        let mut lea = None;
+        if i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand() {
+            if let Ok(t) = u32::try_from(i.ip_rel_memory_address()) {
+                if image.is_code(u64::from(t)) {
+                    lea = Some(Value::Code(Rva(t)));
+                } else {
+                    bases.insert(t);
+                    lea = Some(Value::Data(t));
+                    if strings.contains_key(&t) {
+                        uses.entry(t).or_default().push(StringUse {
+                            insn: site,
+                            function: caller,
+                        });
+                    }
+                }
+            }
+        }
+        if i.flow_control() == FlowControl::Next {
+            if lea.is_some()
+                || i.mnemonic() == Mnemonic::Mov
+                || !block.regs.is_empty()
+                || !block.stack.is_empty()
+            {
+                block.step(i, lea, &mut factory);
+            }
+            return;
+        }
+        if matches!(i.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) {
+            let dest = match i.op0_kind() {
+                OpKind::NearBranch64 => u32::try_from(i.near_branch_target()).ok().map(Rva),
+                OpKind::Register => block.regs.get(&i.op0_register()).and_then(|v| v.target()),
+                _ => None,
+            };
+            if let Some(registrar) = dest.filter(|r| image.is_code(u64::from(r.0))) {
+                let tail = i.mnemonic() == Mnemonic::Jmp;
+                let exits = || {
+                    caller.is_some()
+                        && image.runtime_function_for(site.0).is_some_and(|rf| {
+                            i.next_ip() == u64::from(rf.end)
+                                && !(rf.begin..rf.end).contains(&registrar.0)
+                                && image.function_start(registrar.0) != caller
+                        })
+                };
+                if !tail || exits() {
+                    let kind = if i.op0_kind() == OpKind::Register {
+                        TransferKind::Indirect
+                    } else if tail {
+                        TransferKind::Tail
+                    } else {
+                        TransferKind::Call
+                    };
+                    let args = ARGS.map(|r| block.regs.get(&r).copied());
+                    // Only a base reaching a consumer supports a short table.
+                    for arg in args.iter().flatten() {
+                        if let Value::Data(base) = arg.value {
+                            consumers.insert(base);
+                        }
+                    }
+                    calls.entry(registrar).or_default().push(Transfer {
+                        caller,
+                        site,
+                        kind,
+                        args,
+                    });
+                }
+            }
+        }
+        block.clear();
+    });
+    classify(calls, strings)
+}
+
+fn classify(
+    calls: BTreeMap<Rva, Vec<Transfer>>,
+    strings: &HashMap<u32, &str>,
+) -> (Vec<Registry>, Vec<RegistrationSite>) {
+    let mut registries = Vec::new();
+    let mut sites = Vec::new();
+    for (registrar, group) in calls {
+        if group.len() < MIN_REGISTRY_ENTRIES {
+            continue;
+        }
+        // Learn positions independently per registrar. Neither jumps nor
+        // duplicates can bootstrap a calling convention.
+        let mut evidence = BTreeMap::<(usize, usize), BTreeSet<EntryName>>::new();
+        for c in group.iter().filter(|c| c.kind == TransferKind::Call) {
+            for (k, key) in c.args.iter().enumerate() {
+                if let Some(name) = key.and_then(|v| v.key(strings)) {
+                    for (h, handler) in c.args.iter().enumerate() {
+                        if handler.and_then(Load::target).is_some() {
+                            evidence.entry((k, h)).or_default().insert(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let layouts: Vec<_> = evidence
+            .into_iter()
+            .filter_map(|(pair, keys)| (keys.len() >= MIN_REGISTRY_ENTRIES).then_some(pair))
+            .collect();
+        if layouts.is_empty() {
+            continue;
+        }
+        let mut entries = Vec::new();
+        for c in group {
+            for &(k, h) in &layouts {
+                let key = c.args[k].and_then(|v| v.key(strings));
+                let target = c.args[h].and_then(Load::target);
+                let uncertainty = if layouts.len() != 1 {
+                    Some(Uncertainty::AmbiguousLayout)
+                } else if c.kind == TransferKind::Indirect {
+                    Some(Uncertainty::IndirectTarget)
+                } else if let (Some(name), Some(target)) = (&key, target) {
+                    entries.push(RegistryEntry {
+                        name: name.clone(),
+                        target,
+                    });
+                    None
+                } else {
+                    Some(Uncertainty::MissingArgument)
+                };
+                sites.push(RegistrationSite {
+                    caller: c.caller,
+                    site: c.site,
+                    transfer: c.kind,
+                    registrar,
+                    width: key.as_ref().and(c.args[k]).map(|l| l.width),
+                    key_source: key.as_ref().and(c.args[k]).map(|l| l.source),
+                    handler_source: target.and(c.args[h]).map(|l| l.source),
+                    key,
+                    target,
+                    uncertainty,
+                });
+            }
+        }
+        if !entries.is_empty() {
+            registries.push(Registry {
+                shape: RegistryShape::CallSites {
+                    function: registrar,
+                },
+                entries,
+            });
+        }
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    (registries, sites)
+}

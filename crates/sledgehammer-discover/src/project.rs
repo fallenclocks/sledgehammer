@@ -19,8 +19,8 @@ use crate::naming::file_sha256;
 use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 
 const SCHEMA: u32 = 1;
-// Bump when the decoder or its analysis settings change. Scheduling and input
-// budgets affect what can run, never the facts derived from the same bytes.
+// Keep existing project manifests readable. Change the decode cache key when
+// analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
 
 /// Runtime limits for an indexing pass.
@@ -405,7 +405,7 @@ fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, Str
 }
 
 fn cache_key(input: &str) -> PathBuf {
-    Path::new("cache").join(format!("{SCHEMA}-{READER}-{input}"))
+    Path::new("cache").join(format!("{SCHEMA}-{READER}-sites1-{input}"))
 }
 
 fn save_object(out: &Path, module: &ModuleIndex) -> Result<String, String> {
