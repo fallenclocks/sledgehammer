@@ -419,6 +419,15 @@ fn content_only_exchange_cannot_reach_the_write() {
     let baseline = f.candidates();
     assert_eq!(baseline["choice.7"], "missing_route");
     assert_eq!(baseline["choice.10"], "content_only");
+    let counts = &read_json(&f.revision().join("candidates.json"))["counts"];
+    assert_eq!(
+        *counts,
+        json!({
+            "subjects": 2, "outcomes": {"content_only": 1, "missing_route": 1},
+            "handlers": 0, "fields": 0, "conflicts": 0, "withheld_exports": 2,
+            "omitted_examples": 0, "next_observation": "registration"
+        })
+    );
     let explained = f.explain("choice.7");
     assert_eq!(explained["outcome"], "missing_route");
     assert_eq!(explained["writers"], json!([]));
@@ -508,6 +517,16 @@ fn derived_route_and_write_complete_the_path_cold_and_warm() {
     assert_eq!(warm["index"]["reused"], 1);
     let found = f.candidates();
     assert_eq!(found["choice.7"], "supported_path");
+    let counts = &read_json(&f.revision().join("candidates.json"))["counts"];
+    assert_eq!(
+        counts["outcomes"],
+        json!({"content_only": 1, "supported_path": 1})
+    );
+    assert_eq!(
+        (&counts["handlers"], &counts["fields"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(counts["next_observation"], Value::Null);
     assert_eq!(found["choice.10"], "content_only");
     let forward = f.explain("choice.7");
     assert_eq!(forward["outcome"], "supported_path");

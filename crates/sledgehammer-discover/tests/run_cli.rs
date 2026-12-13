@@ -71,6 +71,12 @@ fn resume_reuses_modules_and_distinguishes_metadata_from_build_changes() {
     let initial = f.manifest();
     let summary = fs::read(f.revision().join("summary.json")).unwrap();
     assert!(f.revision().join("report.md").is_file());
+    // Without observations the counts are absent, not zero discoveries.
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(candidates["counts"], Value::Null);
+    assert!(fs::read_to_string(f.revision().join("report.md"))
+        .unwrap()
+        .contains("not available without observations"));
     f.cli("run", &[], 1);
     let resume = || f.cli("run", &["--resume"], 0);
     let warm = resume();

@@ -1,9 +1,9 @@
 //! Coordination for a single local disk pass.
 use super::{atomic, execute, io_error, stream_hash, IndexOptions, IndexSummary, Source};
 use crate::inventory::{self, Entry};
-use crate::observations::Observations;
+use crate::observations::{Observations, Outcome};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs,
     io::Write,
@@ -153,6 +153,9 @@ pub(super) fn report(
 ) -> Result<(), String> {
     let mut candidates = Vec::new();
     let mut total = 0;
+    // Counts cover every request subject, not only the listed examples.
+    // Without observations they are absent, never zero discoveries.
+    let mut counts = serde_json::Value::Null;
     if let Some(set) = observations {
         let choices: BTreeSet<_> = set
             .records()
@@ -161,16 +164,51 @@ pub(super) fn report(
             .map(|r| r.subject.as_str())
             .collect();
         total = choices.len();
-        for choice in choices.into_iter().take(32) {
+        let mut outcomes = BTreeMap::<String, usize>::new();
+        let mut fields = BTreeSet::new();
+        let mut handlers = BTreeSet::new();
+        let mut conflicts = 0;
+        for (i, choice) in choices.into_iter().enumerate() {
             let result = set.query(choice);
-            candidates.push(serde_json::json!({
-                "query": choice,
-                "outcome": result.outcome,
-                "evidence": result.evidence.iter().map(|r| &r.id).collect::<Vec<_>>(),
-                "alternatives": result.conflicts.iter().map(|r| &r.id).collect::<Vec<_>>(),
-                "exportable": false
-            }));
+            let outcome = serde_json::to_value(&result.outcome).map_err(io_error)?;
+            *outcomes
+                .entry(outcome.as_str().unwrap_or_default().to_owned())
+                .or_default() += 1;
+            if result.outcome == Outcome::SupportedPath {
+                fields.extend(result.fields.iter().copied());
+            }
+            handlers.extend(result.handlers.iter().copied());
+            conflicts += result.conflicts.len();
+            if i < 32 {
+                candidates.push(serde_json::json!({
+                    "query": choice,
+                    "outcome": result.outcome,
+                    "evidence": result.evidence.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    "alternatives": result.conflicts.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    "exportable": false
+                }));
+            }
         }
+        // The cheapest missing input for the most subjects.
+        let missing = outcomes.get("missing_route").copied().unwrap_or_default();
+        let handler_only = outcomes.get("handler_only").copied().unwrap_or_default();
+        let next = if missing == 0 && handler_only == 0 {
+            serde_json::Value::Null
+        } else if missing >= handler_only {
+            "registration".into()
+        } else {
+            "access".into()
+        };
+        counts = serde_json::json!({
+            "subjects": total,
+            "outcomes": outcomes,
+            "handlers": handlers.len(),
+            "fields": fields.len(),
+            "conflicts": conflicts,
+            "withheld_exports": total,
+            "omitted_examples": total.saturating_sub(candidates.len()),
+            "next_observation": next
+        });
     }
     let examples = candidates.len();
     let document = serde_json::json!({
@@ -178,18 +216,29 @@ pub(super) fn report(
         "main_sha256": build,
         "queries": candidates,
         "total": total,
-        "truncated": total > examples
+        "truncated": total > examples,
+        "counts": counts
     });
     atomic(
         &dir.join("candidates.json"),
         &serde_json::to_vec(&document).map_err(io_error)?,
     )?;
+    let outcomes = match counts["outcomes"].as_object() {
+        Some(map) if !map.is_empty() => map
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(_) => "none".into(),
+        None => "not available without observations".into(),
+    };
     let report = format!(
         "# Private disk discovery\n\nBuild {build}\n\nRevision {revision}\n\n\
          Examined {} items, skipped {}, failed {}.\n\n\
          Across {} distinct modules, found {} candidate function starts, \
          {} registry entries and {} global writes.\n\n\
          Validated {} observations. See candidates.json for {examples} of {total} request subjects. \
+         Outcomes: {outcomes}. \
          Use explain to inspect individual evidence and conflicting records. \
          Supply matching observations to investigate missing links. \
          No candidates are approved for export.\n",
