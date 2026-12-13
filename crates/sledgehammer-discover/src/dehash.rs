@@ -6,11 +6,11 @@
 //! into words and recombined in the usual naming styles), hashes it with the common
 //! algorithms, and matches the results against the hashed registry entries.
 //!
-//! A match counts only when the algorithm is confirmed for that registry: at least
-//! [`MIN_CONFIRMING`] of its entries match with the same algorithm. Nothing outside the
-//! image is used.
+//! The registry heuristic requires [`MIN_CONFIRMING`] distinct unambiguous
+//! hits per algorithm. This is a candidate filter, not independent proof.
+//! [`hash_candidates`] also exposes the alternatives that did not pass.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -18,7 +18,7 @@ use crate::catalog::{Catalog, EntryName};
 
 /// Matches an algorithm needs in one registry before its matches are used.
 pub const MIN_CONFIRMING: usize = 3;
-/// Most vocabulary entries generated (the rest are dropped, shortest words first kept).
+/// Maximum vocabulary size, with observed spellings considered before generated ones.
 pub const MAX_VOCABULARY: usize = 2_000_000;
 
 /// A hash algorithm.
@@ -167,6 +167,10 @@ fn capitalize(w: &str) -> String {
 /// `PascalCase` and `camelCase`, with and without the usual verb prefixes.
 #[must_use]
 pub fn vocabulary(catalog: &Catalog) -> Vec<String> {
+    build_vocabulary(catalog).0
+}
+
+fn build_vocabulary(catalog: &Catalog) -> (Vec<String>, usize) {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     let mut push = |s: String, out: &mut Vec<String>| {
@@ -184,7 +188,7 @@ pub fn vocabulary(catalog: &Catalog) -> Vec<String> {
     const PREFIXES: [&str; 7] = ["get", "set", "is", "has", "on", "can", "should"];
     // Words as the game spells them come first, so that a case-insensitive hash
     // (joaat) whose name matches both `set_x` (in the text) and `SET_X` (made up) gets
-    // the spelling the game uses: on equal length the earlier word wins.
+    // the spelling the game uses when both normalize to the same key.
     for text in &sources {
         push((*text).to_owned(), &mut out);
         for piece in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
@@ -193,6 +197,7 @@ pub fn vocabulary(catalog: &Catalog) -> Vec<String> {
             }
         }
     }
+    let observed = out.len();
     for text in sources {
         let ws = words(text);
         for n in 1..=3usize {
@@ -219,10 +224,10 @@ pub fn vocabulary(catalog: &Catalog) -> Vec<String> {
             }
         }
     }
-    out
+    (out, observed)
 }
 
-/// One recovered name.
+/// One candidate name supported by the registry heuristic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dehashed {
     /// Index of the registry in [`Catalog::registries`].
@@ -233,62 +238,153 @@ pub struct Dehashed {
     pub name: String,
     /// With which algorithm.
     pub algorithm: Algorithm,
+    /// True if only vocabulary expansion supplied this spelling.
+    pub generated: bool,
 }
 
-/// Matches the vocabulary against every hashed registry. Returns the matches of each
-/// registry's confirmed algorithms (see [`MIN_CONFIRMING`]); when several names give the
-/// same hash, the shortest wins, then the earliest in [`vocabulary`] order (spellings
-/// found in the image before made-up ones).
+/// One normalized input to an algorithm. Distinct inputs can collide even
+/// when the algorithm is well supported elsewhere in the same registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Spelling {
+    /// Exact bytes hashed, after this algorithm's case normalization.
+    pub normalized: String,
+    /// Spellings from image text, tokens or RTTI.
+    pub observed: BTreeSet<String>,
+    /// Other spellings produced by vocabulary expansion.
+    pub generated: BTreeSet<String>,
+}
+
+/// Local diagnostic for a registry key. Includes ambiguous and weak matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HashCandidates {
+    /// Index into the catalog's registries.
+    pub registry: usize,
+    /// Hash function including its normalization and output width.
+    pub algorithm: Algorithm,
+    /// Numeric registry key.
+    pub hash: u64,
+    /// All normalized alternatives in deterministic order.
+    pub alternatives: Vec<Spelling>,
+    /// Distinct unambiguous matches for this registry and algorithm.
+    pub support: usize,
+}
+
+impl Algorithm {
+    fn normalize(self, name: &str) -> String {
+        match self {
+            Self::Joaat | Self::Crc32Lower | Self::Fnv1a32Lower | Self::Fnv1a64Lower => {
+                name.to_ascii_lowercase()
+            }
+            _ => name.to_owned(),
+        }
+    }
+}
+
+/// Retain all matching inputs, including collisions. A hash repeated in
+/// different registries never supplies extra support within either one.
 #[must_use]
-pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
-    // Every hash the registries hold, and where.
-    let mut wanted: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, r) in catalog.registries.iter().enumerate() {
-        for e in r.unambiguous_entries() {
-            if let EntryName::Hash(h) = e.name {
-                let list = wanted.entry(h).or_default();
-                if !list.contains(&i) {
-                    list.push(i);
-                }
+pub fn hash_candidates(catalog: &Catalog) -> Vec<HashCandidates> {
+    let mut wanted = HashMap::<u64, BTreeSet<usize>>::new();
+    for (index, registry) in catalog.registries.iter().enumerate() {
+        for entry in registry.unambiguous_entries() {
+            if let EntryName::Hash(hash) = entry.name {
+                wanted.entry(hash).or_default().insert(index);
             }
         }
     }
     if wanted.is_empty() {
         return Vec::new();
     }
-    let vocab = vocabulary(catalog);
-    // (algorithm, hash) -> shortest name.
-    let mut found: HashMap<(Algorithm, u64), &str> = HashMap::new();
-    for word in &vocab {
-        for alg in Algorithm::ALL {
-            let h = alg.hash(word);
-            if wanted.contains_key(&h) {
-                let slot = found.entry((alg, h)).or_insert(word.as_str());
-                if word.len() < slot.len() {
-                    *slot = word.as_str();
-                }
+    let (vocab, observed) = build_vocabulary(catalog);
+    let mut found = BTreeMap::<(Algorithm, u64), BTreeMap<String, Spelling>>::new();
+    for (index, word) in vocab.into_iter().enumerate() {
+        for algorithm in Algorithm::ALL {
+            let hash = algorithm.hash(&word);
+            if !wanted.contains_key(&hash) {
+                continue;
+            }
+            let normalized = algorithm.normalize(&word);
+            let spelling = found
+                .entry((algorithm, hash))
+                .or_default()
+                .entry(normalized.clone())
+                .or_insert_with(|| Spelling {
+                    normalized,
+                    observed: BTreeSet::new(),
+                    generated: BTreeSet::new(),
+                });
+            if index < observed {
+                spelling.observed.insert(word.clone());
+            } else {
+                spelling.generated.insert(word.clone());
             }
         }
     }
-    // Confirm algorithms per registry.
-    let mut per: BTreeMap<(usize, Algorithm), Vec<(u64, &str)>> = BTreeMap::new();
-    for (&(alg, h), &name) in &found {
-        for &reg in &wanted[&h] {
-            per.entry((reg, alg)).or_default().push((h, name));
+    let mut groups = BTreeMap::<(usize, Algorithm), Vec<HashCandidates>>::new();
+    for ((algorithm, hash), alternatives) in found {
+        for &registry in &wanted[&hash] {
+            groups
+                .entry((registry, algorithm))
+                .or_default()
+                .push(HashCandidates {
+                    registry,
+                    algorithm,
+                    hash,
+                    alternatives: alternatives.values().cloned().collect(),
+                    support: 0,
+                });
         }
     }
     let mut out = Vec::new();
-    for ((registry, algorithm), mut hits) in per {
-        if hits.len() < MIN_CONFIRMING {
+    for mut group in groups.into_values() {
+        let support = group.iter().filter(|c| c.alternatives.len() == 1).count();
+        for c in &mut group {
+            c.support = support;
+        }
+        out.extend(group);
+    }
+    out
+}
+
+/// Offer a label only if all supported algorithms agree on the spelling
+/// after their own normalization. Collisions never count toward support.
+#[must_use]
+pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
+    let candidates = hash_candidates(catalog);
+    let mut groups = BTreeMap::<(usize, u64), Vec<&HashCandidates>>::new();
+    for candidate in &candidates {
+        if candidate.support >= MIN_CONFIRMING {
+            groups
+                .entry((candidate.registry, candidate.hash))
+                .or_default()
+                .push(candidate);
+        }
+    }
+    let mut out = Vec::new();
+    for ((registry, hash), group) in groups {
+        if group.iter().any(|c| c.alternatives.len() != 1) {
             continue;
         }
-        hits.sort_unstable();
-        out.extend(hits.into_iter().map(|(hash, name)| Dehashed {
-            registry,
-            hash,
-            name: name.to_owned(),
-            algorithm,
-        }));
+        let names = group.iter().map(|c| &c.alternatives[0]);
+        let name = names
+            .clone()
+            .flat_map(|s| &s.observed)
+            .min()
+            .or_else(|| names.flat_map(|s| &s.generated).min());
+        if let Some(name) = name {
+            if group
+                .iter()
+                .all(|c| c.algorithm.normalize(name) == c.alternatives[0].normalized)
+            {
+                out.push(Dehashed {
+                    registry,
+                    hash,
+                    name: name.clone(),
+                    generated: !group[0].alternatives[0].observed.contains(name),
+                    algorithm: group[0].algorithm,
+                });
+            }
+        }
     }
     out
 }
