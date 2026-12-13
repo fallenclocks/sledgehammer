@@ -51,10 +51,18 @@ fn references_outside_the_run_and_non_game_windows_are_refused() {
         ],
     );
     let v = read_visual(&run, "s1");
-    assert_eq!(v.frames.len(), 1, "{v:#?}");
     assert_eq!(v.frames[0].file, "frames/a.jpg");
-    let expected_refusals = if cfg!(unix) { 4 } else { 3 };
-    assert_eq!(v.refused.len(), expected_refusals, "{:#?}", v.refused);
+    assert!(v.frames[0].present);
+    if cfg!(unix) {
+        // The link is refused.
+        assert_eq!(v.frames.len(), 1, "{v:#?}");
+        assert_eq!(v.refused.len(), 4, "{:#?}", v.refused);
+    } else {
+        // No link was made: the reference is a plain missing file, flagged absent.
+        assert_eq!(v.frames.len(), 2, "{v:#?}");
+        assert!(!v.frames[1].present);
+        assert_eq!(v.refused.len(), 3, "{:#?}", v.refused);
+    }
     assert!(resolve(&run, "frames/../../outside.jpg").is_err());
 }
 
