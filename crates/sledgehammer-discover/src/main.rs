@@ -19,12 +19,13 @@ usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
   run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
-        [--observations <verified-input.json>] [--resume] [--json]
+        [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
         [--recordings <path>] [--local-model <path>]
                                         verify disk inputs and save private reports
-                                        (recordings and model deferred, exit 2)
+                                        (recordings and model deferred, exit 2;
+                                        Ctrl-C keeps checkpoints, exit 3)
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
-        [--observations <verified-input.json>]
+        [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
                                         (select --exe if multiple EXEs are present)
   survey <game.exe>                     image, function, string, RTTI and registry
@@ -40,6 +41,12 @@ Game strings and names (keep on your PC):
                                         compare local registry rows and key records (private JSON)
   explain --project <project> --query <key>
                                         follow a choice or trace a field back to its sources
+  evidence --project <p> --query <key> [--cursor C] [--limit N]
+  inspect-struct --project <p> --owner <name> [--cursor C] [--limit N]
+  function-evidence --project <p> --function <sha256>+0x<rva> [--cursor C] [--limit N]
+  slice --project <p> --exe <game.exe> --function <sha256>+0x<rva> --site 0x<rva>
+        [--direction definitions|uses] [--operand base]
+                                        bounded, paged evidence packets (private)
   search --project <project> --query <text>
                                         find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
@@ -160,6 +167,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "run" | "index" | "search" | "explain" | "match-keys"
     ) {
         return run_offline(command, rest);
+    }
+    if matches!(
+        command.as_str(),
+        "evidence" | "inspect-struct" | "function-evidence" | "slice"
+    ) {
+        return run_evidence(command, rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -569,8 +582,90 @@ fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
 }
 
+/// Bounded evidence packets. A typed refusal is printed as JSON with exit 1.
+fn run_evidence(command: &str, args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::evidence::{self, Direction, Page};
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if !matches!(
+            flag.as_str(),
+            "--project"
+                | "--query"
+                | "--owner"
+                | "--function"
+                | "--cursor"
+                | "--limit"
+                | "--exe"
+                | "--site"
+                | "--operand"
+                | "--direction"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!("unexpected argument for {command}: {flag}"));
+        }
+    }
+    let need = |k: &str| {
+        flags
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("{command} needs {k}"))
+    };
+    let project = Path::new(need("--project")?);
+    let page = Page {
+        cursor: flags.get("--cursor").map(|s| (*s).to_owned()),
+        limit: flags
+            .get("--limit")
+            .map(|v| v.parse().map_err(|_| "--limit needs a number"))
+            .transpose()?,
+    };
+    let result = match command {
+        "evidence" => evidence::explain(project, need("--query")?, &page),
+        "inspect-struct" => evidence::inspect_struct(project, need("--owner")?, &page),
+        "function-evidence" => evidence::function_evidence(project, need("--function")?, &page),
+        _ => {
+            let exe = read(need("--exe")?)?;
+            let site = need("--site")?;
+            let site = site
+                .strip_prefix("0x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .ok_or("--site needs a hexadecimal RVA like 0x1A2B")?;
+            let direction = match flags.get("--direction").copied().unwrap_or("definitions") {
+                "definitions" => Direction::Definitions,
+                "uses" => Direction::Uses,
+                _ => return Err("--direction is definitions or uses".into()),
+            };
+            let operand = flags.get("--operand").copied().unwrap_or("base");
+            evidence::slice_dataflow(
+                project,
+                &exe,
+                need("--function")?,
+                site,
+                operand,
+                direction,
+                &page,
+            )
+        }
+    };
+    match result {
+        Ok(packet) => {
+            print(&packet)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            print(&e)?;
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
 fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
-    use sledgehammer_discover::project::{index, search, IndexOptions};
+    use sledgehammer_discover::project::{index_until, search, IndexOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut options = IndexOptions::default();
     let mut root = None;
@@ -606,6 +701,11 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             ("index" | "run", "--workers") => {
                 options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
             }
+            ("index" | "run", "--reserve-bytes") => {
+                options.reserve_bytes = value()?
+                    .parse()
+                    .map_err(|_| "--reserve-bytes needs a number")?;
+            }
             ("index" | "run", "--max-bytes") => {
                 options.max_bytes = value()?.parse().map_err(|_| "--max-bytes needs a number")?;
             }
@@ -631,15 +731,38 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     if matches!(command, "run" | "index") {
         let root = root.ok_or_else(|| format!("{command} needs an installation root"))?;
         let out = directory.ok_or_else(|| format!("{command} needs --out <project>"))?;
+        // Ctrl-C asks the writer to stop at the next batch or check. Completed
+        // module objects stay reusable and the active revision is unchanged.
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        // A second Ctrl-C exits at once and may leave a stale writer lock.
+        ctrlc::set_handler(|| {
+            if INTERRUPTED.swap(true, Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+        })
+        .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
+        let stopped = || INTERRUPTED.load(Ordering::SeqCst);
+        let interrupted = |e: String| {
+            if stopped() {
+                eprintln!("interrupted: {e}. Completed checkpoints are kept. Rerun with --resume.");
+                Ok(ExitCode::from(3))
+            } else {
+                Err(e)
+            }
+        };
         if command == "run" {
-            let result = sledgehammer_discover::project::run(
+            let result = match sledgehammer_discover::project::run_until(
                 root,
                 out,
                 &options,
                 seen.contains("--resume"),
                 seen.contains("--recordings"),
                 seen.contains("--local-model"),
-            )?;
+                stopped,
+            ) {
+                Ok(result) => result,
+                Err(e) => return interrupted(e),
+            };
             if json {
                 print(&result)?;
             } else {
@@ -661,7 +784,10 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
             return Ok(ExitCode::from(if result.partial { 2 } else { 0 }));
         }
-        let summary = index(root, out, &options)?;
+        let summary = match index_until(root, out, &options, stopped) {
+            Ok(summary) => summary,
+            Err(e) => return interrupted(e),
+        };
         if json {
             print(&summary)?;
         } else {

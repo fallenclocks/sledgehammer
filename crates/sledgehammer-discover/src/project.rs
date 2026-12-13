@@ -18,12 +18,17 @@ use crate::module_index::{ModuleIndex, SearchHit};
 use crate::naming::file_sha256;
 use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 
+mod derived;
+mod ledger;
 mod run;
+pub use ledger::{Job, Ledger, State};
 pub use run::{run, run_until, RunSummary};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
+// Version of a module decode job, matching the cache key below.
+const DECODE: &str = "disk-v1-sites1";
 
 /// Runtime limits for an indexing pass.
 #[derive(Debug, Clone)]
@@ -36,6 +41,9 @@ pub struct IndexOptions {
     pub max_bytes: u64,
     /// Optional exchange to validate against the current inventory.
     pub observations: Option<PathBuf>,
+    /// Free bytes that must remain in the output volume beyond the input of
+    /// the next batch. Checked before each batch. Defaults to 64 MiB.
+    pub reserve_bytes: u64,
 }
 
 impl Default for IndexOptions {
@@ -45,6 +53,7 @@ impl Default for IndexOptions {
             observations: None,
             workers: 2,
             max_bytes: 512 * 1024 * 1024,
+            reserve_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -78,6 +87,12 @@ pub struct IndexSummary {
     pub global_writes: usize,
     /// Distinct validated observations, zero for a disk-only revision.
     pub observations: usize,
+    /// Jobs a previous writer left running, returned to pending this run.
+    pub requeued: usize,
+    /// Why the optional trace stage was skipped, if it was. Not stored in
+    /// the revision.
+    #[serde(skip)]
+    pub trace_skipped: Option<String>,
 }
 
 impl IndexSummary {
@@ -148,6 +163,7 @@ pub struct Project {
     /// Source occurrences in path order.
     pub sources: Vec<Source>,
     observation_digest: Option<String>,
+    trace_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +175,8 @@ struct Manifest {
     revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trace_digest: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -180,7 +198,7 @@ fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-fn revision(main: &str, sources: &[u8], observations: Option<&str>) -> String {
+fn revision(main: &str, sources: &[u8], observations: Option<&str>, trace: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(SCHEMA.to_le_bytes());
     hash.update(READER.as_bytes());
@@ -188,6 +206,11 @@ fn revision(main: &str, sources: &[u8], observations: Option<&str>) -> String {
     // Preserve the identity of existing disk-only revisions.
     if let Some(digest) = observations {
         hash.update(b"observations/1\0");
+        hash.update(digest.as_bytes());
+    }
+    // Derived links depend on the trace rules, so their digest is identity.
+    if let Some(digest) = trace {
+        hash.update(b"trace/1\0");
         hash.update(digest.as_bytes());
     }
     hash.update(sources);
@@ -215,6 +238,12 @@ fn verified_sources(sources: &[Source]) -> Inventory {
 }
 
 impl Project {
+    /// True when this revision stores a validated exchange.
+    #[must_use]
+    pub const fn has_observations(&self) -> bool {
+        self.observation_digest.is_some()
+    }
+
     /// Load this revision's private observations without accessing the installation.
     ///
     /// # Errors
@@ -231,11 +260,18 @@ impl Project {
         if file_sha256(&bytes) != digest {
             return Err("observation digest mismatch".into());
         }
-        Observations::read(
-            &bytes[..],
-            &self.main_sha256,
-            &verified_sources(&self.sources),
-        )
+        let inventory = verified_sources(&self.sources);
+        let Some(expected) = &self.trace_digest else {
+            return Observations::read(&bytes[..], &self.main_sha256, &inventory);
+        };
+        let path = Path::new("revisions")
+            .join(&self.revision)
+            .join("trace.json");
+        let trace = read_private(out, &path, Limits::default().bytes as u64).map_err(io_error)?;
+        if file_sha256(&trace) != *expected {
+            return Err("trace digest mismatch".into());
+        }
+        derived::combine(&bytes, &trace, &self.main_sha256, &inventory)
     }
 
     /// Open the current manifest and verify its sources without the installation.
@@ -255,6 +291,10 @@ impl Project {
                 .observation_digest
                 .as_deref()
                 .is_some_and(|s| !is_valid_sha256(s))
+            || manifest
+                .trace_digest
+                .as_deref()
+                .is_some_and(|s| !is_valid_sha256(s) || manifest.observation_digest.is_none())
         {
             return Err("invalid or unsupported project manifest".into());
         }
@@ -264,6 +304,7 @@ impl Project {
             &manifest.main_sha256,
             &bytes,
             manifest.observation_digest.as_deref(),
+            manifest.trace_digest.as_deref(),
         ) != manifest.revision
         {
             return Err("project source digest mismatch".into());
@@ -283,6 +324,7 @@ impl Project {
             main_sha256: manifest.main_sha256,
             revision: manifest.revision,
             observation_digest: manifest.observation_digest,
+            trace_digest: manifest.trace_digest,
             sources,
         })
     }
@@ -425,15 +467,34 @@ fn save_object(out: &Path, module: &ModuleIndex) -> Result<String, String> {
     Ok(object)
 }
 
+/// What a revision stores beyond its sources.
+struct Evidence<'a> {
+    /// Canonical supplied exchange.
+    observations: Option<&'a [u8]>,
+    /// Write the private report and candidates, as `run` does.
+    disk_run: bool,
+    /// The view the report queries: supplied, or supplied plus derived.
+    facts: Option<&'a Observations>,
+    /// Stored derived document, when the trace stage succeeded.
+    trace: Option<&'a [u8]>,
+    /// Trace counts, or why the trace stage was skipped, for the report.
+    trace_report: Option<&'a serde_json::Value>,
+}
+
 fn publish(
     out: &Path,
     main_sha256: String,
     sources: &[Source],
     summary: &IndexSummary,
-    observations: Option<&[u8]>,
-    disk_run: bool,
-    facts: Option<&Observations>,
-) -> Result<(), String> {
+    evidence: Evidence<'_>,
+) -> Result<String, String> {
+    let Evidence {
+        observations,
+        disk_run,
+        facts,
+        trace,
+        trace_report,
+    } = evidence;
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
     }
@@ -443,38 +504,63 @@ fn publish(
         bytes.push(b'\n');
     }
     let observation_digest = observations.map(file_sha256);
-    let revision = revision(&main_sha256, &bytes, observation_digest.as_deref());
+    let trace_digest = trace.map(file_sha256);
+    let revision = revision(
+        &main_sha256,
+        &bytes,
+        observation_digest.as_deref(),
+        trace_digest.as_deref(),
+    );
     let dir = out.join("revisions").join(&revision);
     directory(&dir)?;
     atomic(&dir.join("sources.jsonl"), &bytes)?;
     if let Some(data) = observations {
         atomic(&dir.join("observations.json"), data)?;
     }
+    if let Some(data) = trace {
+        atomic(&dir.join("trace.json"), data)?;
+    }
     // A revision describes facts, independent of which workers or cache produced them.
     let mut counts = serde_json::to_value(summary).map_err(io_error)?;
     if let Some(fields) = counts.as_object_mut() {
         fields.remove("decoded");
         fields.remove("reused");
+        fields.remove("requeued");
     }
     atomic(
         &dir.join("summary.json"),
         &serde_json::to_vec(&counts).map_err(io_error)?,
     )?;
     if disk_run {
-        run::report(&dir, &revision, &main_sha256, summary, facts)?;
+        run::report(&dir, &revision, &main_sha256, summary, facts, trace_report)?;
     }
     let manifest = Manifest {
         schema: SCHEMA,
         reader: READER.into(),
         tool: env!("CARGO_PKG_VERSION").into(),
         main_sha256,
-        revision,
+        revision: revision.clone(),
         observation_digest,
+        trace_digest,
     };
     atomic(
         &out.join("project.json"),
         &serde_json::to_vec_pretty(&manifest).map_err(io_error)?,
-    )
+    )?;
+    Ok(revision)
+}
+
+/// Refuse to start a batch that could exhaust the output volume. A decoded
+/// object can be larger than its input, so the reserve is the safety margin.
+/// Free space can still shrink afterwards; publication stays atomic.
+fn preflight(out: &Path, needed: u64) -> Result<(), String> {
+    let available = fs4::available_space(out).map_err(io_error)?;
+    if available < needed {
+        return Err(format!(
+            "insufficient free space in the project volume: {needed} bytes needed, {available} available"
+        ));
+    }
+    Ok(())
 }
 
 struct Batch {
@@ -545,7 +631,25 @@ impl Batch {
 
     // Process the batch before reading another file. Keep only the digest of
     // each completed result, never the entire project's modules in memory.
-    fn flush(&mut self, out: &Path, summary: &mut IndexSummary) -> Result<(), String> {
+    fn flush(
+        &mut self,
+        out: &Path,
+        summary: &mut IndexSummary,
+        reserve: u64,
+        jobs: &mut Ledger,
+    ) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        preflight(out, self.bytes.saturating_add(reserve))?;
+        for hash in self.pending.keys() {
+            let job = ledger::id("decode", hash);
+            jobs.declare(&job, DECODE, BTreeSet::new());
+            if jobs.state(&job) != Some(State::Done) {
+                jobs.set(&job, State::Running);
+            }
+        }
+        jobs.save(out)?;
         let work = std::mem::take(&mut self.pending);
         self.bytes = 0;
         std::thread::scope(|scope| {
@@ -581,10 +685,17 @@ impl Batch {
                     summary.add(&module, reused);
                     key
                 });
+                let state = if key.is_some() {
+                    State::Done
+                } else {
+                    State::Failed
+                };
+                jobs.set(&ledger::id("decode", &input), state);
                 self.completed.insert(input, key);
             }
-            Ok(())
-        })
+            Ok::<_, String>(())
+        })?;
+        jobs.save(out)
     }
 }
 
@@ -608,13 +719,14 @@ pub fn index_until(
     options: &IndexOptions,
     cancelled: impl FnMut() -> bool,
 ) -> Result<IndexSummary, String> {
-    execute(root, out, options, None, cancelled).map(|(summary, _)| summary)
+    execute(root, out, options, None, &[], cancelled).map(|(summary, _)| summary)
 }
 fn execute(
     root: &Path,
     out: &Path,
     options: &IndexOptions,
     resume: Option<bool>,
+    deferred: &[String],
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<(IndexSummary, bool), String> {
     if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
@@ -629,10 +741,18 @@ fn execute(
         return Err("existing project or checkpoints require --resume".into());
     }
     let snapshot = resume.map(|_| entries.clone());
+    let mut jobs = Ledger::load(&out)?;
     let mut summary = IndexSummary {
         examined: entries.len(),
+        requeued: jobs.requeue(),
         ..IndexSummary::default()
     };
+    for name in deferred {
+        let job = ledger::id("deferred", name);
+        jobs.declare(&job, "1", BTreeSet::new());
+        jobs.set(&job, State::Deferred);
+    }
+    jobs.save(&out)?;
     let mut sources = Vec::with_capacity(entries.len());
     let mut batch = Batch {
         pending: BTreeMap::new(),
@@ -645,7 +765,7 @@ fn execute(
             && (batch.pending.len() >= options.workers
                 || (entry.kind.is_module() && entry.size > options.max_bytes - batch.bytes))
         {
-            batch.flush(&out, &mut summary)?;
+            batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
             if cancelled() {
                 return Err("index cancelled".into());
             }
@@ -655,7 +775,7 @@ fn execute(
         }
         sources.push(batch.read(root, entry, options.max_bytes));
     }
-    batch.flush(&out, &mut summary)?;
+    batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
     if cancelled() {
         return Err("index cancelled".into());
     }
@@ -710,6 +830,56 @@ fn execute(
         .map(serde_json::to_vec)
         .transpose()
         .map_err(io_error)?;
+    // `run` derives native links from the main module and queries the
+    // combined view. The supplied exchange is stored unchanged beside them.
+    // An optional stage: a failure is recorded and the completed disk pass is
+    // still published, without derived links.
+    let mut trace = None;
+    let mut trace_skipped = None;
+    // Recorded after the observations job, which resets its descendants.
+    let mut trace_job = None;
+    if let (Some(_), Some(set), Some(bytes)) = (resume, &observations, &canonical) {
+        let main = &sources[main.ok_or("missing main executable")?];
+        let key = batch
+            .completed
+            .get(&main_sha256)
+            .cloned()
+            .flatten()
+            .ok_or("missing main module object")?;
+        let module = read_object(&out, &main_sha256, &key)?;
+        let mut exe = Vec::new();
+        inventory::open_file(root, Path::new(&main.locator))
+            .and_then(|mut f| f.read_to_end(&mut exe))
+            .map_err(io_error)?;
+        if file_sha256(&exe) != main_sha256 {
+            return Err("source digest changed during run".into());
+        }
+        let digest = file_sha256(bytes);
+        let upstream = BTreeSet::from([
+            ledger::id("decode", &main_sha256),
+            ledger::id("observations", &digest),
+        ]);
+        let attempt = derived::build(&module, &exe, &main.locator, set, &digest).and_then(
+            |(document, counts)| {
+                let combined =
+                    derived::combine(bytes, &document, &main_sha256, &verified_sources(&sources))?;
+                Ok((document, combined, counts))
+            },
+        );
+        match attempt {
+            Ok((document, combined, counts)) => {
+                let job = ledger::id("trace", &file_sha256(&document));
+                trace_job = Some((job, upstream, State::Done));
+                let counts = serde_json::to_value(counts).map_err(io_error)?;
+                trace = Some((document, combined, counts));
+            }
+            Err(reason) => {
+                trace_job = Some((ledger::id("trace", &digest), upstream, State::Failed));
+                trace_skipped = Some(serde_json::json!({ "skipped": reason }));
+                summary.trace_skipped = Some(reason);
+            }
+        }
+    }
     if cancelled() {
         return Err("index cancelled".into());
     }
@@ -733,14 +903,41 @@ fn execute(
             return Err("run cancelled".into());
         }
     }
-    publish(
+    // A revision depends on every indexed module and the validated exchange.
+    let mut upstream: BTreeSet<_> = sources
+        .iter()
+        .filter(|s| s.status == Status::Indexed)
+        .filter_map(|s| s.sha256.as_deref())
+        .map(|h| ledger::id("decode", h))
+        .collect();
+    if let Some(bytes) = &canonical {
+        let job = ledger::id("observations", &file_sha256(bytes));
+        let build = BTreeSet::from([ledger::id("decode", &main_sha256)]);
+        jobs.declare(&job, "observations/1", build);
+        jobs.set(&job, State::Done);
+        upstream.insert(job);
+    }
+    if let Some((job, upstream, state)) = trace_job {
+        jobs.declare(&job, crate::trace::VERSION, upstream);
+        jobs.set(&job, state);
+    }
+    let facts = trace.as_ref().map(|t| &t.1).or(observations.as_ref());
+    let revision = publish(
         &out,
         main_sha256,
         &sources,
         &summary,
-        canonical.as_deref(),
-        resume.is_some(),
-        observations.as_ref(),
+        Evidence {
+            observations: canonical.as_deref(),
+            disk_run: resume.is_some(),
+            facts,
+            trace: trace.as_ref().map(|t| &t.0[..]),
+            trace_report: trace.as_ref().map(|t| &t.2).or(trace_skipped.as_ref()),
+        },
     )?;
+    let job = ledger::id("revision", &revision);
+    jobs.declare(&job, READER, upstream);
+    jobs.set(&job, State::Done);
+    jobs.save(&out)?;
     Ok((summary, resumed))
 }

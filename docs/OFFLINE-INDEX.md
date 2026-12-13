@@ -51,8 +51,14 @@ Use a separate, private output directory outside the installation. The input tre
 
 ```text
 sledgehammer-discover run <root> --out <project> [--exe <path>] [--observations <file>]
-    [--workers N] [--max-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
+    [--workers N] [--max-bytes N] [--reserve-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
 ```
+
+Before each batch, the tool checks that the project volume has room for that batch's module input plus a reserve (default 64 MiB, `--reserve-bytes`). If there isn't room, it stops with exit 1 and leaves the active revision unchanged. Free space can still shrink after the check.
+
+Press Ctrl-C to stop at the next batch or check. The tool exits with code 3, keeps completed module objects, releases the writer lock and leaves the active revision unchanged. Run again with `--resume` to continue. A second Ctrl-C exits at once and can leave a stale `.writer.lock`.
+
+The writer keeps `ledger.json` in the project directory. It lists jobs by ID (`decode:<module>`, `observations:<digest>`, `revision:<id>`, `deferred:<capability>`), each with a rules version, the upstream jobs it was computed from, and a state: `pending`, `running`, `done`, `skipped`, `failed` or `deferred`. A changed version or upstream resets that job and its dependents, but not unrelated jobs. A job left `running` by a writer that died is put back to `pending` on the next run and counted as `index.requeued`. The ledger tracks progress only, and module objects and manifests stay authoritative. A damaged ledger stops the writer. Inspect it before removing it.
 
 After the PowerShell example above, use a fresh output directory for the first pass. Repeat the same selection and observations with `--resume` for the second pass.
 
@@ -67,7 +73,9 @@ if ($LASTEXITCODE) { throw 'Resumed disk run failed or was partial' }
 
 On the unchanged second pass, expect `resumed` to be true and `index.decoded` to be zero. The tool still reads inputs to verify their hashes. An EXE change creates a new build identity. Regenerate observations for the new build before supplying them again.
 
-Read the active revision ID from `project.json`. Under `revisions/<revision>/`, keep `report.md` and `candidates.json` private. The candidates summarize up to 32 distinct choices with a `requests` fact in the supplied observations. Use `explain` to inspect individual paths. These are static claims from the input reader and cannot authorize exports. Without observations, the candidate list is empty. The tool does not yet infer paths from native code automatically.
+Read the active revision ID from `project.json`. Under `revisions/<revision>/`, keep `report.md` and `candidates.json` private. The candidates summarize up to 32 distinct choices with a `requests` fact in the supplied observations. Use `explain` to inspect individual paths. These are static claims from the input reader and cannot authorize exports. Without observations, the candidate list is empty and `counts` is null. With observations, `counts` covers every request subject, not only the 32 examples. It gives totals per outcome, distinct handlers and written fields, conflicting records, withheld exports, omitted examples, and which kind of observation (`registration` or `access`) would resolve the most open subjects.
+
+With observations, `run` also derives native links from the main module. It stores them in `revisions/<revision>/trace.json` next to the supplied exchange, which stays unchanged. The file's digest is part of the revision identity and is checked on every read. `candidates.json` and `explain` query the combined view, and `candidates.json` gains `trace` counts (claims bound, ambiguous or unknown, roles bound, routes, writes and open links). Inferred object owners get placeholder names per handler, such as `quest_vm.h1930.arg0`, because handlers of one registry may take different types. A position that handlers only write through is kept as a `write_only` candidate and never bound, since an output buffer looks the same. A helper called by several handlers has its writes attributed to each calling handler. When the evidence can't pick a registry or an object argument, nothing is derived and the choice stays `missing_route` or `handler_only`. The library module `trace` holds the steps. `infer_bindings` matches content selectors to a registrar by key overlap, with held-out and random controls. `infer_roles` picks the object argument by agreement across a registrar's handlers. `derive` joins routes and object writes and returns open links with reasons. Each step returns `unknown` or `ambiguous` rather than guess. See `crates/sledgehammer-discover/tests/choice_trace.rs` for a synthetic end-to-end example.
 
 | Exit | Meaning | Next step |
 | --- | --- | --- |

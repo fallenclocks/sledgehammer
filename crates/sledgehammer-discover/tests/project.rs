@@ -289,3 +289,39 @@ fn cancelled_disk_run_requires_explicit_checkpoint_resume() {
     assert!(result.resumed);
     assert_eq!((result.index.reused, result.index.decoded), (1, 0));
 }
+
+#[test]
+fn ledger_invalidates_descendants_only() {
+    use sledgehammer_discover::project::{Ledger, State};
+    use std::collections::BTreeSet;
+    let mut l = Ledger::default();
+    let set = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+    l.declare("decode:a", "v1", set(&[]));
+    l.declare("decode:b", "v1", set(&[]));
+    l.declare("observations:x", "1", set(&["decode:a"]));
+    l.declare(
+        "revision:r",
+        "1",
+        set(&["decode:a", "decode:b", "observations:x"]),
+    );
+    for id in ["decode:a", "decode:b", "observations:x", "revision:r"] {
+        l.set(id, State::Done);
+    }
+    // Same declaration: nothing changes.
+    l.declare("decode:b", "v1", set(&[]));
+    assert_eq!(l.state("revision:r"), Some(State::Done));
+    // New rules for one module reset its dependents, not its sibling.
+    l.declare("decode:a", "v2", set(&[]));
+    assert_eq!(l.state("decode:a"), Some(State::Pending));
+    assert_eq!(l.state("observations:x"), Some(State::Pending));
+    assert_eq!(l.state("revision:r"), Some(State::Pending));
+    assert_eq!(l.state("decode:b"), Some(State::Done));
+    // A done job that fails resets its dependents again.
+    l.set("decode:a", State::Done);
+    l.set("observations:x", State::Done);
+    l.set("decode:a", State::Failed);
+    assert_eq!(l.state("observations:x"), Some(State::Pending));
+    l.set("decode:b", State::Running);
+    assert_eq!(l.requeue(), 1);
+    assert_eq!(l.state("decode:b"), Some(State::Pending));
+}

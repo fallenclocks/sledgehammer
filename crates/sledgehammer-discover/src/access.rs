@@ -21,6 +21,8 @@ pub enum Origin {
     Descriptor,
     /// A known global slot.
     GlobalSlot,
+    /// Agreement across the handlers of one registry. See `trace::infer_roles`.
+    Consensus,
 }
 
 /// Meaning of an argument in the supplied signature.

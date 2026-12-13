@@ -71,6 +71,12 @@ fn resume_reuses_modules_and_distinguishes_metadata_from_build_changes() {
     let initial = f.manifest();
     let summary = fs::read(f.revision().join("summary.json")).unwrap();
     assert!(f.revision().join("report.md").is_file());
+    // Without observations the counts are absent, not zero discoveries.
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(candidates["counts"], Value::Null);
+    assert!(fs::read_to_string(f.revision().join("report.md"))
+        .unwrap()
+        .contains("not available without observations"));
     f.cli("run", &[], 1);
     let resume = || f.cli("run", &["--resume"], 0);
     let warm = resume();
@@ -193,4 +199,136 @@ fn candidates_require_explicit_build_and_current_observations() {
     resume.push("--resume");
     f.cli("run", &resume, 1);
     assert_eq!(manifest, f.manifest());
+}
+
+#[test]
+fn free_space_reserve_blocks_a_batch_and_keeps_the_active_revision() {
+    let f = Fixture::new();
+    let impossible = u64::MAX.to_string();
+    let reserve = ["--reserve-bytes", impossible.as_str()];
+    let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .current_dir(f.0.path())
+        .args(["run", "private install", "--out", "project"])
+        .args(reserve)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("insufficient free space"));
+    assert!(!f.project().join("project.json").exists());
+    assert!(!f.project().join(".writer.lock").exists());
+    f.cli("run", &["--resume"], 0);
+    let initial = f.manifest();
+    fs::write(f.input("new.csv"), b"new").unwrap();
+    let mut image = call_graph_game().file;
+    image.push(4);
+    fs::write(f.input("other.dll"), image).unwrap();
+    let mut flags = vec!["--resume"];
+    flags.extend(reserve);
+    f.cli("run", &flags, 1);
+    assert_eq!(f.manifest(), initial);
+}
+
+/// A real SIGINT, not the library callback: exit 3, no activation, lock
+/// released, and completed module objects reused by the next resume.
+#[cfg(unix)]
+#[test]
+fn interrupt_signal_exits_3_and_keeps_checkpoints() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    for i in 0..1500u32 {
+        let mut image = call_graph_game().file;
+        image.extend_from_slice(&i.to_le_bytes());
+        fs::write(f.input(&format!("m{i:04}.dll")), image).unwrap();
+    }
+    let child = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .current_dir(f.0.path())
+        .args([
+            "run",
+            "private install",
+            "--out",
+            "project",
+            "--workers",
+            "1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lock = f.project().join(".writer.lock");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !lock.exists() {
+        assert!(Instant::now() < deadline, "writer never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interrupted"));
+    assert!(!f.project().join("project.json").exists());
+    assert!(!lock.exists());
+    let saved = fs::read_dir(f.project().join("objects")).unwrap().count();
+    assert!(saved > 0 && saved < 1501, "{saved}");
+    let resumed = f.cli("run", &["--resume"], 0);
+    assert_eq!(resumed["index"]["reused"], saved);
+    assert_eq!(resumed["index"]["modules"], 1501);
+}
+
+#[test]
+fn ledger_records_states_and_requeues_interrupted_jobs() {
+    let f = Fixture::new();
+    let csv = b"choice.10,action.read_entry";
+    fs::write(f.input("choices.csv"), csv).unwrap();
+    let build = file_sha256(&call_graph_game().file);
+    let facts = json!({
+        "schema": "sledgehammer.observations/1", "fixture": false, "build": build,
+        "sources": [{"id":"d", "kind":"content", "locator":"choices.csv",
+            "sha256":file_sha256(csv), "reader":"example", "version":"1", "domain":"quest"}],
+        "records": [{"id":"r", "source":"d", "subject":"choice.10", "predicate":"requests",
+            "object":"action.read_entry", "scope":"quest"}]
+    });
+    fs::write(f.0.path().join("facts.json"), facts.to_string()).unwrap();
+    let args = ["--observations", "facts.json", "--recordings", "absent"];
+    let cold = f.cli("run", &args, 2);
+    assert_eq!(cold["index"]["requeued"], 0);
+    let ledger = read_json(&f.project().join("ledger.json"));
+    let jobs = ledger["jobs"].as_object().unwrap();
+    let state = |id: &str| jobs[id]["state"].clone();
+    let decode = format!("decode:{build}");
+    let revision = format!("revision:{}", f.manifest()["revision"].as_str().unwrap());
+    assert_eq!(state(&decode), "done");
+    assert_eq!(state(&revision), "done");
+    assert_eq!(state("deferred:recordings"), "deferred");
+    let observed: Vec<_> = jobs
+        .keys()
+        .filter(|k| k.starts_with("observations:"))
+        .collect();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(jobs[observed[0]]["upstream"], json!([decode]));
+    assert!(jobs[&revision]["upstream"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(observed[0])));
+    let stored = fs::read_to_string(f.revision().join("summary.json")).unwrap();
+    assert!(stored.contains("examined") && !stored.contains("requeued"));
+
+    // A writer that died mid-decode leaves the job running: requeue it.
+    let mut crashed = ledger.clone();
+    crashed["jobs"][&decode]["state"] = json!("running");
+    fs::write(f.project().join("ledger.json"), crashed.to_string()).unwrap();
+    let mut resume = args.to_vec();
+    resume.push("--resume");
+    let warm = f.cli("run", &resume, 2);
+    assert_eq!(warm["index"]["requeued"], 1);
+    assert_eq!(warm["index"]["decoded"], 0);
+    let after = read_json(&f.project().join("ledger.json"));
+    assert_eq!(after["jobs"][&decode]["state"], "done");
+    assert_eq!(after["jobs"][&revision]["state"], "done");
+
+    // A damaged ledger stops the writer instead of being silently replaced.
+    fs::write(f.project().join("ledger.json"), b"{").unwrap();
+    f.cli("run", &resume, 1);
 }
