@@ -185,7 +185,7 @@ fn hex(bytes: &[u8]) -> String {
 
 // Only read regular files inside the project. Tiny marker and cache files
 // have a fixed size, so malformed inputs cannot cause an unbounded read.
-fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = inventory::open_file(out, relative)?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
@@ -492,7 +492,7 @@ fn prepare(root: &Path, out: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn directory(path: &Path) -> Result<(), String> {
+pub(crate) fn directory(path: &Path) -> Result<(), String> {
     if !path.try_exists().map_err(io_error)? {
         fs::create_dir(path).map_err(io_error)?;
     }
@@ -502,7 +502,7 @@ fn directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut temp = NamedTempFile::new_in(path.parent().ok_or("missing output directory")?)
         .map_err(io_error)?;
     temp.write_all(data).map_err(io_error)?;

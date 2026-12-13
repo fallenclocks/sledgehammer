@@ -13,7 +13,6 @@
 //! Without a configured server the queue simply stays pending.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -28,7 +27,7 @@ use crate::audit::{self, Claim, Outcome, Proposal};
 use crate::evidence::MAX_LIMIT;
 use crate::naming::{file_sha256, Evidence, NameBook};
 use crate::observations::{Observations, Record};
-use crate::project::Project;
+use crate::project::{self, Project};
 
 /// Prompt and packet schema. Part of every cache key.
 pub const PROMPT_SCHEMA: &str = "naming/1";
@@ -304,10 +303,25 @@ fn answer(
         signature: None,
         fields: Vec::new(),
     };
+    validate_proposal(&proposal)?;
+    Ok(proposal)
+}
+
+fn validate_proposal(proposal: &Proposal) -> Result<(), String> {
     let bounded = proposal
         .label
         .as_ref()
         .is_none_or(|l| l.chars().count() <= audit::MAX_LABEL)
+        && proposal.fields.is_empty()
+        && proposal.signature.is_none()
+        && proposal
+            .tags
+            .iter()
+            .all(|t| !t.trim().is_empty() && t.chars().count() <= 32)
+        && [&proposal.alternative, &proposal.next_check]
+            .into_iter()
+            .flatten()
+            .all(|s| s.chars().count() <= 200)
         && proposal.tags.len() <= audit::MAX_TAGS
         && proposal.support.len() <= audit::MAX_CITED
         && proposal.against.len() <= audit::MAX_CITED;
@@ -318,18 +332,24 @@ fn answer(
         Claim::Unknown if proposal.label.is_some() => {
             Err("an unknown role needs a null label".into())
         }
-        Claim::InferredRole if proposal.label.as_deref().is_none_or(str::is_empty) => {
+        Claim::InferredRole
+            if proposal
+                .label
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()) =>
+        {
             Err("an inferred role needs a label".into())
         }
         Claim::InferredRole | Claim::SubsystemOnly if proposal.support.is_empty() => {
             Err("a claim needs cited evidence".into())
         }
-        _ => Ok(proposal),
+        _ => Ok(()),
     }
 }
 
 /// One checkpointed result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Answered {
     /// Cache key.
     pub key: String,
@@ -378,7 +398,7 @@ struct Job {
     facts: usize,
 }
 
-fn queue(out: &Path, image: &PeImage<'_>, build: &str) -> Result<Vec<Job>, String> {
+fn queue(observations: Option<&Observations>, image: &PeImage<'_>, build: &str) -> Vec<Job> {
     let mut entries = std::collections::BTreeSet::new();
     for i in 0..image.runtime_function_count() {
         if let Some(rf) = image.runtime_function(i) {
@@ -387,10 +407,8 @@ fn queue(out: &Path, image: &PeImage<'_>, build: &str) -> Result<Vec<Job>, Strin
             }
         }
     }
-    let project = Project::open(out)?;
     let mut facts: BTreeMap<u32, usize> = BTreeMap::new();
-    if project.has_observations() {
-        let set = project.observations(out)?;
+    if let Some(set) = observations {
         let prefix = format!("{build}+0x");
         for r in set.records() {
             for side in [&r.subject, &r.object] {
@@ -414,7 +432,7 @@ fn queue(out: &Path, image: &PeImage<'_>, build: &str) -> Result<Vec<Job>, Strin
         .collect();
     // Rich context first, then address order.
     jobs.sort_by(|a, b| b.facts.cmp(&a.facts).then(a.rva.cmp(&b.rva)));
-    Ok(jobs)
+    jobs
 }
 
 type Packet = (Value, BTreeMap<String, String>);
@@ -422,11 +440,15 @@ type Packet = (Value, BTreeMap<String, String>);
 /// The packet for one job: opaque IDs, bounded size. `None` with no context.
 fn packet(set: Option<&Observations>, subject: &str, max: usize) -> Option<Packet> {
     let set = set?;
+    let citations = audit::Citations::new(set, subject);
     // The function's own routes, callers, callees and field effects, as
     // `function-evidence` lists them.
     let mut items = Vec::new();
     let mut later = Vec::new();
     for r in set.records() {
+        if citations.check(&r.id).is_err() {
+            continue;
+        }
         match r.predicate.as_str() {
             "routes_to" if r.object == subject => items.push(context(set, r, "incoming_route")),
             "calls" if r.object == subject => items.push(context(set, r, "caller")),
@@ -442,32 +464,22 @@ fn packet(set: Option<&Observations>, subject: &str, max: usize) -> Option<Packe
     let direct = items.len();
     // One hop back from each incoming route: the content actions that use its
     // selector, and the requests that name those actions.
-    let routes: Vec<(String, String)> = items
-        .iter()
-        .filter(|i| i["role"] == "incoming_route")
-        .filter_map(|i| {
-            Some((
-                i["subject"].as_str()?.to_owned(),
-                i["scope"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    if !routes.is_empty() {
-        let mut actions = Vec::new();
-        for r in set.records() {
-            if r.predicate == "uses_selector"
-                && routes.contains(&(r.object.clone(), r.scope.clone()))
-            {
-                actions.push(r.subject.clone());
-                items.push(context(set, r, "selector_user"));
+    // Only add indirect context when all direct routes fit. Citations
+    // enforces the same registry, domain, pack and reader checks as audit.
+    if direct < MAX_LIMIT {
+        for (predicate, role) in [("uses_selector", "selector_user"), ("requests", "request")] {
+            for r in set.records() {
+                if r.predicate == predicate && citations.check(&r.id).is_ok() {
+                    items.push(context(set, r, role));
+                    if items.len() == MAX_LIMIT {
+                        break;
+                    }
+                }
+            }
+            if items.len() == MAX_LIMIT {
+                break;
             }
         }
-        for r in set.records() {
-            if r.predicate == "requests" && actions.contains(&r.object) {
-                items.push(context(set, r, "request"));
-            }
-        }
-        items.truncate(MAX_LIMIT);
     }
     let mut ids = BTreeMap::new();
     let mut facts: Vec<Value> = items
@@ -527,10 +539,33 @@ fn key(build: &str, subject: &str, doc: &Value, config: &Config) -> String {
 }
 
 fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    project::atomic(path, &bytes)
+}
+
+fn cached(
+    out: &Path,
+    key: &str,
+    subject: &str,
+    ids: &BTreeMap<String, String>,
+) -> Option<Answered> {
+    let relative = Path::new("naming").join(format!("{key}.json"));
+    let bytes = project::read_private(out, &relative, MAX_RESPONSE as u64).ok()?;
+    let saved: Answered = serde_json::from_slice(&bytes).ok()?;
+    let p = &saved.proposal;
+    if saved.key != key
+        || saved.subject != subject
+        || p.subject != subject
+        || saved.attempts == 0
+        || validate_proposal(p).is_err()
+        || p.support
+            .iter()
+            .chain(&p.against)
+            .any(|id| !ids.values().any(|allowed| allowed == id))
+    {
+        return None;
+    }
+    Some(saved)
 }
 
 /// The directory that holds checkpointed answers.
@@ -573,9 +608,9 @@ pub fn run(
         None
     };
     let image = PeImage::from_file_bytes(exe).map_err(|e| e.to_string())?;
-    let jobs = queue(out, &image, &build)?;
-    let dir = results_dir(out);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let jobs = queue(facts.as_ref(), &image, &build);
+    let dir = results_dir(&out.canonicalize().map_err(|e| e.to_string())?);
+    project::directory(&dir)?;
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
     let mut totals = Totals {
         queued: jobs.len(),
@@ -590,6 +625,12 @@ pub fn run(
             totals.kept += 1;
             continue;
         }
+        // No record mentions this function. Avoid building a per-subject
+        // citation index for every untouched runtime entry.
+        if job.facts == 0 {
+            totals.unresolved += 1;
+            continue;
+        }
         let Some((doc, ids)) = packet(facts.as_ref(), &job.subject, config.max_context_bytes)
         else {
             totals.unresolved += 1;
@@ -597,7 +638,19 @@ pub fn run(
         };
         let key = key(&build, &job.subject, &doc, config);
         let path = dir.join(format!("{key}.json"));
-        if path.exists() {
+        // A checkpoint saves the model response, never the authority to
+        // skip the current deterministic audit. Naming cannot set an ABI.
+        let verdict = |p: &Proposal| {
+            audit::audit_snapshot(&project, facts.as_ref(), None, p)
+                .map(|a| a.outcome)
+                .map_err(|e| e.to_string())
+        };
+        if let Some(mut saved) = cached(out, &key, &job.subject, &ids) {
+            let current = verdict(&saved.proposal)?;
+            if current != saved.audit {
+                saved.audit = current;
+                write_atomic(&path, &saved)?;
+            }
             totals.cached += 1;
             continue;
         }
@@ -648,7 +701,7 @@ pub fn run(
         }
         match outcome {
             Some(proposal) => {
-                let checked = audit::audit(out, Some(exe), &proposal).map_err(|e| e.to_string())?;
+                let audit = verdict(&proposal)?;
                 if proposal.status == Claim::Unknown {
                     totals.abstained += 1;
                 }
@@ -659,7 +712,7 @@ pub fn run(
                         key,
                         subject: job.subject.clone(),
                         proposal,
-                        audit: checked.outcome,
+                        audit,
                         attempts,
                     },
                 )?;

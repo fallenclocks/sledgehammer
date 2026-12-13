@@ -271,6 +271,50 @@ fn every_function_is_queued_answered_once_and_resumable() {
 }
 
 #[test]
+fn resume_reaudits_answers_and_defers_invalid_checkpoints_without_a_budget() {
+    let f = Fixture::new();
+    let server = serve(|_, r| Reply::Content(good(r)));
+    let mut c = config(&server.url);
+    assert_eq!(f.work(&c, None).processed, 2);
+    let results = f.results();
+    let writer = &results[&f.key(1)];
+    let key = writer["key"].as_str().unwrap();
+    let path = worker::results_dir(&f.project()).join(format!("{key}.json"));
+
+    // The answer is intact. Its saved verdict must not override a fresh audit.
+    let mut changed = writer.clone();
+    changed["audit"] = json!("contradicted");
+    fs::write(&path, changed.to_string()).unwrap();
+    let resumed = f.work(&c, None);
+    assert_eq!(
+        (resumed.requests, resumed.cached, resumed.deferred),
+        (0, 2, 0)
+    );
+    assert_eq!(&f.results()[&f.key(1)], writer);
+
+    // Neither a truncated file nor a different key constitutes a cache hit.
+    c.budget = Some(0);
+    let mut wrong = writer.clone();
+    wrong["key"] = results[&f.key(0)]["key"].clone();
+    let mut foreign = writer.clone();
+    foreign["proposal"]["support"] = json!(["not_in_packet"]);
+    let mut with_signature = writer.clone();
+    with_signature["proposal"]["signature"] = json!("fn(ptr)");
+    for invalid in [
+        "{".to_owned(),
+        wrong.to_string(),
+        foreign.to_string(),
+        with_signature.to_string(),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let retry = f.work(&c, None);
+        assert_eq!((retry.requests, retry.cached, retry.deferred), (0, 1, 1));
+        assert_eq!((retry.failed, retry.remaining), (0, 1));
+    }
+    assert_eq!(server.bodies.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn asset_text_is_data_and_extra_actions_are_rejected() {
     let f = Fixture::new();
     let server = serve(|_, r| {
@@ -445,4 +489,34 @@ fn redirects_tool_calls_wrong_subjects_and_other_books_are_refused() {
     let stopped = worker::run(&fresh.project(), &fresh.exe, None, &c, &stop).unwrap();
     assert_eq!((stopped.requests, stopped.deferred), (0, 2));
     assert_eq!(stopped.stopped.as_deref(), Some("interrupted"));
+}
+
+#[test]
+fn packets_exclude_a_same_named_action_from_an_unrelated_pack() {
+    let f = Fixture::new();
+    let path = f.tmp.path().join("facts.json");
+    let mut facts: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::write(f.tmp.path().join("install/other.csv"), b"other").unwrap();
+    facts["sources"].as_array_mut().unwrap().push(json!({"id":"other","kind":"content","locator":"other.csv","sha256":file_sha256(b"other"),"reader":"sample","version":"1","domain":"quest"}));
+    facts["records"].as_array_mut().unwrap().push(json!({"id":"unrelated","source":"other","subject":"foreign.choice","predicate":"requests","object":INJECTED,"scope":"quest"}));
+    fs::write(&path, facts.to_string()).unwrap();
+    let opts = IndexOptions {
+        observations: Some(path),
+        ..Default::default()
+    };
+    run(
+        &f.tmp.path().join("install"),
+        &f.project(),
+        &opts,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let server = serve(|_, r| Reply::Content(good(r)));
+    assert_eq!(f.work(&config(&server.url), None).processed, 2);
+    let sent = server.bodies.lock().unwrap();
+    let text = packet(&sent[0])["facts"].to_string();
+    assert!(text.contains("choice.7"));
+    assert!(!text.contains("foreign.choice"));
 }
