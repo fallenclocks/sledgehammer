@@ -312,9 +312,8 @@ fn ledger_records_states_and_requeues_interrupted_jobs() {
         .as_array()
         .unwrap()
         .contains(&json!(observed[0])));
-    assert!(!fs::read_to_string(f.project().join("summary.json"))
-        .unwrap_or_default()
-        .contains("requeued"));
+    let stored = fs::read_to_string(f.revision().join("summary.json")).unwrap();
+    assert!(stored.contains("examined") && !stored.contains("requeued"));
 
     // A writer that died mid-decode leaves the job running: requeue it.
     let mut crashed = ledger.clone();

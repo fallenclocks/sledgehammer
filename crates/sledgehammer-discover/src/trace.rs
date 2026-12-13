@@ -332,6 +332,14 @@ impl Derived {
             id
         };
         let address = |rva: Rva| format!("{}+0x{:X}", self.module, rva.0);
+        // A helper reached from several handlers writes through each caller's
+        // object. Its writes are attributed to the calling handler, so one
+        // handler's fields never appear on another's path.
+        let mut callers = BTreeMap::<Rva, BTreeSet<Rva>>::new();
+        for w in self.writes.iter().filter(|w| w.via.is_some()) {
+            callers.entry(w.function).or_default().insert(w.handler);
+        }
+        let shared = |f: Rva| callers.get(&f).is_some_and(|c| c.len() > 1);
         let mut domains = BTreeMap::<Rva, BTreeSet<&str>>::new();
         for r in &self.routes {
             records.push(Record {
@@ -357,10 +365,15 @@ impl Derived {
                         scope: self.module.clone(),
                     });
                 }
+                let (id_suffix, writer) = if shared(w.function) {
+                    (format!("@{:X}", w.handler.0), w.handler)
+                } else {
+                    (String::new(), w.function)
+                };
                 records.push(Record {
-                    id: format!("write@{:X}:{domain}:{}", w.site.0, w.field),
+                    id: format!("write@{:X}:{domain}:{}{id_suffix}", w.site.0, w.field),
                     source: id,
-                    subject: address(w.function),
+                    subject: address(writer),
                     predicate: "writes".into(),
                     object: w.field.clone(),
                     scope: self.module.clone(),
@@ -603,6 +616,8 @@ pub struct Position {
     pub dereferenced: usize,
     /// Handlers with such a write.
     pub written: usize,
+    /// Handlers with such a read.
+    pub read: usize,
 }
 
 /// Argument roles proposed from the handlers of one registrar.
@@ -620,6 +635,9 @@ pub struct RoleInference {
     pub decision: Decision,
     /// Object position, only when bound.
     pub object: Option<usize>,
+    /// The one qualifying position when it is only ever written. An output
+    /// buffer looks the same, so it stays a candidate and is not bound.
+    pub write_only: Option<usize>,
 }
 
 impl RoleInference {
@@ -652,7 +670,9 @@ impl RoleInference {
 /// certain handler with its own range is analyzed with one helper hop and
 /// all four positions as separate identities. A position is the object when
 /// at least [`MIN_TRAINING`] handlers and more than half of those analyzed
-/// access fields directly through it, and no other position qualifies. Two
+/// access fields directly through it, at least one handler reads through
+/// it, and no other position qualifies. A position that is only written is
+/// kept as [`RoleInference::write_only`] rather than bound. Two
 /// qualifying positions leave the roles ambiguous: an input or output buffer
 /// is dereferenced too, and nothing here can tell it from a second object.
 ///
@@ -690,6 +710,7 @@ pub fn infer_roles(
         positions: [Position::default(); 4],
         decision: Decision::Unknown,
         object: None,
+        write_only: None,
     };
     for handler in targets {
         let open = |reason| Unresolved {
@@ -733,10 +754,14 @@ pub fn infer_roles(
             if matches!(site.kind, Kind::Write | Kind::ReadWrite) {
                 seen[p].written = 1;
             }
+            if matches!(site.kind, Kind::Read | Kind::ReadWrite) {
+                seen[p].read = 1;
+            }
         }
         for (total, one) in result.positions.iter_mut().zip(seen) {
             total.dereferenced += one.dereferenced;
             total.written += one.written;
+            total.read += one.read;
         }
         result.handlers.push(handler);
     }
@@ -749,6 +774,11 @@ pub fn infer_roles(
         .collect();
     (result.decision, result.object) = match qualifying.as_slice() {
         [] => (Decision::Unknown, None),
+        // A position that is only ever written may be an output buffer.
+        [p] if result.positions[*p].read == 0 => {
+            result.write_only = Some(*p);
+            (Decision::Unknown, None)
+        }
         [p] => (Decision::Bound, Some(*p)),
         _ => (Decision::Ambiguous, None),
     };
