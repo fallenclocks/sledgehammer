@@ -150,6 +150,7 @@ pub(super) fn report(
     build: &str,
     summary: &IndexSummary,
     observations: Option<&Observations>,
+    trace: Option<&serde_json::Value>,
 ) -> Result<(), String> {
     let mut candidates = Vec::new();
     let mut total = 0;
@@ -217,7 +218,8 @@ pub(super) fn report(
         "queries": candidates,
         "total": total,
         "truncated": total > examples,
-        "counts": counts
+        "counts": counts,
+        "trace": trace
     });
     atomic(
         &dir.join("candidates.json"),

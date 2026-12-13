@@ -683,7 +683,6 @@ fn registry_binding_is_inferred_only_when_one_registrar_fits() {
     // Eight declared selectors that match the quest registrar only.
     let f = Fixture::with(distinct, true);
     f.run(&f.content(), false);
-    assert_eq!(f.candidates()["choice.7"], "missing_route");
     let result = inferred(&f);
     assert_eq!(result.len(), 1);
     let quest_vm = &result[0];
@@ -710,7 +709,12 @@ fn registry_binding_is_inferred_only_when_one_registrar_fits() {
     let warm = f.run(&exchange(&f, &derived), true);
     assert_eq!(warm["index"]["decoded"], 0);
     assert_eq!(f.candidates()["choice.7"], "supported_path");
-    assert_eq!(f.explain("choice.7")["fields"], json!([FIELD]));
+    // `run` adds its own placeholder name for the same store. A supplied
+    // owner name sits beside it and never replaces it.
+    assert_eq!(
+        f.explain("choice.7")["fields"],
+        json!([FIELD, "quest_vm.arg0+0x28:u16"])
+    );
     assert_eq!(inferred(&f), result);
 
     // Both registries carry all eight values: no registrar is preferred.
@@ -799,4 +803,84 @@ fn object_role_is_inferred_from_registry_wide_use() {
     let mut other = f.exe.clone();
     other.push(0);
     assert!(trace::infer_roles(&module, &other, Rva(QUEST_REGISTRAR)).is_err());
+}
+
+#[test]
+fn run_derives_the_path_from_content_facts_alone() {
+    // Content facts only. `run` infers the registry and the object argument.
+    let f = Fixture::with(distinct, true);
+    let cold = f.run(&f.content(), false);
+    assert_eq!(cold["index"]["decoded"], 1);
+    assert_eq!(cold["index"]["observations"], 11);
+    let found = f.candidates();
+    assert_eq!(found["choice.7"], "supported_path");
+    assert_eq!(found["choice.10"], "content_only");
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(
+        candidates["trace"],
+        json!({
+            "claims": 1, "bound": 1, "ambiguous": 0, "unknown": 0, "roles_bound": 1,
+            "routes": 8, "writes": 1, "unresolved": 0
+        })
+    );
+    let owner_field = "quest_vm.arg0+0x28:u16";
+    let forward = f.explain("choice.7");
+    assert_eq!(forward["fields"], json!([owner_field]));
+    assert_eq!(forward["exportable"], false);
+    assert_eq!(f.explain(owner_field)["choices"], json!(["choice.7"]));
+    // The supplied exchange is stored unchanged. Derived links live apart.
+    let stored = read_json(&f.revision().join("observations.json"));
+    assert!(stored["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["predicate"] != "routes_to" && r["predicate"] != "writes"));
+    let trace_doc = read_json(&f.revision().join("trace.json"));
+    assert_eq!(trace_doc["version"], trace::VERSION);
+    assert_eq!(trace_doc["module"], f.build);
+    let ledger = read_json(&f.project().join("ledger.json"));
+    let jobs = ledger["jobs"].as_object().unwrap();
+    assert_eq!(jobs.keys().filter(|k| k.starts_with("trace:")).count(), 1);
+
+    // Unchanged inputs: no decode, same revision and bytes.
+    let manifest = fs::read(f.project().join("project.json")).unwrap();
+    let report = fs::read(f.revision().join("candidates.json")).unwrap();
+    let warm = f.run(&f.content(), true);
+    assert_eq!(warm["index"]["decoded"], 0);
+    assert_eq!(
+        manifest,
+        fs::read(f.project().join("project.json")).unwrap()
+    );
+    assert_eq!(
+        report,
+        fs::read(f.revision().join("candidates.json")).unwrap()
+    );
+
+    // A tampered trace is refused rather than trusted.
+    let path = f.revision().join("trace.json");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.push(b' ');
+    fs::write(&path, bytes).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .current_dir(f.tmp.path())
+        .args([
+            "explain",
+            "--project",
+            "project",
+            "--query",
+            "choice.7",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("trace digest mismatch"));
+
+    // Shared keys: the evidence cannot pick a registry, so nothing is derived.
+    let f = Fixture::with(shared, true);
+    f.run(&f.content(), false);
+    assert_eq!(f.candidates()["choice.7"], "missing_route");
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(candidates["trace"]["ambiguous"], 1);
+    assert_eq!(candidates["trace"]["routes"], 0);
 }
