@@ -217,6 +217,15 @@ pub fn audit(out: &Path, exe: Option<&[u8]>, proposal: &Proposal) -> Result<Audi
     } else {
         None
     };
+    audit_snapshot(&project, facts.as_ref(), exe, proposal)
+}
+
+pub(crate) fn audit_snapshot(
+    project: &Project,
+    facts: Option<&Observations>,
+    exe: Option<&[u8]>,
+    proposal: &Proposal,
+) -> Result<Audit, Error> {
     let mut issues = Vec::new();
     let mut limitations = Vec::new();
     check_shape(proposal, &mut issues);
@@ -226,14 +235,14 @@ pub fn audit(out: &Path, exe: Option<&[u8]>, proposal: &Proposal) -> Result<Audi
         hash != &project.main_sha256
             && !key
                 .as_ref()
-                .is_some_and(|(module, _)| module == hash && indexed(&project, module))
+                .is_some_and(|(module, _)| module == hash && indexed(project, module))
     }) {
         return Err(Error::BadSubject("bytes do not match this build".into()));
     }
     let mut subject = proposal.subject.clone();
     if let Some((module, rva)) = key {
         subject = format!("{module}+0x{rva:X}");
-        if !indexed(&project, &module) {
+        if !indexed(project, &module) {
             issues.push(issue(
                 Kind::StaleModule,
                 true,
@@ -241,7 +250,7 @@ pub fn audit(out: &Path, exe: Option<&[u8]>, proposal: &Proposal) -> Result<Audi
                 "the subject module is not indexed in this build",
             ));
         } else {
-            match &facts {
+            match facts {
                 Some(set) => check_facts(set, proposal, &subject, &mut issues),
                 None => {
                     limitations.push("no observations in this revision".into());
@@ -386,7 +395,7 @@ pub(crate) fn model_source(s: &crate::observations::Source) -> bool {
 /// Keep the native evidence and its one-hop content context separate.
 /// An arbitrary predicate containing the address is not a native observation.
 #[derive(Default)]
-struct Citations<'a> {
+pub(crate) struct Citations<'a> {
     known: BTreeMap<&'a str, Result<&'a Record, Kind>>,
     domains: BTreeMap<&'a str, &'a str>,
     direct: BTreeSet<&'a str>,
@@ -394,7 +403,7 @@ struct Citations<'a> {
 }
 
 impl<'a> Citations<'a> {
-    fn new(set: &'a Observations, subject: &str) -> Self {
+    pub(crate) fn new(set: &'a Observations, subject: &str) -> Self {
         let sources: BTreeMap<_, _> = set.sources().iter().map(|s| (s.id.as_str(), s)).collect();
         let mut index = Self::default();
         let mut routes = BTreeSet::new();
@@ -440,7 +449,7 @@ impl<'a> Citations<'a> {
         index
     }
 
-    fn check(&self, id: &str) -> Result<(), Kind> {
+    pub(crate) fn check(&self, id: &str) -> Result<(), Kind> {
         match self.known.get(id) {
             None => Err(Kind::UnknownEvidence),
             Some(Err(kind)) => Err(*kind),
