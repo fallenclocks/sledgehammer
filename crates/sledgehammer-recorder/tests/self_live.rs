@@ -13,7 +13,9 @@ use sledgehammer_recorder::LiveServer;
 
 const PIPE: &str = "sledgehammer-live-selftest";
 
-fn ask(req: &Value) -> Value {
+// The server reopens the pipe between requests. Even a request expected
+// to fail validation has to wait for the next connection before writing.
+fn exchange(req: &Value) -> Value {
     let path = format!(r"\\.\pipe\{PIPE}");
     let started = Instant::now();
     let mut f = loop {
@@ -35,7 +37,11 @@ fn ask(req: &Value) -> Value {
     f.write_all(&line).unwrap();
     let mut reply = String::new();
     BufReader::new(f).read_line(&mut reply).unwrap();
-    let v: Value = serde_json::from_str(&reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn ask(req: &Value) -> Value {
+    let v = exchange(req);
     assert_eq!(v["ok"], true, "{req} -> {v}");
     v
 }
@@ -123,19 +129,7 @@ fn scan_then_watch_names_the_writer() {
     assert!(access["insn_rva"].as_u64().unwrap() < at, "{h}");
 
     ask(&json!({ "cmd": "unwatch" }));
-    let bad = {
-        let path = format!(r"\\.\pipe\{PIPE}");
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
-        f.write_all(b"{\"cmd\":\"scan_next\",\"filter\":{\"op\":\"nope\"}}\n")
-            .unwrap();
-        let mut s = String::new();
-        BufReader::new(f).read_line(&mut s).unwrap();
-        serde_json::from_str::<Value>(&s).unwrap()
-    };
+    let bad = exchange(&json!({ "cmd": "scan_next", "filter": { "op": "nope" } }));
     assert_eq!(bad["ok"], false);
     server.stop();
     drop(boxed);
