@@ -63,7 +63,6 @@ pub fn run_until(
     cancelled: impl FnMut() -> bool,
 ) -> Result<RunSummary, String> {
     let start = Instant::now();
-    let (index, resumed) = execute(root, out, options, Some(resume), cancelled)?;
     let mut deferred = Vec::new();
     if recordings_requested {
         deferred.push("recordings".into())
@@ -71,6 +70,7 @@ pub fn run_until(
     if model_requested {
         deferred.push("local-model".into())
     }
+    let (index, resumed) = execute(root, out, options, Some(resume), &deferred, cancelled)?;
     Ok(RunSummary {
         partial: index.failed > 0 || !deferred.is_empty(),
         index,

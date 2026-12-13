@@ -276,3 +276,60 @@ fn interrupt_signal_exits_3_and_keeps_checkpoints() {
     assert_eq!(resumed["index"]["reused"], saved);
     assert_eq!(resumed["index"]["modules"], 1501);
 }
+
+#[test]
+fn ledger_records_states_and_requeues_interrupted_jobs() {
+    let f = Fixture::new();
+    let csv = b"choice.10,action.read_entry";
+    fs::write(f.input("choices.csv"), csv).unwrap();
+    let build = file_sha256(&call_graph_game().file);
+    let facts = json!({
+        "schema": "sledgehammer.observations/1", "fixture": false, "build": build,
+        "sources": [{"id":"d", "kind":"content", "locator":"choices.csv",
+            "sha256":file_sha256(csv), "reader":"example", "version":"1", "domain":"quest"}],
+        "records": [{"id":"r", "source":"d", "subject":"choice.10", "predicate":"requests",
+            "object":"action.read_entry", "scope":"quest"}]
+    });
+    fs::write(f.0.path().join("facts.json"), facts.to_string()).unwrap();
+    let args = ["--observations", "facts.json", "--recordings", "absent"];
+    let cold = f.cli("run", &args, 2);
+    assert_eq!(cold["index"]["requeued"], 0);
+    let ledger = read_json(&f.project().join("ledger.json"));
+    let jobs = ledger["jobs"].as_object().unwrap();
+    let state = |id: &str| jobs[id]["state"].clone();
+    let decode = format!("decode:{build}");
+    let revision = format!("revision:{}", f.manifest()["revision"].as_str().unwrap());
+    assert_eq!(state(&decode), "done");
+    assert_eq!(state(&revision), "done");
+    assert_eq!(state("deferred:recordings"), "deferred");
+    let observed: Vec<_> = jobs
+        .keys()
+        .filter(|k| k.starts_with("observations:"))
+        .collect();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(jobs[observed[0]]["upstream"], json!([decode]));
+    assert!(jobs[&revision]["upstream"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(observed[0])));
+    assert!(!fs::read_to_string(f.project().join("summary.json"))
+        .unwrap_or_default()
+        .contains("requeued"));
+
+    // A writer that died mid-decode leaves the job running: requeue it.
+    let mut crashed = ledger.clone();
+    crashed["jobs"][&decode]["state"] = json!("running");
+    fs::write(f.project().join("ledger.json"), crashed.to_string()).unwrap();
+    let mut resume = args.to_vec();
+    resume.push("--resume");
+    let warm = f.cli("run", &resume, 2);
+    assert_eq!(warm["index"]["requeued"], 1);
+    assert_eq!(warm["index"]["decoded"], 0);
+    let after = read_json(&f.project().join("ledger.json"));
+    assert_eq!(after["jobs"][&decode]["state"], "done");
+    assert_eq!(after["jobs"][&revision]["state"], "done");
+
+    // A damaged ledger stops the writer instead of being silently replaced.
+    fs::write(f.project().join("ledger.json"), b"{").unwrap();
+    f.cli("run", &resume, 1);
+}

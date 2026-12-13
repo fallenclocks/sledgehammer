@@ -58,6 +58,8 @@ Before each batch, the tool checks that the project volume has room for that bat
 
 Press Ctrl-C to stop at the next batch or check. The tool exits with code 3, keeps completed module objects, releases the writer lock and leaves the active revision unchanged. Run again with `--resume` to continue. A second Ctrl-C exits at once and can leave a stale `.writer.lock`.
 
+The writer keeps `ledger.json` in the project directory. It lists jobs by ID (`decode:<module>`, `observations:<digest>`, `revision:<id>`, `deferred:<capability>`), each with a rules version, the upstream jobs it was computed from, and a state: `pending`, `running`, `done`, `skipped`, `failed` or `deferred`. A changed version or upstream resets that job and its dependents, but not unrelated jobs. A job left `running` by a writer that died is put back to `pending` on the next run and counted as `index.requeued`. The ledger tracks progress only, and module objects and manifests stay authoritative. A damaged ledger stops the writer. Inspect it before removing it.
+
 After the PowerShell example above, use a fresh output directory for the first pass. Repeat the same selection and observations with `--resume` for the second pass.
 
 ```powershell

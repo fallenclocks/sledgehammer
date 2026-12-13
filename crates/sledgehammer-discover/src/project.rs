@@ -18,12 +18,16 @@ use crate::module_index::{ModuleIndex, SearchHit};
 use crate::naming::file_sha256;
 use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 
+mod ledger;
 mod run;
+pub use ledger::{Job, Ledger, State};
 pub use run::{run, run_until, RunSummary};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
+// Version of a module decode job, matching the cache key below.
+const DECODE: &str = "disk-v1-sites1";
 
 /// Runtime limits for an indexing pass.
 #[derive(Debug, Clone)]
@@ -82,6 +86,8 @@ pub struct IndexSummary {
     pub global_writes: usize,
     /// Distinct validated observations, zero for a disk-only revision.
     pub observations: usize,
+    /// Jobs a previous writer left running, returned to pending this run.
+    pub requeued: usize,
 }
 
 impl IndexSummary {
@@ -437,7 +443,7 @@ fn publish(
     observations: Option<&[u8]>,
     disk_run: bool,
     facts: Option<&Observations>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
     }
@@ -459,6 +465,7 @@ fn publish(
     if let Some(fields) = counts.as_object_mut() {
         fields.remove("decoded");
         fields.remove("reused");
+        fields.remove("requeued");
     }
     atomic(
         &dir.join("summary.json"),
@@ -472,13 +479,14 @@ fn publish(
         reader: READER.into(),
         tool: env!("CARGO_PKG_VERSION").into(),
         main_sha256,
-        revision,
+        revision: revision.clone(),
         observation_digest,
     };
     atomic(
         &out.join("project.json"),
         &serde_json::to_vec_pretty(&manifest).map_err(io_error)?,
-    )
+    )?;
+    Ok(revision)
 }
 
 /// Refuse to start a batch that could exhaust the output volume. A decoded
@@ -567,10 +575,20 @@ impl Batch {
         out: &Path,
         summary: &mut IndexSummary,
         reserve: u64,
+        jobs: &mut Ledger,
     ) -> Result<(), String> {
-        if !self.pending.is_empty() {
-            preflight(out, self.bytes.saturating_add(reserve))?;
+        if self.pending.is_empty() {
+            return Ok(());
         }
+        preflight(out, self.bytes.saturating_add(reserve))?;
+        for hash in self.pending.keys() {
+            let job = ledger::id("decode", hash);
+            jobs.declare(&job, DECODE, BTreeSet::new());
+            if jobs.state(&job) != Some(State::Done) {
+                jobs.set(&job, State::Running);
+            }
+        }
+        jobs.save(out)?;
         let work = std::mem::take(&mut self.pending);
         self.bytes = 0;
         std::thread::scope(|scope| {
@@ -606,10 +624,17 @@ impl Batch {
                     summary.add(&module, reused);
                     key
                 });
+                let state = if key.is_some() {
+                    State::Done
+                } else {
+                    State::Failed
+                };
+                jobs.set(&ledger::id("decode", &input), state);
                 self.completed.insert(input, key);
             }
-            Ok(())
-        })
+            Ok::<_, String>(())
+        })?;
+        jobs.save(out)
     }
 }
 
@@ -633,13 +658,14 @@ pub fn index_until(
     options: &IndexOptions,
     cancelled: impl FnMut() -> bool,
 ) -> Result<IndexSummary, String> {
-    execute(root, out, options, None, cancelled).map(|(summary, _)| summary)
+    execute(root, out, options, None, &[], cancelled).map(|(summary, _)| summary)
 }
 fn execute(
     root: &Path,
     out: &Path,
     options: &IndexOptions,
     resume: Option<bool>,
+    deferred: &[String],
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<(IndexSummary, bool), String> {
     if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
@@ -654,10 +680,18 @@ fn execute(
         return Err("existing project or checkpoints require --resume".into());
     }
     let snapshot = resume.map(|_| entries.clone());
+    let mut jobs = Ledger::load(&out)?;
     let mut summary = IndexSummary {
         examined: entries.len(),
+        requeued: jobs.requeue(),
         ..IndexSummary::default()
     };
+    for name in deferred {
+        let job = ledger::id("deferred", name);
+        jobs.declare(&job, "1", BTreeSet::new());
+        jobs.set(&job, State::Deferred);
+    }
+    jobs.save(&out)?;
     let mut sources = Vec::with_capacity(entries.len());
     let mut batch = Batch {
         pending: BTreeMap::new(),
@@ -670,7 +704,7 @@ fn execute(
             && (batch.pending.len() >= options.workers
                 || (entry.kind.is_module() && entry.size > options.max_bytes - batch.bytes))
         {
-            batch.flush(&out, &mut summary, options.reserve_bytes)?;
+            batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
             if cancelled() {
                 return Err("index cancelled".into());
             }
@@ -680,7 +714,7 @@ fn execute(
         }
         sources.push(batch.read(root, entry, options.max_bytes));
     }
-    batch.flush(&out, &mut summary, options.reserve_bytes)?;
+    batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
     if cancelled() {
         return Err("index cancelled".into());
     }
@@ -758,7 +792,21 @@ fn execute(
             return Err("run cancelled".into());
         }
     }
-    publish(
+    // A revision depends on every indexed module and the validated exchange.
+    let mut upstream: BTreeSet<_> = sources
+        .iter()
+        .filter(|s| s.status == Status::Indexed)
+        .filter_map(|s| s.sha256.as_deref())
+        .map(|h| ledger::id("decode", h))
+        .collect();
+    if let Some(bytes) = &canonical {
+        let job = ledger::id("observations", &file_sha256(bytes));
+        let build = BTreeSet::from([ledger::id("decode", &main_sha256)]);
+        jobs.declare(&job, "observations/1", build);
+        jobs.set(&job, State::Done);
+        upstream.insert(job);
+    }
+    let revision = publish(
         &out,
         main_sha256,
         &sources,
@@ -767,5 +815,9 @@ fn execute(
         resume.is_some(),
         observations.as_ref(),
     )?;
+    let job = ledger::id("revision", &revision);
+    jobs.declare(&job, READER, upstream);
+    jobs.set(&job, State::Done);
+    jobs.save(&out)?;
     Ok((summary, resumed))
 }
