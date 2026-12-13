@@ -23,6 +23,8 @@
 //!   two real builds of any game with no table at all.
 //! * [`evidence`] answers bounded, paged, read-only queries over a project revision
 //!   for the CLI and the MCP server.
+//! * [`audit`] checks a naming proposal against those facts without a model:
+//!   cited IDs, selectors, field shapes and the Windows x64 argument registers.
 //! * [`trace`] joins stored registration sites and field accesses into routes
 //!   and writes the observation query can follow, from explicit bindings.
 //!
@@ -39,6 +41,7 @@
 #![deny(missing_docs)]
 
 pub mod access;
+pub mod audit;
 pub mod bindings;
 pub mod callgraph;
 pub mod catalog;

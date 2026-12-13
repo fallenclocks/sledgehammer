@@ -128,3 +128,39 @@ fn mcp_evidence_matches_the_library_and_stays_build_scoped() {
     assert_eq!(context["project_evidence"]["data"]["routes"], 1);
     assert_eq!(context["project_evidence"]["data"]["callees"], 1);
 }
+
+#[test]
+fn audit_tool_needs_no_model_and_rejects_fake_citations() {
+    let fx = call_graph_game();
+    let sha = file_sha256(&fx.file);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    let out = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("game.exe"), &fx.file).unwrap();
+    run(&root, &out, &IndexOptions::default(), false, false, false).unwrap();
+    let mut session = Session::open(&fx.file, None).unwrap();
+    session.attach_project(out, fx.file.clone()).unwrap();
+    let subject = format!("{sha}+0x{:X}", fx.f[0]);
+    let result = call(
+        &mut session,
+        "audit_consistency",
+        json!({"proposal": {
+            "subject": subject, "status": "inferred_role", "label": "Tick",
+            "support": ["o12"]
+        }}),
+    );
+    assert_eq!(result["outcome"], "contradicted");
+    assert_eq!(result["issues"][0]["kind"], "unknown_evidence");
+    let reviewed = call(
+        &mut session,
+        "audit_consistency",
+        json!({
+            "proposal": {"subject": subject, "status": "unknown"},
+            "critiques": [{"subject": subject, "outcome": "consistent_with_packet",
+                           "facts": ["o1"], "reason": "fine"}]
+        }),
+    );
+    assert_eq!(reviewed["outcome"], "needs_evidence");
+    assert_eq!(reviewed["rejected"][0][1], "cites unknown fact o1");
+}

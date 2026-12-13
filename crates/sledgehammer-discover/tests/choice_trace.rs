@@ -14,10 +14,12 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sledgehammer_discover::{
     access::{Argument, Origin, Role},
+    audit,
     catalog::EntryName,
     module_index::ModuleIndex,
     naming::file_sha256,
     observations::{Inventory, Observations, VerifiedSource},
+    project::Project,
     trace::{
         self, Binding, Claim, Decision, Derived, Inference, Reason, Signature, Unresolved, Write,
     },
@@ -32,6 +34,7 @@ const QUEST_REGISTRAR: u32 = TEXT + 0x800;
 const UI_REGISTRAR: u32 = TEXT + 0x810;
 const HELPER: u32 = TEXT + 0xA00;
 const REUSE: u32 = TEXT + 0xA40;
+const FLOAT: u32 = TEXT + 0xA80;
 /// Opaque selector values, shared by both registries on purpose.
 const KEY: u32 = 0xA55A_0000;
 const CHOSEN: u32 = 3;
@@ -126,6 +129,10 @@ fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
     ];
     text.put((REUSE - TEXT) as usize, &reuse);
     ranges.push((REUSE, reuse.len()));
+    // A receiver and a float in the second position: movss [rcx+0x10],xmm1; ret
+    let float = [0xF3, 0x0F, 0x11, 0x49, 0x10, 0xC3];
+    text.put((FLOAT - TEXT) as usize, &float);
+    ranges.push((FLOAT, float.len()));
 
     let mut pdata = Blob::data(section_rva(1), 0x200);
     let unwind = pdata.put(0x1C0, &[1, 0, 0, 0]);
@@ -1029,4 +1036,170 @@ fn evidence_packets_are_bounded_paged_and_revision_bound() {
     );
     assert_eq!(slice(REUSE, "uses")["total"], 2);
     assert_eq!(slice(REUSE + 1, "definitions")["status"], "unknown");
+}
+
+fn kinds(a: &audit::Audit) -> Vec<String> {
+    a.issues
+        .iter()
+        .map(|i| {
+            serde_json::to_value(i.kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn audit_checks_proposals_without_a_model() {
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    let sha = f.build.clone();
+    let helper = format!("{sha}+0x{HELPER:X}");
+    let set = Project::open(&f.project())
+        .unwrap()
+        .observations(&f.project())
+        .unwrap();
+    let write = set
+        .records()
+        .iter()
+        .find(|r| r.predicate == "writes" && r.subject == helper)
+        .unwrap()
+        .id
+        .clone();
+    let route = set
+        .records()
+        .iter()
+        .find(|r| r.predicate == "routes_to")
+        .unwrap()
+        .id
+        .clone();
+    let base = || audit::Proposal {
+        subject: helper.clone(),
+        status: audit::Claim::InferredRole,
+        label: Some("SetQuestStep".into()),
+        tags: vec!["quest".into()],
+        support: vec![write.clone()],
+        against: vec![],
+        alternative: Some("copies a journal value".into()),
+        next_check: Some("compare a choice that does not advance".into()),
+        signature: Some("fn(ptr, u16)".into()),
+        fields: vec!["quest_vm.arg0+0x28:u16".into()],
+    };
+    let check = |p: &audit::Proposal| audit::audit(&f.project(), Some(&f.exe), p).unwrap();
+
+    // A proposal that matches the facts and the argument registers.
+    let good = check(&base());
+    assert_eq!(
+        good.outcome,
+        audit::Outcome::ConsistentWithPacket,
+        "{good:?}"
+    );
+    assert!(good.issues.is_empty());
+    assert_eq!(good.build, sha);
+
+    // A fake citation, copied evidence and a labelled unknown are proven.
+    let mut fake = base();
+    fake.support.push("o99".into());
+    let a = check(&fake);
+    assert_eq!(a.outcome, audit::Outcome::Contradicted);
+    assert_eq!(a.issues[0].facts, vec!["o99".to_owned()]);
+    let mut copied = base();
+    copied.against = vec![write.clone()];
+    assert!(kinds(&check(&copied)).contains(&"copied_evidence".into()));
+    let mut labelled = base();
+    labelled.status = audit::Claim::Unknown;
+    assert!(kinds(&check(&labelled)).contains(&"label_on_unknown".into()));
+    // An honest unknown stays under review.
+    let mut unknown = base();
+    unknown.status = audit::Claim::Unknown;
+    unknown.label = None;
+    let a = check(&unknown);
+    assert_eq!(a.outcome, audit::Outcome::NeedsEvidence);
+    assert_eq!(kinds(&a), vec!["no_role"]);
+    // A citation that never mentions the subject is weak, not false.
+    let mut unrelated = base();
+    unrelated.support = vec![route.clone()];
+    let a = check(&unrelated);
+    assert_eq!(a.outcome, audit::Outcome::NeedsEvidence);
+    assert_eq!(kinds(&a), vec!["unrelated_evidence"]);
+
+    // Field claims: another width, an unlinked owner, an unobserved offset.
+    let mut fields = base();
+    fields.fields = vec![
+        "quest_vm.arg0+0x28:u32".into(),
+        "Player+0x28:u16".into(),
+        "quest_vm.arg0+0x80:u8".into(),
+    ];
+    let a = check(&fields);
+    assert_eq!(a.outcome, audit::Outcome::NeedsEvidence);
+    assert_eq!(
+        kinds(&a),
+        vec!["incompatible_field", "owner_unlinked", "unobserved_field"]
+    );
+
+    // A float where the function dereferences the integer register is an ABI
+    // contradiction, and two agreeing critics cannot override it.
+    let mut abi = base();
+    abi.signature = Some("fn(f32, u16)".into());
+    let a = check(&abi);
+    assert_eq!(a.outcome, audit::Outcome::Contradicted);
+    assert_eq!(kinds(&a), vec!["abi_mismatch"]);
+    assert_eq!(a.issues[0].facts, vec![format!("site@0x{HELPER:X}")]);
+    let agree = || audit::Critique {
+        subject: helper.clone(),
+        outcome: audit::Outcome::ConsistentWithPacket,
+        facts: vec![write.clone()],
+        reason: "the write supports it".into(),
+        next_observation: None,
+    };
+    let r = audit::review(&f.project(), a.clone(), vec![agree(), agree()]).unwrap();
+    assert_eq!(r.outcome, audit::Outcome::Contradicted);
+    assert_eq!(r.accepted.len(), 2);
+    // A critic citing an invented fact is rejected and keeps review open.
+    let mut invented = agree();
+    invented.facts = vec!["o404".into()];
+    let r = audit::review(&f.project(), good.clone(), vec![invented]).unwrap();
+    assert_eq!(r.outcome, audit::Outcome::NeedsEvidence);
+    assert_eq!(r.rejected[0].0, 0);
+    assert!(r.accepted.is_empty());
+
+    // Windows x64 assigns registers by position: a float read from XMM1 is the
+    // second argument, so it cannot establish fn(ptr, ptr, f32).
+    let mut float = base();
+    float.subject = format!("{sha}+0x{FLOAT:X}");
+    float.fields = vec![];
+    float.signature = Some("fn(ptr, ptr, f32)".into());
+    let a = check(&float);
+    assert!(!a.issues.iter().any(|i| i.proven), "{a:?}");
+    let k = kinds(&a);
+    assert!(k.contains(&"unobserved_float".into()), "{k:?}");
+    assert!(k.contains(&"undeclared_input".into()), "{k:?}");
+    float.signature = Some("fn(ptr, f32)".into());
+    let k = kinds(&check(&float));
+    assert!(!k.contains(&"unobserved_float".into()), "{k:?}");
+    assert!(!k.contains(&"undeclared_input".into()), "{k:?}");
+
+    // Another module's subject is stale; without bytes the signature is skipped.
+    let mut stale = base();
+    stale.subject = format!("{}+0x{HELPER:X}", "0".repeat(64));
+    assert_eq!(kinds(&check(&stale)), vec!["stale_module"]);
+    let a = audit::audit(&f.project(), None, &base()).unwrap();
+    assert!(a.limitations.iter().any(|l| l.contains("no module bytes")));
+
+    // The CLI gives the same audit.
+    let proposal = f.tmp.path().join("proposal.json");
+    fs::write(&proposal, serde_json::to_vec(&abi).unwrap()).unwrap();
+    let cli = f.cli(&[
+        "audit",
+        "--project",
+        "project",
+        "--proposal",
+        "proposal.json",
+        "--exe",
+        "install/game.exe",
+    ]);
+    assert_eq!(cli["outcome"], "contradicted");
+    assert_eq!(cli["issues"][0]["kind"], "abi_mismatch");
 }

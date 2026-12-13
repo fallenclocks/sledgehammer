@@ -47,6 +47,8 @@ Game strings and names (keep on your PC):
   slice --project <p> --exe <game.exe> --function <sha256>+0x<rva> --site 0x<rva>
         [--direction definitions|uses] [--operand base]
                                         bounded, paged evidence packets (private)
+  audit --project <p> --proposal <proposal.json> [--exe <game.exe>] [--critiques <c.json>]
+                                        check a naming proposal against the facts; no model
   search --project <project> --query <text>
                                         find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
@@ -173,6 +175,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "evidence" | "inspect-struct" | "function-evidence" | "slice"
     ) {
         return run_evidence(command, rest);
+    }
+    if command == "audit" {
+        return run_audit(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -654,6 +659,55 @@ fn run_evidence(command: &str, args: &[String]) -> Result<ExitCode, String> {
     match result {
         Ok(packet) => {
             print(&packet)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            print(&e)?;
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn run_audit(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::audit::{self, Critique, Proposal};
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if !matches!(
+            flag.as_str(),
+            "--project" | "--proposal" | "--exe" | "--critiques"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!("unexpected argument for audit: {flag}"));
+        }
+    }
+    let need = |k: &str| {
+        flags
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("audit needs {k}"))
+    };
+    let project = Path::new(need("--project")?);
+    let proposal: Proposal = serde_json::from_slice(&read(need("--proposal")?)?)
+        .map_err(|e| format!("proposal: {e}"))?;
+    let exe = flags.get("--exe").map(|p| read(p)).transpose()?;
+    let result = audit::audit(project, exe.as_deref(), &proposal);
+    let result = match (result, flags.get("--critiques")) {
+        (Ok(a), Some(path)) => {
+            let critiques: Vec<Critique> =
+                serde_json::from_slice(&read(path)?).map_err(|e| format!("critiques: {e}"))?;
+            audit::review(project, a, critiques).map(serde_json::to_value)
+        }
+        (Ok(a), None) => Ok(serde_json::to_value(a)),
+        (Err(e), _) => Err(e),
+    };
+    match result {
+        Ok(value) => {
+            print(&value.map_err(|e| e.to_string())?)?;
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
