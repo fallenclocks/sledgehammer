@@ -2,6 +2,9 @@
 //!
 //! Version 1 uses a JSON envelope with `schema = "sledgehammer.observations/1"`,
 //! `fixture = false`, the selected `build` SHA-256, `sources` and `records`.
+//! Minor version 1.1 (`sledgehammer.observations/1.1`) adds an optional source
+//! `member`, the normalized path of an archive member inside the package named by
+//! `locator`. Other major versions and newer minors are reported as unsupported.
 //! See [`Source`] and [`Record`] for the two row types. IDs are document-local
 //! aliases on input and canonical SHA-256 keys on output. A canonical envelope can
 //! be read again only against an inventory that still validates its sources.
@@ -24,7 +27,25 @@ use sledgehammer_scan::is_valid_sha256;
 mod query;
 pub use query::{Explanation, Outcome};
 
-const SCHEMA: &str = "sledgehammer.observations/1";
+/// Schema family shared with external metadata adapters.
+pub const SCHEMA_FAMILY: &str = "sledgehammer.observations";
+/// The only supported major version.
+pub const SCHEMA_MAJOR: u32 = 1;
+/// Newest understood minor version of [`SCHEMA_MAJOR`].
+pub const SCHEMA_MINOR: u32 = 1;
+
+/// Parse `sledgehammer.observations/MAJOR[.MINOR]`. A missing minor is 0.
+#[must_use]
+pub fn schema_version(schema: &str) -> Option<(u32, u32)> {
+    let version = schema.strip_prefix(SCHEMA_FAMILY)?.strip_prefix('/')?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let number = |s: &str| {
+        (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    Some((number(major)?, number(minor)?))
+}
 
 /// Identity supplied by the installation scanner, never by the metadata adapter.
 #[derive(Debug, Clone)]
@@ -56,6 +77,9 @@ pub struct Source {
     pub version: String,
     /// Declaration namespace shared by related facts.
     pub domain: String,
+    /// Normalized archive member path inside the package at `locator` (1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 /// A single reported fact. No field can assert a reviewed binding.
@@ -131,6 +155,16 @@ fn key(parts: &[&str]) -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn check_path(path: &str, limits: Limits) -> Result<(), String> {
+    if path.contains(['\\', ':'])
+        || path.split('/').count() > limits.depth
+        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Err("invalid observation locator".into());
+    }
+    Ok(())
+}
+
 fn check_fields(fields: &[&str], limits: Limits) -> Result<(), String> {
     if fields
         .iter()
@@ -201,14 +235,11 @@ impl Source {
             ],
             limits,
         )?;
-        if self.locator.contains(['\\', ':'])
-            || self.locator.split('/').count() > limits.depth
-            || self
-                .locator
-                .split('/')
-                .any(|p| matches!(p, "" | "." | ".."))
-        {
-            return Err("invalid observation locator".into());
+        check_path(&self.locator, limits)?;
+        if let Some(member) = &self.member {
+            // Members are checked like locators, so none can climb out of its package.
+            check_fields(&[member], limits)?;
+            check_path(member, limits)?;
         }
         let module = match self.kind.as_str() {
             "content" => false,
@@ -374,12 +405,27 @@ impl Observations {
             bytes.extend_from_slice(&chunk[..n]);
         }
         let mut doc: Envelope = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if doc.schema != SCHEMA {
-            return Err(Report::stopped(
-                Status::Unsupported,
-                "unsupported observation schema",
-            ));
-        }
+        let minor = match schema_version(&doc.schema) {
+            Some((SCHEMA_MAJOR, minor)) if minor <= SCHEMA_MINOR => minor,
+            Some((SCHEMA_MAJOR, _)) => {
+                return Err(Report::stopped(
+                    Status::Unsupported,
+                    "unsupported_minor: newer observation schema",
+                ))
+            }
+            Some(_) => {
+                return Err(Report::stopped(
+                    Status::Unsupported,
+                    "unsupported_major: unknown observation schema major version",
+                ))
+            }
+            None => {
+                return Err(Report::stopped(
+                    Status::Unsupported,
+                    "unsupported_schema: not an observation exchange",
+                ))
+            }
+        };
         if doc.fixture || doc.build != build {
             return Err("fixture or mismatched observation build".into());
         }
@@ -400,9 +446,15 @@ impl Observations {
                 ));
             }
             s.validate(inventory, limits)?;
-            let id = key(&[
+            if s.member.is_some() && minor < 1 {
+                return Err("archive member requires observation schema 1.1".into());
+            }
+            let mut parts = vec![
                 "source", build, &s.kind, &s.locator, &s.sha256, &s.reader, &s.version, &s.domain,
-            ]);
+            ];
+            // Version 1.0 identities are unchanged; a member adds one more part.
+            parts.extend(s.member.as_deref());
+            let id = key(&parts);
             if aliases
                 .insert(s.id, id.clone())
                 .is_some_and(|old| old != id)

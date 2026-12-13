@@ -1,0 +1,224 @@
+{
+  "schema": "sledgehammer.observations/1.1",
+  "fixture": false,
+  "build": "5812129ce1cd697acc2ed674a085c81e7b9f7fd1f9ba23deec1ca651f6d8ac38",
+  "sources": [
+    {
+      "id": "s1",
+      "kind": "content",
+      "locator": "loc/en/strings.str",
+      "sha256": "a11298203739c5ac6a3f674c68793610abd90cf3de15f02009330b0086838874",
+      "reader": "fablex.str",
+      "version": "1",
+      "domain": "quest"
+    },
+    {
+      "id": "s2",
+      "kind": "content",
+      "locator": "loc/fr/strings.str",
+      "sha256": "d9a3eb6f0c98922163ea83ec6b362cb1459a9da118e051bc53f118fe390f70be",
+      "reader": "fablex.str",
+      "version": "1",
+      "domain": "quest"
+    },
+    {
+      "id": "s3",
+      "kind": "content",
+      "locator": "quest/quest.zip",
+      "sha256": "ee33c952b42c23bb170d59e561dfb70bcf9c4c9292c4cffb62f134630e0f3b52",
+      "reader": "fablex.bxml",
+      "version": "1",
+      "domain": "quest",
+      "member": "actions.bxml"
+    },
+    {
+      "id": "s4",
+      "kind": "content",
+      "locator": "quest/quest.zip",
+      "sha256": "ee33c952b42c23bb170d59e561dfb70bcf9c4c9292c4cffb62f134630e0f3b52",
+      "reader": "fablex.bxml",
+      "version": "1",
+      "domain": "quest",
+      "member": "dialogue.bxml"
+    },
+    {
+      "id": "s5",
+      "kind": "content",
+      "locator": "ui/journal.str",
+      "sha256": "9f834d1ef67025874221c363426bbc86a046c4a364dab31248912bb65b34405c",
+      "reader": "fablex.str",
+      "version": "1",
+      "domain": "quest"
+    }
+  ],
+  "records": [
+    {
+      "id": "r1",
+      "source": "s1",
+      "subject": "str.advance",
+      "predicate": "display_text",
+      "object": "Advance",
+      "scope": "en"
+    },
+    {
+      "id": "r2",
+      "source": "s2",
+      "subject": "str.advance",
+      "predicate": "display_text",
+      "object": "Avancer",
+      "scope": "fr"
+    },
+    {
+      "id": "r3",
+      "source": "s3",
+      "subject": "action.advance",
+      "predicate": "bxml.ancestry",
+      "object": "Actions",
+      "scope": "quest"
+    },
+    {
+      "id": "r4",
+      "source": "s3",
+      "subject": "action.advance",
+      "predicate": "references",
+      "object": "action.missing",
+      "scope": "quest"
+    },
+    {
+      "id": "r5",
+      "source": "s3",
+      "subject": "action.advance",
+      "predicate": "uses_selector",
+      "object": "0x002A",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "r6",
+      "source": "s3",
+      "subject": "action.missing",
+      "predicate": "bxml.ancestry",
+      "object": "Actions",
+      "scope": "quest"
+    },
+    {
+      "id": "r7",
+      "source": "s3",
+      "subject": "action.missing",
+      "predicate": "uses_selector",
+      "object": "0x002B",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "r8",
+      "source": "s3",
+      "subject": "action.preview",
+      "predicate": "bxml.ancestry",
+      "object": "Actions",
+      "scope": "quest"
+    },
+    {
+      "id": "r9",
+      "source": "s3",
+      "subject": "action.preview",
+      "predicate": "uses_selector",
+      "object": "0x002C",
+      "scope": "quest_vm.u16"
+    },
+    {
+      "id": "r10",
+      "source": "s3",
+      "subject": "action.read_entry",
+      "predicate": "bxml.ancestry",
+      "object": "Actions",
+      "scope": "quest"
+    },
+    {
+      "id": "r11",
+      "source": "s3",
+      "subject": "action.read_entry",
+      "predicate": "content_only",
+      "object": "record.entry.7",
+      "scope": "quest"
+    },
+    {
+      "id": "r12",
+      "source": "s4",
+      "subject": "choice.10",
+      "predicate": "bxml.ancestry",
+      "object": "Quest/Dialogue",
+      "scope": "quest"
+    },
+    {
+      "id": "r13",
+      "source": "s4",
+      "subject": "choice.10",
+      "predicate": "requests",
+      "object": "action.read_entry",
+      "scope": "quest"
+    },
+    {
+      "id": "r14",
+      "source": "s4",
+      "subject": "choice.7",
+      "predicate": "bxml.ancestry",
+      "object": "Quest/Dialogue",
+      "scope": "quest"
+    },
+    {
+      "id": "r15",
+      "source": "s4",
+      "subject": "choice.7",
+      "predicate": "labelled_by",
+      "object": "str.advance",
+      "scope": "quest"
+    },
+    {
+      "id": "r16",
+      "source": "s4",
+      "subject": "choice.7",
+      "predicate": "requests",
+      "object": "action.advance",
+      "scope": "quest"
+    },
+    {
+      "id": "r17",
+      "source": "s4",
+      "subject": "choice.8",
+      "predicate": "bxml.ancestry",
+      "object": "Quest/Dialogue",
+      "scope": "quest"
+    },
+    {
+      "id": "r18",
+      "source": "s4",
+      "subject": "choice.8",
+      "predicate": "requests",
+      "object": "action.missing",
+      "scope": "quest"
+    },
+    {
+      "id": "r19",
+      "source": "s4",
+      "subject": "choice.9",
+      "predicate": "bxml.ancestry",
+      "object": "Quest/Dialogue",
+      "scope": "quest"
+    },
+    {
+      "id": "r20",
+      "source": "s4",
+      "subject": "choice.9",
+      "predicate": "requests",
+      "object": "action.preview",
+      "scope": "quest"
+    },
+    {
+      "id": "r21",
+      "source": "s5",
+      "subject": "journal.page",
+      "predicate": "display_text",
+      "object": "Advance",
+      "scope": "und"
+    }
+  ]
+}

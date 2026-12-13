@@ -102,6 +102,12 @@ Write addresses as the full module SHA-256 followed by `+0x1020`, fields as `que
 
 Queries are exact and case sensitive. For reverse queries, copy the canonical spelling from the forward result. Competing routes can yield `ambiguous`. A supported path describes reported static evidence only. It cannot establish execution, verify a reader's claim or authorize a binding. Queries stop at 16 levels or 1,024 inspected edges and label incomplete results `truncated`.
 
+## Export observations from FableExt
+
+FableExt's developer command `fablex observations export <root> --exe <main.exe> --out <file> --rules <rules.json>` reads supported `.bxml`, `.str`, `.slt` and `.zip` members with the game closed and writes a private exchange outside the game folder. Pass that file to `index` or `run` with `--observations`. Sledgehammer does not depend on FableExt: any reader that writes the same envelope works, and the tests read a normalized example without it.
+
+The exchange schema is pinned to major version 1. `sledgehammer.observations/1.1` adds an optional `member` to a source: the archive member path inside the package named by `locator`, whose digest is the package's. Members are checked like locators, so `..`, absolute paths, drives and backslashes are refused. Another major version, or a minor newer than 1.1, is reported as unsupported and nothing is activated. Adapters only report content facts. They cannot report `routes_to`, `calls`, `reads` or `writes`, so a choice from FableExt alone stops at `missing_route` or `content_only`.
+
 ## Storage and retries
 
 Pass the observations file on every run that should include it. Omitting it creates a disk-only revision. A failed import leaves the previous project active.
