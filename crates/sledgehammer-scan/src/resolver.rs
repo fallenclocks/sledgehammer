@@ -204,6 +204,42 @@ pub fn resolve(
     image: &PeImage<'_>,
     options: &ResolveOptions,
 ) -> Resolution {
+    resolve_inner(table, exe_sha256, image, options, None)
+}
+
+/// Review decisions for one build and anchor table revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionHolds {
+    /// Lowercase SHA-256 of the reviewed executable.
+    pub exe_sha256: String,
+    /// Anchor definitions covered by the review, from [`AnchorTable::fingerprint`].
+    pub table_fingerprint: String,
+    /// Revision of the reviewed table.
+    pub table_revision: u32,
+    /// Anchor names awaiting review.
+    pub ids: BTreeSet<String>,
+}
+
+/// Resolves unheld anchors as in [`resolve`], reporting held IDs as failures.
+/// A scope mismatch fails every anchor. A pass with active holds leaves the
+/// ordinary scan cache read-only so review decisions cannot outlive their scope.
+pub fn resolve_with_holds(
+    table: &AnchorTable,
+    exe_sha256: &str,
+    image: &PeImage<'_>,
+    options: &ResolveOptions,
+    holds: &ResolutionHolds,
+) -> Resolution {
+    resolve_inner(table, exe_sha256, image, options, Some(holds))
+}
+
+fn resolve_inner(
+    table: &AnchorTable,
+    exe_sha256: &str,
+    image: &PeImage<'_>,
+    options: &ResolveOptions,
+    holds: Option<&ResolutionHolds>,
+) -> Resolution {
     let exe_sha256 = exe_sha256.to_ascii_lowercase();
     let build = table.builds.get(&exe_sha256);
     let mut resolution = Resolution {
@@ -215,6 +251,31 @@ pub fn resolve(
     };
 
     let fingerprint = table.fingerprint();
+    if let Some(review) = holds {
+        let mismatch = !is_valid_sha256(&exe_sha256)
+            || review.exe_sha256 != exe_sha256
+            || review.table_fingerprint != fingerprint
+            || review.table_revision != table.revision;
+        for id in table.anchors.keys() {
+            if mismatch || review.ids.contains(id) {
+                let reason = if mismatch {
+                    "blocked: review scope mismatch"
+                } else {
+                    "blocked: pending review"
+                };
+                resolution.failed.insert(
+                    id.clone(),
+                    ResolveFailure {
+                        attempts: vec![reason.to_owned()],
+                    },
+                );
+            }
+        }
+        if resolution.failed.len() == table.anchors.len() {
+            return resolution;
+        }
+    }
+
     // Known builds use the cache too: it only matters for anchors whose stored offset is
     // missing or stale, and keeps a broken anchor from being rescanned on every boot.
     let cache_path = if is_valid_sha256(&exe_sha256) {
@@ -229,6 +290,9 @@ pub fn resolve(
 
     let mut scanned_any = false;
     for (id, anchor) in &table.anchors {
+        if holds.is_some() && resolution.failed.contains_key(id) {
+            continue;
+        }
         let mut stale = None;
 
         if let Some(rva) = build.and_then(|b| b.offsets.get(id)) {
@@ -284,6 +348,9 @@ pub fn resolve(
         }
     }
 
+    if holds.is_some_and(|review| !review.ids.is_empty()) {
+        return resolution;
+    }
     if let (Some(path), true) = (cache_path, scanned_any) {
         let cache = CacheFile {
             format: CACHE_FORMAT,
@@ -316,4 +383,115 @@ pub fn missing_ids<'a>(resolution: &Resolution, ids: &'a [String]) -> Vec<&'a st
         .map(String::as_str)
         .filter(|id| !resolution.resolved.contains_key(*id) && seen.insert(*id))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{sample_game, sample_table_json};
+    use crate::BuildEntry;
+
+    const ID: &str = "player.apply_damage";
+
+    fn review(table: &AnchorTable) -> ResolutionHolds {
+        ResolutionHolds {
+            exe_sha256: "a".repeat(64),
+            table_fingerprint: table.fingerprint(),
+            table_revision: table.revision,
+            ids: BTreeSet::from([ID.to_owned()]),
+        }
+    }
+
+    #[test]
+    fn hold_precedes_scan_cache_and_stored_offset() {
+        let bytes = sample_game(0, false, false).builder.build_file();
+        let image = PeImage::from_file_bytes(&bytes).unwrap();
+        let mut table: AnchorTable = serde_json::from_str(sample_table_json()).unwrap();
+        let holds = review(&table);
+        let sha = &holds.exe_sha256;
+        let dir = tempfile::tempdir().unwrap();
+        let options = ResolveOptions {
+            runtime_dir: Some(dir.path().to_owned()),
+            ignore_cache: false,
+        };
+        let path = options.cache_path(sha).unwrap();
+        let check = |table: &AnchorTable| {
+            let result = resolve_with_holds(table, sha, &image, &options, &holds);
+            assert_eq!(result.rva(ID), None);
+            assert_eq!(result.failed[ID].summary(), "blocked: pending review");
+            assert_eq!(result.resolved.len(), table.anchors.len() - 1);
+        };
+        check(&table);
+        assert!(!path.exists());
+        let baseline = resolve(&table, sha, &image, &options);
+        let mut cache = read_cache(&path, sha, &holds.table_fingerprint).unwrap();
+        cache.offsets.retain(|id, _| id == ID);
+        for success in [true, false] {
+            if !success {
+                cache.offsets.clear();
+                cache.failed.insert(ID.to_owned(), "old failure".into());
+            }
+            write_cache(&path, &cache).unwrap();
+            check(&table);
+            assert_eq!(
+                read_cache(&path, sha, &holds.table_fingerprint).as_ref(),
+                Some(&cache)
+            );
+            let ordinary = resolve(&table, sha, &image, &options);
+            if success {
+                assert_eq!(ordinary.resolved[ID].source, ResolvedSource::Cache);
+            } else {
+                assert_eq!(ordinary.failed[ID].summary(), "cached failure: old failure");
+            }
+        }
+        let mut build = BuildEntry::default();
+        build
+            .offsets
+            .insert(ID.to_owned(), baseline.resolved[ID].rva);
+        table.builds.insert(sha.clone(), build);
+        check(&table);
+        assert_eq!(
+            resolve(&table, sha, &image, &options).resolved[ID].source,
+            ResolvedSource::Table
+        );
+    }
+
+    #[test]
+    fn mismatched_review_blocks_every_anchor_even_with_empty_hold_list() {
+        let bytes = sample_game(0, false, false).builder.build_file();
+        let image = PeImage::from_file_bytes(&bytes).unwrap();
+        let table: AnchorTable = serde_json::from_str(sample_table_json()).unwrap();
+        let mut holds = review(&table);
+        holds.ids.clear();
+        let options = ResolveOptions::default();
+        let run = |scope: &ResolutionHolds| {
+            resolve_with_holds(&table, &holds.exe_sha256, &image, &options, scope)
+        };
+        assert_eq!(
+            run(&holds),
+            resolve(&table, &holds.exe_sha256, &image, &options)
+        );
+        for scope in [
+            ResolutionHolds {
+                exe_sha256: "b".repeat(64),
+                ..holds.clone()
+            },
+            ResolutionHolds {
+                table_fingerprint: String::new(),
+                ..holds.clone()
+            },
+            ResolutionHolds {
+                table_revision: holds.table_revision + 1,
+                ..holds.clone()
+            },
+        ] {
+            let result = run(&scope);
+            assert!(result.resolved.is_empty());
+            assert_eq!(result.failed.len(), table.anchors.len());
+            assert_eq!(
+                result.failed[ID].summary(),
+                "blocked: review scope mismatch"
+            );
+        }
+    }
 }
