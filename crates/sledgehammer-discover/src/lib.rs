@@ -37,9 +37,11 @@
 pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
+pub mod cfg;
 pub mod decode;
 pub mod dehash;
 pub mod discover;
+pub mod flow;
 pub mod inventory;
 pub mod live;
 pub mod module_index;
