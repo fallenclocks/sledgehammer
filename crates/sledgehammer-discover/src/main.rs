@@ -2,7 +2,7 @@
 //!
 //! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat. `find`, `rtti`
-//! `catalog` and `bind` print or write the game's own strings and names: keep that
+//! `catalog`, `bind`, `index` and `search` print or write the game's own strings and names: keep that
 //! output on your PC.
 
 use std::path::Path;
@@ -19,6 +19,9 @@ const USAGE: &str = "\
 usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
+  index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
+                                        index modules on disk, reusing cached results
+                                        (select --exe if multiple EXEs are present)
   survey <game.exe>                     image, function, string, RTTI and registry
                                         counts, plus a discovery self-check (exit 2
                                         if it fails)
@@ -28,6 +31,8 @@ Counts only (safe to share):
                                         of a game (default 200 samples)
 
 Game strings and names (keep on your PC):
+  search --project <project> --query <text>
+                                        find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
                                         that reference them (default 20)
   rtti <game.exe> [--limit N]           RTTI class names with vtable and base counts
@@ -141,6 +146,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
+    if matches!(command.as_str(), "index" | "search") {
+        return run_project(command, rest);
+    }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
         if a.positional.len() == n {
@@ -525,6 +533,71 @@ fn rtti(path: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
             );
         }
         println!("{} of {total} classes shown", shown.len());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::project::{index, search, IndexOptions};
+
+    let mut options = IndexOptions::default();
+    let mut root = None;
+    let mut directory = None;
+    let mut query = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg.starts_with("--") && !seen.insert(arg) {
+            return Err(format!("duplicate option {arg}"));
+        }
+        let mut value = || {
+            args.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match (command, arg) {
+            (_, "--json") => {}
+            ("index", "--out") | ("search", "--project") => directory = Some(Path::new(value()?)),
+            ("search", "--query") => query = Some(value()?),
+            ("index", "--exe") => options.exe = Some(value()?.into()),
+            ("index", "--workers") => {
+                options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
+            }
+            ("index", "--max-bytes") => {
+                options.max_bytes = value()?.parse().map_err(|_| "--max-bytes needs a number")?;
+            }
+            ("index", path) if !path.starts_with("--") && !path.is_empty() && root.is_none() => {
+                root = Some(Path::new(path));
+            }
+            _ => return Err(format!("unexpected argument for {command}: {arg}")),
+        }
+    }
+    let json = seen.contains("--json");
+    if command == "index" {
+        let root = root.ok_or("index needs an installation root")?;
+        let out = directory.ok_or("index needs --out <project>")?;
+        let summary = index(root, out, &options)?;
+        if json {
+            print(&summary)?;
+        } else {
+            println!(
+                "examined {} files, {} skipped, {} failed\n{} modules ({} decoded, {} reused), {} functions, {} classes\n{} references, {} registrations, {} calls, {} global writes",
+                summary.examined, summary.skipped, summary.failed, summary.modules, summary.decoded,
+                summary.reused, summary.functions, summary.classes, summary.references,
+                summary.registrations, summary.calls, summary.global_writes
+            );
+        }
+    } else {
+        let project = directory.ok_or("search needs --project <project>")?;
+        let hits = search(project, query.ok_or("search needs --query <text>")?)?;
+        if json {
+            print(&hits)?;
+        } else {
+            for hit in &hits {
+                println!("{}+{} {:?}", hit.module_sha256, hit.rva, hit.name);
+            }
+            println!("{} exact matches", hits.len());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

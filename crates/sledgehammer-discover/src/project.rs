@@ -1,0 +1,600 @@
+//! Resumable, disk-only projects. Each successful decode gets a content-addressed
+//! object and a disposable cache entry. Only the final manifest activates a revision.
+//! Keep the project outside the installation and both directories quiescent during
+//! indexing. Only aggregate counts are suitable for sharing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sledgehammer_scan::is_valid_sha256;
+use tempfile::NamedTempFile;
+
+use crate::inventory::{self, Entry, Kind, Reason};
+use crate::module_index::{ModuleIndex, SearchHit};
+use crate::naming::file_sha256;
+
+const SCHEMA: u32 = 1;
+// Bump when the decoder or its analysis settings change. Scheduling and input
+// budgets affect what can run, never the facts derived from the same bytes.
+const READER: &str = "disk-v1";
+
+/// Runtime limits for an indexing pass.
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    /// Absolute or installation-relative path, required for multiple EXEs.
+    pub exe: Option<PathBuf>,
+    /// Maximum concurrent decodes, from 1 through 32. Defaults to two.
+    pub workers: usize,
+    /// Maximum total module input bytes per batch. Defaults to 512 MiB.
+    pub max_bytes: u64,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            exe: None,
+            workers: 2,
+            max_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+/// Counts only. Source counts include copies, module counts use distinct digests.
+#[derive(Debug, Default, Serialize)]
+pub struct IndexSummary {
+    /// Files and inaccessible items encountered.
+    pub examined: usize,
+    /// Items deliberately omitted.
+    pub skipped: usize,
+    /// Unreadable, malformed or over-budget items.
+    pub failed: usize,
+    /// Distinct modules successfully indexed.
+    pub modules: usize,
+    /// Modules freshly decoded during this run.
+    pub decoded: usize,
+    /// Modules restored from verified objects during this run.
+    pub reused: usize,
+    /// Candidate function starts, including uncertain starts.
+    pub functions: usize,
+    /// RTTI classes.
+    pub classes: usize,
+    /// References to writable globals.
+    pub references: usize,
+    /// Registry entries.
+    pub registrations: usize,
+    /// Call edges.
+    pub calls: usize,
+    /// Observed writes among the global references.
+    pub global_writes: usize,
+}
+
+impl IndexSummary {
+    fn add(&mut self, module: &ModuleIndex, reused: bool) {
+        let catalog = &module.harvest.catalog;
+        let graph = &module.harvest.graph;
+        self.modules += 1;
+        self.reused += usize::from(reused);
+        self.decoded += usize::from(!reused);
+        self.functions += module.functions.len();
+        self.classes += catalog.classes.len();
+        self.references += graph.globals.len();
+        self.registrations += catalog
+            .registries
+            .iter()
+            .map(|r| r.entries.len())
+            .sum::<usize>();
+        self.calls += graph.calls.len();
+        self.global_writes += graph.global_writes.len();
+    }
+}
+
+/// Processing outcome for a single installation path.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Successfully decoded or restored from cache.
+    Indexed,
+    /// Fingerprinted content, available to subsequent readers.
+    Metadata,
+    /// Unsupported format, link or special file.
+    Skipped,
+    /// Failed to read or parse, or too large for the byte budget.
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Issue {
+    Inventory(Reason),
+    ByteLimit,
+    ReadError,
+    InvalidModule,
+}
+
+/// A private source occurrence, even if another path has identical content.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Source {
+    /// Installation-relative path using slash separators.
+    pub locator: String,
+    /// Inventory classification.
+    pub kind: Kind,
+    /// Digest of the file, when successfully read.
+    pub sha256: Option<String>,
+    /// Result of processing this occurrence.
+    pub status: Status,
+    reason: Option<Issue>,
+    object: Option<String>,
+}
+
+/// The active project snapshot. Its source list does not change mid-query.
+#[derive(Debug)]
+pub struct Project {
+    /// SHA-256 of the explicitly selected or unique main executable.
+    pub main_sha256: String,
+    /// Stable identifier for this selection, source set and reader.
+    pub revision: String,
+    /// Source occurrences in path order.
+    pub sources: Vec<Source>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    schema: u32,
+    reader: String,
+    tool: String,
+    main_sha256: String,
+    revision: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// Only read regular files inside the project. Tiny marker and cache files
+// have a fixed size, so malformed inputs cannot cause an unbounded read.
+fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = inventory::open_file(out, relative)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized project file",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn revision(main: &str, sources: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SCHEMA.to_le_bytes());
+    hash.update(READER.as_bytes());
+    hash.update(main.as_bytes());
+    hash.update(sources);
+    hex(&hash.finalize())
+}
+
+fn io_error(error: impl std::fmt::Display) -> String {
+    format!("project: {error}")
+}
+
+impl Project {
+    /// Open the current manifest and verify its sources without the installation.
+    ///
+    /// # Errors
+    /// The manifest is missing, unsupported or inconsistent with its revision.
+    pub fn open(out: &Path) -> Result<Self, String> {
+        let manifest: Manifest = serde_json::from_slice(
+            &read_private(out, Path::new("project.json"), 4096).map_err(io_error)?,
+        )
+        .map_err(io_error)?;
+        if manifest.schema != SCHEMA
+            || manifest.reader != READER
+            || !is_valid_sha256(&manifest.main_sha256)
+            || !is_valid_sha256(&manifest.revision)
+        {
+            return Err("invalid or unsupported project manifest".into());
+        }
+        let dir = Path::new("revisions").join(&manifest.revision);
+        let bytes = read_private(out, &dir.join("sources.jsonl"), u64::MAX).map_err(io_error)?;
+        if revision(&manifest.main_sha256, &bytes) != manifest.revision {
+            return Err("project source digest mismatch".into());
+        }
+        let sources = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Source>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io_error)?;
+        if !sources.iter().any(|s| {
+            s.kind == Kind::Exe
+                && s.status == Status::Indexed
+                && s.sha256.as_ref() == Some(&manifest.main_sha256)
+        }) {
+            return Err("project has no indexed main executable".into());
+        }
+        Ok(Self {
+            main_sha256: manifest.main_sha256,
+            revision: manifest.revision,
+            sources,
+        })
+    }
+}
+
+/// Find exact names and aliases in the active revision, including competing hits.
+///
+/// # Errors
+/// Returns an error rather than partial results for missing or corrupt objects.
+pub fn search(out: &Path, query: &str) -> Result<Vec<SearchHit>, String> {
+    let project = Project::open(out)?;
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    for source in &project.sources {
+        if source.status != Status::Indexed {
+            continue;
+        }
+        let sha = source.sha256.as_deref().ok_or("missing module SHA-256")?;
+        if seen.insert(sha) {
+            let object = source.object.as_deref().ok_or("missing module object")?;
+            hits.extend(read_object(out, sha, object)?.search(query));
+        }
+    }
+    Ok(hits)
+}
+
+// Check even a not-yet-created destination before writing the first directory.
+// Reject a pre-existing storage subdirectory redirected into the installation.
+fn prepare(root: &Path, out: &Path) -> Result<PathBuf, String> {
+    let root = root.canonicalize().map_err(io_error)?;
+    if fs::symlink_metadata(out).is_ok_and(|m| inventory::linked(&m)) {
+        return Err("project output cannot be a link or reparse point".into());
+    }
+    let mut path = std::path::absolute(out).map_err(io_error)?;
+    let mut suffix = Vec::new();
+    while !path.try_exists().map_err(io_error)? {
+        suffix.push(
+            path.file_name()
+                .ok_or("invalid project directory")?
+                .to_owned(),
+        );
+        path.pop();
+    }
+    let mut path = path.canonicalize().map_err(io_error)?;
+    path.extend(suffix.into_iter().rev());
+    if path.starts_with(&root) || root.starts_with(&path) {
+        return Err("use a project directory separate from the installation".into());
+    }
+    fs::create_dir_all(&path).map_err(io_error)?;
+    let path = path.canonicalize().map_err(io_error)?;
+    if path.starts_with(&root) || root.starts_with(&path) {
+        return Err("project and installation directories overlap".into());
+    }
+    let marker = path.join(".sledgehammer-project");
+    if read_private(&path, Path::new(".sledgehammer-project"), 1)
+        .ok()
+        .as_deref()
+        != Some(b"1")
+    {
+        if fs::read_dir(&path).map_err(io_error)?.next().is_some() {
+            return Err("choose an empty directory or an existing Sledgehammer project".into());
+        }
+        atomic(&marker, b"1")?;
+    }
+    for name in ["cache", "objects", "revisions"] {
+        directory(&path.join(name))?;
+    }
+    Ok(path)
+}
+
+fn directory(path: &Path) -> Result<(), String> {
+    if !path.try_exists().map_err(io_error)? {
+        fs::create_dir(path).map_err(io_error)?;
+    }
+    if path.canonicalize().map_err(io_error)? != path || !path.is_dir() {
+        return Err("invalid project subdirectory".into());
+    }
+    Ok(())
+}
+
+fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut temp = NamedTempFile::new_in(path.parent().ok_or("missing output directory")?)
+        .map_err(io_error)?;
+    temp.write_all(data).map_err(io_error)?;
+    temp.as_file().sync_all().map_err(io_error)?;
+    if stream_hash(temp.reopen().map_err(io_error)?).map_err(io_error)? != file_sha256(data) {
+        return Err("project file failed verification".into());
+    }
+    temp.persist(path).map_err(io_error)?;
+    Ok(())
+}
+
+fn stream_hash(mut file: impl Read) -> io::Result<String> {
+    let mut sha = Sha256::new();
+    let mut buffer = [0; 16384];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        sha.update(&buffer[..read]);
+    }
+    Ok(hex(&sha.finalize()))
+}
+
+fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
+    if !is_valid_sha256(input) || !is_valid_sha256(object) {
+        return Err("invalid module digest".into());
+    }
+    let mut file =
+        inventory::open_file(out, &Path::new("objects").join(object)).map_err(io_error)?;
+    if stream_hash(&mut file).map_err(io_error)? != object {
+        return Err("cached module digest mismatch".into());
+    }
+    file.rewind().map_err(io_error)?;
+    let module: ModuleIndex = serde_json::from_reader(BufReader::new(file)).map_err(io_error)?;
+    if input != module.sha256 {
+        return Err("wrong module in cache".into());
+    }
+    module.harvest.check(input)?;
+    Ok(module)
+}
+
+fn cache_key(input: &str) -> PathBuf {
+    Path::new("cache").join(format!("{SCHEMA}-{READER}-{input}"))
+}
+
+fn save_object(out: &Path, module: &ModuleIndex) -> Result<String, String> {
+    let dir = out.join("objects");
+    let mut temp = NamedTempFile::new_in(&dir).map_err(io_error)?;
+    {
+        let mut writer = BufWriter::new(&mut temp);
+        serde_json::to_writer(&mut writer, module).map_err(io_error)?;
+        writer.flush().map_err(io_error)?;
+    }
+    temp.as_file().sync_all().map_err(io_error)?;
+    let object = stream_hash(temp.reopen().map_err(io_error)?).map_err(io_error)?;
+    temp.persist(dir.join(&object)).map_err(io_error)?;
+    atomic(&out.join(cache_key(&module.sha256)), object.as_bytes())?;
+    Ok(object)
+}
+
+fn publish(
+    out: &Path,
+    main_sha256: String,
+    sources: &[Source],
+    summary: &IndexSummary,
+) -> Result<(), String> {
+    if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
+        return Err("inconsistent project counts".into());
+    }
+    let mut bytes = Vec::new();
+    for source in sources {
+        serde_json::to_writer(&mut bytes, source).map_err(io_error)?;
+        bytes.push(b'\n');
+    }
+    let revision = revision(&main_sha256, &bytes);
+    let dir = out.join("revisions").join(&revision);
+    directory(&dir)?;
+    atomic(&dir.join("sources.jsonl"), &bytes)?;
+    // A revision describes facts, independent of which workers or cache produced them.
+    let mut counts = serde_json::to_value(summary).map_err(io_error)?;
+    if let Some(fields) = counts.as_object_mut() {
+        fields.remove("decoded");
+        fields.remove("reused");
+    }
+    atomic(
+        &dir.join("summary.json"),
+        &serde_json::to_vec(&counts).map_err(io_error)?,
+    )?;
+    let manifest = Manifest {
+        schema: SCHEMA,
+        reader: READER.into(),
+        tool: env!("CARGO_PKG_VERSION").into(),
+        main_sha256,
+        revision,
+    };
+    atomic(
+        &out.join("project.json"),
+        &serde_json::to_vec_pretty(&manifest).map_err(io_error)?,
+    )
+}
+
+struct Batch {
+    pending: BTreeMap<String, Vec<u8>>,
+    bytes: u64,
+    // One outcome per unique module, including failures shared by multiple paths.
+    completed: BTreeMap<String, Option<String>>,
+}
+
+impl Batch {
+    fn read(&mut self, root: &Path, entry: Entry, limit: u64) -> Source {
+        let mut source = Source {
+            locator: entry
+                .path
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            kind: entry.kind,
+            status: Status::Failed,
+            sha256: None,
+            reason: None,
+            object: None,
+        };
+        if let Some(reason) = entry.reason {
+            if !reason.is_failure() {
+                source.status = Status::Skipped;
+            }
+            source.reason = Some(Issue::Inventory(reason));
+        } else if entry.kind.is_module() && entry.size > limit {
+            source.reason = Some(Issue::ByteLimit);
+        } else {
+            match self.read_file(root, &entry) {
+                Ok(hash) => {
+                    source.sha256 = Some(hash);
+                    source.status = if entry.kind.is_module() {
+                        Status::Indexed
+                    } else {
+                        Status::Metadata
+                    };
+                }
+                Err(_) => source.reason = Some(Issue::ReadError),
+            }
+        }
+        source
+    }
+
+    fn read_file(&mut self, root: &Path, entry: &Entry) -> io::Result<String> {
+        let mut file = inventory::open_file(root, &entry.path)?;
+        if !entry.kind.is_module() {
+            return stream_hash(file);
+        }
+        let len = usize::try_from(entry.size).map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+        bytes.resize(len, 0);
+        file.read_exact(&mut bytes)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(io::Error::other("source changed length during indexing"));
+        }
+        let hash = file_sha256(&bytes);
+        if !self.completed.contains_key(&hash) && !self.pending.contains_key(&hash) {
+            self.bytes += entry.size;
+            self.pending.insert(hash.clone(), bytes);
+        }
+        Ok(hash)
+    }
+
+    // Process the batch before reading another file. Keep only the digest of
+    // each completed result, never the entire project's modules in memory.
+    fn flush(&mut self, out: &Path, summary: &mut IndexSummary) -> Result<(), String> {
+        let work = std::mem::take(&mut self.pending);
+        self.bytes = 0;
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (input, bytes) in work {
+                let hash = input.clone();
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        if let Some(key) = read_private(out, &cache_key(&hash), 64)
+                            .ok()
+                            .and_then(|v| String::from_utf8(v).ok())
+                        {
+                            if let Ok(module) = read_object(out, &hash, &key) {
+                                return Ok(Some((module, key, true)));
+                            }
+                        }
+                        // A failed parse of one optional DLL should not discard
+                        // other modules. Storage failures still abort publication.
+                        let Ok(Ok(module)) =
+                            std::panic::catch_unwind(|| ModuleIndex::decode_hashed(&bytes, &hash))
+                        else {
+                            return Ok(None);
+                        };
+                        let key = save_object(out, &module)?;
+                        Ok::<_, String>(Some((module, key, false)))
+                    })
+                    .map_err(io_error)?;
+                workers.push((input, worker));
+            }
+            for (input, worker) in workers {
+                let result = worker.join().map_err(|_| "module index worker failed")??;
+                let key = result.map(|(module, key, reused)| {
+                    summary.add(&module, reused);
+                    key
+                });
+                self.completed.insert(input, key);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Index a directory or resume from verified module objects.
+///
+/// # Errors
+/// Missing or ambiguous main EXE, invalid options, unsafe output or storage failure.
+/// A damaged secondary module is recorded as a failed source.
+pub fn index(root: &Path, out: &Path, options: &IndexOptions) -> Result<IndexSummary, String> {
+    index_until(root, out, options, || false)
+}
+
+/// Like [`index`], checking for cancellation between batches and before publication.
+/// Completed objects remain reusable even if the new revision was never activated.
+///
+/// # Errors
+/// As for [`index`], plus cancellation when the callback returns true.
+pub fn index_until(
+    root: &Path,
+    out: &Path,
+    options: &IndexOptions,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<IndexSummary, String> {
+    if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
+        return Err("expected 1 to 32 workers and a nonzero input byte budget".into());
+    }
+    let entries = inventory::scan(root, out)?;
+    let selected = inventory::select_exe(root, &entries, options.exe.as_deref())?;
+    let out = prepare(root, out)?;
+    let mut summary = IndexSummary {
+        examined: entries.len(),
+        ..IndexSummary::default()
+    };
+    let mut sources = Vec::with_capacity(entries.len());
+    let mut batch = Batch {
+        pending: BTreeMap::new(),
+        completed: BTreeMap::new(),
+        bytes: 0,
+    };
+    let mut main = None;
+    for entry in entries {
+        if !batch.pending.is_empty()
+            && (batch.pending.len() >= options.workers
+                || (entry.kind.is_module() && entry.size > options.max_bytes - batch.bytes))
+        {
+            batch.flush(&out, &mut summary)?;
+            if cancelled() {
+                return Err("index cancelled".into());
+            }
+        }
+        if entry.path == selected {
+            main = Some(sources.len());
+        }
+        sources.push(batch.read(root, entry, options.max_bytes));
+    }
+    batch.flush(&out, &mut summary)?;
+    if cancelled() {
+        return Err("index cancelled".into());
+    }
+    for source in &mut sources {
+        if source.status == Status::Indexed {
+            source.object = source
+                .sha256
+                .as_ref()
+                .and_then(|hash| batch.completed.get(hash))
+                .cloned()
+                .flatten();
+            if source.object.is_none() {
+                source.status = Status::Failed;
+                source.reason = Some(Issue::InvalidModule);
+            }
+        }
+        summary.failed += usize::from(source.status == Status::Failed);
+        summary.skipped += usize::from(source.status == Status::Skipped);
+    }
+    let selected = &sources[main.ok_or("missing main executable")?];
+    if selected.status != Status::Indexed {
+        return Err(format!(
+            "could not index selected executable: {:?}",
+            selected.reason
+        ));
+    }
+    let main_sha256 = selected
+        .sha256
+        .clone()
+        .ok_or("missing selected executable digest")?;
+    publish(&out, main_sha256, &sources, &summary)?;
+    Ok(summary)
+}
