@@ -71,6 +71,8 @@ Omit `--exe` when the installation has one eligible EXE. Repeat `index` to reuse
 
 The project's `project.json` identifies the active revision. Keep the project, cached catalogs and search results private. Only the counts printed by `index` and the revision's `summary.json` are safe to share.
 
+If you have metadata from a local reader, use [the observation import guide](docs/OFFLINE-INDEX.md) to validate it against the indexed files and explain relationships in either direction.
+
 ## Building
 
 Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates also build and test on Linux.

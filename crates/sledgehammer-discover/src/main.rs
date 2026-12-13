@@ -2,7 +2,7 @@
 //!
 //! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat. `find`, `rtti`
-//! `catalog`, `bind`, `index` and `search` print or write the game's own strings and names: keep that
+//! `catalog`, `bind`, `index`, `search` and `explain` print or write the game's own strings and names: keep that
 //! output on your PC.
 
 use std::path::Path;
@@ -20,6 +20,7 @@ usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
+        [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
                                         (select --exe if multiple EXEs are present)
   survey <game.exe>                     image, function, string, RTTI and registry
@@ -31,6 +32,8 @@ Counts only (safe to share):
                                         of a game (default 200 samples)
 
 Game strings and names (keep on your PC):
+  explain --project <project> --query <key>
+                                        follow a choice or trace a field back to its sources
   search --project <project> --query <text>
                                         find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
@@ -146,7 +149,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
-    if matches!(command.as_str(), "index" | "search") {
+    if matches!(command.as_str(), "index" | "search" | "explain") {
         return run_project(command, rest);
     }
     let a = parse(rest)?;
@@ -557,8 +560,11 @@ fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
         };
         match (command, arg) {
             (_, "--json") => {}
-            ("index", "--out") | ("search", "--project") => directory = Some(Path::new(value()?)),
-            ("search", "--query") => query = Some(value()?),
+            ("index", "--out") | ("search" | "explain", "--project") => {
+                directory = Some(Path::new(value()?))
+            }
+            ("search" | "explain", "--query") => query = Some(value()?),
+            ("index", "--observations") => options.observations = Some(value()?.into()),
             ("index", "--exe") => options.exe = Some(value()?.into()),
             ("index", "--workers") => {
                 options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
@@ -580,6 +586,7 @@ fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
         if json {
             print(&summary)?;
         } else {
+            println!("{} metadata observations", summary.observations);
             println!(
                 "examined {} files, {} skipped, {} failed\n{} modules ({} decoded, {} reused), {} functions, {} classes\n{} references, {} registrations, {} calls, {} global writes",
                 summary.examined, summary.skipped, summary.failed, summary.modules, summary.decoded,
@@ -588,8 +595,15 @@ fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
             );
         }
     } else {
-        let project = directory.ok_or("search needs --project <project>")?;
-        let hits = search(project, query.ok_or("search needs --query <text>")?)?;
+        let project = directory.ok_or_else(|| format!("{command} needs --project <project>"))?;
+        let query = query.ok_or_else(|| format!("{command} needs --query <text>"))?;
+        if command == "explain" {
+            let active = sledgehammer_discover::project::Project::open(project)?;
+            let observations = active.observations(project)?;
+            print(&observations.query(query))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let hits = search(project, query)?;
         if json {
             print(&hits)?;
         } else {

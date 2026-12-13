@@ -1,0 +1,67 @@
+# Explain offline metadata
+
+Use `index` to create a local project and `search` to find an exact name or alias. If you have facts from a metadata reader, add them with `--observations <file>`. The `explain` command follows the reported relationships and returns JSON with or without `--json`.
+
+## Try a content-only example
+
+Run this from the repository root in PowerShell on Windows x64. It creates a temporary directory with a synthetic CSV and a copy of the discovery tool. The index reads the copy as data. The example supplies the two facts by hand because the indexer does not infer them from the CSV.
+
+```powershell
+cargo build -p sledgehammer-discover
+if ($LASTEXITCODE) { throw 'Build failed' }
+$tool = (Resolve-Path .\target\debug\sledgehammer-discover.exe).Path
+$lab = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+$root = Join-Path $lab 'input'
+[void][IO.Directory]::CreateDirectory($root)
+$out = Join-Path $lab 'project'
+$exe = Join-Path $root 'sample.exe'
+$csv = Join-Path $root 'choices.csv'
+$inputFile = Join-Path $lab 'facts.json'
+Copy-Item $tool $exe
+[IO.File]::WriteAllText($csv, "choice.10,action.read_entry,record.entry.7")
+$build = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$pack = (Get-FileHash $csv -Algorithm SHA256).Hash.ToLowerInvariant()
+$facts = @{
+    schema = 'sledgehammer.observations/1'
+    fixture = $false
+    build = $build
+    sources = @(
+        @{ id='dialogue'; kind='content'; locator='choices.csv'; sha256=$pack
+           reader='example'; version='1'; domain='quest' }
+    )
+    records = @(
+        @{ id='r1'; source='dialogue'; subject='choice.10'; predicate='requests'
+           object='action.read_entry'; scope='quest' },
+        @{ id='r2'; source='dialogue'; subject='action.read_entry'; predicate='content_only'
+           object='record.entry.7'; scope='quest' }
+    )
+}
+[IO.File]::WriteAllText($inputFile, ($facts | ConvertTo-Json -Depth 5))
+& $tool index $root --out $out --observations $inputFile --json
+if ($LASTEXITCODE) { throw 'Index failed' }
+& $tool explain --project $out --query 'choice.10' --json
+& $tool explain --project $out --query 'record.entry.7' --json
+```
+
+Both queries should return `content_only` with the same two facts. The first starts at the choice and the second traces the destination back to that choice.
+
+## Input contract
+
+Use UTF-8 JSON without a byte order mark. Source paths use forward slashes, are relative to the installation and must match inventory entries. Supply the lowercase SHA-256 of the entire selected EXE as `build`. Each source has its own file digest, reader, version and domain. Give each source and record a unique local ID. The importer normalizes the IDs and keeps the source of every fact.
+
+| Source kind | Predicates | Required identity |
+| --- | --- | --- |
+| `content` | `requests`, `content_only` | Same package digest and domain for a choice and its action |
+| `content` | `uses_selector` | Hex selector as object, registry and width such as `quest_vm.u16` as scope |
+| `registration` | `routes_to` | Selector as subject, same domain and registry scope, target in the indexed source module |
+| `access` | `calls`, `reads`, `writes` | Source module digest as scope, module-relative subject and a module-relative destination or typed field |
+
+Write addresses as the full module SHA-256 followed by `+0x1020`, fields as `quest_instance+0x28:u16` and selectors as hex strings. Widths are `u8`, `u16`, `u32` or `u64`. Display text and unknown predicates never establish routes.
+
+Queries are exact and case sensitive. For reverse queries, copy the canonical spelling from the forward result. Competing routes can yield `ambiguous`. A supported path describes reported static evidence only. It cannot establish execution, verify a reader's claim or authorize a binding. Queries stop at 16 levels or 1,024 inspected edges and label incomplete results `truncated`.
+
+## Storage and retries
+
+Pass the observations file on every run that should include it. Omitting it creates a disk-only revision. A failed import leaves the previous project active.
+
+The active revision stores canonical metadata in `revisions/<revision>/observations.json`. Offline queries recheck its digest and recorded sources against the project. Keep the project, input and query results private. Share only the counts in `summary.json`.
