@@ -1,9 +1,8 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
-//! Every command reads EXE files from disk and runs no game code. `survey`, `self-check`
-//! and `drill` print counts only, safe to paste into an issue or a chat. `find`, `rtti`
-//! `catalog`, `bind`, `index`, `search` and `explain` print or write the game's own strings and names: keep that
-//! output on your PC.
+//! Commands read local files and run no game code. `survey`, `self-check`
+//! and `drill` print counts only, safe to paste into an issue or a chat.
+//! Keep all game strings, names and key matching reports on your PC.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -32,6 +31,8 @@ Counts only (safe to share):
                                         of a game (default 200 samples)
 
 Game strings and names (keep on your PC):
+  match-keys --rows <rows.json> --keys <keys.json>
+                                        compare local registry rows and key records (private JSON)
   explain --project <project> --query <key>
                                         follow a choice or trace a field back to its sources
   search --project <project> --query <text>
@@ -149,8 +150,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
-    if matches!(command.as_str(), "index" | "search" | "explain") {
-        return run_project(command, rest);
+    if matches!(
+        command.as_str(),
+        "index" | "search" | "explain" | "match-keys"
+    ) {
+        return run_offline(command, rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -540,13 +544,35 @@ fn rtti(path: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
+/// Read a private JSON array, checking links and the actual bytes consumed.
+fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+    use std::io::Read;
+
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let root = absolute.ancestors().last().ok_or("invalid input path")?;
+    let relative = absolute.strip_prefix(root).map_err(|e| e.to_string())?;
+    let file = sledgehammer_discover::inventory::open_file(root, relative)
+        .map_err(|e| format!("cannot open input: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("input exceeds 16 MiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
+}
+
+fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::project::{index, search, IndexOptions};
 
     let mut options = IndexOptions::default();
     let mut root = None;
     let mut directory = None;
     let mut query = None;
+    let mut rows = None;
+    let mut keys = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -560,6 +586,8 @@ fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
         };
         match (command, arg) {
             (_, "--json") => {}
+            ("match-keys", "--rows") => rows = Some(Path::new(value()?)),
+            ("match-keys", "--keys") => keys = Some(Path::new(value()?)),
             ("index", "--out") | ("search" | "explain", "--project") => {
                 directory = Some(Path::new(value()?))
             }
@@ -577,6 +605,16 @@ fn run_project(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
             _ => return Err(format!("unexpected argument for {command}: {arg}")),
         }
+    }
+    if command == "match-keys" {
+        use sledgehammer_discover::dehash::external::{match_keys, Key, Row};
+
+        let rows = rows.ok_or("match-keys needs --rows <rows.json>")?;
+        let keys = keys.ok_or("match-keys needs --keys <keys.json>")?;
+        let rows = read_array::<Row>(rows).map_err(|e| format!("--rows: {e}"))?;
+        let keys = read_array::<Key>(keys).map_err(|e| format!("--keys: {e}"))?;
+        print(&match_keys(&rows, &keys)?)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let json = seen.contains("--json");
     if command == "index" {
