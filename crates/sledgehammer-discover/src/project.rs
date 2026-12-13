@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 use crate::inventory::{self, Entry, Kind, Reason};
 use crate::module_index::{ModuleIndex, SearchHit};
 use crate::naming::file_sha256;
+use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 
 const SCHEMA: u32 = 1;
 // Bump when the decoder or its analysis settings change. Scheduling and input
@@ -31,12 +32,15 @@ pub struct IndexOptions {
     pub workers: usize,
     /// Maximum total module input bytes per batch. Defaults to 512 MiB.
     pub max_bytes: u64,
+    /// Optional exchange to validate against the current inventory.
+    pub observations: Option<PathBuf>,
 }
 
 impl Default for IndexOptions {
     fn default() -> Self {
         Self {
             exe: None,
+            observations: None,
             workers: 2,
             max_bytes: 512 * 1024 * 1024,
         }
@@ -70,6 +74,8 @@ pub struct IndexSummary {
     pub calls: usize,
     /// Observed writes among the global references.
     pub global_writes: usize,
+    /// Distinct validated observations, zero for a disk-only revision.
+    pub observations: usize,
 }
 
 impl IndexSummary {
@@ -139,6 +145,7 @@ pub struct Project {
     pub revision: String,
     /// Source occurrences in path order.
     pub sources: Vec<Source>,
+    observation_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +155,8 @@ struct Manifest {
     tool: String,
     main_sha256: String,
     revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_digest: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -169,11 +178,16 @@ fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-fn revision(main: &str, sources: &[u8]) -> String {
+fn revision(main: &str, sources: &[u8], observations: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(SCHEMA.to_le_bytes());
     hash.update(READER.as_bytes());
     hash.update(main.as_bytes());
+    // Preserve the identity of existing disk-only revisions.
+    if let Some(digest) = observations {
+        hash.update(b"observations/1\0");
+        hash.update(digest.as_bytes());
+    }
     hash.update(sources);
     hex(&hash.finalize())
 }
@@ -182,7 +196,46 @@ fn io_error(error: impl std::fmt::Display) -> String {
     format!("project: {error}")
 }
 
+fn verified_sources(sources: &[Source]) -> Inventory {
+    sources
+        .iter()
+        .filter(|s| matches!(s.status, Status::Indexed | Status::Metadata))
+        .filter_map(|s| {
+            Some((
+                s.locator.clone(),
+                VerifiedSource {
+                    sha256: s.sha256.clone()?,
+                    is_module: s.status == Status::Indexed,
+                },
+            ))
+        })
+        .collect()
+}
+
 impl Project {
+    /// Load this revision's private observations without accessing the installation.
+    ///
+    /// # Errors
+    /// Returns an error for a disk-only revision or a damaged or stale exchange.
+    pub fn observations(&self, out: &Path) -> Result<Observations, String> {
+        let digest = self
+            .observation_digest
+            .as_deref()
+            .ok_or("no observations in this revision, run index with --observations")?;
+        let path = Path::new("revisions")
+            .join(&self.revision)
+            .join("observations.json");
+        let bytes = read_private(out, &path, Limits::default().bytes as u64).map_err(io_error)?;
+        if file_sha256(&bytes) != digest {
+            return Err("observation digest mismatch".into());
+        }
+        Observations::read(
+            &bytes[..],
+            &self.main_sha256,
+            &verified_sources(&self.sources),
+        )
+    }
+
     /// Open the current manifest and verify its sources without the installation.
     ///
     /// # Errors
@@ -196,12 +249,21 @@ impl Project {
             || manifest.reader != READER
             || !is_valid_sha256(&manifest.main_sha256)
             || !is_valid_sha256(&manifest.revision)
+            || manifest
+                .observation_digest
+                .as_deref()
+                .is_some_and(|s| !is_valid_sha256(s))
         {
             return Err("invalid or unsupported project manifest".into());
         }
         let dir = Path::new("revisions").join(&manifest.revision);
         let bytes = read_private(out, &dir.join("sources.jsonl"), u64::MAX).map_err(io_error)?;
-        if revision(&manifest.main_sha256, &bytes) != manifest.revision {
+        if revision(
+            &manifest.main_sha256,
+            &bytes,
+            manifest.observation_digest.as_deref(),
+        ) != manifest.revision
+        {
             return Err("project source digest mismatch".into());
         }
         let sources = serde_json::Deserializer::from_slice(&bytes)
@@ -218,6 +280,7 @@ impl Project {
         Ok(Self {
             main_sha256: manifest.main_sha256,
             revision: manifest.revision,
+            observation_digest: manifest.observation_digest,
             sources,
         })
     }
@@ -365,6 +428,7 @@ fn publish(
     main_sha256: String,
     sources: &[Source],
     summary: &IndexSummary,
+    observations: Option<&[u8]>,
 ) -> Result<(), String> {
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
@@ -374,10 +438,14 @@ fn publish(
         serde_json::to_writer(&mut bytes, source).map_err(io_error)?;
         bytes.push(b'\n');
     }
-    let revision = revision(&main_sha256, &bytes);
+    let observation_digest = observations.map(file_sha256);
+    let revision = revision(&main_sha256, &bytes, observation_digest.as_deref());
     let dir = out.join("revisions").join(&revision);
     directory(&dir)?;
     atomic(&dir.join("sources.jsonl"), &bytes)?;
+    if let Some(data) = observations {
+        atomic(&dir.join("observations.json"), data)?;
+    }
     // A revision describes facts, independent of which workers or cache produced them.
     let mut counts = serde_json::to_value(summary).map_err(io_error)?;
     if let Some(fields) = counts.as_object_mut() {
@@ -394,6 +462,7 @@ fn publish(
         tool: env!("CARGO_PKG_VERSION").into(),
         main_sha256,
         revision,
+        observation_digest,
     };
     atomic(
         &out.join("project.json"),
@@ -595,6 +664,33 @@ pub fn index_until(
         .sha256
         .clone()
         .ok_or("missing selected executable digest")?;
-    publish(&out, main_sha256, &sources, &summary)?;
+    let mut observations = None;
+    if let Some(path) = &options.observations {
+        let meta = fs::symlink_metadata(path).map_err(io_error)?;
+        if !meta.is_file() || inventory::linked(&meta) {
+            return Err("expected a regular observation file".into());
+        }
+        let report = Observations::read_into(
+            fs::File::open(path).map_err(io_error)?,
+            &main_sha256,
+            &verified_sources(&sources),
+            Limits::default(),
+            &mut cancelled,
+            |set| observations = Some(set),
+        );
+        if observations.is_none() {
+            return Err(report.detail);
+        }
+        summary.observations = report.records;
+    }
+    let canonical = observations
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(io_error)?;
+    if cancelled() {
+        return Err("index cancelled".into());
+    }
+    publish(&out, main_sha256, &sources, &summary, canonical.as_deref())?;
     Ok(summary)
 }
