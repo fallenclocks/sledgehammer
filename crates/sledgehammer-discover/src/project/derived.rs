@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::module_index::ModuleIndex;
 use crate::naming::file_sha256;
@@ -44,10 +45,12 @@ pub(super) struct Counts {
     pub unresolved: usize,
 }
 
-/// Owner placeholder for an inferred object: the registry name and position.
-fn owner(scope: &str, position: usize) -> String {
+/// Owner placeholder for an inferred object: the registry name, the handler
+/// and the position. Handlers of one registry may take different types, so
+/// each handler's object is its own owner until evidence links them.
+fn owner(scope: &str, handler: u32, position: usize) -> String {
     let registry = scope.rsplit_once('.').map_or(scope, |(name, _)| name);
-    format!("{registry}.arg{position}")
+    format!("{registry}.h{handler:X}.arg{position}")
 }
 
 /// Infer bindings and roles, derive routes and writes, and return the stored
@@ -70,7 +73,11 @@ pub(super) fn build(
         };
         let role = trace::infer_roles(module, exe, binding.registrar)?;
         if let Some(position) = role.object {
-            signatures.extend(role.signatures(&owner(&binding.scope, position)));
+            for mut signature in role.signatures("") {
+                let name = owner(&binding.scope, signature.entry.0, position);
+                signature.owners = BTreeMap::from([(1, name)]);
+                signatures.push(signature);
+            }
         }
         bindings.push(binding.clone());
         roles.push(role);

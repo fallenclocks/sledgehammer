@@ -24,6 +24,9 @@ pub struct RunSummary {
     pub resumed: bool,
     /// Unavailable capabilities requested by the caller.
     pub deferred: Vec<String>,
+    /// Why the derived trace was skipped. The disk pass is still published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_skipped: Option<String>,
 }
 
 /// Coordinate one disk pass. Optional recordings and model jobs are deferred.
@@ -72,7 +75,8 @@ pub fn run_until(
     }
     let (index, resumed) = execute(root, out, options, Some(resume), &deferred, cancelled)?;
     Ok(RunSummary {
-        partial: index.failed > 0 || !deferred.is_empty(),
+        partial: index.failed > 0 || !deferred.is_empty() || index.trace_skipped.is_some(),
+        trace_skipped: index.trace_skipped.clone(),
         index,
         resumed,
         deferred,
