@@ -752,8 +752,11 @@ fn run_name_local(args: &[String]) -> Result<ExitCode, String> {
     .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
     let totals = worker::run(project, &exe, names.as_ref(), &config, &stopped)?;
     print(&totals)?;
+    // 3: interrupted. 2: the server was unavailable, so work stays pending.
     Ok(if stopped.load(Ordering::SeqCst) {
         ExitCode::from(3)
+    } else if totals.stopped.is_some() {
+        ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     })

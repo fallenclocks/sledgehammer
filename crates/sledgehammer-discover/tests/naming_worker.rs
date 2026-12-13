@@ -23,6 +23,10 @@ enum Reply {
     Drop,
     /// Wait before answering.
     Slow(Duration, String),
+    /// Send these bytes as the whole response.
+    Raw(String),
+    /// Answer with this whole message object.
+    Message(Value),
 }
 
 struct Server {
@@ -67,16 +71,20 @@ fn serve(script: impl Fn(usize, &Value) -> Reply + Send + 'static) -> Server {
             let request: Value = serde_json::from_slice(&body).unwrap();
             seen.lock().unwrap().push(request.clone());
             let n = count.fetch_add(1, Ordering::SeqCst);
-            let content = match script(n, &request) {
+            let message = match script(n, &request) {
                 Reply::Drop => continue,
-                Reply::Content(c) => c,
+                Reply::Raw(raw) => {
+                    let _ = stream.write_all(raw.as_bytes());
+                    continue;
+                }
+                Reply::Message(m) => m,
+                Reply::Content(c) => json!({"role": "assistant", "content": c}),
                 Reply::Slow(wait, c) => {
                     std::thread::sleep(wait);
-                    c
+                    json!({"role": "assistant", "content": c})
                 }
             };
-            let reply =
-                json!({"choices": [{"message": {"role": "assistant", "content": content}}]});
+            let reply = json!({"choices": [{"message": message}]});
             let text = reply.to_string();
             let _ = write!(
                 stream,
@@ -387,4 +395,54 @@ fn abstentions_are_counted_and_settings_are_validated() {
     assert!(worker::run(&f.project(), &f.exe, None, &c, &stop).is_err());
     let remote = config("http://192.168.1.10:1234/v1");
     assert!(worker::run(&f.project(), &f.exe, None, &remote, &stop).is_err());
+}
+
+#[test]
+fn redirects_tool_calls_wrong_subjects_and_other_books_are_refused() {
+    let f = Fixture::new();
+    // Request 0: a redirect. 1: a tool call. 2: another subject. 3: chunked, good.
+    let server = serve(|n, r| match n {
+        0 => Reply::Raw(
+            "HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n\r\n"
+                .into(),
+        ),
+        1 => Reply::Message(json!({"role": "assistant", "content": good(r),
+            "tool_calls": [{"type": "function", "function": {"name": "rm", "arguments": "{}"}}]})),
+        2 => {
+            let mut v: Value = serde_json::from_str(&good(r)).unwrap();
+            v["subject"] = json!("someone_else");
+            Reply::Content(v.to_string())
+        }
+        _ => {
+            let body = json!({"choices": [{"message": {"role": "assistant", "content": good(r)}}]})
+                .to_string();
+            Reply::Raw(format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            ))
+        }
+    });
+    let mut c = config(&server.url);
+    c.attempts = 3;
+    let totals = f.work(&c, None);
+    assert_eq!(totals.failures["redirects are refused"], 1, "{totals:?}");
+    assert_eq!(totals.failures["invalid_answer"], 2);
+    assert_eq!((totals.failed, totals.processed), (1, 1));
+
+    // A name book from another build is refused outright.
+    let book = NameBook {
+        format: 1,
+        exe_sha256: "0".repeat(64),
+        names: BTreeMap::new(),
+    };
+    let stop = AtomicBool::new(false);
+    let err = worker::run(&f.project(), &f.exe, Some(&book), &c, &stop).unwrap_err();
+    assert!(err.contains("another build"), "{err}");
+
+    // A stop request sends nothing and keeps everything pending.
+    let stop = AtomicBool::new(true);
+    let fresh = Fixture::new();
+    let stopped = worker::run(&fresh.project(), &fresh.exe, None, &c, &stop).unwrap();
+    assert_eq!((stopped.requests, stopped.deferred), (0, 2));
+    assert_eq!(stopped.stopped.as_deref(), Some("interrupted"));
 }
