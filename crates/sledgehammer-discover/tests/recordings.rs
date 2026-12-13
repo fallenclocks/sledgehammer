@@ -230,8 +230,21 @@ fn an_unpaired_harvest_is_context_and_gaps_are_counted() {
         &serde_json::to_vec(&g.harvest).unwrap(),
     );
     // Given the record directory itself.
+    // A companion naming a missing frame and a refused path never breaks the import.
+    put(
+        &rec.join("visual.jsonl"),
+        b"{\"type\":\"frame\",\"session\":\"s\",\"captured_ms\":0,\"written_ms\":0,\"file\":\"f.jpg\",\"keep\":\"rolling\",\"game_window\":true}\n{\"type\":\"frame\",\"session\":\"s\",\"captured_ms\":0,\"written_ms\":0,\"file\":\"../x.jpg\",\"keep\":\"rolling\",\"game_window\":true}\n",
+    );
     let found = import(&rec, Some(&g.sha));
     let s = &found.sessions[0];
+    assert_eq!(
+        (
+            s.companions.frames,
+            s.companions.frames_missing,
+            s.companions.refused
+        ),
+        (1, 1, 1)
+    );
     assert_eq!((s.coverage.gaps, s.coverage.gap_ms), (1, 900));
     assert_eq!(found.harvests[0].role, HarvestRole::Context);
     assert!(s.harvest_sha256.is_none());

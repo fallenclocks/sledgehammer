@@ -156,6 +156,26 @@ pub struct Session {
     pub stale_in: Vec<String>,
     /// Anything that limits what the trace can support.
     pub warnings: Vec<String>,
+    /// Optional companion files beside the trace (counts only).
+    #[serde(default)]
+    pub companions: CompanionCounts,
+}
+
+/// What the optional companions of a session hold. All zero when capture was off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionCounts {
+    /// Frames accepted.
+    pub frames: usize,
+    /// Of those, with the file missing.
+    pub frames_missing: usize,
+    /// Spans without frames.
+    pub gaps: usize,
+    /// Interned sampled paths.
+    pub paths: usize,
+    /// State observations.
+    pub state: usize,
+    /// Lines or references refused.
+    pub refused: usize,
 }
 
 /// How a harvest relates to the sessions.
@@ -508,6 +528,17 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
             warn.push("header names no build: isolated from verified sessions".into());
         }
         let stem = name[..name.len() - ".shtrace".len()].to_owned();
+        // Companions are keyed by the recorder's session ID, the trace's file stem.
+        let c =
+            sledgehammer_trace::companion::Companions::load(path.parent().unwrap_or(dir), &stem);
+        let companions = CompanionCounts {
+            frames: c.visual.frames.len(),
+            frames_missing: c.visual.frames.iter().filter(|f| !f.present).count(),
+            gaps: c.visual.gaps.len(),
+            paths: c.paths.paths.len(),
+            state: c.state.len(),
+            refused: c.refused.len(),
+        };
         stems
             .entry((run.clone(), stem.clone()))
             .or_insert(out.sessions.len());
@@ -525,6 +556,7 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
             copies: Vec::new(),
             stale_in: Vec::new(),
             warnings: warn,
+            companions,
         });
         out.traces.push(trace);
     }

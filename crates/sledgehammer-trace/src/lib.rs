@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod companion;
 pub mod format;
 pub mod occurrence;
 pub mod profiles;
