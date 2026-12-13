@@ -440,4 +440,26 @@ fn review_finds_moments_by_stable_digest() {
         .unwrap()
         .iter()
         .any(|q| q.as_str().unwrap().contains("no input or marker")));
+
+    // Labels across sessions, by digest: busy moments against quiet controls.
+    let labels: Vec<Value> = [
+        (3000, "positive"),
+        (6000, "positive"),
+        (20_000, "matched_negative"),
+        (24_000, "matched_negative"),
+    ]
+    .iter()
+    .map(|(t, role)| serde_json::json!({ "trace": digest, "t_ms": t, "role": role, "cohort": "c" }))
+    .collect();
+    put(
+        &tmp.path().join("labels.json"),
+        serde_json::to_string(&labels).unwrap().as_bytes(),
+    );
+    let o = cli(&["--labels", "labels.json"]);
+    assert_eq!(o["status"], "scored", "{o}");
+    assert_eq!(
+        o["can_certify"], false,
+        "two positives are below the default minimum"
+    );
+    assert_eq!(o["functions"][0]["score"], 1.0);
 }

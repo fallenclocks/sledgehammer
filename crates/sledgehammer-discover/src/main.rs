@@ -30,10 +30,11 @@ Counts only (safe to share):
                                         sessions privately in the project, and count
                                         what each source adds (no project: list only)
   review [--project <project> | --exe <game.exe>] --recordings <path>
-        --trace <N|digest> [--at-ms T] [--span-ms S] [--json]
+        (--trace <N|digest> [--at-ms T] [--span-ms S] | --labels <labels.json>)
                                         moments where distinct activity changes in
                                         one session (no keys needed); with --at-ms,
-                                        that moment beside its neighbors
+                                        that moment beside its neighbors; with
+                                        --labels, brief actions scored by occurrence
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
@@ -691,6 +692,7 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
     let mut recordings = None;
     let mut exe = None;
     let mut trace = None;
+    let mut labels = None;
     let mut at = None;
     let mut span = 3000u64;
     let mut json = false;
@@ -707,6 +709,7 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
             "--recordings" => recordings = Some(Path::new(value()?)),
             "--exe" => exe = Some(Path::new(value()?)),
             "--trace" => trace = Some(value()?.to_owned()),
+            "--labels" => labels = Some(Path::new(value()?)),
             "--at-ms" => {
                 at = Some(
                     value()?
@@ -720,7 +723,6 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let dir = recordings.ok_or("review needs --recordings <path>")?;
-    let selector = trace.ok_or("review needs --trace <N|digest>")?;
     let exe_sha = match exe {
         Some(path) => Some(file_sha256(
             &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -737,6 +739,28 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
         }
         None => (analyze(None, dir, exe_sha.as_deref())?.0, None),
     };
+    if let Some(path) = labels {
+        use sledgehammer_trace::occurrence::{score, Label, Params};
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let labels: Vec<Label> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("--labels: {e}"))?;
+        let sessions: Vec<(&str, &sledgehammer_trace::Trace)> = found
+            .sessions
+            .iter()
+            .zip(&found.traces)
+            .filter(|(s, _)| {
+                matches!(
+                    s.identity,
+                    sledgehammer_discover::recordings::Identity::Verified
+                        | sledgehammer_discover::recordings::Identity::Unchecked
+                )
+            })
+            .map(|(s, t)| (s.trace_sha256.as_str(), t))
+            .collect();
+        print(&score(&sessions, &labels, &Params::default()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let selector = trace.ok_or("review needs --trace <N|digest> or --labels <labels.json>")?;
     let (session, t) = select(&found, &selector)?;
     let value = match at {
         Some(at) => serde_json::to_value(review_moment(

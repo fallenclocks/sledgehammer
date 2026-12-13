@@ -59,7 +59,7 @@ fn around_a_key_press_names_the_function() {
     let tools = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
 
     let eps = call(&mut s, "trace_episodes", json!({}));
     assert!(eps["total"].as_u64().unwrap() >= 1, "{eps}");
@@ -245,4 +245,37 @@ fn trace_events_finds_an_unmarked_change_and_reviews_it() {
         .unwrap()
         .iter()
         .any(|f| f["rva"] == format!("{:#x}", fx.f[8])));
+}
+
+#[test]
+fn trace_occurrences_counts_once_per_action() {
+    let fx = call_graph_game();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    // F8 runs in one window after each of 6 actions; F0 after actions and controls.
+    let mut w = TraceWriter::new(Vec::new(), 100, &sha(&fx.file)).unwrap();
+    let act = |k: u64| 2000 + k * 3000;
+    for i in 0..400u64 {
+        let t = i * 100;
+        let mut hits = vec![(0x10, 1)];
+        if let Some(k) = (0..12u64).find(|&k| (act(k)..act(k) + 500).contains(&t)) {
+            hits.push((fx.f[0], 1));
+            if k < 6 && t == act(k) + 200 {
+                hits.push((fx.f[8], 1));
+            }
+        }
+        let mut leaf = hits.clone();
+        w.window_with_leaf(t, 10, &mut hits, &mut leaf).unwrap();
+    }
+    s.add_trace("t", Trace::read(&w.finish().unwrap()).unwrap())
+        .unwrap();
+    let labels: Vec<Value> = (0..12u64)
+        .map(|k| json!({ "t_ms": act(k), "role": if k < 6 { "positive" } else { "matched_negative" }, "cohort": "c" }))
+        .collect();
+    let o = call(&mut s, "trace_occurrences", json!({ "labels": labels }));
+    assert_eq!(o["status"], "scored", "{o}");
+    assert_eq!(o["can_certify"], true);
+    let first = &o["functions"][0];
+    assert_eq!(first["rva"], format!("{:#x}", fx.f[8]));
+    assert_eq!(first["score"], 1.0);
+    assert_eq!(first["median_lag_ms"], 200);
 }

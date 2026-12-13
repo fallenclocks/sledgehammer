@@ -282,6 +282,7 @@ impl Session {
             "trace_leads" => self.trace_leads(&args),
             "trace_timeline" => self.trace_timeline(&args),
             "trace_events" => self.trace_events(&args),
+            "trace_occurrences" => self.trace_occurrences(&args),
             "live_status" => self.live_status(),
             "live_scan" => self.live_scan(&args),
             "live_candidates" => self.live_candidates(&args),
@@ -680,6 +681,47 @@ impl Session {
         serde_json::to_value(&d).map_err(|e| e.to_string())
     }
 
+    /// Functions that run after labelled brief actions and not after matched controls,
+    /// counted once per occurrence.
+    fn trace_occurrences(&self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_trace::occurrence::{score, Label, Params};
+
+        let (label, trace, _) = self.trace(args)?;
+        let raw = args
+            .get("labels")
+            .and_then(Value::as_array)
+            .ok_or("labels (array) is required")?;
+        let mut labels = Vec::with_capacity(raw.len());
+        for l in raw {
+            let mut l = l.clone();
+            if let Some(o) = l.as_object_mut() {
+                o.insert("trace".into(), json!(label));
+            }
+            labels.push(serde_json::from_value::<Label>(l).map_err(|e| format!("label: {e}"))?);
+        }
+        let mut p = Params::default();
+        if let Some(v) = args.get("before_ms").and_then(Value::as_u64) {
+            p.before_ms = v;
+        }
+        if let Some(v) = args.get("after_ms").and_then(Value::as_u64) {
+            p.after_ms = v;
+        }
+        p.limit = page(args).0;
+        let o = score(&[(label.as_str(), trace)], &labels, &p);
+        let mut v = serde_json::to_value(&o).map_err(|e| e.to_string())?;
+        if let Some(list) = v.get_mut("functions").and_then(Value::as_array_mut) {
+            for f in list {
+                if let Some(rva) = f.get("rva").and_then(Value::as_u64) {
+                    let named = self.named(u32::try_from(rva).unwrap_or_default());
+                    f["rva"] = named["rva"].clone();
+                    f["name"] = named["name"].clone();
+                    f["evidence"] = named["evidence"].clone();
+                }
+            }
+        }
+        Ok(v)
+    }
+
     /// Where to start in a trace: for each set of keys held long enough, the unnamed
     /// functions that run far more while it is held than during play with none of those
     /// keys; for each key tapped a few times, the unnamed functions that start after it.
@@ -985,6 +1027,24 @@ fn tool_list(traces: bool) -> Value {
                     "span_ms": { "type": "integer", "minimum": 1, "description": "Review span (default 3000)" },
                     "limit": limit
                 } }
+            },
+            {
+                "name": "trace_occurrences",
+                "description": "Score brief actions by occurrence: for labelled moments (positive, matched_negative, confounder, unknown; each with t_ms and a cohort), which functions run in the after_ms after positives (counted once per occurrence) and not after controls. score = positive rate - highest control cohort rate. Without controls: insufficient_controls, counts only. One positive is exploratory; stack-only traces never certify. Dropped trials are counted by reason. Co-occurrence, not calls.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "labels": { "type": "array", "items": { "type": "object", "properties": {
+                        "t_ms": { "type": "integer", "minimum": 0 },
+                        "role": { "type": "string", "enum": ["positive", "matched_negative", "confounder", "unknown"] },
+                        "cohort": { "type": "string" },
+                        "source": { "type": "string", "enum": ["marker", "recollection", "detector"] },
+                        "instant": { "type": "string", "enum": ["key_down", "key_up", "state_change", "visible_confirmation"] },
+                        "uncertainty_ms": { "type": "integer", "minimum": 0 }
+                    }, "required": ["t_ms", "role"] } },
+                    "before_ms": { "type": "integer", "minimum": 0, "description": "Default 1000" },
+                    "after_ms": { "type": "integer", "minimum": 1, "description": "Default 500" },
+                    "limit": limit
+                }, "required": ["labels"] }
             },
             {
                 "name": "trace_timeline",

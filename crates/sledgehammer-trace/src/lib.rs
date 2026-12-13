@@ -13,6 +13,7 @@
 #![deny(missing_docs)]
 
 pub mod format;
+pub mod occurrence;
 pub mod query;
 pub mod transitions;
 
