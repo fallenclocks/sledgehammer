@@ -21,7 +21,7 @@ use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 mod derived;
 mod ledger;
 mod run;
-pub use ledger::{Job, Ledger, State};
+pub use ledger::{id as ledger_id, Job, Ledger, State};
 pub use run::{run, run_until, RunSummary};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
@@ -407,6 +407,24 @@ impl Project {
             sources,
         })
     }
+}
+
+/// Runs `f` as the project's only writer: holds `.writer.lock` (refusing if another
+/// writer has it), loads the job ledger with interrupted jobs requeued, and saves the
+/// ledger afterwards, whether `f` succeeded or not.
+///
+/// # Errors
+/// The lock is held elsewhere, the ledger is damaged, `f` failed, or saving failed.
+pub fn with_writer<T>(
+    out: &Path,
+    f: impl FnOnce(&mut Ledger) -> Result<T, String>,
+) -> Result<T, String> {
+    let _writer = run::Writer::acquire(out)?;
+    let mut jobs = Ledger::load(out)?;
+    jobs.requeue();
+    let result = f(&mut jobs);
+    jobs.save(out)?;
+    result
 }
 
 /// Find exact names and aliases in the active revision, including competing hits.

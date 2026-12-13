@@ -377,6 +377,43 @@ fn analyze_stores_once_and_run_imports_after_the_disk_pass() {
         "an unchanged import rewrites nothing"
     );
 
+    // The import is a ledger job that depends on the active revision.
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("project/ledger.json")).unwrap()).unwrap();
+    let import_sha = run["recordings"]["import_sha256"].as_str().unwrap();
+    let job = &ledger["jobs"][format!("recordings:{import_sha}")];
+    assert_eq!(job["state"], "done", "{ledger}");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("project/project.json")).unwrap())
+            .unwrap();
+    let revision = format!("revision:{}", manifest["revision"].as_str().unwrap());
+    assert_eq!(job["upstream"], serde_json::json!([revision]));
+
+    // Another writer holds the lock: the import refuses and changes nothing.
+    let lock = tmp.path().join("project/.writer.lock");
+    fs::write(&lock, b"other").unwrap();
+    put(
+        &recs.join("r2/record/b.shtrace"),
+        &v2(&g.sha, g.f[9], 5, true),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .current_dir(tmp.path())
+        .args([
+            "analyze",
+            "--project",
+            "project",
+            "--recordings",
+            "selftest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("writer lock"));
+    assert_eq!(fs::read(stored.join("sessions.jsonl")).unwrap(), sessions);
+    assert_eq!(fs::read(&lock).unwrap(), b"other");
+    fs::remove_file(&lock).unwrap();
+    fs::remove_file(recs.join("r2/record/b.shtrace")).unwrap();
+
     // Trace-only listing stores nothing and checks against --exe when given.
     let listed = cli(
         &[
