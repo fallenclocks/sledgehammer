@@ -82,8 +82,9 @@ fn setup(start: u32, registrar: u32, handler: fn(u32) -> u32, key: fn(u32) -> u3
 
 /// A generated module with a quest registry and a journal UI registry. The
 /// chosen quest handler calls a helper that stores a u16 into its object
-/// argument. The UI handler for the same selector value copies that field
-/// into an output view, which must never count as a state write.
+/// argument. The other quest handlers read a field of that same argument.
+/// Every UI handler copies a field from its first argument into an output
+/// view in its second, which must never count as a state write.
 fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
     let mut text = Blob::code(TEXT, 0x1000);
     let quest = setup(QUEST_SETUP, QUEST_REGISTRAR, quest_handler, shared);
@@ -92,32 +93,35 @@ fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
     text.put((UI_SETUP - TEXT) as usize, &ui);
     text.put((QUEST_REGISTRAR - TEXT) as usize, &[0xC3]);
     text.put((UI_REGISTRAR - TEXT) as usize, &[0xC3]);
+    let mut ranges = vec![(QUEST_SETUP, quest.len()), (UI_SETUP, ui.len())];
     for i in 0..8 {
-        text.put((quest_handler(i) - TEXT) as usize, &[0xC3]);
-        text.put((ui_handler(i) - TEXT) as usize, &[0xC3]);
+        let at = quest_handler(i);
+        let body = if i == CHOSEN {
+            let mut call = Vec::new();
+            relative(&mut call, at, &[0xE8], HELPER); // call helper
+            call.push(0xC3);
+            call
+        } else {
+            // mov eax,[rcx+0x40+4*i]; ret
+            vec![0x8B, 0x41, 0x40 + 4 * i as u8, 0xC3]
+        };
+        text.put((at - TEXT) as usize, &body);
+        ranges.push((at, body.len()));
     }
-    let chosen = quest_handler(CHOSEN);
-    let mut call = Vec::new();
-    relative(&mut call, chosen, &[0xE8], HELPER); // call helper
-    call.push(0xC3);
-    text.put((chosen - TEXT) as usize, &call);
-    // mov ax,[rcx+0x28]; mov [rdx+0x28],ax; ret
-    let copy = [0x66, 0x8B, 0x41, 0x28, 0x66, 0x89, 0x42, 0x28, 0xC3];
-    text.put((ui_handler(CHOSEN) - TEXT) as usize, &copy);
+    for i in 0..8 {
+        // mov ax,[rcx+0x28]; mov [rdx+0x28],ax; ret
+        let copy = [0x66, 0x8B, 0x41, 0x28, 0x66, 0x89, 0x42, 0x28, 0xC3];
+        text.put((ui_handler(i) - TEXT) as usize, &copy);
+        ranges.push((ui_handler(i), copy.len()));
+    }
     // mov [rcx+0x28],dx; ret
     let store = [0x66, 0x89, 0x51, 0x28, 0xC3];
     text.put((HELPER - TEXT) as usize, &store);
+    ranges.push((HELPER, store.len()));
 
-    let mut pdata = Blob::data(section_rva(1), 0x100);
-    let unwind = pdata.put(0xC0, &[1, 0, 0, 0]);
-    let ranges = [
-        (QUEST_SETUP, quest.len()),
-        (UI_SETUP, ui.len()),
-        (chosen, call.len()),
-        (ui_handler(CHOSEN), copy.len()),
-        (HELPER, store.len()),
-    ];
-    for (n, (begin, len)) in ranges.into_iter().enumerate() {
+    let mut pdata = Blob::data(section_rva(1), 0x200);
+    let unwind = pdata.put(0x1C0, &[1, 0, 0, 0]);
+    for (n, &(begin, len)) in ranges.iter().enumerate() {
         pdata.put_u32(n * 12, begin);
         pdata.put_u32(n * 12 + 4, begin + len as u32);
         pdata.put_u32(n * 12 + 8, unwind);
@@ -491,7 +495,7 @@ fn derived_route_and_write_complete_the_path_cold_and_warm() {
             field: FIELD.into(),
         }]
     );
-    // Seven ret-only handlers in each registry have no signature.
+    // Seven handlers in each registry have no signature.
     assert_eq!(derived.unresolved.len(), 14);
     assert!(derived
         .unresolved
@@ -726,4 +730,54 @@ fn registry_binding_is_inferred_only_when_one_registrar_fits() {
     assert!(both
         .iter()
         .all(|i| i.decision == Decision::Ambiguous && i.binding.is_none()));
+}
+
+#[test]
+fn object_role_is_inferred_from_registry_wide_use() {
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    let module = f.indexed();
+    let quest_roles = trace::infer_roles(&module, &f.exe, Rva(QUEST_REGISTRAR)).unwrap();
+    assert_eq!(quest_roles.handlers.len(), 8);
+    assert!(quest_roles.skipped.is_empty());
+    assert_eq!(quest_roles.positions[0].dereferenced, 8);
+    assert_eq!(quest_roles.positions[0].written, 1);
+    assert_eq!(quest_roles.positions[1].dereferenced, 0);
+    assert_eq!(quest_roles.decision, Decision::Bound);
+    assert_eq!(quest_roles.object, Some(0));
+
+    // Every UI handler touches both arguments: object or output is unknowable.
+    let ui_roles = trace::infer_roles(&module, &f.exe, Rva(UI_REGISTRAR)).unwrap();
+    assert_eq!(ui_roles.positions[0].dereferenced, 8);
+    assert_eq!(ui_roles.positions[1].dereferenced, 8);
+    assert_eq!(ui_roles.decision, Decision::Ambiguous);
+    assert!(ui_roles.signatures("journal_ui.arg").is_empty());
+
+    // No hand-written input: binding and roles both come from evidence.
+    let binding = inferred(&f)[0].binding.clone().unwrap();
+    let owner = "quest_vm.arg0";
+    let signatures = quest_roles.signatures(owner);
+    assert_eq!(signatures.len(), 8);
+    assert!(signatures.iter().all(|s| s.args[0]
+        .is_some_and(|a| a.role == Role::Object && a.origin == Origin::Consensus)
+        && s.args[1..].iter().all(Option::is_none)));
+    let derived = derive(&f, &[binding], &signatures);
+    let fields: BTreeSet<_> = derived.writes.iter().map(|w| w.field.as_str()).collect();
+    assert_eq!(fields, BTreeSet::from(["quest_vm.arg0+0x28:u16"]));
+    f.run(&exchange(&f, &derived), true);
+    assert_eq!(f.candidates()["choice.7"], "supported_path");
+    let reverse = f.explain("quest_vm.arg0+0x28:u16");
+    assert_eq!(reverse["choices"], json!(["choice.7"]));
+    assert_eq!(
+        f.explain("choice.7")["writers"],
+        json!([format!("{}+0x{HELPER:X}", f.build)])
+    );
+
+    // An address that registers nothing gives no handlers and no roles.
+    let roles = trace::infer_roles(&module, &f.exe, Rva(TEXT + 0x10)).unwrap();
+    assert!(roles.handlers.is_empty());
+    assert_eq!(roles.decision, Decision::Unknown);
+    let mut other = f.exe.clone();
+    other.push(0);
+    assert!(trace::infer_roles(&module, &other, Rva(QUEST_REGISTRAR)).is_err());
 }

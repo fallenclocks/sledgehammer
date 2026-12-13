@@ -595,3 +595,162 @@ pub fn infer_bindings(module: &ModuleIndex, claims: &[Claim]) -> Result<Vec<Infe
     }
     Ok(out)
 }
+
+/// How the analyzed handlers of one registrar use one argument position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Position {
+    /// Handlers with a direct, non-address access relative to this argument.
+    pub dereferenced: usize,
+    /// Handlers with such a write.
+    pub written: usize,
+}
+
+/// Argument roles proposed from the handlers of one registrar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoleInference {
+    /// Registrar RVA.
+    pub registrar: Rva,
+    /// Handlers with a primary range and a complete analysis, by RVA.
+    pub handlers: Vec<Rva>,
+    /// Handlers left out, with the reason.
+    pub skipped: Vec<Unresolved>,
+    /// Evidence per position, RCX, RDX, R8, R9.
+    pub positions: [Position; 4],
+    /// Outcome.
+    pub decision: Decision,
+    /// Object position, only when bound.
+    pub object: Option<usize>,
+}
+
+impl RoleInference {
+    /// Signatures for the analyzed handlers: the object position with
+    /// [`access::Origin::Consensus`] and every other position unknown. The
+    /// owner name is caller-chosen, usually a stable placeholder.
+    #[must_use]
+    pub fn signatures(&self, owner: &str) -> Vec<Signature> {
+        let Some(position) = self.object else {
+            return Vec::new();
+        };
+        let mut args = [None; 4];
+        args[position] = Some(Argument {
+            id: 1,
+            role: Role::Object,
+            origin: access::Origin::Consensus,
+        });
+        self.handlers
+            .iter()
+            .map(|&entry| Signature {
+                entry,
+                args,
+                owners: BTreeMap::from([(1, owner.to_owned())]),
+            })
+            .collect()
+    }
+}
+
+/// Propose the object argument for every handler of one registrar. Each
+/// certain handler with its own range is analyzed with one helper hop and
+/// all four positions as separate identities. A position is the object when
+/// at least [`MIN_TRAINING`] handlers and more than half of those analyzed
+/// access fields directly through it, and no other position qualifies. Two
+/// qualifying positions leave the roles ambiguous: an input or output buffer
+/// is dereferenced too, and nothing here can tell it from a second object.
+///
+/// # Errors
+/// Rejects bytes that do not match the module or a module indexed without
+/// registration sites.
+pub fn infer_roles(
+    module: &ModuleIndex,
+    bytes: &[u8],
+    registrar: Rva,
+) -> Result<RoleInference, String> {
+    if file_sha256(bytes) != module.sha256 {
+        return Err("module bytes do not match the indexed digest".into());
+    }
+    let image = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+    let sites = module
+        .harvest
+        .catalog
+        .registration_sites
+        .as_ref()
+        .ok_or("module was indexed without registration sites")?;
+    let targets: BTreeSet<_> = sites
+        .iter()
+        .filter(|s| {
+            s.registrar == registrar
+                && s.uncertainty.is_none()
+                && s.transfer != TransferKind::Indirect
+        })
+        .filter_map(|s| s.target)
+        .collect();
+    let mut result = RoleInference {
+        registrar,
+        handlers: Vec::new(),
+        skipped: Vec::new(),
+        positions: [Position::default(); 4],
+        decision: Decision::Unknown,
+        object: None,
+    };
+    for handler in targets {
+        let open = |reason| Unresolved {
+            at: handler,
+            reason,
+        };
+        let Ok(graph) = cfg::from_image(&image, handler) else {
+            result.skipped.push(open(Reason::NoFunctionRange));
+            continue;
+        };
+        let helpers: BTreeMap<_, _> = graph
+            .blocks
+            .values()
+            .filter_map(|b| match b.exit {
+                Exit::Call(Some(t)) => Some((t, cfg::from_image(&image, Rva(t)).ok()?)),
+                _ => None,
+            })
+            .collect();
+        let report = crate::flow::analyze_with_helpers(
+            &graph,
+            [Some(1), Some(2), Some(3), Some(4)],
+            &helpers,
+            crate::flow::Limits::default(),
+        );
+        if !report.issues.is_empty() {
+            result.skipped.push(open(Reason::IncompleteAnalysis));
+            continue;
+        }
+        let mut seen = [Position::default(); 4];
+        for site in &report.sites {
+            let Some(field) = site.field.as_ref().filter(|f| f.path.is_empty()) else {
+                continue;
+            };
+            if site.kind == Kind::Address {
+                continue;
+            }
+            let Some(p) = (field.owner as usize).checked_sub(1).filter(|&p| p < 4) else {
+                continue;
+            };
+            seen[p].dereferenced = 1;
+            if matches!(site.kind, Kind::Write | Kind::ReadWrite) {
+                seen[p].written = 1;
+            }
+        }
+        for (total, one) in result.positions.iter_mut().zip(seen) {
+            total.dereferenced += one.dereferenced;
+            total.written += one.written;
+        }
+        result.handlers.push(handler);
+    }
+    let analyzed = result.handlers.len();
+    let qualifying: Vec<_> = (0..4)
+        .filter(|&p| {
+            let d = result.positions[p].dereferenced;
+            d >= MIN_TRAINING && d * 2 > analyzed
+        })
+        .collect();
+    (result.decision, result.object) = match qualifying.as_slice() {
+        [] => (Decision::Unknown, None),
+        [p] => (Decision::Bound, Some(*p)),
+        _ => (Decision::Ambiguous, None),
+    };
+    Ok(result)
+}
