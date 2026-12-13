@@ -186,15 +186,53 @@ impl AnchorTable {
         fnv1a_hex(&serde_json::to_vec(&self.anchors).unwrap_or_default())
     }
 
-    /// The most recent known build other than `exclude`, by Steam build ID (ties and
-    /// missing IDs fall back to key order). Used as the baseline when diffing a new build.
+    /// The unique latest build other than `exclude`, if one can be identified.
+    /// Use [`Self::select_baseline`] to distinguish ambiguity from empty history.
     #[must_use]
     pub fn baseline(&self, exclude: Option<&str>) -> Option<(&str, &BuildEntry)> {
-        self.builds
+        self.select_baseline(exclude, None).ok().flatten()
+    }
+
+    /// Select a verified previous EXE or infer a unique predecessor. Missing Steam
+    /// IDs cannot be ordered, and equal IDs say nothing about digest order.
+    pub fn select_baseline(
+        &self,
+        exclude: Option<&str>,
+        previous: Option<&str>,
+    ) -> Result<Option<(&str, &BuildEntry)>, String> {
+        let history = self
+            .builds
             .iter()
             .filter(|(k, _)| Some(k.as_str()) != exclude)
-            .max_by_key(|(_, b)| b.steam_build_id.unwrap_or(0))
-            .map(|(k, b)| (k.as_str(), b))
+            .map(|(k, b)| (k.as_str(), b));
+        let latest = history.clone().filter_map(|(_, b)| b.steam_build_id).max();
+        if let Some(sha) = previous {
+            if Some(sha) == exclude {
+                return Err(
+                    "previous EXE matches the target. Supply a different previous build".into(),
+                );
+            }
+            let (key, entry) = self
+                .builds
+                .get_key_value(sha)
+                .ok_or_else(|| format!("previous EXE SHA-256 {sha} is absent from the table"))?;
+            if entry.steam_build_id.is_some() && entry.steam_build_id != latest {
+                return Err(format!(
+                    "previous EXE {sha} is older than the latest prior Steam build"
+                ));
+            }
+            return Ok(Some((key, entry)));
+        }
+        let mut candidates =
+            history.filter(|(_, b)| b.steam_build_id.is_none() || b.steam_build_id == latest);
+        let first = candidates.next();
+        if candidates.next().is_some() {
+            return Err(
+                "ambiguous baseline: supply the previous EXE or complete the Steam build IDs"
+                    .into(),
+            );
+        }
+        Ok(first)
     }
 }
 

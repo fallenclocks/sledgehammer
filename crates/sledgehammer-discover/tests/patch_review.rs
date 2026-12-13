@@ -3,11 +3,13 @@ use serde_json::{json, Value};
 use sledgehammer_discover::{
     export::export_review,
     naming::file_sha256,
+    patch,
     project::{index, IndexOptions, Project},
+    regenerate, NewBuild, PatchOptions,
 };
 use sledgehammer_scan::{
     testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA},
-    PeImage, SigError, Signature,
+    AnchorTable, PeImage, Rva, SigError, Signature,
 };
 use std::{fs, path::PathBuf};
 
@@ -39,6 +41,75 @@ fn image(build: &str) -> Vec<u8> {
         .section(".text", SCN_CODE, text.bytes)
         .section(".pdata", SCN_RDATA, pdata.bytes)
         .build_file()
+}
+
+fn full_history(steam: Option<u64>) {
+    let [a, b, c] = ["A", "B", "C"].map(image);
+    let build = |bytes: &[u8]| NewBuild {
+        exe_sha256: file_sha256(bytes),
+        exe_version: String::new(),
+        steam_build_id: steam,
+    };
+    let (sha_a, sha_b, sha_c) = (file_sha256(&a), file_sha256(&b), file_sha256(&c));
+    assert!(sha_a > sha_b);
+    let anchors = serde_json::from_value(json!({
+        "health.get":{"kind":"function","signatures":[{"kind":"pattern","pattern":GET}]},
+        "health.set":{"kind":"function","signatures":[{"kind":"pattern","pattern":SET}]},
+        "health.value":{"kind":"field_offset","signatures":[
+            {"kind":"field_disp","pattern":GET,"disp_at":2,"size":1}]}
+    }))
+    .unwrap();
+    let mut table = AnchorTable {
+        anchors,
+        ..Default::default()
+    };
+    for bytes in [&a, &b] {
+        let pe = PeImage::from_file_bytes(bytes).unwrap();
+        table = regenerate(&table, &build(bytes), &pe).unwrap().0;
+    }
+    let new = PeImage::from_file_bytes(&c).unwrap();
+    let compare = |prior: Option<&[u8]>| {
+        let old = prior.map(|bytes| PeImage::from_file_bytes(bytes).unwrap());
+        patch(
+            &table,
+            &build(&c),
+            &new,
+            old.as_ref(),
+            &PatchOptions::default(),
+        )
+    };
+    let (updated, report) = compare(Some(&b)).unwrap();
+    assert_eq!(report.baseline.unwrap().exe_sha256, sha_b);
+    assert_eq!(report.new_build.exe_sha256, sha_c);
+    assert_eq!(updated.builds.len(), 3);
+    for (sha, entry) in &table.builds {
+        assert_eq!(&updated.builds[sha], entry);
+    }
+    assert_eq!(report.needs_attention, 0);
+    assert_eq!(report.ids.len(), 3);
+    for (id, old, new) in [(IDS[0], 4160, 4160), (IDS[1], 4224, 4224), (IDS[2], 32, 40)] {
+        let entry = report.ids.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            (entry.old_rva, entry.new_rva),
+            (Some(Rva(old)), Some(Rva(new)))
+        );
+    }
+    let mut unknown = b.clone();
+    unknown.push(0);
+    assert!(compare(Some(&unknown)).is_err());
+    assert!(compare(Some(&c)).is_err());
+    assert!(compare(None).unwrap_err().contains("ambiguous"));
+    assert!(regenerate(&table, &build(&c), &new).is_err());
+}
+
+#[test]
+fn previous_exe_selects_b_without_steam_ids() {
+    full_history(None);
+}
+
+#[test]
+fn previous_exe_selects_b_with_tied_steam_ids() {
+    full_history(Some(100));
 }
 
 fn contract(write: bool) -> Value {

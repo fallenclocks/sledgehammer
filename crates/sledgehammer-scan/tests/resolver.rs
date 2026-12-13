@@ -425,6 +425,32 @@ fn table_validation_rejects_bad_input() {
 }
 
 #[test]
+fn baseline_excludes_target_and_never_orders_digests() {
+    let mut t = table();
+    let target = "f".repeat(64);
+    for (key, id) in [(SHA_A, 100), (SHA_B, 200), (&target, 300)] {
+        t.builds.insert(
+            key.to_owned(),
+            sledgehammer_scan::BuildEntry {
+                steam_build_id: Some(id),
+                ..Default::default()
+            },
+        );
+    }
+    let exclude = Some(target.as_str());
+    assert_eq!(t.baseline(exclude).unwrap().0, SHA_B);
+    assert!(t.select_baseline(exclude, Some(SHA_A)).is_err());
+    assert!(t.select_baseline(exclude, exclude).is_err());
+    t.builds.get_mut(SHA_A).unwrap().steam_build_id = None;
+    assert!(t.baseline(exclude).is_none());
+    assert!(t.select_baseline(exclude, None).is_err());
+    assert_eq!(
+        t.select_baseline(exclude, Some(SHA_B)).unwrap().unwrap().0,
+        SHA_B
+    );
+}
+
+#[test]
 fn table_round_trips_with_hex_rvas() {
     let mut t = table();
     let mut b = sledgehammer_scan::BuildEntry {

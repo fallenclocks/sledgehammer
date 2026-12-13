@@ -248,7 +248,8 @@ The `sledgehammer.review-candidates/1` result separates candidates, their approv
 ### Rehearse a patch with generated data
 
 With Python 3.10+, Rust and an adjacent FableExt checkout supporting
-`addrlib preview-review`, run from the Sledgehammer checkout on Windows:
+`addrlib preview-review` and digest-based `patch --old-exe` selection, run
+from the Sledgehammer checkout on Windows:
 
 ```powershell
 py -3 scripts/check-reviewed-patch.py --fable-ext ../fable-ext
@@ -256,8 +257,11 @@ py -3 scripts/check-reviewed-patch.py --fable-ext ../fable-ext
 
 Use `python3` on Linux. The driver creates a temporary directory, generates
 three synthetic images and reviews, and checks the converted tables against
-a separate answer key. It also runs validation, scans, two patch previews
-with automatic repair disabled, the read-only Lua tests and mock quest replay.
+a separate answer key. It also runs validation, scans, read-only patch previews
+with automatic repair disabled, the Lua tests and mock quest replay.
+The B to C comparison retains A and B. With missing or tied Steam IDs, the
+previous EXE selects B by SHA-256. Without that file, multiple plausible
+predecessors are an error. A unique latest Steam build still works on its own.
 The images are read as data. No game, installed table or live process is used.
 A rejected stale build is an expected control. A missing test or an unexpected
 CLI exit fails the rehearsal.
