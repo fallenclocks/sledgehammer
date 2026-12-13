@@ -19,12 +19,13 @@ usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
   run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
-        [--observations <verified-input.json>] [--resume] [--json]
+        [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
         [--recordings <path>] [--local-model <path>]
                                         verify disk inputs and save private reports
-                                        (recordings and model deferred, exit 2)
+                                        (recordings and model deferred, exit 2;
+                                        Ctrl-C keeps checkpoints, exit 3)
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
-        [--observations <verified-input.json>]
+        [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
                                         (select --exe if multiple EXEs are present)
   survey <game.exe>                     image, function, string, RTTI and registry
@@ -570,7 +571,8 @@ fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
 }
 
 fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
-    use sledgehammer_discover::project::{index, search, IndexOptions};
+    use sledgehammer_discover::project::{index_until, search, IndexOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut options = IndexOptions::default();
     let mut root = None;
@@ -606,6 +608,11 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             ("index" | "run", "--workers") => {
                 options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
             }
+            ("index" | "run", "--reserve-bytes") => {
+                options.reserve_bytes = value()?
+                    .parse()
+                    .map_err(|_| "--reserve-bytes needs a number")?;
+            }
             ("index" | "run", "--max-bytes") => {
                 options.max_bytes = value()?.parse().map_err(|_| "--max-bytes needs a number")?;
             }
@@ -631,15 +638,38 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     if matches!(command, "run" | "index") {
         let root = root.ok_or_else(|| format!("{command} needs an installation root"))?;
         let out = directory.ok_or_else(|| format!("{command} needs --out <project>"))?;
+        // Ctrl-C asks the writer to stop at the next batch or check. Completed
+        // module objects stay reusable and the active revision is unchanged.
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        // A second Ctrl-C exits at once and may leave a stale writer lock.
+        ctrlc::set_handler(|| {
+            if INTERRUPTED.swap(true, Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+        })
+        .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
+        let stopped = || INTERRUPTED.load(Ordering::SeqCst);
+        let interrupted = |e: String| {
+            if stopped() {
+                eprintln!("interrupted: {e}. Completed checkpoints are kept. Rerun with --resume.");
+                Ok(ExitCode::from(3))
+            } else {
+                Err(e)
+            }
+        };
         if command == "run" {
-            let result = sledgehammer_discover::project::run(
+            let result = match sledgehammer_discover::project::run_until(
                 root,
                 out,
                 &options,
                 seen.contains("--resume"),
                 seen.contains("--recordings"),
                 seen.contains("--local-model"),
-            )?;
+                stopped,
+            ) {
+                Ok(result) => result,
+                Err(e) => return interrupted(e),
+            };
             if json {
                 print(&result)?;
             } else {
@@ -661,7 +691,10 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
             return Ok(ExitCode::from(if result.partial { 2 } else { 0 }));
         }
-        let summary = index(root, out, &options)?;
+        let summary = match index_until(root, out, &options, stopped) {
+            Ok(summary) => summary,
+            Err(e) => return interrupted(e),
+        };
         if json {
             print(&summary)?;
         } else {

@@ -51,8 +51,12 @@ Use a separate, private output directory outside the installation. The input tre
 
 ```text
 sledgehammer-discover run <root> --out <project> [--exe <path>] [--observations <file>]
-    [--workers N] [--max-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
+    [--workers N] [--max-bytes N] [--reserve-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
 ```
+
+Before each batch, the tool checks that the project volume has room for that batch's module input plus a reserve (default 64 MiB, `--reserve-bytes`). If there isn't room, it stops with exit 1 and leaves the active revision unchanged. Free space can still shrink after the check.
+
+Press Ctrl-C to stop at the next batch or check. The tool exits with code 3, keeps completed module objects, releases the writer lock and leaves the active revision unchanged. Run again with `--resume` to continue. A second Ctrl-C exits at once and can leave a stale `.writer.lock`.
 
 After the PowerShell example above, use a fresh output directory for the first pass. Repeat the same selection and observations with `--resume` for the second pass.
 

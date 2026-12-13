@@ -36,6 +36,9 @@ pub struct IndexOptions {
     pub max_bytes: u64,
     /// Optional exchange to validate against the current inventory.
     pub observations: Option<PathBuf>,
+    /// Free bytes that must remain in the output volume beyond the input of
+    /// the next batch. Checked before each batch. Defaults to 64 MiB.
+    pub reserve_bytes: u64,
 }
 
 impl Default for IndexOptions {
@@ -45,6 +48,7 @@ impl Default for IndexOptions {
             observations: None,
             workers: 2,
             max_bytes: 512 * 1024 * 1024,
+            reserve_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -477,6 +481,19 @@ fn publish(
     )
 }
 
+/// Refuse to start a batch that could exhaust the output volume. A decoded
+/// object can be larger than its input, so the reserve is the safety margin.
+/// Free space can still shrink afterwards; publication stays atomic.
+fn preflight(out: &Path, needed: u64) -> Result<(), String> {
+    let available = fs4::available_space(out).map_err(io_error)?;
+    if available < needed {
+        return Err(format!(
+            "insufficient free space in the project volume: {needed} bytes needed, {available} available"
+        ));
+    }
+    Ok(())
+}
+
 struct Batch {
     pending: BTreeMap<String, Vec<u8>>,
     bytes: u64,
@@ -545,7 +562,15 @@ impl Batch {
 
     // Process the batch before reading another file. Keep only the digest of
     // each completed result, never the entire project's modules in memory.
-    fn flush(&mut self, out: &Path, summary: &mut IndexSummary) -> Result<(), String> {
+    fn flush(
+        &mut self,
+        out: &Path,
+        summary: &mut IndexSummary,
+        reserve: u64,
+    ) -> Result<(), String> {
+        if !self.pending.is_empty() {
+            preflight(out, self.bytes.saturating_add(reserve))?;
+        }
         let work = std::mem::take(&mut self.pending);
         self.bytes = 0;
         std::thread::scope(|scope| {
@@ -645,7 +670,7 @@ fn execute(
             && (batch.pending.len() >= options.workers
                 || (entry.kind.is_module() && entry.size > options.max_bytes - batch.bytes))
         {
-            batch.flush(&out, &mut summary)?;
+            batch.flush(&out, &mut summary, options.reserve_bytes)?;
             if cancelled() {
                 return Err("index cancelled".into());
             }
@@ -655,7 +680,7 @@ fn execute(
         }
         sources.push(batch.read(root, entry, options.max_bytes));
     }
-    batch.flush(&out, &mut summary)?;
+    batch.flush(&out, &mut summary, options.reserve_bytes)?;
     if cancelled() {
         return Err("index cancelled".into());
     }
