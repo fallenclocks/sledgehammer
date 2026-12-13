@@ -126,3 +126,48 @@ fn import_validates_every_source_before_activation_and_survives_offline() {
     fs::write(revision.join("observations.json"), b"{}").unwrap();
     assert!(!query("choice.7").status.success());
 }
+
+#[test]
+fn content_only_walkthrough_needs_no_native_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("input");
+    let project = tmp.path().join("project");
+    let input = tmp.path().join("facts.json");
+    fs::create_dir(&install).unwrap();
+    let exe = call_graph_game().file;
+    let csv = b"choice.10,action.read_entry,record.entry.7";
+    fs::write(install.join("sample.exe"), &exe).unwrap();
+    fs::write(install.join("choices.csv"), csv).unwrap();
+    let facts = json!({
+        "schema": "sledgehammer.observations/1", "fixture": false, "build": file_sha256(&exe),
+        "sources": [
+            {"id":"dialogue", "kind":"content", "locator":"choices.csv", "sha256":file_sha256(csv),
+             "reader":"example", "version":"1", "domain":"quest"}
+        ],
+        "records": [
+            {"id":"r1", "source":"dialogue", "subject":"choice.10", "predicate":"requests",
+             "object":"action.read_entry", "scope":"quest"},
+            {"id":"r2", "source":"dialogue", "subject":"action.read_entry", "predicate":"content_only",
+             "object":"record.entry.7", "scope":"quest"}
+        ]
+    });
+    fs::write(&input, serde_json::to_vec(&facts).unwrap()).unwrap();
+    let out = project.to_str().unwrap();
+    let summary = success(run(&[
+        "index",
+        install.to_str().unwrap(),
+        "--out",
+        out,
+        "--observations",
+        input.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(summary["observations"], 2);
+    for key in ["choice.10", "record.entry.7"] {
+        let result = success(run(&["explain", "--project", out, "--query", key]));
+        assert_eq!(result["outcome"], "content_only");
+        assert_eq!(result["choices"], json!(["choice.10"]));
+        assert_eq!(result["handlers"], json!([]));
+        assert_eq!(result["exportable"], false);
+    }
+}
