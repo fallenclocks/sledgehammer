@@ -239,3 +239,53 @@ fn cannot_publish_through_a_link_or_load_redirected_private_files() {
     symlink(&outside, path).unwrap();
     assert!(search(&out, "NATIVE_1").is_err());
 }
+
+#[test]
+fn disk_run_rejects_concurrent_writes_and_source_changes() {
+    use sledgehammer_discover::project::run_until;
+    for (file, content) in [("a.csv", "new"), ("other.csv", "added")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("input");
+        let out = dir.path().join("out");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("game.exe"), call_graph_game().file).unwrap();
+        fs::write(root.join("a.csv"), "old").unwrap();
+        let opts = IndexOptions::default();
+        index(&root, &out, &opts).unwrap();
+        let before = active(&out);
+        let mut changed = false;
+        let err = run_until(&root, &out, &opts, true, false, false, || {
+            if !changed {
+                changed = true;
+                assert!(index(&root, &out, &opts).unwrap_err().contains("lock"));
+                fs::write(root.join(file), content).unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(active(&out), before);
+        assert!(!out.join(".writer.lock").exists());
+    }
+}
+
+#[test]
+fn cancelled_disk_run_requires_explicit_checkpoint_resume() {
+    use sledgehammer_discover::project::{run, run_until};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("input");
+    let out = dir.path().join("out");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("game.exe"), call_graph_game().file).unwrap();
+    let opts = IndexOptions::default();
+    assert!(run_until(&root, &out, &opts, false, false, false, || true)
+        .unwrap_err()
+        .contains("cancelled"));
+    assert!(!out.join("project.json").exists());
+    assert!(run(&root, &out, &opts, false, false, false)
+        .unwrap_err()
+        .contains("--resume"));
+    let result = run(&root, &out, &opts, true, false, false).unwrap();
+    assert!(result.resumed);
+    assert_eq!((result.index.reused, result.index.decoded), (1, 0));
+}

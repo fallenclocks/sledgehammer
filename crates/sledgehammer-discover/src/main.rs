@@ -18,6 +18,11 @@ const USAGE: &str = "\
 usage: sledgehammer-discover <command> [args]
 
 Counts only (safe to share):
+  run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
+        [--observations <verified-input.json>] [--resume] [--json]
+        [--recordings <path>] [--local-model <path>]
+                                        verify disk inputs and save private reports
+                                        (recordings and model deferred, exit 2)
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
@@ -152,7 +157,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     };
     if matches!(
         command.as_str(),
-        "index" | "search" | "explain" | "match-keys"
+        "run" | "index" | "search" | "explain" | "match-keys"
     ) {
         return run_offline(command, rest);
     }
@@ -585,22 +590,28 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match (command, arg) {
-            (_, "--json") => {}
+            (_, "--json") | ("run", "--resume") => {}
+            ("run", "--recordings" | "--local-model") => {
+                // Deferred capabilities only. Do not open either path.
+                value()?;
+            }
             ("match-keys", "--rows") => rows = Some(Path::new(value()?)),
             ("match-keys", "--keys") => keys = Some(Path::new(value()?)),
-            ("index", "--out") | ("search" | "explain", "--project") => {
+            ("index" | "run", "--out") | ("search" | "explain", "--project") => {
                 directory = Some(Path::new(value()?))
             }
             ("search" | "explain", "--query") => query = Some(value()?),
-            ("index", "--observations") => options.observations = Some(value()?.into()),
-            ("index", "--exe") => options.exe = Some(value()?.into()),
-            ("index", "--workers") => {
+            ("index" | "run", "--observations") => options.observations = Some(value()?.into()),
+            ("index" | "run", "--exe") => options.exe = Some(value()?.into()),
+            ("index" | "run", "--workers") => {
                 options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
             }
-            ("index", "--max-bytes") => {
+            ("index" | "run", "--max-bytes") => {
                 options.max_bytes = value()?.parse().map_err(|_| "--max-bytes needs a number")?;
             }
-            ("index", path) if !path.starts_with("--") && !path.is_empty() && root.is_none() => {
+            ("index" | "run", path)
+                if !path.starts_with("--") && !path.is_empty() && root.is_none() =>
+            {
                 root = Some(Path::new(path));
             }
             _ => return Err(format!("unexpected argument for {command}: {arg}")),
@@ -617,9 +628,39 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let json = seen.contains("--json");
-    if command == "index" {
-        let root = root.ok_or("index needs an installation root")?;
-        let out = directory.ok_or("index needs --out <project>")?;
+    if matches!(command, "run" | "index") {
+        let root = root.ok_or_else(|| format!("{command} needs an installation root"))?;
+        let out = directory.ok_or_else(|| format!("{command} needs --out <project>"))?;
+        if command == "run" {
+            let result = sledgehammer_discover::project::run(
+                root,
+                out,
+                &options,
+                seen.contains("--resume"),
+                seen.contains("--recordings"),
+                seen.contains("--local-model"),
+            )?;
+            if json {
+                print(&result)?;
+            } else {
+                let summary = &result.index;
+                let status = if result.partial {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                println!(
+                    "disk run {status} in {} ms (resumed {})\nexamined {} files, {} skipped, {} failed\n{} modules ({} decoded, {} reused), {} observations",
+                    result.elapsed_ms, result.resumed, summary.examined, summary.skipped,
+                    summary.failed, summary.modules, summary.decoded, summary.reused,
+                    summary.observations
+                );
+                for capability in &result.deferred {
+                    println!("deferred {capability}");
+                }
+            }
+            return Ok(ExitCode::from(if result.partial { 2 } else { 0 }));
+        }
         let summary = index(root, out, &options)?;
         if json {
             print(&summary)?;

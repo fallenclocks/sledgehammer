@@ -45,6 +45,40 @@ if ($LASTEXITCODE) { throw 'Index failed' }
 
 Both queries should return `content_only` with the same two facts. The first starts at the choice and the second traces the destination back to that choice.
 
+## Run and resume disk discovery
+
+Use a separate, private output directory outside the installation. The input tree should remain unchanged throughout the run. If the tree contains more than one EXE, select the main one with `--exe`. The same worker and module size limits apply to `run` and `index`.
+
+```text
+sledgehammer-discover run <root> --out <project> [--exe <path>] [--observations <file>]
+    [--workers N] [--max-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
+```
+
+After the PowerShell example above, use a fresh output directory for the first pass. Repeat the same selection and observations with `--resume` for the second pass.
+
+```powershell
+$project = Join-Path $lab 'disk-run'
+& $tool run $root --out $project --observations $inputFile --json
+if ($LASTEXITCODE) { throw 'Initial disk run failed or was partial' }
+& $tool run $root --out $project --observations $inputFile --resume --json
+if ($LASTEXITCODE) { throw 'Resumed disk run failed or was partial' }
+& $tool explain --project $project --query 'choice.10' --json
+```
+
+On the unchanged second pass, expect `resumed` to be true and `index.decoded` to be zero. The tool still reads inputs to verify their hashes. An EXE change creates a new build identity. Regenerate observations for the new build before supplying them again.
+
+Read the active revision ID from `project.json`. Under `revisions/<revision>/`, keep `report.md` and `candidates.json` private. The candidates summarize up to 32 distinct choices with a `requests` fact in the supplied observations. Use `explain` to inspect individual paths. These are static claims from the input reader and cannot authorize exports. Without observations, the candidate list is empty. The tool does not yet infer paths from native code automatically.
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| 0 | Disk work completed | Inspect the active revision. |
+| 1 | Blocking input, verification or storage error | Fix the cause and repeat with `--resume` if the project contains checkpoints or an active revision. |
+| 2 | Partial result | Check `index.failed` and `deferred` in the JSON response. The completed disk pass remains searchable. |
+
+The `--recordings` and `--local-model` flags each require a value. The tool reports those capabilities as deferred and leaves both paths unopened. It runs no model and imports no recordings.
+
+Both `index` and `run` use a single writer lock per project. If interrupted, check the PID in `.writer.lock` and confirm that no writer still owns the project before manually removing a stale lock. Then pass `--resume` to `run` to reuse verified module objects. A hard stop has no dedicated exit code yet. The library's `run_until` supports cooperative cancellation. Allow space for new revisions and objects, as the tool has no free-space preflight or persistent per-job queue yet.
+
 ## Input contract
 
 Use UTF-8 JSON without a byte order mark. Source paths use forward slashes, are relative to the installation and must match inventory entries. Supply the lowercase SHA-256 of the entire selected EXE as `build`. Each source has its own file digest, reader, version and domain. Give each source and record a unique local ID. The importer normalizes the IDs and keeps the source of every fact.

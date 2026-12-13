@@ -1,0 +1,196 @@
+//! Exercise disk coordination through the installed CLI using generated inputs.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_scan::testing::call_graph_game;
+
+struct Fixture(tempfile::TempDir);
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("private install");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("sample.exe"), call_graph_game().file).unwrap();
+        Self(tmp)
+    }
+
+    fn input(&self, name: &str) -> PathBuf {
+        self.0.path().join("private install").join(name)
+    }
+
+    fn project(&self) -> PathBuf {
+        self.0.path().join("project")
+    }
+
+    fn manifest(&self) -> Value {
+        read_json(&self.project().join("project.json"))
+    }
+
+    fn revision(&self) -> PathBuf {
+        self.project()
+            .join("revisions")
+            .join(self.manifest()["revision"].as_str().unwrap())
+    }
+
+    fn cli(&self, command: &str, flags: &[&str], expected: i32) -> Value {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"));
+        cli.current_dir(self.0.path()).arg(command);
+        if command == "search" {
+            cli.args(["--project", "project", "--query", "NATIVE_0"]);
+        } else {
+            cli.args(["private install", "--out", "project"]);
+        }
+        let output = cli.args(flags).arg("--json").output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        if expected == 1 {
+            assert!(!output.stderr.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+#[test]
+fn resume_reuses_modules_and_distinguishes_metadata_from_build_changes() {
+    let f = Fixture::new();
+    fs::write(f.input("data.json"), b"{}").unwrap();
+    let cold = f.cli("run", &["--workers", "1"], 0);
+    assert_eq!(cold["index"]["decoded"], 1);
+    assert_eq!(cold["resumed"], false);
+    assert_eq!(cold["partial"], false);
+    assert!(cold["elapsed_ms"].is_u64());
+    assert!(!cold.to_string().contains("private install"));
+    let initial = f.manifest();
+    let summary = fs::read(f.revision().join("summary.json")).unwrap();
+    assert!(f.revision().join("report.md").is_file());
+    f.cli("run", &[], 1);
+    let resume = || f.cli("run", &["--resume"], 0);
+    let warm = resume();
+    assert_eq!(warm["resumed"], true);
+    assert_eq!(warm["index"]["decoded"], 0);
+    assert_eq!(warm["index"]["reused"], 1);
+    assert_eq!(initial, f.manifest());
+    assert_eq!(
+        summary,
+        fs::read(f.revision().join("summary.json")).unwrap()
+    );
+    fs::write(f.input("data.json"), b"[]").unwrap();
+    assert_eq!(resume()["index"]["decoded"], 0);
+    assert_ne!(initial["revision"], f.manifest()["revision"]);
+    assert_eq!(initial["main_sha256"], f.manifest()["main_sha256"]);
+    let mut image = call_graph_game().file;
+    image.push(1);
+    fs::write(f.input("sample.exe"), image).unwrap();
+    assert_eq!(resume()["index"]["decoded"], 1);
+    assert_ne!(initial["main_sha256"], f.manifest()["main_sha256"]);
+}
+
+#[test]
+fn existing_lock_is_never_stolen_by_either_writer() {
+    let f = Fixture::new();
+    f.cli("run", &[], 0);
+    let initial = f.manifest();
+    let lock = f.project().join(".writer.lock");
+    fs::write(&lock, b"unknown").unwrap();
+    fs::write(f.input("new.csv"), b"new").unwrap();
+    f.cli("run", &["--resume"], 1);
+    f.cli("index", &[], 1);
+    assert_eq!(fs::read(lock).unwrap(), b"unknown");
+    assert_eq!(f.manifest(), initial);
+}
+
+#[test]
+fn unavailable_features_and_bad_secondary_modules_keep_search_usable() {
+    let f = Fixture::new();
+    let result = f.cli(
+        "run",
+        &["--recordings", "absent", "--local-model", "missing"],
+        2,
+    );
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["deferred"], json!(["recordings", "local-model"]));
+    assert_eq!(f.cli("search", &[], 0)[0]["name"], "NATIVE_0");
+    fs::write(f.input("broken.dll"), b"MZ").unwrap();
+    let partial = f.cli("run", &["--resume"], 2);
+    assert_eq!(partial["index"]["failed"], 1);
+    assert_eq!(partial["deferred"], json!([]));
+    assert_eq!(f.cli("search", &[], 0)[0]["name"], "NATIVE_0");
+}
+
+#[test]
+fn resume_repairs_only_the_corrupt_object() {
+    let f = Fixture::new();
+    let mut image = call_graph_game().file;
+    image.push(2);
+    fs::write(f.input("other.dll"), image).unwrap();
+    assert_eq!(f.cli("run", &[], 0)["index"]["decoded"], 2);
+    let object = fs::read_dir(f.project().join("objects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(object, b"{}").unwrap();
+    f.cli("search", &[], 1);
+    let repaired = f.cli("run", &["--resume"], 0);
+    assert_eq!(repaired["index"]["decoded"], 1);
+    assert_eq!(repaired["index"]["reused"], 1);
+    assert_eq!(f.cli("search", &[], 0).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn candidates_require_explicit_build_and_current_observations() {
+    let f = Fixture::new();
+    let mut other = call_graph_game().file;
+    let build = file_sha256(&other);
+    other.push(3);
+    fs::write(f.input("other.exe"), other).unwrap();
+    let csv = b"choice.10,action.read_entry,record.entry.7";
+    fs::write(f.input("choices.csv"), csv).unwrap();
+    let facts = json!({
+        "schema": "sledgehammer.observations/1", "fixture": false, "build": build,
+        "sources": [
+            {"id":"dialogue", "kind":"content", "locator":"choices.csv", "sha256":file_sha256(csv),
+             "reader":"example", "version":"1", "domain":"quest"}
+        ],
+        "records": [
+            {"id":"r1", "source":"dialogue", "subject":"choice.10", "predicate":"requests",
+             "object":"action.read_entry", "scope":"quest"},
+            {"id":"r2", "source":"dialogue", "subject":"action.read_entry", "predicate":"content_only",
+             "object":"record.entry.7", "scope":"quest"}
+        ]
+    });
+    fs::write(
+        f.0.path().join("facts.json"),
+        serde_json::to_vec(&facts).unwrap(),
+    )
+    .unwrap();
+    f.cli("run", &[], 1);
+    assert!(!f.project().join("project.json").exists());
+    let args = ["--exe", "sample.exe", "--observations", "facts.json"];
+    let result = f.cli("run", &args, 0);
+    assert_eq!(result["index"]["observations"], 2);
+    assert!(!result.to_string().contains("choice.10"));
+    let manifest = f.manifest();
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(candidates["revision"], manifest["revision"]);
+    assert_eq!(candidates["main_sha256"], build);
+    assert_eq!(candidates["queries"][0]["outcome"], "content_only");
+    assert_eq!(candidates["queries"][0]["exportable"], false);
+    assert!(!fs::read_to_string(f.revision().join("summary.json"))
+        .unwrap()
+        .contains("choice.10"));
+    fs::write(f.input("choices.csv"), b"changed").unwrap();
+    let mut resume = args.to_vec();
+    resume.push("--resume");
+    f.cli("run", &resume, 1);
+    assert_eq!(manifest, f.manifest());
+}

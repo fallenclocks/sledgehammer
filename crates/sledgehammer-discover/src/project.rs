@@ -18,6 +18,8 @@ use crate::module_index::{ModuleIndex, SearchHit};
 use crate::naming::file_sha256;
 use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
 
+mod run;
+pub use run::{run, run_until, RunSummary};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
@@ -429,6 +431,8 @@ fn publish(
     sources: &[Source],
     summary: &IndexSummary,
     observations: Option<&[u8]>,
+    disk_run: bool,
+    facts: Option<&Observations>,
 ) -> Result<(), String> {
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
@@ -456,6 +460,9 @@ fn publish(
         &dir.join("summary.json"),
         &serde_json::to_vec(&counts).map_err(io_error)?,
     )?;
+    if disk_run {
+        run::report(&dir, &revision, &main_sha256, summary, facts)?;
+    }
     let manifest = Manifest {
         schema: SCHEMA,
         reader: READER.into(),
@@ -599,14 +606,29 @@ pub fn index_until(
     root: &Path,
     out: &Path,
     options: &IndexOptions,
-    mut cancelled: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
 ) -> Result<IndexSummary, String> {
+    execute(root, out, options, None, cancelled).map(|(summary, _)| summary)
+}
+fn execute(
+    root: &Path,
+    out: &Path,
+    options: &IndexOptions,
+    resume: Option<bool>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<(IndexSummary, bool), String> {
     if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
         return Err("expected 1 to 32 workers and a nonzero input byte budget".into());
     }
     let entries = inventory::scan(root, out)?;
     let selected = inventory::select_exe(root, &entries, options.exe.as_deref())?;
     let out = prepare(root, out)?;
+    let _writer = run::Writer::acquire(&out)?;
+    let resumed = resume.is_some() && run::existing(&out)?;
+    if resumed && resume == Some(false) {
+        return Err("existing project or checkpoints require --resume".into());
+    }
+    let snapshot = resume.map(|_| entries.clone());
     let mut summary = IndexSummary {
         examined: entries.len(),
         ..IndexSummary::default()
@@ -691,6 +713,34 @@ pub fn index_until(
     if cancelled() {
         return Err("index cancelled".into());
     }
-    publish(&out, main_sha256, &sources, &summary, canonical.as_deref())?;
-    Ok(summary)
+    if let Some(snapshot) = snapshot {
+        run::verify(root, &out, &snapshot, &sources, &mut cancelled)?;
+        if let Some(path) = &options.observations {
+            let meta = fs::symlink_metadata(path).map_err(io_error)?;
+            if !meta.is_file() || inventory::linked(&meta) {
+                return Err("observation input changed during run".into());
+            }
+            let current = Observations::read(
+                fs::File::open(path).map_err(io_error)?,
+                &main_sha256,
+                &verified_sources(&sources),
+            )?;
+            if Some(serde_json::to_vec(&current).map_err(io_error)?) != canonical {
+                return Err("observation input changed during run".into());
+            }
+        }
+        if cancelled() {
+            return Err("run cancelled".into());
+        }
+    }
+    publish(
+        &out,
+        main_sha256,
+        &sources,
+        &summary,
+        canonical.as_deref(),
+        resume.is_some(),
+        observations.as_ref(),
+    )?;
+    Ok((summary, resumed))
 }
