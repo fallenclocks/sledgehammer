@@ -92,7 +92,10 @@ fn static_discovery_matches_the_answer_key() {
         .expect("the native table is found");
     assert!(registry.hashed(), "{registry:?}");
     let found: BTreeSet<u32> = registry.entries.iter().map(|e| e.target.0).collect();
-    assert!(targets.is_subset(&found), "{targets:?} vs {found:?}");
+    assert!(targets.is_subset(&found), "{targets:?} vs {found:?}, sites for native registrar: {:?}",
+        catalog.registration_sites.iter().flatten().filter(|s|
+            matches!(registry.shape, sledgehammer_discover::catalog::RegistryShape::CallSites { function } if function == s.registrar)
+        ).collect::<Vec<_>>());
     for e in &registry.entries {
         assert!(matches!(e.name, EntryName::Hash(_)), "{e:?}");
     }

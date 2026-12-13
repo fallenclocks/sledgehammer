@@ -28,7 +28,9 @@ use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rtti::{enumerate_classes, RttiClass};
 use sledgehammer_scan::rva::Rva;
 
-use iced_x86::{Mnemonic, OpKind};
+mod sites;
+mod tables;
+pub use sites::{RegistrationSite, TransferKind, Uncertainty};
 
 use crate::discover::data_strings;
 
@@ -40,9 +42,6 @@ pub const MIN_REGISTRY_ENTRIES: usize = 8;
 
 /// Entry sizes tried for pointer tables, in bytes.
 const TABLE_STRIDES: [usize; 5] = [16, 24, 32, 40, 48];
-
-/// How far before a `call` the name and function loads may sit, in bytes.
-const CALL_WINDOW: usize = 48;
 
 /// Vtable slots read per class.
 const MAX_SLOTS: u32 = 512;
@@ -205,6 +204,9 @@ pub struct Catalog {
     pub strings: Vec<CatalogString>,
     /// Name/function registries, largest first.
     pub registries: Vec<Registry>,
+    /// Per-transfer evidence. Absent in catalogs made before site tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_sites: Option<Vec<RegistrationSite>>,
 }
 
 /// Numbers only: how much a game gives the tools to work with. Safe to share.
@@ -282,8 +284,9 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
     }
 
     let mut uses: BTreeMap<u32, Vec<StringUse>> = BTreeMap::new();
-    let mut calls = Vec::new();
-    scan_code(image, &by_rva, &mut uses, &mut calls);
+    let mut consumers = BTreeSet::new();
+    let mut bases = BTreeSet::new();
+    let (calls, sites) = sites::scan(image, &by_rva, &mut uses, &mut consumers, &mut bases);
 
     let catalog_strings = uses
         .into_iter()
@@ -297,8 +300,9 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         })
         .collect();
 
-    let mut registries = pointer_tables(image, &by_rva);
-    registries.extend(call_site_registries(calls, &by_rva));
+    let mut registries = tables::confirmed_tables(image, &by_rva, &consumers, &bases);
+    registries.extend(pointer_tables(image, &by_rva, &registries));
+    registries.extend(calls);
     registries.sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
 
     Catalog {
@@ -312,87 +316,8 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         classes: enumerate_classes(image, MAX_SLOTS),
         strings: catalog_strings,
         registries,
+        registration_sites: Some(sites),
     }
-}
-
-/// What a recent instruction loaded, for call-site registries.
-#[derive(Debug, Clone, Copy)]
-enum Load {
-    Text(u32),
-    Hash(u64),
-    Code(u32),
-}
-
-/// A direct call with the loads seen in the window before it.
-#[derive(Debug)]
-struct Call {
-    callee: u32,
-    loads: Vec<Load>,
-}
-
-/// One decoding pass over the code (see [`crate::decode::walk`]): string uses (`lea`
-/// of a string) and calls with the name and function loads in the window before each.
-fn scan_code(
-    image: &PeImage<'_>,
-    strings: &HashMap<u32, &str>,
-    uses: &mut BTreeMap<u32, Vec<StringUse>>,
-    calls: &mut Vec<Call>,
-) {
-    // (address just past the instruction, what it loaded), within the current function.
-    let mut recent: Vec<(u64, Load)> = Vec::new();
-    let mut current: Option<Option<Rva>> = None;
-    crate::decode::walk(image, |insn, owner| {
-        if current != Some(owner) {
-            recent.clear();
-            current = Some(owner);
-        }
-        let next = insn.next_ip();
-        match insn.mnemonic() {
-            Mnemonic::Lea if insn.is_ip_rel_memory_operand() => {
-                let Ok(t) = u32::try_from(insn.ip_rel_memory_address()) else {
-                    return;
-                };
-                if strings.contains_key(&t) {
-                    uses.entry(t).or_default().push(StringUse {
-                        insn: Rva(insn.ip() as u32),
-                        function: owner,
-                    });
-                    recent.push((next, Load::Text(t)));
-                } else if image.is_code(u64::from(t)) {
-                    recent.push((next, Load::Code(t)));
-                }
-            }
-            Mnemonic::Mov if insn.op0_kind() == OpKind::Register => match insn.op1_kind() {
-                // Hashes use the whole width; small values are counters and sizes.
-                OpKind::Immediate64 if insn.immediate64() > u64::from(u32::MAX) => {
-                    recent.push((next, Load::Hash(insn.immediate64())));
-                }
-                OpKind::Immediate32 | OpKind::Immediate32to64
-                    if plausible_hash32(insn.immediate32()) =>
-                {
-                    recent.push((next, Load::Hash(u64::from(insn.immediate32()))));
-                }
-                _ => {}
-            },
-            Mnemonic::Call if insn.op0_kind() == OpKind::NearBranch64 => {
-                let Ok(t) = u32::try_from(insn.near_branch_target()) else {
-                    return;
-                };
-                if image.is_code(u64::from(t)) {
-                    let ip = insn.ip();
-                    recent.retain(|(end, _)| *end + CALL_WINDOW as u64 > ip);
-                    if !recent.is_empty() {
-                        calls.push(Call {
-                            callee: t,
-                            loads: recent.iter().map(|(_, l)| *l).collect(),
-                        });
-                    }
-                }
-                recent.clear();
-            }
-            _ => {}
-        }
-    });
 }
 
 /// `true` when a 32-bit immediate looks like a hash (RAGE's joaat, CRC32, FNV-1a 32,
@@ -439,45 +364,6 @@ pub fn wide_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
     out
 }
 
-/// Groups calls by callee and keeps callees called with a name and a function at least
-/// [`MIN_REGISTRY_ENTRIES`] times with distinct names.
-fn call_site_registries(calls: Vec<Call>, strings: &HashMap<u32, &str>) -> Vec<Registry> {
-    let mut by_callee: BTreeMap<u32, Vec<RegistryEntry>> = BTreeMap::new();
-    for call in calls {
-        let name = call.loads.iter().rev().find_map(|l| match l {
-            Load::Text(t) => strings.get(t).map(|s| EntryName::Text((*s).to_owned())),
-            Load::Hash(h) => Some(EntryName::Hash(*h)),
-            Load::Code(_) => None,
-        });
-        let target = call.loads.iter().rev().find_map(|l| match l {
-            Load::Code(c) => Some(*c),
-            _ => None,
-        });
-        if let (Some(name), Some(target)) = (name, target) {
-            by_callee
-                .entry(call.callee)
-                .or_default()
-                .push(RegistryEntry {
-                    name,
-                    target: Rva(target),
-                });
-        }
-    }
-    by_callee
-        .into_iter()
-        .filter(|(_, entries)| {
-            let names: HashSet<&EntryName> = entries.iter().map(|e| &e.name).collect();
-            names.len() >= MIN_REGISTRY_ENTRIES
-        })
-        .map(|(function, entries)| Registry {
-            shape: RegistryShape::CallSites {
-                function: Rva(function),
-            },
-            entries,
-        })
-        .collect()
-}
-
 /// What an aligned pointer-sized slot in data points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -487,7 +373,11 @@ enum Slot {
 }
 
 /// Finds runs of fixed-size entries pairing a string pointer with a code pointer.
-fn pointer_tables(image: &PeImage<'_>, strings: &HashMap<u32, &str>) -> Vec<Registry> {
+fn pointer_tables(
+    image: &PeImage<'_>,
+    strings: &HashMap<u32, &str>,
+    confirmed: &[Registry],
+) -> Vec<Registry> {
     let base = image.image_base();
     let mut out = Vec::new();
     for (section, bytes) in image.data_sections() {
@@ -505,6 +395,18 @@ fn pointer_tables(image: &PeImage<'_>, strings: &HashMap<u32, &str>) -> Vec<Regi
             })
             .collect();
         let mut covered = vec![false; slots.len()];
+        // Do not rediscover a larger table that bridges two confirmed scopes.
+        for table in confirmed {
+            if let RegistryShape::PointerTable { start, stride, .. } = table.shape {
+                if let Some(off) = start.0.checked_sub(section.virtual_address) {
+                    let first = off as usize / 8;
+                    let end = (off as usize + stride as usize * table.entries.len()).div_ceil(8);
+                    if let Some(range) = covered.get_mut(first..end) {
+                        range.fill(true);
+                    }
+                }
+            }
+        }
         for stride_bytes in TABLE_STRIDES {
             let stride = stride_bytes / 8;
             for name_off in 0..stride {
@@ -518,7 +420,11 @@ fn pointer_tables(image: &PeImage<'_>, strings: &HashMap<u32, &str>) -> Vec<Regi
                         while i + (n + 1) * stride <= slots.len() {
                             let e = i + n * stride;
                             match (slots[e + name_off], slots[e + target_off]) {
-                                (Slot::Text(_), Slot::Code(_)) if !covered[e] => n += 1,
+                                (Slot::Text(_), Slot::Code(_))
+                                    if !covered[e..e + stride].contains(&true) =>
+                                {
+                                    n += 1
+                                }
                                 _ => break,
                             }
                         }

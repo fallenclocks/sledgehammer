@@ -132,6 +132,9 @@ pub struct MergeCounts {
     pub classes: usize,
     /// Registries added or extended with new name/target pairs.
     pub registries: usize,
+    /// Distinct registration site observations, including new evidence for known pairs.
+    #[serde(default)]
+    pub registration_sites: usize,
     /// Call edges not seen before.
     pub call_edges: usize,
     /// Global references not seen before.
@@ -148,6 +151,7 @@ impl MergeCounts {
         self.strings == 0
             && self.classes == 0
             && self.registries == 0
+            && self.registration_sites == 0
             && self.call_edges == 0
             && self.globals == 0
             && self.global_writes == 0
@@ -229,6 +233,15 @@ fn merge_registries(current: &mut Vec<Registry>, later: Vec<Registry>) -> usize 
     changed.len()
 }
 
+fn union<T: Ord>(mine: &mut Vec<T>, theirs: Vec<T>) -> usize {
+    let mut set: BTreeSet<T> = mine.drain(..).collect();
+    let before = set.len();
+    set.extend(theirs);
+    let n = set.len() - before;
+    *mine = set.into_iter().collect();
+    n
+}
+
 impl Harvest {
     fn keep_sources(&mut self, later: &mut Self) {
         if self.source_catalogs.is_empty() {
@@ -285,6 +298,14 @@ impl Harvest {
 
         added.classes = merge_classes(&mut self.catalog.classes, later.catalog.classes);
         added.registries = merge_registries(&mut self.catalog.registries, later.catalog.registries);
+        // Only legacy inputs lack a site scan. Keep distinct observations even
+        // when the same instruction or name/target pair appears more than once.
+        if self.catalog.registration_sites.is_some() || later.catalog.registration_sites.is_some() {
+            added.registration_sites = union(
+                self.catalog.registration_sites.get_or_insert_default(),
+                later.catalog.registration_sites.unwrap_or_default(),
+            );
+        }
 
         let mut strings: BTreeMap<(u32, String), usize> = self
             .catalog
@@ -317,14 +338,6 @@ impl Harvest {
         }
         self.catalog.strings.sort_by_key(|s| s.rva);
 
-        let union = |mine: &mut Vec<(u32, u32)>, theirs: Vec<(u32, u32)>| -> usize {
-            let mut set: BTreeSet<(u32, u32)> = mine.drain(..).collect();
-            let before = set.len();
-            set.extend(theirs);
-            let n = set.len() - before;
-            *mine = set.into_iter().collect();
-            n
-        };
         added.call_edges = union(&mut self.graph.calls, later.graph.calls);
         added.globals = union(&mut self.graph.globals, later.graph.globals);
         added.global_writes = union(&mut self.graph.global_writes, later.graph.global_writes);

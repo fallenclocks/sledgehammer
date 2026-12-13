@@ -150,3 +150,79 @@ fn provenance_preserves_each_input_without_recording_a_merged_catalog_as_a_sourc
     assert!(combined.merge(invalid).is_err());
     assert_eq!(combined, restored);
 }
+
+#[test]
+fn legacy_harvest_distinguishes_unavailable_sites_from_an_empty_scan() {
+    let mut scanned = fixture();
+    scanned.catalog.registration_sites = Some(Vec::new());
+    let mut json = serde_json::to_value(&scanned).unwrap();
+    json["catalog"]
+        .as_object_mut()
+        .unwrap()
+        .remove("registration_sites");
+    let mut legacy: Harvest = serde_json::from_value(json).unwrap();
+    assert_eq!(legacy.catalog.registration_sites, None);
+    assert!(legacy.merge(legacy.clone()).unwrap().is_empty());
+    assert_eq!(legacy.catalog.registration_sites, None);
+
+    let mut reverse = scanned.clone();
+    reverse.merge(legacy.clone()).unwrap();
+    legacy.merge(scanned).unwrap();
+    assert_eq!(legacy.catalog.registration_sites, Some(Vec::new()));
+    assert_eq!(legacy.catalog, reverse.catalog);
+    assert_eq!(legacy.source_catalogs[0].catalog.registration_sites, None);
+}
+
+#[test]
+fn distinct_sites_and_alternatives_add_evidence_once_without_adding_rows() {
+    use sledgehammer_discover::catalog::{RegistrationSite, TransferKind};
+    use sledgehammer_discover::live::MergeCounts;
+
+    let first = RegistrationSite {
+        caller: Some(Rva(0x1100)),
+        site: Rva(0x1120),
+        transfer: TransferKind::Call,
+        registrar: Rva(0x1200),
+        key: Some(EntryName::Hash(0xaabb_ccdd)),
+        width: Some(32),
+        key_source: Some(Rva(0x1110)),
+        handler_source: Some(Rva(0x1115)),
+        target: Some(Rva(0x1300)),
+        uncertainty: None,
+    };
+    let mut second = first.clone();
+    second.site = Rva(0x1140);
+    let mut alternative = first.clone();
+    alternative.target = Some(Rva(0x1400));
+    let mut a = fixture();
+    a.catalog.registration_sites = Some(vec![first.clone()]);
+    let mut b = a.clone();
+    b.catalog.registration_sites = Some(vec![second.clone(), alternative.clone(), second.clone()]);
+    let mut ab = a.clone();
+    let added = ab.merge(b.clone()).unwrap();
+    assert!(!added.is_empty());
+    assert_eq!(
+        added,
+        MergeCounts {
+            registration_sites: 2,
+            ..MergeCounts::default()
+        }
+    );
+    let mut expected = vec![first, second, alternative];
+    expected.sort();
+    assert_eq!(ab.catalog.registration_sites, Some(expected));
+    assert!(ab.merge(b.clone()).unwrap().is_empty());
+    assert_eq!(b.merge(a).unwrap().registration_sites, 1);
+    assert_eq!(ab.catalog, b.catalog);
+    let mut legacy = fixture();
+    legacy.catalog.registration_sites = None;
+    assert_eq!(legacy.merge(ab.clone()).unwrap().registration_sites, 3);
+    assert_eq!(legacy.catalog, ab.catalog);
+    assert!(ab.merge(legacy).unwrap().is_empty());
+
+    let mut counts = serde_json::to_value(added).unwrap();
+    counts.as_object_mut().unwrap().remove("registration_sites");
+    assert!(serde_json::from_value::<MergeCounts>(counts)
+        .unwrap()
+        .is_empty());
+}

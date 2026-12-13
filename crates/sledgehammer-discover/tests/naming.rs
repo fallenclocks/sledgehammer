@@ -90,6 +90,7 @@ fn overrides_and_aliases() {
     // Entity: [0x100 dtor, 0x110 TakeDamage]; Ped and Horse override slot 1, Ped adds
     // slot 2.
     let catalog = Catalog {
+        registration_sites: None,
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: vec![

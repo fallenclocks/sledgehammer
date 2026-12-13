@@ -182,6 +182,7 @@ fn run(
                 strings: counts.referenced_strings,
                 classes: counts.classes,
                 registries: counts.registries,
+                registration_sites: h.catalog.registration_sites.as_ref().map_or(0, Vec::len),
                 call_edges: h.graph.calls.len(),
                 globals: h.graph.globals.len(),
                 global_writes: h.graph.global_writes.len(),
