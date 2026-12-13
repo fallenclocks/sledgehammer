@@ -274,6 +274,25 @@ impl Project {
         derived::combine(&bytes, &trace, &self.main_sha256, &inventory)
     }
 
+    /// Function starts the disk index found in the main executable.
+    ///
+    /// # Errors
+    /// The main module's object is missing or damaged.
+    pub fn main_functions(&self, out: &Path) -> Result<BTreeSet<u32>, String> {
+        let source = self
+            .sources
+            .iter()
+            .find(|s| {
+                s.kind == Kind::Exe
+                    && s.status == Status::Indexed
+                    && s.sha256.as_ref() == Some(&self.main_sha256)
+            })
+            .ok_or("project has no indexed main executable")?;
+        let object = source.object.as_deref().ok_or("missing module object")?;
+        let module = read_object(out, &self.main_sha256, object)?;
+        Ok(module.functions.keys().map(|r| r.0).collect())
+    }
+
     /// Open the current manifest and verify its sources without the installation.
     ///
     /// # Errors

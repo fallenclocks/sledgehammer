@@ -29,6 +29,11 @@
 //!   from bounded packets, checkpointing each audited answer for review.
 //! * [`trace`] joins stored registration sites and field accesses into routes
 //!   and writes the observation query can follow, from explicit bindings.
+//! * [`recordings`] imports existing self-test traces and in-game harvests without
+//!   launching anything, checks each against the selected build and keeps every
+//!   source separately countable.
+//! * [`next_session`] recommends the smallest useful next session, or none, and
+//!   launches nothing.
 //!
 //! Everything reads images through `sledgehammer-scan`; nothing here runs game code.
 //! Outputs that hold the game's strings or byte patterns (proposals, drill tables) are
@@ -57,9 +62,11 @@ pub mod inventory;
 pub mod live;
 pub mod module_index;
 pub mod naming;
+pub mod next_session;
 pub mod observations;
 pub mod patch;
 pub mod project;
+pub mod recordings;
 pub mod regen;
 pub mod repair;
 pub mod trace;

@@ -18,8 +18,8 @@
 //! pointer types.
 //!
 //! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
-//! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around` and
-//! `trace_timeline`: what ran
+//! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around`,
+//! `trace_events` (moments in unmarked play) and `trace_timeline`: what ran
 //! while the player did what. A name backed by a trace can be proposed as
 //! [`Evidence::LiveTraced`].
 //!
@@ -100,87 +100,45 @@ pub struct Recordings {
     pub skipped: Vec<String>,
 }
 
-/// Most folder levels [`scan_recordings`] descends.
-const MAX_SCAN_DEPTH: usize = 6;
-
 /// Finds every trace (`*.shtrace`) and in-game harvest (`harvest-*.json`) under `dir`
 /// (normally `local\selftest` of the self-test bundle), keeps those of the EXE with
 /// `exe_sha256`, and merges the harvests (see
 /// [`sledgehammer_discover::live::Harvest::merge`]). Run folders are named by date, so
 /// path order is time order.
+///
+/// A wrapper over [`sledgehammer_discover::recordings::import`]: copies of one file are
+/// loaded once, and a trace whose header names no build is isolated (listed in
+/// `skipped`; load it explicitly with `--trace` to inspect it).
 #[must_use]
 pub fn scan_recordings(dir: &std::path::Path, exe_sha256: &str) -> Recordings {
-    let mut files = Vec::new();
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((d, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
-                    stack.push((path, depth + 1));
-                }
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    let mut out = Recordings::default();
-    let label = |p: &std::path::Path| {
-        p.strip_prefix(dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/")
+    use sledgehammer_discover::recordings::{import, Identity};
+
+    let found = import(dir, Some(exe_sha256));
+    let mut out = Recordings {
+        harvest_files: found.harvests.len(),
+        ..Recordings::default()
     };
-    for path in files {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_trace = name.ends_with(".shtrace");
-        let is_harvest = name.starts_with("harvest") && name.ends_with(".json");
-        if !is_trace && !is_harvest {
-            continue;
-        }
-        let l = label(&path);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                out.skipped.push(format!("{l}: {e}"));
-                continue;
-            }
-        };
-        if is_trace {
-            match Trace::read(&bytes) {
-                Ok(t)
-                    if !t.exe_sha256.is_empty()
-                        && !t.exe_sha256.eq_ignore_ascii_case(exe_sha256) =>
-                {
-                    out.skipped.push(format!("{l}: recorded on another build"));
-                }
-                Ok(t) => out.traces.push((l, t)),
-                Err(e) => out.skipped.push(format!("{l}: {e}")),
-            }
+    let mut skipped: Vec<(String, String)> = found
+        .skipped
+        .iter()
+        .map(|s| (s.locator.clone(), format!("{}: {}", s.locator, s.detail)))
+        .collect();
+    for (s, t) in found.sessions.into_iter().zip(found.traces) {
+        if s.identity == Identity::Verified {
+            out.traces.push((s.locator, t));
         } else {
-            let result = serde_json::from_slice::<Harvest>(&bytes)
-                .map_err(|e| format!("not a harvest file: {e}"))
-                .and_then(|h| match &mut out.harvest {
-                    Some(m) => m.merge(h).map(|_| ()),
-                    None => {
-                        h.check(exe_sha256)?;
-                        out.harvest = Some(h);
-                        Ok(())
-                    }
-                });
-            match result {
-                Ok(()) => out.harvest_files += 1,
-                Err(e) => out.skipped.push(format!("{l}: {e}")),
-            }
+            skipped.push((
+                s.locator.clone(),
+                format!(
+                    "{}: build identity missing; isolated (load it with --trace to inspect)",
+                    s.locator
+                ),
+            ));
         }
     }
+    skipped.sort();
+    out.skipped = skipped.into_iter().map(|(_, m)| m).collect();
+    out.harvest = found.combined;
     out
 }
 
@@ -364,6 +322,8 @@ impl Session {
             "trace_around" => self.trace_around(&args),
             "trace_leads" => self.trace_leads(&args),
             "trace_timeline" => self.trace_timeline(&args),
+            "trace_events" => self.trace_events(&args),
+            "trace_occurrences" => self.trace_occurrences(&args),
             "live_status" => self.live_status(),
             "live_scan" => self.live_scan(&args),
             "live_candidates" => self.live_candidates(&args),
@@ -729,6 +689,92 @@ impl Session {
         Ok(json!({ "a": a, "b": b, "count": count_word(count), "functions": self.rates(&list) }))
     }
 
+    /// Moments where the amount of distinct code running changes, found without keys or
+    /// markers; with `at_ms`, the raw review of one moment beside its neighbors.
+    fn trace_events(&self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_trace::transitions::{detect, review, Params};
+
+        let (_, trace, _) = self.trace(args)?;
+        let count = count_arg(args, trace)?;
+        let (limit, _) = page(args);
+        if let Some(at) = args.get("at_ms").and_then(Value::as_u64) {
+            let span = args.get("span_ms").and_then(Value::as_u64).unwrap_or(3000);
+            let r = review(trace, at, span, Some(count), limit);
+            let list = |v: &[sledgehammer_trace::transitions::Presence]| {
+                v.iter()
+                    .map(|p| {
+                        let mut n = self.named(p.rva);
+                        n["before"] = json!(p.rates[0]);
+                        n["during"] = json!(p.rates[1]);
+                        n["after"] = json!(p.rates[2]);
+                        n
+                    })
+                    .collect::<Vec<_>>()
+            };
+            return Ok(json!({
+                "count": count_word(r.count),
+                "stack_fallback": r.stack_fallback,
+                "spans_ms": r.spans,
+                "windows": r.windows,
+                "distinct": r.distinct,
+                "rising": list(&r.rising),
+                "falling": list(&r.falling),
+                "inputs": r.inputs,
+                "events": r.events,
+            }));
+        }
+        let mut p = Params::default();
+        if let Some(m) = args.get("min_score").and_then(Value::as_f64) {
+            p.min_score = m;
+        }
+        if args.get("limit").is_some() {
+            p.limit = limit;
+        }
+        let d = detect(trace, Some(count), &p);
+        serde_json::to_value(&d).map_err(|e| e.to_string())
+    }
+
+    /// Functions that run after labelled brief actions and not after matched controls,
+    /// counted once per occurrence.
+    fn trace_occurrences(&self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_trace::occurrence::{score, Label, Params};
+
+        let (label, trace, _) = self.trace(args)?;
+        let raw = args
+            .get("labels")
+            .and_then(Value::as_array)
+            .ok_or("labels (array) is required")?;
+        let mut labels = Vec::with_capacity(raw.len());
+        for l in raw {
+            let mut l = l.clone();
+            if let Some(o) = l.as_object_mut() {
+                o.insert("trace".into(), json!(label));
+            }
+            labels.push(serde_json::from_value::<Label>(l).map_err(|e| format!("label: {e}"))?);
+        }
+        let mut p = Params::default();
+        if let Some(v) = args.get("before_ms").and_then(Value::as_u64) {
+            p.before_ms = v;
+        }
+        if let Some(v) = args.get("after_ms").and_then(Value::as_u64) {
+            p.after_ms = v;
+        }
+        p.limit = page(args).0;
+        let o = score(&[(label.as_str(), trace)], &labels, &p);
+        let mut v = serde_json::to_value(&o).map_err(|e| e.to_string())?;
+        if let Some(list) = v.get_mut("functions").and_then(Value::as_array_mut) {
+            for f in list {
+                if let Some(rva) = f.get("rva").and_then(Value::as_u64) {
+                    let named = self.named(u32::try_from(rva).unwrap_or_default());
+                    f["rva"] = named["rva"].clone();
+                    f["name"] = named["name"].clone();
+                    f["evidence"] = named["evidence"].clone();
+                }
+            }
+        }
+        Ok(v)
+    }
+
     /// Where to start in a trace: for each set of keys held long enough, the unnamed
     /// functions that run far more while it is held than during play with none of those
     /// keys; for each key tapped a few times, the unnamed functions that start after it.
@@ -1022,6 +1068,36 @@ fn tool_list(traces: bool) -> Value {
                     "count": count,
                     "limit": limit
                 } }
+            },
+            {
+                "name": "trace_events",
+                "description": "Moments in unmarked play where the number of distinct functions running per second changes sharply (no key or marker needed): time, median counts before and after, direction, score, uncertainty (the change can lie up to 2 s earlier) and nearby inputs or markers. Unknown events stay unnamed. With at_ms, compares [at_ms, at_ms+span_ms) with the spans before and after and lists functions that rise or fall there.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "count": count,
+                    "min_score": { "type": "number", "minimum": 0, "description": "Least |log2((after+1)/(before+1))| (default 1)" },
+                    "at_ms": { "type": "integer", "minimum": 0 },
+                    "span_ms": { "type": "integer", "minimum": 1, "description": "Review span (default 3000)" },
+                    "limit": limit
+                } }
+            },
+            {
+                "name": "trace_occurrences",
+                "description": "Score brief actions by occurrence: for labelled moments (positive, matched_negative, confounder, unknown; each with t_ms and a cohort), which functions run in the after_ms after positives (counted once per occurrence) and not after controls. score = positive rate - highest control cohort rate. Without controls: insufficient_controls, counts only. One positive is exploratory; stack-only traces never certify. Dropped trials are counted by reason. Co-occurrence, not calls.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "labels": { "type": "array", "items": { "type": "object", "properties": {
+                        "t_ms": { "type": "integer", "minimum": 0 },
+                        "role": { "type": "string", "enum": ["positive", "matched_negative", "confounder", "unknown"] },
+                        "cohort": { "type": "string" },
+                        "source": { "type": "string", "enum": ["marker", "recollection", "detector"] },
+                        "instant": { "type": "string", "enum": ["key_down", "key_up", "state_change", "visible_confirmation"] },
+                        "uncertainty_ms": { "type": "integer", "minimum": 0 }
+                    }, "required": ["t_ms", "role"] } },
+                    "before_ms": { "type": "integer", "minimum": 0, "description": "Default 1000" },
+                    "after_ms": { "type": "integer", "minimum": 1, "description": "Default 500" },
+                    "limit": limit
+                }, "required": ["labels"] }
             },
             {
                 "name": "trace_timeline",

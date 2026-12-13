@@ -179,6 +179,23 @@ impl Trace {
     }
 }
 
+/// The format version in a trace file's header, without reading the records. Version 1
+/// traces carry stack counts only; version 2 adds leaf counts.
+///
+/// # Errors
+/// Bad magic or a damaged header.
+pub fn header_version(bytes: &[u8]) -> Result<u64, TraceError> {
+    if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
+        return Err(TraceError::BadMagic);
+    }
+    let mut r = Reader {
+        b: bytes,
+        at: MAGIC.len(),
+        version: 0,
+    };
+    r.varint().ok_or(TraceError::Header)
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,

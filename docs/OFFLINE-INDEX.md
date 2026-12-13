@@ -83,7 +83,43 @@ With observations, `run` also derives native links from the main module. It stor
 | 1 | Blocking input, verification or storage error | Fix the cause and repeat with `--resume` if the project contains checkpoints or an active revision. |
 | 2 | Partial result | Check `index.failed` and `deferred` in the JSON response. The completed disk pass remains searchable. |
 
-The `--recordings` and `--local-model` flags each require a value. The tool reports those capabilities as deferred and leaves both paths unopened. It runs no model and imports no recordings.
+The `--recordings` and `--local-model` flags each require a value. `--local-model` is reported as deferred and its path is never opened. `--recordings` imports existing traces and harvests once the disk revision is active, exactly as `analyze` does below. A failed import leaves the disk revision in place and exits 2 with `recordings_error`.
+
+### Import existing recordings
+
+```text
+sledgehammer-discover analyze --project <project> --recordings <folder> --json
+sledgehammer-discover analyze --recordings <folder> [--exe <game.exe>] --json
+```
+
+The folder can be the self-test bundle's `local/selftest`, one run, or one `record` directory. Nothing is launched. Each `.shtrace` is checked against the project's selected EXE. A trace of another build is skipped with `other_build`. A trace whose header names no build is listed as `unverified` and kept apart from verified sessions. A harvest pairs with a trace of the same run and stem (`harvest-<id>.json` with `<id>.shtrace`); a same-build harvest without a trace adds build context only. Copies of one file count once, and a copy that a later run collected again is listed under `stale_in`. Each session reports the format version, window count, duration, a damaged tail (`truncated`), whether `record_end` was written, time gaps and missing leaf data separately. `record.sampling` in `results.jsonl` is shown as an early checkpoint only.
+
+With `--project`, the result is stored privately under `<project>/recordings/`: `sessions.jsonl` (sessions, then harvests, then skipped files; the import runs after the writer lock is released and has no ledger job yet), `summary.json` (counts by identity, role and reason, plus what each harvest adds over the disk index and how each session's sampled functions overlap disk and harvests), and the merged `harvest.json`. Repeating the import of unchanged files writes nothing new. Without `--project`, nothing is stored: pass `--exe` to check builds, or omit it to list traces for inspection only (harvests are then skipped with `no_exe`).
+
+### Review moments in free roam
+
+```text
+sledgehammer-discover review --project <project> --recordings <folder> --trace <N|digest> --json
+sledgehammer-discover review --project <project> --recordings <folder> --trace <digest> --at-ms 12000 [--span-ms 3000] --json
+```
+
+Without `--at-ms`, `review` lists moments where the number of distinct functions per second changes sharply, with no key or marker needed. The reference calculation uses complete clock-aligned one-second bins (ten 100 ms windows, no load or pause, and nothing between a `focus` `lost` event and the next `gained`), the medians of five bins either side, and the score `|log2((b+1)/(a+1))|`; it keeps scores of at least 1, at least 10 s apart, at most ten. The change can lie up to two seconds before the reported second. Leaf counts are used when present; a version 1 trace reports `stack_fallback`. A trace whose window length cannot form complete bins reports `supported: false`. With `--at-ms`, the selected span is shown beside the spans before and after, with functions that rise or fall, registry names and static neighbors from the merged harvest (static, not observed calls), and open questions. `--trace` takes a position among usable sessions or a digest prefix; the digest stays valid when more files are added. The MCP server offers the same as `trace_events`.
+
+### Score brief actions by occurrence
+
+```text
+sledgehammer-discover review --project <project> --recordings <folder> --labels <labels.json> --json
+```
+
+`labels.json` is a private array of `{trace, t_ms, role, cohort, source, instant, uncertainty_ms, notes}`. `trace` is the session digest; `role` is `positive`, `matched_negative`, `confounder` or `unknown`; `source` is `marker`, `recollection` or `detector`; `instant` is `key_down`, `key_up`, `state_change` or `visible_confirmation`. Each function counts at most once per valid trial, in `[t, t+500 ms)` after against `[t-1 s, t)` before; a window straddling a boundary is left out, not the trial, so labels need not sit on the 100 ms clock. Trials overlapping an unfocused stretch, a load or a pause are dropped. Press and release labels of one action merge into the earliest unless one instant is asked for. `score` is the positive rate minus the highest control cohort rate, and `preceding` is the same comparison on the span before. Incomplete, overlapping, loading or out-of-focus trials and detector labels are dropped and counted; duplicate triggers merge. Without controls the status is `insufficient_controls`; one positive is `exploratory`; `can_certify` needs a scored result on leaf counts with at least five positives, all timed by markers, and at least five control trials. Labelled sessions must come from one build. Co-occurrence never shows a direct call or an execution count. The MCP server offers the same for one trace as `trace_occurrences`.
+
+### Group repeated moments
+
+`review --recordings <folder> --groups` searches every usable session of the build. Each 100 ms window becomes a vector of count divided by samples, weighted by inverse window frequency, so functions present everywhere weigh nothing. Adjacent spans are compared by cosine distance: a sustained transition must still hold one span later, and a burst is one window unlike steady surroundings. The two kinds are never mixed. Similar before/during/after profiles of one count type form groups, ranked by repeatability, specificity and independent support, each with an example and a contrasting interval. Single occurrences stay one-offs. Neighbours must be consecutive windows free of breaks, so a recording gap or an unfocused stretch is never a change. Without a selected EXE, only the build most sessions name is searched. Labelling (pending), confirming by held-out support (`held_out`), rejecting and splitting groups are library functions only; the CLI does not expose them yet. The reference detector above is unchanged.
+
+### Optional companions
+
+A recording may carry opt-in companions in its record directory, keyed by the trace's file stem as session ID: `visual.jsonl` (game-window frames with capture time, write time, reason kept and a file relative to the directory, plus gap records for focus loss, budget or a full queue), `paths.jsonl` (interned thread-scoped sampled paths with `null` for unresolved frames, counts per window and drop counters) and `state.jsonl` (field observations from permitted tools with previous and current values as observed). `analyze` reports counts only. References that are absolute, contain `..` or pass through a link are refused, as is any frame not marked as the game window. A missing or damaged companion is reported and skipped. Unresolved frames are never bridged into a call, and state changes stay separate from frames, which are observations about presentation. The capture side (Windows recorder) is not built yet; `sledgehammer_trace::companion` holds the formats, readers, the bounded queue that drops optional media first and `copy_into` for the completed run.
 
 Both `index` and `run` use a single writer lock per project. If interrupted, check the PID in `.writer.lock` and confirm that no writer still owns the project before manually removing a stale lock. Then pass `--resume` to `run` to reuse verified module objects. A hard stop has no dedicated exit code yet. The library's `run_until` supports cooperative cancellation. Allow space for new revisions and objects, as the tool has no free-space preflight or persistent per-job queue yet.
 

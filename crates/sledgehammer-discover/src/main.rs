@@ -21,9 +21,23 @@ Counts only (safe to share):
   run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
         [--recordings <path>] [--local-model <path>]
-                                        verify disk inputs and save private reports
-                                        (recordings and model deferred, exit 2;
-                                        Ctrl-C keeps checkpoints, exit 3)
+                                        verify disk inputs and save private reports,
+                                        then import --recordings (model deferred,
+                                        exit 2; Ctrl-C keeps checkpoints, exit 3)
+  analyze [--project <project>] --recordings <path> [--exe <game.exe>] [--json]
+                                        import existing traces and harvests without
+                                        a game: check each against the build, store
+                                        sessions privately in the project, and count
+                                        what each source adds (no project: list only)
+  review [--project <project> | --exe <game.exe>] --recordings <path>
+        (--trace <N|digest> [--at-ms T] [--span-ms S] | --labels <labels.json>
+        | --groups)
+                                        moments where distinct activity changes in
+                                        one session (no keys needed); with --at-ms,
+                                        that moment beside its neighbors; with
+                                        --labels, brief actions scored by occurrence;
+                                        with --groups, repeated moments grouped
+                                        across all sessions of the build
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
@@ -173,6 +187,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "run" | "index" | "search" | "explain" | "match-keys"
     ) {
         return run_offline(command, rest);
+    }
+    if command == "analyze" {
+        return analyze(rest);
+    }
+    if command == "review" {
+        return review(rest);
     }
     if matches!(
         command.as_str(),
@@ -594,6 +614,210 @@ fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
 }
 
+fn print_recordings(s: &sledgehammer_discover::recordings::Summary) {
+    let join = |m: &std::collections::BTreeMap<String, usize>| {
+        if m.is_empty() {
+            "none".to_owned()
+        } else {
+            m.iter()
+                .map(|(k, v)| format!("{v} {k}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    println!(
+        "recordings: sessions {}; harvests {}; skipped {}",
+        join(&s.sessions),
+        join(&s.harvests),
+        join(&s.skipped)
+    );
+    let c = &s.comparison;
+    if let (Some(disk), Some(combined)) = (c.disk_functions, &c.combined) {
+        println!(
+            "functions: {disk} on disk, {} in harvests ({} not on disk), {} on disk never sampled",
+            combined.functions,
+            combined.unique_vs_disk,
+            c.catalog_only.unwrap_or(0)
+        );
+    }
+    for session in &c.sessions {
+        println!(
+            "session {}: {} sampled ({}), {} on disk, {} in harvests, {} stack only",
+            &session.trace_sha256[..12],
+            session.sampled,
+            session.count,
+            session.on_disk,
+            session.in_harvest,
+            session.stack_only
+        );
+    }
+}
+
+fn analyze(args: &[String]) -> Result<ExitCode, String> {
+    let mut project = None;
+    let mut recordings = None;
+    let mut exe = None;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .map(|v| Path::new(v.as_str()))
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "--project" if project.is_none() => project = Some(value()?),
+            "--recordings" if recordings.is_none() => recordings = Some(value()?),
+            "--exe" if exe.is_none() => exe = Some(value()?),
+            "--json" => json = true,
+            _ => return Err(format!("unexpected argument for analyze: {arg}")),
+        }
+    }
+    let dir = recordings.ok_or("analyze needs --recordings <path>")?;
+    let exe_sha = match exe {
+        Some(path) => Some(file_sha256(
+            &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )),
+        None => None,
+    };
+    let (found, summary) =
+        sledgehammer_discover::recordings::analyze(project, dir, exe_sha.as_deref())?;
+    if json {
+        print(&serde_json::json!({
+            "summary": summary,
+            "sessions": found.sessions,
+            "harvests": found.harvests,
+            "skipped": found.skipped,
+        }))?;
+    } else {
+        print_recordings(&summary);
+        for s in &found.sessions {
+            println!(
+                "  {} {:?} {} ms{}",
+                s.locator,
+                s.identity,
+                s.coverage.duration_ms,
+                if s.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", s.warnings.join("; "))
+                }
+            );
+        }
+        for s in &found.skipped {
+            println!("  skipped {}: {}", s.locator, s.detail);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn review(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::recordings::{analyze, review_moment, select};
+
+    let mut project = None;
+    let mut recordings = None;
+    let mut exe = None;
+    let mut trace = None;
+    let mut labels = None;
+    let mut groups = false;
+    let mut at = None;
+    let mut span = 3000u64;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .map(String::as_str)
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "--project" => project = Some(Path::new(value()?)),
+            "--recordings" => recordings = Some(Path::new(value()?)),
+            "--exe" => exe = Some(Path::new(value()?)),
+            "--trace" => trace = Some(value()?.to_owned()),
+            "--labels" => labels = Some(Path::new(value()?)),
+            "--groups" => groups = true,
+            "--at-ms" => {
+                at = Some(
+                    value()?
+                        .parse::<u64>()
+                        .map_err(|_| "--at-ms needs a number")?,
+                )
+            }
+            "--span-ms" => span = value()?.parse().map_err(|_| "--span-ms needs a number")?,
+            "--json" => json = true,
+            _ => return Err(format!("unexpected argument for review: {arg}")),
+        }
+    }
+    let dir = recordings.ok_or("review needs --recordings <path>")?;
+    let exe_sha = match exe {
+        Some(path) => Some(file_sha256(
+            &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )),
+        None => None,
+    };
+    // Reviewing reads only: an explicit project is opened, never written.
+    let (found, disk) = match project {
+        Some(p) => {
+            let active = sledgehammer_discover::project::Project::open(p)?;
+            let disk = active.main_functions(p)?;
+            let found = sledgehammer_discover::recordings::import(dir, Some(&active.main_sha256));
+            (found, Some(disk))
+        }
+        None => (analyze(None, dir, exe_sha.as_deref())?.0, None),
+    };
+    if groups {
+        print(&sledgehammer_discover::recordings::group_moments(&found))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(path) = labels {
+        use sledgehammer_trace::occurrence::{score, Label, Params};
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let labels: Vec<Label> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("--labels: {e}"))?;
+        let picked = sledgehammer_discover::recordings::sessions_of(
+            &found,
+            labels.iter().map(|l| l.trace.as_str()),
+        )?;
+        let sessions: Vec<(&str, &sledgehammer_trace::Trace)> = picked
+            .iter()
+            .map(|(s, t)| (s.trace_sha256.as_str(), *t))
+            .collect();
+        print(&score(&sessions, &labels, &Params::default()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let selector = trace.ok_or("review needs --trace <N|digest> or --labels <labels.json>")?;
+    let (session, t) = select(&found, &selector)?;
+    let value = match at {
+        Some(at) => serde_json::to_value(review_moment(
+            &found,
+            session,
+            t,
+            at,
+            span,
+            disk.as_ref(),
+            20,
+        ))
+        .map_err(|e| e.to_string())?,
+        None => serde_json::json!({
+            "trace_sha256": session.trace_sha256,
+            "locator": session.locator,
+            "events": sledgehammer_trace::detect(t, None, &sledgehammer_trace::Params::default()),
+        }),
+    };
+    if json {
+        print(&value)?;
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Bounded evidence packets. A typed refusal is printed as JSON with exit 1.
 fn run_evidence(command: &str, args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::evidence::{self, Direction, Page};
@@ -821,6 +1045,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut query = None;
     let mut rows = None;
     let mut keys = None;
+    let mut recordings = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -834,8 +1059,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
         };
         match (command, arg) {
             (_, "--json") | ("run", "--resume") => {}
-            ("run", "--recordings" | "--local-model") => {
-                // Deferred capabilities only. Do not open either path.
+            ("run", "--recordings") => recordings = Some(Path::new(value()?)),
+            ("run", "--local-model") => {
+                // Deferred capability only. Do not open the path.
                 value()?;
             }
             ("match-keys", "--rows") => rows = Some(Path::new(value()?)),
@@ -904,15 +1130,38 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 out,
                 &options,
                 seen.contains("--resume"),
-                seen.contains("--recordings"),
+                false,
                 seen.contains("--local-model"),
                 stopped,
             ) {
                 Ok(result) => result,
                 Err(e) => return interrupted(e),
             };
+            // Recordings are imported after the disk revision is active, so a bad
+            // recording can never block or alter the disk result.
+            let imported = recordings.map(|dir| {
+                sledgehammer_discover::recordings::analyze(Some(out), dir, None)
+                    .map(|(_, summary)| summary)
+            });
+            let partial = result.partial || matches!(imported, Some(Err(_)));
             if json {
-                print(&result)?;
+                let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+                if let Some(fields) = value.as_object_mut() {
+                    fields.insert("partial".into(), partial.into());
+                    match &imported {
+                        Some(Ok(summary)) => {
+                            fields.insert(
+                                "recordings".into(),
+                                serde_json::to_value(summary).map_err(|e| e.to_string())?,
+                            );
+                        }
+                        Some(Err(e)) => {
+                            fields.insert("recordings_error".into(), e.as_str().into());
+                        }
+                        None => {}
+                    }
+                }
+                print(&value)?;
             } else {
                 let summary = &result.index;
                 let status = if result.partial {
@@ -929,8 +1178,13 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 for capability in &result.deferred {
                     println!("deferred {capability}");
                 }
+                match &imported {
+                    Some(Ok(summary)) => print_recordings(summary),
+                    Some(Err(e)) => println!("recordings failed: {e}"),
+                    None => {}
+                }
             }
-            return Ok(ExitCode::from(if result.partial { 2 } else { 0 }));
+            return Ok(ExitCode::from(if partial { 2 } else { 0 }));
         }
         let summary = match index_until(root, out, &options, stopped) {
             Ok(summary) => summary,
