@@ -89,6 +89,10 @@ pub struct IndexSummary {
     pub observations: usize,
     /// Jobs a previous writer left running, returned to pending this run.
     pub requeued: usize,
+    /// Why the optional trace stage was skipped, if it was. Not stored in
+    /// the revision.
+    #[serde(skip)]
+    pub trace_skipped: Option<String>,
 }
 
 impl IndexSummary {
@@ -471,8 +475,10 @@ struct Evidence<'a> {
     disk_run: bool,
     /// The view the report queries: supplied, or supplied plus derived.
     facts: Option<&'a Observations>,
-    /// Stored derived document and its report counts.
-    trace: Option<(&'a [u8], &'a serde_json::Value)>,
+    /// Stored derived document, when the trace stage succeeded.
+    trace: Option<&'a [u8]>,
+    /// Trace counts, or why the trace stage was skipped, for the report.
+    trace_report: Option<&'a serde_json::Value>,
 }
 
 fn publish(
@@ -487,6 +493,7 @@ fn publish(
         disk_run,
         facts,
         trace,
+        trace_report,
     } = evidence;
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
@@ -497,7 +504,7 @@ fn publish(
         bytes.push(b'\n');
     }
     let observation_digest = observations.map(file_sha256);
-    let trace_digest = trace.map(|(t, _)| file_sha256(t));
+    let trace_digest = trace.map(file_sha256);
     let revision = revision(
         &main_sha256,
         &bytes,
@@ -510,7 +517,7 @@ fn publish(
     if let Some(data) = observations {
         atomic(&dir.join("observations.json"), data)?;
     }
-    if let Some((data, _)) = trace {
+    if let Some(data) = trace {
         atomic(&dir.join("trace.json"), data)?;
     }
     // A revision describes facts, independent of which workers or cache produced them.
@@ -525,14 +532,7 @@ fn publish(
         &serde_json::to_vec(&counts).map_err(io_error)?,
     )?;
     if disk_run {
-        run::report(
-            &dir,
-            &revision,
-            &main_sha256,
-            summary,
-            facts,
-            trace.map(|(_, c)| c),
-        )?;
+        run::report(&dir, &revision, &main_sha256, summary, facts, trace_report)?;
     }
     let manifest = Manifest {
         schema: SCHEMA,
@@ -832,7 +832,12 @@ fn execute(
         .map_err(io_error)?;
     // `run` derives native links from the main module and queries the
     // combined view. The supplied exchange is stored unchanged beside them.
+    // An optional stage: a failure is recorded and the completed disk pass is
+    // still published, without derived links.
     let mut trace = None;
+    let mut trace_skipped = None;
+    // Recorded after the observations job, which resets its descendants.
+    let mut trace_job = None;
     if let (Some(_), Some(set), Some(bytes)) = (resume, &observations, &canonical) {
         let main = &sources[main.ok_or("missing main executable")?];
         let key = batch
@@ -850,21 +855,30 @@ fn execute(
             return Err("source digest changed during run".into());
         }
         let digest = file_sha256(bytes);
-        let (document, counts) = derived::build(&module, &exe, &main.locator, set, &digest)?;
-        let combined =
-            derived::combine(bytes, &document, &main_sha256, &verified_sources(&sources))?;
-        let job = ledger::id("trace", &file_sha256(&document));
-        jobs.declare(
-            &job,
-            crate::trace::VERSION,
-            BTreeSet::from([
-                ledger::id("decode", &main_sha256),
-                ledger::id("observations", &digest),
-            ]),
+        let upstream = BTreeSet::from([
+            ledger::id("decode", &main_sha256),
+            ledger::id("observations", &digest),
+        ]);
+        let attempt = derived::build(&module, &exe, &main.locator, set, &digest).and_then(
+            |(document, counts)| {
+                let combined =
+                    derived::combine(bytes, &document, &main_sha256, &verified_sources(&sources))?;
+                Ok((document, combined, counts))
+            },
         );
-        jobs.set(&job, State::Done);
-        let counts = serde_json::to_value(counts).map_err(io_error)?;
-        trace = Some((document, combined, counts));
+        match attempt {
+            Ok((document, combined, counts)) => {
+                let job = ledger::id("trace", &file_sha256(&document));
+                trace_job = Some((job, upstream, State::Done));
+                let counts = serde_json::to_value(counts).map_err(io_error)?;
+                trace = Some((document, combined, counts));
+            }
+            Err(reason) => {
+                trace_job = Some((ledger::id("trace", &digest), upstream, State::Failed));
+                trace_skipped = Some(serde_json::json!({ "skipped": reason }));
+                summary.trace_skipped = Some(reason);
+            }
+        }
     }
     if cancelled() {
         return Err("index cancelled".into());
@@ -903,6 +917,10 @@ fn execute(
         jobs.set(&job, State::Done);
         upstream.insert(job);
     }
+    if let Some((job, upstream, state)) = trace_job {
+        jobs.declare(&job, crate::trace::VERSION, upstream);
+        jobs.set(&job, state);
+    }
     let facts = trace.as_ref().map(|t| &t.1).or(observations.as_ref());
     let revision = publish(
         &out,
@@ -913,7 +931,8 @@ fn execute(
             observations: canonical.as_deref(),
             disk_run: resume.is_some(),
             facts,
-            trace: trace.as_ref().map(|t| (&t.0[..], &t.2)),
+            trace: trace.as_ref().map(|t| &t.0[..]),
+            trace_report: trace.as_ref().map(|t| &t.2).or(trace_skipped.as_ref()),
         },
     )?;
     let job = ledger::id("revision", &revision);

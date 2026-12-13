@@ -19,7 +19,8 @@ use sledgehammer_discover::{
     naming::file_sha256,
     observations::{Inventory, Observations, VerifiedSource},
     trace::{
-        self, Binding, Claim, Decision, Derived, Inference, Reason, Signature, Unresolved, Write,
+        self, Binding, Claim, Decision, Derived, Inference, Reason, Route, Signature, Unresolved,
+        Write,
     },
 };
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
@@ -38,6 +39,15 @@ const CHOSEN: u32 = 3;
 const SELECTOR: &str = "0xA55A0003";
 const FIELD: &str = "quest_instance+0x28:u16";
 const VIEW: &str = "journal_view+0x28:u16";
+
+/// The owner `run` names for the chosen handler's object.
+fn run_owner() -> String {
+    format!("quest_vm.h{:X}.arg0", quest_handler(CHOSEN))
+}
+
+fn run_field() -> String {
+    format!("{}+0x28:u16", run_owner())
+}
 
 /// The same eight selector values in both registries.
 fn shared(i: u32) -> u32 {
@@ -87,6 +97,12 @@ fn setup(start: u32, registrar: u32, handler: fn(u32) -> u32, key: fn(u32) -> u3
 /// Every UI handler copies a field from its first argument into an output
 /// view in its second, which must never count as a state write.
 fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
+    module_with(ui_key, false)
+}
+
+/// `write_only` makes every quest handler but the chosen one store through
+/// its second argument and never read: an output buffer, not state.
+fn module_with(ui_key: fn(u32) -> u32, write_only: bool) -> Vec<u8> {
     let mut text = Blob::code(TEXT, 0x1000);
     let quest = setup(QUEST_SETUP, QUEST_REGISTRAR, quest_handler, shared);
     let ui = setup(UI_SETUP, UI_REGISTRAR, ui_handler, ui_key);
@@ -102,6 +118,9 @@ fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
             relative(&mut call, at, &[0xE8], HELPER); // call helper
             call.push(0xC3);
             call
+        } else if write_only {
+            // mov [rdx+0x28],ax; ret
+            vec![0x66, 0x89, 0x42, 0x28, 0xC3]
         } else {
             // mov eax,[rcx+0x40+4*i]; ret
             vec![0x8B, 0x41, 0x40 + 4 * i as u8, 0xC3]
@@ -159,10 +178,13 @@ impl Fixture {
     }
 
     fn with(ui_key: fn(u32) -> u32, catalog: bool) -> Self {
+        Self::from_module(module(ui_key), catalog)
+    }
+
+    fn from_module(exe: Vec<u8>, catalog: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("install");
         fs::create_dir(&root).unwrap();
-        let exe = module(ui_key);
         let mut pack = CONTENT.to_vec();
         if catalog {
             pack.extend_from_slice(CATALOG);
@@ -719,10 +741,7 @@ fn registry_binding_is_inferred_only_when_one_registrar_fits() {
     assert_eq!(f.candidates()["choice.7"], "supported_path");
     // `run` adds its own placeholder name for the same store. A supplied
     // owner name sits beside it and never replaces it.
-    assert_eq!(
-        f.explain("choice.7")["fields"],
-        json!([FIELD, "quest_vm.arg0+0x28:u16"])
-    );
+    assert_eq!(f.explain("choice.7")["fields"], json!([FIELD, run_field()]));
     assert_eq!(inferred(&f), result);
 
     // Both registries carry all eight values: no registrar is preferred.
@@ -814,6 +833,24 @@ fn object_role_is_inferred_from_registry_wide_use() {
 }
 
 #[test]
+fn a_write_only_position_stays_a_candidate() {
+    let f = Fixture::from_module(module_with(distinct, true), true);
+    f.run(&f.content(), false);
+    let module = f.indexed();
+    let roles = trace::infer_roles(&module, &f.exe, Rva(QUEST_REGISTRAR)).unwrap();
+    assert_eq!(roles.positions[1].dereferenced, 7);
+    assert_eq!(roles.positions[1].written, 7);
+    assert_eq!(roles.positions[1].read, 0);
+    assert_eq!(roles.decision, Decision::Unknown);
+    assert_eq!((roles.object, roles.write_only), (None, Some(1)));
+    assert!(roles.signatures("quest_vm.arg").is_empty());
+    // The run binds no role, so the choice does not reach a state write.
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert_eq!(candidates["trace"]["roles_bound"], 0);
+    assert_ne!(f.candidates()["choice.7"], "supported_path");
+}
+
+#[test]
 fn run_derives_the_path_from_content_facts_alone() {
     // Content facts only. `run` infers the registry and the object argument.
     let f = Fixture::with(distinct, true);
@@ -831,7 +868,8 @@ fn run_derives_the_path_from_content_facts_alone() {
             "routes": 8, "writes": 1, "unresolved": 0
         })
     );
-    let owner_field = "quest_vm.arg0+0x28:u16";
+    let owner_field = run_field();
+    let owner_field = owner_field.as_str();
     let forward = f.explain("choice.7");
     assert_eq!(forward["fields"], json!([owner_field]));
     assert_eq!(forward["exportable"], false);
@@ -918,7 +956,7 @@ fn evidence_packets_are_bounded_paged_and_revision_bound() {
         first["data"]["handlers"],
         json!([format!("{sha}+0x{:X}", quest_handler(CHOSEN))])
     );
-    assert_eq!(first["data"]["fields"], json!(["quest_vm.arg0+0x28:u16"]));
+    assert_eq!(first["data"]["fields"], json!([run_field()]));
     assert_eq!(first["total"], 5);
     assert_eq!(first["items"].as_array().unwrap().len(), 2);
     // Walk every page: no overlap, no gap, same order as one large page.
@@ -967,9 +1005,9 @@ fn evidence_packets_are_bounded_paged_and_revision_bound() {
     );
 
     // The inferred owner lists its one field and the helper that writes it.
-    let owner = tool(&["inspect-struct", "--owner", "quest_vm.arg0"], 0);
+    let owner = tool(&["inspect-struct", "--owner", &run_owner()], 0);
     assert_eq!(owner["data"]["owner_basis"], "inferred_registry_argument");
-    assert_eq!(owner["items"][0]["field"], "quest_vm.arg0+0x28:u16");
+    assert_eq!(owner["items"][0]["field"], run_field());
     assert_eq!(
         owner["items"][0]["writers"],
         json!([format!("{sha}+0x{HELPER:X}")])
@@ -1029,4 +1067,83 @@ fn evidence_packets_are_bounded_paged_and_revision_bound() {
     );
     assert_eq!(slice(REUSE, "uses")["total"], 2);
     assert_eq!(slice(REUSE + 1, "definitions")["status"], "unknown");
+}
+
+#[test]
+fn a_trace_failure_keeps_the_disk_pass() {
+    let f = Fixture::with(distinct, true);
+    // A registry name near the field limit fits in the supplied exchange,
+    // but the derived owner built from it does not, so combining fails. The
+    // run still publishes the disk pass, without trace.json.
+    let long = "q".repeat(4080);
+    let text = f
+        .content()
+        .to_string()
+        .replace("quest_vm.u32", &format!("{long}.u32"));
+    fs::write(f.tmp.path().join("exchange.json"), text).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .current_dir(f.tmp.path())
+        .args([
+            "run",
+            "install",
+            "--out",
+            "project",
+            "--observations",
+            "exchange.json",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    // Exit 2: published, but partial.
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["partial"], true, "{summary}");
+    assert!(summary["trace_skipped"].is_string(), "{summary}");
+    assert!(!f.revision().join("trace.json").exists());
+    let candidates = read_json(&f.revision().join("candidates.json"));
+    assert!(candidates["trace"]["skipped"].is_string());
+    assert_eq!(f.candidates()["choice.7"], "missing_route");
+    let ledger = read_json(&f.project().join("ledger.json"));
+    assert!(ledger.to_string().contains("failed"), "{ledger}");
+}
+
+#[test]
+fn a_shared_helper_writes_for_each_caller_separately() {
+    let f = Fixture::new();
+    f.run(&f.content(), false);
+    let mut d = derive(&f, &[quest()], &signatures());
+    let w = d.writes.iter().find(|w| w.via.is_some()).unwrap().clone();
+    let route = d
+        .routes
+        .iter()
+        .find(|r| r.handler == w.handler)
+        .unwrap()
+        .clone();
+    // A second handler calls the same helper on another object.
+    let other = Rva(quest_handler(0));
+    d.routes.push(Route {
+        handler: other,
+        site: Rva(route.site.0 + 0x40),
+        selector: route.selector + 1,
+        ..route
+    });
+    d.writes.push(Write {
+        handler: other,
+        field: "other_object+0x28:u16".into(),
+        ..w.clone()
+    });
+    let (_, records) = d.exchange("game.exe");
+    let address = |rva: Rva| format!("{}+0x{:X}", f.build, rva.0);
+    let writer = |field: &str| -> Vec<String> {
+        records
+            .iter()
+            .filter(|r| r.predicate == "writes" && r.object == field)
+            .map(|r| r.subject.clone())
+            .collect()
+    };
+    assert_eq!(writer(&w.field), vec![address(w.handler)]);
+    assert_eq!(writer("other_object+0x28:u16"), vec![address(other)]);
+    assert!(!records
+        .iter()
+        .any(|r| r.predicate == "writes" && r.subject == address(w.function)));
 }
