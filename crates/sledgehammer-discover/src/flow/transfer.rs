@@ -27,7 +27,7 @@ fn displacement(i: &Instruction) -> Option<i64> {
     Some(i.memory_displacement64() as i64)
 }
 
-fn address(state: &State, i: &Instruction) -> Option<Value> {
+pub(super) fn address(state: &State, i: &Instruction) -> Option<Value> {
     let base = state.regs.get(&i.memory_base())?;
     if !matches!(base, Value::Pointer { .. }) {
         return None;

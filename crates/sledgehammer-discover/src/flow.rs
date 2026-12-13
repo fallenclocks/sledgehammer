@@ -60,6 +60,8 @@ pub enum Kind {
     Write,
     /// Read and modify memory in one instruction.
     ReadWrite,
+    /// Address computation only, with zero bytes accessed.
+    Address,
 }
 
 /// Caller-scoped field hypothesis. No type is inferred from the width.
@@ -218,6 +220,7 @@ fn walk(
     args: Arguments,
     limits: &mut Limits,
     issues: &mut BTreeSet<Issue>,
+    include_addresses: bool,
 ) -> Observations {
     let entry = State {
         regs: ARGS
@@ -282,6 +285,17 @@ fn walk(
                     ));
                 }
             }
+            if include_addresses
+                && i.mnemonic() == iced_x86::Mnemonic::Lea
+                && i.memory_base() != Register::RSP
+            {
+                result.accesses.push(Access {
+                    site: i.ip() as u32,
+                    kind: Kind::Address,
+                    width: 0,
+                    base: transfer::address(&state, i),
+                });
+            }
             if let Some(access) = transfer::step(&mut state, i, &mut info) {
                 result.accesses.push(access);
             }
@@ -307,7 +321,17 @@ pub fn analyze_with_helpers(
     graph: &Graph,
     args: [Option<u32>; 4],
     helpers: &BTreeMap<u32, Graph>,
+    limits: Limits,
+) -> Report {
+    analyze_inner(graph, args, helpers, limits, false)
+}
+
+pub(crate) fn analyze_inner(
+    graph: &Graph,
+    args: [Option<u32>; 4],
+    helpers: &BTreeMap<u32, Graph>,
     mut limits: Limits,
+    include_addresses: bool,
 ) -> Report {
     limits.instructions = limits.instructions.min(65536);
     let args = args.map(|arg| {
@@ -319,7 +343,13 @@ pub fn analyze_with_helpers(
         })
     });
     let mut analysis = Analysis::default();
-    let root = walk(graph, args, &mut limits, &mut analysis.issues);
+    let root = walk(
+        graph,
+        args,
+        &mut limits,
+        &mut analysis.issues,
+        include_addresses,
+    );
     for access in &root.accesses {
         analysis.record(None, access);
     }
@@ -351,9 +381,15 @@ pub fn analyze_with_helpers(
             analysis.issues.insert(Issue::ContextLimit);
             break;
         }
-        let facts = cache
-            .entry(context.clone())
-            .or_insert_with(|| walk(helper, context.1, &mut limits, &mut analysis.issues));
+        let facts = cache.entry(context.clone()).or_insert_with(|| {
+            walk(
+                helper,
+                context.1,
+                &mut limits,
+                &mut analysis.issues,
+                include_addresses,
+            )
+        });
         if facts
             .calls
             .iter()
