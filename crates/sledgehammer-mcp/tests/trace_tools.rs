@@ -59,7 +59,7 @@ fn around_a_key_press_names_the_function() {
     let tools = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
 
     let eps = call(&mut s, "trace_episodes", json!({}));
     assert!(eps["total"].as_u64().unwrap() >= 1, "{eps}");
@@ -201,4 +201,48 @@ fn leaf_counts_find_what_stack_counts_miss() {
         f8.as_str(),
         "{leads}"
     );
+}
+
+#[test]
+fn trace_events_finds_an_unmarked_change_and_reviews_it() {
+    let fx = call_graph_game();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let mut w = TraceWriter::new(Vec::new(), 100, &sha(&fx.file)).unwrap();
+    // 30 s: fx.f[8] and many others run for 15 s, then only fx.f[0].
+    for i in 0..300u64 {
+        let mut hits: Vec<(u32, u32)> = if i < 150 {
+            (0..40u32)
+                .map(|j| (0x9000 + j, 1))
+                .chain([(fx.f[8], 1)])
+                .collect()
+        } else {
+            vec![(fx.f[0], 1)]
+        };
+        let mut leaf = hits.clone();
+        w.window_with_leaf(i * 100, 10, &mut hits, &mut leaf)
+            .unwrap();
+    }
+    s.add_trace("free-roam", Trace::read(&w.finish().unwrap()).unwrap())
+        .unwrap();
+    let d = call(&mut s, "trace_events", json!({}));
+    assert_eq!(d["count"], "leaf", "{d}");
+    assert_eq!(d["stack_fallback"], false);
+    let m = &d["moments"][0];
+    assert_eq!(m["direction"], "drop", "{d}");
+    assert_eq!(m["uncertainty_ms"], 2000);
+    let t = m["t_ms"].as_u64().unwrap();
+    assert!((13_000..=15_000).contains(&t), "{t}");
+
+    let r = call(
+        &mut s,
+        "trace_events",
+        json!({ "at_ms": 15_000, "span_ms": 2000 }),
+    );
+    let rising = r["rising"].as_array().unwrap();
+    assert_eq!(rising.len(), 0, "{r}");
+    assert!(r["falling"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rva"] == format!("{:#x}", fx.f[8])));
 }

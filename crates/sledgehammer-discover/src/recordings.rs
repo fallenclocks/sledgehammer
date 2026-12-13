@@ -877,3 +877,148 @@ pub fn analyze(
     write(out, &found, &summary)?;
     Ok((found, summary))
 }
+
+/// Picks a session by position among the usable ones (verified, or unchecked when no
+/// EXE was selected) or by a prefix of its trace digest. A digest stays valid when
+/// more files are added; a position may not.
+///
+/// # Errors
+/// No session matches, or a digest prefix matches more than one.
+pub fn select<'a>(import: &'a Import, selector: &str) -> Result<(&'a Session, &'a Trace), String> {
+    let usable: Vec<_> = import
+        .sessions
+        .iter()
+        .zip(&import.traces)
+        .filter(|(s, _)| matches!(s.identity, Identity::Verified | Identity::Unchecked))
+        .collect();
+    if let Ok(i) = selector.parse::<usize>() {
+        if selector.len() < 8 {
+            return usable
+                .get(i)
+                .copied()
+                .ok_or_else(|| format!("no session {i}: {} usable session(s)", usable.len()));
+        }
+    }
+    let needle = selector.to_ascii_lowercase();
+    let hits: Vec<_> = usable
+        .iter()
+        .filter(|(s, _)| s.trace_sha256.starts_with(&needle))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(**one),
+        [] => Err(format!("no usable session with digest {selector}")),
+        _ => Err(format!(
+            "digest prefix {selector} matches {} sessions",
+            hits.len()
+        )),
+    }
+}
+
+/// One function in a review, with what the catalogs say about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reviewed {
+    /// Function start.
+    pub rva: u32,
+    /// Share of windows seen before, during and after the selection.
+    pub rates: [f32; 3],
+    /// Registry names that point at it in the combined harvest.
+    pub names: Vec<String>,
+    /// Static callers and callees in the combined harvest (not observed calls).
+    pub static_callers: Vec<u32>,
+    /// See `static_callers`.
+    pub static_callees: Vec<u32>,
+    /// In the disk index.
+    pub on_disk: bool,
+}
+
+/// A review of one moment of one session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MomentReview {
+    /// The session's stable identity.
+    pub trace_sha256: String,
+    /// Where the file was found.
+    pub locator: String,
+    /// The raw comparison.
+    pub review: sledgehammer_trace::Review,
+    /// The rising functions with catalog context.
+    pub rising: Vec<Reviewed>,
+    /// The falling functions with catalog context.
+    pub falling: Vec<Reviewed>,
+    /// What this review cannot tell, and what would.
+    pub open_questions: Vec<String>,
+}
+
+/// Reviews `[at_ms, at_ms + span_ms)` of a session beside its neighbors, adding names
+/// and static neighbors from the combined harvest and disk membership.
+#[must_use]
+pub fn review_moment(
+    import: &Import,
+    session: &Session,
+    trace: &Trace,
+    at_ms: u64,
+    span_ms: u64,
+    disk: Option<&BTreeSet<u32>>,
+    limit: usize,
+) -> MomentReview {
+    use crate::catalog::EntryName;
+    use sledgehammer_scan::Rva;
+
+    let r = sledgehammer_trace::review(trace, at_ms, span_ms, None, limit);
+    let graph = import.combined.as_ref().map(Harvest::call_graph);
+    let mut names: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    if let Some(h) = &import.combined {
+        for reg in &h.catalog.registries {
+            for e in &reg.entries {
+                let n = match &e.name {
+                    EntryName::Text(t) => t.clone(),
+                    EntryName::Hash(v) => format!("hash:{v:#x}"),
+                };
+                let list = names.entry(e.target.0).or_default();
+                if !list.contains(&n) {
+                    list.push(n);
+                }
+            }
+        }
+    }
+    let annotate = |list: &[sledgehammer_trace::transitions::Presence]| {
+        list.iter()
+            .map(|p| Reviewed {
+                rva: p.rva,
+                rates: p.rates,
+                names: names.get(&p.rva).cloned().unwrap_or_default(),
+                static_callers: graph
+                    .as_ref()
+                    .map(|g| g.callers(Rva(p.rva)).into_iter().map(|r| r.0).collect())
+                    .unwrap_or_default(),
+                static_callees: graph
+                    .as_ref()
+                    .map(|g| g.callees(Rva(p.rva)).into_iter().map(|r| r.0).collect())
+                    .unwrap_or_default(),
+                on_disk: disk.is_some_and(|d| d.contains(&p.rva)),
+            })
+            .collect::<Vec<_>>()
+    };
+    let rising = annotate(&r.rising);
+    let falling = annotate(&r.falling);
+    let mut open = Vec::new();
+    if r.stack_fallback {
+        open.push("stack counts only: callers on every stack can hide the change".into());
+    }
+    if import.combined.is_none() {
+        open.push("no harvest: names and static neighbors unavailable".into());
+    }
+    if r.inputs == 0 && r.events.is_empty() {
+        open.push(
+            "no input or marker nearby: a matched session with a marker at this moment would tell a player action from a background change".into(),
+        );
+    }
+    open.push("co-occurrence only: no ordered calls, roles stay unconfirmed".into());
+    MomentReview {
+        trace_sha256: session.trace_sha256.clone(),
+        locator: session.locator.clone(),
+        review: r,
+        rising,
+        falling,
+        open_questions: open,
+    }
+}

@@ -14,9 +14,11 @@
 
 pub mod format;
 pub mod query;
+pub mod transitions;
 
 pub use format::{Event, Input, Screenshot, Trace, TraceError, TraceWriter, Window};
 pub use query::{
     around, around_by, contrast, contrast_by, episodes, has_leaf, timeline, Around, Contrast,
     Count, Episode, Trigger,
 };
+pub use transitions::{detect, review, Detection, Direction, Moment, Params, Review};

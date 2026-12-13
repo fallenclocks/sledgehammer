@@ -18,8 +18,8 @@
 //! pointer types.
 //!
 //! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
-//! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around` and
-//! `trace_timeline`: what ran
+//! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around`,
+//! `trace_events` (moments in unmarked play) and `trace_timeline`: what ran
 //! while the player did what. A name backed by a trace can be proposed as
 //! [`Evidence::LiveTraced`].
 //!
@@ -281,6 +281,7 @@ impl Session {
             "trace_around" => self.trace_around(&args),
             "trace_leads" => self.trace_leads(&args),
             "trace_timeline" => self.trace_timeline(&args),
+            "trace_events" => self.trace_events(&args),
             "live_status" => self.live_status(),
             "live_scan" => self.live_scan(&args),
             "live_candidates" => self.live_candidates(&args),
@@ -634,6 +635,51 @@ impl Session {
         Ok(json!({ "a": a, "b": b, "count": count_word(count), "functions": self.rates(&list) }))
     }
 
+    /// Moments where the amount of distinct code running changes, found without keys or
+    /// markers; with `at_ms`, the raw review of one moment beside its neighbors.
+    fn trace_events(&self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_trace::transitions::{detect, review, Params};
+
+        let (_, trace, _) = self.trace(args)?;
+        let count = count_arg(args, trace)?;
+        let (limit, _) = page(args);
+        if let Some(at) = args.get("at_ms").and_then(Value::as_u64) {
+            let span = args.get("span_ms").and_then(Value::as_u64).unwrap_or(3000);
+            let r = review(trace, at, span, Some(count), limit);
+            let list = |v: &[sledgehammer_trace::transitions::Presence]| {
+                v.iter()
+                    .map(|p| {
+                        let mut n = self.named(p.rva);
+                        n["before"] = json!(p.rates[0]);
+                        n["during"] = json!(p.rates[1]);
+                        n["after"] = json!(p.rates[2]);
+                        n
+                    })
+                    .collect::<Vec<_>>()
+            };
+            return Ok(json!({
+                "count": count_word(r.count),
+                "stack_fallback": r.stack_fallback,
+                "spans_ms": r.spans,
+                "windows": r.windows,
+                "distinct": r.distinct,
+                "rising": list(&r.rising),
+                "falling": list(&r.falling),
+                "inputs": r.inputs,
+                "events": r.events,
+            }));
+        }
+        let mut p = Params::default();
+        if let Some(m) = args.get("min_score").and_then(Value::as_f64) {
+            p.min_score = m;
+        }
+        if args.get("limit").is_some() {
+            p.limit = limit;
+        }
+        let d = detect(trace, Some(count), &p);
+        serde_json::to_value(&d).map_err(|e| e.to_string())
+    }
+
     /// Where to start in a trace: for each set of keys held long enough, the unnamed
     /// functions that run far more while it is held than during play with none of those
     /// keys; for each key tapped a few times, the unnamed functions that start after it.
@@ -925,6 +971,18 @@ fn tool_list(traces: bool) -> Value {
                     "before_ms": { "type": "integer", "minimum": 0 },
                     "after_ms": { "type": "integer", "minimum": 1 },
                     "count": count,
+                    "limit": limit
+                } }
+            },
+            {
+                "name": "trace_events",
+                "description": "Moments in unmarked play where the number of distinct functions running per second changes sharply (no key or marker needed): time, median counts before and after, direction, score, uncertainty (the change can lie up to 2 s earlier) and nearby inputs or markers. Unknown events stay unnamed. With at_ms, compares [at_ms, at_ms+span_ms) with the spans before and after and lists functions that rise or fall there.",
+                "inputSchema": { "type": "object", "properties": {
+                    "trace": trace,
+                    "count": count,
+                    "min_score": { "type": "number", "minimum": 0, "description": "Least |log2((after+1)/(before+1))| (default 1)" },
+                    "at_ms": { "type": "integer", "minimum": 0 },
+                    "span_ms": { "type": "integer", "minimum": 1, "description": "Review span (default 3000)" },
                     "limit": limit
                 } }
             },

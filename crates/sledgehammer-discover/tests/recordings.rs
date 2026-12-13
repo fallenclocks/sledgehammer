@@ -379,3 +379,65 @@ fn analyze_stores_once_and_run_imports_after_the_disk_pass() {
     assert!(listed["summary"]["revision"].is_null());
     let _ = analyze(None, &recs, None).unwrap();
 }
+
+#[test]
+fn review_finds_moments_by_stable_digest() {
+    let g = game();
+    let tmp = tempfile::tempdir().unwrap();
+    put(&tmp.path().join("game.exe"), &g.file);
+    let mut w = TraceWriter::new(Vec::new(), 100, &g.sha).unwrap();
+    let busy: Vec<u32> = g.f.clone();
+    for i in 0..300u64 {
+        let mut hits: Vec<(u32, u32)> = if i < 150 {
+            (0..40u32)
+                .map(|j| (0x9000 + j, 1))
+                .chain(busy.iter().map(|&f| (f, 1)))
+                .collect()
+        } else {
+            vec![(0x10, 1)]
+        };
+        let mut leaf = hits.clone();
+        w.window_with_leaf(i * 100, 10, &mut hits, &mut leaf)
+            .unwrap();
+    }
+    let bytes = w.finish().unwrap();
+    let digest = file_sha256(&bytes);
+    put(&tmp.path().join("rec/r/record/a.shtrace"), &bytes);
+    put(
+        &tmp.path().join("rec/r/record/harvest-a.json"),
+        &serde_json::to_vec(&g.harvest).unwrap(),
+    );
+    let cli = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+            .current_dir(tmp.path())
+            .arg("review")
+            .args(["--exe", "game.exe", "--recordings", "rec"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let by_index = cli(&["--trace", "0"]);
+    assert_eq!(by_index["trace_sha256"], digest.as_str());
+    let m = &by_index["events"]["moments"][0];
+    assert_eq!(m["direction"], "drop");
+    let r = cli(&[
+        "--trace",
+        &digest[..12],
+        "--at-ms",
+        "15000",
+        "--span-ms",
+        "2000",
+    ]);
+    let falling = r["falling"].as_array().unwrap();
+    assert!(!falling.is_empty());
+    let f8 = falling.iter().find(|f| f["rva"] == g.f[8]).unwrap();
+    assert!(f8["static_callers"].is_array());
+    assert!(r["open_questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_str().unwrap().contains("no input or marker")));
+}

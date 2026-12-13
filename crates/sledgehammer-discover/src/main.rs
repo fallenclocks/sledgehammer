@@ -29,6 +29,11 @@ Counts only (safe to share):
                                         a game: check each against the build, store
                                         sessions privately in the project, and count
                                         what each source adds (no project: list only)
+  review [--project <project> | --exe <game.exe>] --recordings <path>
+        --trace <N|digest> [--at-ms T] [--span-ms S] [--json]
+                                        moments where distinct activity changes in
+                                        one session (no keys needed); with --at-ms,
+                                        that moment beside its neighbors
   index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
@@ -169,6 +174,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "analyze" {
         return analyze(rest);
+    }
+    if command == "review" {
+        return review(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -672,6 +680,88 @@ fn analyze(args: &[String]) -> Result<ExitCode, String> {
         for s in &found.skipped {
             println!("  skipped {}: {}", s.locator, s.detail);
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn review(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::recordings::{analyze, review_moment, select};
+
+    let mut project = None;
+    let mut recordings = None;
+    let mut exe = None;
+    let mut trace = None;
+    let mut at = None;
+    let mut span = 3000u64;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .map(String::as_str)
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "--project" => project = Some(Path::new(value()?)),
+            "--recordings" => recordings = Some(Path::new(value()?)),
+            "--exe" => exe = Some(Path::new(value()?)),
+            "--trace" => trace = Some(value()?.to_owned()),
+            "--at-ms" => {
+                at = Some(
+                    value()?
+                        .parse::<u64>()
+                        .map_err(|_| "--at-ms needs a number")?,
+                )
+            }
+            "--span-ms" => span = value()?.parse().map_err(|_| "--span-ms needs a number")?,
+            "--json" => json = true,
+            _ => return Err(format!("unexpected argument for review: {arg}")),
+        }
+    }
+    let dir = recordings.ok_or("review needs --recordings <path>")?;
+    let selector = trace.ok_or("review needs --trace <N|digest>")?;
+    let exe_sha = match exe {
+        Some(path) => Some(file_sha256(
+            &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )),
+        None => None,
+    };
+    // Reviewing reads only: an explicit project is opened, never written.
+    let (found, disk) = match project {
+        Some(p) => {
+            let active = sledgehammer_discover::project::Project::open(p)?;
+            let disk = active.main_functions(p)?;
+            let found = sledgehammer_discover::recordings::import(dir, Some(&active.main_sha256));
+            (found, Some(disk))
+        }
+        None => (analyze(None, dir, exe_sha.as_deref())?.0, None),
+    };
+    let (session, t) = select(&found, &selector)?;
+    let value = match at {
+        Some(at) => serde_json::to_value(review_moment(
+            &found,
+            session,
+            t,
+            at,
+            span,
+            disk.as_ref(),
+            20,
+        ))
+        .map_err(|e| e.to_string())?,
+        None => serde_json::json!({
+            "trace_sha256": session.trace_sha256,
+            "locator": session.locator,
+            "events": sledgehammer_trace::detect(t, None, &sledgehammer_trace::Params::default()),
+        }),
+    };
+    if json {
+        print(&value)?;
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
