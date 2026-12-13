@@ -154,3 +154,34 @@ fn one_unknown_predecessor_blocks_agreement() {
     assert!(r.sites[0].field.is_none());
     assert_eq!(r.sites[0].alternatives.len(), 1);
 }
+
+#[test]
+fn tail_jumps_and_unsupplied_callees_are_incomplete_not_empty() {
+    // jmp helper (rel32 to 0x1100); helper: mov [rcx+8],eax; ret
+    let g = build(START, &[0xE9, 0xFB, 0x00, 0x00, 0x00]).unwrap();
+    let helper = build(0x1100, &[0x89, 0x41, 8, 0xc3]).unwrap();
+    // Without the helper the write is unknown, so the report says so.
+    let r = analyze(&g, ARGS, Limits::default());
+    assert!(r.sites.is_empty());
+    assert!(r.issues.contains(&Issue::Unfollowed), "{:?}", r.issues);
+    // With the helper, the tail target is followed like a call.
+    let helpers = BTreeMap::from([(0x1100, helper)]);
+    let r = analyze_with_helpers(&g, ARGS, &helpers, Limits::default());
+    assert!(r.issues.is_empty(), "{:?}", r.issues);
+    let site = &r.sites[0];
+    assert_eq!((site.via, site.kind), (Some(START), Kind::Write));
+    assert_eq!(
+        site.field.as_ref().map(|f| (f.owner, f.offset)),
+        Some((1, 8))
+    );
+
+    // call 0x1100; ret, with no helpers supplied.
+    let g = build(START, &[0xE8, 0xFB, 0x00, 0x00, 0x00, 0xC3]).unwrap();
+    let r = analyze(&g, ARGS, Limits::default());
+    assert!(r.issues.contains(&Issue::Unfollowed));
+    // A helper that itself calls out is beyond one hop.
+    let nested = build(0x1100, &[0xE8, 0xFB, 0x00, 0x00, 0x00, 0xC3]).unwrap();
+    let helpers = BTreeMap::from([(0x1100, nested)]);
+    let r = analyze_with_helpers(&g, ARGS, &helpers, Limits::default());
+    assert!(r.issues.contains(&Issue::Unfollowed));
+}
