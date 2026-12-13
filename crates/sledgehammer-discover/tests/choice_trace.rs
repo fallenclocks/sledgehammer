@@ -31,6 +31,7 @@ const UI_SETUP: u32 = TEXT + 0x200;
 const QUEST_REGISTRAR: u32 = TEXT + 0x800;
 const UI_REGISTRAR: u32 = TEXT + 0x810;
 const HELPER: u32 = TEXT + 0xA00;
+const REUSE: u32 = TEXT + 0xA40;
 /// Opaque selector values, shared by both registries on purpose.
 const KEY: u32 = 0xA55A_0000;
 const CHOSEN: u32 = 3;
@@ -118,6 +119,13 @@ fn module(ui_key: fn(u32) -> u32) -> Vec<u8> {
     let store = [0x66, 0x89, 0x51, 0x28, 0xC3];
     text.put((HELPER - TEXT) as usize, &store);
     ranges.push((HELPER, store.len()));
+    // One register reused for two owners, for dataflow slices:
+    // mov rax,rcx; mov edx,[rax+8]; mov rax,r8; mov [rax+4],edx; ret
+    let reuse = [
+        0x48, 0x89, 0xC8, 0x8B, 0x50, 0x08, 0x4C, 0x89, 0xC0, 0x89, 0x50, 0x04, 0xC3,
+    ];
+    text.put((REUSE - TEXT) as usize, &reuse);
+    ranges.push((REUSE, reuse.len()));
 
     let mut pdata = Blob::data(section_rva(1), 0x200);
     let unwind = pdata.put(0x1C0, &[1, 0, 0, 0]);
@@ -883,4 +891,142 @@ fn run_derives_the_path_from_content_facts_alone() {
     let candidates = read_json(&f.revision().join("candidates.json"));
     assert_eq!(candidates["trace"]["ambiguous"], 1);
     assert_eq!(candidates["trace"]["routes"], 0);
+}
+
+#[test]
+fn evidence_packets_are_bounded_paged_and_revision_bound() {
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    let sha = f.build.clone();
+    let tool = |args: &[&str], code: i32| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+            .current_dir(f.tmp.path())
+            .args(args)
+            .args(["--project", "project", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // The key reaches the exact handler and the write, with sources.
+    let first = tool(&["evidence", "--query", "choice.7", "--limit", "2"], 0);
+    assert_eq!(first["schema"], "sledgehammer.evidence/1");
+    assert_eq!(first["status"], "ok");
+    assert_eq!(first["data"]["outcome"], "supported_path");
+    assert_eq!(
+        first["data"]["handlers"],
+        json!([format!("{sha}+0x{:X}", quest_handler(CHOSEN))])
+    );
+    assert_eq!(first["data"]["fields"], json!(["quest_vm.arg0+0x28:u16"]));
+    assert_eq!(first["total"], 5);
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    // Walk every page: no overlap, no gap, same order as one large page.
+    let mut ids = Vec::new();
+    let mut page = first;
+    loop {
+        ids.extend(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].clone()),
+        );
+        let Some(next) = page["next"].as_str().map(str::to_owned) else {
+            break;
+        };
+        page = tool(
+            &[
+                "evidence", "--query", "choice.7", "--limit", "2", "--cursor", &next,
+            ],
+            0,
+        );
+    }
+    let all = tool(&["evidence", "--query", "choice.7", "--limit", "40"], 0);
+    let whole: Vec<_> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(ids, whole);
+    assert_eq!(ids.len(), 5);
+    let derived = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["origin"] == "derived")
+        .count();
+    assert_eq!(derived, 3);
+    let stale = format!("{}:2", "0".repeat(64));
+    let refused = tool(&["evidence", "--query", "choice.7", "--cursor", &stale], 1);
+    assert_eq!(refused["error"], "stale_cursor");
+    assert_eq!(
+        tool(&["evidence", "--query", "choice.70"], 0)["status"],
+        "unknown"
+    );
+
+    // The inferred owner lists its one field and the helper that writes it.
+    let owner = tool(&["inspect-struct", "--owner", "quest_vm.arg0"], 0);
+    assert_eq!(owner["data"]["owner_basis"], "inferred_registry_argument");
+    assert_eq!(owner["items"][0]["field"], "quest_vm.arg0+0x28:u16");
+    assert_eq!(
+        owner["items"][0]["writers"],
+        json!([format!("{sha}+0x{HELPER:X}")])
+    );
+    assert_eq!(owner["items"][0]["origin"], json!(["derived"]));
+    assert_eq!(
+        tool(&["inspect-struct", "--owner", "nobody"], 0)["status"],
+        "unknown"
+    );
+    assert_eq!(
+        tool(&["inspect-struct", "--owner", "a+b"], 1)["error"],
+        "bad_subject"
+    );
+
+    // Function evidence is build-scoped: a bare RVA is refused.
+    let handler = format!("{sha}+0x{:X}", quest_handler(CHOSEN));
+    let context = tool(&["function-evidence", "--function", &handler], 0);
+    assert_eq!(context["data"]["routes"], 1);
+    assert_eq!(context["data"]["callees"], 1);
+    let bare = format!("0x{:X}", quest_handler(CHOSEN));
+    assert_eq!(
+        tool(&["function-evidence", "--function", &bare], 1)["error"],
+        "bad_subject"
+    );
+
+    // One register reused at two sites gives two different answers.
+    let function = format!("{sha}+0x{REUSE:X}");
+    let slice = |site: u32, direction: &str| {
+        let site = format!("0x{site:X}");
+        tool(
+            &[
+                "slice",
+                "--exe",
+                "install/game.exe",
+                "--function",
+                &function,
+                "--site",
+                &site,
+                "--direction",
+                direction,
+            ],
+            0,
+        )
+    };
+    let read = slice(REUSE + 3, "definitions");
+    let write = slice(REUSE + 9, "definitions");
+    assert_eq!(read["status"], "ok");
+    assert_eq!(read["items"][0]["kind"], "read");
+    assert_eq!(write["items"][0]["kind"], "write");
+    assert_ne!(read["items"][0]["field"], write["items"][0]["field"]);
+    assert_eq!(read["items"][0]["field"]["owner"], 1);
+    assert_eq!(write["items"][0]["field"]["owner"], 3);
+    // Both bases originate at the entry, where the arguments are defined.
+    assert_eq!(
+        read["items"][0]["definitions"],
+        json!([format!("0x{REUSE:X}")])
+    );
+    assert_eq!(slice(REUSE, "uses")["total"], 2);
+    assert_eq!(slice(REUSE + 1, "definitions")["status"], "unknown");
 }

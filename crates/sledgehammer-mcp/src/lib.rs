@@ -40,6 +40,7 @@
 //! the game, and `live_write` changes the running game's memory on request (single
 //! player, developer only). Its answers hold the game's strings and names: run it on the developer's own machine, with a model the developer chose.
 
+mod evidence;
 mod live;
 pub use live::{pipe_link, LiveLink};
 
@@ -82,6 +83,8 @@ pub struct Session {
     notes: Vec<String>,
     /// The live link to the running game.
     live: live::Live,
+    /// A discovery project of this build, for the evidence tools.
+    project: Option<evidence::Attached>,
 }
 
 /// What [`scan_recordings`] found in a folder of self-test runs.
@@ -225,6 +228,7 @@ impl Session {
             harvest_source: None,
             notes: Vec::new(),
             live: live::Live::default(),
+            project: None,
         })
     }
 
@@ -282,6 +286,30 @@ impl Session {
         &self.book
     }
 
+    /// Attach a discovery project (see `sledgehammer-discover run`) whose main
+    /// executable is this image, enabling the evidence tools.
+    ///
+    /// # Errors
+    /// The project cannot be opened, or it belongs to a different build.
+    pub fn attach_project(&mut self, dir: PathBuf, exe: Vec<u8>) -> Result<(), String> {
+        let project = sledgehammer_discover::project::Project::open(&dir)?;
+        if project.main_sha256 != self.exe_sha256 || file_sha256(&exe) != self.exe_sha256 {
+            return Err("the project belongs to a different build".into());
+        }
+        self.project = Some(evidence::Attached { dir, exe });
+        Ok(())
+    }
+
+    fn tools(&self) -> Value {
+        let mut tools = tool_list(!self.traces.is_empty());
+        if let (Some(_), Some(list), Value::Array(more)) =
+            (&self.project, tools.as_array_mut(), evidence::tools())
+        {
+            list.extend(more);
+        }
+        tools
+    }
+
     /// Handles one JSON-RPC message. Returns the response, or `None` for notifications.
     pub fn handle(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
@@ -291,7 +319,7 @@ impl Session {
         let result = match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_list(!self.traces.is_empty()) })),
+            "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => Ok(self.call(&params)),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -309,6 +337,19 @@ impl Session {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if let Some(answer) = self
+            .project
+            .as_ref()
+            .and_then(|p| evidence::call(p, name, &args))
+        {
+            return match answer {
+                Ok(v) => json!({
+                    "content": [{ "type": "text", "text": v.to_string() }],
+                    "structuredContent": v,
+                }),
+                Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+            };
+        }
         let out = match name {
             "overview" => Ok(self.overview()),
             "next_unnamed" => Ok(self.next_unnamed(&args)),
@@ -406,6 +447,18 @@ impl Session {
         let rva = rva_arg(args)?;
         let ctx = self.index.context(rva, &self.graph, &self.book);
         let mut v = serde_json::to_value(ctx).map_err(|e| e.to_string())?;
+        if let Some(project) = &self.project {
+            let key = format!("{}+0x{:X}", self.exe_sha256, rva.0);
+            let packet = sledgehammer_discover::evidence::function_evidence(
+                &project.dir,
+                &key,
+                &sledgehammer_discover::evidence::Page::default(),
+            );
+            v["project_evidence"] = match packet {
+                Ok(p) => serde_json::to_value(p).map_err(|e| e.to_string())?,
+                Err(e) => serde_json::to_value(e).map_err(|e| e.to_string())?,
+            };
+        }
         if !self.traces.is_empty() {
             v["trace_presence"] = self
                 .traces

@@ -41,6 +41,12 @@ Game strings and names (keep on your PC):
                                         compare local registry rows and key records (private JSON)
   explain --project <project> --query <key>
                                         follow a choice or trace a field back to its sources
+  evidence --project <p> --query <key> [--cursor C] [--limit N]
+  inspect-struct --project <p> --owner <name> [--cursor C] [--limit N]
+  function-evidence --project <p> --function <sha256>+0x<rva> [--cursor C] [--limit N]
+  slice --project <p> --exe <game.exe> --function <sha256>+0x<rva> --site 0x<rva>
+        [--direction definitions|uses] [--operand base]
+                                        bounded, paged evidence packets (private)
   search --project <project> --query <text>
                                         find exact names and aliases in an index
   find <game.exe> <text> [--limit N]    strings containing <text> and the functions
@@ -161,6 +167,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "run" | "index" | "search" | "explain" | "match-keys"
     ) {
         return run_offline(command, rest);
+    }
+    if matches!(
+        command.as_str(),
+        "evidence" | "inspect-struct" | "function-evidence" | "slice"
+    ) {
+        return run_evidence(command, rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -568,6 +580,87 @@ fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
         return Err("input exceeds 16 MiB".into());
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
+}
+
+/// Bounded evidence packets. A typed refusal is printed as JSON with exit 1.
+fn run_evidence(command: &str, args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::evidence::{self, Direction, Page};
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if !matches!(
+            flag.as_str(),
+            "--project"
+                | "--query"
+                | "--owner"
+                | "--function"
+                | "--cursor"
+                | "--limit"
+                | "--exe"
+                | "--site"
+                | "--operand"
+                | "--direction"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!("unexpected argument for {command}: {flag}"));
+        }
+    }
+    let need = |k: &str| {
+        flags
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("{command} needs {k}"))
+    };
+    let project = Path::new(need("--project")?);
+    let page = Page {
+        cursor: flags.get("--cursor").map(|s| (*s).to_owned()),
+        limit: flags
+            .get("--limit")
+            .map(|v| v.parse().map_err(|_| "--limit needs a number"))
+            .transpose()?,
+    };
+    let result = match command {
+        "evidence" => evidence::explain(project, need("--query")?, &page),
+        "inspect-struct" => evidence::inspect_struct(project, need("--owner")?, &page),
+        "function-evidence" => evidence::function_evidence(project, need("--function")?, &page),
+        _ => {
+            let exe = read(need("--exe")?)?;
+            let site = need("--site")?;
+            let site = site
+                .strip_prefix("0x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .ok_or("--site needs a hexadecimal RVA like 0x1A2B")?;
+            let direction = match flags.get("--direction").copied().unwrap_or("definitions") {
+                "definitions" => Direction::Definitions,
+                "uses" => Direction::Uses,
+                _ => return Err("--direction is definitions or uses".into()),
+            };
+            let operand = flags.get("--operand").copied().unwrap_or("base");
+            evidence::slice_dataflow(
+                project,
+                &exe,
+                need("--function")?,
+                site,
+                operand,
+                direction,
+                &page,
+            )
+        }
+    };
+    match result {
+        Ok(packet) => {
+            print(&packet)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            print(&e)?;
+            Ok(ExitCode::from(1))
+        }
+    }
 }
 
 fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {

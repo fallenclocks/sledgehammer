@@ -1,0 +1,132 @@
+//! Project evidence tools: the same read-only packets as the CLI's
+//! `evidence`, `inspect-struct`, `function-evidence` and `slice` commands.
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use sledgehammer_discover::evidence::{self, Direction, Page, MAX_LIMIT};
+
+/// An attached project and the exact bytes of its main executable.
+pub(crate) struct Attached {
+    pub dir: PathBuf,
+    pub exe: Vec<u8>,
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn page(args: &Value) -> Page {
+    Page {
+        cursor: args
+            .get("cursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| usize::try_from(v).unwrap_or(MAX_LIMIT)),
+    }
+}
+
+fn packet(result: Result<evidence::Packet, evidence::Error>) -> Result<Value, String> {
+    match result {
+        Ok(p) => serde_json::to_value(p).map_err(|e| e.to_string()),
+        // A typed refusal is an answer, so callers can react to a stale cursor.
+        Err(e) => serde_json::to_value(e).map_err(|e| e.to_string()),
+    }
+}
+
+/// Run one project tool.
+pub(crate) fn call(project: &Attached, name: &str, args: &Value) -> Option<Result<Value, String>> {
+    let dir: &Path = &project.dir;
+    let run = || -> Result<Value, String> {
+        match name {
+            "evidence" => packet(evidence::explain(dir, text(args, "query")?, &page(args))),
+            "inspect_struct" => packet(evidence::inspect_struct(
+                dir,
+                text(args, "owner")?,
+                &page(args),
+            )),
+            "function_evidence" => packet(evidence::function_evidence(
+                dir,
+                text(args, "function")?,
+                &page(args),
+            )),
+            _ => {
+                let site = text(args, "site")?;
+                let site = site
+                    .strip_prefix("0x")
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .ok_or("site must be hex like 0x1A2B")?;
+                let direction = match args.get("direction").and_then(Value::as_str) {
+                    None | Some("definitions") => Direction::Definitions,
+                    Some("uses") => Direction::Uses,
+                    Some(_) => return Err("direction is definitions or uses".into()),
+                };
+                let operand = args
+                    .get("operand")
+                    .and_then(Value::as_str)
+                    .unwrap_or("base");
+                packet(evidence::slice_dataflow(
+                    dir,
+                    &project.exe,
+                    text(args, "function")?,
+                    site,
+                    operand,
+                    direction,
+                    &page(args),
+                ))
+            }
+        }
+    };
+    matches!(
+        name,
+        "evidence" | "inspect_struct" | "function_evidence" | "slice_dataflow"
+    )
+    .then(run)
+}
+
+/// Tool definitions, listed only when a project is attached.
+pub(crate) fn tools() -> Value {
+    let paging = json!({
+        "cursor": { "type": "string", "description": "next from the previous packet; tied to the project revision" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT }
+    });
+    let with = |extra: Value, required: &[&str]| {
+        let mut props = paging.clone();
+        if let (Some(p), Some(e)) = (props.as_object_mut(), extra.as_object()) {
+            p.extend(e.clone());
+        }
+        json!({ "type": "object", "properties": props, "required": required })
+    };
+    let function = json!({ "type": "string", "description": "Build-scoped function: <module sha256>+0x<rva>" });
+    json!([
+        {
+            "name": "evidence",
+            "description": "Explain an exact key from the project: outcome, handlers, writers, fields, and every supporting and conflicting fact with its source (supplied or derived). Paged.",
+            "inputSchema": with(json!({ "query": { "type": "string" } }), &["query"])
+        },
+        {
+            "name": "inspect_struct",
+            "description": "Fields observed on one owner: offset, width, writer and reader functions, overlapping intervals, and whether the owner was named by an observation or inferred. Paged.",
+            "inputSchema": with(json!({ "owner": { "type": "string" } }), &["owner"])
+        },
+        {
+            "name": "function_evidence",
+            "description": "Observed and derived facts about one function: routes to it, callers, callees and field effects. Paged.",
+            "inputSchema": with(json!({ "function": function }), &["function"])
+        },
+        {
+            "name": "slice_dataflow",
+            "description": "Bounded slice inside one function: the definitions of the memory operand base at a site, or the memory sites that use a definition. Reports branch ambiguity and cutoffs; never guesses.",
+            "inputSchema": with(json!({
+                "function": function,
+                "site": { "type": "string", "description": "Instruction RVA, hex like 0x1A2B" },
+                "direction": { "type": "string", "enum": ["definitions", "uses"] },
+                "operand": { "type": "string", "enum": ["base"] }
+            }), &["function", "site"])
+        }
+    ])
+}

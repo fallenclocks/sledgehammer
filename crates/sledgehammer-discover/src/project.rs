@@ -234,6 +234,12 @@ fn verified_sources(sources: &[Source]) -> Inventory {
 }
 
 impl Project {
+    /// True when this revision stores a validated exchange.
+    #[must_use]
+    pub const fn has_observations(&self) -> bool {
+        self.observation_digest.is_some()
+    }
+
     /// Load this revision's private observations without accessing the installation.
     ///
     /// # Errors
