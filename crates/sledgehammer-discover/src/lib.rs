@@ -21,6 +21,8 @@
 //! * [`patch`](mod@patch) runs patch day end to end (regenerate, check, repair, apply) and writes a
 //!   report that holds names, RVAs and scores only. [`patch::drill`] rehearses repair on
 //!   two real builds of any game with no table at all.
+//! * [`trace`] joins stored registration sites and field accesses into routes
+//!   and writes the observation query can follow, from explicit bindings.
 //!
 //! Everything reads images through `sledgehammer-scan`; nothing here runs game code.
 //! Outputs that hold the game's strings or byte patterns (proposals, drill tables) are
@@ -52,6 +54,7 @@ pub mod patch;
 pub mod project;
 pub mod regen;
 pub mod repair;
+pub mod trace;
 
 pub use patch::{
     drill, drill_table, patch, Accept, ApplyPolicy, DrillReport, DrillScore, PatchEntry,

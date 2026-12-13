@@ -1,28 +1,27 @@
 //! One generated choice traced from content to a field write, offline.
 //!
 //! The exchange given to `run` holds only content facts. The registration,
-//! call and write facts are derived here from the project's own indexed module
-//! object and the existing `cfg` and `access` analyses. Two inputs have no
-//! independent source in the index today and are passed explicitly: which
-//! registrar serves which registry scope, and each handler's argument roles.
+//! call and write facts are derived by [`trace::derive`] from the project's
+//! own indexed module object. Two inputs have no independent source in the
+//! index today and are passed explicitly: which registrar serves which
+//! registry scope, and each handler's argument roles.
 //! Everything is synthetic. Nothing here reads a real installation.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
 use sledgehammer_discover::{
-    access::{self, Argument, Origin, Role, Storage},
-    catalog::{EntryName, TransferKind},
-    cfg::{self, Exit},
-    flow::Kind,
+    access::{Argument, Origin, Role},
+    catalog::EntryName,
     module_index::ModuleIndex,
     naming::file_sha256,
     observations::{Inventory, Observations, VerifiedSource},
+    trace::{self, Binding, Derived, Reason, Signature, Unresolved, Write},
 };
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
-use sledgehammer_scan::{PeImage, Rva};
+use sledgehammer_scan::Rva;
 
 const TEXT: u32 = section_rva(0);
 const QUEST_SETUP: u32 = TEXT + 0x100;
@@ -263,19 +262,6 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// Unverified input: this registrar serves this registry scope and domain.
-struct Binding {
-    registrar: u32,
-    scope: &'static str,
-}
-
-/// Unverified input: argument roles and owner names for one function.
-struct Signature {
-    entry: u32,
-    args: [Option<Argument>; 4],
-    owners: &'static [(u32, &'static str)],
-}
-
 fn object(id: u32) -> Option<Argument> {
     Some(Argument {
         id,
@@ -292,198 +278,87 @@ fn arg(id: u32, role: Role) -> Option<Argument> {
     })
 }
 
-/// Why a derived fact exists, kept beside the exchange because its record IDs
-/// become content hashes on import.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Provenance {
-    Route {
-        site: u32,
-        key_source: u32,
-        handler_source: u32,
-    },
-    Write {
-        handler: u32,
-        function: u32,
-        via: Option<u32>,
-        site: u32,
-    },
-}
-
-#[derive(Debug)]
-struct Derived {
-    records: Vec<Value>,
-    provenance: Vec<Provenance>,
-    /// Handlers routed in a bound scope whose effects were not derived.
-    unresolved: Vec<(u32, &'static str)>,
-}
-
-fn width_name(bytes: u32) -> Option<&'static str> {
-    match bytes {
-        1 => Some("u8"),
-        2 => Some("u16"),
-        4 => Some("u32"),
-        8 => Some("u64"),
-        _ => None,
+fn bind(registrar: u32, scope: &str) -> Binding {
+    Binding {
+        registrar: Rva(registrar),
+        scope: scope.into(),
+        domain: "quest".into(),
     }
-}
-
-/// The proposed join. Registration sites come from the stored module object,
-/// accesses from the bytes of that same module. A route needs a bound
-/// registrar, a numeric key of the scope's width and a resolved target. A
-/// write needs a complete analysis and an argument with the object role.
-fn derive(f: &Fixture, bindings: &[Binding], signatures: &[Signature]) -> Derived {
-    let module = f.indexed();
-    assert_eq!(file_sha256(&f.exe), module.sha256);
-    let image = PeImage::from_file_bytes(&f.exe).unwrap();
-    let sha = &module.sha256;
-    let mut out = Derived {
-        records: Vec::new(),
-        provenance: Vec::new(),
-        unresolved: Vec::new(),
-    };
-    let mut routed = Vec::new();
-    let sites = module.harvest.catalog.registration_sites.as_ref().unwrap();
-    for s in sites {
-        let Some(binding) = bindings.iter().find(|b| b.registrar == s.registrar.0) else {
-            continue;
-        };
-        let (Some(EntryName::Hash(key)), Some(width), Some(target), None) =
-            (&s.key, s.width, s.target, s.uncertainty)
-        else {
-            continue;
-        };
-        let bits = binding.scope.rsplit_once(".u").unwrap().1;
-        if s.transfer == TransferKind::Indirect || bits != width.to_string() {
-            continue;
-        }
-        out.records.push(json!({
-            "id": format!("route@{:X}", s.site.0), "source": "registration",
-            "subject": format!("0x{key:X}"), "predicate": "routes_to",
-            "object": format!("{sha}+0x{:X}", target.0), "scope": binding.scope
-        }));
-        out.provenance.push(Provenance::Route {
-            site: s.site.0,
-            key_source: s.key_source.unwrap().0,
-            handler_source: s.handler_source.unwrap().0,
-        });
-        routed.push(target.0);
-    }
-    routed.sort_unstable();
-    routed.dedup();
-    for handler in routed {
-        let Some(signature) = signatures.iter().find(|s| s.entry == handler) else {
-            out.unresolved.push((handler, "no signature"));
-            continue;
-        };
-        let graph = cfg::from_image(&image, Rva(handler)).unwrap();
-        // One explicit hop into direct callees that have their own range.
-        let helpers: BTreeMap<_, _> = graph
-            .blocks
-            .values()
-            .filter_map(|b| match b.exit {
-                Exit::Call(Some(t)) => Some((t, cfg::from_image(&image, Rva(t)).ok()?)),
-                _ => None,
-            })
-            .collect();
-        let report = access::inspect(sha, &graph, signature.args, &helpers).unwrap();
-        if !report.issues.is_empty() {
-            out.unresolved.push((handler, "incomplete analysis"));
-            continue;
-        }
-        for site in &report.sites {
-            let (Some(argument), Some(field), Some(w)) = (
-                site.argument,
-                &site.access.field,
-                width_name(site.access.width),
-            ) else {
-                continue;
-            };
-            if argument.role != Role::Object
-                || site.storage != Storage::Inline
-                || !matches!(site.access.kind, Kind::Write | Kind::ReadWrite)
-            {
-                continue;
-            }
-            let owner = signature
-                .owners
-                .iter()
-                .find(|(id, _)| *id == field.owner)
-                .unwrap()
-                .1;
-            if site.function != handler {
-                out.records.push(json!({
-                    "id": format!("call@{:X}", site.access.via.unwrap()), "source": "access",
-                    "subject": format!("{sha}+0x{handler:X}"), "predicate": "calls",
-                    "object": format!("{sha}+0x{:X}", site.function), "scope": sha
-                }));
-            }
-            out.records.push(json!({
-                "id": format!("write@{:X}", site.access.site), "source": "access",
-                "subject": format!("{sha}+0x{:X}", site.function), "predicate": "writes",
-                "object": format!("{owner}+0x{:X}:{w}", field.offset), "scope": sha
-            }));
-            out.provenance.push(Provenance::Write {
-                handler,
-                function: site.function,
-                via: site.access.via,
-                site: site.access.site,
-            });
-        }
-    }
-    out.provenance.sort_unstable();
-    out
-}
-
-/// Add derived facts to the content exchange under their own named readers.
-fn with(f: &Fixture, derived: &[Value]) -> Value {
-    let mut doc = f.content();
-    for (id, kind, reader) in [
-        ("registration", "registration", "derived.registration_sites"),
-        ("access", "access", "derived.access"),
-    ] {
-        doc["sources"].as_array_mut().unwrap().push(json!({
-            "id": id, "kind": kind, "locator": "game.exe", "sha256": f.build,
-            "reader": reader, "version": "1", "domain": "quest"
-        }));
-    }
-    doc["records"]
-        .as_array_mut()
-        .unwrap()
-        .extend(derived.iter().cloned());
-    doc
 }
 
 fn quest() -> Binding {
-    Binding {
-        registrar: QUEST_REGISTRAR,
-        scope: "quest_vm.u32",
-    }
+    bind(QUEST_REGISTRAR, "quest_vm.u32")
 }
 
 fn journal() -> Binding {
-    Binding {
-        registrar: UI_REGISTRAR,
-        scope: "journal_ui.u32",
+    bind(UI_REGISTRAR, "journal_ui.u32")
+}
+
+fn signature(entry: u32, args: [Option<Argument>; 4], owners: &[(u32, &str)]) -> Signature {
+    Signature {
+        entry: Rva(entry),
+        args,
+        owners: owners.iter().map(|&(i, n)| (i, n.to_owned())).collect(),
     }
 }
 
-fn signatures() -> [Signature; 2] {
-    [
-        Signature {
-            entry: quest_handler(CHOSEN),
-            args: [object(1), arg(2, Role::Input), None, None],
-            owners: &[(1, "quest_instance")],
-        },
-        Signature {
-            entry: ui_handler(CHOSEN),
-            args: [object(1), arg(3, Role::Output), None, None],
-            owners: &[(1, "quest_instance"), (3, "journal_view")],
-        },
+fn signatures() -> Vec<Signature> {
+    vec![
+        signature(
+            quest_handler(CHOSEN),
+            [object(1), arg(2, Role::Input), None, None],
+            &[(1, "quest_instance")],
+        ),
+        signature(
+            ui_handler(CHOSEN),
+            [object(1), arg(3, Role::Output), None, None],
+            &[(1, "quest_instance"), (3, "journal_view")],
+        ),
     ]
+}
+
+fn derive(f: &Fixture, bindings: &[Binding], signatures: &[Signature]) -> Derived {
+    trace::derive(&f.indexed(), &f.exe, bindings, signatures).unwrap()
+}
+
+/// Derived records as JSON, ready to filter.
+fn records(d: &Derived) -> (Vec<Value>, Vec<Value>) {
+    let (sources, records) = d.exchange("game.exe");
+    (
+        serde_json::from_value(serde_json::to_value(sources).unwrap()).unwrap(),
+        serde_json::from_value(serde_json::to_value(records).unwrap()).unwrap(),
+    )
+}
+
+/// The content exchange plus derived sources and records.
+fn with(f: &Fixture, sources: &[Value], records: &[Value]) -> Value {
+    let mut doc = f.content();
+    doc["sources"]
+        .as_array_mut()
+        .unwrap()
+        .extend(sources.iter().cloned());
+    doc["records"]
+        .as_array_mut()
+        .unwrap()
+        .extend(records.iter().cloned());
+    doc
+}
+
+fn exchange(f: &Fixture, d: &Derived) -> Value {
+    let (s, r) = records(d);
+    with(f, &s, &r)
 }
 
 fn outcome(set: &Observations, key: &str) -> Value {
     serde_json::to_value(set.query(key)).unwrap()["outcome"].clone()
+}
+
+fn predicates(d: &Derived) -> BTreeSet<String> {
+    records(d)
+        .1
+        .iter()
+        .map(|r| r["predicate"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[test]
@@ -522,46 +397,63 @@ fn derived_route_and_write_complete_the_path_cold_and_warm() {
     f.run(&f.content(), false);
     let derived = derive(&f, &[quest(), journal()], &signatures());
     let sha = &f.build;
-    let chosen = [
-        Provenance::Route {
-            site: QUEST_SETUP + 17 * CHOSEN + 12,
-            key_source: QUEST_SETUP + 17 * CHOSEN,
-            handler_source: QUEST_SETUP + 17 * CHOSEN + 5,
-        },
-        Provenance::Route {
-            site: UI_SETUP + 17 * CHOSEN + 12,
-            key_source: UI_SETUP + 17 * CHOSEN,
-            handler_source: UI_SETUP + 17 * CHOSEN + 5,
-        },
-    ];
-    assert!(chosen.iter().all(|p| derived.provenance.contains(p)));
-    // Only the helper store is a write. The call instruction is the hop.
-    let writes: Vec<_> = derived
-        .provenance
+    assert_eq!(derived.module, *sha);
+    assert_eq!(derived.version, trace::VERSION);
+    // Sixteen routes, one per registration, with the sites that defined them.
+    assert_eq!(derived.routes.len(), 16);
+    let chosen: Vec<_> = derived
+        .routes
         .iter()
-        .filter(|p| matches!(p, Provenance::Write { .. }))
+        .filter(|r| r.selector == u64::from(KEY + CHOSEN))
+        .map(|r| {
+            (
+                r.scope.as_str(),
+                r.handler.0,
+                r.site.0,
+                r.key_source.unwrap().0,
+                r.handler_source.unwrap().0,
+            )
+        })
         .collect();
+    let at = |setup: u32| setup + 17 * CHOSEN;
     assert_eq!(
-        writes,
-        [&Provenance::Write {
-            handler: quest_handler(CHOSEN),
-            function: HELPER,
-            via: Some(quest_handler(CHOSEN)),
-            site: HELPER,
+        chosen,
+        [
+            (
+                "journal_ui.u32",
+                ui_handler(CHOSEN),
+                at(UI_SETUP) + 12,
+                at(UI_SETUP),
+                at(UI_SETUP) + 5
+            ),
+            (
+                "quest_vm.u32",
+                quest_handler(CHOSEN),
+                at(QUEST_SETUP) + 12,
+                at(QUEST_SETUP),
+                at(QUEST_SETUP) + 5
+            ),
+        ]
+    );
+    // Only the helper store is a write. The call instruction is the hop.
+    assert_eq!(
+        derived.writes,
+        [Write {
+            handler: Rva(quest_handler(CHOSEN)),
+            function: Rva(HELPER),
+            via: Some(Rva(quest_handler(CHOSEN))),
+            site: Rva(HELPER),
+            field: FIELD.into(),
         }]
     );
-    // Sixteen routes, one per registration. Seven ret-only handlers in each
-    // registry have no signature and stay unresolved instead of empty.
-    let routes = derived
-        .records
-        .iter()
-        .filter(|r| r["predicate"] == "routes_to")
-        .count();
-    assert_eq!(routes, 16);
+    // Seven ret-only handlers in each registry have no signature.
     assert_eq!(derived.unresolved.len(), 14);
+    assert!(derived
+        .unresolved
+        .iter()
+        .all(|u| u.reason == Reason::NoSignature));
 
-    let doc = with(&f, &derived.records);
-    let warm = f.run(&doc, true);
+    let warm = f.run(&exchange(&f, &derived), true);
     assert_eq!(warm["resumed"], true);
     assert_eq!(warm["index"]["decoded"], 0);
     assert_eq!(warm["index"]["reused"], 1);
@@ -584,12 +476,14 @@ fn derived_route_and_write_complete_the_path_cold_and_warm() {
     // The UI copy reads the field and writes an output, never the owner.
     assert_eq!(f.explain(VIEW)["outcome"], "unknown");
 
-    // Same inputs again: no decode, same revision and candidate bytes.
+    // Same inputs again: same derivation, no decode, same revision and report.
     let manifest = fs::read(f.project().join("project.json")).unwrap();
     let report = fs::read(f.revision().join("candidates.json")).unwrap();
-    let again = derive(&f, &[quest(), journal()], &signatures());
-    assert_eq!(again.records, derived.records);
-    let repeat = f.run(&with(&f, &again.records), true);
+    let mut reordered = signatures();
+    reordered.reverse();
+    let again = derive(&f, &[journal(), quest()], &reordered);
+    assert_eq!(again, derived);
+    let repeat = f.run(&exchange(&f, &again), true);
     assert_eq!(repeat["index"]["decoded"], 0);
     assert_eq!(
         manifest,
@@ -599,6 +493,8 @@ fn derived_route_and_write_complete_the_path_cold_and_warm() {
         report,
         fs::read(f.revision().join("candidates.json")).unwrap()
     );
+    // A different claim is a different input, even with the same module.
+    assert_ne!(derive(&f, &[quest()], &signatures()).input, derived.input);
 }
 
 #[test]
@@ -606,13 +502,14 @@ fn each_missing_or_competing_link_is_reported_not_guessed() {
     let f = Fixture::new();
     f.run(&f.content(), false);
     let full = derive(&f, &[quest(), journal()], &signatures());
-    let set = f.parse(&with(&f, &full.records));
+    let (sources, rows) = records(&full);
+    let set = f.parse(&with(&f, &sources, &rows));
     assert_eq!(outcome(&set, "choice.7"), "supported_path");
 
     // Record order does not change the canonical exchange or the answer.
-    let mut reversed = full.records.clone();
+    let mut reversed = rows.clone();
     reversed.reverse();
-    let other = f.parse(&with(&f, &reversed));
+    let other = f.parse(&with(&f, &sources, &reversed));
     assert_eq!(
         serde_json::to_value(&other).unwrap(),
         serde_json::to_value(&set).unwrap()
@@ -623,74 +520,87 @@ fn each_missing_or_competing_link_is_reported_not_guessed() {
     );
 
     let without = |predicate: &str| {
-        let kept: Vec<_> = full
-            .records
+        let kept: Vec<_> = rows
             .iter()
             .filter(|r| r["predicate"] != predicate)
             .cloned()
             .collect();
-        f.parse(&with(&f, &kept))
+        f.parse(&with(&f, &sources, &kept))
     };
     assert_eq!(outcome(&without("routes_to"), "choice.7"), "missing_route");
     assert_eq!(outcome(&without("writes"), "choice.7"), "handler_only");
 
     // No registry binding: the sites are indexed but no route is derived.
     let unbound = derive(&f, &[], &signatures());
-    assert!(unbound.records.is_empty());
-    let set = f.parse(&with(&f, &unbound.records));
+    assert!(unbound.routes.is_empty() && unbound.writes.is_empty());
+    let set = f.parse(&exchange(&f, &unbound));
     assert_eq!(outcome(&set, "choice.7"), "missing_route");
 
     // Only the unrelated registry bound: its handler never joins the choice.
     let ui_only = derive(&f, &[journal()], &signatures());
-    assert!(ui_only
-        .records
-        .iter()
-        .all(|r| r["predicate"] == "routes_to"));
-    let set = f.parse(&with(&f, &ui_only.records));
+    assert!(ui_only.writes.is_empty());
+    let set = f.parse(&exchange(&f, &ui_only));
     assert_eq!(outcome(&set, "choice.7"), "missing_route");
 
     // Binding by selector value alone puts both handlers in one scope.
     let conflated = derive(
         &f,
-        &[
-            quest(),
-            Binding {
-                registrar: UI_REGISTRAR,
-                scope: "quest_vm.u32",
-            },
-        ],
+        &[quest(), bind(UI_REGISTRAR, "quest_vm.u32")],
         &signatures(),
     );
-    let set = f.parse(&with(&f, &conflated.records));
+    let set = f.parse(&exchange(&f, &conflated));
     let ambiguous = serde_json::to_value(set.query("choice.7")).unwrap();
     assert_eq!(ambiguous["outcome"], "ambiguous");
     assert_eq!(ambiguous["handlers"].as_array().unwrap().len(), 2);
 
-    // A width that disagrees with the operand drops the route.
-    let narrow = derive(
-        &f,
-        &[Binding {
-            registrar: QUEST_REGISTRAR,
-            scope: "quest_vm.u16",
-        }],
-        &signatures(),
-    );
-    assert!(narrow.records.is_empty());
+    // A width that disagrees with the operand drops every route, with reasons.
+    let narrow = derive(&f, &[bind(QUEST_REGISTRAR, "quest_vm.u16")], &signatures());
+    assert!(narrow.routes.is_empty());
+    assert_eq!(narrow.unresolved.len(), 8);
+    assert!(narrow
+        .unresolved
+        .iter()
+        .all(|u| u.reason == Reason::WidthMismatch));
 
     // No signature, or no argument with the object role: no write is assumed.
-    let set = f.parse(&with(&f, &derive(&f, &[quest()], &[]).records));
+    let unsigned = derive(&f, &[quest()], &[]);
+    assert!(unsigned.unresolved.contains(&Unresolved {
+        at: Rva(quest_handler(CHOSEN)),
+        reason: Reason::NoSignature,
+    }));
+    let set = f.parse(&exchange(&f, &unsigned));
     assert_eq!(outcome(&set, "choice.7"), "handler_only");
-    let input_only = [Signature {
-        entry: quest_handler(CHOSEN),
-        args: [arg(1, Role::Input), arg(2, Role::Input), None, None],
-        owners: &[],
-    }];
+    let input_only = [signature(
+        quest_handler(CHOSEN),
+        [arg(1, Role::Input), arg(2, Role::Input), None, None],
+        &[],
+    )];
     let derived = derive(&f, &[quest()], &input_only);
-    assert!(derived
-        .records
-        .iter()
-        .all(|r| r["predicate"] == "routes_to"));
-    let set = f.parse(&with(&f, &derived.records));
+    assert_eq!(predicates(&derived), BTreeSet::from(["routes_to".into()]));
+    let set = f.parse(&exchange(&f, &derived));
     assert_eq!(outcome(&set, "choice.7"), "handler_only");
     assert_eq!(outcome(&set, "choice.10"), "content_only");
+
+    // An object without an owner name is left open rather than invented.
+    let nameless = [signature(
+        quest_handler(CHOSEN),
+        [object(1), arg(2, Role::Input), None, None],
+        &[],
+    )];
+    let derived = derive(&f, &[quest()], &nameless);
+    assert!(derived.writes.is_empty());
+    assert!(derived.unresolved.contains(&Unresolved {
+        at: Rva(quest_handler(CHOSEN)),
+        reason: Reason::UnnamedOwner,
+    }));
+
+    // Wrong bytes, duplicate claims and malformed scopes are refused.
+    let module = f.indexed();
+    let mut other = f.exe.clone();
+    other.push(0);
+    assert!(trace::derive(&module, &other, &[quest()], &[]).is_err());
+    assert!(trace::derive(&module, &f.exe, &[quest(), quest()], &[]).is_err());
+    assert!(trace::derive(&module, &f.exe, &[bind(QUEST_REGISTRAR, "quest_vm")], &[]).is_err());
+    let twice = [signatures().remove(0), signatures().remove(0)];
+    assert!(trace::derive(&module, &f.exe, &[quest()], &twice).is_err());
 }
