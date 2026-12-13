@@ -1,8 +1,10 @@
 //! Project evidence tools: the same read-only packets as the CLI's
-//! `evidence`, `inspect-struct`, `function-evidence` and `slice` commands.
+//! `evidence`, `inspect-struct`, `function-evidence` and `slice` commands,
+//! plus `audit_consistency`, the CLI's `audit`.
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use sledgehammer_discover::audit::{self, Critique, Proposal};
 use sledgehammer_discover::evidence::{self, Direction, Page, MAX_LIMIT};
 
 /// An attached project and the exact bytes of its main executable.
@@ -54,6 +56,7 @@ pub(crate) fn call(project: &Attached, name: &str, args: &Value) -> Option<Resul
                 text(args, "function")?,
                 &page(args),
             )),
+            "audit_consistency" => audit_consistency(project, args),
             _ => {
                 let site = text(args, "site")?;
                 let site = site
@@ -83,9 +86,38 @@ pub(crate) fn call(project: &Attached, name: &str, args: &Value) -> Option<Resul
     };
     matches!(
         name,
-        "evidence" | "inspect_struct" | "function_evidence" | "slice_dataflow"
+        "evidence"
+            | "inspect_struct"
+            | "function_evidence"
+            | "slice_dataflow"
+            | "audit_consistency"
     )
     .then(run)
+}
+
+fn audit_consistency(project: &Attached, args: &Value) -> Result<Value, String> {
+    let proposal: Proposal = serde_json::from_value(
+        args.get("proposal")
+            .cloned()
+            .ok_or("proposal is required")?,
+    )
+    .map_err(|e| format!("proposal: {e}"))?;
+    let critiques: Vec<Critique> = match args.get("critiques") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("critiques: {e}"))?,
+    };
+    let refused = |e: evidence::Error| serde_json::to_value(e).map_err(|e| e.to_string());
+    let checked = match audit::audit(&project.dir, Some(&project.exe), &proposal) {
+        Ok(a) => a,
+        Err(e) => return refused(e),
+    };
+    if critiques.is_empty() {
+        return serde_json::to_value(checked).map_err(|e| e.to_string());
+    }
+    match audit::review(&project.dir, checked, critiques) {
+        Ok(r) => serde_json::to_value(r).map_err(|e| e.to_string()),
+        Err(e) => refused(e),
+    }
 }
 
 /// Tool definitions, listed only when a project is attached.
@@ -127,6 +159,25 @@ pub(crate) fn tools() -> Value {
                 "direction": { "type": "string", "enum": ["definitions", "uses"] },
                 "operand": { "type": "string", "enum": ["base"] }
             }), &["function", "site"])
+        },
+        {
+            "name": "audit_consistency",
+            "description": "Check a naming proposal against the project's facts and the module's argument registers, without a model. Each issue is a proven contradiction or missing evidence, with the differing fact IDs. Optional critiques can only keep or worsen the outcome. consistent_with_packet is never an approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposal": {
+                        "type": "object",
+                        "description": "subject (<sha256>+0x<rva>), status (inferred_role|subsystem_only|unknown), label, tags, support, against, alternative, next_check, signature (fn(ptr, f32) -> void), fields (owner+0x28:u16)"
+                    },
+                    "critiques": {
+                        "type": "array",
+                        "description": "Optional critic results: subject, outcome (contradicted|needs_evidence|consistent_with_packet), facts, reason, next_observation",
+                        "items": { "type": "object" }
+                    }
+                },
+                "required": ["proposal"]
+            }
         }
     ])
 }

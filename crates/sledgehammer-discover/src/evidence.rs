@@ -342,7 +342,7 @@ pub fn inspect_struct(out: &Path, owner: &str, page: &Page) -> Result<Packet, Er
 }
 
 /// Parse a build-scoped function `sha256+0xRVA` against the project's build.
-fn function_key(key: &str, build: &str) -> Result<u32, Error> {
+pub(crate) fn function_key(key: &str, build: &str) -> Result<u32, Error> {
     let (module, rva) = key
         .split_once('+')
         .ok_or_else(|| Error::BadSubject("expected <module sha256>+0x<rva>".into()))?;
