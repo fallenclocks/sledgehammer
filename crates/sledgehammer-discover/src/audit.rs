@@ -22,15 +22,15 @@ use std::path::Path;
 
 use iced_x86::{InstructionInfoFactory, OpAccess, Register};
 use serde::{Deserialize, Serialize};
-use sledgehammer_scan::{PeImage, Rva};
+use sledgehammer_scan::{is_valid_sha256, PeImage, Rva};
 
 use crate::bindings::{AbiType, FnSig};
 use crate::cfg;
-use crate::evidence::{function_key, Error};
+use crate::evidence::Error;
 use crate::flow::{self, Limits};
 use crate::naming::file_sha256;
 use crate::observations::{Observations, Record};
-use crate::project::Project;
+use crate::project::{Project, Status};
 
 /// Audit result schema.
 pub const SCHEMA: &str = "sledgehammer.audit/1";
@@ -101,8 +101,12 @@ pub struct Proposal {
 pub enum Kind {
     /// The subject is not `<sha256>+0x<rva>`, or a list or label is out of bounds.
     Malformed,
-    /// The subject belongs to another module or build.
+    /// The module is absent from the indexed build.
     StaleModule,
+    /// Exact module bytes or a usable function graph are unavailable.
+    UncheckedSignature,
+    /// A contract dimension is missing or disagrees with the reference.
+    ContractMismatch,
     /// A cited fact ID is not in this revision.
     UnknownEvidence,
     /// A cited fact has no source record.
@@ -117,7 +121,7 @@ pub enum Kind {
     LabelOnUnknown,
     /// The proposal claims no role, so it stays under review.
     NoRole,
-    /// No supporting fact mentions the subject.
+    /// Evidence falls outside the subject’s context or lacks direct support.
     UnrelatedEvidence,
     /// The same selector in the same scope routes to another handler too.
     DuplicateSelector,
@@ -192,7 +196,16 @@ fn issue(kind: Kind, proven: bool, facts: Vec<String>, detail: impl Into<String>
     }
 }
 
-/// Audit a proposal against the active revision. Pass the main module's bytes
+fn subject_key(subject: &str) -> Option<(String, u32)> {
+    let (module, hex) = subject.split_once("+0x")?;
+    let module = module.to_ascii_lowercase();
+    if !is_valid_sha256(&module) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((module, u32::from_str_radix(hex, 16).ok()?))
+}
+
+/// Audit a proposal against the active revision. Pass the subject module's bytes
 /// to check a signature; without them the signature check is a limitation.
 ///
 /// # Errors
@@ -204,73 +217,77 @@ pub fn audit(out: &Path, exe: Option<&[u8]>, proposal: &Proposal) -> Result<Audi
     } else {
         None
     };
-    if let Some(bytes) = exe {
-        if file_sha256(bytes) != project.main_sha256 {
-            return Err(Error::BadSubject("bytes do not match this build".into()));
-        }
-    }
     let mut issues = Vec::new();
     let mut limitations = Vec::new();
     check_shape(proposal, &mut issues);
-    let entry = match function_key(&proposal.subject, &project.main_sha256) {
-        Ok(rva) => Some(rva),
-        Err(Error::BadSubject(why)) if why.contains("not in this build") => {
+    let key = subject_key(&proposal.subject);
+    let bytes_hash = exe.map(file_sha256);
+    if bytes_hash.as_ref().is_some_and(|hash| {
+        hash != &project.main_sha256
+            && !key
+                .as_ref()
+                .is_some_and(|(module, _)| module == hash && indexed(&project, module))
+    }) {
+        return Err(Error::BadSubject("bytes do not match this build".into()));
+    }
+    let mut subject = proposal.subject.clone();
+    if let Some((module, rva)) = key {
+        subject = format!("{module}+0x{rva:X}");
+        if !indexed(&project, &module) {
             issues.push(issue(
                 Kind::StaleModule,
                 true,
                 vec![],
-                "the subject names another module; old reviews stay with their module",
+                "the subject module is not indexed in this build",
             ));
-            None
-        }
-        Err(_) => {
-            issues.push(issue(
-                Kind::Malformed,
-                true,
-                vec![],
-                "the subject must be <module sha256>+0x<rva>",
-            ));
-            None
-        }
-    };
-    if entry.is_some() {
-        match &facts {
-            Some(set) => check_facts(set, proposal, &mut issues),
-            None => {
-                limitations.push("no observations in this revision".into());
-                if !proposal.support.is_empty() || !proposal.against.is_empty() {
-                    let cited = proposal.support.iter().chain(&proposal.against).cloned();
-                    issues.push(issue(
-                        Kind::UnknownEvidence,
-                        true,
-                        cited.collect(),
-                        "the revision has no facts to cite",
-                    ));
+        } else {
+            match &facts {
+                Some(set) => check_facts(set, proposal, &subject, &mut issues),
+                None => {
+                    limitations.push("no observations in this revision".into());
+                    if !proposal.support.is_empty() || !proposal.against.is_empty() {
+                        let cited = proposal.support.iter().chain(&proposal.against).cloned();
+                        issues.push(issue(
+                            Kind::UnknownEvidence,
+                            true,
+                            cited.collect(),
+                            "the revision has no facts to cite",
+                        ));
+                    }
                 }
             }
+            if let Some(text) = &proposal.signature {
+                let bytes = exe.filter(|_| bytes_hash.as_ref() == Some(&module));
+                check_signature(bytes, rva, text, &mut issues, &mut limitations);
+            }
         }
+    } else {
+        issues.push(issue(
+            Kind::Malformed,
+            true,
+            vec![],
+            "the subject must be <module sha256>+0x<rva>",
+        ));
     }
-    match (entry, &proposal.signature, exe) {
-        (_, None, _) | (None, _, _) => {}
-        (Some(rva), Some(text), Some(bytes)) => {
-            check_signature(bytes, rva, text, &mut issues, &mut limitations);
-        }
-        (Some(_), Some(_), None) => {
-            limitations.push("signature not checked: no module bytes".into());
-        }
-    }
-    limitations.push("lifetimes, return transport and state effects are not checked".into());
+    limitations.push(NO_CONTRACT.into());
     issues.sort_by(|a, b| (a.kind, &a.facts).cmp(&(b.kind, &b.facts)));
     issues.dedup();
     Ok(Audit {
         schema: SCHEMA,
         revision: project.revision.clone(),
         build: project.main_sha256.clone(),
-        subject: proposal.subject.clone(),
+        subject,
         outcome: outcome(&issues),
         issues,
         limitations,
     })
+}
+
+fn indexed(project: &Project, module: &str) -> bool {
+    project
+        .sources
+        .iter()
+        .any(|s| s.status == Status::Indexed && s.sha256.as_deref() == Some(module))
 }
 
 fn outcome(issues: &[Issue]) -> Outcome {
@@ -291,7 +308,7 @@ fn check_shape(p: &Proposal, issues: &mut Vec<Issue>) {
         || p.tags.len() > MAX_TAGS
         || p.tags
             .iter()
-            .any(|t| t.is_empty() || t.chars().count() > 32)
+            .any(|t| t.trim().is_empty() || t.chars().count() > 32)
         || p.support.len() > MAX_CITED
         || p.against.len() > MAX_CITED
         || p.fields.len() > MAX_CITED
@@ -318,7 +335,7 @@ fn check_shape(p: &Proposal, issues: &mut Vec<Issue>) {
             vec![],
             "an unknown role stays under review",
         )),
-        Claim::InferredRole if p.label.as_deref().is_none_or(str::is_empty) => {
+        Claim::InferredRole if p.label.as_deref().is_none_or(|s| s.trim().is_empty()) => {
             issues.push(issue(
                 Kind::Malformed,
                 true,
@@ -347,107 +364,182 @@ fn check_shape(p: &Proposal, issues: &mut Vec<Issue>) {
             ));
         }
     }
-    for id in p.against.iter().filter(|id| p.support.contains(id)) {
+    for id in p.against.iter().filter(|id| !seen.insert(*id)) {
         issues.push(issue(
             Kind::CopiedEvidence,
             true,
             vec![id.clone()],
-            "a fact is cited both for and against",
+            "a fact is repeated in or across citation lists",
         ));
     }
 }
 
-fn mentions(r: &Record, subject: &str) -> bool {
-    r.subject == subject || r.object == subject
+/// Keep the native evidence and its one-hop content context separate.
+/// An arbitrary predicate containing the address is not a native observation.
+#[derive(Default)]
+struct Citations<'a> {
+    known: BTreeMap<&'a str, Result<&'a Record, Kind>>,
+    domains: BTreeMap<&'a str, &'a str>,
+    direct: BTreeSet<&'a str>,
+    context: BTreeSet<&'a str>,
 }
 
-fn check_facts(set: &Observations, p: &Proposal, issues: &mut Vec<Issue>) {
-    let by_id: BTreeMap<&str, &Record> = set.records().iter().map(|r| (r.id.as_str(), r)).collect();
-    for id in p.support.iter().chain(&p.against) {
-        let Some(record) = by_id.get(id.as_str()) else {
-            issues.push(issue(
-                Kind::UnknownEvidence,
-                true,
-                vec![id.clone()],
-                "the cited fact is not in this revision",
-            ));
-            continue;
-        };
-        match set.sources().iter().find(|s| s.id == record.source) {
-            None => issues.push(issue(
-                Kind::MissingSource,
-                true,
-                vec![id.clone()],
-                "the cited fact has no source record",
-            )),
-            Some(s) if s.reader.starts_with("model.") || s.kind == "proposal" => {
-                issues.push(issue(
-                    Kind::ModelEvidence,
-                    true,
-                    vec![id.clone()],
-                    "a model's suggestion is not an independent fact",
-                ));
+impl<'a> Citations<'a> {
+    fn new(set: &'a Observations, subject: &str) -> Self {
+        let sources: BTreeMap<_, _> = set.sources().iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut index = Self::default();
+        let mut routes = BTreeSet::new();
+        for r in set.records() {
+            let value = match sources.get(r.source.as_str()) {
+                None => Err(Kind::MissingSource),
+                Some(s)
+                    if s.reader
+                        .trim()
+                        .split('.')
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("model"))
+                        || s.kind == "proposal" =>
+                {
+                    Err(Kind::ModelEvidence)
+                }
+                Some(_) => Ok(r),
+            };
+            index.known.insert(&r.id, value);
+            if value.is_err() {
+                continue;
             }
-            Some(_) => {}
+            let source = sources[r.source.as_str()];
+            index.domains.insert(&r.id, &source.domain);
+            match r.predicate.as_str() {
+                "routes_to" if r.object == subject => {
+                    routes.insert((&r.subject, &r.scope, &source.domain));
+                }
+                "calls" if r.subject == subject || r.object == subject => {}
+                "reads" | "writes" if r.subject == subject => {}
+                _ => continue,
+            }
+            index.direct.insert(&r.id);
+        }
+        let mut actions = BTreeSet::new();
+        for r in index.known.values().flatten() {
+            let source = sources[r.source.as_str()];
+            if r.predicate == "uses_selector"
+                && routes.contains(&(&r.object, &r.scope, &source.domain))
+            {
+                actions.insert((&r.subject, &source.domain, &source.sha256));
+                index.context.insert(&r.id);
+            }
+        }
+        for r in index.known.values().flatten() {
+            if r.predicate == "requests"
+                && actions.contains(&(&r.object, &r.scope, &sources[r.source.as_str()].sha256))
+            {
+                index.context.insert(&r.id);
+            }
+        }
+        index
+    }
+
+    fn check(&self, id: &str) -> Result<(), Kind> {
+        match self.known.get(id) {
+            None => Err(Kind::UnknownEvidence),
+            Some(Err(kind)) => Err(*kind),
+            Some(Ok(_)) if self.direct.contains(id) || self.context.contains(id) => Ok(()),
+            Some(Ok(_)) => Err(Kind::UnrelatedEvidence),
         }
     }
-    let support: Vec<&Record> = p
-        .support
-        .iter()
-        .filter_map(|id| by_id.get(id.as_str()).copied())
-        .collect();
-    if !support.is_empty() && !support.iter().any(|r| mentions(r, &p.subject)) {
+}
+
+fn check_facts(set: &Observations, p: &Proposal, subject: &str, issues: &mut Vec<Issue>) {
+    let index = Citations::new(set, subject);
+    for id in p.support.iter().chain(&p.against) {
+        if let Err(kind) = index.check(id) {
+            let detail = match kind {
+                Kind::MissingSource => "the cited fact has no source record",
+                Kind::ModelEvidence => "a model's suggestion is not an independent fact",
+                Kind::UnrelatedEvidence => "the cited fact is outside the subject's evidence",
+                _ => "the cited fact is not in this revision",
+            };
+            issues.push(issue(
+                kind,
+                kind != Kind::UnrelatedEvidence,
+                vec![id.clone()],
+                detail,
+            ));
+        }
+    }
+    if !p.support.is_empty()
+        && p.support
+            .iter()
+            .all(|id| index.context.contains(id.as_str()))
+    {
         issues.push(issue(
             Kind::UnrelatedEvidence,
             false,
             p.support.clone(),
-            "no supporting fact mentions the subject",
+            "no supporting fact directly mentions the subject",
         ));
     }
-    let routes: Vec<&Record> = set
-        .records()
-        .iter()
+    // Report one conflict per scoped selector, even if many sources
+    // repeat either side of it.
+    let mut routes = BTreeMap::<_, Vec<String>>::new();
+    for r in index
+        .known
+        .values()
+        .flatten()
         .filter(|r| r.predicate == "routes_to")
-        .collect();
-    for mine in routes.iter().filter(|r| r.object == p.subject) {
-        for other in routes
+    {
+        routes
+            .entry((&r.subject, &r.scope, index.domains[r.id.as_str()]))
+            .or_default()
+            .push(r.id.clone());
+    }
+    for ids in routes.into_values() {
+        let mine = ids
             .iter()
-            .filter(|r| r.subject == mine.subject && r.scope == mine.scope && r.object != p.subject)
-        {
+            .filter(|id| index.direct.contains(id.as_str()))
+            .count();
+        if mine > 0 && mine < ids.len() {
             issues.push(issue(
                 Kind::DuplicateSelector,
                 false,
-                vec![mine.id.clone(), other.id.clone()],
+                ids,
                 "the selector also routes to another handler in the same scope",
             ));
         }
     }
-    check_fields(set, p, issues);
+    check_fields(&index, p, issues);
 }
 
 /// `owner+0x28:u16` as (owner, offset, width in bytes).
 fn parse_field(text: &str) -> Option<(String, i64, u32)> {
     let (left, ty) = text.rsplit_once(':')?;
     let (owner, off) = left.rsplit_once('+')?;
-    let offset = i64::from_str_radix(off.strip_prefix("0x")?, 16).ok()?;
+    let hex = off.strip_prefix("0x")?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let offset = i64::from(u32::from_str_radix(hex, 16).ok()?);
     let width = match ty {
-        "ptr" => 8,
-        _ => {
-            let bits: u32 = ty.get(1..)?.parse().ok()?;
-            if !matches!(ty.as_bytes().first(), Some(b'u' | b'i' | b'f')) || bits % 8 != 0 {
-                return None;
-            }
-            bits / 8
-        }
+        "u8" | "i8" => 1,
+        "u16" | "i16" => 2,
+        "u32" | "i32" | "f32" => 4,
+        "u64" | "i64" | "f64" | "ptr" => 8,
+        _ => return None,
     };
-    (!owner.is_empty() && width > 0).then(|| (owner.to_string(), offset, width))
+    (!owner.trim().is_empty() && !owner.contains('+')).then(|| (owner.to_string(), offset, width))
 }
 
-fn check_fields(set: &Observations, p: &Proposal, issues: &mut Vec<Issue>) {
-    let observed: Vec<(&Record, (String, i64, u32))> = set
-        .records()
-        .iter()
-        .filter(|r| (r.predicate == "writes" || r.predicate == "reads") && r.subject == p.subject)
+fn check_fields(index: &Citations<'_>, p: &Proposal, issues: &mut Vec<Issue>) {
+    let observed: Vec<(&Record, (String, i64, u32))> = index
+        .known
+        .values()
+        .flatten()
+        .copied()
+        .filter(|r| {
+            (r.predicate == "writes" || r.predicate == "reads")
+                && index.direct.contains(r.id.as_str())
+        })
         .filter_map(|r| parse_field(&r.object).map(|f| (r, f)))
         .collect();
     for claim in &p.fields {
@@ -547,7 +639,7 @@ fn live_in(graph: &cfg::Graph) -> (BTreeMap<usize, u32>, BTreeMap<usize, u32>) {
 }
 
 fn check_signature(
-    exe: &[u8],
+    exe: Option<&[u8]>,
     entry: u32,
     text: &str,
     issues: &mut Vec<Issue>,
@@ -560,6 +652,12 @@ fn check_signature(
             return;
         }
     };
+    let Some(exe) = exe else {
+        let why = "signature not checked: no module bytes matching the subject";
+        limitations.push(why.into());
+        issues.push(issue(Kind::UncheckedSignature, false, vec![], why));
+        return;
+    };
     let graph = match PeImage::from_file_bytes(exe)
         .map_err(|e| e.to_string())
         .and_then(|image| cfg::from_image(&image, Rva(entry)))
@@ -567,6 +665,7 @@ fn check_signature(
         Ok(g) => g,
         Err(why) => {
             limitations.push(format!("signature not checked: {why}"));
+            issues.push(issue(Kind::UncheckedSignature, false, vec![], why));
             return;
         }
     };
@@ -690,38 +789,49 @@ pub struct Review {
     pub rejected: Vec<(usize, String)>,
 }
 
-/// Fold critiques into an audit. A critique is rejected when its subject
-/// differs, it cites a fact outside this revision, or it claims a
-/// contradiction without citing anything. Any rejection keeps the result at
-/// least at [`Outcome::NeedsEvidence`].
+/// Fold critiques into an audit. Each critique must cite independent facts
+/// relevant to the subject. Rejections keep the outcome under review.
 ///
 /// # Errors
-/// Unreadable project.
+/// Unreadable project or an audit from a different revision or build.
 pub fn review(out: &Path, audit: Audit, critiques: Vec<Critique>) -> Result<Review, Error> {
     let project = Project::open(out).map_err(Error::Project)?;
-    let known: BTreeSet<String> = if project.has_observations() {
-        project
-            .observations(out)
-            .map_err(Error::Project)?
-            .records()
-            .iter()
-            .map(|r| r.id.clone())
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    if audit.revision != project.revision || audit.build != project.main_sha256 {
+        return Err(Error::BadSubject(
+            "audit is not from the active build and revision".into(),
+        ));
+    }
+    let set = project
+        .has_observations()
+        .then(|| project.observations(out))
+        .transpose()
+        .map_err(Error::Project)?;
+    let index = set
+        .as_ref()
+        .map(|set| Citations::new(set, &audit.subject))
+        .unwrap_or_default();
     let mut outcome = audit.outcome;
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for (i, c) in critiques.into_iter().enumerate() {
-        let why = if c.subject != audit.subject {
+        let mut seen = BTreeSet::new();
+        let why = if subject_key(&c.subject)
+            .is_none_or(|(module, rva)| format!("{module}+0x{rva:X}") != audit.subject)
+        {
             Some("subject differs".to_string())
-        } else if let Some(bad) = c.facts.iter().find(|f| !known.contains(*f)) {
-            Some(format!("cites unknown fact {bad}"))
-        } else if c.outcome == Outcome::Contradicted && c.facts.is_empty() {
-            Some("a contradiction must cite facts".into())
+        } else if c.facts.is_empty() || c.facts.len() > MAX_CITED {
+            Some("a critique must cite a bounded list of facts".into())
+        } else if c.reason.trim().is_empty() {
+            Some("a critique must give a reason".into())
+        } else if c.facts.iter().any(|id| !seen.insert(id)) {
+            Some("a critique cannot repeat a fact".into())
         } else {
-            None
+            c.facts.iter().find_map(|id| {
+                index.check(id).err().map(|kind| match kind {
+                    Kind::UnknownEvidence => format!("cites unknown fact {id}"),
+                    _ => format!("invalid citation {id}: {kind:?}"),
+                })
+            })
         };
         match why {
             Some(why) => {
@@ -740,4 +850,83 @@ pub fn review(out: &Path, audit: Audit, critiques: Vec<Critique>) -> Result<Revi
         accepted,
         rejected,
     })
+}
+const NO_CONTRACT: &str = "lifetimes, return transport and state effects are not checked";
+
+/// Optional comparison supplied separately from a naming proposal. The
+/// reviewed record is a reference for comparison, never a grant of authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractPair {
+    /// Exact project revision.
+    pub revision: String,
+    /// Build-scoped function under review.
+    pub subject: String,
+    /// Positive version of the use contract.
+    pub contract_revision: u32,
+    /// Independently reviewed reference.
+    pub reviewed: crate::contract::Contract,
+    /// Candidate use of that same function.
+    pub proposed: crate::contract::Contract,
+}
+
+/// Add use-contract checks before optional critique. Omitting the pair
+/// preserves the original naming-only audit.
+///
+/// # Errors
+/// As for [audit], plus a mismatched review identity or stale revision.
+pub fn audit_with_contracts(
+    out: &Path,
+    exe: Option<&[u8]>,
+    proposal: &Proposal,
+    pair: Option<&ContractPair>,
+) -> Result<Audit, Error> {
+    let mut result = audit(out, exe, proposal)?;
+    let Some(pair) = pair else { return Ok(result) };
+    if pair.contract_revision == 0
+        || pair.revision != result.revision
+        || subject_key(&pair.subject).is_none()
+        || subject_key(&pair.subject) != subject_key(&result.subject)
+    {
+        return Err(Error::BadSubject(
+            "contract subject, version or revision mismatch".into(),
+        ));
+    }
+    result.limitations.retain(|s| s != NO_CONTRACT);
+    result
+        .limitations
+        .push("contract comparison checks declarations only, not runtime behavior".into());
+    for finding in crate::contract::compare(&pair.reviewed, &pair.proposed) {
+        result.issues.push(issue(
+            Kind::ContractMismatch,
+            finding.proven,
+            vec![],
+            format!(
+                "contract {:?} is {}",
+                finding.dimension,
+                if finding.proven {
+                    "inconsistent"
+                } else {
+                    "unverified"
+                }
+            ),
+        ));
+    }
+    match (&proposal.signature, pair.proposed.signature()) {
+        (Some(text), Some(signature)) if FnSig::parse(text).as_ref() == Ok(&signature) => {}
+        (Some(_), Some(_)) => result.issues.push(issue(
+            Kind::ContractMismatch,
+            true,
+            vec![],
+            "proposal signature differs from the proposed contract",
+        )),
+        _ => result.issues.push(issue(
+            Kind::ContractMismatch,
+            false,
+            vec![],
+            "cannot compare the proposed use without a complete signature",
+        )),
+    }
+    result.outcome = outcome(&result.issues);
+    Ok(result)
 }

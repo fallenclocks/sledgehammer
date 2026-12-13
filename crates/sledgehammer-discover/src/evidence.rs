@@ -2,7 +2,7 @@
 //! the CLI and the MCP server.
 //!
 //! Every answer is a versioned [`Packet`] tied to the active revision. Long
-//! lists are paged with a cursor that names the revision and the next offset.
+//! lists are paged with a cursor that binds the revision, query and next offset.
 //! A cursor from another revision is refused with [`Error::StaleCursor`]. A
 //! subject is always build-scoped: a module digest plus RVA, an owner name or
 //! an exact key, never a bare address. Missing capabilities are reported as
@@ -34,7 +34,7 @@ pub const MAX_LIMIT: usize = 40;
 pub enum Error {
     /// The cursor belongs to a different revision.
     StaleCursor,
-    /// The cursor is malformed.
+    /// The cursor is malformed or belongs to a different query.
     BadCursor,
     /// A subject is not build-scoped or not well formed.
     BadSubject(String),
@@ -46,7 +46,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StaleCursor => f.write_str("stale cursor: the project revision changed"),
-            Self::BadCursor => f.write_str("malformed cursor"),
+            Self::BadCursor => f.write_str("malformed cursor or query mismatch"),
             Self::BadSubject(s) => write!(f, "bad subject: {s}"),
             Self::Project(s) => write!(f, "project: {s}"),
         }
@@ -114,21 +114,49 @@ fn open(out: &Path) -> Result<Context, Error> {
     Ok(Context { project, facts })
 }
 
-fn offset(page: &Page, revision: &str) -> Result<usize, Error> {
-    let Some(cursor) = &page.cursor else {
+#[derive(Serialize)]
+enum Query<'a> {
+    Explain,
+    Struct,
+    Function,
+    Slice {
+        operand: &'a str,
+        direction: Direction,
+    },
+}
+
+// Page size may change between requests. Include the offset in the digest to
+// catch accidental edits. This is a consistency check, not authentication.
+fn cursor(revision: &str, query: &Query<'_>, subject: &str, at: usize) -> String {
+    let key = json!([PACKET, revision, query, subject, at]);
+    let digest = file_sha256(key.to_string().as_bytes());
+    format!("{revision}:{at}:{digest}")
+}
+
+fn offset(page: &Page, revision: &str, query: &Query<'_>, subject: &str) -> Result<usize, Error> {
+    let Some(token) = &page.cursor else {
         return Ok(0);
     };
-    let (rev, at) = cursor.split_once(':').ok_or(Error::BadCursor)?;
-    let at: usize = at.parse().map_err(|_| Error::BadCursor)?;
+    let mut parts = token.split(':');
+    let rev = parts.next().ok_or(Error::BadCursor)?;
+    let at = parts
+        .next()
+        .ok_or(Error::BadCursor)?
+        .parse()
+        .map_err(|_| Error::BadCursor)?;
+    // Preserve stale-revision diagnostics even for legacy revision:offset cursors.
     if rev != revision {
         return Err(Error::StaleCursor);
+    }
+    if *token != cursor(revision, query, subject, at) {
+        return Err(Error::BadCursor);
     }
     Ok(at)
 }
 
 fn paged(
     ctx: &Context,
-    subject: &str,
+    (query, subject): (Query<'_>, &str),
     status: Status,
     data: Value,
     items: Vec<Value>,
@@ -136,11 +164,11 @@ fn paged(
     limitations: Vec<String>,
 ) -> Result<Packet, Error> {
     let revision = &ctx.project.revision;
-    let start = offset(page, revision)?;
+    let start = offset(page, revision, &query, subject)?;
     let limit = page.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let total = items.len();
     let end = start.saturating_add(limit).min(total);
-    let next = (end < total).then(|| format!("{revision}:{end}"));
+    let next = (end < total).then(|| cursor(revision, &query, subject, end));
     Ok(Packet {
         schema: PACKET,
         revision: revision.clone(),
@@ -204,7 +232,7 @@ pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
         let limits = vec!["no observations in this revision".into()];
         return paged(
             &ctx,
-            key,
+            (Query::Explain, key),
             Status::Unknown,
             Value::Null,
             Vec::new(),
@@ -236,7 +264,7 @@ pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
     };
     paged(
         &ctx,
-        key,
+        (Query::Explain, key),
         status,
         data,
         interleave(support, conflict),
@@ -245,20 +273,18 @@ pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
     )
 }
 
-fn parse_field(key: &str) -> Option<(&str, u64, &str)> {
+fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
     let (owner, rest) = key.split_once('+')?;
     let (offset, width) = rest.split_once(':')?;
-    let offset = u64::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;
-    Some((owner, offset, width))
-}
-
-fn bytes(width: &str) -> u64 {
-    match width {
+    let offset = u32::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;
+    let bytes = match width {
         "u8" => 1,
         "u16" => 2,
         "u32" => 4,
-        _ => 8,
-    }
+        "u64" => 8,
+        _ => return None,
+    };
+    Some((owner, u64::from(offset), bytes))
 }
 
 /// Fields observed on one owner, with writer and reader functions,
@@ -275,7 +301,7 @@ pub fn inspect_struct(out: &Path, owner: &str, page: &Page) -> Result<Packet, Er
         let limits = vec!["no observations in this revision".into()];
         return paged(
             &ctx,
-            owner,
+            (Query::Struct, owner),
             Status::Unknown,
             Value::Null,
             Vec::new(),
@@ -295,7 +321,7 @@ pub fn inspect_struct(out: &Path, owner: &str, page: &Page) -> Result<Packet, Er
         if o != owner {
             continue;
         }
-        let entry = fields.entry((off, bytes(w), r.object.clone())).or_default();
+        let entry = fields.entry((off, w, r.object.clone())).or_default();
         if r.predicate == "writes" {
             entry.0.insert(&r.subject);
         } else {
@@ -338,7 +364,15 @@ pub fn inspect_struct(out: &Path, owner: &str, page: &Page) -> Result<Packet, Er
         "owner_basis": if inferred { "inferred_registry_argument" } else { "named_by_observation" },
         "layout": "partial: observed accesses only, no size or type",
     });
-    paged(&ctx, owner, status, data, items, page, Vec::new())
+    paged(
+        &ctx,
+        (Query::Struct, owner),
+        status,
+        data,
+        items,
+        page,
+        Vec::new(),
+    )
 }
 
 /// Parse a build-scoped function `sha256+0xRVA` against the project's build.
@@ -367,7 +401,7 @@ pub fn function_evidence(out: &Path, function: &str, page: &Page) -> Result<Pack
         let limits = vec!["no observations in this revision".into()];
         return paged(
             &ctx,
-            &canonical,
+            (Query::Function, &canonical),
             Status::Unknown,
             Value::Null,
             Vec::new(),
@@ -404,11 +438,20 @@ pub fn function_evidence(out: &Path, function: &str, page: &Page) -> Result<Pack
         Status::Ok
     };
     let limits = vec!["callers and callees are limited to observed or derived facts".into()];
-    paged(&ctx, &canonical, status, data, items, page, limits)
+    paged(
+        &ctx,
+        (Query::Function, &canonical),
+        status,
+        data,
+        items,
+        page,
+        limits,
+    )
 }
 
 /// Direction of a dataflow slice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// Instructions that define the base of the memory operand at the site.
     Definitions,
@@ -494,9 +537,47 @@ pub fn slice_dataflow(
     };
     let subject = format!("{}+0x{entry:X}@0x{site:X}", ctx.project.main_sha256);
     let data = json!({
-        "direction": match direction { Direction::Definitions => "definitions", Direction::Uses => "uses" },
+        "direction": direction,
         "operand": operand,
         "arguments": "RCX, RDX, R8 and R9 are identities 1 to 4",
     });
-    paged(&ctx, &subject, status, data, items, page, limits)
+    paged(
+        &ctx,
+        (Query::Slice { operand, direction }, &subject),
+        status,
+        data,
+        items,
+        page,
+        limits,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_widths_are_explicit() {
+        assert_eq!(parse_field("owner+0x10:u64"), Some(("owner", 16, 8)));
+        assert_eq!(parse_field("owner+0x10:u128"), None);
+        assert_eq!(parse_field("owner+0x10:"), None);
+    }
+
+    #[test]
+    fn slice_cursor_binds_filters_and_site() {
+        let slice = |operand, direction| Query::Slice { operand, direction };
+        let query = slice("base", Direction::Uses);
+        let page = Page {
+            cursor: Some(cursor("rev", &query, "fn@1", 1)),
+            limit: None,
+        };
+        assert_eq!(offset(&page, "rev", &query, "fn@1"), Ok(1));
+        for (filter, site) in [
+            (slice("index", Direction::Uses), "fn@1"),
+            (slice("base", Direction::Definitions), "fn@1"),
+            (query, "fn@2"),
+        ] {
+            assert_eq!(offset(&page, "rev", &filter, site), Err(Error::BadCursor));
+        }
+    }
 }

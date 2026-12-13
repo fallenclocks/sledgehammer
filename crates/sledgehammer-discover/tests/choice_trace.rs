@@ -1320,3 +1320,50 @@ fn a_shared_helper_writes_for_each_caller_separately() {
         .iter()
         .any(|r| r.predicate == "writes" && r.subject == address(w.function)));
 }
+
+#[test]
+fn contract_checks_bind_to_the_active_revision_and_do_not_trust_matching_labels() {
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    let project = Project::open(&f.project()).unwrap();
+    let subject = format!("{}+0x{HELPER:X}", f.build);
+    let facts = project.observations(&f.project()).unwrap();
+    let write = facts
+        .records()
+        .iter()
+        .find(|r| r.predicate == "writes" && r.subject == subject)
+        .unwrap();
+    let proposal = json!({"subject":subject,"status":"inferred_role","label":"SetQuestStep","support":[write.id],"signature":"fn(ptr, u16)"});
+    let contract = json!({"receiver":{"instance":"Quest"},"parameters":["ptr","u16"],"return_transport":{"direct":"void"},"lifetime":"call","thread":"main","phase":"update","error_path":"infallible","state_effect":"write"});
+    let mut pair = json!({"subject":subject,"revision":project.revision,"contract_revision":1,"reviewed":contract,"proposed":contract});
+    fs::write(f.tmp.path().join("proposal.json"), proposal.to_string()).unwrap();
+    let check = |pair: &serde_json::Value| {
+        fs::write(f.tmp.path().join("pair.json"), pair.to_string()).unwrap();
+        f.cli(&[
+            "audit",
+            "--project",
+            "project",
+            "--proposal",
+            "proposal.json",
+            "--exe",
+            "install/game.exe",
+            "--contracts",
+            "pair.json",
+        ])
+    };
+    assert_eq!(check(&pair)["outcome"], "consistent_with_packet");
+    pair["proposed"]["lifetime"] = json!(null);
+    assert_eq!(check(&pair)["outcome"], "needs_evidence");
+    pair["proposed"]["state_effect"] = json!("read_only");
+    let report = check(&pair);
+    assert_eq!(report["outcome"], "contradicted");
+    assert_eq!(report["issues"][0]["kind"], "contract_mismatch");
+    pair["revision"] = json!("old");
+    assert!(audit::audit_with_contracts(
+        &f.project(),
+        Some(&f.exe),
+        &serde_json::from_value(proposal).unwrap(),
+        Some(&serde_json::from_value(pair).unwrap())
+    )
+    .is_err());
+}

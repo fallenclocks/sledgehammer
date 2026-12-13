@@ -53,6 +53,7 @@ pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
 pub mod cfg;
+pub mod contract;
 pub mod decode;
 pub mod dehash;
 pub mod discover;

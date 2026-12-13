@@ -62,6 +62,7 @@ Game strings and names (keep on your PC):
         [--direction definitions|uses] [--operand base]
                                         bounded, paged evidence packets (private)
   audit --project <p> --proposal <proposal.json> [--exe <game.exe>] [--critiques <c.json>]
+        [--contracts <pair.json>]
                                         check a naming proposal against the facts; no model
   name-local --project <p> --exe <game.exe> --model <name> --base-url http://127.0.0.1:<port>/v1
         [--timeout-ms N] [--max-context N] [--max-output N] [--attempts N] [--budget N]
@@ -997,7 +998,7 @@ fn run_audit(args: &[String]) -> Result<ExitCode, String> {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         if !matches!(
             flag.as_str(),
-            "--project" | "--proposal" | "--exe" | "--critiques"
+            "--project" | "--proposal" | "--exe" | "--critiques" | "--contracts"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!("unexpected argument for audit: {flag}"));
@@ -1013,7 +1014,12 @@ fn run_audit(args: &[String]) -> Result<ExitCode, String> {
     let proposal: Proposal = serde_json::from_slice(&read(need("--proposal")?)?)
         .map_err(|e| format!("proposal: {e}"))?;
     let exe = flags.get("--exe").map(|p| read(p)).transpose()?;
-    let result = audit::audit(project, exe.as_deref(), &proposal);
+    let contracts = flags
+        .get("--contracts")
+        .map(|path| serde_json::from_slice(&read(path)?).map_err(|e| format!("contracts: {e}")))
+        .transpose()?;
+    let result =
+        audit::audit_with_contracts(project, exe.as_deref(), &proposal, contracts.as_ref());
     let result = match (result, flags.get("--critiques")) {
         (Ok(a), Some(path)) => {
             let critiques: Vec<Critique> =
