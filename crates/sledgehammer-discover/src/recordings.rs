@@ -696,6 +696,9 @@ pub struct Comparison {
     pub catalog_only: Option<usize>,
     /// Per verified session.
     pub sessions: Vec<SessionCounts>,
+    /// Some sessions counted leaf functions and others stack functions; the
+    /// `sampled` and `catalog_only` totals union both kinds.
+    pub mixed_counts: bool,
 }
 
 /// Counts what each source adds. `disk` is the main module's function starts from
@@ -755,6 +758,8 @@ pub fn compare(import: &Import, disk: Option<&BTreeSet<u32>>) -> Comparison {
         harvests,
         combined: combined.as_ref().map(|c| counts(c, &[])),
         catalog_only: disk.map(|d| d.difference(&sampled_all).count()),
+        mixed_counts: sessions.iter().any(|s| s.count == "leaf")
+            && sessions.iter().any(|s| s.count == "stack"),
         sessions,
     }
 }
@@ -1055,6 +1060,69 @@ pub fn review_moment(
     }
 }
 
+/// Usable sessions of one build: verified ones, or, without a selected EXE, the
+/// unchecked sessions of the build most sessions name. RVAs of different builds are
+/// never pooled. Returns the sessions and how many usable sessions were left out.
+#[must_use]
+pub fn one_build(import: &Import) -> (Vec<(&Session, &Trace)>, usize) {
+    let usable: Vec<(&Session, &Trace)> = import
+        .sessions
+        .iter()
+        .zip(&import.traces)
+        .filter(|(s, _)| matches!(s.identity, Identity::Verified | Identity::Unchecked))
+        .collect();
+    let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
+    for (s, _) in &usable {
+        *builds.entry(s.exe_sha256.as_str()).or_default() += 1;
+    }
+    let Some(build) = builds
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(b, _)| (*b).to_owned())
+    else {
+        return (Vec::new(), 0);
+    };
+    let total = usable.len();
+    let kept: Vec<_> = usable
+        .into_iter()
+        .filter(|(s, _)| s.exe_sha256 == build)
+        .collect();
+    let left = total - kept.len();
+    (kept, left)
+}
+
+/// Sessions named by `digests`, which must all be usable and of one build.
+///
+/// # Errors
+/// A digest names no usable session, or the sessions span builds.
+pub fn sessions_of<'a>(
+    import: &'a Import,
+    digests: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<(&'a Session, &'a Trace)>, String> {
+    let mut out: Vec<(&Session, &Trace)> = Vec::new();
+    for d in digests.into_iter().collect::<BTreeSet<_>>() {
+        let hit = import
+            .sessions
+            .iter()
+            .zip(&import.traces)
+            .find(|(s, _)| {
+                s.trace_sha256 == d
+                    && matches!(s.identity, Identity::Verified | Identity::Unchecked)
+            })
+            .ok_or_else(|| format!("no usable session with digest {d}"))?;
+        out.push(hit);
+    }
+    if out
+        .windows(2)
+        .any(|p| p[0].0.exe_sha256 != p[1].0.exe_sha256)
+    {
+        return Err(
+            "labelled sessions come from different builds; score one build at a time".into(),
+        );
+    }
+    Ok(out)
+}
+
 /// Repeated moments across every usable session of one build, grouped by profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Groups {
@@ -1064,6 +1132,8 @@ pub struct Groups {
     pub sessions: usize,
     /// Sessions left out because their count type differs.
     pub other_count: usize,
+    /// Usable sessions left out because they name another build.
+    pub other_build: usize,
     /// Every change found, with its session.
     pub members: Vec<sledgehammer_trace::profiles::Member>,
     /// Groups, best first; one-offs last and never upgraded.
@@ -1078,12 +1148,7 @@ pub fn group_moments(import: &Import) -> Groups {
     use sledgehammer_trace::profiles::{changes, group, idf, Member, Params};
     use sledgehammer_trace::{has_leaf, Count};
 
-    let usable: Vec<(&Session, &Trace)> = import
-        .sessions
-        .iter()
-        .zip(&import.traces)
-        .filter(|(s, _)| matches!(s.identity, Identity::Verified | Identity::Unchecked))
-        .collect();
+    let (usable, other_build) = one_build(import);
     let leaf = usable.iter().filter(|(_, t)| has_leaf(t)).count();
     let count = if leaf * 2 >= usable.len() && leaf > 0 {
         Count::Leaf
@@ -1112,6 +1177,7 @@ pub fn group_moments(import: &Import) -> Groups {
         count,
         sessions: same.len(),
         other_count: usable.len() - same.len(),
+        other_build,
         members,
         groups,
     }

@@ -765,18 +765,13 @@ fn review(args: &[String]) -> Result<ExitCode, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let labels: Vec<Label> =
             serde_json::from_slice(&bytes).map_err(|e| format!("--labels: {e}"))?;
-        let sessions: Vec<(&str, &sledgehammer_trace::Trace)> = found
-            .sessions
+        let picked = sledgehammer_discover::recordings::sessions_of(
+            &found,
+            labels.iter().map(|l| l.trace.as_str()),
+        )?;
+        let sessions: Vec<(&str, &sledgehammer_trace::Trace)> = picked
             .iter()
-            .zip(&found.traces)
-            .filter(|(s, _)| {
-                matches!(
-                    s.identity,
-                    sledgehammer_discover::recordings::Identity::Verified
-                        | sledgehammer_discover::recordings::Identity::Unchecked
-                )
-            })
-            .map(|(s, t)| (s.trace_sha256.as_str(), t))
+            .map(|(s, t)| (s.trace_sha256.as_str(), *t))
             .collect();
         print(&score(&sessions, &labels, &Params::default()))?;
         return Ok(ExitCode::SUCCESS);

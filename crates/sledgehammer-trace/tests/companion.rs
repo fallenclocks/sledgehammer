@@ -93,7 +93,7 @@ fn damaged_companions_are_skipped_line_by_line() {
     fs::write(dir.path().join("state.jsonl"), "{not json\n").unwrap();
     fs::write(
         dir.path().join("paths.jsonl"),
-        "{\"type\":\"count\",\"t_ms\":0,\"id\":9,\"count\":1}\n",
+        "{\"type\":\"count\",\"session\":\"s\",\"t_ms\":0,\"id\":9,\"count\":1}\n",
     )
     .unwrap();
     let c = Companions::load(dir.path(), "s");
@@ -107,12 +107,14 @@ fn unresolved_frames_are_never_bridged_into_calls() {
     write_lines(
         &dir.path().join("paths.jsonl"),
         &[
-            json!({"type":"path","id":1,"thread":7,"frames":[16, null, 32, 48]}),
-            json!({"type":"count","t_ms":0,"id":1,"count":3}),
-            json!({"type":"dropped","t_ms":0,"count":2}),
+            json!({"type":"path","session":"s","id":1,"thread":7,"frames":[16, null, 32, 48]}),
+            json!({"type":"path","session":"other","id":2,"thread":7,"frames":[1, 2]}),
+            json!({"type":"count","session":"s","t_ms":0,"id":1,"count":3}),
+            json!({"type":"dropped","session":"s","t_ms":0,"count":2}),
         ],
     );
-    let t = PathTable::read(dir.path());
+    let t = PathTable::read(dir.path(), "s");
+    assert_eq!(t.paths.len(), 1, "another session's paths stay out");
     let edges = t.edges();
     assert_eq!(edges.get(&(32, 48)), Some(&3));
     assert!(

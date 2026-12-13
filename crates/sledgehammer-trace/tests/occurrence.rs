@@ -152,11 +152,13 @@ fn a_single_positive_is_exploratory() {
 fn focus_loss_overlap_and_detector_labels_are_dropped_with_reasons() {
     let (mut t, mut labels) = fixture(true);
     // Focus lost inside the first positive trial.
-    t.events.push(Event {
-        t: 2200,
-        kind: "focus_lost".into(),
-        detail: String::new(),
-    });
+    for (at, detail) in [(2200, "lost"), (2300, "gained")] {
+        t.events.push(Event {
+            t: at,
+            kind: "focus".into(),
+            detail: detail.into(),
+        });
+    }
     // A second positive overlapping the second trial, in another cohort.
     labels.push(Label {
         cohort: "other".into(),
@@ -177,12 +179,86 @@ fn focus_loss_overlap_and_detector_labels_are_dropped_with_reasons() {
 }
 
 #[test]
-fn a_window_straddling_the_boundary_makes_a_trial_incomplete() {
+fn labels_off_the_window_clock_lose_only_the_straddling_windows() {
     let (t, mut labels) = fixture(true);
     for l in &mut labels {
-        l.t_ms += 50;
+        l.t_ms += 37;
     }
     let o = score(&[(ID, &t)], &labels, &Params::default());
-    assert_eq!(o.dropped.incomplete, 30);
+    assert_eq!(o.dropped.incomplete, 0);
+    assert_eq!(o.status, Status::Scored);
+    assert_eq!(o.trials["positive/brief"], 10);
+    // The window at the trigger straddles it and is left out: two brief-handler
+    // windows (slot 0) are lost, the rest still rank first.
+    assert_eq!(o.functions[0].rva, BRIEF);
+    assert_eq!(o.functions[0].positive, 5);
+}
+
+#[test]
+fn everything_between_focus_lost_and_gained_is_left_out() {
+    let (mut t, labels) = fixture(true);
+    for (at, detail) in [(1_000, "lost"), (95_000, "gained")] {
+        t.events.push(Event {
+            t: at,
+            kind: "focus".into(),
+            detail: detail.into(),
+        });
+    }
+    t.events.sort_by_key(|e| e.t);
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.dropped.loading_or_focus, 30);
+    assert!(!o.can_certify);
     assert_eq!(o.status, Status::InsufficientControls);
+}
+
+#[test]
+fn press_and_release_of_one_action_merge_and_weak_labels_never_certify() {
+    use sledgehammer_trace::occurrence::Instant;
+    let (t, mut labels) = fixture(true);
+    let releases: Vec<Label> = labels
+        .iter()
+        .filter(|l| l.role == Role::Positive)
+        .map(|l| Label {
+            t_ms: l.t_ms + 80,
+            instant: Instant::KeyUp,
+            ..l.clone()
+        })
+        .collect();
+    labels.extend(releases);
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.dropped.merged_duplicates, 10);
+    assert_eq!(o.dropped.overlapping, 0);
+    assert!(o.can_certify);
+    let p = Params {
+        instant: Some(Instant::KeyUp),
+        ..Params::default()
+    };
+    let o = score(&[(ID, &t)], &labels, &p);
+    assert_eq!(o.dropped.other_instant, 30);
+
+    // Recollected times are scored but never certify.
+    let (t, mut labels) = fixture(true);
+    for l in labels.iter_mut().filter(|l| l.role == Role::Positive) {
+        l.source = Source::Recollection;
+    }
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.status, Status::Scored);
+    assert!(!o.can_certify);
+
+    // One control trial is not enough.
+    let (t, labels) = fixture(true);
+    let few: Vec<Label> = labels
+        .iter()
+        .filter(|l| l.role == Role::Positive || l.t_ms == 32_000)
+        .cloned()
+        .collect();
+    let o = score(&[(ID, &t)], &few, &Params::default());
+    assert_eq!(o.status, Status::Scored);
+    assert!(!o.can_certify);
+
+    // A label less certain than the span after is left out.
+    let (t, mut labels) = fixture(true);
+    labels[0].uncertainty_ms = 2000;
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.dropped.uncertain, 1);
 }

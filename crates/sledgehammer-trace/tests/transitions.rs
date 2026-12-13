@@ -125,3 +125,18 @@ fn review_shows_the_selection_beside_its_neighbors() {
     assert_eq!(r.falling.len(), 5);
     assert_eq!(r.events, vec![(15_500, "marker: here".to_owned())]);
 }
+
+#[test]
+fn an_unfocused_stretch_is_left_out_whole() {
+    let mut t = session(40, |s| if s < 20 { 300 } else { 60 }, &[], true);
+    for (at, detail) in [(15_000, "lost"), (25_000, "gained")] {
+        t.events.push(sledgehammer_trace::Event {
+            t: at,
+            kind: "focus".into(),
+            detail: detail.into(),
+        });
+    }
+    let d = detect(&t, None, &Params::default());
+    assert_eq!(d.complete_bins, 30);
+    assert!(d.moments.is_empty(), "{:#?}", d.moments);
+}

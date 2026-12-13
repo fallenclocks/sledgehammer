@@ -505,3 +505,40 @@ fn groups_search_every_session_of_the_build() {
     assert_eq!(best.sessions, 2);
     assert!(serde_json::to_string(&groups).is_ok());
 }
+
+#[test]
+fn builds_are_never_pooled_without_an_exe() {
+    let g = game();
+    let other = "cd".repeat(32);
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        &dir.path().join("a/record/x.shtrace"),
+        &v2(&g.sha, g.f[8], 30, true),
+    );
+    put(
+        &dir.path().join("b/record/y.shtrace"),
+        &v2(&g.sha, g.f[8], 31, true),
+    );
+    put(
+        &dir.path().join("c/record/z.shtrace"),
+        &v2(&other, g.f[8], 30, true),
+    );
+    let found = import(dir.path(), None);
+    let (kept, left) = sledgehammer_discover::recordings::one_build(&found);
+    assert_eq!((kept.len(), left), (2, 1));
+    assert!(kept.iter().all(|(s, _)| s.exe_sha256 == g.sha));
+    assert_eq!(
+        sledgehammer_discover::recordings::group_moments(&found).other_build,
+        1
+    );
+    let digests: Vec<&str> = found
+        .sessions
+        .iter()
+        .map(|s| s.trace_sha256.as_str())
+        .collect();
+    assert!(
+        sledgehammer_discover::recordings::sessions_of(&found, digests)
+            .unwrap_err()
+            .contains("different builds")
+    );
+}

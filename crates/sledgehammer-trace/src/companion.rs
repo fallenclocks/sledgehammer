@@ -10,8 +10,8 @@
 //!   References that are absolute, climb out of the directory or pass through a link
 //!   are refused. A frame not marked as the game window is refused. Gaps (focus lost,
 //!   budget, full queue) are records of their own.
-//! * `paths.jsonl`: thread-scoped ordered sampled paths, interned once, then counts
-//!   per window. An unresolved frame is `null`: [`PathTable::edges`] never bridges it
+//! * `paths.jsonl`: thread-scoped ordered sampled paths per session, interned once,
+//!   then counts per window. An unresolved frame is `null`: [`PathTable::edges`] never bridges it
 //!   into a call.
 //! * `state.jsonl`: observations of a field from permitted tools, with previous and
 //!   current values as observed. Missing values stay missing; nothing is interpolated.
@@ -134,7 +134,26 @@ pub fn resolve(dir: &Path, reference: &str) -> Result<PathBuf, String> {
     Ok(at)
 }
 
+/// Largest companion file read.
+pub const MAX_COMPANION_BYTES: u64 = 64 << 20;
+
 fn lines<T: for<'de> Deserialize<'de>>(path: &Path, refused: &mut Vec<String>) -> Vec<T> {
+    // Regular files only: no links, nothing oversized.
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_COMPANION_BYTES => {}
+        Ok(m) if m.is_file() => {
+            refused.push(format!(
+                "{}: larger than {MAX_COMPANION_BYTES} bytes",
+                path.display()
+            ));
+            return Vec::new();
+        }
+        Ok(_) => {
+            refused.push(format!("{}: not a regular file", path.display()));
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -205,6 +224,8 @@ pub fn read_visual(dir: &Path, session: &str) -> Visual {
 pub enum PathRecord {
     /// An interned path, outermost frame first. `None` is an unresolved frame.
     Path {
+        /// Session ID shared with the trace.
+        session: String,
         /// Path ID.
         id: u32,
         /// Thread the path was sampled on.
@@ -214,6 +235,8 @@ pub enum PathRecord {
     },
     /// Samples of a path in one window.
     Count {
+        /// Session ID.
+        session: String,
         /// Window start, trace clock.
         t_ms: u64,
         /// Path ID.
@@ -223,6 +246,8 @@ pub enum PathRecord {
     },
     /// Paths not recorded in one window (budget).
     Dropped {
+        /// Session ID.
+        session: String,
         /// Window start.
         t_ms: u64,
         /// Samples dropped.
@@ -244,26 +269,42 @@ pub struct PathTable {
 }
 
 impl PathTable {
-    /// Reads `paths.jsonl`; absent means paths were not captured.
+    /// Reads the paths of `session` from `paths.jsonl`; absent means paths were not
+    /// captured.
     #[must_use]
-    pub fn read(dir: &Path) -> Self {
+    pub fn read(dir: &Path, session: &str) -> Self {
         let mut t = Self::default();
         let records: Vec<PathRecord> = lines(&dir.join("paths.jsonl"), &mut t.refused);
         for r in records {
             match r {
-                PathRecord::Path { id, thread, frames } => {
+                PathRecord::Path {
+                    session: s,
+                    id,
+                    thread,
+                    frames,
+                } if s == session => {
                     t.paths.insert(id, (thread, frames));
                 }
-                PathRecord::Count { t_ms, id, count } => {
+                PathRecord::Count {
+                    session: s,
+                    t_ms,
+                    id,
+                    count,
+                } if s == session => {
                     if t.paths.contains_key(&id) {
                         t.counts.push((t_ms, id, count));
                     } else {
                         t.refused.push(format!("count for unknown path {id}"));
                     }
                 }
-                PathRecord::Dropped { t_ms, count } => {
+                PathRecord::Dropped {
+                    session: s,
+                    t_ms,
+                    count,
+                } if s == session => {
                     *t.dropped.entry(t_ms).or_default() += count;
                 }
+                _ => {}
             }
         }
         t.counts.sort_unstable();
@@ -391,7 +432,7 @@ impl Companions {
     #[must_use]
     pub fn load(dir: &Path, session: &str) -> Self {
         let visual = read_visual(dir, session);
-        let paths = PathTable::read(dir);
+        let paths = PathTable::read(dir, session);
         let (state, mut refused) = read_state(dir, session);
         refused.extend(visual.refused.iter().cloned());
         refused.extend(paths.refused.iter().cloned());

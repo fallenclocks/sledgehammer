@@ -5,7 +5,8 @@
 //! specified so it can serve as a regression mode:
 //!
 //! 1. Cut the trace into clock-aligned one-second bins. A bin is complete when all ten
-//!    of its 100 ms windows are present and no known load or focus loss falls in it.
+//!    of its 100 ms windows are present and it is free of loads, pauses and the
+//!    whole stretch between losing and regaining focus.
 //! 2. A bin's value is the number of distinct functions seen in it (leaf counts when
 //!    the trace has them, otherwise stack counts, reported as such).
 //! 3. At every whole second with five complete, consecutive bins on each side, `a` and
@@ -26,8 +27,53 @@ use serde::{Deserialize, Serialize};
 use crate::format::Trace;
 use crate::query::{has_leaf, Count};
 
-/// Event kinds that make a bin unusable: the game was loading or not in focus.
-pub const BREAKING_EVENTS: &[&str] = &["load", "focus_lost", "focus", "pause"];
+/// Event kinds that make the moment they mark unusable (a loading screen, a pause).
+pub const BREAKING_EVENTS: &[&str] = &["load", "pause"];
+
+/// Stretches of a trace that must not be scored: everything between losing and
+/// regaining focus (the recorder writes `focus` with `lost` or `gained` and keeps
+/// sampling), plus the instants of loads and pauses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Breaks {
+    /// `[start, end)` spans without focus; `end` is `u64::MAX` when never regained.
+    pub spans: Vec<(u64, u64)>,
+    /// Instants of breaking events.
+    pub points: Vec<u64>,
+}
+
+impl Breaks {
+    /// Reads the breaks of `trace`. `focus_lost` and `focus_gained` kinds are accepted
+    /// too.
+    #[must_use]
+    pub fn of(trace: &Trace) -> Self {
+        let mut b = Self::default();
+        let mut lost: Option<u64> = None;
+        for e in &trace.events {
+            let kind = e.kind.as_str();
+            let detail = e.detail.as_str();
+            if (kind == "focus" && detail == "lost") || kind == "focus_lost" {
+                lost.get_or_insert(e.t);
+            } else if (kind == "focus" && detail == "gained") || kind == "focus_gained" {
+                if let Some(start) = lost.take() {
+                    b.spans.push((start, e.t));
+                }
+            } else if BREAKING_EVENTS.contains(&kind) {
+                b.points.push(e.t);
+            }
+        }
+        if let Some(start) = lost {
+            b.spans.push((start, u64::MAX));
+        }
+        b
+    }
+
+    /// `true` when `[lo, hi)` overlaps an unfocused span or holds a breaking instant.
+    #[must_use]
+    pub fn interrupts(&self, lo: u64, hi: u64) -> bool {
+        self.spans.iter().any(|&(a, b)| a < hi && lo < b)
+            || self.points.iter().any(|&t| (lo..hi).contains(&t))
+    }
+}
 
 /// Settings for [`detect`]. The defaults are the reference calculation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -139,17 +185,11 @@ pub fn bins(trace: &Trace, bin_ms: u64, count: Count) -> Vec<Option<u32>> {
         windows[b].insert(win.t);
         seen[b].extend(rvas(trace, i, count).iter().map(|h| h.0));
     }
-    let mut broken = vec![false; n];
-    for e in &trace.events {
-        if BREAKING_EVENTS.contains(&e.kind.as_str()) {
-            if let Some(b) = usize::try_from(e.t / bin_ms).ok().filter(|&b| b < n) {
-                broken[b] = true;
-            }
-        }
-    }
+    let breaks = Breaks::of(trace);
     (0..n)
         .map(|b| {
-            (windows[b].len() as u64 == per && !broken[b])
+            let lo = b as u64 * bin_ms;
+            (windows[b].len() as u64 == per && !breaks.interrupts(lo, lo + bin_ms))
                 .then(|| u32::try_from(seen[b].len()).unwrap_or(u32::MAX))
         })
         .collect()
@@ -219,7 +259,7 @@ pub fn detect(trace: &Trace, count: Option<Count>, p: &Params) -> Detection {
             continue;
         }
         let lo = t.saturating_sub(uncertainty_ms);
-        let hi = t + p.bin_ms;
+        let hi = t.saturating_add(p.bin_ms);
         out.moments.push(Moment {
             t_ms: t,
             before: a,
@@ -294,8 +334,11 @@ pub fn review(
     let span = span_ms.max(1);
     let spans = [
         (at_ms.saturating_sub(span), at_ms),
-        (at_ms, at_ms + span),
-        (at_ms + span, at_ms + 2 * span),
+        (at_ms, at_ms.saturating_add(span)),
+        (
+            at_ms.saturating_add(span),
+            at_ms.saturating_add(span.saturating_mul(2)),
+        ),
     ];
     let mut windows = [0usize; 3];
     let mut hits: std::collections::BTreeMap<u32, [u32; 3]> = std::collections::BTreeMap::new();

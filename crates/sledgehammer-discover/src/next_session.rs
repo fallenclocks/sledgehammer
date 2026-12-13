@@ -190,21 +190,6 @@ pub fn recommend(k: &Known, p: &Policy) -> Recommendation {
             .collect();
         return out;
     }
-    let n = p.stalled_passes.max(1);
-    if k.pass_gains.len() >= n
-        && k.pass_gains[k.pass_gains.len() - n..]
-            .iter()
-            .all(|&g| g == 0)
-    {
-        return r(
-            Kind::StopIdle,
-            "recent same-build passes added no relevant facts",
-            "idle time no longer reaches the missing system",
-            Some("one specific new action that exercises the system, if one is known"),
-            "now: no more idle passes",
-            UserAction::NewActionOrAccept,
-        );
-    }
     if k.credible_links < p.few_links && !k.usable_harvest {
         return r(
             Kind::LaunchToMenu,
@@ -223,6 +208,21 @@ pub fn recommend(k: &Known, p: &Policy) -> Recommendation {
             Some("load one single-player save and wait for a completed pass; record the stage"),
             "after one completed world pass",
             UserAction::LaunchAndLoad,
+        );
+    }
+    let n = p.stalled_passes.max(1);
+    if k.pass_gains.len() >= n
+        && k.pass_gains[k.pass_gains.len() - n..]
+            .iter()
+            .all(|&g| g == 0)
+    {
+        return r(
+            Kind::StopIdle,
+            "recent same-build passes added no relevant facts",
+            "idle time no longer reaches the missing system",
+            Some("one specific new action that exercises the system, if one is known"),
+            "now: no more idle passes",
+            UserAction::NewActionOrAccept,
         );
     }
     r(

@@ -103,3 +103,12 @@ fn nothing_left_to_learn_asks_for_no_session() {
     assert_eq!(r.kind, Kind::AnalyzeAfterExit);
     assert!(r.observation.is_none());
 }
+
+#[test]
+fn idle_menu_passes_still_ask_for_a_loaded_save() {
+    let mut k = base();
+    k.stage = Stage::Menu;
+    k.world_systems_missing = true;
+    k.pass_gains = vec![10, 0, 0];
+    assert_eq!(recommend(&k, &Policy::default()).kind, Kind::LoadSave);
+}

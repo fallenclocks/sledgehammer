@@ -8,13 +8,14 @@
 //! `score = positive rate - highest control cohort rate`
 //!
 //! * Intervals are half-open: `[t - before_ms, t)` before and `[t, t + after_ms)`
-//!   after. A window that straddles a boundary is left out; a trial without every
-//!   window it should have is incomplete.
+//!   after. A window that straddles a boundary is left out, not the trial; a trial
+//!   missing a window wholly inside its spans is incomplete.
 //! * Incomplete, overlapping, out-of-focus and loading trials are dropped from the
 //!   comparison, with a count per reason. Duplicate triggers of one event merge.
 //! * A label from the detector itself is never independent proof and is not used.
 //! * Without a valid control the result is `insufficient_controls` with counts only.
-//!   A single positive is exploratory. Stack-only counts never certify a role.
+//!   A single positive is exploratory. Stack-only counts, recollected times, too few
+//!   controls and labels less certain than the span after never certify a role.
 //! * Co-occurrence is not a call: nothing here says one function called another or
 //!   how many times it ran.
 
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::Trace;
 use crate::query::Count;
-use crate::transitions::BREAKING_EVENTS;
+use crate::transitions::Breaks;
 
 /// What a label says about its moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -105,6 +106,11 @@ pub struct Params {
     pub merge_ms: u64,
     /// Fewest valid positives for a result that can certify a role.
     pub min_positives: usize,
+    /// Fewest valid control trials for a result that can certify a role.
+    pub min_controls: usize,
+    /// Score only labels of this instant (key down, key up, ...). `None` uses all,
+    /// and labels of one event at different instants merge into the earliest.
+    pub instant: Option<Instant>,
     /// Most functions returned.
     pub limit: usize,
 }
@@ -116,6 +122,8 @@ impl Default for Params {
             after_ms: 500,
             merge_ms: 500,
             min_positives: 5,
+            min_controls: 5,
+            instant: None,
             limit: 20,
         }
     }
@@ -140,7 +148,7 @@ pub struct Dropped {
     pub incomplete: usize,
     /// Its span overlaps another trial.
     pub overlapping: usize,
-    /// A load, pause or focus change fell inside it.
+    /// It overlaps a load, a pause or a stretch without focus.
     pub loading_or_focus: usize,
     /// Its trace was not given.
     pub unknown_trace: usize,
@@ -150,6 +158,10 @@ pub struct Dropped {
     pub detector: usize,
     /// Duplicate triggers merged into an earlier one.
     pub merged_duplicates: usize,
+    /// Its time is less certain than the span after the trigger.
+    pub uncertain: usize,
+    /// Another instant than the one asked for.
+    pub other_instant: usize,
 }
 
 /// One function's occurrence counts.
@@ -181,7 +193,8 @@ pub struct Scored {
 pub struct Occurrences {
     /// Overall state.
     pub status: Status,
-    /// `true` only for a scored result with enough positives on leaf counts.
+    /// `true` only for a scored result on leaf counts with enough positives and
+    /// controls, every positive timed by a marker.
     pub can_certify: bool,
     /// Counts used. Stack and leaf results are never mixed.
     pub count: Count,
@@ -195,6 +208,7 @@ pub struct Occurrences {
 
 struct Trial<'a> {
     trace: &'a str,
+    source: Source,
     t: u64,
     role: Role,
     cohort: String,
@@ -225,8 +239,8 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
     // Usable labels, duplicates merged.
     let mut sorted: Vec<&Label> = labels.iter().collect();
     sorted.sort_by(|a, b| {
-        (&a.trace, a.role, &a.cohort, a.instant, a.t_ms)
-            .cmp(&(&b.trace, b.role, &b.cohort, b.instant, b.t_ms))
+        (&a.trace, a.role, &a.cohort, a.t_ms, a.instant)
+            .cmp(&(&b.trace, b.role, &b.cohort, b.t_ms, b.instant))
     });
     let mut events: Vec<&Label> = Vec::new();
     for l in sorted {
@@ -242,11 +256,18 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
             dropped.detector += 1;
             continue;
         }
+        if p.instant.is_some_and(|i| i != l.instant) {
+            dropped.other_instant += 1;
+            continue;
+        }
+        if l.uncertainty_ms > p.after_ms {
+            dropped.uncertain += 1;
+            continue;
+        }
         if let Some(prev) = events.last() {
             if prev.trace == l.trace
                 && prev.role == l.role
                 && prev.cohort == l.cohort
-                && prev.instant == l.instant
                 && l.t_ms.saturating_sub(prev.t_ms) < p.merge_ms
             {
                 dropped.merged_duplicates += 1;
@@ -269,6 +290,7 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
         }
     }
 
+    let breaks: BTreeMap<&str, Breaks> = traces.iter().map(|(k, t)| (*k, Breaks::of(t))).collect();
     let mut trials = Vec::new();
     for (i, l) in events.iter().enumerate() {
         if overlapping[i] {
@@ -278,18 +300,18 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
         let t = traces[l.trace.as_str()];
         let w = u64::from(t.window_ms.max(1));
         let (lo, hi) = span(l);
-        if l.t_ms < p.before_ms
-            || t.events
-                .iter()
-                .any(|e| BREAKING_EVENTS.contains(&e.kind.as_str()) && (lo..hi).contains(&e.t))
-        {
-            if l.t_ms < p.before_ms {
-                dropped.incomplete += 1;
-            } else {
-                dropped.loading_or_focus += 1;
-            }
+        if l.t_ms < p.before_ms {
+            dropped.incomplete += 1;
             continue;
         }
+        if breaks[l.trace.as_str()].interrupts(lo, hi) {
+            dropped.loading_or_focus += 1;
+            continue;
+        }
+        // Window slots wholly inside each span on the window clock. A window that
+        // straddles a boundary is left out; the trial stays.
+        let slots = |a: u64, b: u64| (b / w).saturating_sub(a.div_ceil(w));
+        let (want_pre, want_post) = (slots(lo, l.t_ms), slots(l.t_ms, hi));
         let mut pre = BTreeSet::new();
         let mut post = BTreeMap::new();
         let (mut n_pre, mut n_post) = (0u64, 0u64);
@@ -305,12 +327,13 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 }
             }
         }
-        if n_pre != p.before_ms / w || n_post != p.after_ms / w {
+        if want_post == 0 || n_pre != want_pre || n_post != want_post {
             dropped.incomplete += 1;
             continue;
         }
         trials.push(Trial {
             trace: l.trace.as_str(),
+            source: l.source,
             t: l.t_ms,
             role: l.role,
             cohort: l.cohort.clone(),
@@ -416,7 +439,11 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
     functions.truncate(p.limit);
     Occurrences {
         status,
-        can_certify: status == Status::Scored && leaf && positives.len() >= p.min_positives,
+        can_certify: status == Status::Scored
+            && leaf
+            && positives.len() >= p.min_positives
+            && positives.iter().all(|t| t.source == Source::Marker)
+            && cohorts.values().map(Vec::len).sum::<usize>() >= p.min_controls,
         count,
         trials: by_group,
         dropped,

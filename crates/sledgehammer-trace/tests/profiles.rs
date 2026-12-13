@@ -153,3 +153,42 @@ fn steady_play_has_no_changes() {
     let weights = idf(&[&t], Count::Leaf);
     assert!(changes(&t, None, &weights, &Params::default()).is_empty());
 }
+
+#[test]
+fn a_recording_gap_is_not_a_change() {
+    let mut w = TraceWriter::new(Vec::new(), 100, "x").unwrap();
+    for i in (0..100u64).chain(300..400) {
+        let mut hits = if i < 100 {
+            set(0x100, 16)
+        } else {
+            set(0x200, 16)
+        };
+        hits.push((LOOP, 1));
+        let mut leaf = hits.clone();
+        w.window_with_leaf(i * 100, 0, &mut hits, &mut leaf)
+            .unwrap();
+    }
+    let t = Trace::read(&w.finish().unwrap()).unwrap();
+    let weights = idf(&[&t], Count::Leaf);
+    let found = changes(&t, None, &weights, &Params::default());
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn an_unfocused_stretch_hides_changes_inside_it() {
+    let mut t = session(&[25_000], None);
+    for (at, detail) in [(18_000, "lost"), (27_000, "gained")] {
+        t.events.push(sledgehammer_trace::Event {
+            t: at,
+            kind: "focus".into(),
+            detail: detail.into(),
+        });
+    }
+    t.events.sort_by_key(|e| e.t);
+    let weights = idf(&[&t], Count::Leaf);
+    let found = changes(&t, None, &weights, &Params::default());
+    assert!(
+        found.iter().all(|c| !(17_000..28_000).contains(&c.t_ms)),
+        "{found:#?}"
+    );
+}

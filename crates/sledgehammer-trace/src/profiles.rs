@@ -195,16 +195,32 @@ pub fn changes(t: &Trace, count: Option<Count>, idf: &Vector, p: &Params) -> Vec
     let v = vectors(t, count, idf);
     let k = p.side.max(1);
     let w = u64::from(t.window_ms.max(1));
+    // Same continuity rule as the reference detector: neighbours must be consecutive
+    // on the window clock and free of loads, pauses and unfocused stretches.
+    let breaks = crate::transitions::Breaks::of(t);
+    let usable: Vec<bool> = t
+        .windows
+        .iter()
+        .map(|x| !breaks.interrupts(x.t, x.t + w))
+        .collect();
+    let contiguous = |a: usize, b: usize| {
+        usable[a..b].iter().all(|&u| u) && t.windows[a..b].windows(2).all(|p| p[1].t == p[0].t + w)
+    };
     let mut found: Vec<(f64, usize, Kind, Profile)> = Vec::new();
     for i in k..v.len().saturating_sub(k) {
+        if !contiguous(i - k, (i + k + 1).min(v.len())) {
+            continue;
+        }
         let (Some(before), Some(after)) = (mean(v[i - k..i].iter()), mean(v[i..i + k].iter()))
         else {
             continue;
         };
         // A sustained change must still hold one span later; a burst does not.
-        let later = mean(v[(i + k).min(v.len())..(i + 2 * k).min(v.len())].iter())
-            .unwrap_or_else(|| after.clone());
-        let held = distance(&before, &later).is_some_and(|d| d >= p.min_sustained);
+        // Persistence cannot be confirmed across a gap or break: no sustained change.
+        let far = (i + 2 * k).min(v.len());
+        let later_ok = contiguous(i, far);
+        let later = mean(v[(i + k).min(v.len())..far].iter()).unwrap_or_else(|| after.clone());
+        let held = later_ok && distance(&before, &later).is_some_and(|d| d >= p.min_sustained);
         if let Some(d) = distance(&before, &after).filter(|d| held && *d >= p.min_sustained) {
             found.push((d, i, Kind::Sustained, profile(&before, &after, &later)));
             continue;
