@@ -14,14 +14,27 @@
 //!
 //! [`catalog::harvest`]: crate::catalog::harvest
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
+use sledgehammer_scan::rtti::RttiClass;
 use sledgehammer_scan::{is_valid_sha256, PeImage};
 
 use crate::callgraph::{CallGraph, GraphEdges};
-use crate::catalog::{harvest, Catalog};
+use crate::catalog::{harvest, Catalog, Registry, RegistryEntry, RegistryShape, CATALOG_FORMAT};
 
 /// [`Harvest::format`] of this version.
 pub const HARVEST_FORMAT: u32 = 1;
+
+/// One distinct input catalog in capture order, including repeated rows and
+/// their original positions. Identical catalogs share a set of capture labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCatalog {
+    /// When and how the inputs were taken.
+    pub taken: BTreeSet<String>,
+    /// The original catalog before normalization.
+    pub catalog: Catalog,
+}
 
 /// What a harvest of a running image found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +48,10 @@ pub struct Harvest {
     pub taken: String,
     /// Classes, code-referenced strings and registries.
     pub catalog: Catalog,
+    /// The input catalogs for a merge. Empty on individual captures and on
+    /// legacy files that did not record provenance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_catalogs: Vec<SourceCatalog>,
     /// Calls and global references.
     pub graph: GraphEdges,
 }
@@ -59,6 +76,14 @@ impl Harvest {
                 self.format
             ));
         }
+        if self.catalog.format != CATALOG_FORMAT
+            || self
+                .source_catalogs
+                .iter()
+                .any(|s| s.catalog.format != CATALOG_FORMAT)
+        {
+            return Err("unsupported catalog format in harvest".into());
+        }
         if !is_valid_sha256(&self.exe_sha256.to_ascii_lowercase()) {
             return Err("harvest has an invalid EXE SHA-256".into());
         }
@@ -71,7 +96,7 @@ impl Harvest {
         if self.graph.global_writes.is_empty() {
             return Ok(());
         }
-        let globals: std::collections::BTreeSet<_> = self.graph.globals.iter().copied().collect();
+        let globals: BTreeSet<_> = self.graph.globals.iter().copied().collect();
         if self
             .graph
             .global_writes
@@ -93,6 +118,7 @@ pub fn harvest_image(image: &PeImage<'_>, exe_sha256: &str, taken: &str) -> Harv
         exe_sha256: exe_sha256.to_ascii_lowercase(),
         taken: taken.to_owned(),
         catalog: harvest(image),
+        source_catalogs: Vec::new(),
         graph: CallGraph::build(image).to_edges(),
     }
 }
@@ -102,9 +128,9 @@ pub fn harvest_image(image: &PeImage<'_>, exe_sha256: &str, taken: &str) -> Harv
 pub struct MergeCounts {
     /// Strings not seen before, or new uses of known ones.
     pub strings: usize,
-    /// Classes not seen before, or with more vtables than before.
+    /// Classes added or changed by new vtables, slots or alternatives.
     pub classes: usize,
-    /// Registries not seen before, or with more entries than before.
+    /// Registries added or extended with new name/target pairs.
     pub registries: usize,
     /// Call edges not seen before.
     pub call_edges: usize,
@@ -128,7 +154,119 @@ impl MergeCounts {
     }
 }
 
+// Vtable slots are dense prefixes. Sort extensions before their prefixes
+// so a partial observation can never replace a complete one. Incompatible
+// sequences stay side by side, with offsets and slot indices intact.
+fn normalize_tables(class: &mut RttiClass) {
+    class.vtables.sort_by(|a, b| {
+        (a.offset, a.rva)
+            .cmp(&(b.offset, b.rva))
+            .then_with(|| b.slots.cmp(&a.slots))
+    });
+    class.vtables.dedup_by(|short, long| {
+        short.offset == long.offset && short.rva == long.rva && long.slots.starts_with(&short.slots)
+    });
+}
+
+fn merge_classes(current: &mut Vec<RttiClass>, later: Vec<RttiClass>) -> usize {
+    let mut classes: BTreeMap<_, RttiClass> = BTreeMap::new();
+    let mut changed = BTreeSet::new();
+    for (incoming, rows) in [(false, std::mem::take(current)), (true, later)] {
+        for mut class in rows {
+            let key = (class.decorated.clone(), class.type_descriptor);
+            normalize_tables(&mut class);
+            if let Some(previous) = classes.get(&key) {
+                if class == *previous {
+                    continue;
+                }
+                // Choose metadata deterministically, preferring a more complete
+                // hierarchy. Source catalogs retain both original base orders.
+                if (previous.bases.len(), &previous.bases, &previous.name)
+                    > (class.bases.len(), &class.bases, &class.name)
+                {
+                    class.bases.clone_from(&previous.bases);
+                    class.name.clone_from(&previous.name);
+                }
+                class.vtables.extend_from_slice(&previous.vtables);
+                normalize_tables(&mut class);
+                if class == *previous {
+                    continue;
+                }
+            }
+            if incoming {
+                changed.insert(key.clone());
+            }
+            classes.insert(key, class);
+        }
+    }
+    current.extend(classes.into_values());
+    current.sort_by(|a, b| a.name.cmp(&b.name));
+    changed.len()
+}
+
+fn merge_registries(current: &mut Vec<Registry>, later: Vec<Registry>) -> usize {
+    let mut rows: BTreeMap<RegistryShape, BTreeSet<RegistryEntry>> = BTreeMap::new();
+    for registry in current.drain(..) {
+        rows.entry(registry.shape)
+            .or_default()
+            .extend(registry.entries);
+    }
+    let mut changed = BTreeSet::new();
+    for registry in later {
+        let is_new = !rows.contains_key(&registry.shape);
+        let entries = rows.entry(registry.shape.clone()).or_default();
+        let before = entries.len();
+        entries.extend(registry.entries);
+        if is_new || entries.len() > before {
+            changed.insert(registry.shape);
+        }
+    }
+    current.extend(rows.into_iter().map(|(shape, entries)| Registry {
+        shape,
+        entries: entries.into_iter().collect(),
+    }));
+    current.sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
+    changed.len()
+}
+
 impl Harvest {
+    fn keep_sources(&mut self, later: &mut Self) {
+        if self.source_catalogs.is_empty() {
+            self.source_catalogs.push(SourceCatalog {
+                taken: BTreeSet::from([self.taken.clone()]),
+                catalog: self.catalog.clone(),
+            });
+        }
+        // Most recorder passes repeat the previous catalog. Compare by
+        // reference before cloning what may be a large snapshot.
+        if later.source_catalogs.is_empty() {
+            if let Some(known) = self
+                .source_catalogs
+                .iter_mut()
+                .find(|s| s.catalog == later.catalog)
+            {
+                known.taken.insert(later.taken.clone());
+            } else {
+                self.source_catalogs.push(SourceCatalog {
+                    taken: BTreeSet::from([later.taken.clone()]),
+                    catalog: later.catalog.clone(),
+                });
+            }
+            return;
+        }
+        for source in later.source_catalogs.drain(..) {
+            if let Some(known) = self
+                .source_catalogs
+                .iter_mut()
+                .find(|s| s.catalog == source.catalog)
+            {
+                known.taken.extend(source.taken);
+            } else {
+                self.source_catalogs.push(source);
+            }
+        }
+    }
+
     /// Adds what a later harvest of the same image found: code decoded only once it is
     /// first used shows up in later passes. Nothing already found is dropped. `taken`
     /// and the image summary come from `later`.
@@ -137,36 +275,16 @@ impl Harvest {
     ///
     /// Rejects unsupported formats, invalid digests, writes without a corresponding
     /// reference and mismatched EXE builds before changing the current harvest.
-    pub fn merge(&mut self, later: Self) -> Result<MergeCounts, String> {
-        use std::collections::{BTreeMap, BTreeSet};
+    pub fn merge(&mut self, mut later: Self) -> Result<MergeCounts, String> {
         self.check(&self.exe_sha256)?;
         later.check(&self.exe_sha256)?;
+        self.keep_sources(&mut later);
         let mut added = MergeCounts::default();
         self.taken = later.taken;
         self.catalog.image = later.catalog.image;
 
-        let mut classes: BTreeMap<String, usize> = self
-            .catalog
-            .classes
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.decorated.clone(), i))
-            .collect();
-        for c in later.catalog.classes {
-            match classes.get(&c.decorated) {
-                Some(&i) => {
-                    if c.vtables.len() > self.catalog.classes[i].vtables.len() {
-                        self.catalog.classes[i] = c;
-                        added.classes += 1;
-                    }
-                }
-                None => {
-                    classes.insert(c.decorated.clone(), self.catalog.classes.len());
-                    self.catalog.classes.push(c);
-                    added.classes += 1;
-                }
-            }
-        }
+        added.classes = merge_classes(&mut self.catalog.classes, later.catalog.classes);
+        added.registries = merge_registries(&mut self.catalog.registries, later.catalog.registries);
 
         let mut strings: BTreeMap<(u32, String), usize> = self
             .catalog
@@ -198,29 +316,6 @@ impl Harvest {
             }
         }
         self.catalog.strings.sort_by_key(|s| s.rva);
-
-        for r in later.catalog.registries {
-            match self
-                .catalog
-                .registries
-                .iter_mut()
-                .find(|k| k.shape == r.shape)
-            {
-                Some(k) => {
-                    if r.entries.len() > k.entries.len() {
-                        *k = r;
-                        added.registries += 1;
-                    }
-                }
-                None => {
-                    self.catalog.registries.push(r);
-                    added.registries += 1;
-                }
-            }
-        }
-        self.catalog
-            .registries
-            .sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
 
         let union = |mine: &mut Vec<(u32, u32)>, theirs: Vec<(u32, u32)>| -> usize {
             let mut set: BTreeSet<(u32, u32)> = mine.drain(..).collect();

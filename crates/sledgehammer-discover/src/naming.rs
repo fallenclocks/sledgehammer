@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sledgehammer_scan::rva::Rva;
 
 use crate::callgraph::CallGraph;
-use crate::catalog::{Catalog, EntryName};
+use crate::catalog::{vtable_slots, Catalog, EntryName};
 
 /// Name book format version.
 pub const NAME_BOOK_FORMAT: u32 = 1;
@@ -255,7 +255,8 @@ impl NameBook {
     }
 }
 
-/// Names everything the catalog states outright.
+/// Names everything the catalog states outright. Conflicting registry keys
+/// and vtable slots are withheld rather than choosing a target by input order.
 ///
 /// * Registry entries: a string name is [`Evidence::RegistryName`]; a hashed one is
 ///   named `hash_<16 hex digits>` with [`Evidence::RegistryHash`] until something
@@ -267,7 +268,7 @@ impl NameBook {
 pub fn rule_names(catalog: &Catalog) -> NameBook {
     let mut book = NameBook::default();
     for (index, registry) in catalog.registries.iter().enumerate() {
-        for entry in &registry.entries {
+        for entry in registry.unambiguous_entries() {
             let (name, evidence, confidence) = match &entry.name {
                 EntryName::Text(t) => (t.clone(), Evidence::RegistryName, 0.95),
                 EntryName::Hash(h) => (format!("hash_{h:016X}"), Evidence::RegistryHash, 0.9),
@@ -313,8 +314,11 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
     let mut owner: HashMap<u32, (usize, &str, usize)> = HashMap::new();
     let mut slots_of: HashMap<u32, HashSet<usize>> = HashMap::new();
     for class in &catalog.classes {
-        let Some(vt) = class.primary() else { continue };
-        for (slot, target) in vt.slots.iter().enumerate() {
+        let Some(slots) = vtable_slots(class).remove(&0) else {
+            continue;
+        };
+        for (slot, target) in slots.into_iter().enumerate() {
+            let Some(target) = target else { continue };
             slots_of.entry(target.0).or_default().insert(slot);
             let cand = (class.bases.len(), class.name.as_str(), slot);
             owner
@@ -353,12 +357,19 @@ pub fn override_families(catalog: &Catalog) -> HashMap<(String, usize), BTreeSet
     let slots_of: HashMap<&str, usize> = catalog
         .classes
         .iter()
-        .filter_map(|c| c.primary().map(|v| (c.decorated.as_str(), v.slots.len())))
+        .filter_map(|c| {
+            vtable_slots(c)
+                .remove(&0)
+                .map(|v| (c.decorated.as_str(), v.len()))
+        })
         .collect();
     let mut out: HashMap<(String, usize), BTreeSet<u32>> = HashMap::new();
     for class in &catalog.classes {
-        let Some(vt) = class.primary() else { continue };
-        for (slot, target) in vt.slots.iter().enumerate() {
+        let Some(slots) = vtable_slots(class).remove(&0) else {
+            continue;
+        };
+        for (slot, target) in slots.into_iter().enumerate() {
+            let Some(target) = target else { continue };
             // Bases are nearest first: the last one that has the slot introduced it.
             let root = class
                 .bases
@@ -462,7 +473,7 @@ impl ContextIndex {
             }
         }
         for r in &catalog.registries {
-            for e in &r.entries {
+            for e in r.unambiguous_entries() {
                 let name = match &e.name {
                     EntryName::Text(t) => t.clone(),
                     EntryName::Hash(h) => format!("hash_{h:016X}"),
@@ -471,12 +482,13 @@ impl ContextIndex {
             }
         }
         for c in &catalog.classes {
-            for vt in &c.vtables {
-                for (slot, t) in vt.slots.iter().enumerate() {
-                    let label = if vt.offset == 0 {
+            for (offset, slots) in vtable_slots(c) {
+                for (slot, t) in slots.into_iter().enumerate() {
+                    let Some(t) = t else { continue };
+                    let label = if offset == 0 {
                         format!("{}::vf{slot}", c.name)
                     } else {
-                        format!("{}@{:#x}::vf{slot}", c.name, vt.offset)
+                        format!("{}@{offset:#x}::vf{slot}", c.name)
                     };
                     idx.slots.entry(t.0).or_default().push(label);
                 }
