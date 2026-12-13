@@ -21,6 +21,8 @@
 //! * [`patch`](mod@patch) runs patch day end to end (regenerate, check, repair, apply) and writes a
 //!   report that holds names, RVAs and scores only. [`patch::drill`] rehearses repair on
 //!   two real builds of any game with no table at all.
+//! * [`evidence`] answers bounded, paged, read-only queries over a project revision
+//!   for the CLI and the MCP server.
 //! * [`trace`] joins stored registration sites and field accesses into routes
 //!   and writes the observation query can follow, from explicit bindings.
 //! * [`recordings`] imports existing self-test traces and in-game harvests without
@@ -49,6 +51,7 @@ pub mod cfg;
 pub mod decode;
 pub mod dehash;
 pub mod discover;
+pub mod evidence;
 pub mod flow;
 pub mod inventory;
 pub mod live;
