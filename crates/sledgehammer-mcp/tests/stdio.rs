@@ -151,3 +151,40 @@ fn ai_names_a_function_through_the_tools() {
         "SpawnPed"
     );
 }
+
+#[test]
+fn name_books_cannot_be_reused_or_overwritten_by_another_build() {
+    let fx = call_graph_game();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.json");
+    let open = |bytes: &[u8]| sledgehammer_mcp::Session::open(bytes, Some(path.clone()));
+    let propose = |session: &mut sledgehammer_mcp::Session| {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "propose_name", "arguments": {
+                "rva": format!("{:#x}", fx.f[8]), "name": "Spawn", "confidence": 0.6
+            }}
+        });
+        session.handle(&msg).unwrap()["result"].clone()
+    };
+
+    let mut other = fx.file.clone();
+    other.push(0); // Same code, different file digest.
+    let mut stale = open(&other).unwrap();
+    let mut session = open(&fx.file).unwrap();
+    assert!(propose(&mut session)["isError"].is_null());
+    let original = std::fs::read(&path).unwrap();
+    let book: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(book["format"], 2);
+    assert_eq!(book["exe_sha256"], session.exe_sha256());
+    assert!(open(&other).is_err());
+    assert_eq!(propose(&mut stale)["isError"], true);
+    assert!(stale.names().get(sledgehammer_scan::Rva(fx.f[8])).is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let legacy = br#"{"format":1,"names":{}}"#;
+    std::fs::write(&path, legacy).unwrap();
+    assert!(open(&fx.file).is_err());
+    assert_eq!(propose(&mut session)["isError"], true);
+    assert_eq!(std::fs::read(&path).unwrap(), legacy);
+}

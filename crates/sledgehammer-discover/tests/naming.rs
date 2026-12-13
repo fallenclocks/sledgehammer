@@ -22,7 +22,11 @@ fn call_graph_rules_and_context() {
     assert_eq!(graph.users(Rva(fx.global)), vec![f(8), f(10)]);
 
     let catalog = harvest(&pe);
-    let mut book = rule_names(&catalog);
+    let mut book = rule_names(
+        &catalog,
+        &sledgehammer_discover::naming::file_sha256(&fx.file),
+    )
+    .unwrap();
     assert_eq!(book.get(f(3)).unwrap().name, "NATIVE_3");
     assert_eq!(book.get(f(3)).unwrap().evidence, Evidence::RegistryName);
     assert_eq!(book.get(f(11)).unwrap().name, "game::Actor::vf0");
@@ -117,7 +121,7 @@ fn overrides_and_aliases() {
     assert!(is_placeholder_name("Ped::vf1"));
     assert!(is_placeholder_name("hash_00000000DEADBEEF"));
     assert!(!is_placeholder_name("Ped::TakeDamage"));
-    let mut book: NameBook = rule_names(&catalog);
+    let mut book: NameBook = rule_names(&catalog, &"ab".repeat(32)).unwrap();
     assert!(book.get(Rva(0x210)).unwrap().needs_meaning());
     let ai = |name: &str, c: f32| NameRecord {
         rva: Rva(0x210),
@@ -146,4 +150,34 @@ fn overrides_and_aliases() {
     // Richness counts a meaningful override.
     let graph = CallGraph::default();
     assert!(idx.richness(Rva(0x310), &graph, &book) >= 4);
+}
+
+#[test]
+fn only_matching_books_can_replace_a_saved_book() {
+    use sledgehammer_discover::naming::{file_sha256, NameBook};
+    let fx = call_graph_game();
+    let pe = PeImage::from_file_bytes(&fx.file).unwrap();
+    let catalog = harvest(&pe);
+    let sha = file_sha256(&fx.file);
+    let other_sha = "00".repeat(32);
+    let book = rule_names(&catalog, &sha).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.json");
+    let digest = book.save(&path, &sha, None).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    assert_eq!(NameBook::open(&original, &sha).unwrap(), book);
+    assert!(book.save(&path, &other_sha, Some(&digest)).is_err());
+    let other = rule_names(&catalog, &other_sha).unwrap();
+    assert!(other.save(&path, &other_sha, Some(&digest)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    assert!(rule_names(&catalog, "invalid").is_err());
+    let mut invalid = book.clone();
+    invalid.exe_sha256.clear();
+    assert!(NameBook::inspect(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    let mut mismatched = book;
+    mismatched.names.get_mut(&fx.f[0]).unwrap().rva = Rva(fx.f[1]);
+    assert!(NameBook::open(&serde_json::to_vec(&mismatched).unwrap(), &sha).is_err());
+    assert!(mismatched.save(&path, &sha, Some(&digest)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }

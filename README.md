@@ -41,6 +41,15 @@ claude mcp add sledgehammer -- cargo run -q -p sledgehammer-mcp -- "C:\path\to\G
 
 Rules fill in what the game states outright (registry names, RTTI vtable slots). The model gets `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name` and `set_signature`. Each name records its evidence grade, and an AI proposal never overwrites a name with better evidence. The name book holds game names, so keep it on your PC.
 
+Each new name book records the SHA-256 of its EXE. MCP and `bind` reject names from another build. If the game updates, choose a fresh name book path. For a legacy format-1 book, inspect it locally and migrate to a new file only if you know which EXE it came from.
+
+```powershell
+cargo run -p sledgehammer-discover -- inspect-names legacy.json
+cargo run -p sledgehammer-discover -- migrate-names legacy.json --original-exe "C:\path\to\original\Game.exe" --out game-names-v2.json
+```
+
+Migration checks that the saved addresses fall in executable sections and leaves the original file untouched. A legacy book contains no digest, so this check alone cannot establish which build produced it. Use the new path for `--names` after migration.
+
 Some EXEs keep their code scrambled on disk (RDR2's does), so the harvest of the file finds almost nothing. The recording below also scans the running game and writes a `harvest-*.json` (strings, names, call edges, no code); add `--harvest <that file>` to use it instead, or `--recordings <the bundle's local\selftest folder>` to load every trace and harvest of that build at startup, with the harvests merged.
 
 Add `--trace session.shtrace` (as many as you like) to give the model gameplay traces: what ran while the player did what. It starts from `trace_leads` (the unnamed functions that stand out while each set of keys is held, or right after a key is tapped), then asks which functions run only while a key is held, what starts right after a key press or a loading screen, and when one function ran, and it can mark names backed by a trace as `live_traced`. Record a trace by playing: run the self-test bundle's `Record-<game>.cmd`, play, and quit (see `scripts/selftest/README.txt`). Or let the model run its own experiments: it writes a play script (timed key presses with markers) and checks it with `check_play_script`, and you replay it unattended with `Record-<game>.cmd -PlayScript <file>`; the game closes when the script ends.

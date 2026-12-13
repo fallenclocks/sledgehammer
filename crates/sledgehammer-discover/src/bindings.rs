@@ -329,14 +329,17 @@ fn signature_kind(sig: &Signature) -> &'static str {
 /// of the same image), and `exe_sha256` keys this build's offsets in the table. Each
 /// signature is resolved again before it is kept, so the table resolves on this build
 /// by construction.
-#[must_use]
+///
+/// # Errors
+/// The book is invalid, unbound, or associated with another EXE build.
 pub fn bind(
     image: &PeImage<'_>,
     exe_sha256: &str,
     catalog: &Catalog,
     book: &NameBook,
     options: &BindOptions,
-) -> Bindings {
+) -> Result<Bindings, String> {
+    book.check(exe_sha256)?;
     // How many data-section strings share each text: a string_ref needs exactly one.
     let mut text_count: HashMap<String, usize> = HashMap::new();
     for (_, t) in data_strings(image) {
@@ -449,12 +452,12 @@ pub fn bind(
         );
     }
     bound.sort_by(|a, b| a.anchor.cmp(&b.anchor));
-    Bindings {
+    Ok(Bindings {
         table,
         bound,
         below_floor,
         skipped,
-    }
+    })
 }
 
 /// A Rust identifier for `name` in `UPPER_SNAKE_CASE`: `game::Ped::vf3` becomes

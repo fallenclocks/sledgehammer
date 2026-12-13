@@ -12,13 +12,23 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sledgehammer_scan::rva::Rva;
 
 use crate::callgraph::CallGraph;
 use crate::catalog::{vtable_slots, Catalog, EntryName};
 
 /// Name book format version.
-pub const NAME_BOOK_FORMAT: u32 = 1;
+pub const NAME_BOOK_FORMAT: u32 = 2;
+
+/// Lowercase SHA-256 of the exact file bytes, including any data after the PE sections.
+#[must_use]
+pub fn file_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// What a name rests on, from weakest to strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -155,16 +165,133 @@ pub fn is_placeholder_name(name: &str) -> bool {
 pub struct NameBook {
     /// [`NAME_BOOK_FORMAT`].
     pub format: u32,
+    /// Lowercase SHA-256 of the original module. Absent only on legacy books.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exe_sha256: String,
     /// Names by function RVA.
     pub names: BTreeMap<u32, NameRecord>,
 }
 
-impl Default for NameBook {
-    fn default() -> Self {
-        Self {
-            format: NAME_BOOK_FORMAT,
-            names: BTreeMap::new(),
+impl NameBook {
+    /// Inspects a book without associating its names with a module. This is the
+    /// read-only path for format 1. Use [`Self::check`] before applying names.
+    ///
+    /// # Errors
+    /// Rejects unknown versions, inconsistent records and malformed digests.
+    pub fn inspect(bytes: &[u8]) -> Result<Self, String> {
+        let book: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid name book: {e}"))?;
+        if book.format != 1 || !book.exe_sha256.is_empty() {
+            book.check(&book.exe_sha256)?;
+        } else {
+            book.check_keys()?;
         }
+        Ok(book)
+    }
+
+    /// Reads names for an exact EXE build. Legacy books require explicit migration.
+    ///
+    /// # Errors
+    /// The JSON is malformed or the book fails [validation](Self::check).
+    pub fn open(bytes: &[u8], exe_sha256: &str) -> Result<Self, String> {
+        let book: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid name book: {e}"))?;
+        book.check(exe_sha256)?;
+        Ok(book)
+    }
+
+    fn check_keys(&self) -> Result<(), String> {
+        if self.names.iter().any(|(&key, record)| key != record.rva.0) {
+            return Err("name book key does not match the record RVA".into());
+        }
+        Ok(())
+    }
+
+    /// Checks the book against the SHA-256 of the EXE being used.
+    ///
+    /// # Errors
+    /// Rejects legacy, invalid and wrong-build books before their names can be applied.
+    pub fn check(&self, exe_sha256: &str) -> Result<(), String> {
+        if self.format == 1 {
+            return Err(
+                "unbound name book: use inspect-names or migrate-names with the original EXE"
+                    .into(),
+            );
+        }
+        if self.format != NAME_BOOK_FORMAT {
+            return Err(format!("unsupported name book format {}", self.format));
+        }
+        if !sledgehammer_scan::is_valid_sha256(&self.exe_sha256) {
+            return Err("name book has an invalid EXE SHA-256".into());
+        }
+        if !self.exe_sha256.eq_ignore_ascii_case(exe_sha256) {
+            return Err("name book belongs to another EXE build".into());
+        }
+        self.check_keys()
+    }
+
+    /// Explicitly associates a legacy book with the supplied original EXE. The
+    /// caller must identify the original build because format 1 stored no digest.
+    ///
+    /// # Errors
+    /// Rejects rebinding, invalid images and names outside executable sections.
+    pub fn migrate(mut self, original: &[u8]) -> Result<Self, String> {
+        if self.format != 1 || !self.exe_sha256.is_empty() {
+            return Err("only unbound format-1 name books can be migrated".into());
+        }
+        self.check_keys()?;
+        let image =
+            sledgehammer_scan::PeImage::from_file_bytes(original).map_err(|e| e.to_string())?;
+        if self.names.keys().any(|&rva| !image.is_code(u64::from(rva))) {
+            return Err("name book contains an RVA outside the original EXE's code".into());
+        }
+        self.format = NAME_BOOK_FORMAT;
+        self.exe_sha256 = file_sha256(original);
+        Ok(self)
+    }
+
+    /// Publishes a complete, checked book next to its destination. Pass the digest
+    /// of the last file read or saved, or `None` to require a new file. Returns the
+    /// digest of the new file.
+    ///
+    /// # Errors
+    /// The book belongs to another build, the destination changed or I/O failed.
+    pub fn save(
+        &self,
+        path: &std::path::Path,
+        exe_sha256: &str,
+        previous: Option<&str>,
+    ) -> Result<String, String> {
+        self.check(exe_sha256)?;
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_all()?;
+            match previous {
+                Some(digest) => {
+                    let previous_bytes = std::fs::read(path)?;
+                    if file_sha256(&previous_bytes) != digest {
+                        return Err(std::io::Error::other(
+                            "name book changed on disk, reopen it first",
+                        ));
+                    }
+                    Self::open(&previous_bytes, exe_sha256).map_err(std::io::Error::other)?;
+                    tmp.persist(path)?;
+                }
+                None => {
+                    tmp.persist_noclobber(path)?;
+                }
+            }
+            Ok(())
+        };
+        write().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(file_sha256(&bytes))
     }
 }
 
@@ -264,9 +391,16 @@ impl NameBook {
 /// * RTTI: slot `i` of a class's primary vtable is `Class::vf<i>`. When classes share
 ///   a slot target, the class with the fewest bases (the one that defined it) names it.
 ///   A target shared by unrelated slots (a stub such as `_purecall`) is left unnamed.
-#[must_use]
-pub fn rule_names(catalog: &Catalog) -> NameBook {
-    let mut book = NameBook::default();
+///
+/// # Errors
+/// The catalog's module digest is not a SHA-256 in hex.
+pub fn rule_names(catalog: &Catalog, exe_sha256: &str) -> Result<NameBook, String> {
+    let mut book = NameBook {
+        format: NAME_BOOK_FORMAT,
+        exe_sha256: exe_sha256.to_ascii_lowercase(),
+        names: BTreeMap::new(),
+    };
+    book.check(exe_sha256)?;
     for (index, registry) in catalog.registries.iter().enumerate() {
         for entry in registry.unambiguous_entries() {
             let (name, evidence, confidence) = match &entry.name {
@@ -345,7 +479,7 @@ pub fn rule_names(catalog: &Catalog) -> NameBook {
             alias: None,
         });
     }
-    book
+    Ok(book)
 }
 
 /// Override families: `(root class, slot)` -> the functions at that slot of the root's

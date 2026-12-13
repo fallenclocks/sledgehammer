@@ -46,13 +46,12 @@ pub use live::{pipe_link, LiveLink};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sledgehammer_discover::bindings::FnSig;
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::{harvest, Catalog};
 use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{
-    rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
+    file_sha256, rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
 };
 use sledgehammer_scan::{PeImage, Rva};
 use sledgehammer_trace::query::{key_code, key_name, was_seen};
@@ -74,6 +73,7 @@ pub struct Session {
     index: ContextIndex,
     book: NameBook,
     names_path: Option<PathBuf>,
+    names_digest: Option<String>,
     exe_sha256: String,
     traces: Vec<(String, Trace, Vec<Episode>)>,
     /// How the harvest in use was taken, when it came from the running game.
@@ -185,33 +185,41 @@ impl Session {
     /// Harvests `exe_bytes`, applies the rules and merges any saved name book.
     ///
     /// # Errors
-    /// The bytes are not a PE32+ image, or the name book does not parse.
+    /// The bytes are not a PE32+ image, or the name book cannot be read for this build.
     pub fn open(exe_bytes: &[u8], names_path: Option<PathBuf>) -> Result<Self, String> {
         let image = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
+        let exe_sha256 = file_sha256(exe_bytes);
+        let saved = match &names_path {
+            Some(path) => match std::fs::read(path) {
+                Ok(bytes) => {
+                    let book = NameBook::open(&bytes, &exe_sha256)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    Some((book, file_sha256(&bytes)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            },
+            None => None,
+        };
         let catalog = harvest(&image);
         let graph = CallGraph::build(&image);
         let index = ContextIndex::new(&catalog);
-        let mut book = match names_path.as_deref().filter(|p| p.exists()) {
-            Some(p) => {
-                let text =
-                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?
+        let rules = rule_names(&catalog, &exe_sha256)?;
+        let (book, names_digest) = if let Some((mut book, digest)) = saved {
+            for record in rules.names.into_values() {
+                book.offer(record);
             }
-            None => NameBook::default(),
+            (book, Some(digest))
+        } else {
+            (rules, None)
         };
-        for record in rule_names(&catalog).names.into_values() {
-            book.offer(record);
-        }
-        let exe_sha256 = Sha256::digest(exe_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         Ok(Self {
             catalog,
             graph,
             index,
             book,
             names_path,
+            names_digest,
             exe_sha256,
             traces: Vec::new(),
             harvest_source: None,
@@ -229,10 +237,11 @@ impl Session {
     /// The harvest is of another format or another EXE.
     pub fn use_harvest(&mut self, harvest: Harvest) -> Result<(), String> {
         harvest.check(&self.exe_sha256)?;
+        let rules = rule_names(&harvest.catalog, &self.exe_sha256)?;
         self.graph = harvest.call_graph();
         self.catalog = harvest.catalog;
         self.index = ContextIndex::new(&self.catalog);
-        for record in rule_names(&self.catalog).names.into_values() {
+        for record in rules.names.into_values() {
             self.book.offer(record);
         }
         self.harvest_source = Some(harvest.taken);
@@ -498,7 +507,8 @@ impl Session {
             notes.push(r.chars().take(500).collect());
         }
         let method = name.rsplit("::").next().unwrap_or(&name).to_owned();
-        let outcome = self.book.offer(NameRecord {
+        let mut book = self.book.clone();
+        let outcome = book.offer(NameRecord {
             rva,
             name: name.clone(),
             evidence,
@@ -510,7 +520,7 @@ impl Session {
         });
         // The types describe the function, whichever name it keeps.
         if signature.is_some() {
-            self.book.set_signature(rva, signature);
+            book.set_signature(rva, signature);
         }
         // Overrides of the same virtual method: the same name with their own class, as
         // an AI proposal with less confidence. Better names stay.
@@ -519,7 +529,7 @@ impl Session {
             for o in self.index.overrides(rva) {
                 let class = self.index.primary_class(o).unwrap_or_else(|| "?".into());
                 let proposed = format!("{class}::{method}");
-                let out = self.book.offer(NameRecord {
+                let out = book.offer(NameRecord {
                     rva: o,
                     name: proposed.clone(),
                     evidence: Evidence::AiProposed,
@@ -532,7 +542,7 @@ impl Session {
                 overrides.push(json!({ "rva": hex(o), "name": proposed, "outcome": out }));
             }
         }
-        self.save()?;
+        self.save(book)?;
         let current = self.book.get(rva).map(|n| {
             json!({
                 "name": n.name,
@@ -555,13 +565,14 @@ impl Session {
     fn set_signature(&mut self, args: &Value) -> Result<Value, String> {
         let rva = rva_arg(args)?;
         let signature = signature_arg(args)?.ok_or("signature is required")?;
-        if !self.book.set_signature(rva, Some(signature)) {
+        let mut book = self.book.clone();
+        if !book.set_signature(rva, Some(signature)) {
             return Err(format!(
                 "{} has no name yet; name it with propose_name (which also takes a signature)",
                 hex(rva)
             ));
         }
-        self.save()?;
+        self.save(book)?;
         let current = self
             .book
             .get(rva)
@@ -812,14 +823,15 @@ impl Session {
         }))
     }
 
-    fn save(&self) -> Result<(), String> {
-        let Some(path) = &self.names_path else {
-            return Ok(());
-        };
-        let text = serde_json::to_string(&self.book).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    // Publish the in-memory change only after persistence succeeds. A stale
+    // session must not keep a rejected edit or overwrite a newer file.
+    fn save(&mut self, book: NameBook) -> Result<(), String> {
+        if let Some(path) = &self.names_path {
+            self.names_digest =
+                Some(book.save(path, &self.exe_sha256, self.names_digest.as_deref())?);
+        }
+        self.book = book;
+        Ok(())
     }
 }
 
