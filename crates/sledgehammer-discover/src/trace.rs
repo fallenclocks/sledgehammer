@@ -259,7 +259,9 @@ pub fn derive(
             .blocks
             .values()
             .filter_map(|b| match b.exit {
-                Exit::Call(Some(t)) => Some((t, cfg::from_image(&image, Rva(t)).ok()?)),
+                Exit::Call(Some(t)) | Exit::Tail(t) => {
+                    Some((t, cfg::from_image(&image, Rva(t)).ok()?))
+                }
                 _ => None,
             })
             .collect();
@@ -725,7 +727,9 @@ pub fn infer_roles(
             .blocks
             .values()
             .filter_map(|b| match b.exit {
-                Exit::Call(Some(t)) => Some((t, cfg::from_image(&image, Rva(t)).ok()?)),
+                Exit::Call(Some(t)) | Exit::Tail(t) => {
+                    Some((t, cfg::from_image(&image, Rva(t)).ok()?))
+                }
                 _ => None,
             })
             .collect();
