@@ -1367,3 +1367,50 @@ fn contract_checks_bind_to_the_active_revision_and_do_not_trust_matching_labels(
     )
     .is_err());
 }
+
+#[test]
+fn reviewed_function_and_field_require_the_same_owner_and_verified_effect() {
+    use sledgehammer_discover::export::export_review;
+    let f = Fixture::with(distinct, true);
+    f.run(&f.content(), false);
+    let project = Project::open(&f.project()).unwrap();
+    let facts = project.observations(&f.project()).unwrap();
+    let subject = format!("{}+0x{HELPER:X}", f.build);
+    let write = facts
+        .records()
+        .iter()
+        .find(|r| r.subject == subject && r.predicate == "writes")
+        .unwrap();
+    let contract = json!({"receiver":{"instance":run_owner()},"parameters":["ptr","u16"],"return_transport":{"direct":"void"},"lifetime":"call","thread":"main","phase":"update","error_path":"infallible","state_effect":"write"});
+    let mut input = json!({"schema":1,"build":f.build,"revision":project.revision,"entries":[
+        {"id":"quest.advance","kind":"function","expected":HELPER,
+        "signatures":[{"kind":"pattern","pattern":"66 89 51 28 C3"}],
+        "proposal":{"subject":subject,"status":"inferred_role","label":"advance","support":[write.id],"signature":"fn(ptr, u16)","fields":[run_field()]},"proposed":contract},
+        {"id":"quest.step","kind":"field_offset","expected":40,"owner":run_owner(),"scalar":"u16",
+        "signatures":[{"kind":"field_disp","pattern":"66 89 51 ?? C3","disp_at":3,"size":1}]}
+    ]});
+    let check = |selection: &Value, reference: &Value| {
+        let bytes = serde_json::to_vec(selection).unwrap();
+        let decision = |id: &str, reviewed: &Value| json!({"id":id,"reviewer":"lab","decision":"approve","contract_revision":1,"basis":"independent_fixture","rationale":"checked against the generated answer key","alternatives":"excluded the UI copy","reviewed":reviewed});
+        let reviews = json!({"schema":1,"selection_sha256":file_sha256(&bytes),"decisions":[decision("quest.advance",reference),decision("quest.step",&Value::Null)]});
+        export_review(
+            &f.project(),
+            &f.exe,
+            &bytes,
+            &serde_json::to_vec(&reviews).unwrap(),
+            None,
+        )
+        .unwrap()
+    };
+    let good = check(&input, &contract);
+    assert_eq!(good["rejected"], json!([]), "{good}");
+    assert_eq!(good["candidates"].as_array().unwrap().len(), 2);
+    let mut wrong = contract.clone();
+    wrong["return_transport"] = json!({"direct":"f32"});
+    assert_eq!(check(&input, &wrong)["rejected"][0]["id"], "quest.advance");
+    wrong = contract.clone();
+    wrong["receiver"] = json!({"instance":"Journal"});
+    input["entries"][0]["proposed"] = wrong.clone();
+    input["entries"][1]["owner"] = json!("Journal");
+    assert_eq!(check(&input, &wrong)["candidates"], json!([]));
+}

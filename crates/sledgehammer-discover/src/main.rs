@@ -64,6 +64,8 @@ Game strings and names (keep on your PC):
   audit --project <p> --proposal <proposal.json> [--exe <game.exe>] [--critiques <c.json>]
         [--contracts <pair.json>]
                                         check a naming proposal against the facts; no model
+  export-review --project <p> --exe <file> --selection <entries.json> --review <review.json>
+        [--names <book.json>]           print a private reviewed candidate bundle as JSON
   name-local --project <p> --exe <game.exe> --model <name> --base-url http://127.0.0.1:<port>/v1
         [--timeout-ms N] [--max-context N] [--max-output N] [--attempts N] [--budget N]
         [--names <book.json>]           ask a local loopback model to label every queued
@@ -200,6 +202,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "evidence" | "inspect-struct" | "function-evidence" | "slice"
     ) {
         return run_evidence(command, rest);
+    }
+    if command == "export-review" {
+        return run_export(rest);
     }
     if command == "audit" {
         return run_audit(rest);
@@ -597,8 +602,12 @@ fn rtti(path: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
 
 /// Read a private JSON array, checking links and the actual bytes consumed.
 fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
-    use std::io::Read;
+    let bytes = read_private_input(path)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
+}
 
+fn read_private_input(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
     let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
     let root = absolute.ancestors().last().ok_or("invalid input path")?;
@@ -612,7 +621,7 @@ fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Str
     if bytes.len() as u64 > LIMIT {
         return Err("input exceeds 16 MiB".into());
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
+    Ok(bytes)
 }
 
 fn print_recordings(s: &sledgehammer_discover::recordings::Summary) {
@@ -985,6 +994,51 @@ fn run_name_local(args: &[String]) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn run_export(args: &[String]) -> Result<ExitCode, String> {
+    let mut flags = std::collections::BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if !matches!(
+            flag.as_str(),
+            "--project" | "--exe" | "--selection" | "--review" | "--names"
+        ) || flags.insert(flag.as_str(), value.as_str()).is_some()
+        {
+            return Err(format!("unexpected argument for export-review: {flag}"));
+        }
+    }
+    let need = |key: &str| {
+        flags
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("export-review needs {key}"))
+    };
+    let selection = read_private_input(Path::new(need("--selection")?))?;
+    let review = read_private_input(Path::new(need("--review")?))?;
+    let names = flags
+        .get("--names")
+        .map(|path| read_private_input(Path::new(path)))
+        .transpose()?;
+    let result = sledgehammer_discover::export::export_review(
+        Path::new(need("--project")?),
+        &read(need("--exe")?)?,
+        &selection,
+        &review,
+        names.as_deref(),
+    )?;
+    print(&result)?;
+    Ok(ExitCode::from(
+        if result["rejected"].as_array().is_some_and(Vec::is_empty) {
+            0
+        } else {
+            2
+        },
+    ))
 }
 
 fn run_audit(args: &[String]) -> Result<ExitCode, String> {

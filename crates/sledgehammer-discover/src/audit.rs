@@ -374,6 +374,15 @@ fn check_shape(p: &Proposal, issues: &mut Vec<Issue>) {
     }
 }
 
+pub(crate) fn model_source(s: &crate::observations::Source) -> bool {
+    s.reader
+        .trim()
+        .split('.')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("model"))
+        || s.kind == "proposal"
+}
+
 /// Keep the native evidence and its one-hop content context separate.
 /// An arbitrary predicate containing the address is not a native observation.
 #[derive(Default)]
@@ -392,16 +401,7 @@ impl<'a> Citations<'a> {
         for r in set.records() {
             let value = match sources.get(r.source.as_str()) {
                 None => Err(Kind::MissingSource),
-                Some(s)
-                    if s.reader
-                        .trim()
-                        .split('.')
-                        .next()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("model"))
-                        || s.kind == "proposal" =>
-                {
-                    Err(Kind::ModelEvidence)
-                }
+                Some(s) if model_source(s) => Err(Kind::ModelEvidence),
                 Some(_) => Ok(r),
             };
             index.known.insert(&r.id, value);
@@ -851,6 +851,8 @@ pub fn review(out: &Path, audit: Audit, critiques: Vec<Critique>) -> Result<Revi
         rejected,
     })
 }
+pub(crate) const DECLARATIONS_ONLY: &str =
+    "contract comparison checks declarations only, not runtime behavior";
 const NO_CONTRACT: &str = "lifetimes, return transport and state effects are not checked";
 
 /// Optional comparison supplied separately from a naming proposal. The
@@ -893,9 +895,7 @@ pub fn audit_with_contracts(
         ));
     }
     result.limitations.retain(|s| s != NO_CONTRACT);
-    result
-        .limitations
-        .push("contract comparison checks declarations only, not runtime behavior".into());
+    result.limitations.push(DECLARATIONS_ONLY.into());
     for finding in crate::contract::compare(&pair.reviewed, &pair.proposed) {
         result.issues.push(issue(
             Kind::ContractMismatch,
