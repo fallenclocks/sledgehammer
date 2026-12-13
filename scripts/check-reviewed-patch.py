@@ -37,6 +37,70 @@ def test(repo, package, suite, name, **env):
     print(f"PASS {name}", flush=True)
 
 
+def check_patch(cli, root, source, previous, label, case, *, steam=None, infer=False):
+    old = root / previous / "sample.exe"
+    exe = root / label / "sample.exe"
+    before = source.read_bytes()
+    report = root / label / f"report-{case}.json"
+    args = [] if infer else ["--old-exe", old]
+    cli("patch", "--table", source, "--exe", exe, *args, "--apply", "none", "--report-json", report)
+    check(source.read_bytes() == before, f"{case} patch changed source")
+    patch = json.loads(report.read_bytes())
+    baseline = patch["baseline"]
+    check(baseline["exe_sha256"] == hashlib.sha256(old.read_bytes()).hexdigest()
+          and baseline.get("steam_build_id") == steam and baseline["exe_available"] == (not infer)
+          and patch["new_build"]["exe_sha256"] == hashlib.sha256(exe.read_bytes()).hexdigest()
+          and not patch["needs_attention"] and len(patch["ids"]) == len(IDS),
+          f"{case} expected {previous} to {label}, got baseline {baseline}")
+    for key, build in [("old_rva", previous), ("new_rva", label)]:
+        values = {row["id"]: int(row[key], 16) for row in patch["ids"]}
+        check(values == dict(zip(IDS, TRUTH[build], strict=True)), f"{case} wrong {key}: {values}")
+
+
+def check_history(cli, root):
+    folder = root / "C"
+    a, b, c = [root / label / "sample.exe" for label in TRUTH]
+    sha_a, sha_b = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (a, b)]
+    source = root / "B" / "table.json"
+    data = json.loads(source.read_bytes())
+    check(set(data["builds"]) == {sha_a, sha_b} and sha_a > sha_b, "need A last in digest order")
+    check(all(entry.get("steam_build_id") is None for entry in data["builds"].values()),
+          "expected missing Steam IDs")
+    unknown = folder / "unknown.exe"
+    unknown.write_bytes(b.read_bytes() + b"\0")
+
+    def refuse(path, previous, reason):
+        before = path.read_bytes()
+        report = folder / "rejected.json"
+        args = ["--old-exe", previous] if previous else []
+        out = cli("patch", "--table", path, "--exe", c, *args,
+                  "--apply", "none", "--report-json", report, expected=1, reason=reason)
+        check(path.read_bytes() == before and not report.exists() and not out.strip(),
+              "rejected baseline changed the table or emitted a report")
+
+    check_patch(cli, root, source, "B", "C", "missing")
+    tied = folder / "tied.json"
+    for entry in data["builds"].values():
+        entry["steam_build_id"] = 100
+    tied.write_text(json.dumps(data), encoding="utf8")
+    check_patch(cli, root, tied, "B", "C", "tied", steam=100)
+    for path in (source, tied):
+        refuse(path, None, b"ambiguous baseline")
+        refuse(path, unknown, b"absent from the table")
+        refuse(path, c, b"matches the target")
+
+    data["builds"][sha_b]["steam_build_id"] = 200
+    ordered = folder / "ordered.json"
+    ordered.write_text(json.dumps(data), encoding="utf8")
+    check_patch(cli, root, ordered, "B", "C", "ordered", steam=200, infer=True)
+    refuse(ordered, a, b"older than")
+    before = ordered.read_bytes()
+    cli("patch", "--table", ordered, "--exe", c, "--apply", "none", "--report-json", ordered,
+        expected=1, reason=b"different from --table")
+    check(ordered.read_bytes() == before, "report overwrote the source table")
+    print("PASS full A/B history, missing, tied and ordered Steam IDs, invalid predecessors", flush=True)
+
+
 def verify(fable, root):
     test(HERE, "sledgehammer-discover", "patch_review",
          "address_reuse_and_field_movement_require_fresh_evidence",
@@ -51,7 +115,6 @@ def verify(fable, root):
     baseline.write_text(json.dumps(dict(format=1, game="fable", table_version=1,
                                         ids={}, builds={})), encoding="utf8")
     old = None
-    last_values = None
     history = {}
     for n, (label, values) in enumerate(TRUTH.items(), start=2):
         folder = root / label
@@ -74,31 +137,16 @@ def verify(fable, root):
         found = {k: int(v["rva"], 16) for k, v in scan["resolved"].items()}
         check(found == expected, f"{label} scan mismatch")
         if old:
-            # Restrict the dry run to the immediate predecessor. The generic
-            # patcher breaks ties by digest when no Steam build IDs exist.
-            prior = json.loads(original)
-            old_hash = hashlib.sha256(old.read_bytes()).hexdigest()
-            prior["builds"] = {old_hash: prior["builds"][old_hash]}
-            source = folder / "prior.json"
-            source.write_text(json.dumps(prior), encoding="utf8")
-            before = source.read_bytes()
-            report = folder / "patch.json"
-            cli("patch", "--table", source, "--old-exe", old, "--exe", exe,
-                "--apply", "none", "--report-json", report)
-            patch = json.loads(report.read_bytes())
-            check(source.read_bytes() == before and patch["needs_attention"] == 0
-                  and patch["baseline"]["exe_sha256"] == old_hash
-                  and patch["new_build"]["exe_sha256"] == digest
-                  and len(patch["ids"]) == len(IDS)
-                  and {i["id"]: int(i["old_rva"], 16) for i in patch["ids"]} == last_values
-                  and {i["id"]: int(i["new_rva"], 16) for i in patch["ids"]} == expected,
-                  f"{label} patch mismatch")
+            if label == "B":
+                check_patch(cli, root, baseline, "A", "B", "single")
+            else:
+                check_history(cli, root)
             rejected = cli(*args, "--exe", old, expected=1, reason=b"input digest")
             check(not rejected.strip(), "wrong-build preview emitted")
         check(baseline.read_bytes() == original, "baseline changed")
         print(f"PASS {label} preview, validation and scan" +
               (", patch and stale-build rejection" if old else ""), flush=True)
-        baseline, old, last_values = table, exe, expected
+        baseline, old = table, exe
 
     # Exercise both the historical records and the final fallback definitions.
     fallback = root / "fallback.json"

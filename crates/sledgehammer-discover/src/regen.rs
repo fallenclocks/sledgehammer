@@ -178,6 +178,15 @@ pub fn regenerate(
     build: &NewBuild,
     image: &PeImage<'_>,
 ) -> Result<(AnchorTable, DiffReport), String> {
+    regenerate_from(table, build, image, None)
+}
+
+pub(crate) fn regenerate_from(
+    table: &AnchorTable,
+    build: &NewBuild,
+    image: &PeImage<'_>,
+    previous: Option<&str>,
+) -> Result<(AnchorTable, DiffReport), String> {
     let sha = build.exe_sha256.to_ascii_lowercase();
     if !is_valid_sha256(&sha) {
         return Err(format!(
@@ -185,7 +194,7 @@ pub fn regenerate(
             build.exe_sha256
         ));
     }
-    let baseline = table.baseline(Some(&sha)).map(|(k, b)| (k.to_owned(), b));
+    let baseline = table.select_baseline(Some(&sha), previous)?;
 
     let mut entries = Vec::new();
     let mut offsets = BTreeMap::new();
@@ -249,7 +258,7 @@ pub fn regenerate(
             exe_sha256: sha,
             ..build.clone()
         },
-        baseline_sha256: baseline.map(|(k, _)| k),
+        baseline_sha256: baseline.map(|(k, _)| k.to_owned()),
         table_version_before: table.revision,
         table_version_after: updated.revision,
         counts,

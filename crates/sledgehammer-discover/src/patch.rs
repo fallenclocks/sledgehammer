@@ -2,7 +2,7 @@
 //! Patch day: regenerate an anchor table for a new game build, check every result,
 //! repair what broke, and write one machine-readable report for people and agents.
 //!
-//! [`patch`] runs [`regenerate`], then:
+//! [`patch`] runs [`regenerate`](crate::regen::regenerate), then:
 //!
 //! * **checks** every anchor that resolved: do all of its signatures agree, and does a
 //!   function anchor still land on a function start? A signature that matches but lands
@@ -23,7 +23,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::discover;
-use crate::regen::{regenerate, DiffStatus, NewBuild};
+use crate::naming::file_sha256;
+use crate::regen::{regenerate_from, DiffStatus, NewBuild};
 use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions};
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
@@ -279,8 +280,8 @@ const fn label(s: PatchStatus) -> &'static str {
     }
 }
 
-/// Runs patch day for `new_image`. `old_image` is the baseline build's EXE, when a
-/// local copy exists. Returns the updated table and the report.
+/// Runs patch day for `new_image`. The complete previous file identifies the
+/// baseline by SHA-256. Without it, the baseline must be unambiguous.
 pub fn patch(
     table: &AnchorTable,
     build: &NewBuild,
@@ -293,7 +294,15 @@ pub fn patch(
             return Err(format!("--accept names '{id}', which is not in the table"));
         }
     }
-    let (first, diff) = regenerate(table, build, new_image)?;
+    let previous = old_image
+        .map(|image| {
+            image
+                .file_bytes()
+                .map(file_sha256)
+                .ok_or("previous EXE must be a file image")
+        })
+        .transpose()?;
+    let (first, diff) = regenerate_from(table, build, new_image, previous.as_deref())?;
     let baseline_entry = diff
         .baseline_sha256
         .as_ref()
@@ -425,7 +434,7 @@ pub fn patch(
             entry.signatures = sigs;
         }
         edited.validate().map_err(|e| e.to_string())?;
-        let (second, diff2) = regenerate(&edited, build, new_image)?;
+        let (second, diff2) = regenerate_from(&edited, build, new_image, previous.as_deref())?;
         for (id, (c, _)) in &chosen {
             let got = diff2
                 .entries
@@ -745,18 +754,10 @@ pub fn drill(old: &PeImage<'_>, new: &PeImage<'_>, samples: usize) -> DrillRepor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::file_sha256 as sha;
+    use crate::regen::regenerate;
     use sledgehammer_scan::resolver::scan_id;
     use sledgehammer_scan::testing::patch_pair;
-
-    fn sha(bytes: &[u8]) -> String {
-        // Fixture-only stand-in hash: distinct per input, valid hex.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in bytes {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-        format!("{h:016x}").repeat(4)
-    }
 
     fn build(bytes: &[u8], steam: u64) -> NewBuild {
         NewBuild {
@@ -792,7 +793,16 @@ mod tests {
     #[test]
     fn repairs_a_realistic_patch_and_flags_the_rest() {
         let pair = patch_pair();
-        let table = baseline(&pair);
+        let mut table = baseline(&pair);
+        // Both regeneration passes must use the verified old file, including
+        // after applying a repair with another equally ranked build present.
+        table.builds.insert(
+            "f".repeat(64),
+            sledgehammer_scan::BuildEntry {
+                steam_build_id: Some(100),
+                ..Default::default()
+            },
+        );
         let old = PeImage::from_file_bytes(&pair.old).unwrap();
         let new = PeImage::from_file_bytes(&pair.new).unwrap();
         let opts = PatchOptions {

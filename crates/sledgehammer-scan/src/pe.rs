@@ -194,6 +194,13 @@ impl<'a> PeImage<'a> {
         Ok(image)
     }
 
+    /// Original file bytes for whole-file identity checks. A mapped image cannot
+    /// provide the on-disk digest.
+    #[must_use]
+    pub fn file_bytes(&self) -> Option<&'a [u8]> {
+        (self.layout == PeLayout::File).then_some(self.data)
+    }
+
     /// Returns how the underlying bytes are laid out.
     #[must_use]
     pub const fn layout(&self) -> PeLayout {
