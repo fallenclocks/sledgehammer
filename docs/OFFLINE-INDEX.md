@@ -65,3 +65,36 @@ Queries are exact and case sensitive. For reverse queries, copy the canonical sp
 Pass the observations file on every run that should include it. Omitting it creates a disk-only revision. A failed import leaves the previous project active.
 
 The active revision stores canonical metadata in `revisions/<revision>/observations.json`. Offline queries recheck its digest and recorded sources against the project. Keep the project, input and query results private. Share only the counts in `summary.json`.
+
+## Match external registry keys
+
+Use `match-keys` to compare two local JSON arrays without opening an installation or changing a project. Each file must be regular, at most 16 MiB and reachable without symbolic links. Each request can include up to 50,000 rows and 100,000 keys. Keep both files and the JSON report private.
+
+Save these synthetic rows in `rows.json`. Use a distinct `domain` for each registry in each build. The same numeric ID can mean different things in different domains. Use one `width` per domain, either 32 or 64 bits. The `handler` is a numeric token that identifies the target.
+
+```json
+[
+  {"domain":"quest","width":32,"id":42,"handler":100},
+  {"domain":"journal","width":32,"id":42,"handler":101}
+]
+```
+
+Save the matching source record in `keys.json`. Supply an `exact` numeric ID only when the source directly associates it with that name. Otherwise omit `exact`. Set `source` to the original record ID. Only `observed` keys without `exact` participate in hash inference.
+
+```json
+[
+  {"domain":"quest","source":"dialogue","origin":"observed","name":"open_entry","exact":42}
+]
+```
+
+```powershell
+sledgehammer-discover match-keys --rows rows.json --keys keys.json --json
+```
+
+The `matches` array follows the order of the rows. The quest row has an `exact` match for `open_entry`. The journal row stays `unknown`. Observed exact IDs take priority. A hash-only match is a `candidate`, and competing interpretations may be `ambiguous`.
+
+To inspect a match, use its zero-based `evidence` index to find the source records in the report's `evidence` array. The `trials` array shows each algorithm's training matches, held-out matches and overlaps with synthetic control IDs. Generated spellings (`generated`) and model guesses (`model`) are diagnostic only. This command prints JSON even without `--json` and never exports a binding or writes a name book.
+
+For each domain, the matcher sorts distinct eligible IDs and reserves every third ID for validation. Literal IDs and IDs with conflicting handlers are excluded. A source can contribute to support only once. The matcher requires at least three training hits and one held-out hit. Their sum must exceed the largest overlap across all compatible algorithms and 16 independently generated sets of unrelated IDs of the same size and width. This screening rule cannot establish that a name is correct.
+
+To run the standalone synthetic check on Linux or Windows, use `cargo test --locked -p sledgehammer-known-answer --test external_keys -- --nocapture`. The test compares full, withheld and empty vocabularies with a separate numeric registry. It does not read a game installation.

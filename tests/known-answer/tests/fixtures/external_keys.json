@@ -1,0 +1,16 @@
+[
+  {"domain":"native","name":"lab_mark_route","source":"story_0","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_raise_bridge","source":"story_1","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_clear_route","source":"story_2","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_open_gate","source":"story_3","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_ring_bell","source":"story_4","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_lower_bridge","source":"story_5","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_read_note","source":"story_6","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_close_gate","source":"story_7","origin":"observed","exact":null},
+  {"domain":"native","name":"lab_store_note","source":"story_8","origin":"observed","exact":null},
+  {"domain":"native","name":"spawn_horse","source":"mini_rpg_0","origin":"observed","exact":null},
+  {"domain":"native","name":"get_player_health","source":"mini_rpg_1","origin":"observed","exact":null},
+  {"domain":"native","name":"damage_horse","source":"mini_rpg_2","origin":"observed","exact":null},
+  {"domain":"ui","name":"lab_open_gate","source":"journal_0","origin":"observed","exact":null},
+  {"domain":"ui","name":"lab_close_gate","source":"journal_1","origin":"observed","exact":null}
+]

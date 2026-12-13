@@ -16,6 +16,9 @@ use serde::Serialize;
 
 use crate::catalog::{Catalog, EntryName};
 
+/// Domain-scoped comparisons with external records.
+pub mod external;
+
 /// Matches an algorithm needs in one registry before its matches are used.
 pub const MIN_CONFIRMING: usize = 3;
 /// Maximum vocabulary size, with observed spellings considered before generated ones.
