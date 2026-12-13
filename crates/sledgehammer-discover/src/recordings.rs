@@ -901,19 +901,43 @@ pub fn analyze(
         let summary = summarize(&found, comparison, None);
         return Ok((found, summary));
     };
-    let active = crate::project::Project::open(out)?;
-    if let Some(exe) = exe_sha256 {
-        if !exe.eq_ignore_ascii_case(&active.main_sha256) {
-            return Err("--exe is not the project's selected main executable".into());
+    // The whole import runs as the project's only writer, as a ledger job that
+    // depends on the active revision: a new revision resets it, and a crash leaves
+    // it running so the next writer requeues it.
+    crate::project::with_writer(out, |jobs| {
+        use crate::project::{ledger_id, State};
+
+        let active = crate::project::Project::open(out)?;
+        if let Some(exe) = exe_sha256 {
+            if !exe.eq_ignore_ascii_case(&active.main_sha256) {
+                return Err("--exe is not the project's selected main executable".into());
+            }
         }
-    }
-    let disk = active.main_functions(out)?;
-    let found = import(dir, Some(&active.main_sha256));
-    let comparison = compare(&found, Some(&disk));
-    let summary = summarize(&found, comparison, Some(&active.revision));
-    write(out, &found, &summary)?;
-    Ok((found, summary))
+        let disk = active.main_functions(out)?;
+        let found = import(dir, Some(&active.main_sha256));
+        let comparison = compare(&found, Some(&disk));
+        let summary = summarize(&found, comparison, Some(&active.revision));
+        let job = ledger_id("recordings", &summary.import_sha256);
+        jobs.declare(
+            &job,
+            JOB_VERSION,
+            BTreeSet::from([ledger_id("revision", &active.revision)]),
+        );
+        jobs.set(&job, State::Running);
+        jobs.save(out)?;
+        match write(out, &found, &summary) {
+            Ok(()) => jobs.set(&job, State::Done),
+            Err(e) => {
+                jobs.set(&job, State::Failed);
+                return Err(e);
+            }
+        }
+        Ok((found, summary))
+    })
 }
+
+/// Rules version of the `recordings` ledger job.
+pub const JOB_VERSION: &str = "recordings/1";
 
 /// Picks a session by position among the usable ones (verified, or unchecked when no
 /// EXE was selected) or by a prefix of its trace digest. A digest stays valid when
