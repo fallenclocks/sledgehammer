@@ -419,7 +419,7 @@ pub fn rule_names(catalog: &Catalog, exe_sha256: &str) -> Result<NameBook, Strin
         }
     }
 
-    // Hashed entries whose name the game's own words give back.
+    // Keep the derivation visible even for a unique hash candidate.
     for d in crate::dehash::dehash(catalog) {
         let Some(registry) = catalog.registries.get(d.registry) else {
             continue;
@@ -435,8 +435,15 @@ pub fn rule_names(catalog: &Catalog, exe_sha256: &str) -> Result<NameBook, Strin
                 evidence: Evidence::RegistryName,
                 confidence: if d.algorithm.is_32() { 0.8 } else { 0.85 },
                 notes: vec![format!(
-                    "registry #{}, hash {:#x} = {:?}(name), name from the game's own strings",
-                    d.registry, d.hash, d.algorithm
+                    "registry #{}, hash {:#x} = {:?}(name), candidate from {}",
+                    d.registry,
+                    d.hash,
+                    d.algorithm,
+                    if d.generated {
+                        "generated vocabulary"
+                    } else {
+                        "observed text or identifier tokens"
+                    }
                 )],
                 signature: None,
                 alias: None,
