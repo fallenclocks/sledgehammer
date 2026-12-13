@@ -78,7 +78,7 @@ fn mapped_layout_with_relocated_base_follows_vtable_pointers() {
 }
 
 #[test]
-fn known_build_uses_stored_offsets_without_scanning() {
+fn known_build_uses_stored_offsets_when_signatures_are_missing_or_agree() {
     let game = sample_game(0, true, true); // signatures for two IDs are broken here
     let bytes = game.builder.build_file();
     let image = PeImage::from_file_bytes(&bytes).unwrap();
@@ -102,6 +102,22 @@ fn known_build_uses_stored_offsets_without_scanning() {
         .resolved
         .values()
         .all(|r| r.source == ResolvedSource::Table));
+}
+
+#[test]
+fn exact_build_cannot_override_agreeing_signatures_with_another_code_address() {
+    let game = sample_game(0, false, false);
+    let bytes = game.builder.build_file();
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let mut t = table();
+    let mut build = sledgehammer_scan::BuildEntry::default();
+    let id = "player.apply_damage";
+    build.offsets.insert(id.into(), Rva(game.expected[1].1));
+    t.builds.insert(SHA_A.into(), build);
+    let result = resolve(&t, SHA_A, &image, &ResolveOptions::default());
+    assert!(result.rva(id).is_none());
+    assert!(result.failed[id].summary().contains("disagree"));
+    assert_eq!(result.failed.len(), 1);
 }
 
 #[test]
@@ -133,6 +149,81 @@ fn first_signature_missing_falls_back_to_second() {
     let found = scan_id(&image, &table(), "player.apply_damage").unwrap();
     assert_eq!(found.source, ResolvedSource::Scan { signature: 1 });
     assert_eq!(found.rva, Rva(game.expected[0].1));
+}
+
+#[test]
+fn unique_decoy_at_old_rva_fails_in_either_order_even_with_stored_offsets() {
+    let fixture = |moved| {
+        let mut text = Blob::code(section_rva(0), 0x200);
+        let mut data = Blob::data(section_rva(1), 0x100);
+        text.put(0x20, b"PRIOR");
+        let string = data.put_cstr(0x10, "Identity");
+        text.put_lea_rcx(if moved { 0x90 } else { 0x30 }, string);
+        PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, data.bytes)
+            .build_file()
+    };
+    let mut t = parse(
+        r#"{
+        "revision":1,"builds":{},"anchors":{
+            "identity":{"kind":"function","signatures":[
+                {"kind":"pattern","pattern":"50 52 49 4F 52"},
+                {"kind":"string_ref","string":"Identity","offset":-16}
+            ]}
+        }
+    }"#,
+    )
+    .unwrap();
+    let a = fixture(false);
+    let b = fixture(true);
+    let old = PeImage::from_file_bytes(&a).unwrap();
+    let new = PeImage::from_file_bytes(&b).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = ResolveOptions {
+        runtime_dir: Some(dir.path().to_owned()),
+        ignore_cache: false,
+    };
+    for _ in 0..2 {
+        let baseline = scan_id(&old, &t, "identity").unwrap();
+        assert_eq!(baseline.rva, Rva(0x1020));
+        assert_eq!(baseline.source, ResolvedSource::Scan { signature: 0 });
+        let failure = scan_id(&new, &t, "identity").unwrap_err();
+        for fragment in ["disagree", "#0", "#1", "0x1020", "0x1080"] {
+            assert!(failure.summary().contains(fragment));
+        }
+
+        // Even a plausible cache hit with the current fingerprint cannot
+        // resurrect either candidate. Also exercise the legacy cache format.
+        let offsets = std::collections::BTreeMap::from([("identity".to_owned(), baseline.rva)]);
+        let path = opts.cache_path(SHA_B).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for format in [1, sledgehammer_scan::resolver::CACHE_FORMAT] {
+            let cache = sledgehammer_scan::CacheFile {
+                format,
+                exe_sha256: SHA_B.to_owned(),
+                table_fingerprint: t.fingerprint(),
+                offsets: offsets.clone(),
+                failed: Default::default(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+            let resolved = resolve(&t, SHA_B, &new, &opts);
+            assert!(resolved.resolved.is_empty());
+            assert_eq!(resolved.failed["identity"], failure);
+        }
+        t.builds.insert(
+            SHA_B.into(),
+            sledgehammer_scan::BuildEntry {
+                offsets,
+                ..Default::default()
+            },
+        );
+        let known = resolve(&t, SHA_B, &new, &opts);
+        assert!(known.known_build && known.resolved.is_empty());
+        assert_eq!(known.failed["identity"], failure);
+        t.builds.clear();
+        t.anchors.get_mut("identity").unwrap().signatures.reverse();
+    }
 }
 
 #[test]

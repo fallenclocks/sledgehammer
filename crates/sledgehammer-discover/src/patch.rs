@@ -69,7 +69,7 @@ pub enum ApplyPolicy {
     /// Report only.
     #[default]
     None,
-    /// Apply `high` confidence repairs of broken anchors.
+    /// Apply `high` confidence repairs of broken anchors without conflicting targets.
     High,
 }
 
@@ -313,7 +313,22 @@ pub fn patch(
     // Checks on everything that resolved.
     let mut checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for e in &diff.entries {
-        let (Some(new_rva), Some(entry)) = (e.new_rva, table.anchors.get(&e.id)) else {
+        let entry = &table.anchors[&e.id];
+        let Some(new_rva) = e.new_rva else {
+            // A broken scan with a usable target means another locator
+            // contradicted it. Keep this out of automatic repair even when
+            // the matcher strongly prefers one candidate.
+            if entry.signatures.len() > 1
+                && entry.signatures.iter().any(|sig| {
+                    sig.resolve(new_image)
+                        .is_ok_and(|rva| entry.kind.check(new_image, rva).is_ok())
+                })
+            {
+                checks.insert(
+                    e.id.clone(),
+                    vec!["signatures disagree, explicit review required".into()],
+                );
+            }
             continue;
         };
         let mut failed = Vec::new();
@@ -407,7 +422,7 @@ pub fn patch(
                 chosen.insert(id.clone(), (c, "accepted"));
             }
             None => {
-                if broken && options.apply == ApplyPolicy::High {
+                if broken && !checks.contains_key(id) && options.apply == ApplyPolicy::High {
                     if let Some(c) = repair.high() {
                         chosen.insert(id.clone(), (c.clone(), "auto"));
                     }
@@ -847,6 +862,47 @@ mod tests {
         assert!(!updated.builds[&sha(&pair.new)]
             .offsets
             .contains_key("game.delta"));
+    }
+
+    #[test]
+    fn high_confidence_does_not_override_disagreeing_locators() {
+        let pair = patch_pair();
+        let mut table = baseline(&pair);
+        let old = PeImage::from_file_bytes(&pair.old).unwrap();
+        let new = PeImage::from_file_bytes(&pair.new).unwrap();
+        let id = "game.alpha";
+        let offsets = &table.builds[&sha(&pair.old)].offsets;
+        // This locator agreed on the previous build. A layout change now
+        // leaves it pointing at a different unique, executable location.
+        let mut relative = table.anchors["game.gamma"].signatures[0].clone();
+        let Signature::Pattern { offset, .. } = &mut relative else {
+            unreachable!()
+        };
+        *offset = offsets[id].0 as i32 - offsets["game.gamma"].0 as i32;
+        let anchor = table.anchors.get_mut(id).unwrap();
+        anchor.signatures.push(relative);
+        anchor.signatures.push(Signature::StringRef {
+            string: "AlphaRoutine v2".to_owned(),
+            offset: -44,
+            rip: None,
+        });
+        assert_eq!(scan_id(&old, &table, id).unwrap().rva, offsets[id]);
+        assert!(scan_id(&new, &table, id)
+            .unwrap_err()
+            .summary()
+            .contains("disagree"));
+        let opts = PatchOptions {
+            apply: ApplyPolicy::High,
+            ..Default::default()
+        };
+        let (updated, report) =
+            patch(&table, &build(&pair.new, 200), &new, Some(&old), &opts).unwrap();
+        let row = entry(&report, id);
+        assert!(row.repair.as_ref().unwrap().high().is_some());
+        assert_eq!(row.status, PatchStatus::NeedsReview);
+        assert_eq!(row.applied, None);
+        assert!(row.checks[0].contains("disagree"));
+        assert!(!updated.builds[&sha(&pair.new)].offsets.contains_key(id));
     }
 
     #[test]

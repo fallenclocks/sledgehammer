@@ -340,6 +340,12 @@ pub fn bind(
     options: &BindOptions,
 ) -> Result<Bindings, String> {
     book.check(exe_sha256)?;
+    // The old live_traced floor was higher than registry and archive
+    // evidence. Demoting the grade must not silently broaden an old policy.
+    let floor = match options.min_evidence {
+        Evidence::LiveTraced => Evidence::MutationVerified,
+        grade => grade,
+    };
     // How many data-section strings share each text: a string_ref needs exactly one.
     let mut text_count: HashMap<String, usize> = HashMap::new();
     for (_, t) in data_strings(image) {
@@ -372,7 +378,7 @@ pub fn bind(
     }
 
     let mut name_count: HashMap<&str, usize> = HashMap::new();
-    for r in book.names.values() {
+    for r in book.names.values().filter(|r| !r.evidence.is_suggestion()) {
         *name_count.entry(r.name.as_str()).or_default() += 1;
     }
 
@@ -382,7 +388,10 @@ pub fn bind(
     let mut skipped = Vec::new();
     let mut below_floor = 0;
     for record in book.names.values() {
-        if record.evidence < options.min_evidence || record.confidence < options.min_confidence {
+        if record.evidence.is_suggestion()
+            || record.evidence < floor
+            || record.confidence < options.min_confidence
+        {
             below_floor += 1;
             continue;
         }

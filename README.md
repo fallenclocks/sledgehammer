@@ -33,32 +33,64 @@ cargo run -p sledgehammer-discover -- bind "C:\path\to\Game.exe" --names names.j
 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
 
-The naming stage is an MCP server. Add it to any MCP client (Claude Code, Claude Desktop) and let the model work through the unnamed functions:
+Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
+
+Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) and freeze a prediction for a fresh session. Run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
+
+```mermaid
+flowchart LR
+    Disk[Indexed build] --> Report[Private searchable report]
+    Harvest[Recording harvests] --> Report
+    Trials[Labeled training trials] --> Rank[Differential ranking]
+    Rank --> Prediction[Frozen hypothesis and rival]
+    Prediction --> Test[Held-out comparison]
+    Test --> Report
+    Report --> Review[Independent review and contract checks]
+    Review --> Table[Reviewed framework IDs]
+    Table --> Check[Build and signature agreement]
+    Check --> Consumer[Framework acceptance]
+```
+
+
+For local development the full MCP server can also open a game image and save proposals in a private name book. Its responses can contain original strings, so use only local tooling that keeps these records on your PC.
 
 ```
 claude mcp add sledgehammer -- cargo run -q -p sledgehammer-mcp -- "C:\path\to\Game.exe" --names game-names.json
 ```
 
-Rules fill in what the game states outright (registry names, RTTI vtable slots). The model gets `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name` and `set_signature`. Each name records its evidence grade, and an AI proposal never overwrites a name with better evidence. The name book holds game names, so keep it on your PC.
+Rules fill registry names and RTTI slots. The model can search, inspect context and suggest `ai_proposed` names. It cannot assign signatures, raise evidence grades or override stronger names.
 
 Each new name book records the SHA-256 of its EXE. MCP and `bind` reject names from another build. If the game updates, choose a fresh name book path. For a legacy format-1 book, inspect it locally and migrate to a new file only if you know which EXE it came from.
 
 ```powershell
 cargo run -p sledgehammer-discover -- inspect-names legacy.json
-cargo run -p sledgehammer-discover -- migrate-names legacy.json --original-exe "C:\path\to\original\Game.exe" --out game-names-v2.json
+cargo run -p sledgehammer-discover -- migrate-names legacy.json --original-exe "C:\path\to\original\Game.exe" --out game-names-v3.json
 ```
 
-Migration checks that the saved addresses fall in executable sections and leaves the original file untouched. A legacy book contains no digest, so this check alone cannot establish which build produced it. Use the new path for `--names` after migration.
+Format 3 separates the new policy from older model-writable signatures. Untyped format-2 books remain readable. Migrate typed format-2 books explicitly. Migration discards the old signatures in a new copy and preserves the original. It checks executable sections and the build hash when present. Format 1 had no hash.
 
 Some EXEs keep their code scrambled on disk (RDR2's does), so the harvest of the file finds almost nothing. The recording below also scans the running game and writes a `harvest-*.json` (strings, names, call edges, no code); add `--harvest <that file>` to use it instead, or `--recordings <the bundle's local\selftest folder>` to load every trace and harvest of that build at startup, with the harvests merged.
 
-Add `--trace session.shtrace` (as many as you like) to give the model gameplay traces: what ran while the player did what. It starts from `trace_leads` (the unnamed functions that stand out while each set of keys is held, or right after a key is tapped), then asks which functions run only while a key is held, what starts right after a key press or a loading screen, and when one function ran, and it can mark names backed by a trace as `live_traced`. Record a trace by playing: run the self-test bundle's `Record-<game>.cmd`, play, and quit (see `scripts/selftest/README.txt`). Or let the model run its own experiments: it writes a play script (timed key presses with markers) and checks it with `check_play_script`, and you replay it unattended with `Record-<game>.cmd -PlayScript <file>`; the game closes when the script ends.
+Add `--trace session.shtrace` to inspect correlations during a recording. Activity alone cannot establish a role. Use [matched comparisons](docs/COMPARISONS.md) to test specific predictions on independent sessions.
 
-`bind` is the last stage. It turns every name with confirmed evidence (registry and RTTI names, plus anything the traces verified; add `--min-evidence ai_proposed` to include unconfirmed AI names) into an anchor table with checked signatures and this build's offsets, and writes `bindings.rs`: one typed constant per anchor, with the parameter and return types the model recorded through `set_signature`. Both files hold game names, so keep them on your PC.
+`bind` produces a private anchor table and Rust bindings. It always excludes AI proposals and legacy `live_traced` guesses, even when the grade floor is lowered. A resolved location alone cannot establish a calling convention or approve an ID.
 
 `survey`, `drill` and `catalog`'s printed summary are counts only, safe to paste into an issue. `find`, `rtti` and the catalog file hold the game's own strings and class names, so keep them on your PC.
 
 ### Index an installation offline
+
+For a searchable local report, run discovery with the game closed. Choose a private output folder outside the installation. Supply `--recordings <folder>` to include existing recordings. Run the same command again to refresh it.
+
+```powershell
+cargo run --release --locked -p sledgehammer-discover -- run "D:\Games\Example" --exe Game.exe --out "D:\Research\Example" --resume
+if ($LASTEXITCODE -in 0,2) { Start-Process "D:\Research\Example\report.html" }
+```
+
+Reopen `report.html` offline without scanning. [The report guide](docs/OFFLINE-INDEX.md#open-a-private-discovery-report) explains coverage, search, verification and partial results. Share only the snapshot's `counts.json`.
+
+With matching leaf recordings, [compare naming suggestions](docs/OFFLINE-INDEX.md#compare-naming-suggestions) on a reproducible sample. Review direct evidence and added context side by side, follow citations and save private ratings.
+
+### Exact name lookup
 
 Keep the game closed and choose a project directory outside the installation. Replace `NATIVE_0` with an exact function name or alias.
 

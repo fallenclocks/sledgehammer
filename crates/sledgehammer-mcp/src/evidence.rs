@@ -45,6 +45,36 @@ pub(crate) fn call(project: &Attached, name: &str, args: &Value) -> Option<Resul
     let dir: &Path = &project.dir;
     let run = || -> Result<Value, String> {
         match name {
+            "structure" => {
+                let depth = args
+                    .get("depth")
+                    .map_or(Ok(2), |d| d.as_u64().ok_or("invalid depth"))?;
+                sledgehammer_discover::structure::query(
+                    dir,
+                    text(args, "function")?,
+                    depth as usize,
+                    Some(&project.exe),
+                    None,
+                )
+            }
+            "investigate" => {
+                let optional = |key| args.get(key).map(|_| text(args, key)).transpose();
+                let limit = if args.get("limit").is_some() {
+                    page(args).limit.ok_or("invalid limit")?
+                } else {
+                    5
+                };
+                let result = sledgehammer_discover::explorer::investigation::query(
+                    dir,
+                    optional("function")?,
+                    optional("cursor")?,
+                    limit,
+                )?;
+                if result["build"] != sledgehammer_discover::naming::file_sha256(&project.exe) {
+                    return Err("investigation project changed build".into());
+                }
+                Ok(result)
+            }
             "evidence" => packet(evidence::explain(dir, text(args, "query")?, &page(args))),
             "inspect_struct" => packet(evidence::inspect_struct(
                 dir,
@@ -87,6 +117,8 @@ pub(crate) fn call(project: &Attached, name: &str, args: &Value) -> Option<Resul
     matches!(
         name,
         "evidence"
+            | "structure"
+            | "investigate"
             | "inspect_struct"
             | "function_evidence"
             | "slice_dataflow"
@@ -146,9 +178,19 @@ pub(crate) fn tools() -> Value {
     let function = json!({ "type": "string", "description": "Build-scoped function: <module sha256>+0x<rva>" });
     json!([
         {
+            "name":"investigate",
+            "description":"Read the current report's unnamed leaf queue in evidence order. Use either a build-scoped function or the last next cursor. Check alternatives independently. No model predictions or approvals.",
+            "inputSchema":with(json!({"function":function,"limit":{"type":"integer","minimum":1,"maximum":16}}),&[])
+        },
+        {
             "name": "evidence",
             "description": "Explain an exact key from the project: outcome, handlers, writers, fields, and every supporting and conflicting fact with its source (supplied or derived). Paged.",
             "inputSchema": with(json!({ "query": { "type": "string" } }), &["query"])
+        },
+        {
+            "name": "structure",
+            "description": "Bounded callers and callees, local control flow, and field hypotheses scoped to this function and its helpers. Static evidence only.",
+            "inputSchema": {"type":"object","additionalProperties":false,"required":["function"],"properties":{"function":function,"depth":{"type":"integer","minimum":1,"maximum":2}}}
         },
         {
             "name": "inspect_struct",

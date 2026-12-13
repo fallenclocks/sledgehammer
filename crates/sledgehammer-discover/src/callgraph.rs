@@ -131,6 +131,12 @@ impl CallGraph {
     #[must_use]
     pub fn from_edges(edges: &GraphEdges) -> Self {
         let mut g = Self::default();
+        g.extend_edges(edges);
+        g
+    }
+
+    pub(crate) fn extend_edges(&mut self, edges: &GraphEdges) {
+        let g = self;
         for &(from, to) in &edges.calls {
             g.callees.entry(from).or_default().insert(to);
             g.callers.entry(to).or_default().insert(from);
@@ -142,7 +148,16 @@ impl CallGraph {
         for &(from, global) in &edges.global_writes {
             g.writes.entry(from).or_default().insert(global);
         }
-        g
+    }
+
+    /// Sample direct transfers in both directions without copying an entire hub.
+    pub(crate) fn adjacent(&self, rva: u32, incoming: bool) -> impl Iterator<Item = u32> + '_ {
+        let map = if incoming {
+            &self.callers
+        } else {
+            &self.callees
+        };
+        map.get(&rva).into_iter().flatten().copied()
     }
 
     /// Functions `function` calls directly.

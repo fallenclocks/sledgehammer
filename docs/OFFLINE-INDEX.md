@@ -1,4 +1,100 @@
-# Explain offline metadata
+# Offline discovery and metadata
+
+## Open a private discovery report
+
+On Windows x64, close the game, leave the input folders unchanged and choose a project outside the installation. Build once from the checkout. Replace the example paths with yours.
+
+```powershell
+cargo build --release --locked -p sledgehammer-discover
+if ($LASTEXITCODE) { throw 'Discovery build failed' }
+$tool = (Resolve-Path .\target\release\sledgehammer-discover.exe).Path
+$root = 'D:\Games\Example'
+$out = Join-Path $env:LOCALAPPDATA 'Sledgehammer\Projects\Example'
+$recordings = 'D:\Research\Recordings\Example'
+$runArgs = @('run', $root, '--exe', 'Game.exe', '--out', $out, '--resume', '--json')
+if (Test-Path -LiteralPath $recordings -PathType Container) {
+    $runArgs += @('--recordings', $recordings)
+} else {
+    Write-Warning 'Recording directory unavailable. Running disk only.'
+}
+$result = & $tool @runArgs
+$runExit = $LASTEXITCODE
+if ($runExit -in 0,2) {
+    $summary = $result | ConvertFrom-Json
+    $summary.report
+    Start-Process -FilePath $summary.report.entry
+}
+```
+
+The refresh command is `& $tool @runArgs`. For unattended use it needs no browser, server, game session or model. Open `$out\report.html` later in Edge, or double-click it in Explorer. Keep its `reports` directory alongside it. The viewer reads local scripts in small batches, with no network requests. Large searches show progress until all matching pages have been checked. Clear filters to leave a linked selection.
+
+* **Catalog** searches every page by name, alias, key, local address or evidence. Filter by module, kind, source, evidence tag or stack/leaf activity. Open a finding and use **Find references to this key** to see incoming relationships. A function's source marks where it first entered the union. The evidence tags describe overlaps. Use the activity filter for sampled disk candidates.
+* **Recording coverage** compares the main EXE with verified traces and harvests. Each relative location counts once within the build and module. Session details separate disk, paired and other same-build context. Open a session's windows or moments, search by elapsed time such as `01:12.`, and follow linked locations. Leaf hits measure the innermost sampled game function. Whole-stack hits include callers. A missing terminal marker, damaged tail and internal gaps are separate conditions. A static transfer cannot establish execution. No coverage fraction measures how much of the game is understood.
+* **Review** includes all typed request subjects, supporting and conflicting observations, derived inferences and withheld reasons. Supply `--observations <file>` to include a verified exchange. Saved local model proposals for the build are audited against current facts and remain suggestions. To include the existing independent review checks, supply `--selection <entries.json> --review <review.json>` and optionally `--names <book>` as for `export-review`. These must match the current build and revision. Nothing in this viewer authorizes a binding.
+* **Run details** lists timings, indexed module sizes, disk counts by module, analysis limits and reasons for skipped or failed work. The counts-only link opens the one shareable file. Keep paths, CLI output, recordings, manifests and all other report files private.
+
+The disk pass activates its revision first. A successful report checks that revision and any fresh recording digest before replacing `report.html` atomically. Omitting `--recordings` makes a disk-only report even when an earlier import is saved. On a failed recording import, inspect the warning, correct the folder and repeat with `--resume --recordings <folder>`. Other builds stay excluded. A cancelled or failed report leaves the last entry point usable even if the active disk revision has advanced.
+
+Each completed refresh retains a separate `reports/snapshot-*/` folder. Open its `index.html` for that historical result. Retained reports consume disk space. To archive a snapshot, copy its entire folder and verify the copy before removing a superseded snapshot. Keep the folder referenced by the current `report.html`.
+
+For machine use, read `report.manifest` and `report.counts` from the single JSON response. The private `manifest.json` lists pages in `sledgehammer.explorer/1` format. Each local data file contains a JSON array wrapped in literal `window.receive(` and `);`. Strip those delimiters and parse JSON without executing JavaScript. Ordinary records carry kind, module, key, label, source, status, activity, detail and links. Pages with `encoding = edges` share kind, module, source and catalog. Calls store `[caller_rva, target_rva]` and globals store `[owner_rva, global_rva, is_write]`. Their key is `kind:index`, where the zero-based index is `first` plus the row offset, with `@<catalog>` appended for a harvest. A global reference without a known write may be an address taken or a read. Earlier harvests may lack write tracking.
+
+## Compare naming suggestions
+
+Open **Naming pilot** in the private report. Choose **Suggested in either pass** to skip paired abstentions or **Different claim levels** to find changes between passes. Each card shows a reason, supporting and contrary evidence, an alternative explanation and a next check. Click a citation to highlight its fact, then follow the linked local record. Search by subject, label or tag. The catalog shows contextual suggestions under the original function label. A suggestion changes neither the name book nor any binding.
+
+Rate each pass independently as correct, incorrect or unresolved. Use **Download review** to save your private notes, ratings and visible review time. **Load review** resumes a saved file only when the build, revision, recording import, results and ordered subjects match. The browser starts with blank ratings on reload. Suggestion counts measure coverage within the sample. Accuracy requires independent review.
+
+### Prepare a comparison
+
+Start from a successful run with recordings. These commands use the variables from the report example above. Work in a new private folder outside the installation.
+
+```powershell
+$packets = & $tool pilot-prepare --project $out --recordings $recordings --per-group 12
+if ($LASTEXITCODE) { throw 'Pilot preparation failed' }
+$study = $packets | ConvertFrom-Json
+$packets | Set-Content study.json -Encoding utf8
+foreach ($arm in 'direct','context') {
+    $study.$arm | ForEach-Object { $_ | ConvertTo-Json -Depth 8 -Compress } |
+        Set-Content "$arm.jsonl" -Encoding utf8
+}
+```
+
+The pipeline combines the main disk index and matching harvests with verified leaf samples. It excludes starts with a name or hash placeholder. It selects equal groups in priority order from locations with a sole-owner text and a static global write, other sole-owner text, a direct neighbor with a text registration, and call relationships without text, slots or global references. Sampling is deterministic by build and relative address. Reduce `--per-group` (1–64, default 12) if any group is too small. Equal allocation overrepresents rare evidence. A sampled location can have an uncertain boundary.
+
+Give each evaluator only its own JSONL file and the same instructions. Each row contains an opaque subject and facts shaped as `[id, kind, summary]`. Direct evidence includes structure and coarse topic cues. Context adds sample counts, shared globals and selected one-hop neighbors. Cues come from a fixed vocabulary and may be ambiguous. Original text, addresses and local links stay in the project. Keep all packets and answers private. The CLI makes no model requests in this workflow.
+
+Ask for an ordered JSON array in each of `direct-answers.json` and `context-answers.json`. Use a narrow role only with specific direct evidence beyond counts. Use a subsystem when only a topic is supported. Otherwise abstain. Cite only distinct fact IDs from that subject and pass. Require an alternative and a discriminating check. The three allowed statuses are `inferred_role`, `subsystem_only` and `unknown`. Use a null label for unknown. Labels allow 80 characters, reasons 400, alternatives and checks 200 each, and up to eight tags of 32 characters each.
+
+```json
+{"id":"P01","status":"unknown","label":null,"tags":[],"support":[],"against":[],"reason":"Counts alone do not identify the work.","alternative":"This may be a shared helper.","next_check":"Compare the arguments passed by independent callers."}
+```
+
+### Attach and refresh
+
+Supply the actual model, effort and elapsed seconds for the two passes. When resuming in another shell, reload the original `study.json`. Never attach older answers to a new study.
+
+```powershell
+$study = Get-Content -Raw study.json | ConvertFrom-Json
+@{
+    schema = 'sledgehammer.pilot-results/1'
+    digest = $study.digest
+    per_group = $study.per_group
+    model = Read-Host 'Model'
+    effort = Read-Host 'Effort'
+    elapsed_seconds = @{
+        direct = [int](Read-Host 'Direct seconds')
+        context = [int](Read-Host 'Context seconds')
+    }
+    direct = Get-Content -Raw direct-answers.json | ConvertFrom-Json
+    context = Get-Content -Raw context-answers.json | ConvertFrom-Json
+} | ConvertTo-Json -Depth 8 | Set-Content answers.json -Encoding utf8
+& $tool @runArgs --pilot-results answers.json
+```
+
+Publication rebuilds the study and checks its digest, subjects, claim shapes and citations. The digest binds the evidence. It cannot authenticate the evaluator or establish correctness. The project retains validated answers in `pilots/`. A later `run --resume` with the same revision and recording import rechecks those answers automatically. A different revision, changed import or disk-only refresh leaves them out. Use a historical snapshot to review an older pilot. The separate `name-local` workflow remains available for a loopback model.
+
+## Explain offline metadata
 
 Use `index` to create a local project and `search` to find an exact name or alias. If you have facts from a metadata reader, add them with `--observations <file>`. The `explain` command follows the reported relationships and returns JSON with or without `--json`.
 
@@ -51,12 +147,12 @@ Use a separate, private output directory outside the installation. The input tre
 
 ```text
 sledgehammer-discover run <root> --out <project> [--exe <path>] [--observations <file>]
-    [--workers N] [--max-bytes N] [--reserve-bytes N] [--resume] [--recordings <path>] [--local-model <path>] [--json]
+    [--workers N] [--max-bytes N] [--reserve-bytes N] [--resume] [--recordings <path> [--pilot-results <json>]] [--local-model <path>] [--json]
 ```
 
 Before each batch, the tool checks that the project volume has room for that batch's module input plus a reserve (default 64 MiB, `--reserve-bytes`). If there isn't room, it stops with exit 1 and leaves the active revision unchanged. Free space can still shrink after the check.
 
-Press Ctrl-C to stop at the next batch or check. The tool exits with code 3, keeps completed module objects, releases the writer lock and leaves the active revision unchanged. Run again with `--resume` to continue. A second Ctrl-C exits at once and can leave a stale `.writer.lock`.
+Press Ctrl-C to stop at the next batch or check. The tool exits with code 3, keeps completed module objects and releases the writer lock. The current import or analysis step may need to finish first. Run again with `--resume` to continue. A second Ctrl-C exits at once and can leave a stale `.writer.lock`.
 
 The writer keeps `ledger.json` in the project directory. It lists jobs by ID (`decode:<module>`, `observations:<digest>`, `revision:<id>`, `deferred:<capability>`), each with a rules version, the upstream jobs it was computed from, and a state: `pending`, `running`, `done`, `skipped`, `failed` or `deferred`. A changed version or upstream resets that job and its dependents, but not unrelated jobs. A job left `running` by a writer that died is put back to `pending` on the next run and counted as `index.requeued`. The ledger tracks progress only, and module objects and manifests stay authoritative. A damaged ledger stops the writer. Inspect it before removing it.
 
@@ -79,9 +175,10 @@ With observations, `run` also derives native links from the main module. It stor
 
 | Exit | Meaning | Next step |
 | --- | --- | --- |
-| 0 | Disk work completed | Inspect the active revision. |
+| 0 | Completed | Open `report.html`. |
 | 1 | Blocking input, verification or storage error | Fix the cause and repeat with `--resume` if the project contains checkpoints or an active revision. |
-| 2 | Partial result | Check `index.failed` and `deferred` in the JSON response. The completed disk pass remains searchable. |
+| 2 | Partial result | Check the report warning, skipped recordings, failed modules, deferred work and review decisions. |
+| 3 | Interrupted | Resume with the same inputs and `--resume`. |
 
 The `--recordings` and `--local-model` flags each require a value. `--local-model` is reported as deferred and its path is never opened. `--recordings` imports existing traces and harvests once the disk revision is active, exactly as `analyze` does below. A failed import leaves the disk revision in place and exits 2 with `recordings_error`.
 

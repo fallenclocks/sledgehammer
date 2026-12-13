@@ -5,7 +5,7 @@
 //! (`live_scan` with a type), asks them to fire once, narrows (`live_scan` with
 //! `decreased`), confirms with `live_write`, then `live_watch`es what is left and asks
 //! them to fire again. `live_hits` names the functions that wrote it, innermost first,
-//! and those may be proposed as `live_traced`.
+//! and those observations cannot certify a proposed role.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -277,7 +277,7 @@ impl Session {
         Ok(json!({
             "state": r.get("state"),
             "hits": hits,
-            "legend": "each hit is one call path that touched the watched value: functions[0] did the access, the rest are its callers. The first function is often a shared setter; the callers tell damage from healing. access: the instruction that did it; form field = [object + offset] (class = the object's RTTI class when it has a vtable), array = [base + index*scale + offset] (one entity's slot in a per-property array), global = a global of the EXE. Name the data too (Ped field +0x280 = health) in the reasoning. These may be proposed as live_traced",
+            "legend": "each hit is one call path that touched the watched value: functions[0] did the access, the rest are its callers. The first function is often a shared setter; the callers tell damage from healing. access: the instruction that did it; form field = [object + offset] (class = the object's RTTI class when it has a vtable), array = [base + index*scale + offset] (one entity's slot in a per-property array), global = a global of the EXE. Name the data too (Ped field +0x280 = health) in the reasoning. These observations do not certify a proposed role",
         }))
     }
 }

@@ -31,6 +31,15 @@ const USAGE: &str =
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|v| v == "--research-only") {
+        return match sledgehammer_mcp::research::Research::open(&args[1..]) {
+            Ok(server) => serve(|m| server.handle(m)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let mut exe = None;
     let mut names = None;
     let mut traces = Vec::new();
@@ -53,6 +62,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
+                eprintln!("       sledgehammer-mcp --research-only --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>]");
                 return ExitCode::SUCCESS;
             }
             _ if exe.is_none() && !a.starts_with("--") => exe = Some(a.clone()),
@@ -157,6 +167,10 @@ fn main() -> ExitCode {
         session.names().names.len()
     );
 
+    serve(|m| session.handle(m))
+}
+
+fn serve(mut handle: impl FnMut(&Value) -> Option<Value>) -> ExitCode {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -165,7 +179,7 @@ fn main() -> ExitCode {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => session.handle(&msg),
+            Ok(msg) => handle(&msg),
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": null,

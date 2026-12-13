@@ -14,6 +14,9 @@ use std::{
 /// Per-invocation statistics, kept separate from deterministic revision facts.
 #[derive(Debug, Serialize)]
 pub struct RunSummary {
+    /// Revision published by this invocation, for subsequent stages.
+    #[serde(skip)]
+    pub revision: String,
     /// Counts for this disk pass.
     pub index: IndexSummary,
     /// Some inputs failed or a requested capability was unavailable.
@@ -73,8 +76,10 @@ pub fn run_until(
     if model_requested {
         deferred.push("local-model".into())
     }
-    let (index, resumed) = execute(root, out, options, Some(resume), &deferred, cancelled)?;
+    let (index, resumed, revision) =
+        execute(root, out, options, Some(resume), &deferred, cancelled)?;
     Ok(RunSummary {
+        revision,
         partial: index.failed > 0 || !deferred.is_empty() || index.trace_skipped.is_some(),
         trace_skipped: index.trace_skipped.clone(),
         index,
@@ -84,9 +89,9 @@ pub fn run_until(
     })
 }
 
-pub(super) struct Writer(PathBuf);
+pub(crate) struct Writer(PathBuf);
 impl Writer {
-    pub(super) fn acquire(out: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(out: &Path) -> Result<Self, String> {
         let path = out.join(".writer.lock");
         let mut file = fs::File::create_new(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {

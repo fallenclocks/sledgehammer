@@ -1,0 +1,104 @@
+# Controlled behavior benchmark
+
+Can an investigator identify which function changes a balance using only
+observed state transitions and function activity? This local test asks four
+questions on each of two builds of a small [Rust ledger](../scripts/benchmark/ledger.rs).
+It requires Python 3.10+ and stable Rust on Windows x64 or Linux x64. The
+driver uses the standard library and invokes `rustc` directly. It does not
+contact a service, run a model or open a game.
+
+## Prepare an isolated run
+
+Use a fresh directory under the ignored local tree. Run from the repo root.
+
+```powershell
+$run = ".sledgehammer-local/ledger-$([guid]::NewGuid())"
+$bench = "scripts/benchmark/behavior.py"
+python $bench prepare $run
+if ($LASTEXITCODE) { throw "Benchmark setup failed" }
+```
+
+Give the investigator **only** the two files in `$run/blind/`. Keep the
+checkout, command history, binaries, recordings, other results and the
+private directory inaccessible. A separate account or isolated client is
+appropriate. Directory separation alone cannot enforce blinding. Archive
+the model identifier, settings, prompt, unchanged evidence and first response
+before revealing any score. Repeated feedback on eight answers would make
+the key easy to reconstruct.
+
+* `evidence.json` describes the task, operation vocabulary and train trials.
+  Each trial shows the amount, balances before and after, and unordered
+  functions observed in the two windows. Function tokens are random per run
+  and build. The action label and held-out trials are omitted.
+* `predictions.json` is a response template. Retain its evidence digest and
+  all eight question keys. Replace each null with one function token from the
+  corresponding build or leave it null to abstain. Save the completed JSON
+  (up to 16 KiB) as `$run/response.json` outside the blind folder.
+
+```powershell
+python $bench score $run "$run/response.json"
+```
+
+The scorer checks response shape, duplicate keys, build membership and
+SHA-256 digests for the evidence, compiled applications, recordings, trials,
+plans and token maps. Treat the local oracle as trusted. Digests can catch
+stale or mixed runs but cannot authenticate the evaluator. A wrong choice
+counts as wrong even if the selected function appears in every trial.
+
+| Metric | Calculation |
+| --- | --- |
+| Coverage | Answered / total |
+| Accuracy | Correct / total, including abstentions in the denominator |
+| Precision | Correct / answered, null when all answers are null |
+| Blind baseline | Always choose the first sorted token in each build, ignoring trials |
+
+Report the prediction digest, evidence digest, wrong answers, abstentions
+and coverage alongside accuracy. The baseline varies with token assignment.
+It can get at most two right. The sample is small, and results on the two
+versions of the same app are correlated.
+
+## Run the discovery pipeline as a positive control
+
+```powershell
+cargo build --locked -p sledgehammer-discover
+if ($LASTEXITCODE) { throw "Discovery build failed" }
+$env:SLEDGEHAMMER_BENCH_TOOL = "target/debug/sledgehammer-discover.exe"
+python $bench pipeline $run --tool $env:SLEDGEHAMMER_BENCH_TOOL
+python -m unittest discover -s scripts/tests -p test_behavior_benchmark.py -v
+```
+
+The pipeline gives `differential` independently labelled training recordings.
+For each operation it selects the top candidate and the most frequently
+observed other function after a trigger. It calls `freeze` on the training
+folder alone and saves all choices before appending test labels and digests.
+Then `compare` checks each fixed pair on both sessions. Inspect
+`v1.deposit.predict.json`, `v1.deposit.compare.json` and their counterparts
+in the run directory. The choices in `pipeline.json` use the same scoring
+contract as an external response. The expected result is eight correct
+choices and eight supported comparisons. The CLI receives explicit action
+labels, so its score is a pipeline check and cannot estimate model accuracy.
+Without the executable environment variable the Python suite skips the CLI
+integration test. A separate test solves the blind task using state deltas.
+
+## What the application measures
+
+Each build runs separate training and test processes with different fixed
+random seeds. Each session has six sets of matched starting states and
+amounts. Each set includes a deposit, withdrawal, reservation, release and
+preview, shuffled across the session. A preview is a matched negative. Each
+other transaction forms its own confounder cohort. Both builds refresh
+the display and journal transactions. Version two changes the ledger layout
+and adds an audit step. Each instrumented function records its own
+image-relative entry address. The driver checks final balances and the
+displayed total against independent arithmetic. The app's separate oracle
+mode identifies the source-defined handlers. Setup checks their activity
+on both splits before creating `private/oracle.json`.
+
+For each trial the driver writes two synthetic 100 ms windows in a version
+2 trace. Each instrumented entry contributes one synthetic leaf and stack
+hit. These are logical windows and exact observations of selected entries.
+They cannot measure elapsed time, stack structure, sampling loss or the
+accuracy of an external recorder. The test recording exists at setup time
+and stays out of candidate selection. The harness cannot demonstrate a
+prospective real-world experiment, establish that an unknown function caused
+a state change, or authorize a binding.

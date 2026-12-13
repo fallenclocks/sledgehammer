@@ -1,0 +1,644 @@
+//! Publish a private, self-contained, offline view of one verified project run.
+//! Only the final atomic replacement of report.html makes a snapshot current.
+
+mod activity;
+mod catalog;
+pub mod investigation;
+pub mod pilot;
+mod review;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::naming::file_sha256;
+use crate::project::{self, Project, RunSummary, Status};
+use crate::recordings::{Import, Summary};
+use activity::Activity;
+
+fn error(e: impl std::fmt::Display) -> String {
+    format!("report: {e}")
+}
+
+fn function_key(rva: u32) -> String {
+    format!("fn:0x{rva:08X}")
+}
+
+#[derive(Default)]
+struct Buffer {
+    data: Vec<u8>,
+    count: usize,
+}
+
+type Group = (String, String, String);
+
+struct Sink<'a> {
+    dir: &'a Path,
+    cancelled: &'a dyn Fn() -> bool,
+    buffers: BTreeMap<Group, Buffer>,
+    pages: Vec<Value>,
+    kinds: BTreeMap<String, usize>,
+    statuses: BTreeSet<String>,
+    activity: BTreeSet<String>,
+    // Loaded and drained only while emitting the verified main module.
+    suggestions: BTreeMap<String, Value>,
+    bytes: u64,
+    reserve: u64,
+}
+
+impl Sink<'_> {
+    fn check(&self) -> Result<(), String> {
+        if (self.cancelled)() {
+            Err("report cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    // Scripts are external even under file://. Only JSON from serde is placed
+    // between the fixed delimiters. Nothing from the game becomes HTML or a URL.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        kind: &str,
+        module: &str,
+        key: &str,
+        label: &str,
+        source: &str,
+        status: &str,
+        activity: &str,
+        mut detail: Value,
+        mut links: Vec<String>,
+    ) -> Result<(), String> {
+        self.check()?;
+        let tagged;
+        let mut status = status;
+        if kind == "function" {
+            if let Some(suggestion) = self.suggestions.remove(key) {
+                links.push(format!("pilot:{}", suggestion["id"].as_str().unwrap()));
+                detail["suggestion"] = suggestion;
+                tagged = format!("{status} pilot");
+                status = &tagged;
+            }
+        }
+        *self.kinds.entry(kind.into()).or_default() += 1;
+        self.statuses
+            .extend(status.split_whitespace().map(str::to_owned));
+        self.activity
+            .extend(activity.split_whitespace().map(str::to_owned));
+        let group = (kind.to_owned(), module.to_owned(), source.to_owned());
+        let buffer = self.buffers.entry(group.clone()).or_default();
+        if buffer.count == 0 {
+            buffer.data.extend(b"window.receive([");
+        } else {
+            buffer.data.push(b',');
+        }
+        #[derive(Serialize)]
+        struct Row<'a> {
+            kind: &'a str,
+            module: &'a str,
+            key: &'a str,
+            label: &'a str,
+            source: &'a str,
+            status: &'a str,
+            activity: &'a str,
+            detail: Value,
+            links: Vec<String>,
+        }
+        serde_json::to_writer(
+            &mut buffer.data,
+            &Row {
+                kind,
+                module,
+                key,
+                label,
+                source,
+                status,
+                activity,
+                detail,
+                links,
+            },
+        )
+        .map_err(error)?;
+        buffer.count += 1;
+        if buffer.count >= 2000 || buffer.data.len() >= 1024 * 1024 {
+            self.flush(&group)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, group: &Group) -> Result<(), String> {
+        self.check()?;
+        let Some(mut buffer) = self.buffers.remove(group) else {
+            return Ok(());
+        };
+        buffer.data.extend(b"]);");
+        self.page(
+            &buffer.data,
+            json!({"count":buffer.count,
+            "kind":group.0,"module":group.1,"source":group.2}),
+        )
+    }
+
+    // One catalog can contain millions of edges. Store only the numeric
+    // endpoints (and write flag for globals), sharing provenance per page.
+    fn edges(
+        &mut self,
+        module: &str,
+        source: &str,
+        catalog: &str,
+        graph: &crate::callgraph::GraphEdges,
+    ) -> Result<(), String> {
+        const CHUNK: usize = 16_384;
+        for (kind, pairs) in [("call", &graph.calls), ("global", &graph.globals)] {
+            if pairs.is_empty() {
+                continue;
+            }
+            *self.kinds.entry(kind.into()).or_default() += pairs.len();
+            self.statuses.insert("static".into());
+            let mut writes = BTreeSet::new();
+            if kind == "global" {
+                writes.extend(graph.global_writes.iter().copied());
+                if !writes.is_empty() {
+                    self.statuses.insert("write".into());
+                }
+                if writes.len() < pairs.len() {
+                    self.statuses.insert("reference".into());
+                }
+            }
+            for (page, chunk) in pairs.chunks(CHUNK).enumerate() {
+                self.check()?;
+                let mut data = b"window.receive(".to_vec();
+                if kind == "global" {
+                    let rows: Vec<_> = chunk
+                        .iter()
+                        .map(|&(a, b)| (a, b, writes.contains(&(a, b))))
+                        .collect();
+                    serde_json::to_writer(&mut data, &rows).map_err(error)?;
+                } else {
+                    serde_json::to_writer(&mut data, chunk).map_err(error)?;
+                }
+                data.extend(b");");
+                self.page(
+                    &data,
+                    json!({"count":chunk.len(),"kind":kind,"module":module,"source":source,
+                    "catalog":catalog,"first":page*CHUNK,"encoding":"edges"}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn page(&mut self, data: &[u8], mut description: Value) -> Result<(), String> {
+        if description["kind"] == "investigation" {
+            description["sha256"] = json!(file_sha256(data));
+        }
+        let file = format!("{}.js", self.pages.len());
+        let size = data.len() as u64;
+        if fs4::available_space(self.dir).map_err(error)? < size.saturating_add(self.reserve) {
+            return Err("insufficient free space for report".into());
+        }
+        fs::write(self.dir.join(&file), data).map_err(error)?;
+        self.bytes += size;
+        description["file"] = Value::String(file);
+        self.pages.push(description);
+        Ok(())
+    }
+
+    fn finish_module(&mut self) -> Result<(), String> {
+        while let Some(group) = self.buffers.keys().next().cloned() {
+            self.flush(&group)?;
+        }
+        Ok(())
+    }
+}
+
+/// Output paths and per-invocation measurements. The counts file excludes
+/// paths, digests, labels, evidence and timings.
+#[derive(Serialize)]
+pub struct Report {
+    /// Stable entry point, relative to the invocation if --out was relative.
+    pub entry: PathBuf,
+    /// Published snapshot's machine-readable manifest.
+    pub manifest: PathBuf,
+    /// Shareable aggregate counts for this snapshot.
+    pub counts: PathBuf,
+    /// Whether any verified recording material was available.
+    pub mode: &'static str,
+    /// Wall time for the optional import.
+    pub import_ms: u128,
+    /// Wall time for generating and publishing the report.
+    pub report_ms: u128,
+    /// Size of the paged records, in bytes.
+    pub bytes: u64,
+    /// Recording issues, including excluded or missing inputs.
+    pub warning: Option<String>,
+    /// Eligible jobs left pending, including budget deferrals and failed calls.
+    pub investigation_remaining: u64,
+}
+
+/// Inputs to the report stage. A missing import never implicitly selects
+/// previously saved recordings.
+pub struct Inputs<'a> {
+    /// Disk run to which the report must belong.
+    pub run: &'a RunSummary,
+    /// Fresh recordings or the failure of the requested import.
+    pub recordings: Option<Result<&'a (Import, Summary), &'a String>>,
+    /// Explicit paired model results for the current import, pending validation.
+    pub pilot_results: Option<&'a [u8]>,
+    /// Optional discovery-only trial labels.
+    pub differential: Option<&'a [u8]>,
+    /// Explicit fixed comparison of two candidates on independent recordings.
+    pub comparison: Option<&'a [u8]>,
+    /// Explicit local investigation worker. No requests without this option.
+    pub investigator: Option<&'a crate::worker::Config>,
+    /// Time spent on the import.
+    pub import_ms: u128,
+    /// Optional output of the independent export-review checks.
+    pub reviewed: Option<&'a Value>,
+    /// Keep this much space free while writing pages.
+    pub reserve: u64,
+}
+
+fn saved_import(out: &Path, project: &Project) -> Result<Option<Summary>, String> {
+    let load = |path: &str| project::read_private(out, Path::new(path), 64 << 20);
+    let bytes = match load("recordings/summary.json") {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    let summary: Summary = serde_json::from_slice(&bytes).map_err(error)?;
+    if summary.schema != crate::recordings::SCHEMA
+        || summary.exe_sha256.as_ref() != Some(&project.main_sha256)
+        || summary.revision.as_ref() != Some(&project.revision)
+        || summary.import_sha256 != file_sha256(&load("recordings/sessions.jsonl").map_err(error)?)
+    {
+        return Err("saved recordings do not match this build, revision or import digest".into());
+    }
+    Ok(Some(summary))
+}
+
+fn word(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+fn sources(
+    sink: &mut Sink<'_>,
+    project: &Project,
+    reasons: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    for (n, source) in project.sources.iter().enumerate() {
+        let detail = json!(source);
+        let reason = &detail["reason"];
+        if !reason.is_null() {
+            *reasons
+                .entry(word(reason.get("inventory").unwrap_or(reason)))
+                .or_default() += 1;
+        }
+        let module = source
+            .sha256
+            .as_deref()
+            .filter(|_| source.status == Status::Indexed)
+            .unwrap_or("");
+        sink.row(
+            "source",
+            module,
+            &format!("source:{n}"),
+            &source.locator,
+            "disk",
+            &word(&detail["status"]),
+            "",
+            detail,
+            if module.is_empty() {
+                vec![]
+            } else {
+                vec!["catalog:disk".into()]
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Generate a standalone snapshot under the writer lock. The disk revision
+/// and earlier reports remain usable on any error or cooperative interruption.
+///
+/// # Errors
+/// Returns an error for a changed project, stale import, cancellation or I/O failure.
+pub fn publish(
+    out: &Path,
+    inputs: Inputs<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Report, String> {
+    let start = Instant::now();
+    let absolute = out.canonicalize().map_err(error)?;
+    let _writer = project::Writer::acquire(&absolute)?;
+    let active = Project::open(&absolute)?;
+    if active.revision != inputs.run.revision {
+        return Err("project changed after disk run, retry with --resume".into());
+    }
+    let saved = saved_import(&absolute, &active);
+    let mut warning = None;
+    let mut saved_note = None;
+    let (import, summary) = match inputs.recordings {
+        Some(Ok((found, summary))) => {
+            if saved?.as_ref() != Some(summary)
+                || found.exe_sha256.as_ref() != Some(&active.main_sha256)
+                || file_sha256(&crate::recordings::records(found)) != summary.import_sha256
+            {
+                return Err("recording import changed before publication".into());
+            }
+            if !found.skipped.is_empty() {
+                warning = Some(
+                    "Some recording files were excluded. Inspect skipped records for build mismatches or damage.".to_owned()
+                );
+            }
+            if found.verified().next().is_none() && found.harvests.is_empty() {
+                warning = Some(
+                    "No matching recordings. Check the build and folder, inspect skipped records and retry with --resume --recordings <folder>.".into()
+                );
+            }
+            (Some(found), Some(summary))
+        }
+        other => {
+            if let Some(Err(e)) = other {
+                warning = Some(format!(
+                    "Recording import failed ({e}). Disk only. Retry with --resume --recordings <folder>."
+                ));
+            }
+            saved_note = match saved {
+                Ok(Some(_)) => Some(
+                    "A saved import matches this revision. It was excluded because no fresh import succeeded."
+                ),
+                Err(_) => Some("Stale or damaged saved recordings were excluded."),
+                _ => None,
+            };
+            (None, None)
+        }
+    };
+    let reports = absolute.join("reports");
+    project::directory(&reports)?;
+    let temp = tempfile::Builder::new()
+        .prefix("snapshot-")
+        .tempdir_in(&reports)
+        .map_err(error)?;
+    let dir = temp.path();
+    let mut sink = Sink {
+        dir,
+        cancelled: &cancelled,
+        buffers: BTreeMap::new(),
+        pages: Vec::new(),
+        kinds: BTreeMap::new(),
+        statuses: BTreeSet::new(),
+        activity: BTreeSet::new(),
+        suggestions: BTreeMap::new(),
+        bytes: 0,
+        reserve: inputs.reserve,
+    };
+    sink.check()?;
+    let main = &active.main_sha256;
+    let mut modules = BTreeMap::new();
+    let mut reasons = BTreeMap::new();
+    let mut coverage = Value::Null;
+    let cache = summary.map(|s| pilot::cache_path(&active, s));
+    let cached = if inputs.pilot_results.is_none() {
+        cache
+            .as_ref()
+            .map(|p| pilot::load(&absolute, p))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let answers = inputs.pilot_results.or(cached.as_deref());
+    let mut pilot = Value::Null;
+    let mut research = Value::Null;
+    if (inputs.differential.is_some()
+        || inputs.comparison.is_some()
+        || inputs.investigator.is_some())
+        && import.is_none()
+    {
+        return Err("investigation requires a fresh recording import".into());
+    }
+    let mut project_bytes = 0;
+    let mut disk_functions = 0;
+    for source in active
+        .sources
+        .iter()
+        .filter(|s| s.status == Status::Indexed)
+    {
+        let digest = source.sha256.as_deref().ok_or("missing module digest")?;
+        if modules.contains_key(digest) {
+            if digest == main && source.kind == crate::inventory::Kind::Exe {
+                modules.insert(digest, &source.locator);
+            }
+            continue;
+        }
+        sink.check()?;
+        let object = source.object.as_deref().ok_or("missing module object")?;
+        let index = project::read_object(&absolute, digest, object)?;
+        project_bytes += fs::metadata(absolute.join("objects").join(object))
+            .map_err(error)?
+            .len();
+        disk_functions += index.functions.len();
+        modules.insert(digest, &source.locator);
+        let activity = if digest == main {
+            if let Some(bytes) = answers {
+                pilot = pilot::emit(
+                    &mut sink,
+                    &active,
+                    &index,
+                    import.ok_or("pilot requires a verified recording import")?,
+                    bytes,
+                )?;
+            }
+            let (activity, stats) = activity::analyze(&mut sink, &index, import)?;
+            if let Some(found) = import {
+                let discovery = match inputs.differential {
+                    Some(bytes) => crate::differential::discover(found, bytes, 20)?,
+                    None => crate::differential::readiness(found),
+                };
+                if let (Some(training), Some(test)) =
+                    (discovery["train"].as_array(), inputs.comparison)
+                {
+                    let plan: Value = serde_json::from_slice(test).map_err(error)?;
+                    if plan["test"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| training.contains(id)))
+                    {
+                        return Err("discovery cannot use comparison test sessions".into());
+                    }
+                }
+                research = pilot::queue::emit(
+                    &mut sink,
+                    &absolute,
+                    &active,
+                    &index,
+                    found,
+                    inputs.comparison,
+                    inputs.investigator,
+                )?;
+                if let Some(rows) = discovery["candidates"].as_array() {
+                    for (i, row) in rows.iter().enumerate() {
+                        let rva = row["rva"].as_u64().ok_or("missing candidate location")? as u32;
+                        sink.row(
+                            "differential",
+                            main,
+                            &format!("differential:{rva:08x}"),
+                            &format!("Rank {} - 0x{rva:X}", i + 1),
+                            "trace",
+                            "candidate withheld",
+                            "leaf",
+                            row.clone(),
+                            vec![function_key(rva)],
+                        )?;
+                    }
+                }
+                research["discovery"] = discovery;
+            }
+            coverage = stats;
+            activity
+        } else {
+            Activity::default()
+        };
+        catalog::module(&mut sink, &index, &activity)?;
+        if !sink.suggestions.is_empty() {
+            return Err("pilot subject missing from the main module".into());
+        }
+        sink.finish_module()?;
+    }
+    if disk_functions != inputs.run.index.functions || modules.len() != inputs.run.index.modules {
+        return Err("disk counts changed before publication".into());
+    }
+    sources(&mut sink, &active, &mut reasons)?;
+    sink.finish_module()?;
+    if let Some(found) = import {
+        for (source, h) in found.harvests.iter().zip(&found.harvest_data) {
+            sink.row(
+                "harvest",
+                main,
+                &format!("harvest:{}", source.sha256),
+                &source.locator,
+                "harvest",
+                &word(&json!(source.role)),
+                "",
+                json!(source),
+                vec![],
+            )?;
+            catalog::harvest(&mut sink, main, &source.sha256, h)?;
+            sink.finish_module()?;
+        }
+        for (n, skipped) in found.skipped.iter().enumerate() {
+            let reason = word(&json!(skipped.reason));
+            *reasons.entry(reason.clone()).or_default() += 1;
+            sink.row(
+                "skipped",
+                main,
+                &format!("skipped:{n}"),
+                &skipped.locator,
+                "recording",
+                &reason,
+                "",
+                json!(skipped),
+                vec![],
+            )?;
+        }
+    }
+    review::emit(&mut sink, &absolute, &active, inputs.reviewed)?;
+    sink.finish_module()?;
+    let total = sink.kinds.values().sum::<usize>();
+    let mode = if import.is_some_and(|i| i.verified().next().is_some() || !i.harvests.is_empty()) {
+        "Disk + recordings"
+    } else {
+        "Disk only"
+    };
+    let remaining = research
+        .pointer("/worker/remaining")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if remaining > 0 {
+        let issue=format!("{remaining} investigations pending. Check the worker status and resume with the same configuration.");
+        warning = Some(warning.map_or_else(|| issue.clone(), |w| format!("{w} {issue}")));
+    }
+    let mut run_details = json!(inputs.run);
+    if remaining > 0 {
+        run_details["partial"] = json!(true);
+    }
+    let counts = json!({"disk":inputs.run.index,"kinds":sink.kinds,"total":total,"coverage":coverage,"reasons":reasons,"pilot":pilot.get("arms"),
+        "investigation":{"eligible":research.get("eligible"),"typed":research.get("typed"),"remaining":remaining}});
+    let manifest = json!({
+        "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
+        "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
+        "import":summary,"coverage":coverage,"import_ms":inputs.import_ms,"report_ms":start.elapsed().as_millis(),
+        "bytes":sink.bytes,"project_bytes":project_bytes,"reasons":reasons,"modules":modules,
+        "kinds":sink.kinds,"total":total,"pages":sink.pages,"statuses":sink.statuses,"activity":sink.activity,
+        "limits":[
+            "Only supported x64 modules and supplied evidence are indexed. Archives are not unpacked. Sparse references can leave many starts unnamed.",
+            "A disk start is identified by module digest and relative address. A sampled location need not be a function start. Static relationships do not prove execution.",
+            "Recording comparisons cover the main executable only. An overlap uses available sources. No total for the entire game is known.",
+            "Window links show the eight strongest locations per count type. Expand the hit lists for every location. Raw control inputs and screenshots stay in the source recording.",
+            "Up to ten coarse transitions per trace, at least ten seconds apart, for spans up to seven days. Moment details link up to eight rises and falls. Timing alone cannot establish a gameplay effect.",
+            "Detailed changes use a common measurement across compatible sessions. Sessions without leaf counts are excluded when grouping by leaf. Each change links up to eight locations.",
+            "Observation paths stop at 16 levels or 1,024 edges. Truncated queries retain their individual observations. A proposed label never authorizes an ID."
+        ]
+    });
+    let bytes = sink.bytes;
+    let data = serde_json::to_string(&manifest).map_err(error)?;
+    let files = [
+        ("manifest.json", data.as_str()),
+        ("viewer.js", include_str!("explorer/viewer.js")),
+        ("viewer.css", include_str!("explorer/viewer.css")),
+        ("manifest.js", &format!("window.manifest={data};")),
+        (
+            "counts.json",
+            &serde_json::to_string_pretty(&counts).map_err(error)?,
+        ),
+        (
+            "index.html",
+            &include_str!("explorer/index.html").replace("__SNAPSHOT__", "."),
+        ),
+    ];
+    for (path, content) in files {
+        fs::write(dir.join(path), content).map_err(error)?;
+    }
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid snapshot path")?;
+    let snapshot = out.join("reports").join(name);
+    let mut entry =
+        include_str!("explorer/index.html").replace("__SNAPSHOT__", &format!("reports/{name}"));
+    entry.push_str(&format!(
+        "\n<!-- sledgehammer-report {name} {} -->\n",
+        file_sha256(data.as_bytes())
+    ));
+    sink.check()?;
+    if let Some(bytes) = inputs.pilot_results {
+        if pilot.is_null() {
+            return Err("pilot results could not be matched".into());
+        }
+        project::directory(&absolute.join("pilots"))?;
+        project::atomic(
+            &absolute.join(cache.ok_or("pilot requires recordings")?),
+            bytes,
+        )?;
+    }
+    project::atomic(&absolute.join("report.html"), entry.as_bytes())?;
+    let _published = temp.keep();
+    Ok(Report {
+        entry: out.join("report.html"),
+        manifest: snapshot.join("manifest.json"),
+        counts: snapshot.join("counts.json"),
+        mode,
+        warning,
+        investigation_remaining: remaining,
+        import_ms: inputs.import_ms,
+        report_ms: start.elapsed().as_millis(),
+        bytes,
+    })
+}

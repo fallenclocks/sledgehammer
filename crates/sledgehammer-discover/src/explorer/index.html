@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; base-uri 'none'; form-action 'none'">
+  <title>Discovery report · Sledgehammer</title>
+  <link rel="stylesheet" href="__SNAPSHOT__/viewer.css">
+  <script defer src="__SNAPSHOT__/manifest.js"></script>
+  <script defer src="__SNAPSHOT__/viewer.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap brand">
+      <svg width="31" height="31" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+        <path d="M4 8 11 1 30 20 23 27zM12 19l-10 10 3 3 10-10z"/>
+      </svg>
+      <strong>Sledgehammer</strong>
+      <span>Discovery report</span>
+      <small>Private · Offline</small>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="startup" role="alert">Opening the local report… If this message stays visible, keep the report and its data folder together and enable local JavaScript.</p>
+    <section id="overview" hidden>
+      <div class="title">
+        <h1 id="name"></h1>
+        <span class="badge" id="outcome"></span>
+        <span id="mode"></span>
+      </div>
+      <div id="identity"></div>
+      <p class="notice" id="warning" hidden></p>
+      <div class="metrics" id="metrics"></div>
+    </section>
+    <nav aria-label="Report views">
+      <button data-view="catalog" aria-current="page">Catalog</button>
+      <button data-view="research" id="research-tab" hidden>Investigations</button>
+      <button data-view="pilot" id="pilot-tab" hidden>Naming pilot</button>
+      <button data-view="coverage">Recording coverage</button>
+      <button data-view="review">Review</button>
+      <button data-view="run">Run details</button>
+    </nav>
+    <section class="view" id="catalog" aria-label="Catalog">
+      <div class="filters">
+        <label class="search">Search all records
+          <input id="query" type="search" placeholder="Name, alias, ID or evidence…" autocomplete="off" spellcheck="false">
+        </label>
+        <label>Kind<select id="kind"></select></label>
+        <label>Module<select id="module"></select></label>
+        <label>Source<select id="source"></select></label>
+        <label>Evidence<select id="status"></select></label>
+        <label>Activity<select id="activity"></select></label>
+        <button id="clear">Clear filters</button>
+      </div>
+      <div id="relation" hidden></div>
+      <div class="bar">
+        <div id="count" role="status"></div>
+        <div class="paging">
+          <button id="prev" disabled>Previous</button>
+          <label>Page <input id="page" type="number" min="1" value="1" disabled></label>
+          <span id="pages"></span>
+          <button id="next" disabled>Next</button>
+        </div>
+      </div>
+      <p class="notice" id="error" role="alert" hidden></p>
+      <div class="scroll">
+        <table id="results">
+          <thead>
+            <tr><th>Finding / local key</th><th>Kind</th><th>Module</th><th>Source</th><th>Evidence</th><th>Activity</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p id="empty" hidden>No matching records. Clear filters to search the full catalog.</p>
+    </section>
+    <section class="view" id="pilot" aria-label="Naming pilot" hidden>
+      <div class="bar">
+        <div>
+          <h2>Naming pilot</h2>
+          <p id="pilot-model"></p>
+        </div>
+        <div class="actions">
+          <strong id="pilot-progress" role="status"></strong>
+          <button id="pilot-restore" disabled>Load review</button>
+          <input id="pilot-file" type="file" accept=".json,application/json" hidden>
+          <button id="pilot-export" disabled>Download review</button>
+        </div>
+      </div>
+        <p>These suggestions leave the original names unchanged. Ratings measure naming quality and grant no approvals.
+        Download your private review before closing or reloading this tab.</p>
+      <p id="pilot-message" role="status" hidden></p>
+      <details id="pilot-summary">
+        <summary id="pilot-totals">Compare model results and review counts</summary>
+        <div class="scroll"><table id="pilot-results"></table></div>
+        <p id="pilot-population"></p>
+          <p>Both passes used the same unnamed locations with leaf hits. Equal group sizes make this a comparison, not an estimate of overall coverage.
+            Direct evidence is marked D. The second pass also sees C facts, including sampling and static neighbors.
+            The model sees topic cues from a fixed vocabulary. A cue can be ambiguous. Follow the evidence links to check the original text locally.
+          Review time measures how long each subject was open in the visible pilot view.</p>
+      </details>
+      <div id="pilot-body" hidden>
+        <aside aria-label="Find a subject">
+          <input id="pilot-query" type="search" aria-label="Search pilot subjects" placeholder="Name, tag, ID or evidence…" autocomplete="off" spellcheck="false">
+          <select id="pilot-cohort" aria-label="Cohort"><option value="">All cohorts</option></select>
+          <select id="pilot-filter" aria-label="Review or model status">
+            <option value="">All subjects</option>
+            <option value="pending">Needs review</option>
+            <option value="rated">Both answers rated</option>
+              <option value="suggested">Suggested in either pass</option>
+              <option value="changed">Different claim levels</option>
+            <optgroup label="With context">
+              <option value="inferred_role">Inferred role</option>
+              <option value="subsystem_only">Subsystem only</option>
+              <option value="unknown">Unknown</option>
+            </optgroup>
+          </select>
+          <div id="pilot-count"></div>
+          <div id="pilot-list"></div>
+        </aside>
+        <article id="pilot-item" aria-label="Subject comparison"></article>
+      </div>
+    </section>
+    <section class="view" id="research" aria-label="Investigations" hidden></section>
+    <section class="view" id="coverage" hidden></section>
+    <section class="view" id="review" hidden></section>
+    <section class="view" id="run" hidden></section>
+    <footer>Keep this report private. Static relationships do not prove execution. A sampled location alone cannot establish a function’s purpose.</footer>
+  </main>
+  <dialog aria-labelledby="detail-name">
+    <div class="bar">
+      <strong>Finding details</strong>
+      <button id="close" autofocus>Close</button>
+    </div>
+    <div id="detail"></div>
+  </dialog>
+</body>
+</html>

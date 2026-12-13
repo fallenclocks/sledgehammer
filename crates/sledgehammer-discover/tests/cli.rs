@@ -257,7 +257,10 @@ fn legacy_names_require_explicit_migration_and_a_fresh_destination() {
     let migrated = std::fs::read(target).unwrap();
     let book: serde_json::Value = serde_json::from_slice(&migrated).unwrap();
     assert_eq!(book["names"], legacy["names"]);
-    assert_eq!(book["format"], 2);
+    assert_eq!(
+        book["format"],
+        sledgehammer_discover::naming::NAME_BOOK_FORMAT
+    );
     assert_eq!(bind(target).0, 0);
     assert_eq!(migrate(source, target).0, 1);
 

@@ -48,7 +48,9 @@ fn ai_names_a_function_through_the_tools() {
     );
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 14);
+    let available = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(available.len(), 13);
+    assert!(!available.iter().any(|t| t["name"] == "set_signature"));
     let ok = call(
         &mut rpc,
         "check_play_script",
@@ -109,16 +111,24 @@ fn ai_names_a_function_through_the_tools() {
     let found = call(&mut rpc, "search_names", json!({ "query": "spawnped" }));
     assert_eq!(found["items"][0]["evidence"], "ai_proposed");
 
-    // Types for a registry-named function, written back in canonical form.
-    let typed = call(
-        &mut rpc,
-        "set_signature",
-        json!({ "rva": f3, "signature": "fn(ptr,f32)->bool" }),
-    );
-    assert_eq!(
-        typed["current"]["signature"], "fn(ptr, f32) -> bool",
-        "{typed}"
-    );
+    // Neither tool can inject an ABI onto a stronger, registry-derived record.
+    for (name, arguments) in [
+        (
+            "set_signature",
+            json!({"rva":f3,"signature":"fn(ptr,f32)->bool"}),
+        ),
+        (
+            "propose_name",
+            json!({"rva":f3,"signature":"fn()","name":"Guess","confidence":0.99}),
+        ),
+        (
+            "propose_name",
+            json!({"rva":f3,"evidence":"mutation_verified","name":"Guess","confidence":1.0}),
+        ),
+    ] {
+        let result = rpc("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_eq!(result["result"]["isError"], true, "{result}");
+    }
     let f9 = format!("{:#x}", fx.f[9]);
     let unnamed = rpc(
         "tools/call",
@@ -137,10 +147,7 @@ fn ai_names_a_function_through_the_tools() {
     // The proposal was saved, and survives a restart without being overwritten by rules.
     let saved: Value = serde_json::from_slice(&std::fs::read(&names).unwrap()).unwrap();
     assert_eq!(saved["names"][fx.f[8].to_string()]["name"], "SpawnPed");
-    assert_eq!(
-        saved["names"][fx.f[3].to_string()]["signature"],
-        "fn(ptr, f32) -> bool"
-    );
+    assert!(saved["names"][fx.f[3].to_string()]["signature"].is_null());
     let session = sledgehammer_mcp::Session::open(&fx.file, Some(names)).unwrap();
     assert_eq!(
         session
@@ -175,7 +182,10 @@ fn name_books_cannot_be_reused_or_overwritten_by_another_build() {
     assert!(propose(&mut session)["isError"].is_null());
     let original = std::fs::read(&path).unwrap();
     let book: Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(book["format"], 2);
+    assert_eq!(
+        book["format"],
+        sledgehammer_discover::naming::NAME_BOOK_FORMAT
+    );
     assert_eq!(book["exe_sha256"], session.exe_sha256());
     assert!(open(&other).is_err());
     assert_eq!(propose(&mut stale)["isError"], true);

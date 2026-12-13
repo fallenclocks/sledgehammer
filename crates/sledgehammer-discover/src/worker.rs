@@ -25,14 +25,15 @@ use sledgehammer_scan::PeImage;
 
 use crate::audit::{self, Claim, Outcome, Proposal};
 use crate::evidence::MAX_LIMIT;
-use crate::naming::{file_sha256, Evidence, NameBook};
+use crate::naming::{file_sha256, NameBook};
 use crate::observations::{Observations, Record};
 use crate::project::{self, Project};
 
 /// Prompt and packet schema. Part of every cache key.
 pub const PROMPT_SCHEMA: &str = "naming/1";
+pub(crate) mod research;
 /// Largest HTTP response accepted.
-const MAX_RESPONSE: usize = 4 << 20;
+pub(crate) const MAX_RESPONSE: usize = 4 << 20;
 /// Environment variable for an optional bearer token. Never logged.
 pub const KEY_VAR: &str = "SLEDGEHAMMER_LOCAL_MODEL_KEY";
 
@@ -307,7 +308,16 @@ fn answer(
     Ok(proposal)
 }
 
-fn validate_proposal(proposal: &Proposal) -> Result<(), String> {
+pub(crate) fn validate_proposal(proposal: &Proposal) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    if proposal
+        .support
+        .iter()
+        .chain(&proposal.against)
+        .any(|id| !seen.insert(id))
+    {
+        return Err("duplicate or conflicting citations".into());
+    }
     let bounded = proposal
         .label
         .as_ref()
@@ -620,7 +630,7 @@ pub fn run(
     for job in &jobs {
         let stronger = names
             .and_then(|b| b.names.get(&job.rva))
-            .is_some_and(|r| r.evidence > Evidence::AiProposed && !r.is_placeholder());
+            .is_some_and(|r| !r.evidence.is_suggestion() && !r.is_placeholder());
         if stronger {
             totals.kept += 1;
             continue;

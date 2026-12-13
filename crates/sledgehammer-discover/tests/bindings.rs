@@ -93,7 +93,7 @@ fn confirmed_names_become_anchors_that_resolve() {
         );
     }
 
-    // With the floor lowered, the AI name and its string signature come in too.
+    // Lowering the floor cannot make an attribution into a binding.
     let all = bind(
         &img,
         SHA,
@@ -105,25 +105,36 @@ fn confirmed_names_become_anchors_that_resolve() {
         },
     )
     .unwrap();
-    let spawn = all
-        .bound
-        .iter()
-        .find(|x| x.anchor == "SpawnPed")
-        .expect("SpawnPed bound");
-    assert_eq!(
-        spawn.signature_kinds.first(),
-        Some(&"string_ref"),
-        "{spawn:?}"
-    );
-    assert_eq!(all.counts().typed, 2);
-
+    assert_eq!(all.counts().typed, 1);
+    assert!(!all.bound.iter().any(|b| b.rva == Rva(fx.f[8])));
+    book.names.get_mut(&fx.f[8]).unwrap().evidence = Evidence::LiveTraced;
+    let legacy = bind(
+        &img,
+        SHA,
+        &cat,
+        &book,
+        &BindOptions {
+            min_evidence: Evidence::AiProposed,
+            min_confidence: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(!legacy.bound.iter().any(|b| b.rva == Rva(fx.f[8])));
+    let strict = bind(
+        &img,
+        SHA,
+        &cat,
+        &book,
+        &BindOptions {
+            min_evidence: Evidence::LiveTraced,
+            min_confidence: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(strict.bound.is_empty());
     // The generated Rust compiles on its own.
     let src = rust_bindings(&all, SHA);
-    assert!(src.contains("pub type SPAWNPED = unsafe extern \"C\" fn(*const ::core::ffi::c_char) -> *mut ::core::ffi::c_void;"), "{src}");
-    assert!(
-        src.contains("Evidence: ai_proposed (confidence 0.70)"),
-        "{src}"
-    );
+    assert!(!src.contains("SPAWNPED"));
     assert!(src.contains(&SHA.to_ascii_lowercase()));
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("bindings.rs");

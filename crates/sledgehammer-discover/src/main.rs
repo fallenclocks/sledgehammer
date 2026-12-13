@@ -4,6 +4,8 @@
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
+mod guide_stream;
+
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -17,12 +19,23 @@ use sledgehammer_scan::{enumerate_classes, PeImage};
 const USAGE: &str = "\
 usage: sledgehammer-discover <command> [args]
 
-Counts only (safe to share):
+Private offline projects (share only the report's counts.json):
+  guide-stream <exe_sha256>             summarize framed recorder bytes on stdin
+  pilot-prepare --project <project> --recordings <folder> [--per-group N]
+                                        print blinded naming packets for both arms
+  read-metadata <root> --project <project> --source <relative.jsonl> --domain <domain> [--reader jsonl]
+  investigate --project <project> [--function <sha256+0xRVA> | --cursor <cursor>] [--limit N]
+  structure --project <project> --function <sha256+0xRVA> [--depth 1|2] [--exe <path>] [--annotations <json>]
+  differential --recordings <folder> --plan <json> [--limit N]
+  freeze --recordings <folder> --plan <proposal.json>
+  compare [--project <project>] --recordings <folder> --plan <json>
   run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
-        [--recordings <path>] [--local-model <path>]
-                                        verify disk inputs and save private reports,
-                                        then import --recordings (model deferred,
+        [--recordings <path> [--pilot-results <json>] [--differential <plan.json>] [--comparison <plan.json>]
+         [--investigator <loopback-config.json>]] [--local-model <path>]
+        [--selection <entries.json> --review <review.json> [--names <book>]]
+                                        verify disk inputs, import recordings and
+                                        publish report.html (partial or pending,
                                         exit 2; Ctrl-C keeps checkpoints, exit 3)
   analyze [--project <project>] --recordings <path> [--exe <game.exe>] [--json]
                                         import existing traces and harvests without
@@ -81,14 +94,14 @@ Game strings and names (keep on your PC):
                                         JSON catalog; prints counts only
   inspect-names <names.json>            read an unbound legacy or current name book
   migrate-names <legacy.json> --original-exe <game.exe> --out <new.json>
-                                        associate legacy names with the original
-                                        build and create a separate name book
+                                        create a new untyped copy for the original
+                                        build from a format-1 or format-2 book
   bind <game.exe> --names <names.json> --out <dir> [--min-evidence G]
                                         turn named functions (from sledgehammer-mcp)
                                         into anchors.json (checked signatures plus this
                                         build's offsets) and bindings.rs (typed Rust
-                                        constants); G defaults to rtti_slot, which
-                                        leaves out unconfirmed AI names
+                                        constants). Always excludes AI proposals
+                                        and legacy trace labels
   merge-harvest <a.json> <b.json>... --out <all.json>
                                         combine in-game harvests of the same EXE build
                                         (from several recordings) into one; prints
@@ -185,11 +198,56 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
+    if command == "guide-stream" {
+        let [sha] = rest else {
+            return Err("guide-stream needs one EXE digest".into());
+        };
+        guide_stream::run(sha).map_err(|error| error.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if matches!(
         command.as_str(),
         "run" | "index" | "search" | "explain" | "match-keys"
     ) {
         return run_offline(command, rest);
+    }
+    if matches!(
+        command.as_str(),
+        "structure" | "read-metadata" | "compare" | "investigate" | "differential" | "freeze"
+    ) {
+        return research_command(command, rest);
+    }
+    if command == "pilot-prepare" {
+        let mut flags = std::collections::BTreeMap::new();
+        let mut it = rest.iter().map(String::as_str);
+        while let Some(flag) = it.next() {
+            if flag == "--json" {
+                continue;
+            }
+            let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            if !matches!(flag, "--project" | "--recordings" | "--per-group")
+                || flags.insert(flag, value).is_some()
+            {
+                return Err(format!("unexpected or duplicate option {flag}"));
+            }
+        }
+        let out = Path::new(
+            flags
+                .get("--project")
+                .ok_or("pilot-prepare needs --project")?,
+        );
+        let recordings = Path::new(
+            flags
+                .get("--recordings")
+                .ok_or("pilot-prepare needs --recordings")?,
+        );
+        let count = flags
+            .get("--per-group")
+            .map_or(Ok(12), |n| n.parse().map_err(|_| "invalid --per-group"))?;
+        print(&sledgehammer_discover::explorer::pilot::prepare(
+            out, recordings, count,
+        )?)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if command == "analyze" {
         return analyze(rest);
@@ -604,6 +662,121 @@ fn rtti(path: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
 fn read_array<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
     let bytes = read_private_input(path)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON array: {e}"))
+}
+
+fn research_command(command: &str, args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::{explorer::investigation, project::Project, readers};
+    let mut flags = std::collections::BTreeMap::new();
+    let mut it = args.iter().map(String::as_str);
+    let root = if command == "read-metadata" {
+        it.next()
+    } else {
+        None
+    };
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            continue;
+        }
+        let valid = (flag == "--project" && !matches!(command, "freeze" | "differential"))
+            || matches!(
+                (command, flag),
+                ("read-metadata", "--domain" | "--source" | "--reader")
+                    | (
+                        "compare" | "freeze" | "differential",
+                        "--plan" | "--recordings"
+                    )
+                    | ("differential", "--limit")
+                    | (
+                        "structure",
+                        "--function" | "--depth" | "--exe" | "--annotations"
+                    )
+                    | ("investigate", "--function" | "--limit" | "--cursor")
+            );
+        let value = it
+            .next()
+            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !valid || flags.insert(flag, value).is_some() {
+            return Err(format!("unexpected or duplicate option {flag}"));
+        }
+    }
+    let need = |key: &str| {
+        flags
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("{command} needs {key}"))
+    };
+    if matches!(command, "freeze" | "differential")
+        || (command == "compare" && !flags.contains_key("--project"))
+    {
+        use sledgehammer_discover::{differential, experiment, recordings};
+        let bytes = read_private_input(Path::new(need("--plan")?))?;
+        let digest = experiment::build(&bytes)?;
+        let import = recordings::import(Path::new(need("--recordings")?), Some(&digest));
+        let result = match command {
+            "freeze" => experiment::freeze(&import, &bytes)?,
+            "differential" => differential::discover(
+                &import,
+                &bytes,
+                flags
+                    .get("--limit")
+                    .map_or(Ok(20), |n| n.parse().map_err(|_| "invalid --limit"))?,
+            )?,
+            _ => experiment::evaluate(&import, &bytes)?,
+        };
+        print(&result)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dir = Path::new(need("--project")?);
+    match command {
+        "structure" => {
+            let exe = flags.get("--exe").map(|p| read(p)).transpose()?;
+            let annotations = flags
+                .get("--annotations")
+                .map(|p| read_private_input(Path::new(p)))
+                .transpose()?;
+            print(&sledgehammer_discover::structure::query(
+                dir,
+                need("--function")?,
+                flags
+                    .get("--depth")
+                    .map_or(Ok(2), |d| d.parse().map_err(|_| "invalid depth"))?,
+                exe.as_deref(),
+                annotations.as_deref(),
+            )?)?;
+        }
+        "read-metadata" => {
+            if flags.get("--reader").is_some_and(|r| *r != "jsonl") {
+                return Err("unknown reader".into());
+            }
+            let project = Project::open(dir)?;
+            let data = readers::read(
+                Path::new(root.ok_or("missing root")?),
+                &project,
+                need("--source")?,
+                need("--domain")?,
+                &readers::JsonLines,
+            )?;
+            if Project::open(dir)?.revision != project.revision {
+                return Err("project changed during read".into());
+            }
+            print(&data)?;
+        }
+        "compare" => print(&investigation::compare(
+            dir,
+            Path::new(need("--recordings")?),
+            &read_private_input(Path::new(need("--plan")?))?,
+        )?)?,
+        _ => print(&investigation::query(
+            dir,
+            flags.get("--function").copied(),
+            flags.get("--cursor").copied(),
+            flags
+                .get("--limit")
+                .map_or(Ok(5), |n| n.parse().map_err(|_| "invalid --limit"))?,
+        )?)?,
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn read_private_input(path: &Path) -> Result<Vec<u8>, String> {
@@ -1106,6 +1279,13 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut rows = None;
     let mut keys = None;
     let mut recordings = None;
+    let mut pilot_results = None;
+    let mut comparison = None;
+    let mut differential = None;
+    let mut investigator = None;
+    let mut selection = None;
+    let mut review = None;
+    let mut names = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -1120,6 +1300,15 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
         match (command, arg) {
             (_, "--json") | ("run", "--resume") => {}
             ("run", "--recordings") => recordings = Some(Path::new(value()?)),
+            ("run", "--pilot-results") => pilot_results = Some(Path::new(value()?)),
+            ("run", "--differential") if differential.is_none() => {
+                differential = Some(Path::new(value()?))
+            }
+            ("run", "--comparison") => comparison = Some(Path::new(value()?)),
+            ("run", "--investigator") => investigator = Some(Path::new(value()?)),
+            ("run", "--selection") => selection = Some(Path::new(value()?)),
+            ("run", "--review") => review = Some(Path::new(value()?)),
+            ("run", "--names") => names = Some(Path::new(value()?)),
             ("run", "--local-model") => {
                 // Deferred capability only. Do not open the path.
                 value()?;
@@ -1185,7 +1374,34 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
         };
         if command == "run" {
-            let result = match sledgehammer_discover::project::run_until(
+            use sledgehammer_discover::explorer::{publish, Inputs};
+            if (pilot_results.is_some()
+                || differential.is_some()
+                || comparison.is_some()
+                || investigator.is_some())
+                && recordings.is_none()
+            {
+                return Err(
+                    "--pilot-results, --differential, --comparison and --investigator require --recordings".into(),
+                );
+            }
+            let pilot_results = pilot_results.map(read_private_input).transpose()?;
+            let differential = differential.map(read_private_input).transpose()?;
+            let comparison = comparison.map(read_private_input).transpose()?;
+            let investigator = investigator
+                .map(read_private_input)
+                .transpose()?
+                .map(|v| {
+                    serde_json::from_slice::<sledgehammer_discover::worker::Config>(&v)
+                        .map_err(|e| format!("invalid investigator config: {e}"))
+                })
+                .transpose()?;
+            if selection.is_some() != review.is_some() || names.is_some() && review.is_none() {
+                return Err(
+                    "supply --selection and --review together, optionally with --names".into(),
+                );
+            }
+            let mut result = match sledgehammer_discover::project::run_until(
                 root,
                 out,
                 &options,
@@ -1199,17 +1415,81 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             };
             // Recordings are imported after the disk revision is active, so a bad
             // recording can never block or alter the disk result.
-            let imported = recordings.map(|dir| {
-                sledgehammer_discover::recordings::analyze(Some(out), dir, None)
-                    .map(|(_, summary)| summary)
-            });
-            let partial = result.partial || matches!(imported, Some(Err(_)));
+            let start = std::time::Instant::now();
+            let imported = recordings
+                .map(|dir| sledgehammer_discover::recordings::analyze(Some(out), dir, None));
+            let import_ms = start.elapsed().as_millis();
+            if stopped() {
+                return interrupted("recording import stopped".into());
+            }
+            let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
+                let project = sledgehammer_discover::project::Project::open(out)?;
+                let main = project
+                    .sources
+                    .iter()
+                    .find(|s| {
+                        s.sha256.as_ref() == Some(&project.main_sha256)
+                            && s.kind == sledgehammer_discover::inventory::Kind::Exe
+                    })
+                    .ok_or("main executable missing")?;
+                let mut file =
+                    sledgehammer_discover::inventory::open_file(root, Path::new(&main.locator))
+                        .map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
+                Some(sledgehammer_discover::export::export_review(
+                    out,
+                    &bytes,
+                    &read_private_input(entries)?,
+                    &read_private_input(decisions)?,
+                    names.map(read_private_input).transpose()?.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let partial = result.partial
+                || match &imported {
+                    Some(Ok((found, _))) => {
+                        !found.skipped.is_empty()
+                            || (found.verified().next().is_none() && found.harvests.is_empty())
+                    }
+                    Some(Err(_)) => true,
+                    None => false,
+                }
+                || reviewed
+                    .as_ref()
+                    .is_some_and(|v| v["rejected"].as_array().is_some_and(|a| !a.is_empty()));
+            let disk_partial = result.partial;
+            result.partial = partial;
+            let report = match publish(
+                out,
+                Inputs {
+                    run: &result,
+                    recordings: imported.as_ref().map(Result::as_ref),
+                    pilot_results: pilot_results.as_deref(),
+                    comparison: comparison.as_deref(),
+                    differential: differential.as_deref(),
+                    investigator: investigator.as_ref(),
+                    import_ms,
+                    reviewed: reviewed.as_ref(),
+                    reserve: options.reserve_bytes,
+                },
+                stopped,
+            ) {
+                Ok(report) => report,
+                Err(e) => return interrupted(e),
+            };
+            let partial = partial || report.investigation_remaining > 0;
+            result.partial = partial;
             if json {
                 let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
                 if let Some(fields) = value.as_object_mut() {
-                    fields.insert("partial".into(), partial.into());
+                    fields.insert(
+                        "report".into(),
+                        serde_json::to_value(&report).map_err(|e| e.to_string())?,
+                    );
                     match &imported {
-                        Some(Ok(summary)) => {
+                        Some(Ok((_, summary))) => {
                             fields.insert(
                                 "recordings".into(),
                                 serde_json::to_value(summary).map_err(|e| e.to_string())?,
@@ -1224,11 +1504,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 print(&value)?;
             } else {
                 let summary = &result.index;
-                let status = if result.partial {
-                    "partial"
-                } else {
-                    "complete"
-                };
+                let status = if disk_partial { "partial" } else { "complete" };
                 println!(
                     "disk run {status} in {} ms (resumed {})\nexamined {} files, {} skipped, {} failed\n{} modules ({} decoded, {} reused), {} observations",
                     result.elapsed_ms, result.resumed, summary.examined, summary.skipped,
@@ -1238,11 +1514,20 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 for capability in &result.deferred {
                     println!("deferred {capability}");
                 }
-                match &imported {
-                    Some(Ok(summary)) => print_recordings(summary),
-                    Some(Err(e)) => println!("recordings failed: {e}"),
-                    None => {}
+                if let Some(Ok((_, summary))) = &imported {
+                    print_recordings(summary);
                 }
+                if let Some(warning) = &report.warning {
+                    println!("{warning}");
+                }
+                println!(
+                    "{} · import {} ms · report {} ms\nOpen {}\nShare counts only from {}",
+                    report.mode,
+                    report.import_ms,
+                    report.report_ms,
+                    report.entry.display(),
+                    report.counts.display()
+                );
             }
             return Ok(ExitCode::from(if partial { 2 } else { 0 }));
         }

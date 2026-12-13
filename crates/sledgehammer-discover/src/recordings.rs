@@ -205,7 +205,7 @@ pub struct HarvestSource {
     pub trace_sha256: Option<String>,
     /// When and how the harvest says it was taken.
     pub taken: String,
-    /// Functions the harvest names in calls, globals or registries.
+    /// Distinct candidate locations in the graph and catalog (see [`harvest_functions`]).
     pub functions: usize,
     /// Further copies of the same file.
     pub copies: Vec<String>,
@@ -240,7 +240,8 @@ impl Import {
     }
 }
 
-/// Functions a harvest knows of: call endpoints, global users and registry targets.
+/// Candidate locations in a harvest, including isolated catalog targets and owners.
+/// The harvest has no disk image to validate these as executable starts.
 #[must_use]
 pub fn harvest_functions(h: &Harvest) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
@@ -249,7 +250,18 @@ pub fn harvest_functions(h: &Harvest) -> BTreeSet<u32> {
         out.insert(b);
     }
     out.extend(h.graph.globals.iter().map(|g| g.0));
+    for string in &h.catalog.strings {
+        out.extend(string.uses.iter().filter_map(|u| u.function.map(|f| f.0)));
+    }
+    for class in &h.catalog.classes {
+        for table in &class.vtables {
+            out.extend(table.slots.iter().map(|rva| rva.0));
+        }
+    }
     for r in &h.catalog.registries {
+        if let crate::catalog::RegistryShape::CallSites { function } = r.shape {
+            out.insert(function.0);
+        }
         out.extend(r.entries.iter().map(|e| e.target.0));
     }
     out
@@ -819,7 +831,7 @@ pub fn summarize(import: &Import, comparison: Comparison, revision: Option<&str>
     }
 }
 
-fn records(import: &Import) -> Vec<u8> {
+pub(crate) fn records(import: &Import) -> Vec<u8> {
     let mut bytes = Vec::new();
     for s in &import.sessions {
         serde_json::to_writer(&mut bytes, s).expect("serializable");
@@ -937,7 +949,7 @@ pub fn analyze(
 }
 
 /// Rules version of the `recordings` ledger job.
-pub const JOB_VERSION: &str = "recordings/1";
+pub const JOB_VERSION: &str = "recordings/2";
 
 /// Picks a session by position among the usable ones (verified, or unchecked when no
 /// EXE was selected) or by a prefix of its trace digest. A digest stays valid when

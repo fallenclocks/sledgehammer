@@ -22,6 +22,7 @@ mod derived;
 mod ledger;
 mod run;
 pub use ledger::{id as ledger_id, Job, Ledger, State};
+pub(crate) use run::Writer;
 pub use run::{run, run_until, RunSummary};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
@@ -150,7 +151,7 @@ pub struct Source {
     /// Result of processing this occurrence.
     pub status: Status,
     reason: Option<Issue>,
-    object: Option<String>,
+    pub(crate) object: Option<String>,
 }
 
 /// The active project snapshot. Its source list does not change mid-query.
@@ -163,7 +164,7 @@ pub struct Project {
     /// Source occurrences in path order.
     pub sources: Vec<Source>,
     observation_digest: Option<String>,
-    trace_digest: Option<String>,
+    pub(crate) trace_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -281,7 +282,7 @@ fn fingerprint_named(
     Ok(())
 }
 
-fn verified_sources(sources: &[Source]) -> Inventory {
+pub(crate) fn verified_sources(sources: &[Source]) -> Inventory {
     sources
         .iter()
         .filter(|s| matches!(s.status, Status::Indexed | Status::Metadata))
@@ -339,6 +340,15 @@ impl Project {
     /// # Errors
     /// The main module's object is missing or damaged.
     pub fn main_functions(&self, out: &Path) -> Result<BTreeSet<u32>, String> {
+        Ok(self
+            .main_index(out)?
+            .functions
+            .keys()
+            .map(|r| r.0)
+            .collect())
+    }
+
+    pub(crate) fn main_index(&self, out: &Path) -> Result<ModuleIndex, String> {
         let source = self
             .sources
             .iter()
@@ -349,8 +359,7 @@ impl Project {
             })
             .ok_or("project has no indexed main executable")?;
         let object = source.object.as_deref().ok_or("missing module object")?;
-        let module = read_object(out, &self.main_sha256, object)?;
-        Ok(module.functions.keys().map(|r| r.0).collect())
+        read_object(out, &self.main_sha256, object)
     }
 
     /// Open the current manifest and verify its sources without the installation.
@@ -527,7 +536,7 @@ fn stream_hash(mut file: impl Read) -> io::Result<String> {
     Ok(hex(&sha.finalize()))
 }
 
-fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
+pub(crate) fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
     if !is_valid_sha256(input) || !is_valid_sha256(object) {
         return Err("invalid module digest".into());
     }
@@ -816,7 +825,7 @@ pub fn index_until(
     options: &IndexOptions,
     cancelled: impl FnMut() -> bool,
 ) -> Result<IndexSummary, String> {
-    execute(root, out, options, None, &[], cancelled).map(|(summary, _)| summary)
+    execute(root, out, options, None, &[], cancelled).map(|(summary, _, _)| summary)
 }
 fn execute(
     root: &Path,
@@ -825,7 +834,7 @@ fn execute(
     resume: Option<bool>,
     deferred: &[String],
     mut cancelled: impl FnMut() -> bool,
-) -> Result<(IndexSummary, bool), String> {
+) -> Result<(IndexSummary, bool, String), String> {
     if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
         return Err("expected 1 to 32 workers and a nonzero input byte budget".into());
     }
@@ -1039,5 +1048,5 @@ fn execute(
     jobs.declare(&job, READER, upstream);
     jobs.set(&job, State::Done);
     jobs.save(&out)?;
-    Ok((summary, resumed))
+    Ok((summary, resumed, revision))
 }

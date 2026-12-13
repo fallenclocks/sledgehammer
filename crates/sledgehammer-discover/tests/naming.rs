@@ -143,14 +143,44 @@ fn overrides_and_aliases() {
     assert_eq!(book.offer(ai("Ped::Hurt", 0.4)), Offer::Kept);
     assert_eq!(book.offer(ai("Ped::ApplyDamage", 0.9)), Offer::Aliased);
     assert_eq!(book.get(Rva(0x210)).unwrap().display(), "Ped::ApplyDamage");
-    // A live-traced name outranks the placeholder and becomes the name.
+    // Legacy activity can inform an alias but cannot displace the slot.
     let mut live = ai("Ped::ApplyDamage", 0.9);
     live.evidence = Evidence::LiveTraced;
-    assert_eq!(book.offer(live), Offer::Replaced);
-    assert_eq!(book.get(Rva(0x210)).unwrap().name, "Ped::ApplyDamage");
+    assert_eq!(book.offer(live), Offer::Aliased);
+    assert_eq!(book.get(Rva(0x210)).unwrap().name, "Ped::vf1");
     // Richness counts a meaningful override.
     let graph = CallGraph::default();
     assert!(idx.richness(Rva(0x310), &graph, &book) >= 4);
+}
+
+#[test]
+fn legacy_types_require_an_explicit_untyped_copy() {
+    use sledgehammer_discover::naming::{file_sha256, NameBook};
+    let fx = call_graph_game();
+    let sha = file_sha256(&fx.file);
+    let pe = PeImage::from_file_bytes(&fx.file).unwrap();
+    let mut old = rule_names(&harvest(&pe), &sha).unwrap();
+    old.format = 2;
+    assert!(NameBook::open(&serde_json::to_vec(&old).unwrap(), &sha).is_ok());
+    let mut suggestion = old.names[&fx.f[3]].clone();
+    suggestion.name = "Unreviewed".into();
+    suggestion.evidence = Evidence::LiveTraced;
+    suggestion.signature = Some("fn(ptr)".into());
+    assert_eq!(old.offer(suggestion.clone()), Offer::Kept);
+    let mut untrusted = old.clone();
+    untrusted.names.insert(fx.f[3], suggestion);
+    untrusted.offer(old.names[&fx.f[3]].clone());
+    assert_eq!(untrusted.names[&fx.f[3]].signature, None);
+    old.set_signature(Rva(fx.f[3]), Some("fn(ptr)".into()));
+    let bytes = serde_json::to_vec(&old).unwrap();
+    assert!(NameBook::open(&bytes, &sha).is_err());
+    assert!(NameBook::inspect(&bytes).unwrap().migrate(&[0]).is_err());
+    let migrated = NameBook::inspect(&bytes)
+        .unwrap()
+        .migrate(&fx.file)
+        .unwrap();
+    assert_eq!(migrated.names[&fx.f[3]].signature, None);
+    assert_eq!(old.names[&fx.f[3]].signature.as_deref(), Some("fn(ptr)"));
 }
 
 #[test]

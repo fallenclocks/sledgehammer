@@ -12,16 +12,13 @@
 //!    replaces a name with better evidence; the verify stage later upgrades names it
 //!    confirms in the running game.
 //!
-//! `search_strings` and `search_names` help it find its way. `set_signature` (or the
-//! `signature` argument of `propose_name`) records a function's parameter and return
-//! types, which typed bindings (`sledgehammer-discover bind`) turn into function
-//! pointer types.
+//! Trace activity is an observation only. A proposed name cannot assign an ABI,
+//! override a registry entry or promote itself to a stronger grade.
 //!
 //! With gameplay traces loaded (see `sledgehammer-trace`), the model also gets
 //! `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around`,
 //! `trace_events` (moments in unmarked play) and `trace_timeline`: what ran
-//! while the player did what. A name backed by a trace can be proposed as
-//! [`Evidence::LiveTraced`].
+//! while the player did what. A trace association cannot certify a role.
 //!
 //! To run its own experiments, the model writes a play script (timed key presses with
 //! markers) and checks it with `check_play_script`; the developer replays it overnight
@@ -29,10 +26,7 @@
 //! comes back through `--trace`.
 //!
 //! While the developer plays with the recorder running, the `live_*` tools talk to the
-//! game over the recorder's live link (a local named pipe): `live_scan` finds where a
-//! value the player can change is kept, `live_write` confirms it, and `live_watch` with
-//! `live_hits` catches the functions that write it with hardware watchpoints. Those can
-//! be proposed as [`Evidence::LiveTraced`] too.
+//! game over the recorder's live link. Observed hits remain leads for review.
 //!
 //! Every answer is compact JSON meant for a model, not a person.
 //!
@@ -42,12 +36,12 @@
 
 mod evidence;
 mod live;
+pub mod research;
 pub use live::{pipe_link, LiveLink};
 
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use sledgehammer_discover::bindings::FnSig;
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::{harvest, Catalog};
 use sledgehammer_discover::live::Harvest;
@@ -315,7 +309,10 @@ impl Session {
             "search_strings" => self.search_strings(&args),
             "search_names" => self.search_names(&args),
             "propose_name" => self.propose_name(&args),
-            "set_signature" => self.set_signature(&args),
+            "set_signature" => Err(
+                "model-supplied signatures are disabled. Use audit_consistency for review only"
+                    .into(),
+            ),
             "check_play_script" => check_play_script(&args),
             "trace_episodes" => self.trace_episodes(&args),
             "trace_contrast" => self.trace_contrast(&args),
@@ -374,7 +371,7 @@ impl Session {
             "workflow": if self.traces.is_empty() {
                 "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced"
             } else {
-                "trace_leads -> function_context and trace_timeline -> trace_around or trace_contrast to confirm -> propose_name (live_traced only when it runs when, and only when, the action happens); then next_unnamed for static leads. A protected EXE can show little static context: the traces are the main evidence then. For crisp results, write a play script (check_play_script) that repeats one action with quiet gaps"
+                "trace_leads -> function_context -> trace_around or trace_contrast to investigate. A hit is not proof of meaning. Propose only ai_proposed labels and test competing explanations independently."
             },
         })
     }
@@ -495,26 +492,13 @@ impl Session {
         {
             return Err(format!("{} is not a known function", hex(rva)));
         }
-        let evidence = match args.get("evidence").and_then(Value::as_str) {
-            None | Some("ai_proposed") => Evidence::AiProposed,
-            Some("live_traced") => {
-                if !self.traces.iter().any(|(_, t, _)| was_seen(t, rva.0))
-                    && !self.live.seen.contains(&rva.0)
-                {
-                    return Err(format!(
-                        "live_traced needs a loaded trace in which {} ran, or a live_hits result that caught it",
-                        hex(rva)
-                    ));
-                }
-                Evidence::LiveTraced
-            }
-            Some(other) => {
-                return Err(format!(
-                    "evidence must be ai_proposed or live_traced, not {other}"
-                ))
-            }
-        };
-        let signature = signature_arg(args)?;
+        if args.get("signature").is_some() {
+            return Err("proposals cannot assign a signature".into());
+        }
+        if args.get("evidence").is_some_and(|v| v != "ai_proposed") {
+            return Err("only ai_proposed is permitted. Activity cannot certify a role".into());
+        }
+        let evidence = Evidence::AiProposed;
         let mut notes = Vec::new();
         if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
             notes.push(r.chars().take(500).collect());
@@ -531,10 +515,6 @@ impl Session {
             signature: None,
             alias: None,
         });
-        // The types describe the function, whichever name it keeps.
-        if signature.is_some() {
-            book.set_signature(rva, signature);
-        }
         // Overrides of the same virtual method: the same name with their own class, as
         // an AI proposal with less confidence. Better names stay.
         let mut overrides = Vec::new();
@@ -573,24 +553,6 @@ impl Session {
             ));
         }
         Ok(out)
-    }
-
-    fn set_signature(&mut self, args: &Value) -> Result<Value, String> {
-        let rva = rva_arg(args)?;
-        let signature = signature_arg(args)?.ok_or("signature is required")?;
-        let mut book = self.book.clone();
-        if !book.set_signature(rva, Some(signature)) {
-            return Err(format!(
-                "{} has no name yet; name it with propose_name (which also takes a signature)",
-                hex(rva)
-            ));
-        }
-        self.save(book)?;
-        let current = self
-            .book
-            .get(rva)
-            .map(|n| json!({ "name": n.name, "signature": n.signature }));
-        Ok(json!({ "current": current }))
     }
 
     fn trace(&self, args: &Value) -> Result<&(String, Trace, Vec<Episode>), String> {
@@ -869,7 +831,7 @@ impl Session {
             "count": count_word(count),
             "held": held.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
             "taps": taps,
-            "legend": "count leaf = rates of being the function actually running (sharper), stack = anywhere on the stack (includes callers). held: a = share of windows with these keys held in which it ran, b = share during play with none of them. taps: a = share of the 500 ms after a press, b = the 1000 ms before. Leads only: free play mixes actions, so confirm a lead with a play script that repeats one action before naming it live_traced",
+            "legend": "count leaf = rates of being the function actually running (sharper), stack = anywhere on the stack (includes callers). held: a = share of windows with these keys held in which it ran, b = share during play with none of them. taps: a = share of the 500 ms after a press, b = the 1000 ms before. Leads only. A controlled comparison can test the association, never prove the function name",
         }))
     }
 
@@ -968,7 +930,6 @@ fn initialize(params: &Value) -> Value {
 fn tool_list(traces: bool) -> Value {
     let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
-    let sig = json!({ "type": "string", "description": "Parameter and return types, like fn(ptr, f32) -> bool. Words: void (return only), bool, i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, ptr, cstr. Give it only when callers and the body make the types clear." });
     let mut tools = json!([
         {
             "name": "overview",
@@ -1006,16 +967,10 @@ fn tool_list(traces: bool) -> Value {
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
                     "reasoning": { "type": "string", "description": "One or two sentences: which context supports the name" },
                     "apply_to_overrides": { "type": "boolean", "description": "Also name the other overrides of this virtual method (function_context lists them) as <TheirClass>::<method>, with less confidence" },
-                    "evidence": { "type": "string", "enum": ["ai_proposed", "live_traced"], "description": "live_traced only when a trace query showed it runs when, and only when, the named action happens" },
-                    "signature": sig
+                    "evidence": { "type": "string", "enum": ["ai_proposed"] }
                 },
                 "required": ["rva", "name", "confidence"]
             }
-        },
-        {
-            "name": "set_signature",
-            "description": "Record the parameter and return types of a function that already has a name (registry names have none). Typed bindings use them. Saved immediately.",
-            "inputSchema": { "type": "object", "properties": { "rva": rva, "signature": sig }, "required": ["rva", "signature"] }
         }
     ]);
     let check = json!({
@@ -1139,17 +1094,6 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{key} (string) is required"))
-}
-
-/// The optional `signature` argument, checked and written in canonical form.
-fn signature_arg(args: &Value) -> Result<Option<String>, String> {
-    match args.get("signature") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => FnSig::parse(s)
-            .map(|sig| Some(sig.to_string()))
-            .map_err(|e| format!("signature: {e}")),
-        Some(other) => Err(format!("signature must be a string, not {other}")),
-    }
 }
 
 /// Every function RVA that ran in at least one window of `t`.

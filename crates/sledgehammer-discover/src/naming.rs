@@ -19,7 +19,7 @@ use crate::callgraph::CallGraph;
 use crate::catalog::{vtable_slots, Catalog, EntryName};
 
 /// Name book format version.
-pub const NAME_BOOK_FORMAT: u32 = 2;
+pub const NAME_BOOK_FORMAT: u32 = 3;
 
 /// Lowercase SHA-256 of the exact file bytes, including any data after the PE sections.
 #[must_use]
@@ -36,6 +36,8 @@ pub fn file_sha256(bytes: &[u8]) -> String {
 pub enum Evidence {
     /// An AI model's proposal from static context (callers, strings, globals).
     AiProposed,
+    /// Legacy model attribution based on activity. Never sufficient for binding.
+    LiveTraced,
     /// Position in an RTTI vtable: the class is certain, the method's purpose is not.
     RttiSlot,
     /// The engine's own registry pairs this function with a hashed name.
@@ -44,13 +46,18 @@ pub enum Evidence {
     RegistryName,
     /// The name matches a public archive of the same engine or middleware.
     ArchiveMatched,
-    /// Seen running in the game when, and only when, the named action happened.
-    LiveTraced,
     /// Changing its inputs or outputs in the game had the predicted effect.
     MutationVerified,
 }
 
 impl Evidence {
+    /// An attribution without independent support cannot be bound, even
+    /// when callers lower the evidence floor.
+    #[must_use]
+    pub const fn is_suggestion(self) -> bool {
+        matches!(self, Self::AiProposed | Self::LiveTraced)
+    }
+
     /// `true` for grades that come from watching the game run.
     #[must_use]
     pub const fn is_live(self) -> bool {
@@ -181,7 +188,9 @@ impl NameBook {
     pub fn inspect(bytes: &[u8]) -> Result<Self, String> {
         let book: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid name book: {e}"))?;
-        if book.format != 1 || !book.exe_sha256.is_empty() {
+        if book.format == 2 {
+            book.check_digest(&book.exe_sha256)?;
+        } else if book.format != 1 || !book.exe_sha256.is_empty() {
             book.check(&book.exe_sha256)?;
         } else {
             book.check_keys()?;
@@ -194,9 +203,10 @@ impl NameBook {
     /// # Errors
     /// The JSON is malformed or the book fails [validation](Self::check).
     pub fn open(bytes: &[u8], exe_sha256: &str) -> Result<Self, String> {
-        let book: Self =
+        let mut book: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid name book: {e}"))?;
         book.check(exe_sha256)?;
+        book.format = NAME_BOOK_FORMAT;
         Ok(book)
     }
 
@@ -218,9 +228,19 @@ impl NameBook {
                     .into(),
             );
         }
-        if self.format != NAME_BOOK_FORMAT {
+        if self.format == 2 {
+            // Older MCP versions could set types on any record, including a
+            // registry name. Preserve the source until explicitly migrated.
+            if self.names.values().any(|r| r.signature.is_some()) {
+                return Err("format-2 signatures have unknown provenance. Use migrate-names to create an untyped copy".into());
+            }
+        } else if self.format != NAME_BOOK_FORMAT {
             return Err(format!("unsupported name book format {}", self.format));
         }
+        self.check_digest(exe_sha256)
+    }
+
+    fn check_digest(&self, exe_sha256: &str) -> Result<(), String> {
         if !sledgehammer_scan::is_valid_sha256(&self.exe_sha256) {
             return Err("name book has an invalid EXE SHA-256".into());
         }
@@ -230,14 +250,18 @@ impl NameBook {
         self.check_keys()
     }
 
-    /// Explicitly associates a legacy book with the supplied original EXE. The
-    /// caller must identify the original build because format 1 stored no digest.
+    /// Create an untyped copy, verifying format 2 against its original EXE.
+    /// The caller must identify the original build for unbound format 1.
     ///
     /// # Errors
     /// Rejects rebinding, invalid images and names outside executable sections.
     pub fn migrate(mut self, original: &[u8]) -> Result<Self, String> {
-        if self.format != 1 || !self.exe_sha256.is_empty() {
-            return Err("only unbound format-1 name books can be migrated".into());
+        if self.format == 2 {
+            self.check_digest(&file_sha256(original))?;
+        } else if self.format != 1 || !self.exe_sha256.is_empty() {
+            return Err(
+                "only unbound format-1 or build-matched format-2 books can be migrated".into(),
+            );
         }
         self.check_keys()?;
         let image =
@@ -246,6 +270,9 @@ impl NameBook {
             return Err("name book contains an RVA outside the original EXE's code".into());
         }
         self.format = NAME_BOOK_FORMAT;
+        for record in self.names.values_mut() {
+            record.signature = None;
+        }
         self.exe_sha256 = file_sha256(original);
         Ok(self)
     }
@@ -321,7 +348,7 @@ impl NameBook {
             }
             Some(old) if (record.evidence, record.confidence) > (old.evidence, old.confidence) => {
                 let mut record = record;
-                if record.signature.is_none() {
+                if record.signature.is_none() && !old.evidence.is_suggestion() {
                     record.signature.clone_from(&old.signature);
                 }
                 // A placeholder replacing a placeholder keeps the meaning found so far.

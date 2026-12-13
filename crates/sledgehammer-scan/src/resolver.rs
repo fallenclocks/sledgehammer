@@ -11,8 +11,8 @@ use crate::error::{Error, SigError};
 use crate::pe::PeImage;
 use crate::rva::Rva;
 
-/// Format version of the on-disk scan cache.
-pub const CACHE_FORMAT: u32 = 1;
+/// Version 1 cached the first successful signature without checking agreement.
+pub const CACHE_FORMAT: u32 = 2;
 
 /// Where a resolved RVA came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub enum ResolvedSource {
     Table,
     /// Offset from this machine's scan cache.
     Cache,
-    /// Fresh signature scan; `signature` is the index of the signature that won.
+    /// Fresh scan. `signature` identifies the first agreeing signature.
     Scan {
         /// Index into the anchor's `signatures` list.
         signature: usize,
@@ -144,18 +144,36 @@ pub fn scan_id(
     }
 }
 
-/// Scans an anchor's signatures in order; the first that resolves (uniquely, and to
-/// the right kind of section) wins.
+/// Missing, ambiguous and out-of-kind signatures allow fallback. All unique,
+/// kind-valid results must agree on the final RVA or field offset.
 pub fn scan_anchor(image: &PeImage<'_>, anchor: &Anchor) -> Result<Resolved, ResolveFailure> {
+    scan_or_verify(image, anchor, None)
+}
+
+fn scan_or_verify(
+    image: &PeImage<'_>,
+    anchor: &Anchor,
+    stored: Option<Resolved>,
+) -> Result<Resolved, ResolveFailure> {
+    // A single locator cannot contradict a second one. Keep the exact-build
+    // fast path for these anchors.
+    if let Some(found) = stored.filter(|_| anchor.signatures.len() <= 1) {
+        return Ok(found);
+    }
     let mut attempts = Vec::new();
+    let mut first = None;
     for (idx, sig) in anchor.signatures.iter().enumerate() {
         match sig.resolve(image) {
             Ok(rva) => match anchor.kind.check(image, rva) {
                 Ok(()) => {
-                    return Ok(Resolved {
-                        rva,
-                        source: ResolvedSource::Scan { signature: idx },
-                    })
+                    let (signature, target) = *first.get_or_insert((idx, rva));
+                    if rva != target {
+                        return Err(ResolveFailure {
+                            attempts: vec![format!(
+                                "signatures disagree: #{signature} resolved to {target}, #{idx} to {rva}"
+                            )],
+                        });
+                    }
                 }
                 Err(why) => attempts.push(format!("signature #{idx} ({}): {why}", sig.describe())),
             },
@@ -168,7 +186,28 @@ pub fn scan_anchor(image: &PeImage<'_>, anchor: &Anchor) -> Result<Resolved, Res
             }
         }
     }
-    Err(ResolveFailure { attempts })
+    if let Some(found) = stored {
+        if let Some((signature, target)) = first {
+            if found.rva != target {
+                return Err(ResolveFailure {
+                    attempts: vec![format!(
+                        "{:?} offset {} disagrees with signature #{signature} at {target}",
+                        found.source, found.rva
+                    )],
+                });
+            }
+        } else if found.source == ResolvedSource::Cache {
+            return Err(ResolveFailure { attempts });
+        }
+        // An exact-build table may provide offsets even when no locator survives.
+        return Ok(found);
+    }
+    first
+        .map(|(signature, rva)| Resolved {
+            rva,
+            source: ResolvedSource::Scan { signature },
+        })
+        .ok_or(ResolveFailure { attempts })
 }
 
 fn read_cache(path: &Path, exe_sha256: &str, fingerprint: &str) -> Option<CacheFile> {
@@ -195,8 +234,9 @@ fn write_cache(path: &Path, cache: &CacheFile) -> Result<(), Error> {
 /// `exe_sha256` must be the lowercase hex SHA-256 of the game EXE (see
 /// `sledgehammer-rt`'s build identity). This function never hashes the EXE itself.
 ///
-/// Order of precedence per anchor: stored offset for a known build (after a bounds
-/// check), then this machine's cache for an unknown build, then a signature scan.
+/// Prefer a bounds-checked table offset, then the local cache, then a fresh scan.
+/// For anchors with multiple signatures, verify agreement even on a table or
+/// cache hit. A cached hit must still have at least one successful signature.
 /// A cache write failure is not fatal; the scan result is still returned.
 pub fn resolve(
     table: &AnchorTable,
@@ -294,34 +334,27 @@ fn resolve_inner(
             continue;
         }
         let mut stale = None;
+        let mut stored = None;
 
         if let Some(rva) = build.and_then(|b| b.offsets.get(id)) {
             match anchor.kind.check(image, *rva) {
                 Ok(()) => {
-                    resolution.resolved.insert(
-                        id.clone(),
-                        Resolved {
-                            rva: *rva,
-                            source: ResolvedSource::Table,
-                        },
-                    );
-                    continue;
+                    stored = Some(Resolved {
+                        rva: *rva,
+                        source: ResolvedSource::Table,
+                    });
                 }
                 Err(why) => stale = Some(format!("stored offset rejected: {why}")),
             }
         }
 
-        if let Some(cache) = &cache {
+        if let Some(cache) = cache.as_ref().filter(|_| stored.is_none()) {
             if let Some(rva) = cache.offsets.get(id) {
                 if anchor.kind.check(image, *rva).is_ok() {
-                    resolution.resolved.insert(
-                        id.clone(),
-                        Resolved {
-                            rva: *rva,
-                            source: ResolvedSource::Cache,
-                        },
-                    );
-                    continue;
+                    stored = Some(Resolved {
+                        rva: *rva,
+                        source: ResolvedSource::Cache,
+                    });
                 }
             } else if let Some(reason) = cache.failed.get(id) {
                 resolution.failed.insert(
@@ -334,8 +367,8 @@ fn resolve_inner(
             }
         }
 
-        scanned_any = true;
-        match scan_anchor(image, anchor) {
+        scanned_any |= stored.is_none();
+        match scan_or_verify(image, anchor, stored) {
             Ok(found) => {
                 resolution.resolved.insert(id.clone(), found);
             }

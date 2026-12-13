@@ -60,7 +60,7 @@ fn scan_watch_and_name() {
     assert!(r["next"].as_str().unwrap().contains("live_watch"));
     ok(&mut s, "live_watch", json!({ "addrs": ["0x7ff612340040"] }));
 
-    // live_traced is refused until a watchpoint caught the function.
+    // A hit establishes activity only.
     let f3h = format!("{f3:#x}");
     let r = call(
         &mut s,
@@ -75,12 +75,13 @@ fn scan_watch_and_name() {
     assert_eq!(h["hits"][0]["access"]["class"], "game::Ped", "{h}");
     assert_eq!(h["hits"][0]["access"]["offset"], "0x280");
     assert_eq!(h["hits"][0]["access"]["form"], "field");
-    let r = ok(
+    let r = call(
         &mut s,
         "propose_name",
-        json!({ "rva": f3h, "name": "SetAmmo", "confidence": 0.9, "evidence": "live_traced" }),
+        json!({"rva":f3h,"name":"SetAmmo","confidence":0.9,"evidence":"live_traced"}),
     );
-    assert_eq!(r["current"]["evidence"], "live_traced", "{r}");
+    assert_eq!(r["isError"], true);
+    assert_eq!(s.names().names[&f3].name, "NATIVE_3");
 
     let sent = sent.lock().unwrap();
     assert_eq!(sent[0]["cmd"], "status"); // build checked once

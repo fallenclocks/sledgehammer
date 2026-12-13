@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "framework-consumer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../scripts/fixtures/framework-consumer/consumer.rs"
+
+[dependencies]
+fablex-abi = { path = "@crates@/fablex-abi" }
+fablex-addrlib = { path = "@crates@/fablex-addrlib", features = ["patch-tools"] }
+fablex-scene = { path = "@crates@/fablex-scene" }
+fablex-script = { path = "@crates@/fablex-script", features = ["mock"] }
+fablex-sdk = { path = "@crates@/fablex-sdk" }
+fablex-stage = { path = "@crates@/fablex-stage" }
+serde_json = "1"
+sledgehammer-scan = { path = "../../crates/sledgehammer-scan", features = ["test-support"] }
+tempfile = "3"
+
+[patch."https://github.com/fallenclocks/sledgehammer"]
+sledgehammer-discover = { path = "../../crates/sledgehammer-discover" }
+sledgehammer-gate = { path = "../../crates/sledgehammer-gate" }
+sledgehammer-hook = { path = "../../crates/sledgehammer-hook" }
+sledgehammer-io = { path = "../../crates/sledgehammer-io" }
+sledgehammer-rt = { path = "../../crates/sledgehammer-rt" }
+sledgehammer-scan = { path = "../../crates/sledgehammer-scan" }
+sledgehammer-seh = { path = "../../crates/sledgehammer-seh" }

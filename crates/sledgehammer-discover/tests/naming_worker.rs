@@ -101,6 +101,168 @@ fn packet(request: &Value) -> Value {
     serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap()
 }
 
+#[test]
+fn investigation_uses_matched_controls_and_checkpoints_only_cited_proposals() {
+    use sledgehammer_discover::explorer::investigation::query;
+    use sledgehammer_trace::TraceWriter;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let root = base.join("install");
+    let out = base.join("project");
+    let rec = base.join("recordings");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&rec).unwrap();
+    let fx = call_graph_game();
+    let build = file_sha256(&fx.file);
+    fs::write(root.join("example.exe"), &fx.file).unwrap();
+    fs::write(
+        root.join("items.jsonl"),
+        br#"{"key":"choice","request":"action","content_only":"asset"}"#,
+    )
+    .unwrap();
+    let mut ids = vec![];
+    let mut labels = vec![];
+    for i in 0..2 {
+        let mut trace = TraceWriter::new(Vec::new(), 100, &build).unwrap();
+        for n in 0..30 {
+            let mut hits = vec![(fx.f[i], 1)];
+            if n % 2 == 1 && n < 10 {
+                hits.push((fx.f[8], 1));
+            }
+            if n % 2 == 1 && n < 20 {
+                hits.push((fx.f[9], 1));
+            }
+            trace
+                .window_with_leaf(n * 100, 4, &mut hits.clone(), &mut hits)
+                .unwrap();
+        }
+        let data = trace.finish().unwrap();
+        let id = file_sha256(&data);
+        fs::write(rec.join(format!("record{i}.shtrace")), data).unwrap();
+        for n in 0..15 {
+            let role = ["positive", "matched_negative", "confounder"][n / 5];
+            labels.push(json!({"trace":id,"source":"manual","role":role,
+                "cohort":"same","t_ms":n*200+100}));
+        }
+        ids.push(id);
+    }
+    let plan = json!({"schema":1,"exe_sha256":build,"candidate_rva":fx.f[8],"rival_rva":fx.f[9],
+        "criteria":{"before_ms":100,"after_ms":100,"min_per_role":5,"min_score":0.5,"min_margin":0.2},
+        "train":[ids[0]],"test":[ids[1]],"labels":labels});
+    fs::write(base.join("plan.json"), plan.to_string()).unwrap();
+    let server = serve(|n, request| {
+        let p = packet(request);
+        assert!(!request.to_string().contains("spawn failed"));
+        let cite = if n == 0 {
+            "D1"
+        } else {
+            p["direct_citations"][0].as_str().unwrap()
+        };
+        Reply::Content(json!({"subject":p["subject"],"status":"subsystem_only","label":"TestHypothesis",
+           "support":[cite],"against":[],"tags":[],"alternative":"Diagnostics","next_check":"Check outcome."}).to_string())
+    });
+    let cli = |args: &[&str], code| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+            .current_dir(base)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let refresh = |budget, code| {
+        let cfg = json!({"model":"fixture","base_url":server.url,"attempts":2,"budget":budget});
+        fs::write(base.join("model.json"), cfg.to_string()).unwrap();
+        let result = cli(
+            &[
+                "run",
+                "install",
+                "--out",
+                "project",
+                "--resume",
+                "--recordings",
+                "recordings",
+                "--comparison",
+                "plan.json",
+                "--investigator",
+                "model.json",
+                "--json",
+            ],
+            code,
+        );
+        let path = base.join(result["report"]["manifest"].as_str().unwrap());
+        let m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(m["investigation"]["comparison"]["verdict"], "supported");
+        assert_eq!(m["investigation"]["total"], 2);
+        assert_eq!(m["investigation"]["eligible"], 1);
+        (path, m)
+    };
+    let (_, m) = refresh(1, 2);
+    assert_eq!(
+        m["investigation"]["worker"]["failures"]["invalid_answer"],
+        1
+    );
+    assert_eq!(m["investigation"]["worker"]["remaining"], 1);
+    let first = cli(&["investigate", "--project", "project", "--limit", "1"], 0);
+    let cursor = first["next"].as_str().unwrap();
+    let second = query(&out, None, Some(cursor), 1).unwrap();
+    assert!(second["next"].is_null());
+    assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
+    let v = cli(
+        &[
+            "compare",
+            "--project",
+            "project",
+            "--recordings",
+            "recordings",
+            "--plan",
+            "plan.json",
+        ],
+        0,
+    );
+    assert_eq!(v, m["investigation"]["comparison"]);
+    let exchange = cli(
+        &[
+            "read-metadata",
+            "install",
+            "--project",
+            "project",
+            "--source",
+            "items.jsonl",
+            "--domain",
+            "example",
+        ],
+        0,
+    );
+    assert_eq!(exchange["records"].as_array().unwrap().len(), 2);
+    let (_, m) = refresh(1, 0);
+    assert_eq!(m["kinds"]["hypothesis"], 1);
+    assert!(query(&out, None, Some(cursor), 1).is_err());
+    let (path, m) = refresh(0, 0);
+    assert_eq!(m["investigation"]["worker"]["cached"], 1);
+    let progress: Value =
+        serde_json::from_slice(&fs::read(out.join("investigator/progress.json")).unwrap()).unwrap();
+    assert_eq!(progress["visited"], progress["total"]);
+    assert_eq!(progress["worker"], m["investigation"]["worker"]);
+    assert_eq!(server.bodies.lock().unwrap().len(), 2);
+    let subject = format!("{build}+0x{:X}", fx.f[8]);
+    let found = query(&out, Some(&subject), None, 1).unwrap();
+    assert_eq!(found["items"][0]["comparison"], "supported");
+    assert!(!found.to_string().contains("TestHypothesis"));
+    let page = m["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "investigation")
+        .unwrap();
+    fs::write(
+        path.parent().unwrap().join(page["file"].as_str().unwrap()),
+        b"tampered",
+    )
+    .unwrap();
+    assert!(query(&out, None, None, 1).unwrap_err().contains("digest"));
+}
+
 /// A valid answer that cites the packet's first fact.
 fn good(request: &Value) -> String {
     let p = packet(request);

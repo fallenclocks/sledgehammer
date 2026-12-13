@@ -6,15 +6,16 @@
 //! into an address on whatever game build is running:
 //!
 //! 1. **Known build** (the EXE's SHA-256 is listed in the [`AnchorTable`]): the stored
-//!    RVA is used directly after a bounds check.
+//!    RVA is bounds checked before use.
 //! 2. **Cached build** (seen before on this machine): RVAs come from the
 //!    `addrlib/<sha256>.json` cache a previous scan wrote in the framework's runtime folder.
 //! 3. **Unknown build** (a game patch the table has not caught up with): every anchor
-//!    is rescanned with its signatures, in order, and the first signature that resolves
-//!    to exactly one location wins. Results are cached for the next boot.
+//!    is rescanned with its signatures. Results are cached for the next boot.
 //!
-//! Every signature must match exactly once. A pattern that matches twice is an error,
-//! never a guess.
+//! Only unique, kind-valid signatures can supply a target. A missing or ambiguous
+//! signature allows fallback. When an anchor has multiple signatures, all such
+//! targets must agree with one another and with any table or cached success.
+//! A table offset can stand alone if all signatures fail.
 //!
 //! Signature kinds: unique byte [patterns](sig::Signature::Pattern), the code that
 //! references a unique [string](sig::Signature::StringRef), a [vtable

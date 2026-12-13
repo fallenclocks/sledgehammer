@@ -59,7 +59,7 @@ fn around_a_key_press_names_the_function() {
     let tools = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
 
     let eps = call(&mut s, "trace_episodes", json!({}));
     assert!(eps["total"].as_u64().unwrap() >= 1, "{eps}");
@@ -100,20 +100,18 @@ fn around_a_key_press_names_the_function() {
     assert_eq!(o["traces"][0]["unnamed_seen"], 1, "{o}");
     assert!(o["workflow"].as_str().unwrap().starts_with("trace_leads"));
 
-    // Live-traced beats an AI guess, and needs the function to be in a trace.
+    // Even a sampled location cannot promote its proposed meaning.
     let p = call(
         &mut s,
         "propose_name",
         json!({ "rva": f8, "name": "SpawnPed", "confidence": 0.6 }),
     );
     assert_eq!(p["outcome"], "added");
-    let p = call(
-        &mut s,
-        "propose_name",
-        json!({ "rva": f8, "name": "OnJumpPressed", "confidence": 0.8, "evidence": "live_traced" }),
-    );
-    assert_eq!(p["outcome"], "replaced");
-    assert_eq!(p["current"]["evidence"], "live_traced");
+    let rejected = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"propose_name","arguments":{"rva":f8,"name":"OnJumpPressed","confidence":0.8,"evidence":"live_traced"}
+    }})).unwrap();
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(s.names().names[&fx.f[8]].name, "SpawnPed");
     let f9 = format!("{:#x}", fx.f[9]);
     let bad = s
         .handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "propose_name", "arguments": { "rva": f9, "name": "X", "confidence": 0.5, "evidence": "live_traced" } } }))

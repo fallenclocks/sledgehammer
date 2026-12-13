@@ -52,6 +52,9 @@ pub enum TraceError {
     /// The header is cut short or malformed.
     #[error("trace header is damaged")]
     Header,
+    /// Streaming decoder reached its unfinished record limit.
+    #[error("unfinished trace record exceeds 1 MiB")]
+    RecordTooLarge,
 }
 
 /// One window of samples.
@@ -196,6 +199,62 @@ pub fn header_version(bytes: &[u8]) -> Result<u64, TraceError> {
     r.varint().ok_or(TraceError::Header)
 }
 
+/// Incremental decoder for a recorder with a known build and window length.
+/// Only an unfinished record is retained between chunks.
+pub struct TraceStream {
+    header: Vec<u8>,
+    pending: Vec<u8>,
+    last_t: u64,
+}
+
+impl TraceStream {
+    /// Expect exactly the header the current recorder would write.
+    #[must_use]
+    pub fn new(window_ms: u32, exe_sha256: &str) -> Self {
+        Self {
+            header: header_bytes(window_ms, exe_sha256),
+            pending: Vec::new(),
+            last_t: 0,
+        }
+    }
+
+    /// Whether the complete header has been validated.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.header.is_empty()
+    }
+
+    /// Return newly completed records in write order. A truncated batch
+    /// indicates an unfinished header or record awaiting further bytes.
+    ///
+    /// # Errors
+    /// Returns an error on a header mismatch or an oversized unfinished record.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Trace, TraceError> {
+        let mut batch = Trace::default();
+        let n = self.header.len().min(chunk.len());
+        if self.header[..n] != chunk[..n] {
+            return Err(TraceError::Header);
+        }
+        self.header.drain(..n);
+        self.pending.extend_from_slice(&chunk[n..]);
+        let mut r = Reader {
+            b: &self.pending,
+            at: 0,
+            version: VERSION,
+        };
+        let mut consumed = 0;
+        while r.at < r.b.len() && r.record(&mut batch, &mut self.last_t).is_some() {
+            consumed = r.at;
+        }
+        self.pending.drain(..consumed);
+        if self.pending.len() > 1024 * 1024 {
+            return Err(TraceError::RecordTooLarge);
+        }
+        batch.truncated = !self.ready() || !self.pending.is_empty();
+        Ok(batch)
+    }
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -305,16 +364,21 @@ pub struct TraceWriter<W: Write> {
     buf: Vec<u8>,
 }
 
+fn header_bytes(window_ms: u32, exe_sha256: &str) -> Vec<u8> {
+    let mut buf = MAGIC.to_vec();
+    put_varint(&mut buf, VERSION);
+    put_varint(&mut buf, u64::from(window_ms));
+    put_str(&mut buf, exe_sha256);
+    buf
+}
+
 impl<W: Write> TraceWriter<W> {
     /// Writes the header.
     ///
     /// # Errors
     /// The writer failed.
     pub fn new(mut out: W, window_ms: u32, exe_sha256: &str) -> io::Result<Self> {
-        let mut buf = MAGIC.to_vec();
-        put_varint(&mut buf, VERSION);
-        put_varint(&mut buf, u64::from(window_ms));
-        put_str(&mut buf, exe_sha256);
+        let mut buf = header_bytes(window_ms, exe_sha256);
         out.write_all(&buf)?;
         buf.clear();
         Ok(Self {

@@ -102,6 +102,41 @@ impl Fixture {
 }
 
 #[test]
+fn report_keeps_independent_decisions_separate_from_withheld_entries() {
+    let mut fx = Fixture::new();
+    for (code, status) in [(0, "reviewed"), (2, "withheld")] {
+        fx.run(code);
+        let root = fx.dir.path();
+        let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+            .current_dir(root)
+            .args([
+                "run",
+                "install",
+                "--out",
+                "project",
+                "--resume",
+                "--selection",
+                "selection.json",
+                "--review",
+                "review.json",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let path = root.join(result["report"]["manifest"].as_str().unwrap());
+        let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(manifest["kinds"]["review"], 1);
+        assert!(manifest["statuses"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(status)));
+        fx.review["decisions"] = json!([]);
+    }
+}
+
+#[test]
 fn reviewed_data_requires_agreement_of_every_approved_locator() {
     let mut fx = Fixture::new();
     let bundle = fx.run(0);

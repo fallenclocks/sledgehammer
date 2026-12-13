@@ -36,9 +36,8 @@
 //!   launches nothing.
 //!
 //! Everything reads images through `sledgehammer-scan`; nothing here runs game code.
-//! Outputs that hold the game's strings or byte patterns (proposals, drill tables) are
-//! for the developer's own machine. Reports and drill scores are counts and RVAs, safe
-//! to share.
+//! Keep private projects, reports, proposals and drill tables on the developer's
+//! machine. Only aggregate counts are suitable for sharing.
 //!
 //! The `sledgehammer-discover` binary wraps these for quick runs against any EXE.
 //!
@@ -53,11 +52,15 @@ pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
 pub mod cfg;
+pub mod comparison;
 pub mod contract;
 pub mod decode;
 pub mod dehash;
+pub mod differential;
 pub mod discover;
 pub mod evidence;
+pub mod experiment;
+pub mod explorer;
 pub mod export;
 pub mod flow;
 pub mod inventory;
@@ -69,9 +72,11 @@ pub mod next_session;
 pub mod observations;
 pub mod patch;
 pub mod project;
+pub mod readers;
 pub mod recordings;
 pub mod regen;
 pub mod repair;
+pub mod structure;
 pub mod trace;
 pub mod worker;
 

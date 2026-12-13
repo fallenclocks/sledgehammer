@@ -1,0 +1,104 @@
+# Find candidates from labelled trials
+
+Choose one observable event. For instance, compare confirming a selection
+with reading the same panel and with cancelling the selection. Vary the
+order and match starting conditions. Keep held-out recordings out of the
+discovery folder. Keep traces, plans and detailed reports private.
+
+## Prepare a training plan
+
+An import without a plan can report recording readiness only.
+`window_ms_groups` maps window lengths to verified trace SHA-256 digests with
+usable leaf data. Pick training sessions from one group. Gaps may still
+exclude individual trials. A filename, input, detector peak or harvest
+cannot supply an outcome label.
+
+Save the following structure as UTF-8 JSON. Replace the digest placeholders
+and example times. The example shows one moment per role. Supply at least
+five independent moments **per role** after exclusions. Include positives
+and matched negatives in each session.
+
+```json
+{
+  "schema": 1,
+  "exe_sha256": "<lowercase EXE SHA-256>",
+  "train": ["<training trace SHA-256>"],
+  "criteria": {
+    "before_ms": 1000, "after_ms": 500, "min_per_role": 5,
+    "min_score": 0.5, "min_margin": 0.2
+  },
+  "labels": [
+    {"trace":"<training trace SHA-256>", "t_ms":2000, "role":"positive", "cohort":"confirm", "source":"manual"},
+    {"trace":"<training trace SHA-256>", "t_ms":5000, "role":"matched_negative", "cohort":"read", "source":"manual"},
+    {"trace":"<training trace SHA-256>", "t_ms":8000, "role":"confounder", "cohort":"cancel", "source":"independent_marker"}
+  ]
+}
+```
+
+Use a consistent trigger instant and annotate it independently of function
+activity. Only `manual` and `independent_marker` are accepted. Optional
+`uncertainty_ms` defaults to zero. Each span must cover at least one
+sampling window. Discovery and comparison plans accept up to 4096 labels
+and 64 distinct combinations of role and cohort. Cohort names must be
+nonblank and at most 128 UTF-8 bytes.
+
+```text
+sledgehammer-discover differential --recordings <folder> --plan <training.json> --limit 20
+sledgehammer-discover run ... --recordings <folder> --differential <training.json>
+```
+
+## Interpret the ranking
+
+1. Check `trials`, `dropped` and `reasons`. Nearby triggers of the same
+   role and cohort merge within the after span. Overlapping trials, gaps,
+   loads, pauses, lost focus or uncertainty longer than the after span can
+   exclude trials. Inadequate role support, missing cohorts, unmatched
+   sessions or stack-only recordings yield `insufficient_evidence` and no
+   candidates. Invalid clocks, duplicate windows, unknown digests and
+   mixed sampling modes are errors.
+2. Each valid trial contributes at most one hit per function across all
+   complete windows in the after span. For example, four hits in five
+   positives, one in five negatives and three in five confounders give
+   a score of 0.8 − 0.6 = 0.2. The highest control cohort rate sets the
+   penalty. Check the actual hits and denominators in `positive`,
+   `positive_trials` and each `controls` pair alongside `positive_rate`
+   and `control_rates`. The separate `preceding` score describes the
+   before span and does not affect ranking.
+3. `ranked` lists functions scoring at least `min_score`, descending by
+   score, then by positive hits, then ascending by RVA. `--limit` accepts
+   1 through 100. `truncated` signals additional qualifying rows.
+   `no_candidates` means adequate trials but no qualifying rows.
+   `min_margin` applies later when testing a fixed rival.
+
+## Test the prediction
+
+Choose a plausible competing explanation and a distinct rival RVA seen in
+training leaf samples. Write a prediction JSON object with the entire
+training plan under `training`, numeric `candidate_rva` and `rival_rva`, and
+three short, distinct strings in `hypothesis`, `alternative` and `falsifier`.
+Run the first command before collecting fresh test sessions.
+
+```text
+sledgehammer-discover freeze --recordings <folder> --plan <prediction.json>
+sledgehammer-discover compare --recordings <folder> --plan <experiment.json>
+```
+
+Use a separate, immutable copy of the training folder for selection. Keep all candidate selection and hypothesis generation away from held-out evidence.
+
+Save the first command's output as `experiment.json` and preserve its
+`commitment` separately. Fill only the top-level `test` array with fresh
+trace digests and `labels` with test moments using the same cohorts. The
+second command needs the original and fresh recordings. A digest can
+detect edits but cannot prove when the prediction was made or whether two
+recordings represent independent play.
+
+For a [schema 1 comparison](COMPARISONS.md), add `candidate_rva`,
+`rival_rva` and `test` to the training plan and append test moments to
+`labels`. This path has no commitment. A high training score can occur by
+chance when many functions are screened. Even a replicated association
+cannot identify a function's purpose, execution count or callers.
+
+
+## Review the resulting report
+
+Supply both `--differential <training.json>` and `--comparison <experiment.json>` on the normal `run` command with the combined recording folder. A discovery plan referencing a comparison test digest is refused. In **Investigations**, inspect the strongest control cohort, exclusions and positive trial rate. Review the frozen prediction, alternative and reasons before interpreting the margin. A legacy comparison has no frozen-plan digest. Preserve the first result even if a prediction fails. Use fresh recording sessions for any changed prediction.

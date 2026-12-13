@@ -2,8 +2,8 @@
 
 use sledgehammer_scan::{Anchor, PeImage, Rva, Signature, TargetKind};
 
-/// Check each locator in isolation. The runtime's first-success fallback would
-/// hide an ambiguous or conflicting result later in the reviewed list.
+/// Require every reviewed locator to work. Runtime fallback allows individual
+/// locators to go missing or become ambiguous on later builds.
 pub(crate) fn check_locators(
     image: &PeImage<'_>,
     kind: TargetKind,

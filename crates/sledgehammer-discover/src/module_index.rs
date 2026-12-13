@@ -163,6 +163,17 @@ impl ModuleIndex {
         })
     }
 
+    /// Invert the cached search index without repeating name inference.
+    pub(crate) fn names_by_function(&self) -> BTreeMap<Rva, Vec<&str>> {
+        let mut names = BTreeMap::<Rva, Vec<&str>>::new();
+        for (name, targets) in &self.names {
+            for target in targets {
+                names.entry(*target).or_default().push(name);
+            }
+        }
+        names
+    }
+
     /// All exact, case-sensitive matches for a name or alias, in RVA order.
     #[must_use]
     pub fn search(&self, query: &str) -> Vec<SearchHit> {

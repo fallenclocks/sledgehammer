@@ -36,7 +36,7 @@ pub enum DiffStatus {
     Moved,
     /// Resolved, but the baseline build had no RVA for it (new ID or first build).
     Added,
-    /// No signature resolved. Needs a new signature (see the patch-day repair).
+    /// No usable signature, or unique signatures disagreed. Requires repair or review.
     Broken,
 }
 
