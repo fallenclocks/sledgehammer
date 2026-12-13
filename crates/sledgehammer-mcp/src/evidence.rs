@@ -107,7 +107,17 @@ fn audit_consistency(project: &Attached, args: &Value) -> Result<Value, String> 
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("critiques: {e}"))?,
     };
     let refused = |e: evidence::Error| serde_json::to_value(e).map_err(|e| e.to_string());
-    let checked = match audit::audit(&project.dir, Some(&project.exe), &proposal) {
+    let contracts = args
+        .get("contracts")
+        .map(|pair| serde_json::from_value(pair.clone()))
+        .transpose()
+        .map_err(|e| format!("contracts: {e}"))?;
+    let checked = match audit::audit_with_contracts(
+        &project.dir,
+        Some(&project.exe),
+        &proposal,
+        contracts.as_ref(),
+    ) {
         Ok(a) => a,
         Err(e) => return refused(e),
     };
@@ -169,6 +179,11 @@ pub(crate) fn tools() -> Value {
                     "proposal": {
                         "type": "object",
                         "description": "subject (<sha256>+0x<rva>), status (inferred_role|subsystem_only|unknown), label, tags, support, against, alternative, next_check, signature (fn(ptr, f32) -> void), fields (owner+0x28:u16)"
+                    },
+                    "contracts": {
+                        "type": "object",
+                        "description": "Optional revision-bound comparison of reviewed and proposed native contracts. Agreement never authorizes use.",
+                        "required": ["subject", "revision", "contract_revision", "reviewed", "proposed"]
                     },
                     "critiques": {
                         "type": "array",
