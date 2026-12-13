@@ -112,6 +112,10 @@ pub enum Issue {
     ContextLimit,
     /// Recursive helper or call back into the caller.
     Recursion,
+    /// A direct call or tail jump whose target was not supplied as a helper,
+    /// or a call inside a helper (only one hop is followed). Its effects are
+    /// unknown, so the report is not complete.
+    Unfollowed,
 }
 
 /// Bounds for one query, including helper analysis.
@@ -273,7 +277,8 @@ fn walk(
             }
             limits.instructions -= 1;
             if idx + 1 == block.instructions.len() {
-                if let Exit::Call(Some(target)) = block.exit {
+                // A tail jump hands the same argument registers to its target.
+                if let Exit::Call(Some(target)) | Exit::Tail(target) = block.exit {
                     result.calls.insert((
                         i.ip() as u32,
                         (target, ARGS.map(|r| state.regs.get(&r).cloned())),
@@ -356,6 +361,7 @@ pub(crate) fn analyze_inner(
             continue;
         }
         let Some(helper) = helpers.get(&target) else {
+            analysis.issues.insert(Issue::Unfollowed);
             continue;
         };
         if helper.entry != target {
@@ -390,6 +396,8 @@ pub(crate) fn analyze_inner(
             .any(|(_, (callee, _))| *callee == target || *callee == graph.entry)
         {
             analysis.issues.insert(Issue::Recursion);
+        } else if !facts.calls.is_empty() {
+            analysis.issues.insert(Issue::Unfollowed);
         }
         for access in &facts.accesses {
             analysis.record(Some(via), access);
