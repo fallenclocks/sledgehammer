@@ -11,7 +11,7 @@
     Name          = 'dummy-dx12-host (save fixtures)'
     ExeRel        = 'dummy-dx12-host.exe'
     LaunchVia     = 'exe'
-    Args          = @('--mode', 'present', '--frames', '900', '--frame-ms', '10', '--save-every', '30', '--log-every', '5')
+    Args          = @('--mode', 'present', '--frames', '900', '--frame-ms', '10', '--save-every', '20', '--log-every', '5')
     SaveDirs      = @('{GameDir}\saves')
     ClosesItself        = $true
     ExpectGameFileOpens = $false

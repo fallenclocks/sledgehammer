@@ -54,13 +54,13 @@ pub fn tick(frame: u64) {
     let Some(c) = CONFIG.get() else { return };
     if c.save_every > 0 && frame.is_multiple_of(c.save_every) {
         let n = frame / c.save_every;
-        let _ = if n.is_multiple_of(2) {
-            autosave(n)
+        if n.is_multiple_of(2) {
+            let _ = autosave(n);
         } else {
-            menu_save(n)
-        };
-        if n.is_multiple_of(3) {
-            let _ = sh_dummy_load_game(n % 2);
+            // A menu save is followed by a load, so a short recording sees enough of
+            // both (the ranking wants at least five of each).
+            let _ = menu_save(n);
+            let _ = sh_dummy_load_game(1);
         }
     }
     if c.log_every > 0 && frame.is_multiple_of(c.log_every) {
