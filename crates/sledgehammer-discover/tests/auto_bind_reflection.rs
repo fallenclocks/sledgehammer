@@ -12,6 +12,7 @@ use sledgehammer_discover::auto_bind::{
 };
 use sledgehammer_discover::differential;
 use sledgehammer_discover::match_builds::{MatchReport, MATCH_REPORT_SCHEMA};
+use sledgehammer_discover::naming::Evidence;
 use sledgehammer_discover::narration_report::{
     build_narration_report, NarrationReport, NARRATION_REPORT_SCHEMA,
 };
@@ -482,6 +483,14 @@ fn auto_bind_generates_anchors_runtime_table_and_sdk_without_human_naming() {
             access: "read".to_owned(),
             hit_count: 17,
             signature: valid_field_sig.clone(),
+            watched_len: Some(4),
+            owner_class: None,
+            owner_vtable_rva: None,
+            sessions: 2,
+            session_ids: Vec::new(),
+            // A person raised the label after a recorded write had the predicted effect.
+            label_evidence: Evidence::MutationVerified,
+            label_reason: Some("test fixture: a recorded write changed the HUD value".to_owned()),
         }],
     };
 
@@ -502,6 +511,8 @@ fn auto_bind_generates_anchors_runtime_table_and_sdk_without_human_naming() {
         watchpoint_observations: Some(watchpoints.clone()),
         compile_runtime: true,
         prologue_len: 12,
+        include_unverified_reflection: true,
+        emit_build_rvas: true,
         ..AutoBindOptions::default()
     };
 
@@ -582,8 +593,13 @@ fn auto_bind_generates_anchors_runtime_table_and_sdk_without_human_naming() {
         .contains("pub const GAME__PLAYERCHARACTER_SLOT_0_RVA: u32"));
     assert!(out.sdk_rs.contains("pub mod fields"));
     assert!(out.sdk_rs.contains("pub const PLAYER_HEALTH: u32 = 0x130;"));
+    assert!(out.sdk_rs.contains("label_evidence: \"mutation_verified\""));
     assert!(out.sdk_rs.contains("pub mod reflection"));
-    assert!(out.sdk_rs.contains("pub const STAMINA: u32 = 0x138;"));
+    assert!(out
+        .sdk_rs
+        .contains("pub const STAMINA: Unverified<u32> = Unverified::new(0x138);"));
+    assert!(out.sdk_rs.contains("reconciliation: not reconciled"));
+    assert!(out.left_out.is_empty(), "{:?}", out.left_out);
 
     // Fail-closed checks for tampered or wrong-build watchpoints!
     let mut wrong_build = watchpoints.clone();
@@ -652,6 +668,14 @@ fn auto_bind_generates_anchors_runtime_table_and_sdk_without_human_naming() {
         "--json",
     ]);
     assert!(cli_out.status.success(), "{combined}");
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["counts"]["watchpoint_fields_bound"], 1);
+    assert_eq!(cli_json["counts"]["reflection_fields_emitted"], 0);
+    assert_eq!(cli_json["counts"]["reflection_fields_left_out"], 1);
+    assert_eq!(cli_json["left_out"][0]["kind"], "reflection_field");
+    let cli_sdk = std::fs::read_to_string(out_dir.join("sdk.rs")).unwrap();
+    assert!(!cli_sdk.contains("_RVA: u32"), "{cli_sdk}");
+    assert!(!cli_sdk.contains("STAMINA"), "{cli_sdk}");
     assert!(out_dir.join("anchors.json").exists());
     assert!(out_dir.join("sdk.rs").exists());
     assert!(out_dir.join("runtime.json").exists());
@@ -1017,14 +1041,19 @@ fn auto_bind_handles_unowned_strings_and_reflection_json_from_scan() {
         &sha,
         &AutoBindOptions {
             reflection: Some(snap),
+            include_unverified_reflection: true,
             ..AutoBindOptions::default()
         },
     )
     .unwrap();
     assert_eq!(out.counts.reflection_fields_emitted, 4);
     assert!(out.sdk_rs.contains("pub mod cplayer"));
-    assert!(out.sdk_rs.contains("pub const HP: u32 = 0x10;"));
-    assert!(out.sdk_rs.contains("pub const LVL: u32 = 0x1C;"));
+    assert!(out
+        .sdk_rs
+        .contains("pub const HP: Unverified<u32> = Unverified::new(0x10);"));
+    assert!(out
+        .sdk_rs
+        .contains("pub const LVL: Unverified<u32> = Unverified::new(0x1C);"));
 }
 
 #[test]
@@ -1117,6 +1146,8 @@ fn sdk_rs_avoids_duplicate_companion_const_names_and_clamps_pdata_bounds() {
         &sha,
         &AutoBindOptions {
             reflection: Some(reflection),
+            include_unverified_reflection: true,
+            emit_build_rvas: true,
             ..AutoBindOptions::default()
         },
     )
@@ -1204,6 +1235,13 @@ fn auto_bind_rejects_invalid_watchpoint_and_reflection_provenance() {
         access: "read".to_owned(),
         hit_count: 5,
         signature: sig,
+        watched_len: None,
+        owner_class: None,
+        owner_vtable_rva: None,
+        sessions: 1,
+        session_ids: Vec::new(),
+        label_evidence: Evidence::MutationVerified,
+        label_reason: Some("test fixture".to_owned()),
     };
 
     let try_obs = |obs: WatchpointObservation| {
@@ -1355,4 +1393,285 @@ fn narration_align_out_plan_feeds_differential_discover_end_to_end() {
     assert_eq!(disc["dropped"]["incomplete"], 0);
     assert_eq!(disc["dropped"]["overlapping"], 0);
     assert_eq!(disc["candidates"][0]["rva"], OPEN_CHEST_RVA);
+}
+
+/// One function `sub rsp, 0x28; mov eax, [rcx + 0x120]; add rsp, 0x28; ret` with a vtable
+/// slot, and an observation of `+0x120` in it at `label` grade.
+fn one_field_fixture(label: Evidence) -> (Vec<u8>, String, WatchpointObservation) {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let pdata_rva = section_rva(2);
+    let mut text = Blob::code(text_rva, 0x1000);
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind = rdata.put(0x00, &[0x01, 0x00, 0x00, 0x00]);
+    let fn_tick = text.put(0x100, &[0x48, 0x83, 0xEC, 0x28]);
+    let insn_rva = text.put(0x104, &[0x8B, 0x81, 0x20, 0x01, 0x00, 0x00]);
+    text.put(0x10A, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    rdata.put_rtti_vtable(0x100, DEFAULT_IMAGE_BASE, ".?AVHero@check@@", &[fn_tick]);
+    let pdata = build_pdata_blob(pdata_rva, vec![(fn_tick, fn_tick + 15, unwind)]);
+    let exe = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, 12)
+        .build_file();
+    let sha = sha256_hex(&exe);
+    let obs = WatchpointObservation {
+        id: "hero.health".to_owned(),
+        domain: None,
+        fn_rva: fn_tick,
+        insn_rva,
+        offset: 0x120,
+        width: 4,
+        access: "access".to_owned(),
+        hit_count: 5,
+        signature: Signature::FieldInsn {
+            pattern: None,
+            string: None,
+            type_name: Some(".?AVHero@check@@".to_owned()),
+            slot: Some(0),
+            offset: 0,
+            insn_index: 1,
+            base_reg: Some(1),
+        },
+        watched_len: Some(4),
+        owner_class: Some(".?AVHero@check@@".to_owned()),
+        owner_vtable_rva: None,
+        sessions: 1,
+        session_ids: vec!["1:0x140000000".to_owned()],
+        label_evidence: label,
+        label_reason: (!label.is_suggestion()).then(|| "test fixture".to_owned()),
+    };
+    (exe, sha, obs)
+}
+
+fn batch_of(sha: &str, obs: WatchpointObservation) -> WatchpointObservationBatch {
+    WatchpointObservationBatch {
+        schema: WATCHPOINT_OBSERVATION_SCHEMA.to_owned(),
+        exe_sha256: sha.to_owned(),
+        observations: vec![obs],
+    }
+}
+
+#[test]
+fn suggestion_grade_labels_are_left_out_by_default() {
+    let (exe, sha, obs) = one_field_fixture(Evidence::AiProposed);
+    let image = PeImage::from_file_bytes(&exe).unwrap();
+    let opts = AutoBindOptions {
+        watchpoint_observations: Some(batch_of(&sha, obs.clone())),
+        compile_runtime: true,
+        ..AutoBindOptions::default()
+    };
+    let out = auto_bind(&image, &sha, &opts).unwrap();
+    assert_eq!(out.counts.watchpoint_fields_bound, 0);
+    assert_eq!(out.counts.watchpoint_fields_left_out, 1);
+    assert!(!out.table.anchors.contains_key("hero.health"));
+    assert!(!out.table.builds[&sha].offsets.contains_key("hero.health"));
+    let rt = out.runtime_table.as_ref().unwrap();
+    assert!(!rt.entries.contains_key("hero.health"));
+    assert!(!out.sdk_rs.contains("HERO_HEALTH"), "{}", out.sdk_rs);
+    assert_eq!(out.left_out.len(), 1);
+    assert_eq!(out.left_out[0].kind, "watchpoint_field");
+    assert_eq!(out.left_out[0].id, "hero.health");
+    assert!(out.left_out[0].reason.contains("ai_proposed"));
+
+    // A raised floor still binds nothing; a floor at a suggestion grade is refused.
+    for floor in [Evidence::AiProposed, Evidence::LiveTraced] {
+        let err = auto_bind(
+            &image,
+            &sha,
+            &AutoBindOptions {
+                min_label_evidence: floor,
+                ..opts.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("suggestion"), "{err}");
+    }
+
+    // A label a person raised, with a reason, is bound; one below a higher floor is not.
+    let (_, _, raised) = one_field_fixture(Evidence::RegistryName);
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            watchpoint_observations: Some(batch_of(&sha, raised.clone())),
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.counts.watchpoint_fields_bound, 1);
+    assert!(out.sdk_rs.contains("pub const HERO_HEALTH: u32 = 0x120;"));
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            watchpoint_observations: Some(batch_of(&sha, raised.clone())),
+            min_label_evidence: Evidence::MutationVerified,
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.counts.watchpoint_fields_bound, 0);
+
+    // A raised label without a reason is an error, not a binding.
+    let mut no_reason = raised;
+    no_reason.label_reason = None;
+    assert!(auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            watchpoint_observations: Some(batch_of(&sha, no_reason)),
+            ..AutoBindOptions::default()
+        },
+    )
+    .is_err());
+}
+
+#[test]
+fn a_v1_observation_file_binds_nothing_by_default() {
+    let (exe, sha, obs) = one_field_fixture(Evidence::AiProposed);
+    let image = PeImage::from_file_bytes(&exe).unwrap();
+    let v1 = serde_json::json!({
+        "schema": "sledgehammer.watchpoint-observation/1",
+        "exe_sha256": sha,
+        "observations": [{
+            "id": obs.id, "fn_rva": obs.fn_rva, "insn_rva": obs.insn_rva,
+            "offset": obs.offset, "width": obs.width, "access": "read",
+            "hit_count": obs.hit_count, "signature": obs.signature,
+        }]
+    });
+    let batch = WatchpointObservationBatch::parse_json(&serde_json::to_vec(&v1).unwrap()).unwrap();
+    assert_eq!(batch.observations[0].label_evidence, Evidence::AiProposed);
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            watchpoint_observations: Some(batch),
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.counts.watchpoint_fields_bound, 0);
+    assert_eq!(out.counts.watchpoint_fields_left_out, 1);
+}
+
+#[test]
+fn reflection_constants_are_left_out_by_default() {
+    let (exe, sha, _) = one_field_fixture(Evidence::AiProposed);
+    let image = PeImage::from_file_bytes(&exe).unwrap();
+    let field = |name: &str, offset: u32| sledgehammer_discover::reflection::ReflectionField {
+        class_name: "check::Hero".to_owned(),
+        field_name: name.to_owned(),
+        offset,
+        size: 4,
+        type_tag: "f32".to_owned(),
+    };
+    let reflection = ReflectionSnapshot {
+        build: sha.clone(),
+        fields: vec![field("health", 0x120), field("armor", 0x124)],
+    };
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            reflection: Some(reflection.clone()),
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.counts.reflection_fields_emitted, 0);
+    assert_eq!(out.counts.reflection_fields_left_out, 2);
+    assert!(!out.sdk_rs.contains("HEALTH") && !out.sdk_rs.contains("ARMOR"));
+    assert!(out
+        .left_out
+        .iter()
+        .all(|l| l.kind == "reflection_field" && l.reason.contains("not observed")));
+    // No `_RVA` constants and no `rva` field without --emit-build-rvas.
+    assert!(!out.sdk_rs.contains("_RVA: u32"));
+    assert!(!out.sdk_rs.contains("pub rva: u32"));
+
+    // With a reconciliation that marks `armor` a conflict, only `health` is emitted,
+    // and only as Unverified with its status in the doc comment.
+    let rec_entry = |name: &str, offset: i64, status: &str| {
+        serde_json::json!({
+            "class_name": "check::Hero", "reflection_class_name": "check::Hero",
+            "field_name": name, "offset": offset, "reflection_size": 4,
+            "pcode_widths": [4], "type_tag": "f32", "pcode_value_kinds": [],
+            "status": status, "provenance": "static_reconciliation_unverified",
+            "verified": false, "detail": "test"
+        })
+    };
+    let rec: sledgehammer_discover::reflection::ReconciliationReport =
+        serde_json::from_value(serde_json::json!({
+            "schema": "sledgehammer.reflection-reconcile/1",
+            "build": sha,
+            "evidence_class": "static_reconciliation_unverified",
+            "verified": false,
+            "promotes_to_mutation_verified": false,
+            "reflection_source": {
+                "locator": "data/reflection.json", "sha256": "0".repeat(64),
+                "reader": "test", "version": "1", "domain": "test"
+            },
+            "entries": [rec_entry("health", 0x120, "matched"), rec_entry("armor", 0x124, "conflict")],
+            "counts": { "matched": 1, "unexercised": 0, "conflict": 1, "discovered_only": 0, "total_classes": 1 }
+        }))
+        .unwrap();
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            reflection: Some(reflection),
+            include_unverified_reflection: true,
+            reflection_reconciliation: Some(rec),
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.counts.reflection_fields_emitted, 1);
+    assert!(out
+        .sdk_rs
+        .contains("pub const HEALTH: Unverified<u32> = Unverified::new(0x120);"));
+    assert!(out
+        .sdk_rs
+        .contains("reconciliation: matched by code that uses it"));
+    assert!(!out.sdk_rs.contains("ARMOR"));
+    assert_eq!(out.left_out.len(), 1);
+    assert!(out.left_out[0].reason.contains("conflict"));
+}
+
+#[test]
+fn unverified_constants_need_assume_verified() {
+    let (exe, sha, _) = one_field_fixture(Evidence::AiProposed);
+    let image = PeImage::from_file_bytes(&exe).unwrap();
+    let out = auto_bind(
+        &image,
+        &sha,
+        &AutoBindOptions {
+            reflection: Some(ReflectionSnapshot {
+                build: sha.clone(),
+                fields: vec![sledgehammer_discover::reflection::ReflectionField {
+                    class_name: "check::Hero".to_owned(),
+                    field_name: "health".to_owned(),
+                    offset: 0x120,
+                    size: 4,
+                    type_tag: "f32".to_owned(),
+                }],
+            }),
+            include_unverified_reflection: true,
+            ..AutoBindOptions::default()
+        },
+    )
+    .unwrap();
+    // The wrapper has a private field and one way out.
+    assert!(out.sdk_rs.contains("pub struct Unverified<T>(T);"));
+    assert!(out
+        .sdk_rs
+        .contains("pub const fn assume_verified(self) -> T"));
+    assert!(!out.sdk_rs.contains("pub struct Unverified<T>(pub T)"));
+    for line in out.sdk_rs.lines() {
+        if line.contains("pub const HEALTH:") {
+            assert!(line.contains("Unverified<u32>"), "{line}");
+        }
+    }
 }
