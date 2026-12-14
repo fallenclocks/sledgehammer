@@ -387,7 +387,10 @@ impl Fixture {
 
 fn config(url: &str) -> Config {
     let mut c = Config::new("fake-model", url);
-    c.timeout_ms = 2_000;
+    // Generous: a loaded CI runner can take seconds to schedule the fake server's
+    // thread, and a timed-out attempt is counted as a failure of its own. Tests about
+    // timeouts set their own.
+    c.timeout_ms = 15_000;
     c
 }
 
@@ -487,9 +490,9 @@ fn asset_text_is_data_and_extra_actions_are_rejected() {
     let mut c = config(&server.url);
     c.attempts = 1;
     let totals = f.work(&c, None);
-    assert_eq!((totals.processed, totals.failed), (0, 2));
-    assert_eq!(totals.failures["invalid_answer"], 2);
-    assert_eq!(totals.remaining, 2);
+    assert_eq!((totals.processed, totals.failed), (0, 2), "{totals:?}");
+    assert_eq!(totals.failures["invalid_answer"], 2, "{totals:?}");
+    assert_eq!(totals.remaining, 2, "{totals:?}");
     let sent = server.bodies.lock().unwrap().clone();
     // The injected text travels only inside the packet's facts, as data.
     assert_eq!(sent[0]["messages"][0]["content"], worker::PROMPT);
@@ -592,7 +595,7 @@ fn abstentions_are_counted_and_settings_are_validated() {
         )
     });
     let totals = f.work(&config(&server.url), None);
-    assert_eq!((totals.processed, totals.abstained), (2, 2));
+    assert_eq!((totals.processed, totals.abstained), (2, 2), "{totals:?}");
     let results = f.results();
     assert_eq!(results[&f.key(0)]["audit"], "needs_evidence");
     let stop = AtomicBool::new(false);
@@ -632,8 +635,8 @@ fn redirects_tool_calls_wrong_subjects_and_other_books_are_refused() {
     c.attempts = 3;
     let totals = f.work(&c, None);
     assert_eq!(totals.failures["redirects are refused"], 1, "{totals:?}");
-    assert_eq!(totals.failures["invalid_answer"], 2);
-    assert_eq!((totals.failed, totals.processed), (1, 1));
+    assert_eq!(totals.failures["invalid_answer"], 2, "{totals:?}");
+    assert_eq!((totals.failed, totals.processed), (1, 1), "{totals:?}");
 
     // A name book from another build is refused outright.
     let book = NameBook {
