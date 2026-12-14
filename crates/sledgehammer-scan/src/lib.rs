@@ -45,6 +45,7 @@ pub mod resolver;
 pub mod rtti;
 pub mod runtime_table;
 pub mod rva;
+pub mod shrt;
 pub mod sig;
 pub mod x64;
 
