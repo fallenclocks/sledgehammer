@@ -149,6 +149,32 @@ Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'a crash with no report fails'
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = $crashLines; CrashCheck = $good })
 Assert-That ((Get-RunVerdict $rows) -eq 'FAIL') 'a crash run that exits cleanly fails'
 
+$ledgerLines = Lines @(
+    '{"type":"run_start","scenario":"crash","cases":["plan.read","crash.patch_ledger","crash.guarded_fault"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"","nonce":"n"}',
+    '{"type":"case","id":"crash.patch_ledger","status":"started","detail":"expect inline_prologue@0x1230 rdata_vtable_slot@0x5008","nonce":"n"}',
+    '{"type":"case","id":"crash.guarded_fault","status":"started","detail":"faulting on purpose","nonce":"n"}'
+)
+$ledgerJson = '{"schema":"sledgehammer.patch-ledger/1","entries":[{"target_rva":"0x1230","mechanism":"inline_prologue","state":"enabled"},{"target_rva":null,"mechanism":"inline_prologue","state":"enabled"},{"target_rva":"0x5008","mechanism":"rdata_vtable_slot","state":"enabled"}]}'
+$withLedger = $good.Clone(); $withLedger.Ledger = ($ledgerJson | ConvertFrom-Json)
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $ledgerLines; CrashCheck = $withLedger })
+Assert-That ((Get-RunVerdict $rows) -eq 'PASS') 'a crash report that lists every patch passes'
+Assert-That (@($rows | Where-Object { $_.id -eq 'crash.patch_ledger' -and $_.status -eq 'PASS' }).Count -eq 1) 'the ledger is judged from the report'
+$disabled = $good.Clone(); $disabled.Ledger = ($ledgerJson.Replace('"0x5008","mechanism":"rdata_vtable_slot","state":"enabled"', '"0x5008","mechanism":"rdata_vtable_slot","state":"disabled"') | ConvertFrom-Json)
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $ledgerLines; CrashCheck = $disabled })
+Assert-That (@($rows | Where-Object { $_.id -eq 'crash.patch_ledger' -and $_.status -eq 'FAIL' -and $_.detail -like '*rdata_vtable_slot@0x5008*' }).Count -eq 1) 'a patch the report does not list as enabled fails'
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $ledgerLines; CrashCheck = $good })
+Assert-That (@($rows | Where-Object { $_.id -eq 'crash.patch_ledger' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a report without patched_rvas.json fails the ledger check'
+$skipLines = Lines @(
+    '{"type":"run_start","scenario":"crash","cases":["plan.read","crash.patch_ledger","crash.guarded_fault"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"","nonce":"n"}',
+    '{"type":"case","id":"crash.patch_ledger","status":"SKIP","detail":"no primitives fixtures","nonce":"n"}',
+    '{"type":"case","id":"crash.guarded_fault","status":"started","detail":"faulting on purpose","nonce":"n"}'
+)
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'crash'; Outcome = 'crashed'; ExitCode = [int64]3221225477; Note = ''; Close = ''; Lines = $skipLines; CrashCheck = $good })
+Assert-That ((Get-RunVerdict $rows) -eq 'PASS') 'a game without the fixtures skips the ledger check'
+Assert-That (@($rows | Where-Object { $_.id -eq 'crash.patch_ledger' -and $_.status -eq 'SKIP' }).Count -eq 1) 'the skip is reported'
+
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'gate-refusal'; Outcome = 'no-boot'; ExitCode = 0; Note = ''; Close = ''; Lines = (Lines @()); CrashCheck = $null })
 Assert-That (@($rows | Where-Object { $_.id -eq 'run_start' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a core that never wrote fails'
 

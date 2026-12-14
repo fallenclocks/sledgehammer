@@ -28,6 +28,10 @@ pub enum Scenario {
     /// Run the full checks without the file redirect, then keep the background
     /// recorder running while someone plays; the harness waits for the game to exit.
     Record,
+    /// Boot as in `full`, then prove the hook primitives (runtime session, call-site
+    /// hook, per-instance vtable copy, `.rdata` slot guards) on fixtures the host
+    /// exports. Only the dummy host has them; elsewhere these cases are skipped.
+    Primitives,
 }
 
 impl Scenario {
@@ -40,6 +44,7 @@ impl Scenario {
             Self::Crash => "crash",
             Self::GateRefusal => "gate-refusal",
             Self::Record => "record",
+            Self::Primitives => "primitives",
         }
     }
 }
@@ -380,6 +385,13 @@ mod tests {
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn primitives_plan_parses() {
+        let plan = Plan::parse(r#"{"scenario":"primitives","live_frames":120}"#).unwrap();
+        assert_eq!(plan.scenario, Scenario::Primitives);
+        assert_eq!(plan.scenario.id(), "primitives");
     }
 
     #[test]

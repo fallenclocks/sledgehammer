@@ -612,15 +612,19 @@ dependencies = [
 name = "sledgehammer-selftest-core"
 version = "0.0.0"
 dependencies = [
+ "dummy-host-api",
  "serde",
  "serde_json",
+ "sledgehammer-abi",
  "sledgehammer-gate",
  "sledgehammer-hook",
  "sledgehammer-io",
  "sledgehammer-recorder",
  "sledgehammer-rt",
+ "sledgehammer-scan",
  "sledgehammer-seh",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
