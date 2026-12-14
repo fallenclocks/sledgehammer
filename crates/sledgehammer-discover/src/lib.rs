@@ -67,6 +67,7 @@ pub mod address_db;
 pub mod audit;
 pub mod auto_bind;
 pub mod bindings;
+pub mod calibration;
 pub mod callgraph;
 pub mod catalog;
 pub mod cfg;
