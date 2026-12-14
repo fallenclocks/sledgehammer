@@ -50,6 +50,16 @@ fn ask(req: &Value) -> Value {
     v
 }
 
+/// The live-link tests take turns: each scans this whole process, and one test's
+/// allocations and frees would change the memory under the other's scan.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The function the watchpoint should name.
 #[inline(never)]
 fn set_value(slot: &mut i32, v: i32) {
@@ -90,6 +100,7 @@ impl Drop for Watchdog {
 
 #[test]
 fn scan_then_watch_names_the_writer() {
+    let _turn = one_at_a_time();
     let _watchdog = Watchdog::arm(
         "scan_then_watch_names_the_writer",
         std::time::Duration::from_secs(120),
@@ -239,6 +250,7 @@ struct Field {
 
 #[test]
 fn live_descriptor_objects_are_grouped_by_class_and_read() {
+    let _turn = one_at_a_time();
     let _watchdog = Watchdog::arm(
         "live_descriptor_objects_are_grouped_by_class_and_read",
         std::time::Duration::from_secs(120),

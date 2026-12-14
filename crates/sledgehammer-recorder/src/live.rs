@@ -110,39 +110,36 @@ impl Memory for ProcessMemory {
     }
 }
 
-/// Copies `buf.len()` bytes from `addr` of this process; `false` if any of it faults.
+/// Copies `buf.len()` bytes from `addr` of this process; `false` if any of it cannot
+/// be read.
+///
+/// Uses `ReadProcessMemory` on this process: the kernel fails the call on an unmapped,
+/// guard or no-access page instead of faulting. A copy inside the SEH guard is not
+/// enough, because the guard attributes a fault and lets it propagate: a region another
+/// thread frees between listing and reading (the game's allocator does this all the
+/// time) would end the process.
 pub(crate) fn guarded_read(addr: u64, buf: &mut [u8]) -> bool {
-    let (dst, len) = (buf.as_mut_ptr(), buf.len());
-    sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_read", -1, || {
-        // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`. The
-        // ranges may overlap (a scan reaches its own buffer): `copy` allows that.
-        unsafe { std::ptr::copy(addr as *const u8, dst, len) };
-        0
-    }) == 0
+    let mut read = 0usize;
+    // SAFETY: `buf` is valid for `buf.len()` writable bytes; the kernel checks the source
+    // range and fails the call rather than faulting.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const std::ffi::c_void,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut read,
+        )
+    };
+    ok != 0 && read == buf.len()
 }
 
 /// [`GuardedMemory`] over this process, for the registry reader.
 struct GuardedProcess;
 
 impl GuardedMemory for GuardedProcess {
-    /// `ReadProcessMemory` on this process: the kernel fails the call on an unmapped,
-    /// guard or no-access page instead of faulting. The SEH guard only attributes a
-    /// fault and lets it propagate, so the registry reader, which follows arbitrary
-    /// pointers, must not read through it.
     fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError> {
-        let mut read = 0usize;
-        // SAFETY: `out` is valid for `out.len()` writable bytes; the kernel checks the
-        // source range and fails the call rather than faulting.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                va as *const std::ffi::c_void,
-                out.as_mut_ptr().cast(),
-                out.len(),
-                &raw mut read,
-            )
-        };
-        if ok != 0 && read == out.len() {
+        if guarded_read(va as u64, out) {
             Ok(())
         } else {
             Err(MemoryReadError::Unreadable { va, len: out.len() })
