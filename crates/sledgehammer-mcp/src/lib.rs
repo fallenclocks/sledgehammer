@@ -395,6 +395,7 @@ impl Session {
             "live_write" => self.live_write(&args),
             "live_watch" => self.live_watch(&args),
             "live_hits" => self.live_hits(),
+            "live_registries" => self.live_registries(&args),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }

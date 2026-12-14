@@ -123,6 +123,17 @@ pub enum Request {
     Hits,
     /// Disarms the watchpoints (the hits stay readable).
     Unwatch,
+    /// Reads the game's registries from its descriptor objects: objects behind a
+    /// vtable of the game module, grouped by vtable, read as name and function or
+    /// name and offset (`sledgehammer_discover::live_registry`).
+    Registries {
+        /// Fewest objects that make a group worth reading (default 4).
+        #[serde(default)]
+        min_objects: Option<usize>,
+        /// Most entries listed per group (default and at most 200).
+        #[serde(default)]
+        limit: Option<usize>,
+    },
 }
 
 /// One distinct place that touched a watched address.
