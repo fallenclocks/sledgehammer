@@ -137,5 +137,13 @@ class Cli(unittest.TestCase):
             self.assertEqual(score_map.main([str(d / "bad.json"), *args]), 1)
 
 
+class DescribeTests(unittest.TestCase):
+    def test_counts_flagged_and_unflagged_publics_per_section(self):
+        d = score_map.describe(OLD_MAP)
+        self.assertEqual(d["by_section"]["0001"], {"function_flag": 6})  # five publics and one static
+        self.assertEqual(d["by_section"]["0002"], {"no_flag": 1})
+        self.assertIn("??_7Entity@@6B@", d["unflagged_samples"]["0002"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
