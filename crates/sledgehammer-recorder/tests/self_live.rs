@@ -248,6 +248,18 @@ struct Field {
     size: u64,
 }
 
+/// Overwrites the stack below the caller, where values built for `Box::new` left their
+/// copies.
+#[inline(never)]
+fn scrub_stack() {
+    let mut buf = [0u8; 64 * 1024];
+    for b in &mut buf {
+        // SAFETY: A write to a local through a valid reference; volatile so it stays.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(&buf);
+}
+
 #[test]
 fn live_descriptor_objects_are_grouped_by_class_and_read() {
     let _turn = one_at_a_time();
@@ -296,6 +308,10 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
         })
         .collect();
 
+    // Each `Box::new(Command { .. })` builds its value on this thread's stack first, and
+    // the reader scans every thread's private memory except the server's own stack: the
+    // stale stack copies would join the group with torn fields and spoil its reading.
+    scrub_stack();
     let mut server = LiveServer::start(REGISTRY_PIPE, std::env::current_exe().unwrap()).unwrap();
     let r = exchange_on(
         REGISTRY_PIPE,

@@ -1227,11 +1227,11 @@ mod tests {
         };
 
         let mut session = Session::open(&exe, None).unwrap();
-        // Before live link is configured, base tool count is 14 and Session::call blocks promote.
+        // Before live link is configured, base tool count is 15 and Session::call blocks promote.
         let list_idle = session
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
-        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 15);
         let call_offline = session
             .handle(&json!({
                 "jsonrpc": "2.0",
