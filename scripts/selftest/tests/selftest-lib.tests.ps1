@@ -12,6 +12,20 @@ function Assert-That([bool]$cond, [string]$what) {
     else { Write-Host "  FAIL $what" -ForegroundColor Red; $script:failures++ }
 }
 
+Write-Host 'local crash reports'
+$reportTest = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+try {
+    $scratch = New-Item -ItemType Directory -Path (Join-Path $reportTest 'scratch') -Force
+    $run = New-Item -ItemType Directory -Path (Join-Path $reportTest 'run')
+    $name = 'crash_report_test.zip'
+    Set-Content -LiteralPath (Join-Path $scratch.FullName $name) -Value 'synthetic'
+    $check = Copy-LaunchCrashReport 'record' 'done' -1073741819 $scratch.FullName $run.FullName
+    Assert-That (Test-Path -LiteralPath (Join-Path $run.FullName $name)) 'a crash during normal close keeps its report locally'
+    Assert-That ($null -eq $check) 'unexpected reports do not trigger crash scenario checks'
+} finally {
+    Remove-Item -LiteralPath $reportTest -Recurse -Force
+}
+
 Write-Host 'profiles'
 $gamesDir = Join-Path $PSScriptRoot '..\games'
 foreach ($name in @('cyberpunk', 'rdr2', 'dummy')) {
