@@ -743,7 +743,9 @@ mod promote_tests {
             for d in self.dirs.iter().rev() {
                 let _ = std::fs::remove_dir(d);
             }
-            let _ = std::fs::remove_dir(super::LOCAL_OBS_DIR);
+            // `.sledgehammer-local/` itself stays (it is ignored by git): tests run in
+            // parallel, and removing it here pulled it out from under a test that was
+            // still writing its observation file.
         }
     }
 
