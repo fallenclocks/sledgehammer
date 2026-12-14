@@ -239,6 +239,39 @@ fn the_known_answer_pack_recognises_the_mini_game_and_nothing_else() {
     assert!(report.packs[0].effects.is_empty());
 }
 
+/// E3: the known-answer pack's label recipe picks exactly one registry, and its
+/// functions are the game's own answer key.
+#[test]
+fn the_known_answer_pack_labels_the_native_registry() {
+    use sledgehammer_discover::engine_pack::apply::run_pack;
+    use sledgehammer_discover::engine_pack::recipe::Cell;
+    use sledgehammer_discover::engine_pack::Pack;
+
+    let pack = Pack::parse(include_bytes!("../../../packs/known-answer.json")).unwrap();
+    let (catalog, _) = catalog();
+    let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let report = run_pack(&pack, &bytes, &image, &catalog);
+    let natives = &report.recipes[0];
+    assert_eq!(natives.recipe, "ka.natives");
+    assert_eq!(natives.error, None, "{natives:?}");
+    assert_eq!(natives.contract.as_deref(), Some("fn(ptr)"));
+    let labelled: BTreeSet<u32> = natives
+        .rows
+        .iter()
+        .filter_map(|r| match r[1] {
+            Cell::Rva(rva) => Some(rva),
+            _ => None,
+        })
+        .collect();
+    let key: BTreeSet<u32> = answer_key().iter().map(|(_, r)| *r).collect();
+    assert_eq!(labelled, key);
+    println!(
+        "known-answer pack: {}",
+        json!({ "recipe": natives.recipe, "rows": natives.rows.len(), "answer_key": key.len() })
+    );
+}
+
 const PIPE: &str = "sledgehammer-live-known-answer";
 
 fn ask(req: &Value) -> Value {
