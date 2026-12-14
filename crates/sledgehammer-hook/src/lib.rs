@@ -21,7 +21,6 @@
 
 pub mod callsite;
 pub mod ledger;
-mod prologue;
 pub mod vtable;
 
 #[cfg(windows)]
@@ -41,7 +40,7 @@ pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_
 #[cfg(windows)]
 pub use page_protect::windows_page_protect;
 pub use page_protect::{PageProtectFn, PAGE_SIZE};
-pub use prologue::{decode_jump, JumpKind, PrologueJump};
+pub use sledgehammer_scan::detour::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
     InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,
     VTABLE_META_SLOTS,
