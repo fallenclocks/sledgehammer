@@ -35,6 +35,38 @@ def tiny_pe() -> bytes:
     return bytes(out)
 
 
+def pe_with_pdata(code: dict[int, bytes], pdata: list[tuple[int, int, int]], unwind: dict[int, bytes]) -> bytes:
+    """PE32+ with .text (raw bytes at given offsets), .rdata (unwind info) and .pdata,
+    and the exception directory pointing at .pdata."""
+    pe, opt_size, file_align = 0x40, 240, 0x200
+    secs = [(b".text", TEXT_VA, 0x6000_0020), (b".rdata", 0x5000, 0x4000_0040), (b".pdata", 0x6000, 0x4000_0040)]
+    out = bytearray(file_align * (1 + len(secs) * 8))
+    out[0:2] = b"MZ"
+    struct.pack_into("<I", out, 0x3C, pe)
+    out[pe : pe + 4] = b"PE\0\0"
+    struct.pack_into("<HH", out, pe + 4, 0x8664, len(secs))
+    struct.pack_into("<H", out, pe + 20, opt_size)
+    opt = pe + 24
+    struct.pack_into("<H", out, opt, 0x20B)
+    struct.pack_into("<I", out, opt + 108, 16)
+    struct.pack_into("<II", out, opt + 112 + 3 * 8, 0x6000, len(pdata) * 12)
+    raws = []
+    for i, (name, va, chars) in enumerate(secs):
+        base = opt + opt_size + i * 40
+        raw = file_align * (1 + i * 8)
+        raws.append(raw)
+        out[base : base + 8] = name.ljust(8, b"\0")
+        struct.pack_into("<IIII", out, base + 8, 0x1000, va, 0x1000, raw)
+        struct.pack_into("<I", out, base + 36, chars)
+    for off, b in code.items():
+        out[raws[0] + off : raws[0] + off + len(b)] = b
+    for off, b in unwind.items():
+        out[raws[1] + off : raws[1] + off + len(b)] = b
+    for i, entry in enumerate(pdata):
+        struct.pack_into("<III", out, raws[2] + i * 12, *entry)
+    return bytes(out)
+
+
 def key(entries) -> dict:
     return {"Addresses": [{"hash": h, "offset": o, "secondary hash": "x", "symbol": "SecretName"} for h, o in entries]}
 
@@ -125,6 +157,37 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(result["indexed"], 2)
         self.assertEqual(result["indexed_as_leaf"], 1)
         self.assertEqual(result["indexed_not_in_key"], 1)
+
+    def test_index_sorts_what_it_missed_by_kind(self):
+        plain, chained = 0x5000, 0x5010
+        unwind = {0x0: bytes([0x01, 0, 0, 0]), 0x10: bytes([0x01 | (0x4 << 3), 0, 0, 0])}
+        pdata = [
+            (TEXT_VA + 0x100, TEXT_VA + 0x140, plain),  # indexed, size 0x40
+            (TEXT_VA + 0x200, TEXT_VA + 0x240, plain),  # primary we did not list
+            (TEXT_VA + 0x300, TEXT_VA + 0x340, chained),  # cold chunk of another
+            (TEXT_VA + 0x400, TEXT_VA + 0x480, plain),  # indexed, but our size is short
+        ]
+        code = {0x500: b"\xe9\x00\x00\x00\x00", 0x600: b"\x8b\xc1\xc3"}
+        exe = self.dir / "pdata.exe"
+        exe.write_bytes(pe_with_pdata(code, pdata, unwind))
+        k = self.write("k.json", key([
+            ("a", "0001:00000100"), ("b", "0001:00000110"), ("c", "0001:00000200"),
+            ("d", "0001:00000300"), ("e", "0001:00000460"), ("f", "0001:00000500"),
+            ("g", "0001:00000600")]))
+        db = self.write("db.json", {"functions": [
+            {"rva": TEXT_VA + 0x100, "size": 0x40},
+            {"rva": TEXT_VA + 0x400, "size": 0x20}]})
+        result = ak.index(k, exe, db)
+        self.assertEqual(result["indexed"], 1)
+        self.assertEqual(result["not_indexed_by_kind"], {
+            "inside_indexed_function": 1,
+            "inside_pdata_range": 1,
+            "no_unwind_jump_thunk": 1,
+            "no_unwind_other": 1,
+            "pdata_chained_chunk": 1,
+            "pdata_primary_start": 1,
+        })
+        self.assertEqual(sum(result["not_indexed_by_kind"].values()), result["not_indexed"])
 
     def test_the_bound_matches_the_rust_calibration(self):
         self.assertAlmostEqual(ak.upper_bound_95(0, 304) * 1e6, 9806.0, delta=1.0)
