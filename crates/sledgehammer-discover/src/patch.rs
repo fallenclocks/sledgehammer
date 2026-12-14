@@ -28,6 +28,7 @@ use crate::locator_review::check_locators;
 use crate::naming::file_sha256;
 use crate::regen::{regenerate_from, DiffStatus, NewBuild};
 use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
+use crate::roads::{self, IdRoads, RoadCount, RoadInputs, RoadVerdict};
 use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
@@ -146,6 +147,9 @@ pub struct PatchEntry {
     /// How a repair was applied: `auto` or `accepted`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied: Option<String>,
+    /// Roads that reached this ID, when patch day was given roads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roads: Option<RoadCount>,
 }
 
 /// The patch-day report.
@@ -168,6 +172,9 @@ pub struct PatchReport {
     pub needs_attention: usize,
     /// One entry per anchor, sorted by name.
     pub ids: Vec<PatchEntry>,
+    /// IDs per road verdict, when patch day was given roads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road_counts: Option<BTreeMap<RoadVerdict, usize>>,
 }
 
 impl PatchReport {
@@ -235,6 +242,17 @@ impl PatchReport {
                 self.needs_attention
             );
         }
+        if let Some(roads) = &self.road_counts {
+            let n = |v: RoadVerdict| roads.get(&v).copied().unwrap_or(0);
+            let _ = writeln!(
+                md,
+                "Roads: {} with two independent roads, {} single witness, {} held, {} with none.\n",
+                n(RoadVerdict::TwoRoads),
+                n(RoadVerdict::SingleWitness),
+                n(RoadVerdict::Held),
+                n(RoadVerdict::NoRoad)
+            );
+        }
         let _ = writeln!(md, "| Anchor | Status | Old RVA | New RVA | Notes |");
         let _ = writeln!(md, "| :-- | :-- | --: | --: | :-- |");
         let rva = |r: Option<Rva>| r.map_or_else(|| "-".to_owned(), |r| r.to_string());
@@ -299,7 +317,37 @@ pub fn patch(
     old_image: Option<&PeImage<'_>>,
     options: &PatchOptions,
 ) -> Result<(AnchorTable, PatchReport), String> {
-    patch_inner(table, build, new_image, old_image, None, options)
+    patch_inner(table, build, new_image, old_image, None, options, None)
+}
+
+/// [`patch_with_structure_diff`] with roads beside each ID's signatures and repair
+/// (E8): the build matcher's result and calibration, and claims from other tools. Every
+/// ID's roads are counted and reported, the two-road rule of [`crate::roads`] is
+/// applied, and an ID whose roads disagree is held on the new build
+/// ([`sledgehammer_scan::BuildEntry::held`]): it gets no offset, and the resolver
+/// refuses it on that build under every policy. Every other ID is published as usual.
+///
+/// # Errors
+/// As [`patch`], and when the match report or calibration is for another pair of
+/// builds or a claim names an unknown ID.
+pub fn patch_with_roads(
+    table: &AnchorTable,
+    build: &NewBuild,
+    new_image: &PeImage<'_>,
+    old_image: Option<&PeImage<'_>>,
+    diff: Option<&StructDiffReport>,
+    options: &PatchOptions,
+    roads: &RoadInputs,
+) -> Result<(AnchorTable, PatchReport), String> {
+    patch_inner(
+        table,
+        build,
+        new_image,
+        old_image,
+        diff,
+        options,
+        Some(roads),
+    )
 }
 
 /// Runs patch day using optional two-build structural diff correspondence
@@ -317,7 +365,7 @@ pub fn patch_with_structure_diff(
     diff: Option<&StructDiffReport>,
     options: &PatchOptions,
 ) -> Result<(AnchorTable, PatchReport), String> {
-    patch_inner(table, build, new_image, old_image, diff, options)
+    patch_inner(table, build, new_image, old_image, diff, options, None)
 }
 
 fn patch_inner(
@@ -327,6 +375,7 @@ fn patch_inner(
     old_image: Option<&PeImage<'_>>,
     struct_diff: Option<&StructDiffReport>,
     options: &PatchOptions,
+    road_inputs: Option<&RoadInputs>,
 ) -> Result<(AnchorTable, PatchReport), String> {
     for id in options.accept.keys() {
         if !table.anchors.contains_key(id) {
@@ -608,6 +657,7 @@ fn patch_inner(
             attempts: e.attempts.iter().map(|a| scrub_attempt(a)).collect(),
             repair: repairs.get(&e.id).cloned(),
             applied: chosen.get(&e.id).map(|(_, how)| (*how).to_owned()),
+            roads: None,
         };
         if entry.applied.is_some() {
             entry.status = PatchStatus::Repaired;
@@ -645,6 +695,18 @@ fn patch_inner(
         }
         ids.push(entry);
     }
+    let road_counts = match road_inputs {
+        Some(inputs) => Some(apply_roads(
+            inputs,
+            table,
+            &diff,
+            new_image,
+            &chosen,
+            &mut final_table,
+            &mut ids,
+        )?),
+        None => None,
+    };
     let mut counts = BTreeMap::new();
     for e in &ids {
         *counts.entry(e.status).or_insert(0) += 1;
@@ -664,8 +726,92 @@ fn patch_inner(
         counts,
         needs_attention,
         ids,
+        road_counts,
     };
     Ok((final_table, report))
+}
+
+/// Counts every ID's roads and holds the ones the two-road rule does not let through.
+fn apply_roads(
+    inputs: &RoadInputs,
+    table: &AnchorTable,
+    diff: &crate::regen::DiffReport,
+    new_image: &PeImage<'_>,
+    chosen: &BTreeMap<String, (Candidate, &'static str)>,
+    final_table: &mut AnchorTable,
+    ids: &mut [PatchEntry],
+) -> Result<BTreeMap<RoadVerdict, usize>, String> {
+    inputs.check(
+        diff.baseline_sha256.as_deref(),
+        &diff.new_build.exe_sha256,
+        |id| table.anchors.contains_key(id),
+    )?;
+    let by_old = roads::matches_by_old(inputs);
+    let sha = diff.new_build.exe_sha256.clone();
+    let before = final_table.clone();
+    let anchors = final_table.anchors.clone();
+    let entry_build = final_table
+        .builds
+        .get_mut(&sha)
+        .ok_or("internal: the new build has no entry after regeneration")?;
+    let was_held = entry_build.held.clone();
+    let mut verdicts = BTreeMap::new();
+    for entry in ids.iter_mut() {
+        let Some(anchor) = anchors.get(&entry.id) else {
+            continue;
+        };
+        let scanned = diff
+            .entries
+            .iter()
+            .find(|d| d.id == entry.id)
+            .and_then(|d| d.new_rva);
+        // An ID held by an earlier run has no offset yet; what its signatures found is
+        // what would be recorded if the roads now agree.
+        let recorded = entry.new_rva.or_else(|| {
+            (was_held.contains(&entry.id) && !entry.status.needs_attention())
+                .then_some(scanned)
+                .flatten()
+        });
+        let ctx = IdRoads {
+            id: &entry.id,
+            anchor,
+            old_rva: entry.old_rva,
+            recorded,
+            applied: chosen.get(&entry.id).map(|(c, _)| c),
+        };
+        let count = roads::count(&ctx, new_image, inputs, &by_old);
+        *verdicts.entry(count.verdict).or_insert(0) += 1;
+        if count.verdict == RoadVerdict::Held {
+            if recorded.is_some() {
+                entry_build.offsets.remove(&entry.id);
+                entry_build.held.insert(entry.id.clone());
+                entry.new_rva = None;
+                if !entry.status.needs_attention() {
+                    entry.status = PatchStatus::Suspect;
+                }
+                entry
+                    .checks
+                    .push(if count.gate.as_deref() == Some("missed") {
+                        "held: its only road missed the calibration gate on this pair of builds"
+                            .to_owned()
+                    } else {
+                        "held: independent roads disagree on where it is".to_owned()
+                    });
+            }
+        } else {
+            entry_build.held.remove(&entry.id);
+            if let (Some(rva), None) = (recorded, entry.new_rva) {
+                entry_build.offsets.insert(entry.id.clone(), rva);
+                entry.new_rva = Some(rva);
+            }
+        }
+        entry.roads = Some(count);
+    }
+    if *final_table != before && final_table.revision == before.revision {
+        final_table.revision = before.revision.saturating_add(1);
+    }
+    final_table.validate().map_err(|e| e.to_string())?;
+    Ok(verdicts)
 }
 
 fn check_resolved_against_struct_diff(
@@ -1262,6 +1408,229 @@ mod tests {
 
     fn expected(pair: &sledgehammer_scan::testing::PatchPair, id: &str) -> Rva {
         Rva(pair.new_rvas.iter().find(|(n, _)| *n == id).unwrap().1)
+    }
+
+    fn roads_with(claims: Vec<crate::roads::OutsideClaim>) -> RoadInputs {
+        RoadInputs {
+            claims,
+            ..RoadInputs::default()
+        }
+    }
+
+    fn claim(id: &str, evidence: crate::roads::Evidence, rva: Rva) -> crate::roads::OutsideClaim {
+        crate::roads::OutsideClaim {
+            id: id.to_owned(),
+            road: "test_road".to_owned(),
+            evidence,
+            rva,
+        }
+    }
+
+    #[test]
+    fn disagreeing_roads_hold_one_id_and_it_fails_closed_under_every_policy() {
+        use crate::roads::Evidence;
+        use sledgehammer_scan::resolver::{resolve_with_policy, ResolveOptions, ResolvePolicy};
+
+        let pair = patch_pair();
+        let table = baseline(&pair);
+        let old = PeImage::from_file_bytes(&pair.old).unwrap();
+        let new = PeImage::from_file_bytes(&pair.new).unwrap();
+        let opts = PatchOptions {
+            apply: ApplyPolicy::High,
+            ..PatchOptions::default()
+        };
+        let gamma = expected(&pair, "game.gamma");
+        let wrong = Rva(gamma.0 + 0x40);
+        let roads = roads_with(vec![
+            // A road on other evidence puts gamma somewhere else: hold it.
+            claim("game.gamma", Evidence::CallGraph, wrong),
+            // A road on other evidence agrees with alpha's repair: two roads.
+            claim(
+                "game.alpha",
+                Evidence::CallGraph,
+                expected(&pair, "game.alpha"),
+            ),
+        ]);
+        let (updated, report) = patch_with_roads(
+            &table,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &opts,
+            &roads,
+        )
+        .unwrap();
+
+        let g = entry(&report, "game.gamma");
+        assert_eq!(g.status, PatchStatus::Suspect, "{g:#?}");
+        assert_eq!(g.new_rva, None);
+        let gr = g.roads.as_ref().unwrap();
+        assert_eq!(gr.verdict, RoadVerdict::Held);
+        assert!(gr.claims.iter().any(|c| c.rva == wrong));
+        assert!(g.checks.iter().any(|c| c.starts_with("held:")));
+        let a = entry(&report, "game.alpha");
+        assert_eq!(a.status, PatchStatus::Repaired);
+        assert_eq!(a.roads.as_ref().unwrap().verdict, RoadVerdict::TwoRoads);
+        let counts = report.road_counts.as_ref().unwrap();
+        assert_eq!(counts[&RoadVerdict::Held], 1);
+        assert!(report.to_markdown().contains("1 held"));
+
+        let new_sha = sha(&pair.new);
+        let b = &updated.builds[&new_sha];
+        assert!(b.held.contains("game.gamma"));
+        assert!(!b.offsets.contains_key("game.gamma"));
+        updated.validate().unwrap();
+        // The table round-trips with the hold.
+        let text = serde_json::to_string(&updated).unwrap();
+        let back: AnchorTable = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, updated);
+
+        for policy in [
+            ResolvePolicy::Standard,
+            ResolvePolicy::KnownBuildPrologueOnly,
+            ResolvePolicy::StrictKnownBuild,
+        ] {
+            let res = resolve_with_policy(
+                &updated,
+                &new_sha,
+                &new,
+                &ResolveOptions::default(),
+                None,
+                policy,
+            );
+            assert!(
+                res.failed.contains_key("game.gamma") && !res.resolved.contains_key("game.gamma"),
+                "{policy:?}: held ID resolved"
+            );
+            assert_eq!(
+                res.resolved.get("game.alpha").map(|r| r.rva),
+                Some(expected(&pair, "game.alpha")),
+                "{policy:?}: the rest still publish"
+            );
+        }
+
+        // A plain rescan keeps the hold; patch day with agreeing roads releases it.
+        let (rescanned, _) = regenerate(&updated, &build(&pair.new, 200), &new).unwrap();
+        assert!(rescanned.builds[&new_sha].held.contains("game.gamma"));
+        let (released, report2) = patch_with_roads(
+            &updated,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &opts,
+            &roads_with(vec![claim("game.gamma", Evidence::CallGraph, gamma)]),
+        )
+        .unwrap();
+        let g2 = entry(&report2, "game.gamma");
+        assert_eq!(
+            g2.roads.as_ref().unwrap().verdict,
+            RoadVerdict::TwoRoads,
+            "{g2:#?}"
+        );
+        assert_eq!(g2.new_rva, Some(gamma));
+        assert!(released.builds[&new_sha].held.is_empty());
+        assert_eq!(released.builds[&new_sha].offsets["game.gamma"], gamma);
+    }
+
+    #[test]
+    fn roads_from_a_match_report_count_and_must_name_the_right_builds() {
+        use crate::match_builds::{
+            MatchCounts, MatchEntry, MatchReason, MatchReport, MATCH_REPORT_SCHEMA,
+        };
+
+        let pair = patch_pair();
+        let table = baseline(&pair);
+        let old = PeImage::from_file_bytes(&pair.old).unwrap();
+        let new = PeImage::from_file_bytes(&pair.new).unwrap();
+        let old_gamma = Rva(pair
+            .old_rvas
+            .iter()
+            .find(|(n, _)| *n == "game.gamma")
+            .unwrap()
+            .1);
+        let report_for = |old_build: String| MatchReport {
+            schema: MATCH_REPORT_SCHEMA.to_owned(),
+            old_build,
+            new_build: sha(&pair.new),
+            counts: MatchCounts::default(),
+            matches: vec![MatchEntry {
+                old_rva: old_gamma.0,
+                new_rva: Some(expected(&pair, "game.gamma").0),
+                old_id: None,
+                reason: MatchReason::CallGraphWave,
+                score: 10,
+                confidence_margin: 5,
+                leaf: false,
+            }],
+        };
+        let roads = RoadInputs {
+            matches: Some(report_for(sha(&pair.old))),
+            ..RoadInputs::default()
+        };
+        let (_, report) = patch_with_roads(
+            &table,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &PatchOptions::default(),
+            &roads,
+        )
+        .unwrap();
+        let g = entry(&report, "game.gamma");
+        let gr = g.roads.as_ref().unwrap();
+        assert_eq!(gr.verdict, RoadVerdict::TwoRoads, "{gr:#?}");
+        assert!(gr
+            .claims
+            .iter()
+            .any(|c| c.road == "match_builds:call_graph_wave"));
+        // Anything else with only its own signatures is a single, unmeasured witness.
+        let other = report
+            .ids
+            .iter()
+            .find(|e| {
+                e.roads
+                    .as_ref()
+                    .is_some_and(|r| r.verdict == RoadVerdict::SingleWitness)
+            })
+            .expect("some ID has one road");
+        assert_eq!(
+            other.roads.as_ref().unwrap().gate.as_deref(),
+            Some("unmeasured")
+        );
+
+        let wrong = RoadInputs {
+            matches: Some(report_for("a".repeat(64))),
+            ..RoadInputs::default()
+        };
+        let err = patch_with_roads(
+            &table,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &PatchOptions::default(),
+            &wrong,
+        )
+        .unwrap_err();
+        assert!(err.contains("not the baseline"), "{err}");
+        let unknown = roads_with(vec![claim(
+            "game.nope",
+            crate::roads::Evidence::Strings,
+            Rva(1),
+        )]);
+        assert!(patch_with_roads(
+            &table,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &PatchOptions::default(),
+            &unknown,
+        )
+        .is_err());
     }
 
     #[test]

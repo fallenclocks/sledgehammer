@@ -434,8 +434,15 @@ pub struct BuildEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_build_id: Option<u64>,
     /// RVA (or field offset) of each anchor on this build. Anchors missing here fall
-    /// back to signatures.
+    /// back to signatures, unless they are in `held`.
     pub offsets: BTreeMap<String, Rva>,
+    /// Anchors withheld on this build: independent roads to them disagreed on patch day
+    /// and nobody has settled them yet. A held anchor fails to resolve on this build
+    /// under every [`ResolvePolicy`](crate::resolver::ResolvePolicy), without scanning,
+    /// so a signature that is one side of the dispute cannot pick the winner. Empty
+    /// (and omitted from the file) in a table with nothing held.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub held: std::collections::BTreeSet<String>,
 }
 
 /// A framework's anchors and the offsets known for each build.
@@ -482,6 +489,16 @@ impl AnchorTable {
                 if anchor.kind == TargetKind::FieldOffset && value.0 > MAX_FIELD_OFFSET {
                     return bad(format!(
                         "build {hash}: field offset {value} of '{name}' is above {MAX_FIELD_OFFSET:#X}"
+                    ));
+                }
+            }
+            for name in &build.held {
+                if !self.anchors.contains_key(name) {
+                    return bad(format!("build {hash} holds unknown anchor '{name}'"));
+                }
+                if build.offsets.contains_key(name) {
+                    return bad(format!(
+                        "build {hash} both holds '{name}' and records an offset for it"
                     ));
                 }
             }

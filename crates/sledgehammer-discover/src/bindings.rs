@@ -472,6 +472,7 @@ pub fn bind(
                 exe_version: String::new(),
                 steam_build_id: None,
                 offsets,
+                held: std::collections::BTreeSet::new(),
             },
         );
     }

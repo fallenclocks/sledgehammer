@@ -107,3 +107,29 @@ have avoided the same decoy. [Framework acceptance](INVESTIGATIONS.md#evidence-i
 uses the sibling Fable-EXT crates with generated images to check that a
 conflict disables the affected mod and its dependent while an independent
 Lua mod continues to run.
+
+## Two roads per ID on patch day
+
+`patch-diff --match-report <match.json> [--calibration <cal.json>] [--claims <claims.json>]`
+counts the roads that put each ID at its new address: the ID's own signatures (or
+the sources of an applied repair), the build matcher's pass for its baseline
+function, and claims from other tools (a JSON array of `{id, road, evidence, rva}`).
+Every road is filed under the evidence it rests on: `engine_key`, `rtti_slot`,
+`strings`, `code_shape`, `call_graph`, `position`, `structure` or `manual`. Two
+roads count as independent only when they rest on different evidence, so a string
+signature and the matcher's unique-string pass are one witness.
+
+* Every road agrees and they cover two kinds of evidence: `two_roads`.
+* Every road agrees on one kind of evidence: `single_witness`. When every road on
+  it was measured by `match-builds --calibrate` on this pair of builds and missed
+  the gate, the ID is held instead.
+* Any road names another address: `held`.
+
+A held ID is marked `suspect`, gets no offset on the new build, and is listed in
+that build's `held` set in the anchor table. The resolver refuses a held ID on
+that build under every policy, without scanning, so a signature that is one side of
+the dispute cannot pick the winner at runtime. Only that ID is withheld; the rest
+of the table publishes as usual. A plain `regen` keeps a hold; a later patch day
+whose roads agree releases it. The match report and calibration must name the
+table's baseline build and the new build, or patch day refuses them. Nothing here
+merges a table: a maintainer still does.

@@ -57,8 +57,12 @@ Private offline projects (share only the report's counts.json):
   patch-diff --table <anchors.json> --new-exe <new.exe> [--old-exe <old.exe>]
         [--struct-diff <diff.json>] [--apply none|high] [--out-table <updated.json>]
         [--out-report <report.json>] [--json]
+        [--match-report <match.json> [--calibration <cal.json>]] [--claims <claims.json>]
                                         run patch-day regeneration and fail-closed repair
-                                        using optional two-build structural diff
+                                        using optional two-build structural diff; with
+                                        roads (match-builds, its calibration, or other
+                                        tools' claims) count the roads to every ID and
+                                        hold an ID whose roads disagree
   compile-runtime --table <anchors.json> --exe <game.exe> --out <runtime.json>
         [--prologue-len N] [--json]
                                         compile a stripped O(1) runtime lookup table
@@ -2850,6 +2854,9 @@ fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
                 | "--apply"
                 | "--out-table"
                 | "--out-report"
+                | "--match-report"
+                | "--calibration"
+                | "--claims"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
@@ -2909,14 +2916,50 @@ fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
         apply,
         ..PatchOptions::default()
     };
-    let (updated_table, report) = patch_with_structure_diff(
-        &table,
-        &new_build,
-        &new_img,
-        old_img.as_ref(),
-        struct_diff.as_ref(),
-        &options,
-    )?;
+    if flags.contains_key("--calibration") && !flags.contains_key("--match-report") {
+        return Err("--calibration needs --match-report <match.json>".into());
+    }
+    let roads = if ["--match-report", "--claims"]
+        .iter()
+        .any(|f| flags.contains_key(f))
+    {
+        Some(sledgehammer_discover::roads::RoadInputs {
+            matches: flags
+                .get("--match-report")
+                .map(|p| read_json_input(p, "match report"))
+                .transpose()?,
+            calibration: flags
+                .get("--calibration")
+                .map(|p| read_json_input(p, "calibration"))
+                .transpose()?,
+            claims: flags
+                .get("--claims")
+                .map(|p| read_json_input(p, "claims"))
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    let (updated_table, report) = match &roads {
+        Some(roads) => sledgehammer_discover::patch::patch_with_roads(
+            &table,
+            &new_build,
+            &new_img,
+            old_img.as_ref(),
+            struct_diff.as_ref(),
+            &options,
+            roads,
+        )?,
+        None => patch_with_structure_diff(
+            &table,
+            &new_build,
+            &new_img,
+            old_img.as_ref(),
+            struct_diff.as_ref(),
+            &options,
+        )?,
+    };
 
     if let Some(out_table) = flags.get("--out-table") {
         write_pretty_json_file(out_table, &updated_table)?;
@@ -2941,6 +2984,13 @@ fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
             report.needs_attention,
             packets.len()
         );
+        if let Some(roads) = &report.road_counts {
+            let parts: Vec<String> = roads
+                .iter()
+                .map(|(verdict, n)| format!("{n} {verdict:?}"))
+                .collect();
+            println!("  roads: {}", parts.join(", "));
+        }
         if let Some(out_table) = flags.get("--out-table") {
             println!("  out-table: {out_table}");
         }
@@ -2950,6 +3000,11 @@ fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn read_json_input<T: serde::de::DeserializeOwned>(path: &str, what: &str) -> Result<T, String> {
+    let bytes = read_private_input_with_limit(Path::new(path), 256 * 1024 * 1024)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{path}: invalid {what} JSON: {e}"))
 }
 
 fn write_pretty_json_atomic<T: Serialize>(out_file: &str, value: &T) -> Result<(), String> {

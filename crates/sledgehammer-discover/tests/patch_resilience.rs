@@ -2109,6 +2109,7 @@ fn find_field_site_skips_rsp_and_triage_packets_sorts_before_truncating() {
             attempts: Vec::new(),
             repair: None,
             applied: None,
+            roads: None,
         })
         .collect();
     let synthetic_report = PatchReport {
@@ -2120,6 +2121,7 @@ fn find_field_site_skips_rsp_and_triage_packets_sorts_before_truncating() {
         counts: std::collections::BTreeMap::from([(PatchStatus::NeedsReview, total)]),
         needs_attention: total,
         ids,
+        road_counts: None,
     };
     let packets = triage_packets(&synthetic_report);
     assert_eq!(packets.len(), MAX_TRIAGE_PACKETS);
