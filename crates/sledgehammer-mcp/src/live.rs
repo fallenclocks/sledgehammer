@@ -833,6 +833,48 @@ mod promote_tests {
     }
 
     #[test]
+    fn an_engine_pack_hazard_refuses_the_live_tools() {
+        let (exe, _, _) = fixture_exe_with_pdata();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("engine.marker"), b"").unwrap();
+        let pack = |titles: &str| {
+            sledgehammer_discover::engine_pack::Pack::parse(
+                format!(
+                    r#"{{"schema":"sledgehammer.engine-pack/1","id":"marker","version":1,
+                    "maintained_in":"x","recognise":[{{"signal":"install_file","suffix":"engine.marker","weight":1}}],
+                    "min_recognition":1,"sources":[],"hashes":[],"recipes":[],"hazards":[],
+                    "titles":[{titles}],"oracles":[]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        // The pack recognises the game but does not list it: probes are refused.
+        let mut session = Session::open(&exe, None).unwrap();
+        let _game = fake_game(&mut session);
+        session
+            .apply_pack_hazards(&[pack("")], "game.exe", None, Some(dir.path()))
+            .unwrap();
+        let r = call(&mut session, "live_status", json!({}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            r.to_string()
+                .contains("engine pack marker forbids discovery probes"),
+            "{r}"
+        );
+        // Listed, with no hazard: the live tools work.
+        let mut session = Session::open(&exe, None).unwrap();
+        let _game = fake_game(&mut session);
+        let listed = r#"{"id":"game","exe":"game.exe","role":"rehearsal","note":""}"#;
+        session
+            .apply_pack_hazards(&[pack(listed)], "game.exe", None, Some(dir.path()))
+            .unwrap();
+        assert!(session.probes_refused().is_none());
+        let r = call(&mut session, "live_status", json!({}));
+        assert!(!r.to_string().contains("forbids discovery probes"), "{r}");
+    }
+
+    #[test]
     fn promotion_without_a_recorded_hit_is_an_error_and_writes_nothing() {
         let (exe, _, insn_rva) = fixture_exe_with_pdata();
         let (rel, path) = out_file("none");

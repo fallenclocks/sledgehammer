@@ -94,8 +94,10 @@ Record gameplay for the discovery tools
 ---------------------------------------
 Separate from the self-test: you play, Sledgehammer watches which game functions run.
 Double-click the Record file for the game:
-  Record-Cyberpunk.cmd   Record-RDR2.cmd   Record-FH6.cmd
-The same safety checks run first (the FH6 firewall rule included). The game starts;
+  Record-Cyberpunk.cmd   Record-RDR2.cmd
+There is no recording in Forza Horizon 6: its profile refuses the record scenario, and
+so does any game whose engine pack has the hazard refuse_discovery_probes (see "Engine
+packs" below). The same safety checks run first. The game starts;
 once the window says "recording", play normally and do the things you want the tools
 to learn about (walk, jump, ride, drive, open menus), ideally a few times each with
 some quiet time in between. Press Pause to drop a marker before something
@@ -177,6 +179,18 @@ Red Dead Redemption 2
   mods. Move them out of the game folder for the run.
 
 
+Engine packs
+------------
+A profile can name its engine pack (EnginePack = 'redengine4.json') and its title in
+that pack (PackTitle). The pack is looked up next to the profile, then in the packs
+folder of this bundle. Its hazards bind before anything is installed: warn prints the
+reason, require_firewall_block needs the firewall rule as for FH6,
+refuse_discovery_probes refuses the record scenario (and the core refuses to start a
+recorder, live link or harvest), and refuse_all refuses the run. A title the pack does
+not list gets refuse_discovery_probes. A pack that is named but missing, or that the
+script cannot read, stops the run.
+
+
 Forza Horizon 6 (offline only)
 ------------------------------
 FH6 has its own anti-cheat, which Sledgehammer's safety gate does not recognise yet,
@@ -197,7 +211,8 @@ One time, before the first run:
 5. Switch Steam to offline mode, start FH6 once without mods and check it says it is
    offline.
 
-Only run the self-test; don't play for progression. Before going online again (for
+Only the self-test scenarios run in FH6; recording is refused. Don't play for
+progression. Before going online again (for
 example to take a game update): check that version.dll and the Sledgehammer folder are
 gone from the game folder (the self-test removes them after every launch), run Steam's
 Verify integrity of game files, remove or disable the firewall rule, then reconnect.

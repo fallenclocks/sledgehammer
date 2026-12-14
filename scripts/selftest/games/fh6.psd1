@@ -23,6 +23,12 @@
     # to skip this, and the self-test always removes the proxy at the end, so it never
     # stays in the folder for a later online launch.
     RequireFirewallBlock = $true
+    # No discovery probe runs in a Horizon game, read-only ones included: no recorder,
+    # live link or harvest. The ForzaTech engine pack (maintained in fable-ext) carries
+    # the same rule as the hazard horizon-discovery-off.
+    RefuseScenarios = @{
+        record = 'the publisher polices Horizon games closely, so no discovery probe runs in FH6 (offline gate tests only)'
+    }
     # TODO(first run): other FH6 programs that go online (a launcher or an anti-cheat
     # process), once their names are known.
     FirewallBlockAlso    = @()

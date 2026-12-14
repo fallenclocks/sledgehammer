@@ -12,6 +12,10 @@
     LaunchVia     = 'steam'
     Args          = @('--launcher-skip', '-skipStartScreen')
 
+    # REDengine 4 pack (packs/redengine4.json): its hazards bind before every run.
+    EnginePack    = 'redengine4.json'
+    PackTitle     = 'cyberpunk2077'
+
     # Files other Cyberpunk mod tools drop into the game folder. Any of them can hook
     # DX12 or the loader and would spoil the results.
     OtherModFiles = @(

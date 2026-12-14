@@ -177,6 +177,9 @@ if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'local\selftest' }
 $prof = Import-GameProfile (Join-Path $PSScriptRoot 'games') $Game
 Write-Step "Sledgehammer self-test: $($prof.Name)"
 foreach ($t in @($prof.Todo)) { Write-Warn2 "profile TODO: $t" }
+$packDirs = @((Join-Path $PSScriptRoot 'packs'), (Join-Path $PSScriptRoot '..\..\packs'))
+foreach ($w in @(Use-PackHazards $prof $packDirs)) { Write-Warn2 "engine pack hazard $w" }
+if ($prof.PackFile) { Write-Ok "engine pack: $($prof.PackFile) (title $($prof.PackTitle))" }
 
 if ($PlayScript) {
     if (-not ($Scenario -contains 'record')) { Stop-WithMessage '-PlayScript goes with -Scenario record.' }
