@@ -337,3 +337,40 @@ fn a_saved_result_from_an_older_call_does_not_chain() {
         .filter(|c| c.callee == fx.registrar || c.callee == fx.helper)
         .all(|c| !c.chained));
 }
+
+#[test]
+fn the_registries_command_reports_the_same_pairs() {
+    let fx = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("fixture.exe");
+    let out = dir.path().join("registries.json");
+    std::fs::write(&exe, &fx.file).unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .args(["registries", "--min-callers", "4", "--exe"])
+        .arg(&exe)
+        .arg("--out")
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(report["schema"], "sledgehammer.registries/1");
+    assert_eq!(report["initializer_tables"], 1);
+    let mut named: Vec<(String, u32)> = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["grade"] == "registry_name")
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_owned(),
+                u32::try_from(f["target"].as_u64().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    named.sort();
+    let mut want = fx.named.clone();
+    want.sort();
+    assert_eq!(named, want);
+    assert!(!report["builder_chains"].as_array().unwrap().is_empty());
+}

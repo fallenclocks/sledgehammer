@@ -134,7 +134,20 @@ jobs:
           '```' >> $env:GITHUB_STEP_SUMMARY
           $table >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
+          # N12: registries from static registration code, without engine knowledge.
+          # Godot binds its methods at run time through templates, so this measures
+          # what the generic sources reach; every pair must still be right.
+          $registries = Join-Path $env:RUNNER_TEMP 'registries-4.5.json'
+          & $tool registries --exe "$new/godot.exe" --out $registries --all-functions
+          if ($LASTEXITCODE -ne 0) { throw "registries failed" }
+          python scripts/benchmark/score_registry.py $registries "$new/godot.map" | Tee-Object -Variable regTable
+          $regExit = $LASTEXITCODE
+          "`n## Godot 4.5, registries against the map file`n" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          $regTable >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
           if ($scoreExit -ne 0) { throw "exact_* matches were wrong on Godot" }
+          if ($regExit -ne 0) { throw "a registry pair was wrong on Godot" }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -143,4 +156,5 @@ jobs:
             ${{ runner.temp }}/match-report.json
             ${{ runner.temp }}/match-score.json
             ${{ runner.temp }}/reflection-*.json
+            ${{ runner.temp }}/registries-*.json
           retention-days: 30
