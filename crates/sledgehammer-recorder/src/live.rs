@@ -19,6 +19,7 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
@@ -29,7 +30,12 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadStackLimits,
+};
+
+use sledgehammer_discover::live_registry::{read_registries, ModuleMap, RegistryOptions};
+use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
 
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::protocol::Request;
@@ -104,15 +110,74 @@ impl Memory for ProcessMemory {
     }
 }
 
-/// Copies `buf.len()` bytes from `addr` of this process; `false` if any of it faults.
+/// Copies `buf.len()` bytes from `addr` of this process; `false` if any of it cannot
+/// be read.
+///
+/// Uses `ReadProcessMemory` on this process: the kernel fails the call on an unmapped,
+/// guard or no-access page instead of faulting. A copy inside the SEH guard is not
+/// enough, because the guard attributes a fault and lets it propagate: a region another
+/// thread frees between listing and reading (the game's allocator does this all the
+/// time) would end the process.
 pub(crate) fn guarded_read(addr: u64, buf: &mut [u8]) -> bool {
-    let (dst, len) = (buf.as_mut_ptr(), buf.len());
-    sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_read", -1, || {
-        // SAFETY: Faults are caught by the guard; `dst` is our own buffer of `len`. The
-        // ranges may overlap (a scan reaches its own buffer): `copy` allows that.
-        unsafe { std::ptr::copy(addr as *const u8, dst, len) };
-        0
-    }) == 0
+    let mut read = 0usize;
+    // SAFETY: `buf` is valid for `buf.len()` writable bytes; the kernel checks the source
+    // range and fails the call rather than faulting.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const std::ffi::c_void,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut read,
+        )
+    };
+    ok != 0 && read == buf.len()
+}
+
+/// [`GuardedMemory`] over this process, for the registry reader.
+struct GuardedProcess;
+
+impl GuardedMemory for GuardedProcess {
+    fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError> {
+        if guarded_read(va as u64, out) {
+            Ok(())
+        } else {
+            Err(MemoryReadError::Unreadable { va, len: out.len() })
+        }
+    }
+}
+
+/// Reads the registries of the main module from its descriptor objects.
+fn registries(mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<Value, String> {
+    let map = {
+        let (base, copy, _) = crate::harvest::copy_main_module()?;
+        let image = sledgehammer_scan::PeImage::from_mapped(&copy, base)
+            .map_err(|e| format!("main module: {e}"))?;
+        ModuleMap::from_image(base, &image, true)
+        // The copy is dropped here, before the scan, so it is not read as heap.
+    };
+    let exclude = mem.exclude();
+    let regions: Vec<(u64, usize)> = mem
+        .regions()
+        .into_iter()
+        .filter(|(base, len)| {
+            let end = base + *len as u64;
+            !exclude.iter().any(|(lo, hi)| *base < *hi && *lo < end)
+        })
+        .collect();
+    let options = RegistryOptions {
+        min_objects: min_objects.max(2),
+        ..RegistryOptions::default()
+    };
+    let mut scan = read_registries(&GuardedProcess, &regions, &map, &options);
+    let mut totals = Vec::with_capacity(scan.groups.len());
+    for group in &mut scan.groups {
+        totals.push(group.entries.len());
+        group.entries.truncate(limit);
+    }
+    let mut value = serde_json::to_value(&scan).map_err(|e| e.to_string())?;
+    value["entries_per_group"] = json!(totals);
+    Ok(value)
 }
 
 fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
@@ -251,6 +316,11 @@ impl State {
                     json!({ "state": state, "hits": hits.into_iter().take(MAX_LIST).collect::<Vec<_>>() }),
                 )
             }
+            Request::Registries { min_objects, limit } => registries(
+                &mem,
+                min_objects.unwrap_or(4),
+                limit.unwrap_or(MAX_LIST).min(MAX_LIST),
+            ),
             Request::Unwatch => {
                 if let Some(w) = self.watcher.as_mut() {
                     w.disarm();

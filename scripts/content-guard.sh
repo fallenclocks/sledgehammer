@@ -39,7 +39,7 @@ done < <(git ls-files -z)
 # Artifacts of a real executable are plain JSON, which no extension rule sees. A JSON
 # file whose schema is one of the per-build kinds may only live in a fixtures folder,
 # where generated test inputs go.
-per_build='"schema"[[:space:]]*:[[:space:]]*"sledgehammer\.(address-db|runtime-table|match-builds|watchpoint-observation|structure|struct-diff|object-graph|mcp-object-graph|mcp-struct-diff|reflection-scan|rtti-targets|observations|trace|patch-report)/'
+per_build='"schema"[[:space:]]*:[[:space:]]*"sledgehammer\.(address-db|runtime-table|pack-run|pack-verify|match-builds|watchpoint-observation|structure|struct-diff|object-graph|mcp-object-graph|mcp-struct-diff|reflection-scan|rtti-targets|observations|trace|patch-report)/'
 while IFS= read -r -d '' f; do
   [[ -f "$f" ]] || continue
   is_allowed "$f" && continue

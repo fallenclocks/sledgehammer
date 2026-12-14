@@ -108,3 +108,39 @@ fn scan_watch_and_name() {
         true
     );
 }
+
+#[test]
+fn live_registries_passes_the_limits_and_returns_the_groups() {
+    let fx = call_graph_game();
+    let sha: String = Sha256::digest(&fx.file)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let log = Arc::clone(&sent);
+    s.set_live_link(Box::new(move |req: &Value| {
+        log.lock().unwrap().push(req.clone());
+        Ok(match req["cmd"].as_str().unwrap() {
+            "status" => json!({ "ok": true, "exe_sha256": sha }),
+            "registries" => json!({ "ok": true, "objects": 6, "vtables": 1, "truncated": false,
+                "groups": [{ "vtable": 20480, "class": null, "objects": 6, "name_field": 8,
+                    "value_field": 24, "value_kind": "function", "grade": "registry_name",
+                    "entries": [{ "name": "heal", "value": 4352, "object": 1 }] }],
+                "rejected": [] }),
+            _ => json!({ "ok": false, "error": "no" }),
+        })
+    }));
+    let r = ok(
+        &mut s,
+        "live_registries",
+        json!({ "min_objects": 6, "limit": 50 }),
+    );
+    assert_eq!(r["groups"][0]["entries"][0]["name"], "heal");
+    assert!(r["next"].as_str().unwrap().contains("registry_name"));
+    let req = sent.lock().unwrap()[1].clone();
+    assert_eq!(
+        req,
+        json!({ "cmd": "registries", "min_objects": 6, "limit": 50 })
+    );
+}

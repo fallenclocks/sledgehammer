@@ -171,7 +171,8 @@ impl DiffReport {
 /// against the most recent known build, and returns the updated table and report.
 ///
 /// The new build's entry lists only anchors that resolved, so broken anchors fall back
-/// to a runtime scan (and fail narrowly) until someone fixes their signatures.
+/// to a runtime scan (and fail narrowly) until someone fixes their signatures. Anchors
+/// the build already holds ([`BuildEntry::held`]) stay held and get no offset.
 /// [`AnchorTable::revision`] is bumped whenever the table changes.
 pub fn regenerate(
     table: &AnchorTable,
@@ -235,6 +236,14 @@ pub(crate) fn regenerate_from(
         }
     }
 
+    // IDs held on this build stay held: a rescan is one road, and it may be the one
+    // in dispute. Only patch day with its roads, or a person, releases a hold.
+    let held = table
+        .builds
+        .get(&sha)
+        .map(|b| b.held.clone())
+        .unwrap_or_default();
+    offsets.retain(|id, _| !held.contains(id));
     let mut updated = table.clone();
     updated.builds.insert(
         sha.clone(),
@@ -242,6 +251,7 @@ pub(crate) fn regenerate_from(
             exe_version: build.exe_version.clone(),
             steam_build_id: build.steam_build_id,
             offsets,
+            held,
         },
     );
     if updated != *table {

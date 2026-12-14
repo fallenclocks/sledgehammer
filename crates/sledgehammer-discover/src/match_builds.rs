@@ -893,6 +893,149 @@ fn score_wave_candidate(
     (score, admissible)
 }
 
+fn run_passes<'a>(
+    old_fns: Vec<&'a FunctionRecord>,
+    new_fns: Vec<&'a FunctionRecord>,
+    old_cg: Option<&CallGraph>,
+    new_cg: &CallGraph,
+) -> MatchState<'a> {
+    let mut state = MatchState::new(old_fns, new_fns);
+    for reason in EXACT_PASSES {
+        state.run_exact_pass(reason);
+    }
+    if let Some(old_cg) = old_cg {
+        state.pass_callgraph_wave(old_cg, new_cg);
+    }
+    state
+}
+
+/// The exact passes in the order the matcher runs them.
+pub(crate) const EXACT_PASSES: [MatchReason; 4] = [
+    MatchReason::ExactRttiSlot,
+    MatchReason::ExactRegistry,
+    MatchReason::ExactUniqueStrings,
+    MatchReason::ExactFingerprint,
+];
+
+impl MatchState<'_> {
+    fn run_exact_pass(&mut self, reason: MatchReason) {
+        match reason {
+            MatchReason::ExactRttiSlot => self.match_unique_hashes(
+                |f| &f.fingerprint.rtti_slot_hashes,
+                MatchReason::ExactRttiSlot,
+                100,
+            ),
+            MatchReason::ExactRegistry => self.match_unique_hashes(
+                |f| &f.fingerprint.registry_hashes,
+                MatchReason::ExactRegistry,
+                95,
+            ),
+            MatchReason::ExactUniqueStrings => self.pass_unique_strings(),
+            MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
+            MatchReason::CallGraphWave | MatchReason::Unmatched | MatchReason::Ambiguous => {}
+        }
+    }
+
+    fn hits(&self) -> Vec<Option<(usize, MatchReason)>> {
+        self.old_match
+            .iter()
+            .map(|h| h.map(|h| (h.new_idx, h.reason)))
+            .collect()
+    }
+}
+
+/// What the whole matcher says for each old function (index into `old_fns`): the
+/// partner's index into `new_fns` and the pass that found it.
+pub(crate) fn full_run(
+    old_fns: &[&FunctionRecord],
+    new_fns: &[&FunctionRecord],
+    old_cg: &CallGraph,
+    new_cg: &CallGraph,
+) -> Vec<Option<(usize, MatchReason)>> {
+    run_passes(old_fns.to_vec(), new_fns.to_vec(), Some(old_cg), new_cg).hits()
+}
+
+/// What one exact pass says when it runs alone over every function.
+pub(crate) fn exact_pass_alone(
+    reason: MatchReason,
+    old_fns: &[&FunctionRecord],
+    new_fns: &[&FunctionRecord],
+) -> Vec<Option<usize>> {
+    let mut state = MatchState::new(old_fns.to_vec(), new_fns.to_vec());
+    state.run_exact_pass(reason);
+    state
+        .old_match
+        .iter()
+        .map(|h| h.map(|h| h.new_idx))
+        .collect()
+}
+
+/// What the call-graph pass says when only `seeds` are known: the answers it commits
+/// itself, by old index. Seeds are not repeated in the result.
+pub(crate) fn wave_from_seeds(
+    old_fns: &[&FunctionRecord],
+    new_fns: &[&FunctionRecord],
+    old_cg: &CallGraph,
+    new_cg: &CallGraph,
+    seeds: &[(usize, usize)],
+) -> Vec<Option<usize>> {
+    let mut state = MatchState::new(old_fns.to_vec(), new_fns.to_vec());
+    for &(u, v) in seeds {
+        state.commit(u, v, MatchReason::ExactRttiSlot, 100, 100);
+    }
+    state.pass_callgraph_wave(old_cg, new_cg);
+    state
+        .old_match
+        .iter()
+        .map(|h| {
+            h.filter(|h| h.reason == MatchReason::CallGraphWave)
+                .map(|h| h.new_idx)
+        })
+        .collect()
+}
+
+/// Both builds harvested once, functions sorted by RVA, as the matcher sees them.
+pub(crate) struct HarvestedPair {
+    pub(crate) old: crate::address_db::HarvestedImage,
+    pub(crate) new: crate::address_db::HarvestedImage,
+}
+
+impl HarvestedPair {
+    pub(crate) fn new(
+        old_image: &PeImage<'_>,
+        old_sha256: &str,
+        new_image: &PeImage<'_>,
+        new_sha256: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            old: harvest_image_for_db(old_image, old_sha256)?,
+            new: harvest_image_for_db(new_image, new_sha256)?,
+        })
+    }
+
+    pub(crate) fn sorted(&self) -> (Vec<&FunctionRecord>, Vec<&FunctionRecord>) {
+        let mut old_fns: Vec<&FunctionRecord> = self.old.db.functions.iter().collect();
+        old_fns.sort_unstable_by_key(|f| f.rva);
+        let mut new_fns: Vec<&FunctionRecord> = self.new.db.functions.iter().collect();
+        new_fns.sort_unstable_by_key(|f| f.rva);
+        (old_fns, new_fns)
+    }
+
+    pub(crate) fn report(&self) -> MatchReport {
+        let (old_fns, new_fns) = self.sorted();
+        run_matcher(
+            old_fns,
+            new_fns,
+            Some(&self.old.call_graph),
+            &self.new.call_graph,
+            self.old.db.build.clone(),
+            self.new.db.build.clone(),
+            false,
+        )
+        .0
+    }
+}
+
 fn run_matcher<'a>(
     old_fns: Vec<&'a FunctionRecord>,
     new_fns: Vec<&'a FunctionRecord>,
@@ -902,23 +1045,11 @@ fn run_matcher<'a>(
     new_build: String,
     include_old_id: bool,
 ) -> (MatchReport, Vec<Option<usize>>, Vec<Option<usize>>) {
-    let mut state = MatchState::new(old_fns, new_fns);
-    state.match_unique_hashes(
-        |f| &f.fingerprint.rtti_slot_hashes,
-        MatchReason::ExactRttiSlot,
-        100,
-    );
-    state.match_unique_hashes(
-        |f| &f.fingerprint.registry_hashes,
-        MatchReason::ExactRegistry,
-        95,
-    );
-    state.pass_unique_strings();
-    state.pass_exact_fingerprint();
-    if let Some(old_cg) = old_cg {
-        state.pass_callgraph_wave(old_cg, new_cg);
-    }
-    state.finalize_report(old_build, new_build, include_old_id)
+    run_passes(old_fns, new_fns, old_cg, new_cg).finalize_report(
+        old_build,
+        new_build,
+        include_old_id,
+    )
 }
 
 /// Runs the whole-binary multi-pass matcher between `old_image` and `new_image` in
@@ -932,24 +1063,7 @@ pub fn match_builds(
     new_image: &PeImage<'_>,
     new_sha256: &str,
 ) -> Result<MatchReport, String> {
-    let old_harvest = harvest_image_for_db(old_image, old_sha256)?;
-    let new_harvest = harvest_image_for_db(new_image, new_sha256)?;
-
-    let mut old_fns: Vec<&FunctionRecord> = old_harvest.db.functions.iter().collect();
-    old_fns.sort_unstable_by_key(|f| f.rva);
-    let mut new_fns: Vec<&FunctionRecord> = new_harvest.db.functions.iter().collect();
-    new_fns.sort_unstable_by_key(|f| f.rva);
-
-    let (report, _, _) = run_matcher(
-        old_fns,
-        new_fns,
-        Some(&old_harvest.call_graph),
-        &new_harvest.call_graph,
-        old_harvest.db.build,
-        new_harvest.db.build,
-        false,
-    );
-    Ok(report)
+    Ok(HarvestedPair::new(old_image, old_sha256, new_image, new_sha256)?.report())
 }
 
 fn migrate_impl(

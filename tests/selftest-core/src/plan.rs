@@ -167,6 +167,11 @@ pub struct Plan {
     /// discovery tools (empty: no operating-system labels).
     #[serde(default)]
     pub record_save_dirs: Vec<String>,
+    /// An engine-pack hazard refuses discovery probes in this game: no recorder, live
+    /// link or harvest may start. A plan that asks for the record scenario as well is
+    /// invalid, so the core falls back to the default plan, which probes nothing.
+    #[serde(default)]
+    pub refuse_discovery_probes: bool,
 }
 
 impl Default for Plan {
@@ -192,6 +197,7 @@ impl Default for Plan {
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
+            refuse_discovery_probes: false,
         }
     }
 }
@@ -299,6 +305,11 @@ impl Plan {
                 ));
             }
         }
+        if self.refuse_discovery_probes && self.scenario == Scenario::Record {
+            return Err(PlanError::Invalid(
+                "an engine-pack hazard refuses discovery probes in this game, so it has no record scenario",
+            ));
+        }
         if let Some(p) = &self.play_script {
             if self.scenario != Scenario::Record {
                 return Err(PlanError::Invalid(
@@ -402,10 +413,18 @@ mod tests {
             r#"{"scenario":"record","record_harvest_every_seconds":5}"#,
             r#"{"scenario":"record","record_structure":true,"record_structure_max_functions":0}"#,
             r#"{"scenario":"record","record_audio":true,"record_audio_sample_rate":0}"#,
+            r#"{"scenario":"record","refuse_discovery_probes":true}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_hazard_leaves_the_gate_scenarios_alone() {
+        let plan = Plan::parse(r#"{"scenario":"full","refuse_discovery_probes":true}"#).unwrap();
+        assert!(plan.refuse_discovery_probes);
+        assert!(!Plan::default().refuse_discovery_probes);
     }
 
     #[test]

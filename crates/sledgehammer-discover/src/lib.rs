@@ -44,6 +44,8 @@
 //!   extraction.
 //! * [`ghidra`] runs bounded Ghidra headless P-Code extraction (`-noanalysis` by
 //!   default, zero C output) and caches validated results per project build.
+//! * [`live_registry`] reads registries as the game built them: descriptor objects in
+//!   the running process, grouped by vtable, read as name and function or offset.
 //! * [`shrt_writer`] writes the binary runtime table (`.shrt`) that
 //!   `sledgehammer-scan` reads, packs a JSON runtime table into it and dumps one back
 //!   to JSON for review.
@@ -70,6 +72,7 @@ pub mod address_db;
 pub mod audit;
 pub mod auto_bind;
 pub mod bindings;
+pub mod calibration;
 pub mod callgraph;
 pub mod catalog;
 pub mod cfg;
@@ -91,6 +94,7 @@ pub mod inventory;
 pub mod leaf;
 pub mod lifecycle;
 pub mod live;
+pub mod live_registry;
 mod locator_review;
 pub mod locator_synth;
 pub mod match_builds;
@@ -109,6 +113,7 @@ pub mod reflection_live;
 pub mod reflection_scan;
 pub mod regen;
 pub mod repair;
+pub mod roads;
 pub mod shrt_writer;
 pub mod struct_diff;
 pub mod structure;

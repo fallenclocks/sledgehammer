@@ -1,0 +1,438 @@
+//! `pack verify`: decide, with no person, whether a recipe is knowledge.
+//!
+//! | Check | What it asks |
+//! | --- | --- |
+//! | Invariants | The recipe's own checks hold on this build |
+//! | Controls | On at least three unrelated programs it produces nothing |
+//! | Repeat | A second read of the same build gives the same rows |
+//! | Backtest | On every older build given, it produces output |
+//! | Agreement | Where `match-builds` carried a function from an older build, the recipe names the same address. Rows that disagree are held back; the rest stands. |
+//!
+//! A recipe that passes the first three on one build is `single_build`. With older
+//! builds that pass too it is `backtested(n)`, `n` counting every build that passed.
+//! A failure is `rejected` with the reason.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+use sledgehammer_scan::PeImage;
+
+use super::apply::{needs, run_recipe, Needs};
+use super::pack::{Pack, Recipe};
+use super::recipe::{Cell, Rows};
+use crate::catalog::Catalog;
+use crate::match_builds::MatchReport;
+
+/// Schema identifier of a `pack verify` report.
+pub const PACK_VERIFY_SCHEMA: &str = "sledgehammer.pack-verify/1";
+
+/// Fewest unrelated programs a recipe must be tried on.
+pub const MIN_CONTROLS: usize = 3;
+
+/// One build as `pack verify` sees it.
+pub struct Build<'b, 'a> {
+    /// SHA-256 of the file.
+    pub sha256: String,
+    /// The image.
+    pub image: &'b PeImage<'a>,
+    /// Its catalog.
+    pub catalog: &'b Catalog,
+}
+
+/// What `pack verify` concluded about one recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Verdict {
+    /// Passed invariants, controls and repeat on one build.
+    SingleBuild,
+    /// Also produced output on older builds.
+    Backtested {
+        /// Builds it passed on, this one included.
+        builds: u32,
+    },
+    /// Failed a check. The recipe stays out of the main pack.
+    Rejected {
+        /// Which check, and why.
+        reason: String,
+    },
+    /// Not run from files: it reads the loaded image.
+    NotRun {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// How the recipe did against the match-builds road.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agreement {
+    /// Function cells both roads name.
+    pub compared: usize,
+    /// Of which agree.
+    pub agreed: usize,
+    /// Rows held back because the two roads disagree, by row index in this build.
+    pub held_rows: Vec<usize>,
+}
+
+/// The checks of one recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeVerify {
+    /// Recipe ID.
+    pub recipe: String,
+    /// The conclusion.
+    pub verdict: Verdict,
+    /// Rows on this build, when it ran.
+    pub rows: usize,
+    /// Controls tried.
+    pub controls_run: usize,
+    /// Controls that produced output (should be zero).
+    pub controls_with_output: usize,
+    /// Older builds tried.
+    pub older_run: usize,
+    /// Older builds where it produced output.
+    pub older_passed: usize,
+    /// Against `match-builds`, when a report for an older build was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreement: Option<Agreement>,
+}
+
+/// A `pack verify` report, keyed by pack version, recipe and build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackVerify {
+    /// Always [`PACK_VERIFY_SCHEMA`].
+    pub schema: String,
+    /// Pack ID.
+    pub pack: String,
+    /// Pack version.
+    pub version: u32,
+    /// SHA-256 of the build verified.
+    pub build: String,
+    /// SHA-256 of each older build.
+    pub older: Vec<String>,
+    /// SHA-256 of each control program.
+    pub controls: Vec<String>,
+    /// One entry per recipe.
+    pub recipes: Vec<RecipeVerify>,
+}
+
+/// The first column that is not an address: the key rows are paired by across
+/// builds. `None` when every column is an address.
+fn key_column(rows: &Rows) -> Option<usize> {
+    (0..rows.columns.len()).find(|i| {
+        rows.rows
+            .first()
+            .is_some_and(|r| !matches!(r[*i], Cell::Rva(_)))
+    })
+}
+
+/// Compares the recipe's rows on an older build, carried by `report`, with its rows
+/// on this build.
+fn agree(old: &Rows, new: &Rows, report: &MatchReport) -> Agreement {
+    let mut out = Agreement::default();
+    let Some(k) = key_column(new) else {
+        return out;
+    };
+    if old.columns != new.columns {
+        return out;
+    }
+    let carried: HashMap<u32, u32> = report
+        .matches
+        .iter()
+        .filter_map(|m| m.new_rva.map(|n| (m.old_rva, n)))
+        .collect();
+    let old_by_key: BTreeMap<&Cell, &Vec<Cell>> = old.rows.iter().map(|r| (&r[k], r)).collect();
+    let mut held = BTreeSet::new();
+    for (i, row) in new.rows.iter().enumerate() {
+        let Some(old_row) = old_by_key.get(&row[k]) else {
+            continue;
+        };
+        for (c, cell) in row.iter().enumerate() {
+            let (Cell::Rva(now), Cell::Rva(before)) = (cell, &old_row[c]) else {
+                continue;
+            };
+            let Some(carried) = carried.get(before) else {
+                continue;
+            };
+            out.compared += 1;
+            if carried == now {
+                out.agreed += 1;
+            } else {
+                held.insert(i);
+            }
+        }
+    }
+    out.held_rows = held.into_iter().collect();
+    out
+}
+
+/// Verifies one recipe.
+///
+/// `carried` pairs an index into `older` with the `match-builds` report from that
+/// build to this one.
+#[must_use]
+pub fn verify_recipe(
+    recipe: &Recipe,
+    current: &Build<'_, '_>,
+    older: &[Build<'_, '_>],
+    controls: &[Build<'_, '_>],
+    carried: Option<(usize, &MatchReport)>,
+) -> RecipeVerify {
+    let mut out = RecipeVerify {
+        recipe: recipe.id.clone(),
+        verdict: Verdict::SingleBuild,
+        rows: 0,
+        controls_run: 0,
+        controls_with_output: 0,
+        older_run: 0,
+        older_passed: 0,
+        agreement: None,
+    };
+    let reject = |mut out: RecipeVerify, reason: String| {
+        out.verdict = Verdict::Rejected { reason };
+        out
+    };
+    if needs(recipe) == Needs::Loaded {
+        out.verdict = Verdict::NotRun {
+            reason: "reads the loaded image: verify it through the live link".into(),
+        };
+        return out;
+    }
+    let first = match run_recipe(recipe, current.image, current.catalog) {
+        Ok(rows) => rows,
+        Err(e) => return reject(out, format!("invariants: {e}")),
+    };
+    out.rows = first.rows.len();
+    out.controls_run = controls.len();
+    out.controls_with_output = controls
+        .iter()
+        .filter(|c| run_recipe(recipe, c.image, c.catalog).is_ok())
+        .count();
+    if controls.len() < MIN_CONTROLS {
+        return reject(
+            out,
+            format!(
+                "controls: {} run, at least {MIN_CONTROLS} needed",
+                controls.len()
+            ),
+        );
+    }
+    if out.controls_with_output > 0 {
+        let n = out.controls_with_output;
+        return reject(
+            out,
+            format!(
+                "controls: produced output on {n} unrelated program(s); the locator is too loose"
+            ),
+        );
+    }
+    match run_recipe(recipe, current.image, current.catalog) {
+        Ok(again) if again == first => {}
+        _ => return reject(out, "repeat: a second read gave different rows".into()),
+    }
+    out.older_run = older.len();
+    let mut older_rows = Vec::with_capacity(older.len());
+    for build in older {
+        let rows = run_recipe(recipe, build.image, build.catalog).ok();
+        if rows.is_some() {
+            out.older_passed += 1;
+        }
+        older_rows.push(rows);
+    }
+    if out.older_passed < older.len() {
+        let failed = older.len() - out.older_passed;
+        return reject(
+            out,
+            format!(
+                "backtest: no output on {failed} of {} older build(s)",
+                older.len()
+            ),
+        );
+    }
+    if let Some((i, report)) = carried {
+        if let Some(Some(old)) = older_rows.get(i) {
+            out.agreement = Some(agree(old, &first, report));
+        }
+    }
+    if !older.is_empty() {
+        out.verdict = Verdict::Backtested {
+            builds: u32::try_from(older.len() + 1).unwrap_or(u32::MAX),
+        };
+    }
+    out
+}
+
+/// Verifies every recipe of a pack.
+#[must_use]
+pub fn verify_pack(
+    pack: &Pack,
+    current: &Build<'_, '_>,
+    older: &[Build<'_, '_>],
+    controls: &[Build<'_, '_>],
+    carried: Option<(usize, &MatchReport)>,
+) -> PackVerify {
+    PackVerify {
+        schema: PACK_VERIFY_SCHEMA.into(),
+        pack: pack.id.clone(),
+        version: pack.version,
+        build: current.sha256.clone(),
+        older: older.iter().map(|b| b.sha256.clone()).collect(),
+        controls: controls.iter().map(|b| b.sha256.clone()).collect(),
+        recipes: pack
+            .recipes
+            .iter()
+            .map(|r| verify_recipe(r, current, older, controls, carried))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sledgehammer_scan::testing::{call_graph_game, sample_game};
+
+    use super::super::apply::tests::{command_build, named_build, COMMAND_PACK};
+    use super::*;
+    use crate::catalog::harvest;
+    use crate::match_builds::{MatchCounts, MatchEntry, MatchReason};
+    use crate::naming::file_sha256;
+
+    const HASHES: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+    struct Owned {
+        file: Vec<u8>,
+    }
+
+    fn owned(file: Vec<u8>) -> Owned {
+        Owned { file }
+    }
+
+    /// Parses and harvests each file, then calls `f` with the builds.
+    fn with_builds<R>(files: &[Owned], f: impl FnOnce(&[Build<'_, '_>]) -> R) -> R {
+        let images: Vec<PeImage<'_>> = files
+            .iter()
+            .map(|o| PeImage::from_file_bytes(&o.file).unwrap())
+            .collect();
+        let catalogs: Vec<Catalog> = images.iter().map(harvest).collect();
+        let builds: Vec<Build<'_, '_>> = files
+            .iter()
+            .zip(&images)
+            .zip(&catalogs)
+            .map(|((o, image), catalog)| Build {
+                sha256: file_sha256(&o.file),
+                image,
+                catalog,
+            })
+            .collect();
+        f(&builds)
+    }
+
+    /// Current build, older build, then three controls.
+    fn fixture() -> (Vec<Owned>, Vec<u32>, Vec<u32>) {
+        let (now, now_fns) = command_build(0x80, &HASHES);
+        let (before, before_fns) = command_build(0, &HASHES);
+        let other = named_build(0, &[0x5555_5555, 0x6666_6666], "register other things").0;
+        (
+            vec![
+                owned(now),
+                owned(before),
+                owned(other),
+                owned(sample_game(0, false, false).builder.build_file()),
+                owned(call_graph_game().file),
+            ],
+            now_fns,
+            before_fns,
+        )
+    }
+
+    #[test]
+    fn a_good_recipe_is_backtested_on_two_builds_and_a_loose_one_is_rejected() {
+        let pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        let (files, _, _) = fixture();
+        let report = with_builds(&files, |b| {
+            verify_pack(&pack, &b[0], &b[1..2], &b[2..5], None)
+        });
+        let by_id: HashMap<&str, &RecipeVerify> = report
+            .recipes
+            .iter()
+            .map(|r| (r.recipe.as_str(), r))
+            .collect();
+        let good = by_id["fixture.commands"];
+        assert_eq!(good.verdict, Verdict::Backtested { builds: 2 }, "{good:?}");
+        assert_eq!((good.rows, good.controls_with_output), (4, 0));
+        // Ambiguous on the build itself.
+        assert!(matches!(
+            &by_id["fixture.loose"].verdict,
+            Verdict::Rejected { reason } if reason.starts_with("invariants")
+        ));
+        // Passes on the build, but also on an unrelated program.
+        let loose = by_id["fixture.any-registrar"];
+        assert!(
+            matches!(&loose.verdict, Verdict::Rejected { reason } if reason.starts_with("controls")),
+            "{loose:?}"
+        );
+        assert!(loose.controls_with_output >= 1);
+    }
+
+    #[test]
+    fn too_few_controls_and_a_failed_backtest_reject() {
+        let pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        let (files, _, _) = fixture();
+        with_builds(&files, |b| {
+            let few = verify_recipe(&pack.recipes[0], &b[0], &[], &b[2..4], None);
+            assert!(
+                matches!(&few.verdict, Verdict::Rejected { reason } if reason.contains("at least 3"))
+            );
+            let single = verify_recipe(&pack.recipes[0], &b[0], &[], &b[2..5], None);
+            assert_eq!(single.verdict, Verdict::SingleBuild);
+            // An "older build" that lacks the table.
+            let backtest = verify_recipe(&pack.recipes[0], &b[0], &b[3..4], &b[2..5], None);
+            assert!(
+                matches!(&backtest.verdict, Verdict::Rejected { reason } if reason.starts_with("backtest"))
+            );
+        });
+    }
+
+    #[test]
+    fn rows_where_the_two_roads_disagree_are_held_and_the_rest_stand() {
+        let pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        let (files, now, before) = fixture();
+        let entry = |old: u32, new: u32| MatchEntry {
+            old_rva: old,
+            new_rva: Some(new),
+            old_id: None,
+            reason: MatchReason::ExactFingerprint,
+            score: 100,
+            confidence_margin: 10,
+            leaf: false,
+        };
+        // match-builds carries handlers 0, 1, 2 right, and sends 3 to handler 2.
+        let report = MatchReport {
+            schema: String::new(),
+            old_build: String::new(),
+            new_build: String::new(),
+            counts: MatchCounts::default(),
+            matches: vec![
+                entry(before[0], now[0]),
+                entry(before[1], now[1]),
+                entry(before[2], now[2]),
+                entry(before[3], now[2]),
+            ],
+        };
+        let v = with_builds(&files, |b| {
+            verify_recipe(
+                &pack.recipes[0],
+                &b[0],
+                &b[1..2],
+                &b[2..5],
+                Some((0, &report)),
+            )
+        });
+        assert_eq!(v.verdict, Verdict::Backtested { builds: 2 });
+        assert_eq!(
+            v.agreement,
+            Some(Agreement {
+                compared: 4,
+                agreed: 3,
+                held_rows: vec![3],
+            })
+        );
+    }
+}

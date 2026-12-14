@@ -476,6 +476,22 @@ impl Session {
         }
     }
 
+    /// Reads the game's registries from its descriptor objects. Read-only: nothing is
+    /// named from it until a reviewer decides.
+    pub(crate) fn live_registries(&mut self, args: &Value) -> Result<Value, String> {
+        let mut req = json!({ "cmd": "registries" });
+        for key in ["min_objects", "limit"] {
+            if let Some(n) = args.get(key).and_then(Value::as_u64) {
+                req[key] = json!(n);
+            }
+        }
+        let mut r = self.ask(&req)?;
+        r["next"] = json!(
+            "each group is objects behind one vtable read as name and function (RVA) or name and offset, grade registry_name; rejected groups say why no reading was unanimous"
+        );
+        Ok(r)
+    }
+
     pub(crate) fn live_hits(&mut self) -> Result<Value, String> {
         let r = self.ask(&json!({ "cmd": "hits" }))?;
         self.record_hits(&r);
@@ -671,6 +687,14 @@ pub(crate) fn tools(include_promote: bool) -> Value {
             } }
         }),
         json!({
+            "name": "live_registries",
+            "description": "Read the running game's registries from memory: objects behind a vtable of the game module, grouped by vtable (with the RTTI class where there is one), each group read as name and function or name and field offset when every object agrees. Works on protected builds. Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "min_objects": { "type": "integer", "description": "Fewest objects that make a group (default 4)" },
+                "limit": { "type": "integer", "description": "Most entries listed per group (default and at most 200)" }
+            } }
+        }),
+        json!({
             "name": "live_hits",
             "description": "What touched the watched addresses: each distinct call path, how often, old and new values, with names where known.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -830,6 +854,48 @@ mod promote_tests {
         let rel = format!("mcp-promote-{tag}-{}.json", std::process::id());
         let path = std::path::Path::new(super::LOCAL_OBS_DIR).join(&rel);
         (rel, path)
+    }
+
+    #[test]
+    fn an_engine_pack_hazard_refuses_the_live_tools() {
+        let (exe, _, _) = fixture_exe_with_pdata();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("engine.marker"), b"").unwrap();
+        let pack = |titles: &str| {
+            sledgehammer_discover::engine_pack::Pack::parse(
+                format!(
+                    r#"{{"schema":"sledgehammer.engine-pack/1","id":"marker","version":1,
+                    "maintained_in":"x","recognise":[{{"signal":"install_file","suffix":"engine.marker","weight":1}}],
+                    "min_recognition":1,"sources":[],"hashes":[],"recipes":[],"hazards":[],
+                    "titles":[{titles}],"oracles":[]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        // The pack recognises the game but does not list it: probes are refused.
+        let mut session = Session::open(&exe, None).unwrap();
+        let _game = fake_game(&mut session);
+        session
+            .apply_pack_hazards(&[pack("")], "game.exe", None, Some(dir.path()))
+            .unwrap();
+        let r = call(&mut session, "live_status", json!({}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            r.to_string()
+                .contains("engine pack marker forbids discovery probes"),
+            "{r}"
+        );
+        // Listed, with no hazard: the live tools work.
+        let mut session = Session::open(&exe, None).unwrap();
+        let _game = fake_game(&mut session);
+        let listed = r#"{"id":"game","exe":"game.exe","role":"rehearsal","note":""}"#;
+        session
+            .apply_pack_hazards(&[pack(listed)], "game.exe", None, Some(dir.path()))
+            .unwrap();
+        assert!(session.probes_refused().is_none());
+        let r = call(&mut session, "live_status", json!({}));
+        assert!(!r.to_string().contains("forbids discovery probes"), "{r}");
     }
 
     #[test]
@@ -1059,11 +1125,11 @@ mod tests {
         };
 
         let mut session = Session::open(&exe, None).unwrap();
-        // Before live link is configured, base tool count remains 13 and Session::call blocks promote.
+        // Before live link is configured, base tool count is 14 and Session::call blocks promote.
         let list_idle = session
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
-        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 14);
         let call_offline = session
             .handle(&json!({
                 "jsonrpc": "2.0",

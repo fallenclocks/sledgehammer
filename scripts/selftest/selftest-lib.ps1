@@ -39,7 +39,7 @@ function ConvertFrom-JsonLines([string]$text) {
         if ($t.Length -eq 0) { continue }
         try { [void]$out.Add(($t | ConvertFrom-Json)) } catch { }
     }
-    return , $out
+    return $out
 }
 
 function Read-JsonLines([string]$path) {
@@ -136,6 +136,9 @@ function Import-GameProfileFile([string]$file) {
         # 'recommended': warn when Steam is not offline. 'online': the game needs Steam
         # online (RDR2: the Rockstar Games Launcher must validate the copy).
         SteamMode = 'recommended'
+        # Engine pack (file name, found next to the profile, in the bundle's packs folder
+        # or the repository's) and this game's title in it. See Use-PackHazards.
+        EnginePack = ''; PackTitle = ''
     }
     foreach ($k in $defaults.Keys) { if (-not $p.ContainsKey($k)) { $p[$k] = $defaults[$k] } }
     foreach ($k in @('StartSeconds', 'NoBootSeconds', 'NoFramesSeconds', 'HangSeconds', 'TotalMinutes', 'CrashWaitSeconds')) {
@@ -150,6 +153,8 @@ function Import-GameProfileFile([string]$file) {
     $p.File = $file
     $p.ProcessName = ''
     $p.ExeRelUsed = ''
+    $p.PackFile = ''
+    $p.RefuseDiscoveryProbes = $false
     return $p
 }
 
@@ -170,6 +175,85 @@ function Resolve-GameExe($prof, [string]$gameDir, [string]$rel) {
     }
     Stop-WithMessage ("The $($prof.Name) profile does not name the game EXE yet (ExeRel is TODO) and none of its candidates exist.`n" +
         "Run again with -ExeRel `"<path of the EXE inside the install folder>`", and write it into ExeRel in $($prof.File).")
+}
+
+# ------------------------------------------------------------------------------------
+# Engine-pack hazards (sledgehammer.engine-pack/1)
+# ------------------------------------------------------------------------------------
+# A profile names its engine pack (EnginePack, a file name or a path) and its title in
+# that pack (PackTitle). The pack's hazards bind before anything is installed:
+#   warn                     print the reason and carry on
+#   require_firewall_block   run only behind an outbound firewall rule
+#   refuse_discovery_probes  no discovery probe in the running game: the record
+#                            scenario (recorder, live link, harvest) is refused
+#   refuse_all               do nothing with this title
+# A title the pack does not list gets refuse_discovery_probes, so a new game is safe by
+# default. The same rules are in sledgehammer-discover (engine_pack::pack::effects_for).
+$script:PackEffects = @('warn', 'require_firewall_block', 'refuse_discovery_probes', 'refuse_all')
+# Scenarios that run a discovery probe in the game.
+$script:DiscoveryScenarios = @('record')
+
+function Find-EnginePack($prof, [string[]]$packDirs) {
+    $name = [string]$prof.EnginePack
+    if ([System.IO.Path]::IsPathRooted($name)) {
+        if (Test-Path -LiteralPath $name) { return $name }
+    } else {
+        $dirs = @()
+        if ($prof.File) { $dirs += Split-Path -Parent $prof.File }
+        $dirs += @($packDirs)
+        foreach ($d in $dirs) {
+            if (-not $d) { continue }
+            $f = Join-Path $d $name
+            if (Test-Path -LiteralPath $f) { return (Resolve-Path -LiteralPath $f).Path }
+        }
+    }
+    Stop-WithMessage "The $($prof.Name) profile names engine pack '$name', which was not found (looked next to the profile and in: $(@($packDirs) -join ', '))."
+}
+
+function Get-PackHazards($pack, [string]$title) {
+    # Every hazard that binds on $title: @{ Id; Effect; Reason }. Fails closed on a pack
+    # it cannot read.
+    if ($pack.schema -ne 'sledgehammer.engine-pack/1') { Stop-WithMessage "Engine pack '$($pack.id)' has schema '$($pack.schema)', expected sledgehammer.engine-pack/1." }
+    $out = @()
+    foreach ($h in @($pack.hazards)) {
+        if ($null -eq $h) { continue }
+        if ($script:PackEffects -notcontains [string]$h.effect) { Stop-WithMessage "Engine pack '$($pack.id)' hazard '$($h.id)' has an unknown effect '$($h.effect)'." }
+        if (@($h.titles) -contains '*' -or @($h.titles) -contains $title) {
+            $out += @{ Id = [string]$h.id; Effect = [string]$h.effect; Reason = [string]$h.reason }
+        }
+    }
+    if (-not (@($pack.titles) | Where-Object { $_.id -eq $title })) {
+        $out += @{ Id = 'unlisted-title'; Effect = 'refuse_discovery_probes'; Reason = "The $($pack.id) pack does not list the title '$title'. Discovery probes stay off until someone adds it." }
+    }
+    return $out
+}
+
+function Use-PackHazards($prof, [string[]]$packDirs) {
+    # Applies the hazards of the profile's engine pack to the profile. Returns the
+    # warnings to print. Stops the run for refuse_all.
+    $warnings = @()
+    if (-not $prof.EnginePack) { return }
+    if (-not $prof.PackTitle) { Stop-WithMessage "The $($prof.Name) profile names an engine pack but no PackTitle." }
+    $file = Find-EnginePack $prof $packDirs
+    $pack = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    $prof.PackFile = $file
+    foreach ($h in @(Get-PackHazards $pack ([string]$prof.PackTitle))) {
+        switch ($h.Effect) {
+            'warn' { $warnings += "$($h.Id): $($h.Reason)" }
+            'require_firewall_block' { $prof.RequireFirewallBlock = $true }
+            'refuse_discovery_probes' {
+                if ($null -eq $prof.RefuseScenarios) { $prof.RefuseScenarios = @{} }
+                foreach ($sc in $script:DiscoveryScenarios) {
+                    if (-not $prof.RefuseScenarios.ContainsKey($sc)) {
+                        $prof.RefuseScenarios[$sc] = "engine pack $($pack.id), hazard $($h.Id): $($h.Reason)"
+                    }
+                }
+                $prof.RefuseDiscoveryProbes = $true
+            }
+            'refuse_all' { Stop-WithMessage "The $($pack.id) pack refuses all work on $($prof.Name) (hazard $($h.Id)): $($h.Reason)" }
+        }
+    }
+    return $warnings
 }
 
 function Get-ScenarioRefusal($prof, [string[]]$scenarios) {
@@ -297,7 +381,7 @@ function Test-SettingsChecks($prof) {
         $ok = $text -match [string]$c.MustMatch
         $out += @{ Status = $(if ($ok) { 'ok' } else { 'wrong' }); File = $file; Message = [string]$c.Message }
     }
-    return , $out
+    return $out
 }
 
 # ------------------------------------------------------------------------------------
@@ -535,6 +619,10 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         heartbeat_frames        = [int]$prof.HeartbeatFrames
         stage1_fallback_seconds = [int]$prof.Stage1FallbackSeconds
         expect_game_opens       = [bool]$prof.ExpectGameFileOpens
+    }
+    if ($prof.RefuseDiscoveryProbes) {
+        # The core refuses to start the recorder, the live link or a harvest with this.
+        $plan.refuse_discovery_probes = $true
     }
     if ($scenario -eq 'gate-refusal') {
         # Always loaded in every Windows process: the gate must refuse at Stage 0.

@@ -43,7 +43,7 @@
 
 .PARAMETER Game
   Game profile shipped with the harness: the name of a file in the games folder next to
-  this script (cyberpunk, rdr2, fh6, or dummy for CI).
+  this script (cyberpunk, rdr2, or dummy for CI).
 
 .PARAMETER GameProfile
   Game profile by path: a .psd1 file anywhere, used instead of -Game. Frameworks keep
@@ -192,6 +192,9 @@ if ($GameProfile) {
 $Game = $prof.Key
 Write-Step "Sledgehammer self-test: $($prof.Name)"
 foreach ($t in @($prof.Todo)) { Write-Warn2 "profile TODO: $t" }
+$packDirs = @((Join-Path $PSScriptRoot 'packs'), (Join-Path $PSScriptRoot '..\..\packs'))
+foreach ($w in @(Use-PackHazards $prof $packDirs)) { Write-Warn2 "engine pack hazard $w" }
+if ($prof.PackFile) { Write-Ok "engine pack: $($prof.PackFile) (title $($prof.PackTitle))" }
 
 if ($PlayScript) {
     if (-not ($Scenario -contains 'record')) { Stop-WithMessage '-PlayScript goes with -Scenario record.' }

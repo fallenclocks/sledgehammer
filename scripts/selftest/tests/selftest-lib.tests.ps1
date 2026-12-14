@@ -14,13 +14,12 @@ function Assert-That([bool]$cond, [string]$what) {
 
 Write-Host 'profiles'
 $gamesDir = Join-Path $PSScriptRoot '..\games'
-foreach ($name in @('cyberpunk', 'rdr2', 'fh6', 'dummy')) {
+foreach ($name in @('cyberpunk', 'rdr2', 'dummy')) {
     $p = Import-GameProfile $gamesDir $name
     Assert-That ($p.LiveFrames -gt 0) "$name has LiveFrames"
     Assert-That ($p.FaultAfterFrames -lt $p.LiveFrames) "$name faults before LiveFrames would end the run"
     Assert-That ($p.LaunchVia -eq 'exe' -or $p.SteamAppId -match '^\d+$') "$name has a Steam app ID or launches its EXE"
 }
-Assert-That ((Import-GameProfile $gamesDir 'fh6').RequireFirewallBlock) 'fh6 requires the firewall rule'
 Assert-That (-not (Import-GameProfile $gamesDir 'cyberpunk').RequireFirewallBlock) 'cyberpunk does not'
 $rdr2 = Import-GameProfile $gamesDir 'rdr2'
 Assert-That ($rdr2.SteamMode -eq 'online') 'rdr2 runs with Steam online'
@@ -102,6 +101,55 @@ Assert-That ($html -match 'exited-early &lt;x&gt;' -and $html -notmatch '<x>') '
 Assert-That ($html -match 'Frames ticked through the Present hook') 'the report explains known checks'
 Assert-That (($html -split '<table>').Count -eq 3) 'one table per scenario'
 Assert-That $threw 'an unknown profile stops the run'
+
+Write-Host 'engine-pack hazards'
+$packDirs = @((Join-Path $PSScriptRoot '..\..\..\packs'))
+$cp = Import-GameProfile $gamesDir 'cyberpunk'
+$warn = @(Use-PackHazards $cp $packDirs)
+Assert-That ($cp.PackFile -like '*redengine4.json') 'cyberpunk finds its engine pack in the repository'
+Assert-That ($warn.Count -eq 1 -and $warn[0] -like 'other-mod-loaders:*') 'a warn hazard is printed'
+Assert-That (-not $cp.RequireFirewallBlock -and -not $cp.RefuseDiscoveryProbes) 'cyberpunk keeps recording'
+Assert-That ($null -eq (Get-ScenarioRefusal $cp @('record'))) 'cyberpunk may record'
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sh-pack-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+try {
+    $pack = Get-Content -LiteralPath (Join-Path $packDirs[0] 'redengine4.json') -Raw | ConvertFrom-Json
+    $pack.hazards = @(
+        [pscustomobject]@{ id = 'probes-off'; titles = @('cyberpunk2077'); effect = 'refuse_discovery_probes'; reason = 'test reason'; origin = 'own' },
+        [pscustomobject]@{ id = 'offline'; titles = @('*'); effect = 'require_firewall_block'; reason = 'test'; origin = 'own' }
+    )
+    $pack | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $tmp 'strict.json')
+    $p = Import-GameProfile $gamesDir 'cyberpunk'
+    $p.EnginePack = 'strict.json'
+    Use-PackHazards $p @($tmp) | Out-Null
+    $why = Get-ScenarioRefusal $p @('record')
+    Assert-That ($why -like '*does not run the record scenario*hazard probes-off: test reason*') 'a profile whose pack refuses discovery probes cannot start a recording, and says why'
+    Assert-That ($null -eq (Get-ScenarioRefusal $p @('full', 'crash'))) 'it still runs the gate scenarios'
+    Assert-That ($p.RequireFirewallBlock) 'require_firewall_block turns on the firewall check'
+    $plan = New-Plan $p 'full' 'abc' 'x.exe'
+    Assert-That ($plan.refuse_discovery_probes -eq $true) 'the plan tells the core'
+    $q = Import-GameProfile $gamesDir 'cyberpunk'
+    $q.EnginePack = 'strict.json'; $q.PackTitle = 'some-new-game'
+    Use-PackHazards $q @($tmp) | Out-Null
+    Assert-That ((Get-ScenarioRefusal $q @('record')) -like '*unlisted-title*') 'an unlisted title refuses discovery probes'
+    $pack.hazards = @([pscustomobject]@{ id = 'nothing'; titles = @('*'); effect = 'refuse_all'; reason = 'no'; origin = 'own' })
+    $pack | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $tmp 'all.json')
+    $r = Import-GameProfile $gamesDir 'cyberpunk'; $r.EnginePack = 'all.json'
+    $threw = $false; try { Use-PackHazards $r @($tmp) | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'refuse_all stops the run'
+    $pack.hazards = @([pscustomobject]@{ id = 'odd'; titles = @('*'); effect = 'maybe'; reason = 'no'; origin = 'own' })
+    $pack | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $tmp 'odd.json')
+    $r = Import-GameProfile $gamesDir 'cyberpunk'; $r.EnginePack = 'odd.json'
+    $threw = $false; try { Use-PackHazards $r @($tmp) | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'an unknown effect stops the run'
+    $r = Import-GameProfile $gamesDir 'cyberpunk'; $r.EnginePack = 'missing.json'
+    $threw = $false; try { Use-PackHazards $r @($tmp) | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'a missing pack stops the run'
+} finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+$d = Import-GameProfile $gamesDir 'dummy'
+Assert-That (@(Use-PackHazards $d $packDirs).Count -eq 0 -and -not $d.PackFile) 'a profile without a pack is unchanged'
 
 Write-Host 'plan'
 $dummy = Import-GameProfile $gamesDir 'dummy'

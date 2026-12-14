@@ -251,7 +251,7 @@ jobs:
             python scripts/benchmark/generated_fixture.py prepare $root @extra
             if ($LASTEXITCODE -ne 0) { throw "generated fixture ($variant) failed to build" }
             $report = Join-Path $root 'match-report.json'
-            & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report
+            & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report --calibrate --out-calibration (Join-Path $root 'calibration.json')
             if ($LASTEXITCODE -ne 0) { throw "match-builds ($variant) failed" }
             Write-Host "== ${variant}: match-builds =="
             python scripts/benchmark/score_fixture.py match $root $report
@@ -366,6 +366,9 @@ jobs:
           $b = "selftest-bundle"
           New-Item -ItemType Directory -Force -Path "$b/bin" | Out-Null
           Copy-Item scripts/selftest/* $b -Recurse -Exclude tests, local
+          # Engine packs the game profiles name (EnginePack); their hazards bind before a run.
+          New-Item -ItemType Directory -Force -Path "$b/packs" | Out-Null
+          Copy-Item packs/*.json "$b/packs"
           Copy-Item target/release/sledgehammer_proxy_dll.dll "$b/bin/version.dll"
           Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
           # The discovery pipeline's developer tools, so a run needs no Rust toolchain.
