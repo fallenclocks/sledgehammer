@@ -162,7 +162,7 @@ fn agreeing_roads_are_scored_right_and_the_wave_is_held_out() {
 }
 
 #[test]
-fn two_exact_roads_that_disagree_are_counted_as_defects() {
+fn two_exact_roads_that_disagree_are_counted_and_neither_is_paired() {
     let order: Vec<usize> = (0..FUNCTIONS).collect();
     let mut swapped = order.clone();
     swapped.swap(3, 4);
@@ -191,6 +191,32 @@ fn two_exact_roads_that_disagree_are_counted_as_defects() {
         MatchReason::ExactUniqueStrings,
         MatchReason::ExactFingerprint
     ));
+    assert_eq!(cal.disagreements.len(), 2);
+    assert!(sledgehammer_discover::calibration::summary(&cal).contains("disagreement old=0x"));
+
+    // The matcher pairs neither: not by the strings, not by the bodies, and not by
+    // the call graph afterwards. Everything else still matches.
+    let report = match_builds(
+        &PeImage::from_file_bytes(&old).unwrap(),
+        &sha256_hex(&old),
+        &PeImage::from_file_bytes(&new).unwrap(),
+        &sha256_hex(&new),
+    )
+    .unwrap();
+    assert_eq!(report.counts.contested_exact, 2, "{:?}", report.counts);
+    let contested: Vec<_> = report
+        .matches
+        .iter()
+        .filter(|m| m.reason == MatchReason::Ambiguous)
+        .collect();
+    assert_eq!(contested.len(), 2, "{:?}", report.matches);
+    assert!(contested.iter().all(|m| m.new_rva.is_none()));
+    assert_eq!(
+        report.counts.matched_total,
+        FUNCTIONS - 2,
+        "{:?}",
+        report.counts
+    );
 }
 
 #[test]
