@@ -66,7 +66,7 @@ fn measured_support_is_independent_of_order_and_duplicate_inputs() {
 fn copies_from_training_cannot_confirm_their_own_held_out_matches() {
     let (mut rows, mut keys) = fixture(Algorithm::Joaat);
     rows.sort_by_key(|r| r.id);
-    for pair in rows.chunks_exact(3) {
+    for pair in rows.as_chunks::<3>().0 {
         // The final ID in each triplet has no source independent of training.
         keys[pair[2].handler as usize].source = keys[pair[0].handler as usize].source.clone();
     }

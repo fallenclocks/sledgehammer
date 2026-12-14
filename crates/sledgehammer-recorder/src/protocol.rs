@@ -43,7 +43,7 @@ impl WatchSpec {
         if !matches!(self.len, 1 | 2 | 4 | 8) {
             return Some(format!("len {} must be 1, 2, 4 or 8", self.len));
         }
-        if self.addr == 0 || self.addr % u64::from(self.len) != 0 {
+        if self.addr == 0 || !self.addr.is_multiple_of(u64::from(self.len)) {
             return Some(format!(
                 "address {:#x} must be non-zero and aligned to {}",
                 self.addr, self.len

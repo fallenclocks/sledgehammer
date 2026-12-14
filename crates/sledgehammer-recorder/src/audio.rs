@@ -348,7 +348,10 @@ impl<W: Write + Seek> WavWriter<W> {
         channels: u16,
         bits_per_sample: u16,
     ) -> io::Result<Self> {
-        if sample_rate_hz == 0 || channels == 0 || bits_per_sample == 0 || bits_per_sample % 8 != 0
+        if sample_rate_hz == 0
+            || channels == 0
+            || bits_per_sample == 0
+            || !bits_per_sample.is_multiple_of(8)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -438,7 +441,12 @@ impl<W: Write + Seek> WavWriter<W> {
         let mut written = 0usize;
         for chunk in samples[..writable].chunks(scratch.len() / 2) {
             let byte_len = chunk.len() * 2;
-            for (dst, &sample) in scratch[..byte_len].chunks_exact_mut(2).zip(chunk.iter()) {
+            for (dst, &sample) in scratch[..byte_len]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(chunk.iter())
+            {
                 dst.copy_from_slice(&sample.to_le_bytes());
             }
             self.out.write_all(&scratch[..byte_len])?;

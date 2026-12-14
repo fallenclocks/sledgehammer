@@ -166,7 +166,7 @@ fn rvas(trace: &Trace, i: usize, count: Count) -> &[(u32, u32)] {
 #[must_use]
 pub fn bins(trace: &Trace, bin_ms: u64, count: Count) -> Vec<Option<u32>> {
     let w = u64::from(trace.window_ms);
-    if w == 0 || bin_ms == 0 || bin_ms % w != 0 {
+    if w == 0 || bin_ms == 0 || !bin_ms.is_multiple_of(w) {
         return Vec::new();
     }
     let per = bin_ms / w;
@@ -216,7 +216,7 @@ pub fn detect(trace: &Trace, count: Option<Count>, p: &Params) -> Detection {
         moments: Vec::new(),
     };
     let w = u64::from(trace.window_ms);
-    if w == 0 || p.bin_ms % w != 0 || p.bin_ms / w < 2 {
+    if w == 0 || !p.bin_ms.is_multiple_of(w) || p.bin_ms / w < 2 {
         out.supported = false;
         out.reason = Some(format!(
             "{} ms windows cannot form complete {} ms bins",

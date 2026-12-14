@@ -628,7 +628,7 @@ impl Framework for TestCore {
             session.reassert_filter();
         }
         let ticks = self.ticks;
-        if ticks % self.plan.heartbeat_frames == 0 {
+        if ticks.is_multiple_of(self.plan.heartbeat_frames) {
             self.log().heartbeat(ticks);
         }
         // The fault and the end of the run wait for the watcher check to settle.

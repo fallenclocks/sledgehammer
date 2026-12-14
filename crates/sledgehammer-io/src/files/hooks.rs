@@ -121,7 +121,7 @@ pub(super) fn poll_late_directstorage() -> bool {
         return false;
     }
     let n = DSTORAGE_POLLS.fetch_add(1, Ordering::AcqRel);
-    if n % DSTORAGE_PROBE_INTERVAL != 0 {
+    if !n.is_multiple_of(DSTORAGE_PROBE_INTERVAL) {
         return false;
     }
     let Some(installed) = INSTALLED.get() else {

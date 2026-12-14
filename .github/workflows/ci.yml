@@ -61,6 +61,21 @@ jobs:
           path: test-output.txt
           retention-days: 30
 
+  msrv:
+    name: Declared minimum Rust
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.89.0" # wins over rust-toolchain.toml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cargo.toml declares the version this job checks
+        run: grep -q '^rust-version = "1.89"' Cargo.toml
+      - run: cargo check --workspace --all-targets --locked
+
   release-guard:
     name: Release guards
     runs-on: ubuntu-latest
