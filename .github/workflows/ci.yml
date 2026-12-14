@@ -216,6 +216,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the matcher
         run: cargo build --release --locked -p sledgehammer-discover
+      # The native baseline indexes PE fixtures, so this is the one job that runs it;
+      # SLEDGEHAMMER_BENCH_REQUIRE makes a missing tool fail instead of skip.
+      - name: Struct benchmark with the native baseline
+        env:
+          SLEDGEHAMMER_BENCH_TOOL: target/release/sledgehammer-discover.exe
+          SLEDGEHAMMER_BENCH_REQUIRE: "1"
+        run: python -m unittest discover -s scripts/tests -p test_struct_benchmark.py -v
       - name: Score match-builds against the map files
         shell: pwsh
         run: |

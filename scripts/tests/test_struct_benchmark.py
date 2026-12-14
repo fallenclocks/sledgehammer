@@ -29,7 +29,11 @@ def _find_discover_tool() -> Path | None:
     return None
 
 
-DISCOVER_TOOL = _find_discover_tool()
+# The fixture is compiled for the host, and `index` reads PE images only, so the
+# native baseline runs on Windows. CI's Windows match-oracle job sets
+# SLEDGEHAMMER_BENCH_REQUIRE=1, which turns a missing tool into a failure.
+DISCOVER_TOOL = _find_discover_tool() if os.name == "nt" else None
+REQUIRE_NATIVE_BASELINE = os.environ.get("SLEDGEHAMMER_BENCH_REQUIRE") == "1"
 
 
 class StructBenchmarkTests(unittest.TestCase):
@@ -38,7 +42,12 @@ class StructBenchmarkTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name).resolve() / "struct_bench"
-        cls.oracle = bench.prepare(cls.root, tool=DISCOVER_TOOL)
+        if REQUIRE_NATIVE_BASELINE and DISCOVER_TOOL is None:
+            raise AssertionError(
+                "SLEDGEHAMMER_BENCH_REQUIRE=1 but no sledgehammer-discover was found "
+                "(or this is not Windows)"
+            )
+        cls.oracle = bench.prepare(cls.root, tool=DISCOVER_TOOL, native=DISCOVER_TOOL is not None)
         cls.blind = cls.root / "blind"
         cls.private = cls.root / "private"
 

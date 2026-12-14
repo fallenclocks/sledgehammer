@@ -193,8 +193,20 @@ function Find-EnginePack($prof, [string[]]$packDirs) {
     if ([System.IO.Path]::IsPathRooted($name)) {
         if (Test-Path -LiteralPath $name) { return $name }
     } else {
+        # Next to the profile, then an engine-packs folder in the profile's folder or
+        # any folder above it (how a framework keeps its packs: engine-packs/ at the
+        # repository root, or beside games/ in its bundle), then the given folders.
         $dirs = @()
-        if ($prof.File) { $dirs += Split-Path -Parent $prof.File }
+        if ($prof.File) {
+            $up = Split-Path -Parent $prof.File
+            $dirs += $up
+            while ($up) {
+                $dirs += Join-Path $up 'engine-packs'
+                $parent = Split-Path -Parent $up
+                if ($parent -eq $up) { break }
+                $up = $parent
+            }
+        }
         $dirs += @($packDirs)
         foreach ($d in $dirs) {
             if (-not $d) { continue }
@@ -202,7 +214,7 @@ function Find-EnginePack($prof, [string[]]$packDirs) {
             if (Test-Path -LiteralPath $f) { return (Resolve-Path -LiteralPath $f).Path }
         }
     }
-    Stop-WithMessage "The $($prof.Name) profile names engine pack '$name', which was not found (looked next to the profile and in: $(@($packDirs) -join ', '))."
+    Stop-WithMessage "The $($prof.Name) profile names engine pack '$name', which was not found (looked next to the profile, in engine-packs folders above it, and in: $(@($packDirs) -join ', '))."
 }
 
 function Get-PackHazards($pack, [string]$title) {
