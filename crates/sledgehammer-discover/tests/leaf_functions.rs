@@ -6,7 +6,9 @@ use sledgehammer_discover::address_db::{build_address_db, export_runtime_table};
 use sledgehammer_discover::leaf;
 use sledgehammer_discover::match_builds::{match_builds, MatchReason};
 use sledgehammer_scan::anchor::HookPreference;
-use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
+use sledgehammer_scan::testing::{
+    section_rva, Blob, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE, SCN_DATA, SCN_RDATA,
+};
 use sledgehammer_scan::PeImage;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -225,4 +227,73 @@ fn match_builds_carries_leaves_across_a_relink() {
             assert_eq!(new_rva, expected, "{m:?}");
         }
     }
+}
+
+/// Leaves nobody calls: one stored as a pointer in data, one whose address a
+/// function takes with `lea`, one a function tail-jumps to, and one reached only by a
+/// jump out of that leaf. A pointer to int3 padding is not a function.
+#[test]
+fn leaves_reached_by_pointers_lea_and_jumps_are_indexed() {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let pdata_rva = section_rva(3);
+
+    let mut text = Blob::code(text_rva, 0x1000);
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let mut data = Blob::data(data_rva, 0x200);
+    let unwind = rdata_rva + 0x800;
+    rdata.put(0x800, &[0x01, 0x04, 0x00, 0x00]);
+
+    let jmp = |text: &mut Blob, at: usize, target: u32| {
+        let from = text_rva + u32::try_from(at).unwrap() + 5;
+        let rel = target.wrapping_sub(from).to_le_bytes();
+        text.put(at, &[0xE9, rel[0], rel[1], rel[2], rel[3]]);
+    };
+
+    let by_pointer = text.put(0x200, &[0x8B, 0x41, 0x08, 0xC3]); // mov eax,[rcx+8]; ret
+    text.put(0x204, &[0xCC; 12]);
+    let by_lea = text.put(0x220, &[0x8D, 0x04, 0x11, 0xC3]); // lea eax,[rcx+rdx]; ret
+    text.put(0x224, &[0xCC; 12]);
+    // Before the leaf that jumps to it, so the jump leaves that leaf's bytes.
+    let chained = text.put(0x230, &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax,1; ret
+    text.put(0x236, &[0xCC; 10]);
+    let by_jump = text.put(0x240, &[0x85, 0xC9, 0x75, 0x03, 0x31, 0xC0, 0xC3]); // test; jnz; xor; ret
+    jmp(&mut text, 0x247, chained);
+    text.put(0x24C, &[0xCC; 4]);
+    let padding = text_rva + 0x2F0;
+    text.put(0x2F0, &[0xCC; 16]);
+
+    // A function with unwind data: sub rsp,28h; lea rcx,[by_lea]; add rsp,28h; jmp by_jump.
+    let caller = text.put(0x100, &[0x48, 0x83, 0xEC, 0x28]);
+    text.put_lea_rcx(0x104, by_lea);
+    text.put(0x10B, &[0x48, 0x83, 0xC4, 0x28]);
+    jmp(&mut text, 0x10F, by_jump);
+
+    data.put_u64(0x10, DEFAULT_IMAGE_BASE + u64::from(by_pointer));
+    data.put_u64(0x18, DEFAULT_IMAGE_BASE + u64::from(padding));
+
+    let mut pdata = Blob::data(pdata_rva, 12);
+    pdata.put_u32(0, caller);
+    pdata.put_u32(4, caller + 0x14);
+    pdata.put_u32(8, unwind);
+    let exe = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, 12)
+        .build_file();
+
+    let pe = PeImage::from_file_bytes(&exe).unwrap();
+    let db = build_address_db(&pe, &sha256_hex(&exe)).unwrap();
+    let mut leaves: Vec<u32> = db
+        .functions
+        .iter()
+        .filter(|f| f.leaf)
+        .map(|f| f.rva)
+        .collect();
+    leaves.sort_unstable();
+    assert_eq!(leaves, vec![by_pointer, by_lea, chained, by_jump]);
+    assert!(db.functions.iter().all(|f| f.rva != padding));
 }

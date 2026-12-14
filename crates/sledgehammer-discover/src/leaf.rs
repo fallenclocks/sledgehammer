@@ -7,7 +7,9 @@
 //!
 //! [`find`] recovers them from what points at them. A start is a candidate only when
 //! another piece of evidence says code begins there: a direct call from a function
-//! with unwind data, an RTTI vtable slot, or a registry entry. Starts that an unwind
+//! with unwind data, an RTTI vtable slot, a registry entry, a 64-bit pointer stored
+//! in data, a `lea` of its address, a jump into it from a function with unwind data,
+//! or a jump into it from a leaf already found (followed for a few rounds). Starts that an unwind
 //! range already covers are not leaves. Each candidate is then decoded along its own
 //! control flow, bounded by the next start anyone knows about, and kept only when
 //! every path ends in a `ret` or a jump to code outside it. A call, an indirect
@@ -35,7 +37,16 @@ pub enum LeafEvidence {
     VtableSlot,
     /// The function of a registry entry.
     Registry,
+    /// A 64-bit pointer to it stored in a data section.
+    DataPointer,
+    /// A `lea` of its address, or a jump into it, from a function with unwind data.
+    CodeReference,
+    /// A jump into it from a leaf function already found.
+    LeafTail,
 }
+
+/// Rounds of following jumps out of found leaves to more leaves.
+const TAIL_ROUNDS: usize = 4;
 
 /// One recovered function with no unwind data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,12 +86,41 @@ impl LeafScan {
 /// vtable slot or a registry entry points at. See the module documentation.
 #[must_use]
 pub fn find(image: &PeImage<'_>, candidates: impl IntoIterator<Item = u32>) -> LeafScan {
-    let starts: BTreeSet<u32> = candidates
+    let mut starts: BTreeSet<u32> = candidates
         .into_iter()
-        .filter(|&rva| rva != 0 && image.is_code(u64::from(rva)))
-        .filter(|&rva| image.runtime_function_for(rva).is_none())
+        .filter(|&rva| outside_unwind_code(image, rva))
         .collect();
+    let mut scan = scan_once(image, &starts);
+    // A leaf often ends in a jump to another leaf. Follow those for a few rounds; a
+    // target inside a leaf already found is a branch within it, not a new start.
+    for _ in 0..TAIL_ROUNDS {
+        let fresh: Vec<u32> = scan
+            .tails
+            .iter()
+            .copied()
+            .filter(|&t| outside_unwind_code(image, t))
+            .filter(|t| !starts.contains(t) && scan.scan.containing(*t).is_none())
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        starts.extend(fresh);
+        scan = scan_once(image, &starts);
+    }
+    scan.scan
+}
 
+fn outside_unwind_code(image: &PeImage<'_>, rva: u32) -> bool {
+    rva != 0 && image.is_code(u64::from(rva)) && image.runtime_function_for(rva).is_none()
+}
+
+struct Round {
+    scan: LeafScan,
+    /// Jump targets out of accepted leaves.
+    tails: BTreeSet<u32>,
+}
+
+fn scan_once(image: &PeImage<'_>, starts: &BTreeSet<u32>) -> Round {
     // Every start anyone knows about bounds the bytes a candidate may own.
     let mut bounds: Vec<u32> = (0..image.runtime_function_count())
         .filter_map(|i| image.runtime_function(i))
@@ -90,18 +130,24 @@ pub fn find(image: &PeImage<'_>, candidates: impl IntoIterator<Item = u32>) -> L
     bounds.sort_unstable();
     bounds.dedup();
 
-    let mut scan = LeafScan {
-        candidates: starts.len(),
-        ..LeafScan::default()
+    let mut round = Round {
+        scan: LeafScan {
+            candidates: starts.len(),
+            ..LeafScan::default()
+        },
+        tails: BTreeSet::new(),
     };
-    for &start in &starts {
+    for &start in starts {
         match decode_leaf(image, start, &bounds) {
-            Ok(end) => scan.functions.push(LeafFunction { start, end }),
-            Err(Reject::Flow) => scan.rejected_flow += 1,
-            Err(Reject::Bound) => scan.rejected_bound += 1,
+            Ok((end, tails)) => {
+                round.scan.functions.push(LeafFunction { start, end });
+                round.tails.extend(tails);
+            }
+            Err(Reject::Flow) => round.scan.rejected_flow += 1,
+            Err(Reject::Bound) => round.scan.rejected_bound += 1,
         }
     }
-    scan
+    round
 }
 
 enum Reject {
@@ -109,7 +155,7 @@ enum Reject {
     Bound,
 }
 
-fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<u32, Reject> {
+fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<(u32, Vec<u32>), Reject> {
     let section = image.section_for(u64::from(start)).ok_or(Reject::Bound)?;
     let section_end = section
         .virtual_address
@@ -145,11 +191,12 @@ fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<u32, R
         return Err(Reject::Bound);
     }
     let mut end = start;
+    let mut tails = Vec::new();
     for block in graph.blocks.values() {
         match block.exit {
             Exit::Return | Exit::Branch | Exit::Next => {}
             // A jump out of the leaf must land on code that is not part of it.
-            Exit::Tail(target) if image.is_code(u64::from(target)) => {}
+            Exit::Tail(target) if image.is_code(u64::from(target)) => tails.push(target),
             Exit::Gap => return Err(Reject::Bound),
             Exit::Call(_) | Exit::Tail(_) | Exit::Unresolved => return Err(Reject::Flow),
         }
@@ -158,5 +205,5 @@ fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<u32, R
             end = end.max(next);
         }
     }
-    Ok(end)
+    Ok((end, tails))
 }
