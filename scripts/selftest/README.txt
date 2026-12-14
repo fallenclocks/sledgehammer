@@ -145,6 +145,11 @@ Play scripts (let the AI play, overnight)
   script pauses whenever the game loses focus. When it ends the recorder stops and the
   game is closed, so a long script can run while you sleep. Each marker lands in the
   trace as a "script" event.
+  A play script can also be compiled from a game's run directions (the states,
+  actions and wishes its framework wrote down; see run-directions/README.md in the
+  Sledgehammer repository): every action becomes a marker with its ID, so the trace
+  carries exact labels and times and nobody has to narrate:
+    tools\sledgehammer-discover.exe directions plan <directions.json> --pack <pack.json> --out-plan plan.json --out-script play.json
 
 How it works: a background thread pauses each game thread for a few microseconds about
 200 times a second, copies its stack and lets it go, then works out which functions

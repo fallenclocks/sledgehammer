@@ -4,6 +4,7 @@
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
+mod directions_cli;
 mod guide_stream;
 mod pack_cli;
 mod trials_cli;
@@ -238,6 +239,19 @@ Engine packs (sledgehammer.engine-pack/1; reads files only):
                                         hazards that bind (an unlisted title of a
                                         recognised engine refuses discovery probes)
 
+Run directions (sledgehammer.run-directions/1; reads files only; directions that name
+an engine pack need it with --pack <pack.json>, since its hazards decide whether a
+session may run in the title):
+  directions check <directions.json>... [--pack <pack.json>]... [--json]
+                                        load and check run directions: states, actions,
+                                        wishes, values, keys that stay in the game, and
+                                        the hazards of the engine pack they name
+  directions brief <directions.json>    the text an AI operator reads before a session
+  directions plan <directions.json> [--wish <id>]... [--repeats N] [--seed N]
+        [--from <state>] [--out-plan <plan.json>] [--out-script <play.json>]
+                                        order the wishes into trials and compile them
+                                        to a play script (`directions help`)
+
 Optional managed toolchain (developer-only, opt-in):
   toolchain status [--tools-dir <dir>] [--json]
                                         inspect resolved Ghidra and JDK 25 paths (no network)
@@ -471,6 +485,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "pack" {
         return pack_cli::run_pack(rest);
+    }
+    if command == "directions" {
+        return directions_cli::run_directions(rest);
     }
     if command == "identify" {
         return pack_cli::run_identify(rest);

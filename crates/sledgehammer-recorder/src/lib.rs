@@ -41,7 +41,7 @@ pub mod audio;
 pub mod memscan;
 pub mod os_events;
 pub mod protocol;
-pub mod script;
+pub use sledgehammer_trace::script;
 
 #[cfg(windows)]
 pub use audio::AudioRecorder;

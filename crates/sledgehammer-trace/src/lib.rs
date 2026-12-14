@@ -18,6 +18,7 @@ pub mod narration;
 pub mod occurrence;
 pub mod profiles;
 pub mod query;
+pub mod script;
 pub mod transitions;
 
 pub use format::{Event, Input, Screenshot, Trace, TraceError, TraceWriter, Window};

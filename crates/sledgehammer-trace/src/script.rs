@@ -24,8 +24,8 @@
 //! (`steps` that many times). Key names are those of the trace tools (`W`, `SPACE`,
 //! `SHIFT`, `MOUSE_LEFT`, `F5`, ...).
 
+use crate::query::key_code;
 use serde::{Deserialize, Serialize};
-use sledgehammer_trace::query::key_code;
 
 /// Longest a script may run.
 pub const MAX_SCRIPT_MS: u64 = 8 * 60 * 60 * 1000;
@@ -256,4 +256,93 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Why an AI-run script may not press `keys` together, if it may not: the keys that
+/// Windows or a store overlay handles before the game does, and the developer's key.
+fn ai_key_problem(keys: &[u32]) -> Option<&'static str> {
+    let has = |k: &[u32]| keys.iter().any(|x| k.contains(x));
+    let alt = has(&[0x12, 0xA4, 0xA5]);
+    let ctrl = has(&[0x11, 0xA2, 0xA3]);
+    let shift = has(&[0x10, 0xA0, 0xA1]);
+    if keys.iter().any(|k| !(0x01..=0xFE).contains(k)) {
+        Some("it is not a keyboard key or a mouse button")
+    } else if has(&[0x5B, 0x5C]) {
+        Some("the Windows key leaves the game")
+    } else if has(&[0x13]) {
+        Some("Pause is the developer's key: it marks moments in the trace and starts a script")
+    } else if has(&[0x5F]) {
+        Some("the Sleep key suspends the PC")
+    } else if has(&[0x2C]) {
+        Some("Print Screen opens the Windows screenshot tool")
+    } else if keys.iter().any(|k| (0xA6..=0xB7).contains(k)) {
+        Some("browser, media and app keys start other programs")
+    } else if alt && has(&[0x09, 0x1B]) {
+        Some("Alt+Tab and Alt+Esc switch to another window")
+    } else if alt && has(&[0x73]) {
+        Some("Alt+F4 closes the game: the harness ends the session")
+    } else if ctrl && has(&[0x1B]) {
+        Some("Ctrl+Esc opens the Start menu, and with Shift the Task Manager")
+    } else if ctrl && alt && has(&[0x2E]) {
+        Some("Ctrl+Alt+Delete leaves the game")
+    } else if shift && has(&[0x09]) {
+        Some("Shift+Tab opens the Steam or GOG overlay")
+    } else if shift && has(&[0x72]) {
+        Some("Shift+F3 opens the Epic overlay")
+    } else {
+        None
+    }
+}
+
+/// Checks the steps of a script an AI model runs with nobody at the controls: every
+/// key must stay inside the game.
+///
+/// # Errors
+/// Names the first step that presses the Windows key, Pause (the developer's
+/// key), Sleep, Print Screen, a browser, media or app-launch key, something that is
+/// not a key at all, or one of the combos Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc,
+/// Ctrl+Alt+Delete, Shift+Tab and Shift+F3; or a step with an unknown key.
+pub fn check_ai_input(steps: &[Step]) -> Result<(), String> {
+    fn walk(steps: &[Step], path: &str) -> Result<(), String> {
+        for (i, s) in steps.iter().enumerate() {
+            let at = format!("{path}[{i}]");
+            if let Some(combo) = s.press.as_deref().or(s.hold.as_deref()) {
+                if let Some(why) = ai_key_problem(&keys(combo, &at)?) {
+                    return Err(format!("{at}: {combo} is not allowed: {why}"));
+                }
+            }
+            if let Some(inner) = &s.steps {
+                walk(inner, &format!("{at}.steps"))?;
+            }
+        }
+        Ok(())
+    }
+    walk(steps, "steps")
+}
+
+/// One step in words, for a person or a model reading a script: `press M`,
+/// `hold SHIFT+W for 2000 ms`, `wait 500 ms`.
+#[must_use]
+pub fn describe(step: &Step) -> String {
+    if let Some(ms) = step.wait_ms {
+        format!("wait {ms} ms")
+    } else if let Some(k) = &step.press {
+        match step.ms {
+            Some(ms) => format!("press {k} for {ms} ms"),
+            None => format!("press {k}"),
+        }
+    } else if let Some(k) = &step.hold {
+        format!("hold {k} for {} ms", step.ms.unwrap_or(0))
+    } else if let Some([dx, dy]) = step.mouse_move {
+        format!("move the mouse by {dx}, {dy}")
+    } else if let Some(b) = &step.click {
+        format!("click the {b} mouse button")
+    } else if let Some(m) = &step.marker {
+        format!("marker {m}")
+    } else if let (Some(n), Some(inner)) = (step.repeat, &step.steps) {
+        let inner: Vec<String> = inner.iter().map(describe).collect();
+        format!("{n} times: {}", inner.join(", "))
+    } else {
+        "nothing".to_owned()
+    }
 }
