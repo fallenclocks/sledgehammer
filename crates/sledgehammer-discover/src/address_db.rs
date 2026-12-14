@@ -865,7 +865,7 @@ pub(crate) fn harvest_image_for_db(
     let icf_rvas = locator_synth::detect_icf_shared_rvas(&catalog);
 
     let primary_rvas = collect_primary_rvas(image, &func_index);
-    let leaves = leaf::find(image, leaf_candidates(&catalog, &call_graph));
+    let leaves = leaf::find(image, leaf_candidates(image, &catalog, &call_graph));
     let mut string_hashes = collect_string_hashes(&catalog, &leaves);
     let mut rtti_slot_hashes = collect_rtti_slot_hashes(&catalog, &icf_rvas);
     let mut registry_hashes = collect_registry_hashes(&catalog);
@@ -986,13 +986,14 @@ pub(crate) fn harvest_image_for_db(
 
 /// Starts that a direct call, an RTTI vtable slot or a registry entry points at: the
 /// evidence [`leaf::find`] accepts for a function with no unwind data.
-fn leaf_candidates(catalog: &Catalog, call_graph: &CallGraph) -> Vec<u32> {
+fn leaf_candidates(image: &PeImage<'_>, catalog: &Catalog, call_graph: &CallGraph) -> Vec<u32> {
     let mut out: Vec<u32> = call_graph
         .to_edges()
         .calls
         .into_iter()
         .map(|(_, to)| to)
         .collect();
+    out.extend(call_graph.code_references().iter().copied());
     for cls in &catalog.classes {
         for vt in &cls.vtables {
             out.extend(vt.slots.iter().map(|s| s.0));
@@ -1001,6 +1002,33 @@ fn leaf_candidates(catalog: &Catalog, call_graph: &CallGraph) -> Vec<u32> {
     for reg in &catalog.registries {
         out.extend(reg.entries.iter().map(|e| e.target.0));
     }
+    out.extend(data_code_pointers(image));
+    out
+}
+
+/// Every aligned 64-bit value in a non-executable section that, taken as an address
+/// at the preferred image base, lands in code: function-pointer tables, callbacks
+/// and handlers stored in data. [`leaf::find`] still decodes each one before it
+/// counts.
+fn data_code_pointers(image: &PeImage<'_>) -> Vec<u32> {
+    let base = image.preferred_image_base();
+    let mut out = Vec::new();
+    for (_, bytes) in image.data_sections() {
+        for chunk in bytes.as_chunks::<8>().0 {
+            let value = u64::from_le_bytes(*chunk);
+            let Some(rva) = value.checked_sub(base) else {
+                continue;
+            };
+            let Ok(rva) = u32::try_from(rva) else {
+                continue;
+            };
+            if rva != 0 && image.is_code(u64::from(rva)) {
+                out.push(rva);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 

@@ -40,6 +40,10 @@ pub struct CallGraph {
     users: HashMap<u32, BTreeSet<u32>>,
     /// The subset of `globals` the function writes.
     writes: HashMap<u32, BTreeSet<u32>>,
+    /// Code that functions with unwind data point at without calling it: the target
+    /// of a `lea`, or of a jump that leaves the function for code no unwind range
+    /// covers. Candidates for [`crate::leaf`]. Not saved by [`CallGraph::to_edges`].
+    code_refs: BTreeSet<u32>,
 }
 
 impl CallGraph {
@@ -72,6 +76,14 @@ impl CallGraph {
                     g.callees.entry(from.0).or_default().insert(target);
                     g.callers.entry(target).or_default().insert(from.0);
                 }
+                // A jump to code that no unwind range covers leaves this function
+                // for one without unwind data.
+                if flow == FlowControl::UnconditionalBranch
+                    && image.is_code(u64::from(target))
+                    && image.runtime_function_for(target).is_none()
+                {
+                    g.code_refs.insert(target);
+                }
                 return;
             }
             if !insn.is_ip_rel_memory_operand() {
@@ -80,6 +92,10 @@ impl CallGraph {
             let Ok(target) = u32::try_from(insn.ip_rel_memory_address()) else {
                 return;
             };
+            if insn.mnemonic() == Mnemonic::Lea && image.is_code(u64::from(target)) {
+                g.code_refs.insert(target);
+                return;
+            }
             // Writable data only: mutable state. Constants and strings in read-only
             // sections are not "globals".
             let data = image
@@ -107,6 +123,13 @@ impl CallGraph {
             }
         });
         g
+    }
+
+    /// Code that functions with unwind data take the address of (`lea`) or jump to
+    /// outside any unwind range, sorted. Empty for a graph read back from edges.
+    #[must_use]
+    pub fn code_references(&self) -> &BTreeSet<u32> {
+        &self.code_refs
     }
 
     /// The graph as edge lists, sorted.
