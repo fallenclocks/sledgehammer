@@ -24,6 +24,10 @@ use crate::results::{ResultsLog, Status};
 /// Pause: drops a marker while recording, and starts a play script.
 const PAUSE_KEY: u32 = 0x13;
 
+/// Detail of the primitives cases in a process without the host's fixtures.
+const NO_FIXTURES: &str =
+    "no primitives fixtures in this process: only the dummy host exports them";
+
 /// How long the crash watcher may take to start before `crashwatch.watcher` fails.
 const WATCHER_GRACE: Duration = Duration::from_secs(20);
 
@@ -72,6 +76,8 @@ pub(crate) struct TestCore {
     audio: Option<AudioRecorder>,
     /// Game EXE SHA-256 captured during Stage 0.
     exe_sha256: Option<String>,
+    /// Crash scenario: one patch of each mechanism, kept in until the fault.
+    ledger_set: Option<crate::primitives::LedgerSet>,
 }
 
 impl TestCore {
@@ -96,6 +102,7 @@ impl TestCore {
             live: None,
             audio: None,
             exe_sha256: None,
+            ledger_set: None,
         }
     }
 
@@ -236,6 +243,10 @@ impl TestCore {
             self.start_recorder();
             return;
         }
+        if self.plan.scenario == Scenario::Primitives {
+            self.run_primitives();
+            return;
+        }
 
         let path = self.root.join(REDIRECT_DIR).join(ORIGINAL_FILE);
         let (status, detail) = match std::fs::read_to_string(&path) {
@@ -266,6 +277,81 @@ impl TestCore {
         let ok = value == 7 && caught == -2;
         let detail = format!("returned {value} (want 7); panic returned {caught} (want -2)");
         self.case(SEH_GUARDED_CALL, Status::from_ok(ok), &detail);
+    }
+
+    /// Primitives scenario: the four checks on the host's fixtures. Each case is written
+    /// as started first, so a fault names the check that caused it.
+    fn run_primitives(&mut self) {
+        use crate::primitives::{self, Fixtures};
+        let ids = [
+            PRIMITIVES_SESSION,
+            PRIMITIVES_CALL_SITE,
+            PRIMITIVES_VTABLE_COPY,
+            PRIMITIVES_SLOT_GUARDS,
+        ];
+        let fx = match Fixtures::find() {
+            Ok(Some(fx)) => fx,
+            Ok(None) => {
+                for id in ids {
+                    self.case(id, Status::Skip, NO_FIXTURES);
+                }
+                return;
+            }
+            Err(e) => {
+                for id in ids {
+                    self.case(id, Status::Fail, &e);
+                }
+                return;
+            }
+        };
+        let sha = self.exe_sha256.clone();
+        self.case(
+            PRIMITIVES_SESSION,
+            Status::Started,
+            "booting sessions over the live image",
+        );
+        let (status, detail) = primitives::session(&fx, sha.as_deref());
+        self.case(PRIMITIVES_SESSION, status, &detail);
+        self.case(
+            PRIMITIVES_CALL_SITE,
+            Status::Started,
+            "hooking a call site under load",
+        );
+        let (status, detail) = primitives::call_site(&fx);
+        self.case(PRIMITIVES_CALL_SITE, status, &detail);
+        self.case(
+            PRIMITIVES_VTABLE_COPY,
+            Status::Started,
+            "hooking one object's vtable",
+        );
+        let (status, detail) = primitives::vtable_copy(&fx);
+        self.case(PRIMITIVES_VTABLE_COPY, status, &detail);
+        self.case(
+            PRIMITIVES_SLOT_GUARDS,
+            Status::Started,
+            "guarding two slots from two threads",
+        );
+        let (status, detail) = primitives::slot_guards(&fx);
+        self.case(PRIMITIVES_SLOT_GUARDS, status, &detail);
+    }
+
+    /// Crash scenario: one patch of each mechanism and the ledger snapshot, before the
+    /// fault. The harness judges `crash.patch_ledger` from the report.
+    fn prepare_patch_ledger(&mut self) {
+        use crate::primitives::{self, Fixtures};
+        let (status, detail) = match (Fixtures::find(), &self.session) {
+            (Ok(None), _) => (Status::Skip, NO_FIXTURES.to_string()),
+            (Err(e), _) => (Status::Fail, e),
+            (Ok(Some(_)), None) => (Status::Fail, "no crashwatch session".to_string()),
+            (Ok(Some(fx)), Some(session)) => match primitives::ledger_set(&fx, session) {
+                Ok((set, expect)) => {
+                    self.ledger_set = Some(set);
+                    (Status::Started, expect)
+                }
+                Err(e) => (Status::Fail, e),
+            },
+        };
+        self.case(CRASH_PATCH_LEDGER, status, &detail);
     }
 
     /// Record scenario: starts the background recorder writing
@@ -637,11 +723,21 @@ impl Framework for TestCore {
         }
         match self.plan.scenario {
             Scenario::Crash if ticks >= self.plan.fault_after_frames => {
+                self.prepare_patch_ledger();
                 self.case(CRASH_GUARDED_FAULT, Status::Started, "faulting on purpose");
                 crate::fault::deliberate_fault();
             }
             Scenario::Full | Scenario::LateBoot if ticks >= self.plan.live_frames && !self.done => {
                 self.finish_live();
+            }
+            Scenario::Primitives if ticks >= self.plan.live_frames && !self.done => {
+                let (status, detail) = checks::present_frames(
+                    self.ticks,
+                    PRESENTS.load(Ordering::Acquire),
+                    self.present_path,
+                );
+                self.case(PRESENT_FRAMES, status, &detail);
+                self.finish();
             }
             Scenario::Record if ticks >= self.plan.live_frames && !self.done => {
                 self.finish_record();

@@ -279,7 +279,7 @@ fn run(
 
 /// Copies this process's main module into a new buffer laid out as mapped. Returns the
 /// load base, the copy and how many bytes could not be read (zero in the copy).
-fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
+pub fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
     // SAFETY: The main module's handle is its load address; no reference is taken.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
     if base == 0 {

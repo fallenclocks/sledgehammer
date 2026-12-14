@@ -123,6 +123,8 @@ struct CandidateScore {
     u: u32,
     v: u32,
     score: u32,
+    /// `false` when the only support is one shared neighbour plus a similar size.
+    admissible: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -443,11 +445,11 @@ impl<'a> MatchState<'a> {
     fn pass_exact_fingerprint(&mut self) {
         let mut old_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() || f.fingerprint.mnemonic_hash == 0 {
+            if self.old_match[u].is_some() || f.fingerprint.body_hash == 0 {
                 continue;
             }
             let key = (
-                f.fingerprint.mnemonic_hash,
+                f.fingerprint.body_hash,
                 f.fingerprint.cfg_hash,
                 f.fingerprint.const_hash,
             );
@@ -459,11 +461,11 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() || f.fingerprint.mnemonic_hash == 0 {
+            if self.new_matched_to[v].is_some() || f.fingerprint.body_hash == 0 {
                 continue;
             }
             let key = (
-                f.fingerprint.mnemonic_hash,
+                f.fingerprint.body_hash,
                 f.fingerprint.cfg_hash,
                 f.fingerprint.const_hash,
             );
@@ -478,11 +480,11 @@ impl<'a> MatchState<'a> {
                 continue;
             }
             let f = self.old_fns[u];
-            if f.size < MIN_EXACT_FP_BYTES || f.fingerprint.mnemonic_hash == 0 {
+            if f.size < MIN_EXACT_FP_BYTES || f.fingerprint.body_hash == 0 {
                 continue;
             }
             let key = (
-                f.fingerprint.mnemonic_hash,
+                f.fingerprint.body_hash,
                 f.fingerprint.cfg_hash,
                 f.fingerprint.const_hash,
             );
@@ -608,13 +610,18 @@ impl<'a> MatchState<'a> {
                 }
                 let u = (key >> 32) as u32;
                 let v = (key & 0xFFFF_FFFF) as u32;
-                let score = score_wave_candidate(
+                let (score, admissible) = score_wave_candidate(
                     self.old_fns[u as usize],
                     self.new_fns[v as usize],
                     shared_callers,
                     shared_callees,
                 );
-                scored.push(CandidateScore { u, v, score });
+                scored.push(CandidateScore {
+                    u,
+                    v,
+                    score,
+                    admissible,
+                });
             }
 
             touched_u.clear();
@@ -626,6 +633,7 @@ impl<'a> MatchState<'a> {
                 let u = scored[s_idx].u;
                 let mut best_v = 0u32;
                 let mut best_score = 0u32;
+                let mut best_admissible = false;
                 let mut second_score = 0u32;
                 while s_idx < scored.len() && scored[s_idx].u == u {
                     let cand = scored[s_idx];
@@ -638,12 +646,17 @@ impl<'a> MatchState<'a> {
                         second_score = best_score;
                         best_score = cand.score;
                         best_v = cand.v;
+                        best_admissible = cand.admissible;
                     } else if cand.score > second_score {
                         second_score = cand.score;
                     }
                     s_idx += 1;
                 }
-                if best_score >= MIN_WAVE_SCORE {
+                if best_score >= MIN_WAVE_SCORE && !best_admissible {
+                    // Weak pairs still compete (they keep a better-looking rival from
+                    // winning by default) but are never committed.
+                    wave_ambiguous[u as usize] = true;
+                } else if best_score >= MIN_WAVE_SCORE {
                     if best_score >= second_score.saturating_add(MIN_WAVE_MARGIN) {
                         u_proposals[u as usize] =
                             Some((best_v, best_score, best_score - second_score));
@@ -825,33 +838,41 @@ fn count_shared_sorted(a: &[u64], b: &[u64]) -> u32 {
     shared
 }
 
+/// Body agreement a wave pair needs when only one matched neighbour vouches for it.
+const MIN_WAVE_BODY_AGREEMENT: u32 = 3;
+
 fn score_wave_candidate(
     old_fn: &FunctionRecord,
     new_fn: &FunctionRecord,
     shared_callers: u32,
     shared_callees: u32,
-) -> u32 {
+) -> (u32, bool) {
     let ofp = &old_fn.fingerprint;
     let nfp = &new_fn.fingerprint;
-    let mut score = shared_callers
-        .saturating_mul(4)
-        .saturating_add(shared_callees.saturating_mul(4));
+    let witnesses = shared_callers.saturating_add(shared_callees);
+    let mut body = 0u32;
+    if ofp.body_hash != 0 && ofp.body_hash == nfp.body_hash {
+        body = body.saturating_add(8);
+    }
     if ofp.mnemonic_hash != 0 && ofp.mnemonic_hash == nfp.mnemonic_hash {
-        score = score.saturating_add(6);
+        body = body.saturating_add(6);
     }
     if ofp.mnemonic_hash != 0 && ofp.cfg_hash == nfp.cfg_hash {
-        score = score.saturating_add(3);
+        body = body.saturating_add(3);
     }
-    score = score.saturating_add(
+    body = body.saturating_add(
         count_shared_sorted(&ofp.string_hashes, &nfp.string_hashes).saturating_mul(5),
     );
     if ofp.const_hash != 0 && ofp.const_hash == nfp.const_hash {
-        score = score.saturating_add(4);
+        body = body.saturating_add(4);
     }
+    let mut score = witnesses.saturating_mul(4).saturating_add(body);
     if close_byte_size(old_fn.size, new_fn.size) {
         score = score.saturating_add(2);
     }
-    score
+    // Size alone is not evidence: with a single witness the bodies must agree on something.
+    let admissible = witnesses >= 2 || (witnesses >= 1 && body >= MIN_WAVE_BODY_AGREEMENT);
+    (score, admissible)
 }
 
 fn run_matcher<'a>(
