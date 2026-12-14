@@ -114,7 +114,7 @@ def own_name(name: str) -> str:
     if name.startswith("??") and not name.startswith("??$"):
         # A special member (`??0` constructor, `??1` destructor, `??_G` deleting
         # destructor, an operator): its code is its own name.
-        own = name[2:4] if name[2:3] == "_" else name[2:3]
+        return name[2:4] if name[2:3] == "_" else name[2:3]
     elif name.startswith("?"):
         own = name[1:].split("@", 1)[0]
     else:

@@ -219,6 +219,9 @@ struct MatchState<'a> {
     contested_new: Vec<bool>,
     /// Pairs undone because their neighbours contradicted them.
     contradicted: usize,
+    /// Sides of an undone pair. Never committed again.
+    undone_old: Vec<bool>,
+    undone_new: Vec<bool>,
 }
 
 impl<'a> MatchState<'a> {
@@ -234,6 +237,8 @@ impl<'a> MatchState<'a> {
             contested_old: vec![false; n_old],
             contested_new: vec![false; n_new],
             contradicted: 0,
+            undone_old: vec![false; n_old],
+            undone_new: vec![false; n_new],
         }
     }
 
@@ -241,7 +246,11 @@ impl<'a> MatchState<'a> {
         if self.old_match[u].is_some() || self.new_matched_to[v].is_some() {
             return false;
         }
-        if self.contested_old[u] || self.contested_new[v] {
+        if self.contested_old[u]
+            || self.contested_new[v]
+            || self.undone_old[u]
+            || self.undone_new[v]
+        {
             // Two exact roads read this function differently: neither is trusted, and
             // nothing weaker may settle it either.
             self.ambiguous_flag[u] = true;
@@ -579,8 +588,13 @@ impl<'a> MatchState<'a> {
     /// both sides are left ambiguous: unique evidence (a slot, a string set, a body)
     /// can still name the wrong function when the right one changed and a lookalike
     /// stayed. Repeats until nothing more is undone, since each undo removes evidence.
-    fn drop_contradicted(&mut self, old_adj: &DenseAdjacency, new_adj: &DenseAdjacency) {
-        for _ in 0..MAX_PRUNE_ROUNDS {
+    fn drop_contradicted(
+        &mut self,
+        old_adj: &DenseAdjacency,
+        new_adj: &DenseAdjacency,
+        final_check: bool,
+    ) {
+        for round in 0..MAX_PRUNE_ROUNDS {
             let mut undo: Vec<(usize, usize)> = Vec::new();
             for (u, hit) in self.old_match.iter().enumerate() {
                 let Some(hit) = hit else { continue };
@@ -618,7 +632,20 @@ impl<'a> MatchState<'a> {
                     absorbed_by_caller(u, v, agree_callers, old_adj, new_adj, to_new)
                         || absorbed_by_caller(v, u, agree_callers, new_adj, old_adj, to_old)
                 };
-                if contradicted || absorbed() {
+                // Strings and bodies move with inlining: once every pass has run, a
+                // pair on that evidence alone must have a caller that vouches for it
+                // whenever the old function had callers at all. Checked once, on the pairs
+                // as the passes left them, so one undo does not undo a whole chain.
+                // (The old side only: a caller new in the new build vouches for nothing
+                // and says nothing against either.)
+                let has_callers = old_adj.callers[u].iter().any(|&x| x as usize != u);
+                let body_only = matches!(
+                    hit.reason,
+                    MatchReason::ExactUniqueStrings | MatchReason::ExactFingerprint
+                );
+                let unsupported =
+                    final_check && round == 0 && body_only && has_callers && agree_callers == 0;
+                if contradicted || unsupported || absorbed() {
                     undo.push((u, v));
                 }
             }
@@ -629,8 +656,8 @@ impl<'a> MatchState<'a> {
                 self.old_match[u] = None;
                 self.new_matched_to[v] = None;
                 self.ambiguous_flag[u] = true;
-                self.contested_old[u] = true;
-                self.contested_new[v] = true;
+                self.undone_old[u] = true;
+                self.undone_new[v] = true;
                 self.contradicted += 1;
             }
         }
@@ -1093,9 +1120,9 @@ fn run_passes<'a>(
     if let Some(old_cg) = old_cg {
         let old_adj = DenseAdjacency::build(&state.old_fns, old_cg);
         let new_adj = DenseAdjacency::build(&state.new_fns, new_cg);
-        state.drop_contradicted(&old_adj, &new_adj);
+        state.drop_contradicted(&old_adj, &new_adj, false);
         state.pass_callgraph_wave(&old_adj, &new_adj);
-        state.drop_contradicted(&old_adj, &new_adj);
+        state.drop_contradicted(&old_adj, &new_adj, true);
     }
     state
 }
@@ -1605,7 +1632,7 @@ mod tests {
         state.commit(2, 3, MatchReason::ExactFingerprint, 85, 85);
         let old_adj = adjacency(3, &[(0, 1), (0, 2)]);
         let new_adj = adjacency(4, &[(0, 1), (0, 2)]);
-        state.drop_contradicted(&old_adj, &new_adj);
+        state.drop_contradicted(&old_adj, &new_adj, false);
 
         assert!(state.old_match[2].is_none());
         assert!(state.ambiguous_flag[2]);

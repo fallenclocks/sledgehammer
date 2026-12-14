@@ -215,11 +215,14 @@ fn two_exact_roads_that_disagree_are_counted_and_neither_is_paired() {
         .iter()
         .filter(|m| m.reason == MatchReason::Ambiguous)
         .collect();
-    assert_eq!(contested.len(), 2, "{:?}", report.matches);
+    // The function after them in the chain is left too: only its string names it,
+    // and its one caller is one of the two, so no caller vouches for the pair.
+    assert_eq!(contested.len(), 3, "{:?}", report.matches);
+    assert_eq!(report.counts.contradicted, 1, "{:?}", report.counts);
     assert!(contested.iter().all(|m| m.new_rva.is_none()));
     assert_eq!(
         report.counts.matched_total,
-        FUNCTIONS - 2,
+        FUNCTIONS - 3,
         "{:?}",
         report.counts
     );
