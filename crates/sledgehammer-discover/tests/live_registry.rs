@@ -188,6 +188,38 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
 }
 
 #[test]
+fn objects_packed_side_by_side_are_read_only_to_the_next_one() {
+    // An array of fields: past its four words, each object's row would show the next
+    // object's name and offset, two more readings. No object reaches into the next.
+    let mut p = Process::new();
+    let vt = p.vtable(&[0x1040, 0x1050]);
+    let mut words = Vec::new();
+    for (name, offset) in FIELDS {
+        let name = p.text(name);
+        words.extend([vt, name, offset, 4]);
+    }
+    p.object(&words);
+    let scan = read_registries(
+        &p.memory(),
+        &Process::regions(),
+        &map(),
+        &RegistryOptions::default(),
+    );
+    assert!(scan.rejected.is_empty(), "{:#?}", scan.rejected);
+    assert_eq!(scan.groups.len(), 1, "{scan:#?}");
+    assert_eq!(
+        (scan.groups[0].name_field, scan.groups[0].value_field),
+        (8, 16)
+    );
+    let got: BTreeMap<&str, u64> = scan.groups[0]
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.value))
+        .collect();
+    assert_eq!(got, FIELDS.into_iter().collect());
+}
+
+#[test]
 fn a_group_smaller_than_the_minimum_is_not_read() {
     let p = process(None);
     let options = RegistryOptions {

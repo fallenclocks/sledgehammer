@@ -202,6 +202,15 @@ fn agrees(step: &PrologStep, insn: &Instruction, steps: &[PrologStep], frame_reg
                 && insn.op0_kind() == OpKind::Register
                 && register_number(insn.op0_register()) == Some(step.info)
         }
+        // LLVM reserves 8 bytes with `push rax`: a push of any register.
+        UWOP_ALLOC_SMALL
+            if step.value == 8
+                && insn.mnemonic() == Mnemonic::Push
+                && insn.op0_kind() == OpKind::Register
+                && register_number(insn.op0_register()).is_some() =>
+        {
+            true
+        }
         UWOP_ALLOC_SMALL | UWOP_ALLOC_LARGE => {
             // `sub rsp, imm`, or `sub rsp, rax` after `mov eax, imm; call __chkstk`.
             insn.mnemonic() == Mnemonic::Sub
@@ -629,7 +638,13 @@ mod tests {
         assert!(body_decodes(&code));
         assert!(!body_decodes(&[0x48, 0x83, 0xEC, 0x20])); // runs off the end
         assert!(!body_decodes(&[0xFA, 0xC3])); // cli: privileged
-                                               // A call that does not return, then LLVM's trap.
+                                               // LLVM's 8-byte reservation: `push rax`, described as `alloc 8`.
+        let push_rax = [0x50, 0x48, 0x89, 0x0C, 0x24, 0x59, 0xC3];
+        assert_eq!(
+            prologue_agrees(&push_rax, &[0x01, 0x01, 0x01, 0x00, 0x01, 0x02]),
+            PrologueCheck::TooFew
+        );
+        // A call that does not return, then LLVM's trap.
         assert!(body_decodes(&[0xE8, 0, 0, 0, 0, 0x0F, 0x0B]));
     }
 
