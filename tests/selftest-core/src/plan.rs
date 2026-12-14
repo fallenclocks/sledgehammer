@@ -76,6 +76,14 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_record_structure_max_functions() -> usize {
+    5000
+}
+
+const fn default_record_audio_sample_rate() -> u32 {
+    16_000
+}
+
 /// One launch's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +144,19 @@ pub struct Plan {
     /// what each pass adds into the same file (0: once).
     #[serde(default)]
     pub record_harvest_every_seconds: u64,
+    /// Record scenario: also emit a metadata-only `sledgehammer.structure/2` batch during
+    /// in-process harvest passes.
+    #[serde(default)]
+    pub record_structure: bool,
+    /// Record scenario: maximum functions included in the live structure harvest pass.
+    #[serde(default = "default_record_structure_max_functions")]
+    pub record_structure_max_functions: usize,
+    /// Record scenario: capture synchronized microphone narration audio beside the trace.
+    #[serde(default)]
+    pub record_audio: bool,
+    /// Record scenario: sample rate in Hz for synchronized narration audio capture.
+    #[serde(default = "default_record_audio_sample_rate")]
+    pub record_audio_sample_rate: u32,
 }
 
 impl Default for Plan {
@@ -156,6 +177,10 @@ impl Default for Plan {
             play_start_now: false,
             record_harvest_seconds: 0,
             record_harvest_every_seconds: 0,
+            record_structure: false,
+            record_structure_max_functions: default_record_structure_max_functions(),
+            record_audio: false,
+            record_audio_sample_rate: default_record_audio_sample_rate(),
         }
     }
 }
@@ -237,6 +262,16 @@ impl Plan {
                 "record_harvest_seconds must be at most 3600",
             ));
         }
+        if self.record_structure && self.record_structure_max_functions == 0 {
+            return Err(PlanError::Invalid(
+                "record_structure_max_functions must be at least 1",
+            ));
+        }
+        if self.record_audio && !(8_000..=192_000).contains(&self.record_audio_sample_rate) {
+            return Err(PlanError::Invalid(
+                "record_audio_sample_rate must be 8000 to 192000",
+            ));
+        }
         if let Some(p) = &self.play_script {
             if self.scenario != Scenario::Record {
                 return Err(PlanError::Invalid(
@@ -274,6 +309,10 @@ mod tests {
         assert_eq!(plan.scenario, Scenario::Full);
         assert_eq!(plan.live_frames, 600);
         assert!(plan.expect_game_opens);
+        assert!(!plan.record_structure);
+        assert_eq!(plan.record_structure_max_functions, 5000);
+        assert!(!plan.record_audio);
+        assert_eq!(plan.record_audio_sample_rate, 16_000);
         assert_eq!(Plan::parse("{}").unwrap(), Plan::default());
     }
 
@@ -312,6 +351,8 @@ mod tests {
             r#"{"scenario":"record","play_script":"../x.json"}"#,
             r#"{"scenario":"record","record_harvest_seconds":4000}"#,
             r#"{"scenario":"record","record_harvest_every_seconds":5}"#,
+            r#"{"scenario":"record","record_structure":true,"record_structure_max_functions":0}"#,
+            r#"{"scenario":"record","record_audio":true,"record_audio_sample_rate":0}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
@@ -331,6 +372,14 @@ mod tests {
         assert_eq!(plan.record_harvest_seconds, 0);
         let plan = Plan::parse(r#"{"scenario":"record","record_harvest_seconds":120}"#).unwrap();
         assert_eq!(plan.record_harvest_seconds, 120);
+        let plan = Plan::parse(
+            r#"{"scenario":"record","record_structure":true,"record_structure_max_functions":2500,"record_audio":true,"record_audio_sample_rate":48000}"#,
+        )
+        .unwrap();
+        assert!(plan.record_structure);
+        assert_eq!(plan.record_structure_max_functions, 2500);
+        assert!(plan.record_audio);
+        assert_eq!(plan.record_audio_sample_rate, 48_000);
     }
 
     #[test]

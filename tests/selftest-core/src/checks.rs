@@ -50,6 +50,9 @@ pub const RECORD_HARVEST: &str = "record.harvest";
 /// Record scenario: the live link (the pipe the MCP `live_*` tools use) is open. Not in
 /// the case list, like [`RECORD_HARVEST`].
 pub const RECORD_LIVE: &str = "record.live";
+/// Record scenario: synchronized microphone narration audio capture. Not in the case
+/// list, like [`RECORD_HARVEST`]; skipped cleanly when no input device is available.
+pub const RECORD_AUDIO: &str = "record.audio";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";

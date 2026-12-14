@@ -62,6 +62,28 @@ Private offline projects (share only the report's counts.json):
         [--prologue-len N] [--json]
                                         compile a stripped O(1) runtime lookup table
                                         (sledgehammer.runtime-table/1) for one exact build
+  address-db --exe <game.exe> --out <db.json> [--runtime-out <rt.json>]
+        [--domain <name>] [--json]
+                                        build a clean-room universal address database
+                                        (sledgehammer.address-db/1) and optional runtime table
+  match-builds --old-exe <old.exe> --new-exe <new.exe> [--old-db <db.json>]
+        [--out-db <new_db.json>] [--out-report <report.json>]
+        [--runtime-out <rt.json>] [--json]
+                                        match all functions across two builds or migrate
+                                        an existing AddressDb preserving stable IDs
+  scan-reflection --exe <game.exe> --out <reflection.json> [--json]
+                                        detect custom reflection call-site clusters and
+                                        static descriptor tables (sledgehammer.reflection-scan/1)
+  auto-bind --exe <game.exe> [--reflection <refl.json>] [--observations <obs.json>]
+        --out <dir> [--compile-runtime] [--prologue-len N] [--json]
+                                        deterministically bind registries, RTTI slots,
+                                        verified watchpoints, and sdk.rs without human naming
+  narration-align --trace <session.shtrace> --transcript <file.srt|.vtt|.json>
+        [--audio-sync <sync.json>] [--audio-wav <session.wav>] [--offset-ms N]
+        [--pre-ms N] [--post-ms N] [--query <phrase>] [--out-json <out.json>]
+        [--out-html <player.html>] [--out-plan <diff_plan.json>] [--json]
+                                        align spoken narration with trace windows, rank
+                                        lift, generate differential plan and HTML player
   differential --recordings <folder> --plan <json> [--limit N]
   freeze --recordings <folder> --plan <proposal.json>
   compare [--project <project>] --recordings <folder> --plan <json>
@@ -342,6 +364,21 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "compile-runtime" {
         return run_compile_runtime(rest);
+    }
+    if command == "address-db" {
+        return run_address_db(rest);
+    }
+    if command == "match-builds" {
+        return run_match_builds(rest);
+    }
+    if command == "scan-reflection" {
+        return run_scan_reflection(rest);
+    }
+    if command == "auto-bind" {
+        return run_auto_bind(rest);
+    }
+    if command == "narration-align" {
+        return run_narration_align(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -3006,6 +3043,721 @@ fn run_compile_runtime(args: &[String]) -> Result<ExitCode, String> {
             "compile-runtime {}: {total} entries ({active} active, {quarantined} quarantined, {with_prologue} with prologue, {icf_shared} icf_shared)\n  out: {out_path}",
             runtime.build
         );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_bytes_atomic(out_file: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let out_p = Path::new(out_file);
+    let parent = out_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.persist(out_p)
+        .map_err(|e| format!("{out_file}: {}", e.error))?;
+    Ok(())
+}
+
+fn parse_prologue_len(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        Some(v) => {
+            let len: usize = v
+                .parse()
+                .map_err(|_| "--prologue-len needs 0 or an integer in 8..=16".to_owned())?;
+            if len != 0 && !(8..=16).contains(&len) {
+                return Err(format!(
+                    "invalid --prologue-len {len} (expected 0 to disable or 8..=16)"
+                ));
+            }
+            Ok(len)
+        }
+        None => Ok(12),
+    }
+}
+
+fn run_address_db(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::address_db::{build_address_db, export_runtime_table};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for address-db: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--out" | "--runtime-out" | "--domain")
+            || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for address-db: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("address-db needs --exe <game.exe>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("address-db needs --out <db.json>")?;
+    let runtime_out = flags.get("--runtime-out").copied();
+    let domain = flags.get("--domain").copied();
+    if domain.is_some() && runtime_out.is_none() {
+        return Err("--domain requires --runtime-out <rt.json>".into());
+    }
+
+    let bytes = read(exe_path)?;
+    let img = image(exe_path, &bytes)?;
+    let sha = file_sha256(&bytes);
+
+    let db = build_address_db(&img, &sha)?;
+    write_pretty_json_atomic(out_path, &db)?;
+
+    let runtime_entries = if let Some(rt_path) = runtime_out {
+        let rt = export_runtime_table(&db, domain)?;
+        write_pretty_json_atomic(rt_path, &rt)?;
+        Some(rt.entries.len())
+    } else {
+        None
+    };
+
+    if json {
+        print(&serde_json::json!({
+            "schema": db.schema,
+            "build": db.build,
+            "revision": db.revision,
+            "counts": db.counts,
+            "out": out_path,
+            "runtime_out": runtime_out,
+            "runtime_entries": runtime_entries,
+        }))?;
+    } else {
+        println!(
+            "address-db {}: {} functions ({} split, {} icf_shared, {} rtti, {} registry, {} strings), {} vtables\n  out: {out_path}",
+            db.build,
+            db.counts.total_functions,
+            db.counts.split_functions,
+            db.counts.icf_shared_functions,
+            db.counts.rtti_vtable_methods,
+            db.counts.registry_named_functions,
+            db.counts.string_backed_functions,
+            db.counts.vtables
+        );
+        if let Some(rt_path) = runtime_out {
+            println!(
+                "  runtime_out: {rt_path} ({} entries)",
+                runtime_entries.unwrap_or(0)
+            );
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::address_db::{export_runtime_table, AddressDb};
+    use sledgehammer_discover::match_builds::{
+        match_builds, migrate_address_db, migrate_address_db_with_old_image,
+    };
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for match-builds: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--old-exe" | "--new-exe" | "--old-db" | "--out-db" | "--out-report" | "--runtime-out"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for match-builds: {flag}"
+            ));
+        }
+    }
+
+    let old_exe_path = flags.get("--old-exe").copied();
+    let new_exe_path = flags
+        .get("--new-exe")
+        .copied()
+        .ok_or("match-builds needs --new-exe <new.exe>")?;
+    let old_db_path = flags.get("--old-db").copied();
+    let out_db_path = flags.get("--out-db").copied();
+    let out_report_path = flags.get("--out-report").copied();
+    let runtime_out_path = flags.get("--runtime-out").copied();
+
+    if old_db_path.is_none() && old_exe_path.is_none() {
+        return Err("match-builds needs --old-exe <old.exe> (or --old-db <db.json>)".into());
+    }
+    if old_db_path.is_none() && (out_db_path.is_some() || runtime_out_path.is_some()) {
+        return Err("--out-db and --runtime-out require --old-db <db.json>".into());
+    }
+
+    let new_bytes = read(new_exe_path)?;
+    let new_img = image(new_exe_path, &new_bytes)?;
+    let new_sha = file_sha256(&new_bytes);
+
+    let old_loaded = old_exe_path
+        .map(|p| -> Result<(Vec<u8>, String), String> {
+            let b = read(p)?;
+            let sha = file_sha256(&b);
+            Ok((b, sha))
+        })
+        .transpose()?;
+    let old_img = match (&old_loaded, old_exe_path) {
+        (Some((bytes, _)), Some(path)) => Some(image(path, bytes)?),
+        _ => None,
+    };
+
+    let (migrated_db, report) = if let Some(db_path) = old_db_path {
+        let db_bytes = read_private_input_with_limit(Path::new(db_path), 256 * 1024 * 1024)?;
+        let old_db: AddressDb = serde_json::from_slice(&db_bytes)
+            .map_err(|e| format!("{db_path}: invalid AddressDb JSON: {e}"))?;
+        if let (Some((_, old_sha)), Some(ref o_img)) = (&old_loaded, &old_img) {
+            if !old_db.build.eq_ignore_ascii_case(old_sha) {
+                return Err(format!(
+                    "old-db build '{}' does not match --old-exe SHA-256 '{old_sha}'",
+                    old_db.build
+                ));
+            }
+            let (new_db, report) =
+                migrate_address_db_with_old_image(&old_db, o_img, &new_img, &new_sha)?;
+            (Some(new_db), report)
+        } else {
+            let (new_db, report) = migrate_address_db(&old_db, &new_img, &new_sha)?;
+            (Some(new_db), report)
+        }
+    } else {
+        let (_, old_sha) = old_loaded.as_ref().ok_or("missing --old-exe")?;
+        let o_img = old_img.as_ref().ok_or("missing --old-exe")?;
+        let report = match_builds(o_img, old_sha, &new_img, &new_sha)?;
+        (None, report)
+    };
+
+    if let Some(ref new_db) = migrated_db {
+        if let Some(out_db) = out_db_path {
+            write_pretty_json_atomic(out_db, new_db)?;
+        }
+        if let Some(rt_out) = runtime_out_path {
+            let rt = export_runtime_table(new_db, None)?;
+            write_pretty_json_atomic(rt_out, &rt)?;
+        }
+    }
+    if let Some(out_report) = out_report_path {
+        write_pretty_json_atomic(out_report, &report)?;
+    }
+
+    if json || (out_db_path.is_none() && out_report_path.is_none() && runtime_out_path.is_none()) {
+        print(&report)?;
+    } else {
+        println!(
+            "match-builds {} -> {}: matched {}/{} ({:.2}%), rtti={}, reg={}, str={}, fp={}, wave={}, ambig={}, unmatched={}",
+            &report.old_build[..12.min(report.old_build.len())],
+            &report.new_build[..12.min(report.new_build.len())],
+            report.counts.matched_total,
+            report.counts.old_functions,
+            f64::from(report.counts.match_rate_bps) / 100.0,
+            report.counts.matched_rtti_slot,
+            report.counts.matched_registry,
+            report.counts.matched_strings,
+            report.counts.matched_fingerprint,
+            report.counts.matched_callgraph_wave,
+            report.counts.ambiguous,
+            report.counts.unmatched,
+        );
+        if let Some(p) = out_db_path {
+            println!("  out_db: {p}");
+        }
+        if let Some(p) = out_report_path {
+            println!("  out_report: {p}");
+        }
+        if let Some(p) = runtime_out_path {
+            println!("  runtime_out: {p}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::reflection_scan::scan_reflection;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for scan-reflection: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--out") || flags.insert(flag, value).is_some() {
+            return Err(format!(
+                "unexpected or duplicate option for scan-reflection: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("scan-reflection needs --exe <game.exe>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("scan-reflection needs --out <reflection.json>")?;
+
+    let bytes = read(exe_path)?;
+    let img = image(exe_path, &bytes)?;
+    let sha = file_sha256(&bytes);
+
+    let report = scan_reflection(&img, &sha);
+    write_pretty_json_atomic(out_path, &report)?;
+
+    if json {
+        print(&serde_json::json!({
+            "schema": report.schema,
+            "build": report.build,
+            "verified": report.verified,
+            "counts": report.counts,
+            "out": out_path,
+        }))?;
+    } else {
+        println!(
+            "scan-reflection {}: {} call_site cluster(s), {} table cluster(s), {} fields, {} distinct types\n  out: {out_path} (holds game identifiers: keep on your PC)",
+            report.build,
+            report.counts.call_site_clusters,
+            report.counts.table_clusters,
+            report.counts.total_fields,
+            report.counts.distinct_types
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::auto_bind::{
+        auto_bind, AutoBindOptions, ReflectionSnapshot, WatchpointObservationBatch,
+    };
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut compile_runtime = false;
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        match flag {
+            "--json" => {
+                json = true;
+                continue;
+            }
+            "--compile-runtime" => {
+                compile_runtime = true;
+                continue;
+            }
+            _ => {}
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for auto-bind: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--exe" | "--reflection" | "--observations" | "--out" | "--prologue-len"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for auto-bind: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("auto-bind needs --exe <game.exe>")?;
+    let out_dir = flags
+        .get("--out")
+        .copied()
+        .ok_or("auto-bind needs --out <dir>")?;
+    let prologue_len = parse_prologue_len(flags.get("--prologue-len").copied())?;
+
+    let reflection = flags
+        .get("--reflection")
+        .copied()
+        .map(|p| -> Result<ReflectionSnapshot, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), 64 * 1024 * 1024)?;
+            ReflectionSnapshot::parse_json(&bytes)
+        })
+        .transpose()?;
+
+    let watchpoint_observations = flags
+        .get("--observations")
+        .copied()
+        .map(|p| -> Result<WatchpointObservationBatch, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), 64 * 1024 * 1024)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{p}: invalid watchpoint observation JSON: {e}"))
+        })
+        .transpose()?;
+
+    let exe_bytes = read(exe_path)?;
+    let img = image(exe_path, &exe_bytes)?;
+    let sha = file_sha256(&exe_bytes);
+
+    let opts = AutoBindOptions {
+        reflection,
+        watchpoint_observations,
+        prologue_len,
+        compile_runtime,
+        ..AutoBindOptions::default()
+    };
+
+    let output = auto_bind(&img, &sha, &opts)?;
+
+    let out_root = Path::new(out_dir);
+    std::fs::create_dir_all(out_root).map_err(|e| format!("{out_dir}: {e}"))?;
+    let anchors_path = out_root.join("anchors.json");
+    let sdk_path = out_root.join("sdk.rs");
+    let runtime_path = out_root.join("runtime.json");
+
+    let anchors_str = anchors_path.to_string_lossy().into_owned();
+    let sdk_str = sdk_path.to_string_lossy().into_owned();
+    write_pretty_json_atomic(&anchors_str, &output.table)?;
+    write_bytes_atomic(&sdk_str, output.sdk_rs.as_bytes())?;
+
+    let runtime_out = if let Some(ref rt) = output.runtime_table {
+        let rt_str = runtime_path.to_string_lossy().into_owned();
+        write_pretty_json_atomic(&rt_str, rt)?;
+        Some(rt_str)
+    } else {
+        None
+    };
+
+    if json {
+        print(&serde_json::json!({
+            "build": sha,
+            "counts": output.counts,
+            "out_dir": out_dir,
+            "anchors_path": anchors_str,
+            "sdk_path": sdk_str,
+            "runtime_path": runtime_out,
+        }))?;
+    } else {
+        println!(
+            "auto-bind {sha}: registry={}, rtti={}, watchpoint_fields={}, reflection_fields={}, icf_tagged={}, skipped={}",
+            output.counts.registry_bound,
+            output.counts.rtti_bound,
+            output.counts.watchpoint_fields_bound,
+            output.counts.reflection_fields_emitted,
+            output.counts.icf_tagged,
+            output.counts.skipped,
+        );
+        if compile_runtime {
+            println!(
+                "  runtime: {} resolved, {} quarantined -> {}",
+                output.counts.runtime_resolved,
+                output.counts.runtime_quarantined,
+                runtime_out.as_deref().unwrap_or("")
+            );
+        }
+        println!("  out: {anchors_str}, {sdk_str} (hold game names: keep on your PC)");
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn relative_forward_path(base_file: &Path, target_file: &Path) -> String {
+    let abs_base_dir = std::path::absolute(base_file)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let abs_target = std::path::absolute(target_file).ok();
+    if let (Some(base_dir), Some(target)) = (abs_base_dir, abs_target) {
+        let b_comps: Vec<_> = base_dir.components().collect();
+        let t_comps: Vec<_> = target.components().collect();
+        let common = b_comps
+            .iter()
+            .zip(&t_comps)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > 0 {
+            let mut parts: Vec<String> = vec!["..".to_owned(); b_comps.len() - common];
+            for c in &t_comps[common..] {
+                parts.push(c.as_os_str().to_string_lossy().into_owned());
+            }
+            if !parts.is_empty() {
+                return parts.join("/");
+            }
+        }
+    }
+    target_file.file_name().map_or_else(
+        || target_file.to_string_lossy().replace('\\', "/"),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn run_narration_align(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::narration_report::{
+        build_narration_report_with_trace_sha256, render_narration_html,
+    };
+    use sledgehammer_scan::is_valid_sha256;
+    use sledgehammer_trace::narration::{parse_transcript, NarrationCorrelateOptions};
+    use sledgehammer_trace::Trace;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for narration-align: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--trace"
+                | "--transcript"
+                | "--audio-sync"
+                | "--audio-wav"
+                | "--offset-ms"
+                | "--pre-ms"
+                | "--post-ms"
+                | "--query"
+                | "--out-json"
+                | "--out-html"
+                | "--out-plan"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for narration-align: {flag}"
+            ));
+        }
+    }
+
+    let trace_path = flags
+        .get("--trace")
+        .copied()
+        .ok_or("narration-align needs --trace <session.shtrace>")?;
+    let transcript_path = flags
+        .get("--transcript")
+        .copied()
+        .ok_or("narration-align needs --transcript <file.srt|.vtt|.json>")?;
+    let query = flags.get("--query").copied();
+    let out_json = flags.get("--out-json").copied();
+    let out_html = flags.get("--out-html").copied();
+    let out_plan = flags.get("--out-plan").copied();
+
+    if out_plan.is_some() && query.is_none_or(|q| q.trim().is_empty()) {
+        return Err("--out-plan requires a non-empty --query <phrase>".into());
+    }
+
+    let offset_ms: i64 = match flags.get("--offset-ms").copied() {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| "--offset-ms needs a signed integer".to_owned())?,
+        None => 0,
+    };
+    let mut opts = NarrationCorrelateOptions::default();
+    if let Some(raw) = flags.get("--pre-ms").copied() {
+        opts.pre_ms = raw
+            .parse()
+            .map_err(|_| "--pre-ms needs a non-negative integer".to_owned())?;
+    }
+    if let Some(raw) = flags.get("--post-ms").copied() {
+        opts.post_ms = raw
+            .parse()
+            .map_err(|_| "--post-ms needs a non-negative integer".to_owned())?;
+    }
+
+    let trace_bytes = read_private_input_with_limit(Path::new(trace_path), 128 * 1024 * 1024)?;
+    let trace_sha = file_sha256(&trace_bytes);
+    let trace = Trace::read(&trace_bytes).map_err(|e| format!("{trace_path}: {e}"))?;
+
+    let trace_start_ms: u64 = if let Some(sync_path) = flags.get("--audio-sync").copied() {
+        let sync_bytes = read_private_input_with_limit(Path::new(sync_path), 16 * 1024 * 1024)?;
+        let sync_val: serde_json::Value = serde_json::from_slice(&sync_bytes)
+            .map_err(|e| format!("{sync_path}: invalid audio-sync JSON: {e}"))?;
+        let schema = sync_val
+            .get("schema")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{sync_path}: missing string 'schema'"))?;
+        if schema != "sledgehammer.audio-sync/1" {
+            return Err(format!(
+                "{sync_path}: unsupported audio-sync schema '{schema}'"
+            ));
+        }
+        if let Some(sync_sha_val) = sync_val.get("exe_sha256") {
+            let sync_sha = sync_sha_val
+                .as_str()
+                .filter(|s| is_valid_sha256(s))
+                .ok_or_else(|| {
+                    format!("{sync_path}: 'exe_sha256' must be a valid 64-hex SHA-256")
+                })?;
+            if is_valid_sha256(&trace.exe_sha256)
+                && !sync_sha.eq_ignore_ascii_case(&trace.exe_sha256)
+            {
+                return Err(format!(
+                    "audio-sync exe_sha256 '{sync_sha}' does not match trace exe_sha256 '{}'",
+                    trace.exe_sha256
+                ));
+            }
+        }
+        sync_val
+            .get("trace_start_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("{sync_path}: missing integer 'trace_start_ms'"))?
+    } else {
+        0
+    };
+
+    let transcript_bytes =
+        read_private_input_with_limit(Path::new(transcript_path), 16 * 1024 * 1024)?;
+    let transcript_str = std::str::from_utf8(&transcript_bytes)
+        .map_err(|_| format!("{transcript_path}: transcript must be valid UTF-8"))?;
+    let transcript = parse_transcript(transcript_str, trace_start_ms, offset_ms)?;
+
+    let report = build_narration_report_with_trace_sha256(
+        &trace,
+        Some(&trace_sha),
+        &transcript,
+        &opts,
+        query,
+    );
+
+    if let Some(path) = out_json {
+        write_pretty_json_atomic(path, &report)?;
+    }
+    if let Some(path) = out_html {
+        let wav_rel = flags.get("--audio-wav").copied().map(|w| {
+            let wav_p = Path::new(w);
+            relative_forward_path(Path::new(path), wav_p)
+        });
+        let html = render_narration_html(&report, wav_rel.as_deref());
+        write_bytes_atomic(path, html.as_bytes())?;
+    }
+    if let Some(path) = out_plan {
+        let plan = report
+            .differential_plan
+            .as_ref()
+            .ok_or("differential plan was not generated")?;
+        write_pretty_json_atomic(path, plan)?;
+    }
+
+    if json || (out_json.is_none() && out_html.is_none() && out_plan.is_none()) {
+        print(&report)?;
+    } else {
+        println!(
+            "narration-align ({}): {} segments, audio_start_ms={}, top_leaf={}, top_stack={}",
+            report.source_format,
+            report.segments.len(),
+            report.audio_start_trace_ms,
+            report.top_leaf.len(),
+            report.top_stack.len(),
+        );
+        if let Some(p) = out_json {
+            println!("  out_json: {p}");
+        }
+        if let Some(p) = out_html {
+            println!("  out_html: {p}");
+        }
+        if let Some(p) = out_plan {
+            println!("  out_plan: {p}");
+        }
     }
 
     Ok(ExitCode::SUCCESS)

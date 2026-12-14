@@ -33,9 +33,17 @@ use std::io::{self, Write};
 
 use sledgehammer_trace::TraceWriter;
 
+pub mod audio;
 pub mod memscan;
 pub mod protocol;
 pub mod script;
+
+#[cfg(windows)]
+pub use audio::AudioRecorder;
+pub use audio::{
+    parse_wav_header, AudioConfig, AudioError, AudioSyncMetadata, WavHeaderInfo, WavWriter,
+    AUDIO_SYNC_SCHEMA,
+};
 
 #[cfg(windows)]
 mod harvest;
@@ -48,6 +56,8 @@ mod sampler;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub mod watch_promote;
+#[cfg(windows)]
 pub use harvest::{HarvestSummary, Harvester};
 #[cfg(windows)]
 pub use live::LiveServer;
@@ -55,6 +65,11 @@ pub use live::LiveServer;
 pub use player::{PlayOutcome, Player};
 #[cfg(windows)]
 pub use sampler::{EventSink, Recorder, RecorderConfig, RecorderStats};
+#[cfg(windows)]
+pub use watch_promote::{
+    promote_watchpoint_hit, WatchpointObservation, WatchpointObservationBatch,
+    WATCHPOINT_OBSERVATION_SCHEMA,
+};
 
 /// Collects samples into windows and writes each window when it closes.
 #[derive(Debug)]

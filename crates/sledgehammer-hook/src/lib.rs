@@ -17,6 +17,9 @@
 //! The trait matches fable-ext's `HookBackend` (create, enable, disable), so a
 //! framework that already has one implements it by delegating.
 
+#![deny(missing_docs)]
+
+pub mod callsite;
 pub mod ledger;
 mod prologue;
 pub mod vtable;
@@ -28,6 +31,11 @@ mod target_inspect;
 
 use std::fmt;
 
+#[cfg(windows)]
+pub use callsite::windows_code_protect;
+pub use callsite::{
+    compute_rel32, find_nth_e8_call, CallSiteInfo, CodeProtectFn, IntraFuncCallSiteHook,
+};
 pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_ENTRIES};
 pub use prologue::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
@@ -89,6 +97,11 @@ pub enum HookErrorKind {
     /// The target is folded by ICF with one or more unrelated functions, so an
     /// inline prologue hook was refused; use a vtable-slot or call-site hook.
     IcfSharedTarget,
+    /// No matching `E8 rel32` call site was found at the requested call index,
+    /// or its decoded target did not match the expected callee.
+    CallSiteNotFound,
+    /// Target or detour address lies beyond ±2 GiB of the `E8 rel32` call site.
+    DisplacementOutOfRange,
     /// Any other engine error; the message has the details.
     Other,
 }

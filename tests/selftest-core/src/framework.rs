@@ -10,7 +10,9 @@ use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
-use sledgehammer_recorder::{Harvester, LiveServer, Player, Recorder, RecorderConfig};
+use sledgehammer_recorder::{
+    AudioConfig, AudioError, AudioRecorder, Harvester, LiveServer, Player, Recorder, RecorderConfig,
+};
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
 
@@ -66,6 +68,10 @@ pub(crate) struct TestCore {
     /// Record scenario: the in-process harvest, when the plan asks for one.
     harvester: Option<Harvester>,
     live: Option<LiveServer>,
+    /// Record scenario: synchronized microphone narration capture, when enabled.
+    audio: Option<AudioRecorder>,
+    /// Game EXE SHA-256 captured during Stage 0.
+    exe_sha256: Option<String>,
 }
 
 impl TestCore {
@@ -88,6 +94,8 @@ impl TestCore {
             player: None,
             harvester: None,
             live: None,
+            audio: None,
+            exe_sha256: None,
         }
     }
 
@@ -282,7 +290,23 @@ impl TestCore {
                 .join(format!("{}.json", self.plan.nonce));
             let every = Some(Duration::from_secs(self.plan.record_harvest_every_seconds))
                 .filter(|d| !d.is_zero());
-            match Harvester::start(file, exe.clone(), Duration::from_secs(secs), every) {
+            let harvest_res = if self.plan.record_structure {
+                let structure_file = self
+                    .root
+                    .join("_runtime/harvest")
+                    .join(format!("{}.structure.json", self.plan.nonce));
+                Harvester::start_with_structure(
+                    file,
+                    Some(structure_file),
+                    self.plan.record_structure_max_functions,
+                    exe.clone(),
+                    Duration::from_secs(secs),
+                    every,
+                )
+            } else {
+                Harvester::start(file, exe.clone(), Duration::from_secs(secs), every)
+            };
+            match harvest_res {
                 Ok(h) => self.harvester = Some(h),
                 Err(e) => self.case(
                     RECORD_HARVEST,
@@ -304,6 +328,7 @@ impl TestCore {
         }
         let mut cfg = RecorderConfig::new(out.clone(), exe);
         cfg.window_ms = self.plan.record_window_ms;
+        cfg.exe_sha256 = self.exe_sha256.clone();
         if self.plan.record_seconds > 0 {
             cfg.duration = Some(Duration::from_secs(self.plan.record_seconds));
         }
@@ -321,6 +346,61 @@ impl TestCore {
         }
         match Recorder::start(cfg) {
             Ok(r) => {
+                if self.plan.record_audio {
+                    let traces_dir = self.root.join("_runtime/traces");
+                    let wav_path = traces_dir.join(format!("{}.wav", self.plan.nonce));
+                    let sync_path = traces_dir.join(format!("{}.audio.json", self.plan.nonce));
+                    let exe_sha = self.exe_sha256.clone().unwrap_or_default();
+                    let mut audio_cfg = AudioConfig::default_for(&wav_path, exe_sha, 0);
+                    audio_cfg.sync_path = sync_path.clone();
+                    audio_cfg.sample_rate_hz = self.plan.record_audio_sample_rate;
+                    match r.wait_started(Duration::from_secs(2)) {
+                        None => {
+                            self.case(
+                                RECORD_AUDIO,
+                                Status::Skip,
+                                "recorder trace clock did not initialize within 2s; skipping narration audio",
+                            );
+                        }
+                        Some(started) => match AudioRecorder::start(audio_cfg, Some(started)) {
+                            Ok(audio) => {
+                                let detail = format!(
+                                    "recording {} ({} Hz mono PCM16; sidecar {}, trace_start_ms={})",
+                                    wav_path.display(),
+                                    self.plan.record_audio_sample_rate,
+                                    sync_path.display(),
+                                    audio.trace_start_ms(),
+                                );
+                                r.events().push(
+                                    "narration_audio",
+                                    &format!(
+                                        "{}.wav @ {} ms",
+                                        self.plan.nonce,
+                                        audio.trace_start_ms()
+                                    ),
+                                );
+                                self.audio = Some(audio);
+                                self.case(RECORD_AUDIO, Status::Pass, &detail);
+                            }
+                            Err(AudioError::NoInputDevice) => {
+                                self.case(
+                                    RECORD_AUDIO,
+                                    Status::Skip,
+                                    "no audio input device available; continuing without narration audio",
+                                );
+                            }
+                            Err(e) => {
+                                self.case(
+                                    RECORD_AUDIO,
+                                    Status::Skip,
+                                    &format!(
+                                        "audio capture unavailable ({e}); continuing without narration audio"
+                                    ),
+                                );
+                            }
+                        },
+                    }
+                }
                 self.recorder = Some(r);
                 let detail = format!(
                     "writing {} ({} ms windows, {}); press Pause to drop a marker",
@@ -414,6 +494,7 @@ impl TestCore {
             out.actions,
             out.paused_ms / 1000
         );
+        let _ = self.audio.take().map(AudioRecorder::stop);
         if let Some(r) = self.recorder.take() {
             // Joins the recorder: the trace is complete before the harness closes the game.
             let _ = r.stop();
@@ -512,6 +593,7 @@ impl Framework for TestCore {
         self.case(GATE_STAGE0, Status::Pass, &detail);
 
         let info = &cx.identity.info;
+        self.exe_sha256 = info.exe_sha256.clone();
         let (status, detail) = match &info.exe_sha256 {
             Some(sha) => (
                 Status::Pass,
@@ -580,6 +662,8 @@ impl Framework for TestCore {
     }
 
     fn shutdown(&mut self) {
+        // Finalize WAV header & sync sidecar JSON before joining/dropping recorder.
+        let _ = self.audio.take().map(AudioRecorder::stop);
         // Ask the recorder to stop without waiting: at process exit its thread may
         // already be gone. It flushes every window, so at most one is lost.
         drop(self.player.take());
@@ -611,5 +695,11 @@ impl Framework for TestCore {
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for TestCore {
+    fn drop(&mut self) {
+        let _ = self.audio.take().map(AudioRecorder::stop);
     }
 }

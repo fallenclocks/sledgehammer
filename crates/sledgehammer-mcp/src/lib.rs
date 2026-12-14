@@ -70,6 +70,8 @@ pub struct Session {
     names_path: Option<PathBuf>,
     names_digest: Option<String>,
     exe_sha256: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    exe_bytes: Vec<u8>,
     traces: Vec<(String, Trace, Vec<Episode>)>,
     /// How the harvest in use was taken, when it came from the running game.
     harvest_source: Option<String>,
@@ -176,6 +178,7 @@ impl Session {
             names_path,
             names_digest,
             exe_sha256,
+            exe_bytes: exe_bytes.to_vec(),
             traces: Vec::new(),
             harvest_source: None,
             notes: Vec::new(),
@@ -253,7 +256,7 @@ impl Session {
     }
 
     fn tools(&self) -> Value {
-        let mut tools = tool_list(!self.traces.is_empty());
+        let mut tools = tool_list(!self.traces.is_empty(), self.live.can_promote());
         if let (Some(_), Some(list), Value::Array(more)) =
             (&self.project, tools.as_array_mut(), evidence::tools())
         {
@@ -327,6 +330,13 @@ impl Session {
             "live_write" => self.live_write(&args),
             "live_watch" => self.live_watch(&args),
             "live_hits" => self.live_hits(),
+            "live_promote_watchpoint" if self.live.can_promote() => {
+                self.live_promote_watchpoint(&args)
+            }
+            "live_promote_watchpoint" => Err(
+                "live_promote_watchpoint requires an active or configured live session (live_status / --live-pipe / set_live_link)"
+                    .into(),
+            ),
             other => Err(format!("unknown tool '{other}'")),
         };
         match out {
@@ -927,7 +937,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tool_list(traces: bool) -> Value {
+fn tool_list(traces: bool, include_promote: bool) -> Value {
     let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
     let mut tools = json!([
@@ -981,7 +991,7 @@ fn tool_list(traces: bool) -> Value {
     if let Some(a) = tools.as_array_mut() {
         a.push(check);
     }
-    if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), live::tools()) {
+    if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), live::tools(include_promote)) {
         a.extend(b);
     }
     if traces {

@@ -129,3 +129,35 @@ During locator synthesis and binding (`locator_synth` and `bindings`), `sledgeha
 
 * **`/OPT:ICF` `icf_shared` tagging:** `locator_synth::detect_icf_shared_rvas` (also cached in `SynthesisIndex::build`) flags a function RVA as `icf_shared` when (1) two or more unrelated RTTI classes in `ClassHierarchy` share that exact primary-vtable method RVA, (2) one class references that RVA in two or more distinct vtable slots, or (3) two or more distinct registry entry names map to that RVA. `synthesize_function_locators`, `synthesize_table_draft`, and `bindings::bind` set `icf_shared: true` and steer `hook_mechanism` away from `inline_prologue` (`rdata_vtable_slot` when a `VtableSlot` signature exists, otherwise `intra_func_call_site`).
 * **`iced_x86` masked prologue invariants:** `locator_synth::capture_prologue_invariant` decodes complete x64 instructions from the function entry (bounded by `.pdata` extent, `0xCC` padding, return/unconditional-branch terminators, and `8..=16` bytes total with at least `4` concrete bytes), wildcarding RIP-relative memory displacements, near branch targets, and 64-bit pointer immediates. `synthesize_table_draft` attaches the validated `BytePattern` to non-ICF `Function` anchors for O(1) startup checks (`matches_bytes_at`) and `compile-runtime` emission (see [AGREEMENT.md](AGREEMENT.md)).
+
+## Universal address database and build matching (`sledgehammer.address-db/1`, `sledgehammer.match-builds/1`)
+
+Index every primary function and RTTI vtable in a PE32+ executable without storing plaintext game strings or raw code bytes, and match or migrate builds in `O(N log N)`:
+
+```powershell
+& $tool address-db --exe $exe --out address-db.json [--runtime-out runtime.json] [--domain <name>] [--json]
+& $tool match-builds --old-exe old.exe --new-exe new.exe [--old-db old-db.json] `
+  [--out-db new-db.json] [--out-report match-report.json] [--runtime-out runtime.json] [--json]
+```
+
+* **`address-db` (`sledgehammer.address-db/1`):** harvests every primary `.pdata` function (stitching `UNW_FLAG_CHAININFO` cold chunks via `FunctionIndex`) and MSVC RTTI vtable in one `O(N log N)` pass, recording monotonic IDs (`>= 1`), `/OPT:ICF` flags, optional 8–16-byte masked prologues, and clean-room structural/semantic hashes (`mnemonic_hash`, `cfg_hash`, `const_hash`, truncated SHA-256 sets for strings, primary RTTI slots, and registries, plus call/global degrees). Optional `--runtime-out` exports directly to a validated stripped O(1) `sledgehammer.runtime-table/1` (`fn.<id>` / `vt.<id>`), steering `icf_shared` functions to `rdata_vtable_slot` or `intra_func_call_site`.
+* **`match-builds` (`sledgehammer.match-builds/1`):** enforces a strict `old <-> new` bijection in `O(N log N)` across Pass 1 exact unique anchors (`exact_rtti_slot`, `exact_registry`, `exact_unique_strings`, `exact_fingerprint` for `size >= 16`) and Pass 2 iterative call-graph wave propagation (up to 8 rounds with mutual-agreement margin), failing closed as `ambiguous` or `unmatched` on ties or conflicts. With `--old-db` (plus optional `--old-exe` for Pass 2 wave propagation), migrates `FunctionRecord` and `VtableRecord` IDs monotonically (`--out-db`, optional `--runtime-out`), quarantining unresolved old IDs (`rva = 0, quarantined = true`) and allocating fresh IDs from `next_id` for newly introduced functions and vtables.
+
+## Custom reflection scanning and deterministic `auto-bind` (`sledgehammer.reflection-scan/1`)
+
+Detect custom engine reflection metadata statically and synthesize deterministic bindings without human naming:
+
+```powershell
+& $tool scan-reflection --exe $exe --out reflection-scan.json [--json]
+& $tool auto-bind --exe $exe [--reflection reflection-scan.json] `
+  [--observations .sledgehammer-local\watchpoint-observations.json] `
+  --out auto-bind [--compile-runtime] [--prologue-len 12] [--json]
+```
+
+* **`scan-reflection` (`sledgehammer.reflection-scan/1`):** single-pass `O(IMAGE_SIZE)` static detector for engines whose reflection sits outside `/GR` MSVC RTTI. Detects **Shape A (`"call_site"`)** (`>= 4` calls to the same registrar helper preceded in the basic block by ASCII identifier string loads and bounded field offsets `0..=0x10_0000`, plus optional size `1..=64`) and **Shape B (`"table"`)** (`>= 4` stride-aligned `16/24/32/40/48`-byte entries in non-executable data sections pairing identifier pointers with `>= 2` distinct offsets). Always emits `verified: false` (static unverified hypotheses; convertible to `reflection-jsonl` for `read-reflection` and accepted directly by `auto-bind --reflection`). Keep scan outputs private because they contain game identifiers.
+* **`auto-bind`:** deterministically binds engine-named metadata and verified runtime field hits in one pass without manual confirmation:
+  1. Unambiguous text-named engine/script registry entries (`registry.*`, domain `cap.registry`, `StringRef`/`Pattern` + masked prologues + `/OPT:ICF` guardrails).
+  2. Single-owner MSVC RTTI primary vtable methods (`rtti.<class>.slot_<N>`, domain `cap.rtti`, `VtableSlot` + optional `StringRef`/`Pattern`, steering `/OPT:ICF`-folded slots to `rdata_vtable_slot`).
+  3. Verified watchpoint field observations (`--observations`, schema `sledgehammer.watchpoint-observation/1`), checked fail-closed against the exact build SHA-256 and `Signature::FieldInsn::resolve(image) == Ok(Rva(offset))` before emitting `TargetKind::FieldOffset` anchors (default domain `cap.verified_fields`).
+  4. Optional reflection layouts (`--reflection`, accepting `sledgehammer.reflection/1`, `sledgehammer.reflection-scan/1`, or snapshot JSON), emitted as static struct offset constants.
+  Writes private `anchors.json` (`AnchorTable`), standalone zero-dependency `sdk.rs`, and (with `--compile-runtime`) a stripped O(1) `runtime.json` (`RuntimeTable`).

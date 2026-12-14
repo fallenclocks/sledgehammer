@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,9 @@ pub struct RecorderConfig {
     pub duration: Option<Duration>,
     /// A key that writes a `marker` event when pressed (default Pause, `0x13`).
     pub marker_key: Option<u32>,
+    /// Optional precomputed lowercase 64-hex-digit EXE SHA-256; skips re-hashing
+    /// the EXE on thread startup when valid.
+    pub exe_sha256: Option<String>,
 }
 
 impl RecorderConfig {
@@ -77,6 +80,7 @@ impl RecorderConfig {
             max_depth: 64,
             duration: None,
             marker_key: Some(0x13),
+            exe_sha256: None,
         }
     }
 }
@@ -140,11 +144,60 @@ impl EventSink {
     }
 }
 
+type StartedSignalState = Arc<(Mutex<Option<Option<Instant>>>, Condvar)>;
+
+struct StartSignal(StartedSignalState);
+
+impl StartSignal {
+    fn set(&self, started: Instant) {
+        if let Ok(mut state) = self.0 .0.lock() {
+            *state = Some(Some(started));
+            self.0 .1.notify_all();
+        }
+    }
+}
+
+impl Drop for StartSignal {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0 .0.lock() {
+            if state.is_none() {
+                *state = Some(None);
+                self.0 .1.notify_all();
+            }
+        }
+    }
+}
+
+fn wait_on_started(started: &StartedSignalState, timeout: Duration) -> Option<Instant> {
+    let (lock, cvar) = &**started;
+    let Ok(mut state) = lock.lock() else {
+        return None;
+    };
+    let deadline = Instant::now() + timeout;
+    while state.is_none() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((next, wait)) = cvar.wait_timeout(state, remaining) else {
+            return None;
+        };
+        state = next;
+        if wait.timed_out() && state.is_none() {
+            break;
+        }
+    }
+    state.flatten()
+}
+
 /// A running recorder.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     events: EventSink,
+    started: StartedSignalState,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -158,16 +211,35 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
         let events = EventSink::default();
-        let (s, c, e) = (Arc::clone(&stop), Arc::clone(&counters), events.clone());
+        let started = Arc::new((Mutex::new(None), Condvar::new()));
+        let (s, c, e, st) = (
+            Arc::clone(&stop),
+            Arc::clone(&counters),
+            events.clone(),
+            Arc::clone(&started),
+        );
         let thread = std::thread::Builder::new()
             .name("sledgehammer-recorder".into())
-            .spawn(move || run(&config, &s, &c, &e))?;
+            .spawn(move || {
+                let signal = StartSignal(st);
+                run(&config, &s, &c, &e, &signal)
+            })?;
         Ok(Self {
             stop,
             counters,
             events,
+            started,
             thread: Some(thread),
         })
+    }
+
+    /// Waits up to `timeout` for the trace clock origin (`t = 0`) to be established.
+    ///
+    /// Returns `Some(instant)` right when recording begins, or `None` if `timeout`
+    /// elapses or recorder initialization fails before starting the trace.
+    #[must_use]
+    pub fn wait_started(&self, timeout: Duration) -> Option<Instant> {
+        wait_on_started(&self.started, timeout)
     }
 
     /// Where other threads queue events for the trace.
@@ -495,14 +567,24 @@ fn run(
     stop: &AtomicBool,
     counters: &Counters,
     events: &EventSink,
+    start_signal: &StartSignal,
 ) -> io::Result<()> {
     let module = Module::current()?;
-    let sha = sha256_file(&cfg.exe)?;
+    let sha = match cfg
+        .exe_sha256
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .filter(|s| sledgehammer_scan::is_valid_sha256(s))
+    {
+        Some(s) => s,
+        None => sha256_file(&cfg.exe)?,
+    };
     if let Some(dir) = cfg.out.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut out = TraceWriter::new(BufWriter::new(File::create(&cfg.out)?), cfg.window_ms, &sha)?;
     let started = Instant::now();
+    start_signal.set(started);
     out.event(
         0,
         "record",
@@ -603,4 +685,41 @@ fn run(
     out.event(ms(started), "record_end", "")?;
     let mut w = out.finish()?;
     w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_signal_wakes_on_set_and_early_drop() {
+        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let signal = StartSignal(Arc::clone(&state));
+        let now = Instant::now();
+        signal.set(now);
+        assert_eq!(wait_on_started(&state, Duration::from_secs(1)), Some(now));
+
+        let err_state = Arc::new((Mutex::new(None), Condvar::new()));
+        let err_signal = StartSignal(Arc::clone(&err_state));
+        drop(err_signal);
+        assert_eq!(wait_on_started(&err_state, Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn recorder_wait_started_honors_precomputed_exe_sha256() {
+        let dir = std::env::temp_dir().join(format!("sh-sampler-wait-test-{}", std::process::id()));
+        let out = dir.join("sync.shtrace");
+        let missing_exe = dir.join("never-opened-on-disk.exe");
+        let mut cfg = RecorderConfig::new(out.clone(), missing_exe);
+        assert!(cfg.exe_sha256.is_none());
+        let expected_sha = "ab".repeat(32);
+        cfg.exe_sha256 = Some(expected_sha.to_uppercase());
+        let rec = Recorder::start(cfg).unwrap();
+        let started = rec.wait_started(Duration::from_secs(5));
+        assert!(started.is_some());
+        rec.stop().unwrap();
+        let trace = sledgehammer_trace::Trace::read(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(trace.exe_sha256, expected_sha);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

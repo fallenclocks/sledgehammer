@@ -56,7 +56,9 @@
 #![deny(missing_docs)]
 
 pub mod access;
+pub mod address_db;
 pub mod audit;
+pub mod auto_bind;
 pub mod bindings;
 pub mod callgraph;
 pub mod catalog;
@@ -77,8 +79,10 @@ pub mod inventory;
 pub mod live;
 mod locator_review;
 pub mod locator_synth;
+pub mod match_builds;
 pub mod module_index;
 pub mod naming;
+pub mod narration_report;
 pub mod next_session;
 pub mod object_graph;
 pub mod observations;
@@ -87,6 +91,7 @@ pub mod project;
 pub mod readers;
 pub mod recordings;
 pub mod reflection;
+pub mod reflection_scan;
 pub mod regen;
 pub mod repair;
 pub mod struct_diff;

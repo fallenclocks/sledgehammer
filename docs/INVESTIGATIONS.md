@@ -46,7 +46,7 @@ The operator can also pass optional read-only triage and analysis artifacts at l
 * `--struct-diff <diff.json>` enables `inspect_struct_diff`, returning bounded paged slices of `sledgehammer.struct-diff/1` (paged `sledgehammer.mcp-struct-diff/1` responses with `static_agreement_is_not_verification: true`).
 * `--object-graph <graph.json>` enables `inspect_object_graph`, returning bounded paged slices of `sledgehammer.object-graph/1` across `structs`, `globals`, `pointer_edges` and `abi_drafts` (paged `sledgehammer.mcp-object-graph/1` responses with `verified: false` and `draft_only: true`).
 
-At startup, `sledgehammer-mcp` enforces link-checked regular files at or below 16 MiB, exact schema and project build-digest matching against `--project`, and epistemic invariants (such as rejecting carried-forward approvals in `struct-diff`, non-draft flags in `object-graph`, or mismatched `needs_attention` counts in `patch-report`). Every tool call rechecks project revision and import identity, aborting if inputs changed on disk. No write, patch-apply or ID-approval tools exist in research mode.
+At startup, `sledgehammer-mcp` enforces link-checked regular files at or below 16 MiB, exact schema and project build-digest matching against `--project`, and epistemic invariants (such as rejecting carried-forward approvals in `struct-diff`, non-draft flags in `object-graph`, or mismatched `needs_attention` counts in `patch-report`). Every tool call rechecks project revision and import identity, aborting if inputs changed on disk. No write, patch-apply, live-session (`live_promote_watchpoint`), or ID-approval tools exist in research mode.
 
 ## Test an association
 
@@ -83,6 +83,19 @@ Get-Content -Raw (Join-Path $out 'investigator\progress.json') | ConvertFrom-Jso
 * Progress is checkpointed after completed requests and periodically during cache scans. `visited` counts queue positions. `remaining` counts deferred and failed work among visited positions. Ctrl-C leaves completed checkpoints and the prior published report intact. Repeat the same command to resume. A partial report with pending work exits 2. Check for skipped inputs and server availability before retrying.
 * Checkpoints bind build, revision, import, evidence, model, endpoint, prompt and context/output limits. Each reuse rechecks proposal shape, distinct citations, direct support for claims, alternative and next check. No answer grants approval. Invalid replies use the retry budget. Omit the investigator to produce a report without its hypotheses, or use the same config with budget zero to include matching cached answers.
 * Open **Investigations** to review counts and navigate to hypotheses. Keep original files, derived packets, reviews, configuration and checkpoints private. Only the snapshot's aggregate `counts.json` is intended for sharing.
+
+## Live recording wrapper and watchpoint promotion
+
+For developer-only live captures on a local game copy, `scripts/live-session.ps1` wraps `scripts/selftest/selftest.ps1 -Scenario record`, archives all artifacts into the run folder, and prints exact offline next-step commands for `narration-align`, `object-graph`, and `auto-bind`:
+
+```powershell
+pwsh -File scripts/live-session.ps1 -Exe "C:\path\to\Game.exe" [-RecordStructure:$true] [-RecordAudio]
+```
+
+* **`-RecordStructure`** (enabled by default; pass `-RecordStructure:$false` to disable, capped by `-RecordStructureMaxFunctions`, default `5000`) emits a metadata-only `sledgehammer.structure/2` batch (`<nonce>.structure.json`) during in-process harvest passes with zero code bytes or memory dumps written to disk.
+* **`-RecordAudio`** (opt-in) captures synchronized 16 kHz mono PCM16 microphone narration (`<nonce>.wav` and `sledgehammer.audio-sync/1` `<nonce>.audio.json`) for offline [narration alignment](DIFFERENTIAL.md), skipping cleanly when no input device is available.
+
+During a live Windows `sledgehammer-mcp` session with an active or configured live link (`--live-pipe` or verified `live_status`), `live_promote_watchpoint` turns a hardware-watchpoint instruction hit (`id`, `insn_rva` from `live_hits.access.insn_rva`, plus optional `access`, `hit_count`, `domain`, and `out_path`) into a verified, displacement-resilient `Signature::FieldInsn` locator and atomically upserts it into a private `sledgehammer.watchpoint-observation/1` batch for `sledgehammer-discover auto-bind --observations <file>`. Output paths default to `.sledgehammer-local/watchpoint-observations-<sha16>.json` and are strictly confined under `.sledgehammer-local/` (rejecting absolute paths, drive prefixes, `..` traversal, symlinks, and NTFS junctions/reparse points fail-closed). `live_promote_watchpoint` is never exposed or callable in `--research-only` mode.
 
 ## Evidence integrity and consumer acceptance
 

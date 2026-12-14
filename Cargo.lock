@@ -500,6 +500,7 @@ name = "sledgehammer-hook"
 version = "0.0.0"
 dependencies = [
  "minhook",
+ "sledgehammer-scan",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -579,7 +580,10 @@ dependencies = [
  "sha2",
  "sledgehammer-abi",
  "sledgehammer-gate",
+ "sledgehammer-hook",
  "sledgehammer-io",
+ "sledgehammer-scan",
+ "sledgehammer-seh",
  "tempfile",
 ]
 

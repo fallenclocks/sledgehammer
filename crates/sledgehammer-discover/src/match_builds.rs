@@ -1,0 +1,1125 @@
+//! Whole-binary multi-pass build matcher (`sledgehammer.match-builds/1`) and
+//! monotonic [`AddressDb`] patch-day migration.
+//!
+//! Runs strictly in `O(N log N)` time across 256k-function executables, enforces a strict
+//! bijection (`old_to_new` and `new_to_old`), and fails closed on ties or conflicts.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use sledgehammer_scan::anchor::is_valid_sha256;
+use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::rva::Rva;
+
+use crate::address_db::{
+    compute_counts, export_runtime_table, harvest_image_for_db, AddressDb, FunctionRecord,
+    VtableRecord, ADDRESS_DB_SCHEMA,
+};
+use crate::callgraph::CallGraph;
+
+/// Schema identifier for serialized two-build match reports.
+pub const MATCH_REPORT_SCHEMA: &str = "sledgehammer.match-builds/1";
+
+const MIN_EXACT_FP_BYTES: u32 = 16;
+const MAX_WAVE_ROUNDS: usize = 8;
+const MAX_HUB_DEGREE: usize = 256;
+const MIN_WAVE_SCORE: u32 = 6;
+const MIN_WAVE_MARGIN: u32 = 3;
+
+/// Classification explaining why an old function matched, stayed unmatched, or failed closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchReason {
+    /// Matched by a globally unique primary RTTI `(decorated_class, slot)` hash.
+    ExactRttiSlot,
+    /// Matched by a globally unique engine registry entry hash.
+    ExactRegistry,
+    /// Matched by a globally unique referenced string-hash set (or unique string with compatible size).
+    ExactUniqueStrings,
+    /// Matched by a globally unique `(mnemonic_hash, cfg_hash, const_hash)` (`size >= 16`).
+    ExactFingerprint,
+    /// Matched by iterative bijective call-graph wave propagation.
+    CallGraphWave,
+    /// No compatible candidate found in the new build.
+    Unmatched,
+    /// Competing candidates tied or violated mutual-agreement margin (fail-closed).
+    Ambiguous,
+}
+
+/// Match outcome for one old-build primary function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchEntry {
+    /// Function start RVA in the old build.
+    pub old_rva: u32,
+    /// Matched function start RVA in the new build, or `None` when unmatched/ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_rva: Option<u32>,
+    /// Preserved [`FunctionRecord::id`] when migrating an existing [`AddressDb`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_id: Option<u64>,
+    /// Pass or failure classification for this function.
+    pub reason: MatchReason,
+    /// Composite confidence score (`0` when unmatched).
+    pub score: u32,
+    /// Margin over the runner-up candidate (`0` when unmatched/ambiguous).
+    pub confidence_margin: u32,
+}
+
+/// Shareable aggregate match counts across two builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchCounts {
+    /// Active functions in the old build.
+    pub old_functions: usize,
+    /// Active functions in the new build.
+    pub new_functions: usize,
+    /// Total old functions uniquely matched to a new function.
+    pub matched_total: usize,
+    /// Matched in Pass 1a via unique RTTI `(class_hash, slot)`.
+    pub matched_rtti_slot: usize,
+    /// Matched in Pass 1b via unique registry name hash.
+    pub matched_registry: usize,
+    /// Matched in Pass 1c via unique string-ref hash set or unique string.
+    pub matched_strings: usize,
+    /// Matched in Pass 1d via unique structural fingerprint (`size >= 16`).
+    pub matched_fingerprint: usize,
+    /// Matched in Pass 2 via iterative call-graph wave propagation.
+    pub matched_callgraph_wave: usize,
+    /// Left unresolved because candidates tied or lacked margin.
+    pub ambiguous: usize,
+    /// Left unresolved because no viable candidate existed.
+    pub unmatched: usize,
+    /// Match rate in basis points (`0..=10000`).
+    pub match_rate_bps: u32,
+}
+
+/// Whole-binary two-build matching report (`sledgehammer.match-builds/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchReport {
+    /// Schema identifier ([`MATCH_REPORT_SCHEMA`]).
+    pub schema: String,
+    /// Lowercase 64-hex SHA-256 of the old build.
+    pub old_build: String,
+    /// Lowercase 64-hex SHA-256 of the new build.
+    pub new_build: String,
+    /// Aggregate shareable counts.
+    pub counts: MatchCounts,
+    /// Per-function match results sorted by `old_rva`.
+    pub matches: Vec<MatchEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct MatchHit {
+    new_idx: usize,
+    reason: MatchReason,
+    score: u32,
+    margin: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CandidateScore {
+    u: u32,
+    v: u32,
+    score: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TopTwo {
+    best_u: u32,
+    best_score: u32,
+    second_score: u32,
+}
+
+impl TopTwo {
+    fn observe(&mut self, u: u32, score: u32) {
+        if score > self.best_score {
+            self.second_score = self.best_score;
+            self.best_score = score;
+            self.best_u = u;
+        } else if score > self.second_score {
+            self.second_score = score;
+        }
+    }
+}
+
+struct DenseAdjacency {
+    callees: Vec<Vec<u32>>,
+    callers: Vec<Vec<u32>>,
+}
+
+impl DenseAdjacency {
+    fn build(fns: &[&FunctionRecord], cg: &CallGraph) -> Self {
+        let mut rva_to_idx: HashMap<u32, u32> = HashMap::with_capacity(fns.len());
+        for (idx, f) in fns.iter().enumerate() {
+            rva_to_idx.insert(f.rva, idx as u32);
+        }
+        let mut callees = Vec::with_capacity(fns.len());
+        let mut callers = Vec::with_capacity(fns.len());
+        for f in fns {
+            let rva = Rva(f.rva);
+            let mut ce: Vec<u32> = cg
+                .callees(rva)
+                .into_iter()
+                .filter_map(|t| rva_to_idx.get(&t.0).copied())
+                .collect();
+            ce.sort_unstable();
+            ce.dedup();
+            callees.push(ce);
+
+            let mut cr: Vec<u32> = cg
+                .callers(rva)
+                .into_iter()
+                .filter_map(|s| rva_to_idx.get(&s.0).copied())
+                .collect();
+            cr.sort_unstable();
+            cr.dedup();
+            callers.push(cr);
+        }
+        Self { callees, callers }
+    }
+}
+
+struct MatchState<'a> {
+    old_fns: Vec<&'a FunctionRecord>,
+    new_fns: Vec<&'a FunctionRecord>,
+    old_match: Vec<Option<MatchHit>>,
+    new_matched_to: Vec<Option<usize>>,
+    ambiguous_flag: Vec<bool>,
+}
+
+impl<'a> MatchState<'a> {
+    fn new(old_fns: Vec<&'a FunctionRecord>, new_fns: Vec<&'a FunctionRecord>) -> Self {
+        let n_old = old_fns.len();
+        let n_new = new_fns.len();
+        Self {
+            old_fns,
+            new_fns,
+            old_match: vec![None; n_old],
+            new_matched_to: vec![None; n_new],
+            ambiguous_flag: vec![false; n_old],
+        }
+    }
+
+    fn commit(&mut self, u: usize, v: usize, reason: MatchReason, score: u32, margin: u32) -> bool {
+        if self.old_match[u].is_some() || self.new_matched_to[v].is_some() {
+            return false;
+        }
+        self.old_match[u] = Some(MatchHit {
+            new_idx: v,
+            reason,
+            score,
+            margin,
+        });
+        self.new_matched_to[v] = Some(u);
+        true
+    }
+
+    /// Commits 1-to-1 unique hash matches from `get_hashes`, checking mutual consistency
+    /// when a function carries multiple hashes.
+    fn match_unique_hashes<F>(&mut self, get_hashes: F, reason: MatchReason, score: u32)
+    where
+        F: Fn(&FunctionRecord) -> &[u64],
+    {
+        let mut old_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            for &h in get_hashes(f) {
+                old_by_hash
+                    .entry(h)
+                    .and_modify(|slot| {
+                        if *slot != Some(u) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(u));
+            }
+        }
+
+        let mut new_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
+        for (v, f) in self.new_fns.iter().enumerate() {
+            if self.new_matched_to[v].is_some() {
+                continue;
+            }
+            for &h in get_hashes(f) {
+                new_by_hash
+                    .entry(h)
+                    .and_modify(|slot| {
+                        if *slot != Some(v) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(v));
+            }
+        }
+
+        let mut cand_v_for_u: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut cand_u_for_v: HashMap<usize, Option<usize>> = HashMap::new();
+
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            for &h in get_hashes(f) {
+                if old_by_hash.get(&h).copied().flatten() != Some(u) {
+                    continue;
+                }
+                let Some(Some(v)) = new_by_hash.get(&h).copied() else {
+                    continue;
+                };
+                cand_v_for_u
+                    .entry(u)
+                    .and_modify(|slot| {
+                        if *slot != Some(v) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(v));
+                cand_u_for_v
+                    .entry(v)
+                    .and_modify(|slot| {
+                        if *slot != Some(u) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(u));
+            }
+        }
+
+        for u in 0..self.old_fns.len() {
+            let Some(maybe_v) = cand_v_for_u.get(&u).copied() else {
+                continue;
+            };
+            let Some(v) = maybe_v else {
+                self.ambiguous_flag[u] = true;
+                continue;
+            };
+            if cand_u_for_v.get(&v).copied().flatten() == Some(u) {
+                self.commit(u, v, reason, score, score);
+            } else {
+                self.ambiguous_flag[u] = true;
+            }
+        }
+    }
+
+    /// Pass 1c: matches exact non-empty `string_hashes` sets, then unique single-string links
+    /// with compatible function byte size.
+    fn pass_unique_strings(&mut self) {
+        // Sub-pass 1: Exact sorted string_hashes slice uniqueness.
+        let mut old_by_set: HashMap<&[u64], Option<usize>> = HashMap::new();
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() || f.fingerprint.string_hashes.is_empty() {
+                continue;
+            }
+            let key = f.fingerprint.string_hashes.as_slice();
+            old_by_set
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(u));
+        }
+
+        let mut new_by_set: HashMap<&[u64], Option<usize>> = HashMap::new();
+        for (v, f) in self.new_fns.iter().enumerate() {
+            if self.new_matched_to[v].is_some() || f.fingerprint.string_hashes.is_empty() {
+                continue;
+            }
+            let key = f.fingerprint.string_hashes.as_slice();
+            new_by_set
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(v));
+        }
+
+        for u in 0..self.old_fns.len() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            let key = self.old_fns[u].fingerprint.string_hashes.as_slice();
+            if key.is_empty() {
+                continue;
+            }
+            if old_by_set.get(key).copied().flatten() == Some(u) {
+                if let Some(Some(v)) = new_by_set.get(key).copied() {
+                    self.commit(u, v, MatchReason::ExactUniqueStrings, 90, 90);
+                }
+            }
+        }
+
+        // Sub-pass 2: Unique individual string hash with compatible CFG size.
+        let mut old_by_str: HashMap<u64, Option<usize>> = HashMap::new();
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            for &h in &f.fingerprint.string_hashes {
+                old_by_str
+                    .entry(h)
+                    .and_modify(|slot| {
+                        if *slot != Some(u) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(u));
+            }
+        }
+
+        let mut new_by_str: HashMap<u64, Option<usize>> = HashMap::new();
+        for (v, f) in self.new_fns.iter().enumerate() {
+            if self.new_matched_to[v].is_some() {
+                continue;
+            }
+            for &h in &f.fingerprint.string_hashes {
+                new_by_str
+                    .entry(h)
+                    .and_modify(|slot| {
+                        if *slot != Some(v) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(v));
+            }
+        }
+
+        let mut cand_v_for_u: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut cand_u_for_v: HashMap<usize, Option<usize>> = HashMap::new();
+
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            for &h in &f.fingerprint.string_hashes {
+                if old_by_str.get(&h).copied().flatten() != Some(u) {
+                    continue;
+                }
+                let Some(Some(v)) = new_by_str.get(&h).copied() else {
+                    continue;
+                };
+                if !compatible_cfg_size(f.size, self.new_fns[v].size) {
+                    continue;
+                }
+                cand_v_for_u
+                    .entry(u)
+                    .and_modify(|slot| {
+                        if *slot != Some(v) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(v));
+                cand_u_for_v
+                    .entry(v)
+                    .and_modify(|slot| {
+                        if *slot != Some(u) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(u));
+            }
+        }
+
+        for u in 0..self.old_fns.len() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            let Some(maybe_v) = cand_v_for_u.get(&u).copied() else {
+                continue;
+            };
+            let Some(v) = maybe_v else {
+                self.ambiguous_flag[u] = true;
+                continue;
+            };
+            if cand_u_for_v.get(&v).copied().flatten() == Some(u) {
+                self.commit(u, v, MatchReason::ExactUniqueStrings, 88, 88);
+            } else {
+                self.ambiguous_flag[u] = true;
+            }
+        }
+    }
+
+    /// Pass 1d: matches globally unique `(mnemonic_hash, cfg_hash, const_hash)` for
+    /// non-trivial functions (`size >= 16` bytes).
+    fn pass_exact_fingerprint(&mut self) {
+        let mut old_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
+        for (u, f) in self.old_fns.iter().enumerate() {
+            if self.old_match[u].is_some() || f.fingerprint.mnemonic_hash == 0 {
+                continue;
+            }
+            let key = (
+                f.fingerprint.mnemonic_hash,
+                f.fingerprint.cfg_hash,
+                f.fingerprint.const_hash,
+            );
+            old_by_fp
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(u));
+        }
+
+        let mut new_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
+        for (v, f) in self.new_fns.iter().enumerate() {
+            if self.new_matched_to[v].is_some() || f.fingerprint.mnemonic_hash == 0 {
+                continue;
+            }
+            let key = (
+                f.fingerprint.mnemonic_hash,
+                f.fingerprint.cfg_hash,
+                f.fingerprint.const_hash,
+            );
+            new_by_fp
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(v));
+        }
+
+        for u in 0..self.old_fns.len() {
+            if self.old_match[u].is_some() {
+                continue;
+            }
+            let f = self.old_fns[u];
+            if f.size < MIN_EXACT_FP_BYTES || f.fingerprint.mnemonic_hash == 0 {
+                continue;
+            }
+            let key = (
+                f.fingerprint.mnemonic_hash,
+                f.fingerprint.cfg_hash,
+                f.fingerprint.const_hash,
+            );
+            if old_by_fp.get(&key).copied().flatten() == Some(u) {
+                if let Some(Some(v)) = new_by_fp.get(&key).copied() {
+                    if self.new_fns[v].size >= MIN_EXACT_FP_BYTES {
+                        self.commit(u, v, MatchReason::ExactFingerprint, 85, 85);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pass 2: iterative bijective call-graph wave propagation (up to 8 rounds).
+    fn pass_callgraph_wave(&mut self, old_cg: &CallGraph, new_cg: &CallGraph) {
+        let old_adj = DenseAdjacency::build(&self.old_fns, old_cg);
+        let new_adj = DenseAdjacency::build(&self.new_fns, new_cg);
+
+        let mut matched_pairs: Vec<(u32, u32)> = Vec::new();
+        for (u, hit) in self.old_match.iter().enumerate() {
+            if let Some(m) = hit {
+                matched_pairs.push((u as u32, m.new_idx as u32));
+            }
+        }
+        if matched_pairs.is_empty() {
+            return;
+        }
+
+        let mut exhausted_callees = vec![false; self.old_fns.len()];
+        let mut exhausted_callers = vec![false; self.old_fns.len()];
+        let mut raw_edges: Vec<(u64, u8)> = Vec::new();
+        let mut scored: Vec<CandidateScore> = Vec::new();
+        let mut u_proposals: Vec<Option<(u32, u32, u32)>> = vec![None; self.old_fns.len()];
+        let mut v_top: Vec<TopTwo> = vec![TopTwo::default(); self.new_fns.len()];
+        let mut touched_u: Vec<usize> = Vec::new();
+        let mut touched_v: Vec<usize> = Vec::new();
+        let mut wave_ambiguous = vec![false; self.old_fns.len()];
+        let mut new_commits: Vec<(usize, usize, u32, u32)> = Vec::new();
+
+        for _round in 0..MAX_WAVE_ROUNDS {
+            raw_edges.clear();
+            scored.clear();
+            new_commits.clear();
+
+            for &(mu, mv) in &matched_pairs {
+                let mu_idx = mu as usize;
+                let mv_idx = mv as usize;
+
+                if !exhausted_callees[mu_idx] {
+                    let o_list = &old_adj.callees[mu_idx];
+                    let n_list = &new_adj.callees[mv_idx];
+                    if o_list.len() <= MAX_HUB_DEGREE && n_list.len() <= MAX_HUB_DEGREE {
+                        let any_old = o_list.iter().any(|&u| self.old_match[u as usize].is_none());
+                        let any_new = n_list
+                            .iter()
+                            .any(|&v| self.new_matched_to[v as usize].is_none());
+                        if !any_old || !any_new {
+                            exhausted_callees[mu_idx] = true;
+                        } else {
+                            for &u in o_list {
+                                if self.old_match[u as usize].is_some() {
+                                    continue;
+                                }
+                                let hi = u64::from(u) << 32;
+                                for &v in n_list {
+                                    if self.new_matched_to[v as usize].is_none() {
+                                        raw_edges.push((hi | u64::from(v), 0));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        exhausted_callees[mu_idx] = true;
+                    }
+                }
+
+                if !exhausted_callers[mu_idx] {
+                    let o_list = &old_adj.callers[mu_idx];
+                    let n_list = &new_adj.callers[mv_idx];
+                    if o_list.len() <= MAX_HUB_DEGREE && n_list.len() <= MAX_HUB_DEGREE {
+                        let any_old = o_list.iter().any(|&u| self.old_match[u as usize].is_none());
+                        let any_new = n_list
+                            .iter()
+                            .any(|&v| self.new_matched_to[v as usize].is_none());
+                        if !any_old || !any_new {
+                            exhausted_callers[mu_idx] = true;
+                        } else {
+                            for &u in o_list {
+                                if self.old_match[u as usize].is_some() {
+                                    continue;
+                                }
+                                let hi = u64::from(u) << 32;
+                                for &v in n_list {
+                                    if self.new_matched_to[v as usize].is_none() {
+                                        raw_edges.push((hi | u64::from(v), 1));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        exhausted_callers[mu_idx] = true;
+                    }
+                }
+            }
+
+            if raw_edges.is_empty() {
+                break;
+            }
+
+            raw_edges.sort_unstable();
+            let mut idx = 0usize;
+            while idx < raw_edges.len() {
+                let key = raw_edges[idx].0;
+                let mut shared_callers = 0u32;
+                let mut shared_callees = 0u32;
+                while idx < raw_edges.len() && raw_edges[idx].0 == key {
+                    if raw_edges[idx].1 == 0 {
+                        shared_callers = shared_callers.saturating_add(1);
+                    } else {
+                        shared_callees = shared_callees.saturating_add(1);
+                    }
+                    idx += 1;
+                }
+                let u = (key >> 32) as u32;
+                let v = (key & 0xFFFF_FFFF) as u32;
+                let score = score_wave_candidate(
+                    self.old_fns[u as usize],
+                    self.new_fns[v as usize],
+                    shared_callers,
+                    shared_callees,
+                );
+                scored.push(CandidateScore { u, v, score });
+            }
+
+            touched_u.clear();
+            touched_v.clear();
+
+            // Step A: per-u top-2 across v candidates (scored is sorted by (u, v)).
+            let mut s_idx = 0usize;
+            while s_idx < scored.len() {
+                let u = scored[s_idx].u;
+                let mut best_v = 0u32;
+                let mut best_score = 0u32;
+                let mut second_score = 0u32;
+                while s_idx < scored.len() && scored[s_idx].u == u {
+                    let cand = scored[s_idx];
+                    if v_top[cand.v as usize].best_score == 0 {
+                        touched_v.push(cand.v as usize);
+                    }
+                    v_top[cand.v as usize].observe(u, cand.score);
+
+                    if cand.score > best_score {
+                        second_score = best_score;
+                        best_score = cand.score;
+                        best_v = cand.v;
+                    } else if cand.score > second_score {
+                        second_score = cand.score;
+                    }
+                    s_idx += 1;
+                }
+                if best_score >= MIN_WAVE_SCORE {
+                    if best_score >= second_score.saturating_add(MIN_WAVE_MARGIN) {
+                        u_proposals[u as usize] =
+                            Some((best_v, best_score, best_score - second_score));
+                        touched_u.push(u as usize);
+                    } else {
+                        wave_ambiguous[u as usize] = true;
+                    }
+                }
+            }
+
+            // Step B: mutual agreement check across competing callers for the same v.
+            for &u_idx in &touched_u {
+                let Some((v, score, u_margin)) = u_proposals[u_idx] else {
+                    continue;
+                };
+                let vt = v_top[v as usize];
+                if vt.best_u == u_idx as u32
+                    && score >= vt.second_score.saturating_add(MIN_WAVE_MARGIN)
+                {
+                    let v_margin = score - vt.second_score;
+                    new_commits.push((u_idx, v as usize, score, u_margin.min(v_margin)));
+                } else {
+                    wave_ambiguous[u_idx] = true;
+                    if vt.best_score > 0 && vt.best_u != u_idx as u32 {
+                        wave_ambiguous[vt.best_u as usize] = true;
+                    }
+                }
+            }
+
+            for &u_idx in &touched_u {
+                u_proposals[u_idx] = None;
+            }
+            for &v_idx in &touched_v {
+                v_top[v_idx] = TopTwo::default();
+            }
+
+            if new_commits.is_empty() {
+                break;
+            }
+
+            for &(u, v, score, margin) in &new_commits {
+                if self.commit(u, v, MatchReason::CallGraphWave, score, margin) {
+                    matched_pairs.push((u as u32, v as u32));
+                }
+            }
+        }
+
+        for (u, was_ambig) in wave_ambiguous.into_iter().enumerate() {
+            if was_ambig && self.old_match[u].is_none() {
+                self.ambiguous_flag[u] = true;
+            }
+        }
+    }
+
+    fn finalize_report(
+        self,
+        old_build: String,
+        new_build: String,
+        include_old_id: bool,
+    ) -> (MatchReport, Vec<Option<usize>>, Vec<Option<usize>>) {
+        let mut unmatched_new_fp: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        for (v, f) in self.new_fns.iter().enumerate() {
+            if self.new_matched_to[v].is_none() && f.fingerprint.mnemonic_hash != 0 {
+                let key = (
+                    f.fingerprint.mnemonic_hash,
+                    f.fingerprint.cfg_hash,
+                    f.fingerprint.const_hash,
+                );
+                *unmatched_new_fp.entry(key).or_default() += 1;
+            }
+        }
+
+        let mut counts = MatchCounts {
+            old_functions: self.old_fns.len(),
+            new_functions: self.new_fns.len(),
+            ..MatchCounts::default()
+        };
+
+        let mut matches = Vec::with_capacity(self.old_fns.len());
+        let mut old_to_new_idx = vec![None; self.old_fns.len()];
+
+        for (u, f) in self.old_fns.iter().enumerate() {
+            let old_id = include_old_id.then_some(f.id);
+            if let Some(hit) = self.old_match[u] {
+                old_to_new_idx[u] = Some(hit.new_idx);
+                counts.matched_total += 1;
+                match hit.reason {
+                    MatchReason::ExactRttiSlot => counts.matched_rtti_slot += 1,
+                    MatchReason::ExactRegistry => counts.matched_registry += 1,
+                    MatchReason::ExactUniqueStrings => counts.matched_strings += 1,
+                    MatchReason::ExactFingerprint => counts.matched_fingerprint += 1,
+                    MatchReason::CallGraphWave => counts.matched_callgraph_wave += 1,
+                    MatchReason::Unmatched | MatchReason::Ambiguous => {}
+                }
+                matches.push(MatchEntry {
+                    old_rva: f.rva,
+                    new_rva: Some(self.new_fns[hit.new_idx].rva),
+                    old_id,
+                    reason: hit.reason,
+                    score: hit.score,
+                    confidence_margin: hit.margin,
+                });
+            } else {
+                let fp_key = (
+                    f.fingerprint.mnemonic_hash,
+                    f.fingerprint.cfg_hash,
+                    f.fingerprint.const_hash,
+                );
+                let is_ambig = self.ambiguous_flag[u]
+                    || (f.fingerprint.mnemonic_hash != 0 && unmatched_new_fp.contains_key(&fp_key));
+                let reason = if is_ambig {
+                    counts.ambiguous += 1;
+                    MatchReason::Ambiguous
+                } else {
+                    counts.unmatched += 1;
+                    MatchReason::Unmatched
+                };
+                matches.push(MatchEntry {
+                    old_rva: f.rva,
+                    new_rva: None,
+                    old_id,
+                    reason,
+                    score: 0,
+                    confidence_margin: 0,
+                });
+            }
+        }
+
+        counts.match_rate_bps = if counts.old_functions == 0 {
+            0
+        } else {
+            u32::try_from((counts.matched_total as u128 * 10_000) / counts.old_functions as u128)
+                .unwrap_or(10_000)
+                .min(10_000)
+        };
+
+        matches.sort_unstable_by_key(|m| m.old_rva);
+
+        let report = MatchReport {
+            schema: MATCH_REPORT_SCHEMA.to_owned(),
+            old_build,
+            new_build,
+            counts,
+            matches,
+        };
+        (report, old_to_new_idx, self.new_matched_to)
+    }
+}
+
+fn compatible_cfg_size(old_size: u32, new_size: u32) -> bool {
+    let lo = old_size.min(new_size);
+    let hi = old_size.max(new_size);
+    lo > 0 && hi <= lo.saturating_mul(2).saturating_add(64)
+}
+
+fn close_byte_size(old_size: u32, new_size: u32) -> bool {
+    if old_size == 0 || new_size == 0 {
+        return false;
+    }
+    let diff = old_size.abs_diff(new_size);
+    let max_sz = old_size.max(new_size);
+    diff <= 16 || diff.saturating_mul(5) <= max_sz
+}
+
+fn count_shared_sorted(a: &[u64], b: &[u64]) -> u32 {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut shared = 0u32;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared = shared.saturating_add(1);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
+}
+
+fn score_wave_candidate(
+    old_fn: &FunctionRecord,
+    new_fn: &FunctionRecord,
+    shared_callers: u32,
+    shared_callees: u32,
+) -> u32 {
+    let ofp = &old_fn.fingerprint;
+    let nfp = &new_fn.fingerprint;
+    let mut score = shared_callers
+        .saturating_mul(4)
+        .saturating_add(shared_callees.saturating_mul(4));
+    if ofp.mnemonic_hash != 0 && ofp.mnemonic_hash == nfp.mnemonic_hash {
+        score = score.saturating_add(6);
+    }
+    if ofp.mnemonic_hash != 0 && ofp.cfg_hash == nfp.cfg_hash {
+        score = score.saturating_add(3);
+    }
+    score = score.saturating_add(
+        count_shared_sorted(&ofp.string_hashes, &nfp.string_hashes).saturating_mul(5),
+    );
+    if ofp.const_hash != 0 && ofp.const_hash == nfp.const_hash {
+        score = score.saturating_add(4);
+    }
+    if close_byte_size(old_fn.size, new_fn.size) {
+        score = score.saturating_add(2);
+    }
+    score
+}
+
+fn run_matcher<'a>(
+    old_fns: Vec<&'a FunctionRecord>,
+    new_fns: Vec<&'a FunctionRecord>,
+    old_cg: Option<&CallGraph>,
+    new_cg: &CallGraph,
+    old_build: String,
+    new_build: String,
+    include_old_id: bool,
+) -> (MatchReport, Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut state = MatchState::new(old_fns, new_fns);
+    state.match_unique_hashes(
+        |f| &f.fingerprint.rtti_slot_hashes,
+        MatchReason::ExactRttiSlot,
+        100,
+    );
+    state.match_unique_hashes(
+        |f| &f.fingerprint.registry_hashes,
+        MatchReason::ExactRegistry,
+        95,
+    );
+    state.pass_unique_strings();
+    state.pass_exact_fingerprint();
+    if let Some(old_cg) = old_cg {
+        state.pass_callgraph_wave(old_cg, new_cg);
+    }
+    state.finalize_report(old_build, new_build, include_old_id)
+}
+
+/// Runs the whole-binary multi-pass matcher between `old_image` and `new_image` in
+/// strictly `O(N log N)` time, failing closed on ties and conflicts.
+///
+/// # Errors
+/// Returns an error if `old_sha256` or `new_sha256` is not a valid 64-hex SHA-256 digest.
+pub fn match_builds(
+    old_image: &PeImage<'_>,
+    old_sha256: &str,
+    new_image: &PeImage<'_>,
+    new_sha256: &str,
+) -> Result<MatchReport, String> {
+    let old_harvest = harvest_image_for_db(old_image, old_sha256)?;
+    let new_harvest = harvest_image_for_db(new_image, new_sha256)?;
+
+    let mut old_fns: Vec<&FunctionRecord> = old_harvest.db.functions.iter().collect();
+    old_fns.sort_unstable_by_key(|f| f.rva);
+    let mut new_fns: Vec<&FunctionRecord> = new_harvest.db.functions.iter().collect();
+    new_fns.sort_unstable_by_key(|f| f.rva);
+
+    let (report, _, _) = run_matcher(
+        old_fns,
+        new_fns,
+        Some(&old_harvest.call_graph),
+        &new_harvest.call_graph,
+        old_harvest.db.build,
+        new_harvest.db.build,
+        false,
+    );
+    Ok(report)
+}
+
+fn migrate_impl(
+    old_db: &AddressDb,
+    old_image: Option<&PeImage<'_>>,
+    new_image: &PeImage<'_>,
+    new_sha256: &str,
+) -> Result<(AddressDb, MatchReport), String> {
+    if old_db.schema != ADDRESS_DB_SCHEMA {
+        return Err(format!(
+            "unsupported address db schema '{}', expected '{ADDRESS_DB_SCHEMA}'",
+            old_db.schema
+        ));
+    }
+    let old_build = old_db.build.to_ascii_lowercase();
+    if !is_valid_sha256(&old_build) {
+        return Err(format!(
+            "old address db build '{}' is not a valid 64-hex SHA-256 digest",
+            old_db.build
+        ));
+    }
+
+    let new_harvest = harvest_image_for_db(new_image, new_sha256)?;
+    let old_cg = old_image.map(CallGraph::build);
+
+    let mut active_old_fns: Vec<&FunctionRecord> = old_db
+        .functions
+        .iter()
+        .filter(|f| !f.quarantined && f.rva != 0)
+        .collect();
+    active_old_fns.sort_unstable_by_key(|f| f.rva);
+
+    let new_fns_refs: Vec<&FunctionRecord> = new_harvest.db.functions.iter().collect();
+
+    let (report, old_to_new, new_matched_to) = run_matcher(
+        active_old_fns.clone(),
+        new_fns_refs,
+        old_cg.as_ref(),
+        &new_harvest.call_graph,
+        old_build,
+        new_harvest.db.build.clone(),
+        true,
+    );
+
+    let mut active_idx_by_id: HashMap<u64, usize> = HashMap::with_capacity(active_old_fns.len());
+    for (idx, f) in active_old_fns.iter().enumerate() {
+        active_idx_by_id.insert(f.id, idx);
+    }
+
+    let max_fn_id = old_db.functions.iter().map(|f| f.id).max().unwrap_or(0);
+    let max_vt_id = old_db.vtables.iter().map(|v| v.id).max().unwrap_or(0);
+    let mut next_id = old_db
+        .next_id
+        .max(max_fn_id.max(max_vt_id).saturating_add(1));
+
+    let mut migrated_functions =
+        Vec::with_capacity(old_db.functions.len() + new_harvest.db.functions.len());
+    for old_fn in &old_db.functions {
+        if let Some(&active_idx) = active_idx_by_id.get(&old_fn.id) {
+            if let Some(new_idx) = old_to_new[active_idx] {
+                let matched_new = &new_harvest.db.functions[new_idx];
+                migrated_functions.push(FunctionRecord {
+                    id: old_fn.id,
+                    rva: matched_new.rva,
+                    quarantined: false,
+                    size: matched_new.size,
+                    chunk_count: matched_new.chunk_count,
+                    icf_shared: matched_new.icf_shared,
+                    prologue: matched_new.prologue.clone(),
+                    fingerprint: matched_new.fingerprint.clone(),
+                });
+                continue;
+            }
+        }
+        migrated_functions.push(FunctionRecord {
+            id: old_fn.id,
+            rva: 0,
+            quarantined: true,
+            size: 0,
+            chunk_count: 0,
+            icf_shared: old_fn.icf_shared,
+            prologue: None,
+            fingerprint: old_fn.fingerprint.clone(),
+        });
+    }
+
+    for (new_idx, new_fn) in new_harvest.db.functions.iter().enumerate() {
+        if new_matched_to[new_idx].is_some() {
+            continue;
+        }
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        let mut rec = new_fn.clone();
+        rec.id = id;
+        migrated_functions.push(rec);
+    }
+    migrated_functions.sort_unstable_by_key(|f| f.id);
+
+    // Migrate vtables by unique (class_hash, offset), quarantining unmatched/ambiguous old IDs.
+    let mut old_vt_counts: HashMap<(u64, u32), usize> = HashMap::new();
+    for v in &old_db.vtables {
+        if !v.quarantined && v.rva != 0 {
+            *old_vt_counts.entry((v.class_hash, v.offset)).or_default() += 1;
+        }
+    }
+    let mut new_vt_by_key: HashMap<(u64, u32), Option<usize>> = HashMap::new();
+    for (idx, v) in new_harvest.db.vtables.iter().enumerate() {
+        new_vt_by_key
+            .entry((v.class_hash, v.offset))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(idx));
+    }
+    let mut matched_new_vt = vec![false; new_harvest.db.vtables.len()];
+    let mut migrated_vtables =
+        Vec::with_capacity(old_db.vtables.len() + new_harvest.db.vtables.len());
+
+    for old_vt in &old_db.vtables {
+        let key = (old_vt.class_hash, old_vt.offset);
+        let unique_old = !old_vt.quarantined
+            && old_vt.rva != 0
+            && old_vt_counts.get(&key).copied().unwrap_or(0) == 1;
+        if unique_old {
+            if let Some(Some(new_idx)) = new_vt_by_key.get(&key).copied() {
+                matched_new_vt[new_idx] = true;
+                let new_vt = &new_harvest.db.vtables[new_idx];
+                migrated_vtables.push(VtableRecord {
+                    id: old_vt.id,
+                    rva: new_vt.rva,
+                    quarantined: false,
+                    class_hash: new_vt.class_hash,
+                    offset: new_vt.offset,
+                    slot_count: new_vt.slot_count,
+                });
+                continue;
+            }
+        }
+        migrated_vtables.push(VtableRecord {
+            id: old_vt.id,
+            rva: 0,
+            quarantined: true,
+            class_hash: old_vt.class_hash,
+            offset: old_vt.offset,
+            slot_count: 0,
+        });
+    }
+
+    for (new_idx, new_vt) in new_harvest.db.vtables.iter().enumerate() {
+        if matched_new_vt[new_idx] {
+            continue;
+        }
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        let mut rec = new_vt.clone();
+        rec.id = id;
+        migrated_vtables.push(rec);
+    }
+    migrated_vtables.sort_unstable_by_key(|v| v.id);
+
+    let counts = compute_counts(&migrated_functions, &migrated_vtables);
+    let new_db = AddressDb {
+        schema: ADDRESS_DB_SCHEMA.to_owned(),
+        revision: old_db.revision.saturating_add(1),
+        build: new_harvest.db.build,
+        image_base: new_harvest.db.image_base,
+        next_id,
+        functions: migrated_functions,
+        vtables: migrated_vtables,
+        counts,
+    };
+
+    // Fail-closed validation that the migrated AddressDb produces a valid stripped RuntimeTable.
+    export_runtime_table(&new_db, None)?;
+
+    Ok((new_db, report))
+}
+
+/// Migrates `old_db` onto `new_image` (`new_sha256`) using Pass 1 structural and semantic
+/// anchors (without an old-build executable for call-graph wave propagation).
+///
+/// Preserves every matched function's exact `id`, quarantines unmatched/ambiguous old IDs
+/// (`rva = 0, quarantined = true`), assigns fresh monotonic IDs (`next_id..`) to newly
+/// introduced functions and vtables, migrates vtables by unique `(class_hash, offset)`,
+/// and verifies that [`export_runtime_table`] succeeds cleanly.
+///
+/// # Errors
+/// Returns an error if `old_db` or `new_sha256` is invalid or `RuntimeTable` validation fails.
+pub fn migrate_address_db(
+    old_db: &AddressDb,
+    new_image: &PeImage<'_>,
+    new_sha256: &str,
+) -> Result<(AddressDb, MatchReport), String> {
+    migrate_impl(old_db, None, new_image, new_sha256)
+}
+
+/// Migrates `old_db` onto `new_image` (`new_sha256`) with `old_image` available for full
+/// Pass 1 + Pass 2 iterative call-graph wave propagation.
+///
+/// Preserves every matched function's exact `id`, quarantines unmatched/ambiguous old IDs
+/// (`rva = 0, quarantined = true`), assigns fresh monotonic IDs (`next_id..`) to newly
+/// introduced functions and vtables, migrates vtables by unique `(class_hash, offset)`,
+/// and verifies that [`export_runtime_table`] succeeds cleanly.
+///
+/// # Errors
+/// Returns an error if `old_db` or `new_sha256` is invalid or `RuntimeTable` validation fails.
+pub fn migrate_address_db_with_old_image(
+    old_db: &AddressDb,
+    old_image: &PeImage<'_>,
+    new_image: &PeImage<'_>,
+    new_sha256: &str,
+) -> Result<(AddressDb, MatchReport), String> {
+    migrate_impl(old_db, Some(old_image), new_image, new_sha256)
+}

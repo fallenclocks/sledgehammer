@@ -46,6 +46,7 @@ forbidden-binary-strings = [
   "diff_watch",
   "ConnectNamedPipe",
   "\\\\.\\pipe\\sledgehammer",
+  "waveInOpen",
 ]
 
 [workspace.dependencies]

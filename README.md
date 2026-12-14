@@ -30,7 +30,14 @@ cargo run -p sledgehammer-discover -- drill old\Game.exe new\Game.exe
 cargo run -p sledgehammer-discover -- catalog "C:\path\to\Game.exe" --out game-catalog.json
 cargo run -p sledgehammer-discover -- bind "C:\path\to\Game.exe" --names names.json --out bindings
 cargo run -p sledgehammer-discover -- compile-runtime --table anchors.json --exe "C:\path\to\Game.exe" --out runtime.json
+cargo run -p sledgehammer-discover -- address-db --exe "C:\path\to\Game.exe" --out address-db.json --runtime-out runtime-db.json
+cargo run -p sledgehammer-discover -- match-builds --old-exe old\Game.exe --new-exe new\Game.exe --old-db address-db.json --out-db new-db.json --out-report match-report.json
+cargo run -p sledgehammer-discover -- scan-reflection --exe "C:\path\to\Game.exe" --out reflection-scan.json
+cargo run -p sledgehammer-discover -- auto-bind --exe "C:\path\to\Game.exe" --reflection reflection-scan.json --observations .sledgehammer-local\watchpoint-observations.json --out auto-bind --compile-runtime
+cargo run -p sledgehammer-discover -- narration-align --trace session.shtrace --transcript session.json --audio-sync session.audio.json --audio-wav session.wav --query "jump" --out-html narration.html --out-plan plan.json
 ```
+
+`address-db` builds a clean-room, string-free universal address database (`sledgehammer.address-db/1`) of primary `.pdata` functions and RTTI vtables and can export directly to `sledgehammer.runtime-table/1`; `match-builds` matches all functions across two builds in `O(N log N)` and migrates monotonic IDs fail-closed. `scan-reflection` detects static custom-reflection call sites and descriptor tables (`sledgehammer.reflection-scan/1`, `verified: false`), and `auto-bind` deterministically generates `anchors.json`, optional stripped `runtime.json`, and zero-dependency `sdk.rs` from engine registries, single-owner RTTI slots, reflection metadata, and verified watchpoint `FieldInsn` observations. `narration-align` aligns offline speech transcripts (SRT, WebVTT, OpenAI Whisper, `whisper.cpp`) with `.shtrace` windows to rank function lift, emit a private offline synced HTML audio player, and generate executable `differential` plans.
 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
 
@@ -71,6 +78,14 @@ cargo run -p sledgehammer-discover -- migrate-names legacy.json --original-exe "
 Format 3 separates the new policy from older model-writable signatures. Untyped format-2 books remain readable. Migrate typed format-2 books explicitly. Migration discards the old signatures in a new copy and preserves the original. It checks executable sections and the build hash when present. Format 1 had no hash.
 
 Some EXEs keep their code scrambled on disk (RDR2's does), so the harvest of the file finds almost nothing. The recording below also scans the running game and writes a `harvest-*.json` (strings, names, call edges, no code); add `--harvest <that file>` to use it instead, or `--recordings <the bundle's local\selftest folder>` to load every trace and harvest of that build at startup, with the harvests merged. For structural evidence on disk-scrambled builds, `Harvester::start_with_structure` / `live::harvest_structure` runs clean-room, metadata-only in-memory flow analysis (`provider: "sledgehammer.live_flow"`) before dropping the transient module copy, writing canonical ASLR-independent `sledgehammer.structure/2` JSON with zero code bytes or memory dumps written to disk.
+
+For one-command developer live recording (trace, live harvest, metadata-only `structure/2` via `-RecordStructure`, and optional synchronized 16 kHz mono PCM16 mic narration via `-RecordAudio`), run:
+
+```powershell
+pwsh -File scripts/live-session.ps1 -Exe "C:\path\to\Game.exe" -RecordAudio
+```
+
+During a live MCP session on Windows, `live_promote_watchpoint` promotes a hardware-watchpoint instruction hit into a verified `Signature::FieldInsn` batch (`sledgehammer.watchpoint-observation/1`) strictly under `.sledgehammer-local/` for `auto-bind --observations`. Synchronized mic capture (`AudioRecorder` / `sledgehammer.audio-sync/1`) is strictly developer-only: `waveInOpen` is banned from all player release binaries by `scripts/release-guard.py`.
 
 Add `--trace session.shtrace` to inspect correlations during a recording. Activity alone cannot establish a role. Use [matched comparisons](docs/COMPARISONS.md) to test specific predictions on independent sessions.
 

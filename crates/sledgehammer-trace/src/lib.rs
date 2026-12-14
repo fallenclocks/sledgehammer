@@ -14,12 +14,18 @@
 
 pub mod companion;
 pub mod format;
+pub mod narration;
 pub mod occurrence;
 pub mod profiles;
 pub mod query;
 pub mod transitions;
 
 pub use format::{Event, Input, Screenshot, Trace, TraceError, TraceWriter, Window};
+pub use narration::{
+    align_with_trace, extract_query_trials, parse_native_json, parse_srt, parse_transcript,
+    parse_vtt, parse_whisper_json, AlignedSegment, NarrationCorrelateOptions, NarrationFunctionHit,
+    NarrationSegment, NarrationTranscript, NarrationTrialGroup, NARRATION_SCHEMA,
+};
 pub use query::{
     around, around_by, contrast, contrast_by, episodes, has_leaf, timeline, Around, Contrast,
     Count, Episode, Trigger,

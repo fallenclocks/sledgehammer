@@ -12,6 +12,7 @@ publish.workspace = true
 ships = "player"
 
 [dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan" }
 tracing = "0.1"
 
 # The minhook crate's build script only supports Windows targets. Keep it on the
@@ -23,6 +24,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Threading",
 ] }
 

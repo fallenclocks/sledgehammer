@@ -74,6 +74,19 @@
 .PARAMETER PlayStartNow
   Start the play script as soon as the game is up instead of waiting for Pause.
 
+.PARAMETER RecordAudio
+  Record scenario: capture synchronized 16 kHz mono PCM16 microphone narration beside
+  the trace (<nonce>.wav and <nonce>.audio.json). Skips cleanly when no input device
+  is available.
+
+.PARAMETER RecordStructure
+  Record scenario: also emit a metadata-only sledgehammer.structure/2 batch during
+  in-process harvest passes (<nonce>.structure.json).
+
+.PARAMETER RecordStructureMaxFunctions
+  Record scenario: maximum functions included in the live structure harvest pass
+  (default 5000).
+
 .PARAMETER NoOpen
   Do not open report.html in the browser at the end (CI never opens it).
 #>
@@ -97,11 +110,61 @@ param(
     [int]$HarvestSeconds = 120,
     [ValidateRange(0, 240)]
     [int]$HarvestEvery = 0,
+    [switch]$RecordAudio,
+    [switch]$RecordStructure,
+    [ValidateRange(1, 50000)]
+    [int]$RecordStructureMaxFunctions = 5000,
     [switch]$NoOpen
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'selftest-lib.ps1')
+
+$script:OrigNewPlan = (Get-Command -Name 'New-Plan' -CommandType Function).ScriptBlock
+$script:OrigUninstallScratch = (Get-Command -Name 'Uninstall-Scratch' -CommandType Function).ScriptBlock
+$script:RecordAudioEnabled = [bool]$RecordAudio
+$script:RecordStructureEnabled = [bool]$RecordStructure
+$script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
+$script:ActiveRecordLaunchDir = ''
+$script:PlanInstalledForLaunch = $false
+
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
+    $plan = & $script:OrigNewPlan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds
+    if ($scenario -eq 'record') {
+        if ($script:RecordStructureEnabled) {
+            $plan.record_structure = $true
+            $plan.record_structure_max_functions = $script:RecordStructureMaxFunctionsValue
+        }
+        if ($script:RecordAudioEnabled) {
+            $plan.record_audio = $true
+        }
+    }
+    $script:PlanInstalledForLaunch = ($scenario -eq 'record')
+    return $plan
+}
+
+function Uninstall-Scratch($paths) {
+    if ($script:PlanInstalledForLaunch -and $script:ActiveRecordLaunchDir -and (Test-Path -LiteralPath $paths.Root)) {
+        New-Item -ItemType Directory -Force -Path $script:ActiveRecordLaunchDir | Out-Null
+        $harvestDir = Join-Path $paths.Root '_runtime\harvest'
+        if (Test-Path -LiteralPath $harvestDir) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue)) {
+                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+            }
+        }
+        $traceDir = Join-Path $paths.Root '_runtime\traces'
+        if (Test-Path -LiteralPath $traceDir) {
+            foreach ($pat in @('*.wav', '*.audio.json')) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $traceDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+                }
+            }
+        }
+        $script:PlanInstalledForLaunch = $false
+        $script:ActiveRecordLaunchDir = ''
+    }
+    & $script:OrigUninstallScratch $paths
+}
 
 if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot 'bin' }
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'local\selftest' }
@@ -114,6 +177,15 @@ if ($PlayScript) {
     if (-not ($Scenario -contains 'record')) { Stop-WithMessage '-PlayScript goes with -Scenario record.' }
     if (-not (Test-Path -LiteralPath $PlayScript)) { Stop-WithMessage "Play script not found: $PlayScript" }
     $PlayScript = (Resolve-Path -LiteralPath $PlayScript).Path
+}
+if ($RecordAudio -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordAudio goes with -Scenario record.'
+}
+if ($RecordStructure -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordStructure goes with -Scenario record.'
+}
+if ($RecordStructure -and $HarvestSeconds -eq 0) {
+    Write-Warn2 '-RecordStructure has no effect when -HarvestSeconds is 0.'
 }
 $refusal = Get-ScenarioRefusal $prof $Scenario
 if ($refusal) { Stop-WithMessage $refusal }
@@ -179,6 +251,8 @@ $rows = @()
 try {
     foreach ($sc in $Scenario) {
         Write-Step "Scenario: $sc"
+        $script:PlanInstalledForLaunch = $false
+        $script:ActiveRecordLaunchDir = $(if ($sc -eq 'record') { Join-Path $runDir $sc } else { '' })
         $launch = Invoke-Launch $ctx $sc
         $launchRows = Get-LaunchRows $launch
         foreach ($r in $launchRows) {
@@ -186,6 +260,21 @@ try {
                 'PASS' { Write-Ok "$($r.id): $($r.detail)" }
                 'FAIL' { Write-Bad "$($r.id): $($r.detail)" }
                 default { Write-Warn2 "$($r.id) [$($r.status)]: $($r.detail)" }
+            }
+        }
+        if ($sc -eq 'record') {
+            $audioCase = @($launch.Lines | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.audio' }) | Select-Object -Last 1
+            if ($audioCase) {
+                switch ($audioCase.status) {
+                    'PASS' { Write-Ok "record.audio: $($audioCase.detail)" }
+                    'FAIL' { Write-Bad "record.audio: $($audioCase.detail)" }
+                    default { Write-Warn2 "record.audio [$($audioCase.status)]: $($audioCase.detail)" }
+                }
+            }
+            if (Test-Path -LiteralPath $launch.Dir) {
+                foreach ($extra in @(Get-ChildItem -LiteralPath $launch.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.structure.json' -or $_.Name -like '*.wav' -or $_.Name -like '*.audio.json' })) {
+                    Write-Ok ("archived: {0} ({1:N0} KB)" -f $extra.Name, ($extra.Length / 1KB))
+                }
             }
         }
         $rows += $launchRows

@@ -47,6 +47,24 @@ sledgehammer-discover differential --recordings <folder> --plan <training.json> 
 sledgehammer-discover run ... --recordings <folder> --differential <training.json>
 ```
 
+## Synchronized voice narration (`narration-align`)
+
+Instead of hand-editing timestamps, you can narrate gameplay actions aloud during a developer recording session and align the transcript to `.shtrace` windows offline:
+
+1. **Capture synchronized audio (developer-only):** run `pwsh -File scripts/live-session.ps1 -Exe <path-to-game.exe> -RecordAudio` (forwarding `-RecordAudio` to `scripts/selftest/selftest.ps1 -Scenario record`). `sledgehammer-recorder`'s `AudioRecorder` writes 16 kHz mono 16-bit PCM WAV audio (`<nonce>.wav`) via WinMM `CALLBACK_EVENT` alongside an atomic `sledgehammer.audio-sync/1` JSON sidecar (`<nonce>.audio.json`) recording the exact `exe_sha256` and monotonic `trace_start_ms` when capture started (skipping cleanly when no microphone input device is present). Audio capture never ships to players (`waveInOpen` is forbidden in player binaries by `scripts/release-guard.py`).
+2. **Transcribe locally and align:** transcribe `<nonce>.wav` with any offline speech-to-text tool producing SRT (`.srt`), WebVTT (`.vtt`), OpenAI Whisper / `faster-whisper` JSON (`"segments"`), `whisper.cpp` JSON (`"transcription"`), or native `sledgehammer.narration/1` JSON, then run:
+
+```text
+sledgehammer-discover narration-align --trace <session.shtrace> --transcript <file.srt|.vtt|.json> \
+  [--audio-sync <session.audio.json>] [--audio-wav <session.wav>] [--offset-ms 0] \
+  [--pre-ms 1000] [--post-ms 1500] [--query "phrase1,phrase2"] \
+  [--out-json <aligned.json>] [--out-html <player.html>] [--out-plan <training.json>]
+```
+
+* **Trace lift alignment (`--out-json`, schema `sledgehammer.narration-report/1`):** verifies the `sledgehammer.audio-sync/1` build digest against the trace, normalizes transcript timestamps onto the `.shtrace` clock (`trace_start_ms + offset_ms`), expands each spoken cue by `[start - pre_ms, end + post_ms]` (defaults `1000` / `1500` ms), and ranks overlapping leaf and stack functions by window-occurrence lift (`segment_rate - baseline_rate`).
+* **Private offline synced HTML player (`--out-html`):** generates a self-contained, zero-CDN, CSP-safe offline timeline with `<audio id="player" controls>` (when `--audio-wav` is passed), click-to-seek cues, and live `timeupdate` highlighting of active leaf/stack RVAs and lift percentages. Keep transcripts, audio, JSON reports, and HTML viewers private.
+* **Executable `differential` plan (`--out-plan`, requires `--query`):** matches spoken segments containing any comma-separated query term as `positive` moments and selects non-overlapping remaining cues as alternating `matched_negative` and `confounder` controls, emitting a ready-to-run schema-1 plan (`source: "independent_marker"`, exact `exe_sha256` and trace SHA-256) for `sledgehammer-discover differential --recordings <folder> --plan <training.json>`. Spoken alignment still reflects observational correlation; verify candidates on held-out `freeze`/`compare` sessions before attributing roles.
+
 ## Interpret the ranking
 
 1. Check `trials`, `dropped` and `reasons`. Nearby triggers of the same
