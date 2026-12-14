@@ -90,13 +90,15 @@ Private offline projects (share only the report's counts.json):
                                         (sledgehammer.address-db/1) and optional runtime table
   match-builds --old-exe <old.exe> --new-exe <new.exe> [--old-db <db.json>]
         [--out-db <new_db.json>] [--out-report <report.json>]
-        [--runtime-out <rt.json>] [--json]
+        [--runtime-out <rt.json>] [--carry-registries <carry.json>] [--json]
         [--calibrate [--out-calibration <cal.json>] [--folds <n>] [--gate-ppm <x>]]
                                         match all functions across two builds or migrate
                                         an existing AddressDb preserving stable IDs;
                                         --calibrate also scores every road (exact passes
                                         against each other, the call graph by hold-out)
-                                        and writes sledgehammer.match-calibration/1
+                                        and writes sledgehammer.match-calibration/1;
+                                        --carry-registries also carries every registry
+                                        by key, or by handler when keys rotate (crossmap)
   scan-reflection --exe <game.exe> --out <reflection.json> [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
@@ -3691,6 +3693,7 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
                 | "--out-calibration"
                 | "--folds"
                 | "--gate-ppm"
+                | "--carry-registries"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
@@ -3708,6 +3711,10 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     let out_db_path = flags.get("--out-db").copied();
     let out_report_path = flags.get("--out-report").copied();
     let runtime_out_path = flags.get("--runtime-out").copied();
+    let carry_path = flags.get("--carry-registries").copied();
+    if carry_path.is_some() && old_exe_path.is_none() {
+        return Err("--carry-registries needs --old-exe <old.exe>".into());
+    }
 
     if old_db_path.is_none() && old_exe_path.is_none() {
         return Err("match-builds needs --old-exe <old.exe> (or --old-db <db.json>)".into());
@@ -3804,6 +3811,19 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     if let (Some(path), Some(cal)) = (out_calibration_path, &calibration) {
         write_pretty_json_atomic(path, cal)?;
     }
+    let carried = match (carry_path, &old_img) {
+        (Some(p), Some(o_img)) => {
+            use sledgehammer_discover::registry_carry::carry_registries;
+            let carried = carry_registries(
+                &catalog::harvest(o_img),
+                &catalog::harvest(&new_img),
+                &report,
+            );
+            write_pretty_json_atomic(p, &carried)?;
+            Some((p, carried.counts))
+        }
+        _ => None,
+    };
 
     if json || (out_db_path.is_none() && out_report_path.is_none() && runtime_out_path.is_none()) {
         print(&report)?;
@@ -3831,6 +3851,21 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
         }
         if let Some(p) = runtime_out_path {
             println!("  runtime_out: {p}");
+        }
+        if let Some((p, c)) = &carried {
+            println!(
+                "  registries: {} of {} carried ({} keys survive, {} keys rotate); pairs: {} by key ({} with the matcher agreeing), {} by handler; {} held back, {} unresolved",
+                c.carried,
+                c.registries,
+                c.keys_survive,
+                c.keys_rotate,
+                c.pairs_by_key,
+                c.pairs_two_witnesses,
+                c.pairs_by_function,
+                c.conflicts,
+                c.unresolved
+            );
+            println!("  carry_registries: {p}");
         }
     }
     if let Some(cal) = &calibration {

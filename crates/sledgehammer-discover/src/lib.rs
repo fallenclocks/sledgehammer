@@ -21,6 +21,8 @@
 //! * [`patch`](mod@patch) runs patch day end to end (regenerate, check, repair, apply) and writes a
 //!   report that holds names, RVAs and scores only. [`patch::drill`] rehearses repair on
 //!   two real builds of any game with no table at all.
+//! * [`registry_carry`] carries registries across two builds by key, or by handler when
+//!   the keys rotate (a crossmap), with the build matcher as the second witness.
 //! * [`evidence`] answers bounded, paged, read-only queries over a project revision
 //!   for the CLI and the MCP server.
 //! * [`audit`] checks a naming proposal against those facts without a model:
@@ -112,6 +114,7 @@ pub mod reflection;
 pub mod reflection_live;
 pub mod reflection_scan;
 pub mod regen;
+pub mod registry_carry;
 pub mod repair;
 pub mod roads;
 pub mod shrt_writer;
