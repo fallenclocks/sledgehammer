@@ -138,6 +138,20 @@ pub fn compute_rel32(call_site_va: usize, detour_va: usize) -> Result<i32, HookE
     })
 }
 
+/// The address a `call rel32` at `call_site_va` is pointed at to reach `detour_va`:
+/// the detour itself when it is in reach, otherwise a relay stub near the call
+/// (Windows only).
+fn reachable_target(call_site_va: usize, detour_va: usize) -> Result<usize, HookError> {
+    match compute_rel32(call_site_va, detour_va) {
+        Ok(_) => Ok(detour_va),
+        #[cfg(windows)]
+        Err(err) if err.kind == HookErrorKind::DisplacementOutOfRange => {
+            crate::relay::relay_to(call_site_va, detour_va)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Patched intra-function `E8 rel32` call site guard.
 ///
 /// Restores the original 4-byte displacement when [`Self::unhook`] or [`Drop`] runs,
@@ -150,6 +164,8 @@ pub struct IntraFuncCallSiteHook {
     original_rel32: i32,
     original_target_va: usize,
     detour_va: usize,
+    /// What the patched `rel32` points at: `detour_va`, or a relay stub that jumps there.
+    patched_target_va: usize,
     call_rva: u32,
     protect_fn: Option<CodeProtectFn>,
     active: bool,
@@ -160,8 +176,13 @@ impl IntraFuncCallSiteHook {
     /// validates `expected_callee_va` and ±2 GiB displacement reach, patches the 4-byte `rel32`
     /// operand to call `detour_va`, and records the patch in [`patch_ledger()`].
     ///
+    /// When `detour_va` is more than 2 GiB from the call (a detour in another module), the
+    /// call is pointed at a relay stub near it that jumps to `detour_va` (Windows only;
+    /// see [`crate::relay`]). Elsewhere such a detour fails with
+    /// [`HookErrorKind::DisplacementOutOfRange`].
+    ///
     /// Fails closed before changing code protection or patching bytes if `nth_call` is not found,
-    /// `expected_callee_va` does not match, or `detour_va` is out of `rel32` range.
+    /// `expected_callee_va` does not match, or no relay can be placed in reach.
     ///
     /// # Safety
     ///
@@ -219,7 +240,6 @@ impl IntraFuncCallSiteHook {
             }
         }
 
-        let new_rel32 = compute_rel32(info.call_site_va, detour_va)?;
         let rel_addr = info.call_site_va + 1;
         let call_rva = compute_call_rva(info.call_site_va);
         if straddles_cache_line(rel_addr) {
@@ -231,6 +251,9 @@ impl IntraFuncCallSiteHook {
                 ),
             ));
         }
+
+        let patched_target_va = reachable_target(info.call_site_va, detour_va)?;
+        let new_rel32 = compute_rel32(info.call_site_va, patched_target_va)?;
 
         if let Some(protect) = protect_fn {
             // SAFETY: Caller guarantees `protect` handles `[rel_addr, rel_addr + 4)`.
@@ -278,6 +301,7 @@ impl IntraFuncCallSiteHook {
             original_rel32: info.original_rel32,
             original_target_va: info.original_target_va,
             detour_va,
+            patched_target_va,
             call_rva,
             protect_fn,
             active: true,
@@ -321,6 +345,13 @@ impl IntraFuncCallSiteHook {
         self.detour_va
     }
 
+    /// Returns the relay stub the call goes through when the detour was out of `rel32`
+    /// reach, or `None` when the call points at the detour directly.
+    #[must_use]
+    pub fn relay_stub_va(&self) -> Option<usize> {
+        (self.patched_target_va != self.detour_va).then_some(self.patched_target_va)
+    }
+
     /// Returns the recorded call-site RVA relative to [`patch_ledger()`]'s module base
     /// at installation time (`0` if unset or outside module range).
     #[must_use]
@@ -344,7 +375,7 @@ impl IntraFuncCallSiteHook {
         let rel_addr = self.call_site_va + 1;
         // Only take out what this hook put in. If the bytes are no longer ours, another
         // patch sits on top: restoring the old displacement would silently remove it.
-        let ours = compute_rel32(self.call_site_va, self.detour_va)?;
+        let ours = compute_rel32(self.call_site_va, self.patched_target_va)?;
         if let Some(protect) = self.protect_fn {
             // SAFETY: Caller guarantees `protect` can make `[rel_addr, rel_addr + 4)` writable.
             unsafe { protect(rel_addr, 4, true)? };

@@ -153,24 +153,29 @@ fn callsite_hook_validates_expected_callee_range_patches_and_restores_on_drop() 
     // SAFETY: No mutation occurred; reading snapshot to confirm bytes untouched.
     assert_eq!(unsafe { *code_cell.get() }, initial_bytes);
 
-    // 2. Out-of-range detour fails closed BEFORE touching protect_fn or bytes.
-    let oob_detour = func_va.wrapping_add(0x1_0000_0000);
-    // SAFETY: `code_cell` covers `initial_bytes.len()` readable bytes.
-    let range_err = unsafe {
-        IntraFuncCallSiteHook::install(
-            func_va,
-            initial_bytes.len(),
-            0,
-            Some(call0_orig_target),
-            oob_detour,
-            Some(counting_protect),
-        )
+    // 2. Out-of-range detour fails closed BEFORE touching protect_fn or bytes. On Windows
+    //    such a detour goes through a relay stub instead (see
+    //    `windows_callsite_hook_reaches_a_far_detour_through_a_relay`).
+    #[cfg(not(windows))]
+    {
+        let oob_detour = func_va.wrapping_add(0x1_0000_0000);
+        // SAFETY: `code_cell` covers `initial_bytes.len()` readable bytes.
+        let range_err = unsafe {
+            IntraFuncCallSiteHook::install(
+                func_va,
+                initial_bytes.len(),
+                0,
+                Some(call0_orig_target),
+                oob_detour,
+                Some(counting_protect),
+            )
+        }
+        .unwrap_err();
+        assert_eq!(range_err.kind(), HookErrorKind::DisplacementOutOfRange);
+        assert_eq!(PROTECT_CALLS.load(Ordering::Acquire), 0);
+        // SAFETY: No mutation occurred.
+        assert_eq!(unsafe { *code_cell.get() }, initial_bytes);
     }
-    .unwrap_err();
-    assert_eq!(range_err.kind(), HookErrorKind::DisplacementOutOfRange);
-    assert_eq!(PROTECT_CALLS.load(Ordering::Acquire), 0);
-    // SAFETY: No mutation occurred.
-    assert_eq!(unsafe { *code_cell.get() }, initial_bytes);
 
     // 3. Valid install patches 4 bytes, records in patch_ledger, and Drop restores exact bytes.
     {
@@ -813,4 +818,89 @@ fn windows_same_page_hooks_and_cross_page_straddling_protect_cleanly() {
 
     // SAFETY: All hooks dropped; releasing the 2-page region.
     unsafe { VirtualFree(region, 0, MEM_RELEASE) };
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[test]
+fn windows_callsite_hook_reaches_a_far_detour_through_a_relay() {
+    use core::ffi::c_void;
+    use std::hint::black_box;
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    };
+
+    #[inline(never)]
+    extern "C" fn far_detour(x: u64) -> u64 {
+        black_box(x).wrapping_mul(100)
+    }
+
+    type StubFn = extern "C" fn(u64) -> u64;
+    let detour_va = far_detour as StubFn as usize;
+
+    // One executable page at least 4 GiB away from the detour, so a rel32 cannot reach it.
+    const GIB: usize = 0x4000_0000;
+    let mut page = core::ptr::null_mut::<c_void>();
+    'search: for distance in (4..64).map(|n| n * GIB) {
+        for hint in [
+            detour_va.checked_add(distance),
+            detour_va.checked_sub(distance),
+        ] {
+            let Some(hint) = hint else { continue };
+            // SAFETY: Probing a free address for one committed 4 KiB code page.
+            let allocated = unsafe {
+                VirtualAlloc(
+                    (hint & !0xFFFF) as *const c_void,
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            };
+            if !allocated.is_null() {
+                page = allocated;
+                break 'search;
+            }
+        }
+    }
+    assert!(!page.is_null(), "no free page far from the detour");
+    let func_va = page as usize;
+    assert_eq!(
+        compute_rel32(func_va + 4, detour_va).unwrap_err().kind(),
+        HookErrorKind::DisplacementOutOfRange
+    );
+
+    //   0x00: 48 83 EC 28     sub rsp, 0x28
+    //   0x04: E8 rel32        call 0x40          ; the near callee
+    //   0x09: 48 83 C4 28     add rsp, 0x28
+    //   0x0D: C3              ret
+    //   0x40: 48 8D 41 01     lea rax, [rcx + 1]
+    //   0x44: C3              ret
+    let mut code = [0xCCu8; 0x48];
+    code[..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    code[4] = 0xE8;
+    code[5..9].copy_from_slice(&(0x40i32 - 9).to_le_bytes());
+    code[9..14].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    code[0x40..0x45].copy_from_slice(&[0x48, 0x8D, 0x41, 0x01, 0xC3]);
+    // SAFETY: `page` is committed read-write-execute memory of 4096 bytes.
+    unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len()) };
+
+    // SAFETY: `func_va` holds the function above.
+    let call: StubFn = unsafe { core::mem::transmute::<usize, StubFn>(func_va) };
+    assert_eq!(black_box(call)(5), 6);
+
+    {
+        // SAFETY: The page is writable and holds valid code; nothing else runs it.
+        let hook = unsafe {
+            IntraFuncCallSiteHook::install(func_va, 0x0E, 0, Some(func_va + 0x40), detour_va, None)
+        }
+        .expect("a far detour is reached through a relay stub");
+        let stub = hook
+            .relay_stub_va()
+            .expect("the hook goes through a relay stub");
+        assert!(compute_rel32(func_va + 4, stub).is_ok());
+        assert_eq!(hook.detour_va(), detour_va);
+        assert_eq!(black_box(call)(5), 500);
+    }
+    // Dropping the hook restores the near call.
+    assert_eq!(black_box(call)(5), 6);
 }
