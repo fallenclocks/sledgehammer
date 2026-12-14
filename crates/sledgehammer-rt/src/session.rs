@@ -1,7 +1,7 @@
-//! Unified O(1) runtime session orchestrator for verified stripped anchor tables.
+//! Unified O(1) runtime session orchestrator for stripped anchor tables.
 //!
 //! Validates a build-specific [`RuntimeTable`], performs O(1) prologue and bounds
-//! verification via [`RuntimeTable::resolve`] with zero `.text` section scanning,
+//! checks via [`RuntimeTable::resolve`] with zero `.text` section scanning,
 //! builds atomic capability-domain quarantine, maps hook mechanism preferences to
 //! [`HookGuardPolicy`] + [`HookMechanism`], and formats crashwatch patch-ledger snapshots.
 
@@ -59,7 +59,11 @@ impl fmt::Display for RuntimeSessionError {
 
 impl std::error::Error for RuntimeSessionError {}
 
-/// Booted, O(1)-verified runtime session backed by a stripped [`RuntimeTable`].
+/// Booted, O(1)-checked runtime session backed by a stripped [`RuntimeTable`].
+///
+/// The prologue check compares memory with bytes recorded from the same image the
+/// address was matched in, so it catches memory that differs from the file (another
+/// tool's hook, a protected build); it cannot catch a wrong match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSession {
     table: RuntimeTable,
@@ -163,7 +167,7 @@ impl RuntimeSession {
         }
     }
 
-    /// Resolves `id` to its verified [`Rva`] (or field offset), enforcing domain quarantine.
+    /// Resolves `id` to its checked [`Rva`] (or field offset), enforcing domain quarantine.
     ///
     /// - Returns [`Err(ShStatus::DomainQuarantined)`] whenever `id`'s capability domain has
     ///   any failed or quarantined anchor.

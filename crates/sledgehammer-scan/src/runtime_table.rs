@@ -1,11 +1,16 @@
 //! Stripped, per-build O(1) runtime lookup table (`sledgehammer.runtime-table/1`).
 //!
-//! A [`RuntimeTable`] is compiled offline from an [`AnchorTable`] and a verified game
-//! image for one exact build SHA-256. It strips every AOB pattern signature, string
+//! A [`RuntimeTable`] is compiled offline from an [`AnchorTable`] and a game image for
+//! one exact build SHA-256. It strips every AOB pattern signature, string
 //! reference, and MSVC RTTI descriptor, keeping only resolved values (or explicit
 //! quarantine sentinels), capability domain metadata, hook mechanism metadata, and
-//! bounded 4..=32-byte prologue invariants verified in O(1) at startup with zero `.text`
+//! bounded 4..=32-byte prologue invariants checked in O(1) at startup with zero `.text`
 //! section scanning.
+//!
+//! The invariants are recorded from the image the address was matched in, after
+//! matching, so they agree with that image by construction and cannot catch a wrong
+//! match. They catch memory that differs from the file: another tool's hook (reported
+//! as a foreign detour, see [`crate::classify_entry`]), a protected build, or our own hook.
 
 use std::collections::BTreeMap;
 
@@ -61,7 +66,7 @@ pub struct RuntimeEntry {
     /// `true` when this entry had no valid offset at compile time and must not resolve.
     #[serde(default)]
     pub quarantined: bool,
-    /// Optional 4..=32-byte prologue invariant verified in O(1) directly at `value`.
+    /// Optional 4..=32-byte prologue invariant checked in O(1) directly at `value`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prologue: Option<BytePattern>,
     /// Optional capability domain name for atomic domain quarantine.
