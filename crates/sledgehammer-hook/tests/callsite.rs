@@ -8,6 +8,27 @@ use sledgehammer_hook::{
     IntraFuncCallSiteHook, PatchState,
 };
 
+/// Code bytes that start on a cache line, so no test depends on where the stack puts them:
+/// a call whose operand crosses a cache line is refused.
+#[repr(align(64))]
+struct Code<const N: usize>(UnsafeCell<[u8; N]>);
+
+impl<const N: usize> Code<N> {
+    const fn new(bytes: [u8; N]) -> Self {
+        Self(UnsafeCell::new(bytes))
+    }
+
+    const fn get(&self) -> *mut [u8; N] {
+        self.0.get()
+    }
+
+    #[allow(unsafe_code)]
+    fn bytes(&self) -> [u8; N] {
+        // SAFETY: The cell holds `N` initialised bytes and no reference to them is live.
+        unsafe { *self.0.get() }
+    }
+}
+
 #[test]
 fn find_nth_e8_call_skips_immediates_and_displacements() {
     // Construct a synthetic function containing 0xE8 inside:
@@ -107,7 +128,7 @@ fn callsite_hook_validates_expected_callee_range_patches_and_restores_on_drop() 
         0xE8, 0x40, 0x00, 0x00, 0x00, // call #1 -> next_rip + 0x40
         0xC3,                         // ret
     ];
-    let code_cell = UnsafeCell::new(initial_bytes);
+    let code_cell = Code::new(initial_bytes);
     let func_va = code_cell.get() as usize;
 
     let call0_va = func_va + 5;
@@ -219,7 +240,7 @@ fn callsite_hook_validates_expected_callee_range_patches_and_restores_on_drop() 
 #[allow(unsafe_code)]
 #[test]
 fn callsite_hook_unhook_is_idempotent() {
-    let mut code = UnsafeCell::new([
+    let code = Code::new([
         0xE8, 0x10, 0x00, 0x00, 0x00, // call #0
         0xC3,
     ]);
@@ -237,7 +258,161 @@ fn callsite_hook_unhook_is_idempotent() {
         hook.unhook().expect("idempotent second unhook");
     }
     assert!(!hook.is_active());
-    assert_eq!(code.get_mut(), &[0xE8, 0x10, 0x00, 0x00, 0x00, 0xC3]);
+    assert_eq!(code.bytes(), [0xE8, 0x10, 0x00, 0x00, 0x00, 0xC3]);
+}
+
+/// A buffer of NOPs with one `call` (to the byte after itself) at `call_at`, then `ret`.
+fn nops_with_call(call_at: usize) -> Code<192> {
+    let mut bytes = [0x90u8; 192];
+    bytes[call_at] = 0xE8;
+    bytes[call_at + 1..call_at + 5].copy_from_slice(&0i32.to_le_bytes());
+    bytes[191] = 0xC3;
+    Code::new(bytes)
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn callsite_hook_refuses_an_operand_that_crosses_a_cache_line() {
+    // The operand starts one byte after the call: it crosses the line when the call
+    // starts 60, 61 or 62 bytes into it.
+    for call_at in [60usize, 61, 62, 124, 125, 126] {
+        let code = nops_with_call(call_at);
+        let before = code.bytes();
+        let func_va = code.get() as usize;
+        // SAFETY: `code` is 192 readable, writable bytes.
+        let err =
+            unsafe { IntraFuncCallSiteHook::install(func_va, 192, 0, None, func_va + 0x400, None) }
+                .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            HookErrorKind::CallSiteStraddlesCacheLine,
+            "call at +{call_at}"
+        );
+        assert_eq!(code.bytes(), before, "call at +{call_at} was touched");
+    }
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn callsite_hook_patches_every_operand_that_stays_inside_a_cache_line() {
+    for call_at in (0usize..64).filter(|at| !(60..=62).contains(at)) {
+        let code = nops_with_call(call_at);
+        let before = code.bytes();
+        let func_va = code.get() as usize;
+        let detour_va = func_va + 0x1234;
+        // SAFETY: `code` is 192 readable, writable bytes.
+        let mut hook =
+            unsafe { IntraFuncCallSiteHook::install(func_va, 192, 0, None, detour_va, None) }
+                .unwrap_or_else(|e| panic!("call at +{call_at}: {e}"));
+        let patched = code.bytes();
+        let rel = compute_rel32(func_va + call_at, detour_va).unwrap();
+        assert_eq!(patched[call_at + 1..call_at + 5], rel.to_le_bytes());
+        // Nothing next to the operand moved.
+        assert_eq!(patched[..=call_at], before[..=call_at]);
+        assert_eq!(patched[call_at + 5..], before[call_at + 5..]);
+        // SAFETY: `code` is still live.
+        unsafe { hook.unhook() }.unwrap();
+        assert_eq!(code.bytes(), before);
+    }
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn callsite_unhook_leaves_a_site_that_something_else_patched_again() {
+    let code = nops_with_call(8);
+    let func_va = code.get() as usize;
+    // SAFETY: `code` is 192 readable, writable bytes.
+    let mut hook =
+        unsafe { IntraFuncCallSiteHook::install(func_va, 192, 0, None, func_va + 0x800, None) }
+            .unwrap();
+
+    // Another tool redirects the same call after us.
+    let theirs = 0x0BAD_F00Di32.to_le_bytes();
+    // SAFETY: Bytes 9..13 of `code` are the operand of the call; nothing else refers to them.
+    unsafe {
+        code.get()
+            .cast::<u8>()
+            .add(9)
+            .copy_from_nonoverlapping(theirs.as_ptr(), 4);
+    }
+
+    // SAFETY: `code` is still live.
+    let err = unsafe { hook.unhook() }.unwrap_err();
+    assert_eq!(err.kind(), HookErrorKind::PatchConflict);
+    assert_eq!(code.bytes()[9..13], theirs, "their patch was removed");
+    // Still ours to take out later: the detour has to stay loaded until then.
+    assert!(hook.is_active());
+
+    // The other tool takes its patch out, which puts ours back. Now it comes off.
+    let ours = compute_rel32(func_va + 8, func_va + 0x800)
+        .unwrap()
+        .to_le_bytes();
+    // SAFETY: As above.
+    unsafe {
+        code.get()
+            .cast::<u8>()
+            .add(9)
+            .copy_from_nonoverlapping(ours.as_ptr(), 4);
+    }
+    // SAFETY: `code` is still live.
+    unsafe { hook.unhook() }.unwrap();
+    assert!(!hook.is_active());
+    assert_eq!(code.bytes()[9..13], 0i32.to_le_bytes());
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn callsite_drop_leaves_a_site_it_no_longer_owns() {
+    let code = nops_with_call(8);
+    let func_va = code.get() as usize;
+    // SAFETY: `code` is 192 readable, writable bytes.
+    let hook =
+        unsafe { IntraFuncCallSiteHook::install(func_va, 192, 0, None, func_va + 0x800, None) }
+            .unwrap();
+    let theirs = 0x0BAD_F00Di32.to_le_bytes();
+    // SAFETY: Bytes 9..13 of `code` are the operand of the call; nothing else refers to them.
+    unsafe {
+        code.get()
+            .cast::<u8>()
+            .add(9)
+            .copy_from_nonoverlapping(theirs.as_ptr(), 4);
+    }
+    drop(hook);
+    assert_eq!(code.bytes()[9..13], theirs);
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn callsite_hook_never_shows_a_reader_a_mixed_displacement() {
+    use std::sync::atomic::AtomicBool;
+
+    // Call at +5: the operand at +6 is not 4-byte aligned.
+    let code = nops_with_call(5);
+    let func_va = code.get() as usize;
+    let detour_va = func_va + 0x0055_AA33;
+    let ours = compute_rel32(func_va + 5, detour_va).unwrap();
+    let stop = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let operand = (func_va + 6) as *const i32;
+            while !stop.load(Ordering::Relaxed) {
+                // SAFETY: Four readable bytes inside `code`; an unaligned load inside one
+                // cache line is one access, like the fetch of the instruction.
+                let seen = unsafe { operand.read_unaligned() };
+                assert!(seen == 0 || seen == ours, "mixed displacement {seen:#x}");
+            }
+        });
+        for _ in 0..20_000 {
+            // SAFETY: `code` is 192 readable, writable bytes for the whole scope.
+            let mut hook =
+                unsafe { IntraFuncCallSiteHook::install(func_va, 192, 0, None, detour_va, None) }
+                    .unwrap();
+            // SAFETY: `code` is still live.
+            unsafe { hook.unhook() }.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }
 
 #[cfg(windows)]
@@ -604,10 +779,11 @@ fn windows_same_page_hooks_and_cross_page_straddling_protect_cleanly() {
     assert_eq!(black_box(call_b)(10), 32);
     assert_eq!(query_prot(page0_va), PAGE_EXECUTE_READ);
 
-    // Cross-page straddling call site at +0xFF8 (`rel32` spans `0xFFD..0x1001`).
+    // The call at +0xFFC has its operand at +0xFFD..+0x1001: across a page, so across a
+    // cache line too. It is refused and nothing is touched.
     {
         // SAFETY: Stub C spans page 0 and page 1, both committed `PAGE_EXECUTE_READ`.
-        let hook_c = unsafe {
+        let err = unsafe {
             IntraFuncCallSiteHook::install(
                 page0_va + 0xFF8,
                 stub_c_len,
@@ -617,14 +793,21 @@ fn windows_same_page_hooks_and_cross_page_straddling_protect_cleanly() {
                 Some(windows_code_protect),
             )
         }
-        .expect("install cross-page straddling hook");
-        assert_eq!(hook_c.call_site_va(), page0_va + 0xFFC);
+        .unwrap_err();
+        assert_eq!(err.kind(), HookErrorKind::CallSiteStraddlesCacheLine);
+        assert_eq!(black_box(call_c)(10), 32);
         assert_eq!(query_prot(page0_va), PAGE_EXECUTE_READ);
         assert_eq!(query_prot(page1_va), PAGE_EXECUTE_READ);
-        assert_eq!(black_box(call_c)(10), 2232);
     }
 
-    assert_eq!(black_box(call_c)(10), 32);
+    // The protection helper itself still handles a range that spans two pages.
+    // SAFETY: The range lies within the committed 2-page region.
+    unsafe {
+        windows_code_protect(page0_va + 0xFFD, 4, true).expect("two-page acquire");
+        assert_eq!(query_prot(page0_va), PAGE_EXECUTE_READWRITE);
+        assert_eq!(query_prot(page1_va), PAGE_EXECUTE_READWRITE);
+        windows_code_protect(page0_va + 0xFFD, 4, false).expect("two-page release");
+    }
     assert_eq!(query_prot(page0_va), PAGE_EXECUTE_READ);
     assert_eq!(query_prot(page1_va), PAGE_EXECUTE_READ);
 
