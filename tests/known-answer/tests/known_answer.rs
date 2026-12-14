@@ -77,6 +77,37 @@ fn catalog() -> (Catalog, String) {
     )
 }
 
+/// Ends the test process when a live-link test runs past `limit`. A hardware
+/// watchpoint or a pipe exchange that never completes would otherwise hold the CI job
+/// until the runner's own timeout; this turns it into a failure with a message. The
+/// process exits without unwinding, because a stuck server thread cannot be joined.
+struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Watchdog {
+    fn arm(test: &'static str, limit: std::time::Duration) -> Self {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while started.elapsed() < limit {
+                if seen.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            eprintln!("{test}: still running after {limit:?}; the live link is stuck");
+            std::process::exit(101);
+        });
+        Self(done)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[test]
 fn static_discovery_matches_the_answer_key() {
     let (catalog, sha) = catalog();
@@ -193,6 +224,10 @@ fn ask(req: &Value) -> Value {
 
 #[test]
 fn a_health_watchpoint_names_the_class_field_and_override() {
+    let _watchdog = Watchdog::arm(
+        "a_health_watchpoint_names_the_class_field_and_override",
+        std::time::Duration::from_secs(120),
+    );
     let (catalog, _) = catalog();
     // SAFETY: The player exists after ka_start (in catalog()).
     let (health, offset) = unsafe { (ffi::ka_player_health() as u64, ffi::ka_health_offset()) };
