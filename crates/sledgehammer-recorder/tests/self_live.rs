@@ -16,7 +16,11 @@ const PIPE: &str = "sledgehammer-live-selftest";
 // The server reopens the pipe between requests. Even a request expected
 // to fail validation has to wait for the next connection before writing.
 fn exchange(req: &Value) -> Value {
-    let path = format!(r"\\.\pipe\{PIPE}");
+    exchange_on(PIPE, req)
+}
+
+fn exchange_on(pipe: &str, req: &Value) -> Value {
+    let path = format!(r"\\.\pipe\{pipe}");
     let started = Instant::now();
     let mut f = loop {
         match std::fs::OpenOptions::new()
@@ -168,4 +172,176 @@ fn scan_then_watch_names_the_writer() {
     assert_eq!(bad["ok"], false);
     server.stop();
     drop(boxed);
+}
+
+// Descriptor objects as an engine registers them: behind a vtable of this module, with a
+// name, a category shared by all, a handler and flags; and reflected fields with a name,
+// an offset and a size.
+type Slot = fn() -> u32;
+
+#[inline(never)]
+fn vt_drop() -> u32 {
+    std::hint::black_box(0xD0)
+}
+#[inline(never)]
+fn vt_run() -> u32 {
+    std::hint::black_box(0xD1)
+}
+#[inline(never)]
+fn vt_describe() -> u32 {
+    std::hint::black_box(0xD2)
+}
+
+static COMMAND_VTABLE: [Slot; 2] = [vt_drop, vt_run];
+static FIELD_VTABLE: [Slot; 2] = [vt_describe, vt_drop];
+
+#[inline(never)]
+fn cmd_heal() -> u32 {
+    std::hint::black_box(0x101)
+}
+#[inline(never)]
+fn cmd_spawn_item() -> u32 {
+    std::hint::black_box(0x102)
+}
+#[inline(never)]
+fn cmd_give_gold() -> u32 {
+    std::hint::black_box(0x103)
+}
+#[inline(never)]
+fn cmd_teleport() -> u32 {
+    std::hint::black_box(0x104)
+}
+#[inline(never)]
+fn cmd_set_weather() -> u32 {
+    std::hint::black_box(0x105)
+}
+#[inline(never)]
+fn cmd_kill_all() -> u32 {
+    std::hint::black_box(0x106)
+}
+
+#[repr(C)]
+struct Command {
+    vtable: *const [Slot; 2],
+    name: *const std::ffi::c_char,
+    category: *const std::ffi::c_char,
+    handler: Slot,
+    flags: u64,
+}
+
+#[repr(C)]
+struct Field {
+    vtable: *const [Slot; 2],
+    name: *const std::ffi::c_char,
+    offset: u64,
+    size: u64,
+}
+
+#[test]
+fn live_descriptor_objects_are_grouped_by_class_and_read() {
+    let _watchdog = Watchdog::arm(
+        "live_descriptor_objects_are_grouped_by_class_and_read",
+        std::time::Duration::from_secs(120),
+    );
+    const REGISTRY_PIPE: &str = "sledgehammer-live-selftest-registries";
+    let commands: [(&std::ffi::CStr, Slot); 6] = [
+        (c"heal", cmd_heal),
+        (c"spawn_item", cmd_spawn_item),
+        (c"give_gold", cmd_give_gold),
+        (c"teleport", cmd_teleport),
+        (c"set_weather", cmd_set_weather),
+        (c"kill_all", cmd_kill_all),
+    ];
+    let fields: [(&std::ffi::CStr, u64); 5] = [
+        (c"health", 0x280),
+        (c"max_health", 0x284),
+        (c"gold", 0x2A0),
+        (c"level", 0x2A8),
+        (c"position", 0x40),
+    ];
+    let category = c"gameplay";
+    let registered: Vec<Box<Command>> = commands
+        .iter()
+        .map(|(name, handler)| {
+            Box::new(Command {
+                vtable: &raw const COMMAND_VTABLE,
+                name: name.as_ptr(),
+                category: category.as_ptr(),
+                handler: *handler,
+                flags: 1,
+            })
+        })
+        .collect();
+    let reflected: Vec<Box<Field>> = fields
+        .iter()
+        .map(|(name, offset)| {
+            Box::new(Field {
+                vtable: &raw const FIELD_VTABLE,
+                name: name.as_ptr(),
+                offset: *offset,
+                size: 4,
+            })
+        })
+        .collect();
+
+    let mut server = LiveServer::start(REGISTRY_PIPE, std::env::current_exe().unwrap()).unwrap();
+    let r = exchange_on(
+        REGISTRY_PIPE,
+        &json!({ "cmd": "registries", "min_objects": 5 }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    server.stop();
+
+    // SAFETY: Our own module handle.
+    let base =
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) }
+            as u64;
+    let rva = |va: u64| va - base;
+    let group = |vtable: u64| {
+        r["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["vtable"] == rva(vtable))
+            .unwrap_or_else(|| panic!("no group for vtable {:#x}: {r}", rva(vtable)))
+            .clone()
+    };
+
+    let g = group(std::ptr::addr_of!(COMMAND_VTABLE) as u64);
+    assert_eq!(g["value_kind"], "function", "{g}");
+    assert_eq!(
+        (g["name_field"].as_u64(), g["value_field"].as_u64()),
+        (Some(8), Some(24)),
+        "{g}"
+    );
+    assert_eq!(g["grade"], "registry_name");
+    for (name, handler) in commands {
+        let name = name.to_str().unwrap();
+        let entry = g["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {g}"));
+        assert_eq!(
+            entry["value"],
+            rva(handler as *const () as u64),
+            "{name}: {g}"
+        );
+    }
+
+    let g = group(std::ptr::addr_of!(FIELD_VTABLE) as u64);
+    assert_eq!(g["value_kind"], "offset", "{g}");
+    for (name, offset) in fields {
+        let name = name.to_str().unwrap();
+        assert!(
+            g["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == name && e["value"] == offset),
+            "{name}: {g}"
+        );
+    }
+    drop((registered, reflected));
 }

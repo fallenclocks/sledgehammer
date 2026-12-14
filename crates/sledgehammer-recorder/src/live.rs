@@ -31,6 +31,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadStackLimits};
 
+use sledgehammer_discover::live_registry::{read_registries, ModuleMap, RegistryOptions};
+use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
+
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::protocol::Request;
 use crate::watch::Watcher;
@@ -113,6 +116,52 @@ pub(crate) fn guarded_read(addr: u64, buf: &mut [u8]) -> bool {
         unsafe { std::ptr::copy(addr as *const u8, dst, len) };
         0
     }) == 0
+}
+
+/// [`GuardedMemory`] over this process, for the registry reader.
+struct GuardedProcess;
+
+impl GuardedMemory for GuardedProcess {
+    fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError> {
+        if guarded_read(va as u64, out) {
+            Ok(())
+        } else {
+            Err(MemoryReadError::Unreadable { va, len: out.len() })
+        }
+    }
+}
+
+/// Reads the registries of the main module from its descriptor objects.
+fn registries(mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<Value, String> {
+    let map = {
+        let (base, copy, _) = crate::harvest::copy_main_module()?;
+        let image = sledgehammer_scan::PeImage::from_mapped(&copy, base)
+            .map_err(|e| format!("main module: {e}"))?;
+        ModuleMap::from_image(base, &image, true)
+        // The copy is dropped here, before the scan, so it is not read as heap.
+    };
+    let exclude = mem.exclude();
+    let regions: Vec<(u64, usize)> = mem
+        .regions()
+        .into_iter()
+        .filter(|(base, len)| {
+            let end = base + *len as u64;
+            !exclude.iter().any(|(lo, hi)| *base < *hi && *lo < end)
+        })
+        .collect();
+    let options = RegistryOptions {
+        min_objects: min_objects.max(2),
+        ..RegistryOptions::default()
+    };
+    let mut scan = read_registries(&GuardedProcess, &regions, &map, &options);
+    let mut totals = Vec::with_capacity(scan.groups.len());
+    for group in &mut scan.groups {
+        totals.push(group.entries.len());
+        group.entries.truncate(limit);
+    }
+    let mut value = serde_json::to_value(&scan).map_err(|e| e.to_string())?;
+    value["entries_per_group"] = json!(totals);
+    Ok(value)
 }
 
 fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
@@ -251,6 +300,11 @@ impl State {
                     json!({ "state": state, "hits": hits.into_iter().take(MAX_LIST).collect::<Vec<_>>() }),
                 )
             }
+            Request::Registries { min_objects, limit } => registries(
+                &mem,
+                min_objects.unwrap_or(4),
+                limit.unwrap_or(MAX_LIST).min(MAX_LIST),
+            ),
             Request::Unwatch => {
                 if let Some(w) = self.watcher.as_mut() {
                     w.disarm();
