@@ -15,9 +15,14 @@ Outcomes per old function, counted per match reason:
 - correct: the new address holds the same function (one of the names at the old
   address is among the names at the new one).
 - wrong: the new address holds a different function. A silent wrong match.
-- signature_changed: the new address holds a function of the same qualified name
-  whose parameters or return type changed, and the old signature is gone from the
-  new build. The same function, edited; not counted as wrong.
+- renamed: the old function's exact name is gone from the new build, and the new
+  address holds one whose scoped name reads the same once case, underscores, digits
+  and the signature are set aside (`core_bind::OS::get_locale` and
+  `CoreBind::OS::get_locale`, `icu_76_godot` and `icu_77_godot`, a static whose
+  object file moved, a changed parameter list). The same function, edited or
+  renamed; not counted as wrong, and listed so a reader can check.
+- unscored: also a wrong-looking pair where either side has only names the linker
+  shortened to a hash (`??@<md5>@`), which cannot be compared.
 - missed: left unmatched although the function exists in the new build.
 - rightly_unmatched: left unmatched, and the function is gone from the new build.
 - unscored: the old address is not a function start in the old map (a funclet,
@@ -49,7 +54,7 @@ SYMBOL = re.compile(
 )
 STATIC_HEADER = re.compile(r"^\s*Static symbols\s*$")
 
-OUTCOMES = ("correct", "wrong", "signature_changed", "missed", "rightly_unmatched", "unscored")
+OUTCOMES = ("correct", "wrong", "renamed", "missed", "rightly_unmatched", "unscored")
 
 Identity = tuple[str, str]
 
@@ -89,22 +94,26 @@ def load_map_file(path: Path) -> dict[int, set[Identity]]:
     return load_map(path.read_text(encoding="utf-8", errors="replace"))
 
 
-def qualified(name: str) -> str | None:
-    """`?get@Foo@@QEBAHXZ` -> `?get@Foo@@`: a decorated C++ name without its signature.
-    `None` for a name that carries no signature (C names, specials like `??_G`)."""
-    if not name.startswith("?") or name.startswith("??"):
-        return None
+def loose_name(name: str) -> str:
+    """The scoped name without its signature, lowercase, with underscores dropped and
+    digit runs folded: `?get_locale@OS@core_bind@@QEBA?AVString@@XZ` -> `?getlocale@os@corebind@@`."""
     cut = name.find("@@")
-    return name[: cut + 2] if cut > 0 else None
+    scoped = name[: cut + 2] if cut > 0 else name
+    return re.sub(r"[0-9]+", "#", scoped.lower().replace("_", ""))
+
+
+HASHED = re.compile(r"^\?\?@[0-9a-f]{32}@$")
+
+
+def only_hashed(names: set[Identity]) -> bool:
+    return bool(names) and all(HASHED.match(n) for n, _ in names)
 
 
 def same_function_edited(old: set[Identity], new: set[Identity], everything_new: set[Identity]) -> bool:
-    """The same qualified function with another signature, when the old one is gone."""
+    """The same function under an edited name, when the old name is gone."""
     if old & everything_new:
         return False
-    old_q = {(qualified(n), obj) for n, obj in old} - {(None, o) for _, o in old}
-    new_q = {(qualified(n), obj) for n, obj in new}
-    return bool(old_q & new_q)
+    return bool({loose_name(n) for n, _ in old} & {loose_name(n) for n, _ in new})
 
 
 def score(
@@ -124,7 +133,9 @@ def score(
         elif old & new_map.get(int(new_rva), set()):
             outcome = "correct"
         elif same_function_edited(old, new_map.get(int(new_rva), set()), everything_new):
-            outcome = "signature_changed"
+            outcome = "renamed"
+        elif only_hashed(old) or only_hashed(new_map.get(int(new_rva), set())):
+            outcome = "unscored"
         else:
             outcome = "wrong"
         rows[reason][outcome] += 1
@@ -148,7 +159,12 @@ def wrong_examples(
         if not old or new_rva is None:
             continue
         new = new_map.get(int(new_rva), set())
-        if old & new or same_function_edited(old, new, everything_new):
+        if (
+            old & new
+            or same_function_edited(old, new, everything_new)
+            or only_hashed(old)
+            or only_hashed(new)
+        ):
             continue
         wrong.append((entry, old, new_rva, new))
     if per_reason:

@@ -335,7 +335,7 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
     }
 
     let mut result: HashMap<u32, Vec<u64>> = HashMap::new();
-    let mut sections_by_owner: HashMap<&str, Option<Vec<(&str, u32, u32)>>> = HashMap::new();
+    let mut sections_by_owner: HashMap<&str, Option<Vec<Section<'_>>>> = HashMap::new();
     for (method_rva, owners) in by_method {
         if icf_rvas.contains(&method_rva) || owners.is_empty() {
             continue;
@@ -412,6 +412,10 @@ fn primary_slot_count(info: &ClassInfo) -> Option<u32> {
         .next_back()
         .map(|&s| s.saturating_add(1))
 }
+
+/// One section of a primary vtable: the introducing class's decorated name and the
+/// slot range `[start, end)` it adds.
+type Section<'h> = (&'h str, u32, u32);
 
 /// The sections of `owner`'s primary vtable, root first: for each class in its chain
 /// of primary bases that has a vtable in the image, that class's decorated name and
@@ -491,7 +495,7 @@ fn is_vtable_prefix(base: &ClassInfo, derived: &ClassInfo) -> bool {
 }
 
 /// `"{introducer}#{index}/{length}"` for `slot` in `sections` (see [`vtable_sections`]).
-fn slot_key(sections: &[(&str, u32, u32)], slot: u32) -> Option<String> {
+fn slot_key(sections: &[Section<'_>], slot: u32) -> Option<String> {
     sections
         .iter()
         .find(|&&(_, start, end)| slot >= start && slot < end)
@@ -1214,4 +1218,94 @@ pub fn export_runtime_table(db: &AddressDb, domain: Option<&str>) -> Result<Runt
     };
     table.validate()?;
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{slot_key, vtable_sections, ClassHierarchy, ClassInfo};
+
+    fn class(name: &str, bases: &[&str], methods: &[u32]) -> (String, ClassInfo) {
+        (
+            name.to_owned(),
+            ClassInfo {
+                name: name.to_owned(),
+                decorated: format!(".?AV{name}@@"),
+                bases: bases.iter().map(|b| (*b).to_owned()).collect(),
+                vtable_rvas: vec![0x1000],
+                method_rvas: methods
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &rva)| (u32::try_from(slot).unwrap(), rva))
+                    .collect(),
+                conflicting_slots: Default::default(),
+            },
+        )
+    }
+
+    fn hierarchy(classes: Vec<(String, ClassInfo)>) -> ClassHierarchy {
+        ClassHierarchy {
+            classes: classes.into_iter().collect::<BTreeMap<_, _>>(),
+            decorated_to_name: BTreeMap::new(),
+        }
+    }
+
+    fn key(h: &ClassHierarchy, owner: &str, slot: u32) -> Option<String> {
+        vtable_sections(h, owner).and_then(|s| slot_key(&s, slot))
+    }
+
+    #[test]
+    fn a_virtual_added_to_a_base_moves_no_key_of_a_class_below() {
+        // Old: Base [a, b], Derived [a, b', d]. New: Base gains `x` between a and b.
+        let old = hierarchy(vec![
+            class("Base", &[], &[0xa, 0xb]),
+            class("Derived", &["Base"], &[0xa, 0xbb, 0xd]),
+        ]);
+        let new = hierarchy(vec![
+            class("Base", &[], &[0xa, 0x10, 0xb]),
+            class("Derived", &["Base"], &[0xa, 0x10, 0xbb, 0xd]),
+        ]);
+        // Derived's own slot keeps its key: its section did not change.
+        assert_eq!(key(&old, "Derived", 2), key(&new, "Derived", 3));
+        assert_eq!(key(&old, "Derived", 2).unwrap(), ".?AVDerived@@#0/1");
+        // Base's section grew: no slot in it keeps a key, so `b` cannot pair with `x`.
+        let old_keys: Vec<_> = (0..2).map(|s| key(&old, "Base", s)).collect();
+        let new_keys: Vec<_> = (0..3).map(|s| key(&new, "Base", s)).collect();
+        assert!(old_keys.iter().all(|k| !new_keys.contains(k)));
+    }
+
+    #[test]
+    fn a_base_that_is_not_the_primary_one_claims_nothing() {
+        // `Other`'s method sits in another slot of `Derived`: it is not where
+        // Derived's vtable starts.
+        let h = hierarchy(vec![
+            class("Other", &[], &[0x1, 0x2]),
+            class("Derived", &["Other"], &[0x9, 0x1, 0x2]),
+        ]);
+        assert_eq!(key(&h, "Derived", 0), None);
+        // A base longer than its derived class is not its prefix either.
+        let h = hierarchy(vec![
+            class("Long", &[], &[0x1, 0x2, 0x3]),
+            class("Short", &["Long"], &[0x1, 0x2]),
+        ]);
+        assert_eq!(key(&h, "Short", 0), None);
+    }
+
+    #[test]
+    fn a_base_with_no_vtable_folds_into_the_class_below() {
+        let h = hierarchy(vec![
+            class("Root", &[], &[0x1, 0x2]),
+            (
+                "Middle".to_owned(),
+                ClassInfo {
+                    method_rvas: BTreeMap::new(),
+                    ..class("Middle", &["Root"], &[]).1
+                },
+            ),
+            class("Leaf", &["Middle"], &[0x1, 0x2, 0x3, 0x4]),
+        ]);
+        assert_eq!(key(&h, "Leaf", 1).unwrap(), ".?AVRoot@@#1/2");
+        assert_eq!(key(&h, "Leaf", 3).unwrap(), ".?AVLeaf@@#1/2");
+    }
 }

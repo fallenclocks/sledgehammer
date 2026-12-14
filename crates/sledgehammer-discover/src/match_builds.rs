@@ -265,12 +265,13 @@ impl<'a> MatchState<'a> {
         reason: MatchReason,
         score: u32,
         need_compatible_size: bool,
+        max_hashes: usize,
     ) where
         F: Fn(&FunctionRecord) -> &[u64],
     {
         let mut old_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() {
+            if self.old_match[u].is_some() || get_hashes(f).len() > max_hashes {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -287,7 +288,7 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() {
+            if self.new_matched_to[v].is_some() || get_hashes(f).len() > max_hashes {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -1036,12 +1037,16 @@ impl MatchState<'_> {
                 MatchReason::ExactRttiSlot,
                 100,
                 true,
+                usize::MAX,
             ),
             MatchReason::ExactRegistry => self.match_unique_hashes(
                 |f| &f.fingerprint.registry_hashes,
                 MatchReason::ExactRegistry,
                 95,
                 false,
+                // A body registered under two names is one the linker folded
+                // (`/OPT:ICF`): a name says nothing about which function it was.
+                1,
             ),
             MatchReason::ExactUniqueStrings => self.pass_unique_strings(),
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
@@ -1458,4 +1463,75 @@ pub fn migrate_address_db_with_old_image(
     new_sha256: &str,
 ) -> Result<(AddressDb, MatchReport), String> {
     migrate_impl(old_db, Some(old_image), new_image, new_sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DenseAdjacency, MatchReason, MatchState};
+    use crate::address_db::{FunctionFingerprint, FunctionRecord};
+
+    fn record(rva: u32) -> FunctionRecord {
+        FunctionRecord {
+            id: u64::from(rva),
+            rva,
+            quarantined: false,
+            size: 32,
+            chunk_count: 1,
+            icf_shared: false,
+            prologue: None,
+            leaf: false,
+            fingerprint: FunctionFingerprint {
+                mnemonic_hash: 0,
+                body_hash: 0,
+                cfg_hash: 0,
+                const_hash: 0,
+                string_hashes: Vec::new(),
+                rtti_slot_hashes: Vec::new(),
+                registry_hashes: Vec::new(),
+                callee_degree: 0,
+                caller_degree: 0,
+                global_reads: 0,
+                global_writes: 0,
+            },
+        }
+    }
+
+    /// `edges` are (caller, callee) by index.
+    fn adjacency(n: usize, edges: &[(u32, u32)]) -> DenseAdjacency {
+        let mut callees = vec![Vec::new(); n];
+        let mut callers = vec![Vec::new(); n];
+        for &(a, b) in edges {
+            callees[a as usize].push(b);
+            callers[b as usize].push(a);
+        }
+        for list in callees.iter_mut().chain(callers.iter_mut()) {
+            list.sort_unstable();
+        }
+        DenseAdjacency { callees, callers }
+    }
+
+    #[test]
+    fn a_pair_its_neighbours_speak_against_is_undone() {
+        // Old: 0 calls 1 and 2. New: the same shape. Exact evidence paired 0 -> 0 and
+        // 1 -> 1, but named 2 -> 3, a function 0 does not call.
+        let old: Vec<FunctionRecord> = (0..3).map(|i| record(0x100 * (i + 1))).collect();
+        let new: Vec<FunctionRecord> = (0..4).map(|i| record(0x100 * (i + 1))).collect();
+        let mut state = MatchState::new(old.iter().collect(), new.iter().collect());
+        state.commit(0, 0, MatchReason::ExactRttiSlot, 100, 100);
+        state.commit(1, 1, MatchReason::ExactRttiSlot, 100, 100);
+        state.commit(2, 3, MatchReason::ExactFingerprint, 85, 85);
+        let old_adj = adjacency(3, &[(0, 1), (0, 2)]);
+        let new_adj = adjacency(4, &[(0, 1), (0, 2)]);
+        state.drop_contradicted(&old_adj, &new_adj);
+
+        assert!(state.old_match[2].is_none());
+        assert!(state.ambiguous_flag[2]);
+        assert_eq!(state.contradicted, 1);
+        // The caller keeps its pair: one neighbour agrees, one does not, and the one
+        // that disagreed is gone in the next round.
+        assert_eq!(state.old_match[0].map(|h| h.new_idx), Some(0));
+        assert_eq!(state.old_match[1].map(|h| h.new_idx), Some(1));
+        // Nothing weaker may take the place back.
+        assert!(!state.commit(2, 2, MatchReason::CallGraphWave, 10, 10));
+    }
 }
