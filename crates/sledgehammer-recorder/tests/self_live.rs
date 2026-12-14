@@ -248,6 +248,18 @@ struct Field {
     size: u64,
 }
 
+/// Overwrites the stack below the caller, where values built for `Box::new` left their
+/// copies.
+#[inline(never)]
+fn scrub_stack() {
+    let mut buf = [0u8; 64 * 1024];
+    for b in &mut buf {
+        // SAFETY: A write to a local through a valid reference; volatile so it stays.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(&buf);
+}
+
 #[test]
 fn live_descriptor_objects_are_grouped_by_class_and_read() {
     let _turn = one_at_a_time();
@@ -296,6 +308,10 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
         })
         .collect();
 
+    // Each `Box::new(Command { .. })` builds its value on this thread's stack first, and
+    // the reader scans every thread's private memory except the server's own stack: the
+    // stale stack copies would join the group with torn fields and spoil its reading.
+    scrub_stack();
     let mut server = LiveServer::start(REGISTRY_PIPE, std::env::current_exe().unwrap()).unwrap();
     let r = exchange_on(
         REGISTRY_PIPE,
@@ -356,4 +372,37 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
         );
     }
     drop((registered, reflected));
+}
+
+#[test]
+fn a_walk_recipe_runs_on_a_copy_of_the_module_and_fails_cleanly() {
+    const WALK_PIPE: &str = "sledgehammer-live-selftest-walk";
+    let _turn = one_at_a_time();
+    let _watchdog = Watchdog::arm(
+        "a_walk_recipe_runs_on_a_copy_of_the_module_and_fails_cleanly",
+        Duration::from_secs(60),
+    );
+    let mut server = LiveServer::start(WALK_PIPE, std::env::current_exe().unwrap()).unwrap();
+    // A string this module does not hold: the first step fails, the process lives on
+    // and the next request is answered.
+    let r = exchange_on(
+        WALK_PIPE,
+        &json!({ "cmd": "walk",
+            "steps": [
+                { "step": "string_ref", "text": "no such string \u{1F6AB} in this module" },
+                { "step": "table", "stride": 8, "count": { "by": "fixed", "rows": 1 }, "max_rows": 1 },
+                { "step": "column", "name": "word", "at": 0, "kind": "u32" }
+            ],
+            "invariants": [{ "check": "min_rows", "rows": 1 }] }),
+    );
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("step 1"), "{r}");
+    let r = exchange_on(
+        WALK_PIPE,
+        &json!({ "cmd": "walk", "steps": [], "invariants": [] }),
+    );
+    assert_eq!(r["ok"], false, "{r}");
+    let st = exchange_on(WALK_PIPE, &json!({ "cmd": "status" }));
+    assert_eq!(st["ok"], true, "{st}");
+    server.stop();
 }

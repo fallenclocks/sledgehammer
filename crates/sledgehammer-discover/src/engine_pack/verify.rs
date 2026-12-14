@@ -11,13 +11,22 @@
 //! A recipe that passes the first three on one build is `single_build`. With older
 //! builds that pass too it is `backtested(n)`, `n` counting every build that passed.
 //! A failure is `rejected` with the reason.
+//!
+//! A `loaded_image` walk is read in the running game by the live link
+//! (`live_pack_run`), which runs it twice and keeps the rows only when both reads
+//! agree: that is its invariants and repeat. Its report is handed to `pack verify`
+//! as [`Build::live`]; the controls then run the same steps over the unrelated
+//! programs' files, and older builds count when a report of theirs is given too.
+//! For a game whose code is scrambled on disk, a `label` recipe takes the catalog of
+//! the in-process harvest instead of the file's: that is the caller's choice of
+//! [`Build::catalog`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::PeImage;
 
-use super::apply::{needs, run_recipe, Needs};
+use super::apply::{needs, run_recipe, Needs, PackRun};
 use super::pack::{Pack, Recipe};
 use super::recipe::{Cell, Rows};
 use crate::catalog::Catalog;
@@ -35,8 +44,32 @@ pub struct Build<'b, 'a> {
     pub sha256: String,
     /// The image.
     pub image: &'b PeImage<'a>,
-    /// Its catalog.
+    /// Its catalog: the file's harvest, or the in-process harvest of the running game
+    /// when the code is scrambled on disk.
     pub catalog: &'b Catalog,
+    /// What `live_pack_run` read in the running game for this build, if anything.
+    pub live: Option<&'b PackRun>,
+}
+
+impl Build<'_, '_> {
+    /// The rows of `recipe` on this build. A `loaded_image` walk takes them from the
+    /// live report (`None` when there is none for this recipe); the rest run here.
+    fn rows(&self, recipe: &Recipe) -> Option<Result<Rows, String>> {
+        if needs(recipe) == Needs::Loaded {
+            let run = self
+                .live
+                .filter(|r| r.build.eq_ignore_ascii_case(&self.sha256))?;
+            let result = run.recipes.iter().find(|r| r.recipe == recipe.id)?;
+            return Some(match &result.error {
+                Some(e) => Err(e.clone()),
+                None => Ok(Rows {
+                    columns: result.columns.clone(),
+                    rows: result.rows.clone(),
+                }),
+            });
+        }
+        Some(run_recipe(recipe, self.image, self.catalog))
+    }
 }
 
 /// What `pack verify` concluded about one recipe.
@@ -190,13 +223,14 @@ pub fn verify_recipe(
         out.verdict = Verdict::Rejected { reason };
         out
     };
-    if needs(recipe) == Needs::Loaded {
+    let loaded = needs(recipe) == Needs::Loaded;
+    let Some(first) = current.rows(recipe) else {
         out.verdict = Verdict::NotRun {
-            reason: "reads the loaded image: verify it through the live link".into(),
+            reason: "reads the loaded image: run live_pack_run in the game and pass its report with --live-report".into(),
         };
         return out;
-    }
-    let first = match run_recipe(recipe, current.image, current.catalog) {
+    };
+    let first = match first {
         Ok(rows) => rows,
         Err(e) => return reject(out, format!("invariants: {e}")),
     };
@@ -224,14 +258,17 @@ pub fn verify_recipe(
             ),
         );
     }
-    match run_recipe(recipe, current.image, current.catalog) {
-        Ok(again) if again == first => {}
-        _ => return reject(out, "repeat: a second read gave different rows".into()),
+    // A live report holds rows only when two reads in the game agreed.
+    if !loaded {
+        match run_recipe(recipe, current.image, current.catalog) {
+            Ok(again) if again == first => {}
+            _ => return reject(out, "repeat: a second read gave different rows".into()),
+        }
     }
     out.older_run = older.len();
     let mut older_rows = Vec::with_capacity(older.len());
     for build in older {
-        let rows = run_recipe(recipe, build.image, build.catalog).ok();
+        let rows = build.rows(recipe).and_then(Result::ok);
         if rows.is_some() {
             out.older_passed += 1;
         }
@@ -319,6 +356,7 @@ mod tests {
                 sha256: file_sha256(&o.file),
                 image,
                 catalog,
+                live: None,
             })
             .collect();
         f(&builds)
@@ -434,5 +472,96 @@ mod tests {
                 held_rows: vec![3],
             })
         );
+    }
+
+    /// The pack with every walk switched to `loaded_image`.
+    fn loaded_pack() -> Pack {
+        let mut pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        for r in &mut pack.recipes {
+            if let crate::engine_pack::pack::Body::Walk { read_from, .. } = &mut r.body {
+                *read_from = crate::engine_pack::pack::ReadFrom::LoadedImage;
+            }
+        }
+        pack
+    }
+
+    /// What `live_pack_run` would have written for one build.
+    fn live_report(pack: &Pack, build: &Build<'_, '_>) -> PackRun {
+        use crate::engine_pack::apply::{live_walk_result, run_loaded_walk, PACK_RUN_SCHEMA};
+        PackRun {
+            schema: PACK_RUN_SCHEMA.into(),
+            pack: pack.id.clone(),
+            version: pack.version,
+            build: build.sha256.clone(),
+            recipes: pack
+                .recipes
+                .iter()
+                .map(|r| {
+                    let read = || run_loaded_walk(r, build.image, &[]);
+                    live_walk_result(r, read(), read())
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_loaded_walk_is_verified_from_its_live_report_and_disk_controls() {
+        let pack = loaded_pack();
+        let (files, _, _) = fixture();
+        with_builds(&files, |b| {
+            // Without a report nothing runs.
+            let none = verify_recipe(&pack.recipes[0], &b[0], &b[1..2], &b[2..5], None);
+            assert!(
+                matches!(&none.verdict, Verdict::NotRun { reason } if reason.contains("--live-report")),
+                "{none:?}"
+            );
+            let now = live_report(&pack, &b[0]);
+            let before = live_report(&pack, &b[1]);
+            let current = Build {
+                sha256: b[0].sha256.clone(),
+                image: b[0].image,
+                catalog: b[0].catalog,
+                live: Some(&now),
+            };
+            let older = Build {
+                sha256: b[1].sha256.clone(),
+                image: b[1].image,
+                catalog: b[1].catalog,
+                live: Some(&before),
+            };
+            let report = verify_pack(
+                &pack,
+                &current,
+                std::slice::from_ref(&older),
+                &b[2..5],
+                None,
+            );
+            let good = &report.recipes[0];
+            assert_eq!(good.verdict, Verdict::Backtested { builds: 2 }, "{good:?}");
+            assert_eq!((good.rows, good.controls_with_output), (4, 0));
+            // The loose registrar recipe reads fine in the game, and the controls on
+            // disk still catch it.
+            assert!(matches!(
+                &report.recipes[2].verdict,
+                Verdict::Rejected { reason } if reason.starts_with("controls")
+            ));
+            // An older build with no live report fails the backtest.
+            let older_blind = verify_recipe(&pack.recipes[0], &current, &b[1..2], &b[2..5], None);
+            assert!(matches!(
+                &older_blind.verdict,
+                Verdict::Rejected { reason } if reason.starts_with("backtest")
+            ));
+            // A report of another build is not used.
+            let wrong = Build {
+                sha256: b[0].sha256.clone(),
+                image: b[0].image,
+                catalog: b[0].catalog,
+                live: Some(&before),
+            };
+            assert!(matches!(
+                verify_recipe(&pack.recipes[0], &wrong, &[], &b[2..5], None).verdict,
+                Verdict::NotRun { .. }
+            ));
+        });
     }
 }

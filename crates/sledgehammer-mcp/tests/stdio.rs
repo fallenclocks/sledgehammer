@@ -49,7 +49,7 @@ fn ai_names_a_function_through_the_tools() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
     let available = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(available.len(), 14);
+    assert_eq!(available.len(), 15);
     assert!(!available.iter().any(|t| t["name"] == "set_signature"));
     let ok = call(
         &mut rpc,

@@ -84,6 +84,8 @@ pub struct Session {
     /// Why the `live_*` tools are refused, when an engine-pack hazard forbids discovery
     /// probes in this game.
     probes_refused: Option<String>,
+    /// Engine packs that recognise this EXE, for `live_pack_run`.
+    packs: Vec<sledgehammer_discover::engine_pack::Pack>,
 }
 
 /// What [`scan_recordings`] found in a folder of self-test runs.
@@ -187,6 +189,7 @@ impl Session {
             notes: Vec::new(),
             live: live::Live::default(),
             probes_refused: None,
+            packs: Vec::new(),
             project: None,
         })
     }
@@ -263,6 +266,11 @@ impl Session {
             exe_name,
             title,
         )?;
+        self.packs = packs
+            .iter()
+            .filter(|p| report.applies.contains(&p.id))
+            .cloned()
+            .collect();
         for m in &report.packs {
             if m.effects.contains(&Effect::RefuseAll)
                 || m.effects.contains(&Effect::RefuseDiscoveryProbes)
@@ -396,6 +404,7 @@ impl Session {
             "live_watch" => self.live_watch(&args),
             "live_hits" => self.live_hits(),
             "live_registries" => self.live_registries(&args),
+            "live_pack_run" => self.live_pack_run(&args),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }

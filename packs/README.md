@@ -16,6 +16,14 @@ sledgehammer-discover pack check packs/*.json
 sledgehammer-discover identify <game.exe> --pack <pack.json>... [--install <game folder>]
 ```
 
+Recipes that read the disk image run with `sledgehammer-discover pack run` and `pack verify`. A walk recipe with `"read_from": "loaded_image"` reads the module as the running game maps it, for tables that start-up code fills and for builds whose code is scrambled on disk. It runs through the recorder's live link, from `sledgehammer-mcp <game.exe> --pack <pack.json>` and its `live_pack_run` tool: the recorder copies the game module into a private buffer (pages it cannot read stay unread, and a step that touches one fails), runs the recipe on the copy twice, and both reads must pass every invariant and agree. The rows go to a private report under `.sledgehammer-local/`; the tool answers with counts. The pack's hazards bind as for every `live_*` tool.
+
+`pack verify` takes that report with `--live-report <pack-run.json>` (repeatable; each applies to the build whose hash it carries, `--exe` or an `--older`): the game's two agreeing reads stand for the invariants and the repeat, the controls run the same steps over the unrelated programs' files, and an older build counts for the backtest when its own report is given. For a game whose code is scrambled on disk, `--harvest <harvest-*.json>` gives `--exe` the catalog of the recorder's in-process harvest, so `label` recipes select from the registries the running game holds:
+
+```text
+sledgehammer-discover pack verify --pack <pack.json> --exe <game.exe> --harvest <harvest.json> --live-report <pack-run.json> --control <a.exe> --control <b.exe> --control <c.exe>
+```
+
 Rules a pack check enforces:
 
 - Unknown fields are refused, the file is at most 1 MiB, IDs are unique.

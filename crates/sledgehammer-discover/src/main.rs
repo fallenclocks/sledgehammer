@@ -217,7 +217,7 @@ Engine packs (sledgehammer.engine-pack/1; reads files only):
                                         rows go to --out (private, exit 2 if any fails)
   pack verify --pack <pack.json> --exe <game.exe> --control <a.exe> --control <b.exe>
         --control <c.exe> [--older <old.exe>]... [--carried <match-report.json>]
-        [--out <verify.json>]
+        [--harvest <harvest.json>] [--live-report <pack-run.json>]... [--out <verify.json>]
                                         decide whether each recipe is knowledge:
                                         invariants, controls (must find nothing),
                                         repeat, backtest on older builds, agreement

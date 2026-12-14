@@ -71,6 +71,112 @@ impl ImageView for PeView<'_, '_> {
     }
 }
 
+/// A loaded image copied from a running game, with the ranges that could not be
+/// read (left zero in the copy). A read that touches any of them fails, so a walk
+/// never mistakes a page the game has not made readable for a table of zeros.
+pub struct LoadedView<'v, 'a> {
+    inner: PeView<'v, 'a>,
+    unreadable: &'v [(u32, u32)],
+}
+
+impl<'v, 'a> LoadedView<'v, 'a> {
+    /// Wraps a mapped image and its unreadable `[start, end)` RVA ranges.
+    #[must_use]
+    pub const fn new(image: &'v PeImage<'a>, unreadable: &'v [(u32, u32)]) -> Self {
+        Self {
+            inner: PeView::new(image),
+            unreadable,
+        }
+    }
+
+    fn readable(&self, rva: u32, len: usize) -> bool {
+        let end = u64::from(rva) + len as u64;
+        !self
+            .unreadable
+            .iter()
+            .any(|(lo, hi)| u64::from(*lo) < end && u64::from(rva) < u64::from(*hi))
+    }
+}
+
+impl ImageView for LoadedView<'_, '_> {
+    fn image_base(&self) -> u64 {
+        self.inner.image_base()
+    }
+    fn image_size(&self) -> u32 {
+        self.inner.image_size()
+    }
+    fn read(&self, rva: u32, len: usize) -> Option<&[u8]> {
+        if self.readable(rva, len) {
+            self.inner.read(rva, len)
+        } else {
+            None
+        }
+    }
+    fn is_function_start(&self, rva: u32) -> bool {
+        self.readable(rva, 1) && self.inner.is_function_start(rva)
+    }
+    fn string_ref(&self, text: &str) -> Result<u32, String> {
+        self.inner.string_ref(text)
+    }
+    fn vtable(&self, type_name: &str) -> Result<u32, String> {
+        self.inner.vtable(type_name)
+    }
+    fn pattern(&self, ida: &str) -> Result<u32, String> {
+        self.inner.pattern(ida)
+    }
+}
+
+/// Runs a `loaded_image` walk over the copy of a running game's module: what the
+/// recorder does when the live link asks it to. `unreadable` lists the RVA ranges
+/// the copy could not read.
+///
+/// # Errors
+/// The recipe is not a walk, a step fails, a read touches an unreadable range, or
+/// an invariant fails.
+pub fn run_loaded_walk(
+    recipe: &Recipe,
+    image: &PeImage<'_>,
+    unreadable: &[(u32, u32)],
+) -> Result<Rows, String> {
+    match &recipe.body {
+        Body::Walk {
+            steps, invariants, ..
+        } => recipe::run(&LoadedView::new(image, unreadable), steps, invariants),
+        Body::Label { .. } => Err("a label recipe reads the catalog, not the loaded image".into()),
+    }
+}
+
+/// The result of a `loaded_image` walk that ran twice in the running game. Both
+/// reads must succeed and agree, or the recipe gives no rows: a table still being
+/// filled, or a walk that is not stable, is reported as such.
+#[must_use]
+pub fn live_walk_result(
+    recipe: &Recipe,
+    first: Result<Rows, String>,
+    second: Result<Rows, String>,
+) -> RecipeResult {
+    let out = match (first, second) {
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(format!("repeat: the second read failed: {e}")),
+        (Ok(a), Ok(b)) if a != b => Err("repeat: a second read gave different rows".into()),
+        (Ok(a), Ok(_)) => Ok(a),
+    };
+    let (error, columns, rows) = match out {
+        Ok(o) => (None, o.columns, o.rows),
+        Err(e) => (Some(e), Vec::new(), Vec::new()),
+    };
+    RecipeResult {
+        recipe: recipe.id.clone(),
+        role: recipe.role.clone(),
+        grade: recipe.grade.clone(),
+        hash: recipe.hash.clone(),
+        contract: recipe.contract.clone(),
+        error,
+        columns,
+        rows,
+    }
+}
+
 /// The shape facts of one harvested registry, as a label recipe selects on them.
 #[must_use]
 pub fn registry_facts(registry: &Registry) -> RegistryFacts {
@@ -214,7 +320,7 @@ pub fn run_pack(pack: &Pack, file: &[u8], image: &PeImage<'_>, catalog: &Catalog
         .iter()
         .map(|r| {
             let out = if needs(r) == Needs::Loaded {
-                Err("reads the loaded image: run it through the live link, with the gate's permission and the pack's hazards".into())
+                Err("reads the loaded image: run it in the game with the live_pack_run tool of sledgehammer-mcp (the live link obeys the gate and the pack's hazards)".into())
             } else {
                 run_recipe(r, image, catalog)
             };
@@ -442,5 +548,50 @@ pub(crate) mod tests {
             .as_deref()
             .unwrap()
             .contains("live link"));
+    }
+
+    fn loaded_pack() -> Pack {
+        let mut pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        if let Body::Walk { read_from, .. } = &mut pack.recipes[0].body {
+            *read_from = ReadFrom::LoadedImage;
+        }
+        pack
+    }
+
+    #[test]
+    fn a_loaded_walk_reads_the_copy_and_refuses_unreadable_pages() {
+        let pack = loaded_pack();
+        let (file, handlers) = command_build(0, &[0x1111_1111, 0x2222_2222, 0x3333_3333]);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let rows = run_loaded_walk(&pack.recipes[0], &image, &[]).unwrap();
+        assert_eq!(rows.rows.len(), handlers.len());
+        // The table sits in .data; a hole over it fails the walk instead of reading zeros.
+        let data = section_rva(2);
+        let err = run_loaded_walk(&pack.recipes[0], &image, &[(data, data + 0x1000)]).unwrap_err();
+        assert!(err.contains("step"), "{err}");
+        // A hole elsewhere changes nothing.
+        let far = section_rva(3) + 0x800;
+        assert_eq!(
+            run_loaded_walk(&pack.recipes[0], &image, &[(far, far + 0x10)]).unwrap(),
+            rows
+        );
+    }
+
+    #[test]
+    fn a_live_walk_needs_two_reads_that_agree() {
+        let pack = loaded_pack();
+        let recipe = &pack.recipes[0];
+        let rows = |n: u64| Rows {
+            columns: vec!["hash".into()],
+            rows: (0..n).map(|i| vec![Cell::Number(i)]).collect(),
+        };
+        let same = live_walk_result(recipe, Ok(rows(3)), Ok(rows(3)));
+        assert!(same.error.is_none());
+        assert_eq!(same.rows.len(), 3);
+        let grew = live_walk_result(recipe, Ok(rows(3)), Ok(rows(4)));
+        assert!(grew.error.unwrap().contains("repeat"));
+        assert!(grew.rows.is_empty());
+        let failed = live_walk_result(recipe, Err("step 1: no".into()), Ok(rows(3)));
+        assert_eq!(failed.error.as_deref(), Some("step 1: no"));
     }
 }

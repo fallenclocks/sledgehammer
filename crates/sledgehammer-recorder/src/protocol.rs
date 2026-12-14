@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use sledgehammer_discover::engine_pack::recipe::{Invariant, Step};
+
 use crate::memscan::{Filter, ValueType};
 
 /// Default pipe name (without the `\\.\pipe\` prefix).
@@ -133,6 +135,15 @@ pub enum Request {
         /// Most entries listed per group (default and at most 200).
         #[serde(default)]
         limit: Option<usize>,
+    },
+    /// Runs one `loaded_image` walk recipe of an engine pack over a private copy of
+    /// the game module as it is mapped now (pages it cannot read stay unread), and
+    /// replies with its rows. Read-only; the copy is dropped before the reply.
+    Walk {
+        /// The recipe's steps.
+        steps: Vec<Step>,
+        /// The recipe's invariants: one failure rejects the whole output.
+        invariants: Vec<Invariant>,
     },
 }
 

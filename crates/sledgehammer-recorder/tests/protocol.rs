@@ -67,3 +67,31 @@ fn requests_read_as_json_lines() {
         matches!(r, Request::ScanFirst { filter: Filter::Range(a, b), .. } if a == 1.0 && b == 500.0)
     );
 }
+
+#[test]
+fn a_walk_request_carries_the_recipe_steps_and_invariants() {
+    let req: Request = serde_json::from_value(serde_json::json!({
+        "cmd": "walk",
+        "steps": [
+            { "step": "string_ref", "text": "register console commands" },
+            { "step": "table", "stride": 16, "count": { "by": "fixed", "rows": 2 }, "max_rows": 4 },
+            { "step": "column", "name": "hash", "at": 0, "kind": "u32" }
+        ],
+        "invariants": [{ "check": "min_rows", "rows": 1 }]
+    }))
+    .unwrap();
+    let Request::Walk { steps, invariants } = &req else {
+        panic!("{req:?}");
+    };
+    assert_eq!((steps.len(), invariants.len()), (3, 1));
+    let back = serde_json::to_value(&req).unwrap();
+    assert_eq!(back["cmd"], "walk");
+    assert_eq!(back["steps"][0]["step"], "string_ref");
+    // Unknown fields in a step are refused, as in a pack.
+    assert!(serde_json::from_value::<Request>(serde_json::json!({
+        "cmd": "walk",
+        "steps": [{ "step": "string_ref", "text": "x", "extra": 1 }],
+        "invariants": []
+    }))
+    .is_err());
+}
