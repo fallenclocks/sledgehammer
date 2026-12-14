@@ -25,6 +25,7 @@ const MAX_WAVE_ROUNDS: usize = 8;
 const MAX_HUB_DEGREE: usize = 256;
 const MIN_WAVE_SCORE: u32 = 6;
 const MIN_WAVE_MARGIN: u32 = 3;
+const MAX_PRUNE_ROUNDS: usize = 16;
 
 /// Classification explaining why an old function matched, stayed unmatched, or failed closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -105,6 +106,10 @@ pub struct MatchCounts {
     /// `ambiguous`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub contested_exact: usize,
+    /// Pairs undone because the matched neighbours of the old function did not
+    /// line up with those of its partner (counted in `ambiguous`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub contradicted: usize,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -212,6 +217,11 @@ struct MatchState<'a> {
     contested_old: Vec<bool>,
     /// New functions on the other side of such a disagreement. Never committed.
     contested_new: Vec<bool>,
+    /// Pairs undone because their neighbours contradicted them.
+    contradicted: usize,
+    /// Sides of an undone pair. Never committed again.
+    undone_old: Vec<bool>,
+    undone_new: Vec<bool>,
 }
 
 impl<'a> MatchState<'a> {
@@ -226,6 +236,9 @@ impl<'a> MatchState<'a> {
             ambiguous_flag: vec![false; n_old],
             contested_old: vec![false; n_old],
             contested_new: vec![false; n_new],
+            contradicted: 0,
+            undone_old: vec![false; n_old],
+            undone_new: vec![false; n_new],
         }
     }
 
@@ -233,7 +246,11 @@ impl<'a> MatchState<'a> {
         if self.old_match[u].is_some() || self.new_matched_to[v].is_some() {
             return false;
         }
-        if self.contested_old[u] || self.contested_new[v] {
+        if self.contested_old[u]
+            || self.contested_new[v]
+            || self.undone_old[u]
+            || self.undone_new[v]
+        {
             // Two exact roads read this function differently: neither is trusted, and
             // nothing weaker may settle it either.
             self.ambiguous_flag[u] = true;
@@ -251,13 +268,21 @@ impl<'a> MatchState<'a> {
 
     /// Commits 1-to-1 unique hash matches from `get_hashes`, checking mutual consistency
     /// when a function carries multiple hashes.
-    fn match_unique_hashes<F>(&mut self, get_hashes: F, reason: MatchReason, score: u32)
-    where
+    fn match_unique_hashes<F>(
+        &mut self,
+        get_hashes: F,
+        reason: MatchReason,
+        score: u32,
+        need_compatible_size: bool,
+        max_hashes: usize,
+        min_size: u32,
+    ) where
         F: Fn(&FunctionRecord) -> &[u64],
     {
         let mut old_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() {
+            if self.old_match[u].is_some() || get_hashes(f).len() > max_hashes || f.size < min_size
+            {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -274,7 +299,10 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() {
+            if self.new_matched_to[v].is_some()
+                || get_hashes(f).len() > max_hashes
+                || f.size < min_size
+            {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -303,6 +331,11 @@ impl<'a> MatchState<'a> {
                 let Some(Some(v)) = new_by_hash.get(&h).copied() else {
                     continue;
                 };
+                if need_compatible_size && !sizes_agree(f, self.new_fns[v]) {
+                    // The same key on bodies of unrelated sizes: the key moved.
+                    self.ambiguous_flag[u] = true;
+                    continue;
+                }
                 cand_v_for_u
                     .entry(u)
                     .and_modify(|slot| {
@@ -344,7 +377,7 @@ impl<'a> MatchState<'a> {
         // Sub-pass 1: Exact sorted string_hashes slice uniqueness.
         let mut old_by_set: HashMap<&[u64], Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() || f.fingerprint.string_hashes.is_empty() {
+            if f.fingerprint.string_hashes.is_empty() {
                 continue;
             }
             let key = f.fingerprint.string_hashes.as_slice();
@@ -356,7 +389,7 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_set: HashMap<&[u64], Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() || f.fingerprint.string_hashes.is_empty() {
+            if f.fingerprint.string_hashes.is_empty() {
                 continue;
             }
             let key = f.fingerprint.string_hashes.as_slice();
@@ -376,7 +409,11 @@ impl<'a> MatchState<'a> {
             }
             if old_by_set.get(key).copied().flatten() == Some(u) {
                 if let Some(Some(v)) = new_by_set.get(key).copied() {
-                    self.commit(u, v, MatchReason::ExactUniqueStrings, 90, 90);
+                    if compatible_cfg_size(self.old_fns[u].size, self.new_fns[v].size) {
+                        self.commit(u, v, MatchReason::ExactUniqueStrings, 90, 90);
+                    } else {
+                        self.ambiguous_flag[u] = true;
+                    }
                 }
             }
         }
@@ -384,9 +421,6 @@ impl<'a> MatchState<'a> {
         // Sub-pass 2: Unique individual string hash with compatible CFG size.
         let mut old_by_str: HashMap<u64, Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() {
-                continue;
-            }
             for &h in &f.fingerprint.string_hashes {
                 old_by_str
                     .entry(h)
@@ -401,9 +435,6 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_str: HashMap<u64, Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() {
-                continue;
-            }
             for &h in &f.fingerprint.string_hashes {
                 new_by_str
                     .entry(h)
@@ -474,9 +505,20 @@ impl<'a> MatchState<'a> {
     /// Pass 1d: matches globally unique `(mnemonic_hash, cfg_hash, const_hash)` for
     /// non-trivial functions (`size >= 16` bytes).
     fn pass_exact_fingerprint(&mut self) {
+        let coarse_counts = |fns: &[&FunctionRecord]| {
+            let mut counts: HashMap<u64, u32> = HashMap::new();
+            for f in fns {
+                if f.fingerprint.mnemonic_hash != 0 {
+                    *counts.entry(f.fingerprint.mnemonic_hash).or_default() += 1;
+                }
+            }
+            counts
+        };
+        let old_coarse = coarse_counts(&self.old_fns);
+        let new_coarse = coarse_counts(&self.new_fns);
         let mut old_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() || f.fingerprint.body_hash == 0 {
+            if f.fingerprint.body_hash == 0 {
                 continue;
             }
             let key = (
@@ -492,7 +534,7 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() || f.fingerprint.body_hash == 0 {
+            if f.fingerprint.body_hash == 0 {
                 continue;
             }
             let key = (
@@ -521,7 +563,17 @@ impl<'a> MatchState<'a> {
             );
             if old_by_fp.get(&key).copied().flatten() == Some(u) {
                 if let Some(Some(v)) = new_by_fp.get(&key).copied() {
-                    if self.new_fns[v].size >= MIN_EXACT_FP_BYTES {
+                    // A body is only a name when no function in either build comes
+                    // close to it: a twin that differs in one constant (the same
+                    // template for another type, the same code built for another
+                    // instruction set) means the right partner may have changed while
+                    // its twin stayed.
+                    let coarse = f.fingerprint.mnemonic_hash;
+                    let lone =
+                        old_coarse.get(&coarse) == Some(&1) && new_coarse.get(&coarse) == Some(&1);
+                    if !lone {
+                        self.ambiguous_flag[u] = true;
+                    } else if self.new_fns[v].size >= MIN_EXACT_FP_BYTES {
                         self.commit(u, v, MatchReason::ExactFingerprint, 85, 85);
                     }
                 }
@@ -529,11 +581,108 @@ impl<'a> MatchState<'a> {
         }
     }
 
-    /// Pass 2: iterative bijective call-graph wave propagation (up to 8 rounds).
-    fn pass_callgraph_wave(&mut self, old_cg: &CallGraph, new_cg: &CallGraph) {
-        let old_adj = DenseAdjacency::build(&self.old_fns, old_cg);
-        let new_adj = DenseAdjacency::build(&self.new_fns, new_cg);
+    /// Takes back pairs their own neighbours speak against. For a pair `(u, v)`, every
+    /// matched caller or callee `x -> y` of `u` either agrees (`y` calls or is called
+    /// by `v` the same way) or contradicts. A pair no neighbour agrees with while one
+    /// contradicts, or with more than three contradictions per agreement, is undone and
+    /// both sides are left ambiguous: unique evidence (a slot, a string set, a body)
+    /// can still name the wrong function when the right one changed and a lookalike
+    /// stayed. Repeats until nothing more is undone, since each undo removes evidence.
+    fn drop_contradicted(
+        &mut self,
+        old_adj: &DenseAdjacency,
+        new_adj: &DenseAdjacency,
+        final_check: bool,
+    ) {
+        for round in 0..MAX_PRUNE_ROUNDS {
+            let mut undo: Vec<(usize, usize)> = Vec::new();
+            for (u, hit) in self.old_match.iter().enumerate() {
+                let Some(hit) = hit else { continue };
+                let v = hit.new_idx;
+                let (mut agree, mut against) = (0u32, 0u32);
+                let mut agree_callers = 0u32;
+                for (side, (old_side, new_side)) in [
+                    (&old_adj.callers[u], &new_adj.callers[v]),
+                    (&old_adj.callees[u], &new_adj.callees[v]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    for &x in old_side {
+                        if x as usize == u {
+                            continue;
+                        }
+                        let Some(y) = self.old_match[x as usize].map(|h| h.new_idx as u32) else {
+                            continue;
+                        };
+                        if new_side.binary_search(&y).is_ok() {
+                            agree += 1;
+                            agree_callers += u32::from(side == 0);
+                        } else {
+                            against += 1;
+                        }
+                    }
+                }
+                // The same question from the new side: matched callers and callees of
+                // `v` whose old partners are not callers or callees of `u`.
+                for (new_side, old_side) in [
+                    (&new_adj.callers[v], &old_adj.callers[u]),
+                    (&new_adj.callees[v], &old_adj.callees[u]),
+                ] {
+                    for &y in new_side {
+                        if y as usize == v {
+                            continue;
+                        }
+                        let Some(w) = self.new_matched_to[y as usize] else {
+                            continue;
+                        };
+                        if old_side.binary_search(&(w as u32)).is_err() {
+                            against += 1;
+                        }
+                    }
+                }
+                let contradicted = against > 0 && (agree == 0 || against > agree.saturating_mul(3));
+                let absorbed = || {
+                    let to_new = |w: u32| self.old_match[w as usize].map(|h| h.new_idx as u32);
+                    let to_old = |w: u32| self.new_matched_to[w as usize].map(|i| i as u32);
+                    // `u` inlined into a caller in the new build, or a callee inlined
+                    // into `u`'s partner in the old one (`v` is then that callee).
+                    absorbed_by_caller(u, v, agree_callers, old_adj, new_adj, to_new)
+                        || absorbed_by_caller(v, u, agree_callers, new_adj, old_adj, to_old)
+                };
+                // Strings and bodies move with inlining: once every pass has run, a
+                // pair on that evidence alone must have a caller that vouches for it
+                // whenever the old function had callers at all. Checked once, on the pairs
+                // as the passes left them, so one undo does not undo a whole chain.
+                // (The old side only: a caller new in the new build vouches for nothing
+                // and says nothing against either.)
+                let has_callers = old_adj.callers[u].iter().any(|&x| x as usize != u);
+                let body_only = matches!(
+                    hit.reason,
+                    MatchReason::ExactUniqueStrings | MatchReason::ExactFingerprint
+                );
+                let unsupported =
+                    final_check && round == 0 && body_only && has_callers && agree_callers == 0;
+                if contradicted || unsupported || absorbed() {
+                    undo.push((u, v));
+                }
+            }
+            if undo.is_empty() {
+                break;
+            }
+            for (u, v) in undo {
+                self.old_match[u] = None;
+                self.new_matched_to[v] = None;
+                self.ambiguous_flag[u] = true;
+                self.undone_old[u] = true;
+                self.undone_new[v] = true;
+                self.contradicted += 1;
+            }
+        }
+    }
 
+    /// Pass 2: iterative bijective call-graph wave propagation (up to 8 rounds).
+    fn pass_callgraph_wave(&mut self, old_adj: &DenseAdjacency, new_adj: &DenseAdjacency) {
         let mut matched_pairs: Vec<(u32, u32)> = Vec::new();
         for (u, hit) in self.old_match.iter().enumerate() {
             if let Some(m) = hit {
@@ -763,6 +912,7 @@ impl<'a> MatchState<'a> {
         let mut counts = MatchCounts {
             old_functions: self.old_fns.len(),
             new_functions: self.new_fns.len(),
+            contradicted: self.contradicted,
             ..MatchCounts::default()
         };
 
@@ -841,6 +991,66 @@ impl<'a> MatchState<'a> {
         };
         (report, old_to_new_idx, self.new_matched_to)
     }
+}
+
+/// `true` when `b` (in build B) looks more like an unmatched caller `x` of `a` (in
+/// build A) than like `a`: B inlined `a` into `x`, and `x` now carries `a`'s strings
+/// or body. Evidence for `b` being `x`: functions that call `x` but not `a` whose
+/// partners call `b`, and functions `x` calls but `a` does not whose partners `b`
+/// calls. It must reach the support `a`'s own callers give the pair (`agree`).
+/// `partner` maps a function of A to its partner in B, if any; a caller with a
+/// partner is not a candidate.
+fn absorbed_by_caller(
+    a: usize,
+    b: usize,
+    agree: u32,
+    a_adj: &DenseAdjacency,
+    b_adj: &DenseAdjacency,
+    partner: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    for &x in &a_adj.callers[a] {
+        let xi = x as usize;
+        if xi == a || partner(x).is_some() {
+            continue;
+        }
+        if a_adj.callers[xi].len() > MAX_HUB_DEGREE || a_adj.callees[xi].len() > MAX_HUB_DEGREE {
+            continue;
+        }
+        let mut like_x = 0u32;
+        for &w in &a_adj.callers[xi] {
+            if w == x || a_adj.callers[a].binary_search(&w).is_ok() {
+                continue;
+            }
+            if partner(w).is_some_and(|p| b_adj.callers[b].binary_search(&p).is_ok()) {
+                like_x += 1;
+            }
+        }
+        for &c in &a_adj.callees[xi] {
+            if c as usize == a || c == x || a_adj.callees[a].binary_search(&c).is_ok() {
+                continue;
+            }
+            if partner(c).is_some_and(|p| b_adj.callees[b].binary_search(&p).is_ok()) {
+                like_x += 1;
+            }
+        }
+        if like_x > 0 && like_x >= agree {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether two bodies a slot pairs are plausibly one function: sizes close, or sizes
+/// compatible and some part of the bodies the same (shape, constants or a string).
+fn sizes_agree(old_fn: &FunctionRecord, new_fn: &FunctionRecord) -> bool {
+    if close_byte_size(old_fn.size, new_fn.size) {
+        return true;
+    }
+    let (o, n) = (&old_fn.fingerprint, &new_fn.fingerprint);
+    compatible_cfg_size(old_fn.size, new_fn.size)
+        && ((o.cfg_hash != 0 && o.cfg_hash == n.cfg_hash)
+            || (o.const_hash != 0 && o.const_hash == n.const_hash)
+            || count_shared_sorted(&o.string_hashes, &n.string_hashes) > 0)
 }
 
 fn compatible_cfg_size(old_size: u32, new_size: u32) -> bool {
@@ -926,7 +1136,11 @@ fn run_passes<'a>(
         state.run_exact_pass(reason);
     }
     if let Some(old_cg) = old_cg {
-        state.pass_callgraph_wave(old_cg, new_cg);
+        let old_adj = DenseAdjacency::build(&state.old_fns, old_cg);
+        let new_adj = DenseAdjacency::build(&state.new_fns, new_cg);
+        state.drop_contradicted(&old_adj, &new_adj, false);
+        state.pass_callgraph_wave(&old_adj, &new_adj);
+        state.drop_contradicted(&old_adj, &new_adj, true);
     }
     state
 }
@@ -946,11 +1160,21 @@ impl MatchState<'_> {
                 |f| &f.fingerprint.rtti_slot_hashes,
                 MatchReason::ExactRttiSlot,
                 100,
+                true,
+                usize::MAX,
+                0,
             ),
             MatchReason::ExactRegistry => self.match_unique_hashes(
                 |f| &f.fingerprint.registry_hashes,
                 MatchReason::ExactRegistry,
                 95,
+                false,
+                // A body registered under two names is one the linker folded
+                // (`/OPT:ICF`): a name says nothing about which function it was. A
+                // body too short to tell apart (an accessor) is folded so often that
+                // its one name does not say it either.
+                1,
+                MIN_EXACT_FP_BYTES,
             ),
             MatchReason::ExactUniqueStrings => self.pass_unique_strings(),
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
@@ -1071,7 +1295,9 @@ pub(crate) fn wave_from_seeds(
     for &(u, v) in seeds {
         state.commit(u, v, MatchReason::ExactRttiSlot, 100, 100);
     }
-    state.pass_callgraph_wave(old_cg, new_cg);
+    let old_adj = DenseAdjacency::build(&state.old_fns, old_cg);
+    let new_adj = DenseAdjacency::build(&state.new_fns, new_cg);
+    state.pass_callgraph_wave(&old_adj, &new_adj);
     state
         .old_match
         .iter()
@@ -1365,4 +1591,75 @@ pub fn migrate_address_db_with_old_image(
     new_sha256: &str,
 ) -> Result<(AddressDb, MatchReport), String> {
     migrate_impl(old_db, Some(old_image), new_image, new_sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DenseAdjacency, MatchReason, MatchState};
+    use crate::address_db::{FunctionFingerprint, FunctionRecord};
+
+    fn record(rva: u32) -> FunctionRecord {
+        FunctionRecord {
+            id: u64::from(rva),
+            rva,
+            quarantined: false,
+            size: 32,
+            chunk_count: 1,
+            icf_shared: false,
+            prologue: None,
+            leaf: false,
+            fingerprint: FunctionFingerprint {
+                mnemonic_hash: 0,
+                body_hash: 0,
+                cfg_hash: 0,
+                const_hash: 0,
+                string_hashes: Vec::new(),
+                rtti_slot_hashes: Vec::new(),
+                registry_hashes: Vec::new(),
+                callee_degree: 0,
+                caller_degree: 0,
+                global_reads: 0,
+                global_writes: 0,
+            },
+        }
+    }
+
+    /// `edges` are (caller, callee) by index.
+    fn adjacency(n: usize, edges: &[(u32, u32)]) -> DenseAdjacency {
+        let mut callees = vec![Vec::new(); n];
+        let mut callers = vec![Vec::new(); n];
+        for &(a, b) in edges {
+            callees[a as usize].push(b);
+            callers[b as usize].push(a);
+        }
+        for list in callees.iter_mut().chain(callers.iter_mut()) {
+            list.sort_unstable();
+        }
+        DenseAdjacency { callees, callers }
+    }
+
+    #[test]
+    fn a_pair_its_neighbours_speak_against_is_undone() {
+        // Old: 0 calls 1 and 2. New: the same shape. Exact evidence paired 0 -> 0 and
+        // 1 -> 1, but named 2 -> 3, a function 0 does not call.
+        let old: Vec<FunctionRecord> = (0..3).map(|i| record(0x100 * (i + 1))).collect();
+        let new: Vec<FunctionRecord> = (0..4).map(|i| record(0x100 * (i + 1))).collect();
+        let mut state = MatchState::new(old.iter().collect(), new.iter().collect());
+        state.commit(0, 0, MatchReason::ExactRttiSlot, 100, 100);
+        state.commit(1, 1, MatchReason::ExactRttiSlot, 100, 100);
+        state.commit(2, 3, MatchReason::ExactFingerprint, 85, 85);
+        let old_adj = adjacency(3, &[(0, 1), (0, 2)]);
+        let new_adj = adjacency(4, &[(0, 1), (0, 2)]);
+        state.drop_contradicted(&old_adj, &new_adj, false);
+
+        assert!(state.old_match[2].is_none());
+        assert!(state.ambiguous_flag[2]);
+        assert_eq!(state.contradicted, 1);
+        // The caller keeps its pair: one neighbour agrees, one does not, and the one
+        // that disagreed is gone in the next round.
+        assert_eq!(state.old_match[0].map(|h| h.new_idx), Some(0));
+        assert_eq!(state.old_match[1].map(|h| h.new_idx), Some(1));
+        // Nothing weaker may take the place back.
+        assert!(!state.commit(2, 2, MatchReason::CallGraphWave, 10, 10));
+    }
 }

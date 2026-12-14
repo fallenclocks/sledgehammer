@@ -19,7 +19,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// A chain of functions. Function `i` loads string `strings[i]`, sets a constant of
-/// its own and calls function `i + 1`, so every exact pass and the call graph can
+/// its own, calls function `i + 1` and spells `i` in its instructions, so every exact pass and the call graph can
 /// find it. `shift` moves the code, as a relink does.
 fn image(shift: usize, strings: &[usize]) -> Vec<u8> {
     let text_rva = section_rva(0);
@@ -50,8 +50,14 @@ fn image(shift: usize, strings: &[usize]) -> Vec<u8> {
         } else {
             text.put(off + 16, &[0x90; 5]);
         }
-        text.put(off + 21, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        entries.push((start(i), start(i) + 26, unwind));
+        // Six `inc eax` / `dec eax` spell `i` in the instructions themselves, so no
+        // two bodies are near-twins that differ only in a constant.
+        for bit in 0..6 {
+            let op = if i >> bit & 1 == 1 { 0xC0 } else { 0xC8 };
+            text.put(off + 21 + bit * 2, &[0xFF, op]);
+        }
+        text.put(off + 33, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        entries.push((start(i), start(i) + 38, unwind));
     }
 
     let mut pdata = Blob::data(pdata_rva, entries.len() * 12);
@@ -209,11 +215,14 @@ fn two_exact_roads_that_disagree_are_counted_and_neither_is_paired() {
         .iter()
         .filter(|m| m.reason == MatchReason::Ambiguous)
         .collect();
-    assert_eq!(contested.len(), 2, "{:?}", report.matches);
+    // The function after them in the chain is left too: only its string names it,
+    // and its one caller is one of the two, so no caller vouches for the pair.
+    assert_eq!(contested.len(), 3, "{:?}", report.matches);
+    assert_eq!(report.counts.contradicted, 1, "{:?}", report.counts);
     assert!(contested.iter().all(|m| m.new_rva.is_none()));
     assert_eq!(
         report.counts.matched_total,
-        FUNCTIONS - 2,
+        FUNCTIONS - 3,
         "{:?}",
         report.counts
     );

@@ -123,7 +123,7 @@ jobs:
           $report = Join-Path $env:RUNNER_TEMP 'match-report.json'
           & $tool match-builds --old-exe "$old/godot.exe" --new-exe "$new/godot.exe" --out-report $report
           if ($LASTEXITCODE -ne 0) { throw "match-builds failed" }
-          python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" | Tee-Object -Variable table
+          python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" --examples 60 | Tee-Object -Variable table
           $scoreExit = $LASTEXITCODE
           python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" --json > (Join-Path $env:RUNNER_TEMP 'match-score.json')
           foreach ($v in @('4.4', '4.5')) {

@@ -25,7 +25,7 @@ use crate::catalog::{self, Catalog, EntryName};
 use crate::cfg::{FunctionIndex, MAX_FUNCTION_BYTES};
 use crate::leaf::{self, LeafScan};
 use crate::locator_synth;
-use crate::object_graph::ClassHierarchy;
+use crate::object_graph::{ClassHierarchy, ClassInfo};
 
 /// Schema identifier for serialized universal address databases.
 pub const ADDRESS_DB_SCHEMA: &str = "sledgehammer.address-db/1";
@@ -65,8 +65,10 @@ pub struct FunctionFingerprint {
     /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of referenced strings (capped at 16).
     #[serde(default)]
     pub string_hashes: Vec<u64>,
-    /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of `"{decorated_class}#{slot}"` for
-    /// primary vtable owners.
+    /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of
+    /// `"{owner}#{introducer}#{index}/{length}"` for primary vtable owners: the slot's
+    /// position inside the section of the vtable its introducing class adds, so a
+    /// virtual added elsewhere in the hierarchy does not shift it.
     #[serde(default)]
     pub rtti_slot_hashes: Vec<u64>,
     /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of registry entry names.
@@ -333,6 +335,7 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
     }
 
     let mut result: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut sections_by_owner: HashMap<&str, Option<Vec<Section<'_>>>> = HashMap::new();
     for (method_rva, owners) in by_method {
         if icf_rvas.contains(&method_rva) || owners.is_empty() {
             continue;
@@ -382,7 +385,13 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
         if matching_slots.next().is_some() {
             continue;
         }
-        let preimage = format!("{}#{only_slot}", info.decorated);
+        let sections = sections_by_owner
+            .entry(owner)
+            .or_insert_with(|| vtable_sections(&hierarchy, owner));
+        let Some(key) = sections.as_deref().and_then(|s| slot_key(s, only_slot)) else {
+            continue;
+        };
+        let preimage = format!("{}#{key}", info.decorated);
         result
             .entry(method_rva)
             .or_default()
@@ -394,6 +403,103 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
         hashes.dedup();
     }
     result
+}
+
+/// Primary vtable length of a class: one past its highest known slot.
+fn primary_slot_count(info: &ClassInfo) -> Option<u32> {
+    info.method_rvas
+        .keys()
+        .next_back()
+        .map(|&s| s.saturating_add(1))
+}
+
+/// One section of a primary vtable: the introducing class's decorated name and the
+/// slot range `[start, end)` it adds.
+type Section<'h> = (&'h str, u32, u32);
+
+/// The sections of `owner`'s primary vtable, root first: for each class in its chain
+/// of primary bases that has a vtable in the image, that class's decorated name and
+/// the slot range `[start, end)` it adds.
+///
+/// A primary vtable is its primary base's vtable followed by the slots the class
+/// introduces. A virtual added to a base shifts every later slot of every class
+/// below it, so a bare slot index pairs the wrong methods across such a change.
+/// Keyed by section, a slot keeps its key unless its own section grew or shrank.
+///
+/// `None` when the chain cannot be trusted: a base longer than a class below it, or
+/// a base whose methods sit in other slots of the class below (it is then not the
+/// primary base, and its length says nothing about where the slots start).
+fn vtable_sections<'h>(
+    hierarchy: &'h ClassHierarchy,
+    owner: &str,
+) -> Option<Vec<(&'h str, u32, u32)>> {
+    // Owner first, then its primary bases, nearest first.
+    let mut chain: Vec<(&ClassInfo, u32)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cur = Some(owner);
+    while let Some(name) = cur {
+        if !seen.insert(name) || chain.len() > 64 {
+            return None;
+        }
+        let Some(info) = hierarchy.classes.get(name) else {
+            break;
+        };
+        // A base whose vtable is not in the image (stripped, or never emitted) is
+        // folded into the section of the nearest class below it that has one.
+        if let Some(n) = primary_slot_count(info) {
+            if let Some(&(below, below_n)) = chain.last() {
+                if n > below_n || !is_vtable_prefix(info, below) {
+                    return None;
+                }
+            }
+            chain.push((info, n));
+        }
+        cur = info.bases.first().map(String::as_str);
+    }
+    let mut sections = Vec::with_capacity(chain.len());
+    let mut start = 0u32;
+    for &(info, end) in chain.iter().rev() {
+        if end > start {
+            sections.push((info.decorated.as_str(), start, end));
+            start = end;
+        }
+    }
+    (!sections.is_empty()).then_some(sections)
+}
+
+/// `true` when `base`'s primary vtable reads as the first slots of `derived`'s: at
+/// least one method in the same slot, and no method that sits in one slot of each
+/// (a shared trivial body can fill several) sits in different slots.
+fn is_vtable_prefix(base: &ClassInfo, derived: &ClassInfo) -> bool {
+    fn single_slots(info: &ClassInfo) -> HashMap<u32, Option<u32>> {
+        let mut by_rva: HashMap<u32, Option<u32>> = HashMap::new();
+        for (&slot, &rva) in &info.method_rvas {
+            by_rva
+                .entry(rva)
+                .and_modify(|s| *s = None)
+                .or_insert(Some(slot));
+        }
+        by_rva
+    }
+    let in_base = single_slots(base);
+    let in_derived = single_slots(derived);
+    let mut agree = 0usize;
+    for (&slot, &rva) in &base.method_rvas {
+        if derived.method_rvas.get(&slot) == Some(&rva) {
+            agree += 1;
+        } else if let (Some(Some(_)), Some(Some(_))) = (in_base.get(&rva), in_derived.get(&rva)) {
+            return false;
+        }
+    }
+    agree > 0
+}
+
+/// `"{introducer}#{index}/{length}"` for `slot` in `sections` (see [`vtable_sections`]).
+fn slot_key(sections: &[Section<'_>], slot: u32) -> Option<String> {
+    sections
+        .iter()
+        .find(|&&(_, start, end)| slot >= start && slot < end)
+        .map(|&(decorated, start, end)| format!("{decorated}#{}/{}", slot - start, end - start))
 }
 
 fn collect_string_hashes(catalog: &Catalog, leaves: &LeafScan) -> HashMap<u32, Vec<u64>> {
@@ -1140,4 +1246,94 @@ pub fn export_runtime_table(db: &AddressDb, domain: Option<&str>) -> Result<Runt
     };
     table.validate()?;
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{slot_key, vtable_sections, ClassHierarchy, ClassInfo};
+
+    fn class(name: &str, bases: &[&str], methods: &[u32]) -> (String, ClassInfo) {
+        (
+            name.to_owned(),
+            ClassInfo {
+                name: name.to_owned(),
+                decorated: format!(".?AV{name}@@"),
+                bases: bases.iter().map(|b| (*b).to_owned()).collect(),
+                vtable_rvas: vec![0x1000],
+                method_rvas: methods
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &rva)| (u32::try_from(slot).unwrap(), rva))
+                    .collect(),
+                conflicting_slots: Default::default(),
+            },
+        )
+    }
+
+    fn hierarchy(classes: Vec<(String, ClassInfo)>) -> ClassHierarchy {
+        ClassHierarchy {
+            classes: classes.into_iter().collect::<BTreeMap<_, _>>(),
+            decorated_to_name: BTreeMap::new(),
+        }
+    }
+
+    fn key(h: &ClassHierarchy, owner: &str, slot: u32) -> Option<String> {
+        vtable_sections(h, owner).and_then(|s| slot_key(&s, slot))
+    }
+
+    #[test]
+    fn a_virtual_added_to_a_base_moves_no_key_of_a_class_below() {
+        // Old: Base [a, b], Derived [a, b', d]. New: Base gains `x` between a and b.
+        let old = hierarchy(vec![
+            class("Base", &[], &[0xa, 0xb]),
+            class("Derived", &["Base"], &[0xa, 0xbb, 0xd]),
+        ]);
+        let new = hierarchy(vec![
+            class("Base", &[], &[0xa, 0x10, 0xb]),
+            class("Derived", &["Base"], &[0xa, 0x10, 0xbb, 0xd]),
+        ]);
+        // Derived's own slot keeps its key: its section did not change.
+        assert_eq!(key(&old, "Derived", 2), key(&new, "Derived", 3));
+        assert_eq!(key(&old, "Derived", 2).unwrap(), ".?AVDerived@@#0/1");
+        // Base's section grew: no slot in it keeps a key, so `b` cannot pair with `x`.
+        let old_keys: Vec<_> = (0..2).map(|s| key(&old, "Base", s)).collect();
+        let new_keys: Vec<_> = (0..3).map(|s| key(&new, "Base", s)).collect();
+        assert!(old_keys.iter().all(|k| !new_keys.contains(k)));
+    }
+
+    #[test]
+    fn a_base_that_is_not_the_primary_one_claims_nothing() {
+        // `Other`'s method sits in another slot of `Derived`: it is not where
+        // Derived's vtable starts.
+        let h = hierarchy(vec![
+            class("Other", &[], &[0x1, 0x2]),
+            class("Derived", &["Other"], &[0x9, 0x1, 0x2]),
+        ]);
+        assert_eq!(key(&h, "Derived", 0), None);
+        // A base longer than its derived class is not its prefix either.
+        let h = hierarchy(vec![
+            class("Long", &[], &[0x1, 0x2, 0x3]),
+            class("Short", &["Long"], &[0x1, 0x2]),
+        ]);
+        assert_eq!(key(&h, "Short", 0), None);
+    }
+
+    #[test]
+    fn a_base_with_no_vtable_folds_into_the_class_below() {
+        let h = hierarchy(vec![
+            class("Root", &[], &[0x1, 0x2]),
+            (
+                "Middle".to_owned(),
+                ClassInfo {
+                    method_rvas: BTreeMap::new(),
+                    ..class("Middle", &["Root"], &[]).1
+                },
+            ),
+            class("Leaf", &["Middle"], &[0x1, 0x2, 0x3, 0x4]),
+        ]);
+        assert_eq!(key(&h, "Leaf", 1).unwrap(), ".?AVRoot@@#1/2");
+        assert_eq!(key(&h, "Leaf", 3).unwrap(), ".?AVLeaf@@#1/2");
+    }
 }
