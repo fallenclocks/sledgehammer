@@ -11,26 +11,13 @@ use crate::ledger::{patch_ledger, PatchState};
 use crate::{HookError, HookErrorKind, HookMechanism};
 
 /// Callback used by [`IntraFuncCallSiteHook::install`] to toggle write access on
-/// executable code bytes before and after patching the 4-byte `rel32` operand.
-///
-/// Arguments are `(addr, len, writable)`:
-/// - When `writable` is `true`, `[addr, addr + len)` must be made writable.
-/// - When `writable` is `false`, the original page protection should be restored.
-pub type CodeProtectFn =
-    unsafe fn(addr: usize, len: usize, writable: bool) -> Result<(), HookError>;
+/// executable code bytes before and after patching the 4-byte `rel32` operand. The
+/// same shape as every other protection callback: see [`crate::PageProtectFn`].
+pub type CodeProtectFn = crate::page_protect::PageProtectFn;
 
-/// Win32 page-protection callback for executable code bytes using `VirtualProtect`.
-///
-/// Tracks per-4 KiB-page active writer refcounts so concurrent hooks on the same page
-/// and `rel32` operands straddling a 4 KiB page boundary cannot prematurely drop write
-/// permissions or restore the wrong protection.
-///
-/// When `writable` is `true`, flips every 4 KiB page intersecting `[addr, addr + len)`
-/// with `active_writers == 0` to `PAGE_EXECUTE_READWRITE` and records its prior
-/// protection (rolling back any flipped pages if a subsequent page fails). When
-/// `writable` is `false`, decrements each page's `active_writers` and restores its
-/// saved protection only when `active_writers` reaches `0` (falling back to
-/// `PAGE_EXECUTE_READ` if no prior record exists).
+/// Kept for one release so callers can move: forwards to
+/// [`crate::windows_page_protect`], which reference-counts users of each page and puts
+/// back exactly the protection it found.
 ///
 /// # Safety
 ///
@@ -42,157 +29,8 @@ pub unsafe fn windows_code_protect(
     len: usize,
     writable: bool,
 ) -> Result<(), HookError> {
-    use core::ffi::c_void;
-    use std::collections::BTreeMap;
-    use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::System::Memory::{
-        VirtualProtect, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    };
-
-    const PAGE_SIZE: usize = 0x1000;
-
-    #[derive(Clone, Copy)]
-    struct PageProtState {
-        active_writers: usize,
-        original_prot: u32,
-    }
-
-    type ProtectionMap = BTreeMap<usize, PageProtState>;
-    static SAVED_PROTECTIONS: OnceLock<Mutex<ProtectionMap>> = OnceLock::new();
-
-    if addr == 0 || len == 0 {
-        return Err(HookError::new(
-            HookErrorKind::MemoryProtect,
-            format!("invalid VirtualProtect range addr={addr:#x} len={len}"),
-        ));
-    }
-    let Some(end_inclusive) = addr.checked_add(len - 1) else {
-        return Err(HookError::new(
-            HookErrorKind::MemoryProtect,
-            format!("VirtualProtect range overflows address space addr={addr:#x} len={len}"),
-        ));
-    };
-
-    let first_page = addr & !(PAGE_SIZE - 1);
-    let last_page = end_inclusive & !(PAGE_SIZE - 1);
-
-    let store = SAVED_PROTECTIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-
-    if writable {
-        let mut flipped_pages: Vec<(usize, u32)> = Vec::new();
-        let mut touched_pages: Vec<usize> = Vec::new();
-        let mut page = first_page;
-
-        loop {
-            if let Some(state) = guard.get_mut(&page) {
-                state.active_writers += 1;
-                touched_pages.push(page);
-            } else {
-                let mut old_prot = 0u32;
-                // SAFETY: Caller guarantees `[addr, addr + len)` lies in committed process memory,
-                // so every intersecting 4 KiB page is committed.
-                let ok = unsafe {
-                    VirtualProtect(
-                        page as *const c_void,
-                        PAGE_SIZE,
-                        PAGE_EXECUTE_READWRITE,
-                        &mut old_prot,
-                    )
-                };
-                if ok == 0 {
-                    let err = std::io::Error::last_os_error();
-                    for prev_page in touched_pages {
-                        if let Some(st) = guard.get_mut(&prev_page) {
-                            st.active_writers -= 1;
-                            if st.active_writers == 0 {
-                                guard.remove(&prev_page);
-                            }
-                        }
-                    }
-                    for (flipped_page, orig_prot) in flipped_pages {
-                        let mut unused = 0u32;
-                        // SAFETY: Reverting page protection flipped earlier in this failed call.
-                        unsafe {
-                            VirtualProtect(
-                                flipped_page as *const c_void,
-                                PAGE_SIZE,
-                                orig_prot,
-                                &mut unused,
-                            );
-                        }
-                    }
-                    return Err(HookError::new(
-                        HookErrorKind::MemoryProtect,
-                        format!(
-                            "VirtualProtect(PAGE_EXECUTE_READWRITE) failed at page {page:#x} (range {addr:#x} len={len}): {err}"
-                        ),
-                    ));
-                }
-                guard.insert(
-                    page,
-                    PageProtState {
-                        active_writers: 1,
-                        original_prot: old_prot,
-                    },
-                );
-                flipped_pages.push((page, old_prot));
-                touched_pages.push(page);
-            }
-
-            if page == last_page {
-                break;
-            }
-            page += PAGE_SIZE;
-        }
-        Ok(())
-    } else {
-        let mut first_err: Option<HookError> = None;
-        let mut page = first_page;
-
-        loop {
-            let restore_prot = match guard.get_mut(&page) {
-                Some(state) => {
-                    state.active_writers = state.active_writers.saturating_sub(1);
-                    if state.active_writers == 0 {
-                        let orig = state.original_prot;
-                        guard.remove(&page);
-                        Some(orig)
-                    } else {
-                        None
-                    }
-                }
-                None => Some(PAGE_EXECUTE_READ),
-            };
-
-            if let Some(orig_prot) = restore_prot {
-                let mut unused = 0u32;
-                // SAFETY: Caller guarantees `[addr, addr + len)` lies in committed process memory.
-                let ok = unsafe {
-                    VirtualProtect(page as *const c_void, PAGE_SIZE, orig_prot, &mut unused)
-                };
-                if ok == 0 && first_err.is_none() {
-                    first_err = Some(HookError::new(
-                        HookErrorKind::MemoryProtect,
-                        format!(
-                            "VirtualProtect(restore {orig_prot:#x}) failed at page {page:#x} (range {addr:#x} len={len}): {}",
-                            std::io::Error::last_os_error()
-                        ),
-                    ));
-                }
-            }
-
-            if page == last_page {
-                break;
-            }
-            page += PAGE_SIZE;
-        }
-
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
+    // SAFETY: Same contract as `windows_page_protect`.
+    unsafe { crate::page_protect::windows_page_protect(addr, len, writable) }
 }
 
 /// Decoded metadata for a direct near `CALL rel32` (`0xE8 cd`) instruction.

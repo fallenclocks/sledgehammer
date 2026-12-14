@@ -5,12 +5,11 @@
 //! builds atomic capability-domain quarantine, maps hook mechanism preferences to
 //! [`HookGuardPolicy`] + [`HookMechanism`], and formats crashwatch patch-ledger snapshots.
 
-use core::fmt::Write as _;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use sledgehammer_abi::ShStatus;
-use sledgehammer_hook::{patch_ledger, HookGuardPolicy, HookMechanism, PatchState};
+use sledgehammer_hook::{patch_ledger, HookGuardPolicy, HookMechanism};
 use sledgehammer_scan::{
     is_valid_sha256, DomainQuarantine, HookPreference, PeImage, RuntimeTable, Rva, TargetKind,
 };
@@ -266,59 +265,7 @@ impl RuntimeSession {
     /// snapshot relative to this session's `image_base`.
     #[must_use]
     pub fn patch_ledger_snapshot_json(&self) -> String {
-        let base = self.image_base;
-        let entries = patch_ledger().snapshot();
-        let active_text = entries
-            .iter()
-            .filter(|r| r.state == PatchState::Enabled && r.mechanism.modifies_text())
-            .count();
-
-        let mut out = String::with_capacity(128 + entries.len() * 176);
-        let _ = write!(
-            out,
-            "{{\"schema\":\"sledgehammer.patch-ledger/1\",\"module_base\":\"0x{base:x}\",\"active_text_patches\":{active_text},\"entries\":["
-        );
-
-        for (idx, entry) in entries.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            let target_rva = (base != 0 && entry.target_va >= base)
-                .then(|| u32::try_from(entry.target_va - base).ok())
-                .flatten();
-            let _ = write!(
-                out,
-                "{{\"seq\":{},\"target_va\":\"0x{:x}\",\"target_rva\":",
-                entry.seq, entry.target_va
-            );
-            match target_rva {
-                Some(rva) => {
-                    let _ = write!(out, "\"0x{rva:x}\"");
-                }
-                None => out.push_str("null"),
-            }
-            let _ = write!(out, ",\"mechanism\":\"{}\"", mechanism_str(entry.mechanism));
-            match entry.mechanism {
-                HookMechanism::InlinePrologue => {}
-                HookMechanism::IntraFuncCallSite { call_rva } => {
-                    let _ = write!(out, ",\"call_rva\":\"0x{call_rva:x}\"");
-                }
-                HookMechanism::RdataVtableSlot { slot }
-                | HookMechanism::InstanceShadowVtable { slot } => {
-                    let _ = write!(out, ",\"slot\":{slot}");
-                }
-            }
-            let _ = write!(
-                out,
-                ",\"modifies_text\":{},\"patch_len\":{},\"state\":\"{}\"}}",
-                entry.mechanism.modifies_text(),
-                entry.patch_len,
-                entry.state.as_str()
-            );
-        }
-
-        out.push_str("]}");
-        out
+        patch_ledger().to_json_with_base(self.image_base)
     }
 
     /// Publishes [`Self::patch_ledger_snapshot_json`] into `crash_session` under
@@ -343,14 +290,5 @@ impl RuntimeSession {
         crash_session
             .set_snapshot(slot, "patched_rvas.json", &json)
             .map_err(|err| err.to_string())
-    }
-}
-
-const fn mechanism_str(mechanism: HookMechanism) -> &'static str {
-    match mechanism {
-        HookMechanism::InlinePrologue => "inline_prologue",
-        HookMechanism::IntraFuncCallSite { .. } => "intra_func_call_site",
-        HookMechanism::RdataVtableSlot { .. } => "rdata_vtable_slot",
-        HookMechanism::InstanceShadowVtable { .. } => "instance_shadow_vtable",
     }
 }
