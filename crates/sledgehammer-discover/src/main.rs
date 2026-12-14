@@ -5,6 +5,7 @@
 //! Keep all game strings, names and key matching reports on your PC.
 
 mod guide_stream;
+mod pack_cli;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -169,6 +170,15 @@ Game strings and names (keep on your PC):
                                         combine in-game harvests of the same EXE build
                                         (from several recordings) into one; prints
                                         what each file added
+
+Engine packs (sledgehammer.engine-pack/1; reads files only):
+  pack check <pack.json>...             load and check packs: schema, source lanes,
+                                        recipe grades and origins, hazards, titles
+  identify <game.exe> --pack <pack.json>... [--install <root>] [--title <id>]
+                                        which pack applies, linker and tool builds,
+                                        whether the code is readable on disk, and the
+                                        hazards that bind (an unlisted title of a
+                                        recognised engine refuses discovery probes)
 
 Optional managed toolchain (developer-only, opt-in):
   toolchain status [--tools-dir <dir>] [--json]
@@ -382,6 +392,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "narration-align" {
         return run_narration_align(rest);
+    }
+    if command == "pack" {
+        return pack_cli::run_pack(rest);
+    }
+    if command == "identify" {
+        return pack_cli::run_identify(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {

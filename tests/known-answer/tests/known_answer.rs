@@ -163,6 +163,51 @@ fn static_discovery_matches_the_answer_key() {
     assert!((recall - 1.0).abs() < f64::EPSILON && (precision - 1.0).abs() < f64::EPSILON);
 }
 
+/// E2: the known-answer pack recognises the mini game from its RTTI, and does not
+/// recognise an unrelated program.
+#[test]
+fn the_known_answer_pack_recognises_the_mini_game_and_nothing_else() {
+    use sledgehammer_discover::engine_pack::identify::{identify, InstallFacts};
+    use sledgehammer_discover::engine_pack::Pack;
+
+    let pack = Pack::parse(include_bytes!("../../../packs/known-answer.json")).unwrap();
+    let (catalog, _) = catalog();
+    let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let facts = InstallFacts::from_image(&image, &catalog);
+    let report = identify(
+        &bytes,
+        &image,
+        &facts,
+        false,
+        std::slice::from_ref(&pack),
+        "mini-rpg.exe",
+        Some("mini-rpg"),
+    )
+    .unwrap();
+    assert_eq!(report.applies, ["known-answer"], "{report:?}");
+    assert!(report.code.readable_on_disk, "{report:?}");
+    assert!(report.tools.is_some(), "MSVC writes a linker version");
+
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let other_path = std::path::Path::new(&root).join(r"System32\kernel32.dll");
+    let other = std::fs::read(&other_path).unwrap();
+    let other_image = PeImage::from_file_bytes(&other).unwrap();
+    let other_facts = InstallFacts::from_image(&other_image, &harvest(&other_image));
+    let report = identify(
+        &other,
+        &other_image,
+        &other_facts,
+        false,
+        &[pack],
+        "kernel32.dll",
+        None,
+    )
+    .unwrap();
+    assert!(report.applies.is_empty(), "{report:?}");
+    assert!(report.packs[0].effects.is_empty());
+}
+
 const PIPE: &str = "sledgehammer-live-known-answer";
 
 fn ask(req: &Value) -> Value {
