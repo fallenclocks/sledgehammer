@@ -53,8 +53,43 @@ fn set_value(slot: &mut i32, v: i32) {
     unsafe { std::ptr::write_volatile(slot, v) };
 }
 
+/// Ends the test process when a live-link test runs past `limit`. A hardware
+/// watchpoint or a pipe exchange that never completes would otherwise hold the CI job
+/// until the runner's own timeout; this turns it into a failure with a message. The
+/// process exits without unwinding, because a stuck server thread cannot be joined.
+struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Watchdog {
+    fn arm(test: &'static str, limit: std::time::Duration) -> Self {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while started.elapsed() < limit {
+                if seen.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            eprintln!("{test}: still running after {limit:?}; the live link is stuck");
+            std::process::exit(101);
+        });
+        Self(done)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[test]
 fn scan_then_watch_names_the_writer() {
+    let _watchdog = Watchdog::arm(
+        "scan_then_watch_names_the_writer",
+        std::time::Duration::from_secs(120),
+    );
     let mut server = LiveServer::start(PIPE, std::env::current_exe().unwrap()).unwrap();
     let st = ask(&json!({ "cmd": "status" }));
     assert_eq!(st["exe_sha256"].as_str().unwrap().len(), 64, "{st}");
