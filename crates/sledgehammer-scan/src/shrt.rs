@@ -916,6 +916,57 @@ mod tests {
         );
     }
 
+    /// Every lookup a reader can make, so a damaged table that parses is exercised too.
+    fn exercise(table: &ShrtTable) {
+        for id in 0..32 {
+            if let Some(entry) = table.get(id) {
+                if let Some(domain) = entry.domain {
+                    let _ = table.domain(domain);
+                }
+                if let Some(check) = entry.prologue {
+                    let _ = check.matches(&[0x48; 16]) || check.tail_matches(&[0xE9; 16]);
+                }
+            }
+        }
+        for name in ["player.apply_damage", "world.spawn_item", "", "x"] {
+            let _ = table.find(name);
+        }
+    }
+
+    #[test]
+    fn every_truncation_of_a_valid_file_is_refused_without_panicking() {
+        let good = sample();
+        for len in 0..good.len() {
+            assert!(
+                ShrtTable::parse(good[..len].into()).is_err(),
+                "a file cut to {len} of {} bytes was accepted",
+                good.len()
+            );
+        }
+        assert!(ShrtTable::parse(good.into()).is_ok());
+    }
+
+    #[test]
+    fn every_single_byte_change_is_refused_or_harmless() {
+        let good = sample();
+        for at in 0..good.len() {
+            for flip in [0x01u8, 0x80, 0xFF] {
+                // As damaged: the checksum catches every change.
+                let mut bad = good.clone();
+                bad[at] ^= flip;
+                assert!(
+                    ShrtTable::parse(bad.clone().into()).is_err(),
+                    "byte {at} ^ {flip:#x} was accepted"
+                );
+                // As edited, with a valid checksum: refused, or parsed and safe to use.
+                reseal(&mut bad);
+                if let Ok(table) = ShrtTable::parse(bad.into()) {
+                    exercise(&table);
+                }
+            }
+        }
+    }
+
     #[test]
     fn newer_minor_versions_and_optional_sections_are_accepted() {
         let mut newer = sample();
