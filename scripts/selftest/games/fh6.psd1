@@ -1,4 +1,9 @@
 # Ported from fable-ext: scripts/selftest/games/fh6.psd1 @ 430dff0
+#
+# Kept only for Record-FH6.cmd. FH6 is fable-ext's game: its self-test runs this harness
+# with fable-ext's own profile (-GameProfile, fable-ext's Run-SledgehammerHarness-FH6.cmd).
+# Whether Sledgehammer keeps recording in Forza titles is an open decision; when it is
+# settled, this file goes with Record-FH6.cmd, or Record-FH6.cmd moves to fable-ext.
 # Sledgehammer self-test profile: Forza Horizon 6 (Steam, ForzaTech, DX12), the closest
 # stand-in for Fable before its release.
 #
