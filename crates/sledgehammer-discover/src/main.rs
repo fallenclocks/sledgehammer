@@ -76,8 +76,11 @@ Private offline projects (share only the report's counts.json):
                                         static descriptor tables (sledgehammer.reflection-scan/1)
   auto-bind --exe <game.exe> [--reflection <refl.json>] [--observations <obs.json>]
         --out <dir> [--compile-runtime] [--prologue-len N] [--json]
+        [--min-label-evidence <grade>] [--include-unverified-reflection]
+        [--reconciliation <object-graph.json>] [--emit-build-rvas]
                                         deterministically bind registries, RTTI slots,
-                                        verified watchpoints, and sdk.rs without human naming
+                                        observed watchpoints whose label evidence is not a
+                                        suggestion, and sdk.rs; says what it left out
   narration-align --trace <session.shtrace> --transcript <file.srt|.vtt|.json>
         [--audio-sync <sync.json>] [--audio-wav <session.wav>] [--offset-ms N]
         [--pre-ms N] [--post-ms N] [--query <phrase>] [--out-json <out.json>]
@@ -3418,6 +3421,8 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
     let mut flags = std::collections::BTreeMap::<&str, &str>::new();
     let mut compile_runtime = false;
     let mut json = false;
+    let mut include_unverified_reflection = false;
+    let mut emit_build_rvas = false;
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
         match flag {
@@ -3427,6 +3432,14 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
             }
             "--compile-runtime" => {
                 compile_runtime = true;
+                continue;
+            }
+            "--include-unverified-reflection" => {
+                include_unverified_reflection = true;
+                continue;
+            }
+            "--emit-build-rvas" => {
+                emit_build_rvas = true;
                 continue;
             }
             _ => {}
@@ -3442,7 +3455,13 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
             .ok_or_else(|| format!("missing value for {flag}"))?;
         if !matches!(
             flag,
-            "--exe" | "--reflection" | "--observations" | "--out" | "--prologue-len"
+            "--exe"
+                | "--reflection"
+                | "--observations"
+                | "--out"
+                | "--prologue-len"
+                | "--min-label-evidence"
+                | "--reconciliation"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
@@ -3475,8 +3494,35 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
         .copied()
         .map(|p| -> Result<WatchpointObservationBatch, String> {
             let bytes = read_private_input_with_limit(Path::new(p), 64 * 1024 * 1024)?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| format!("{p}: invalid watchpoint observation JSON: {e}"))
+            WatchpointObservationBatch::parse_json(&bytes).map_err(|e| format!("{p}: {e}"))
+        })
+        .transpose()?;
+
+    let min_label_evidence = match flags.get("--min-label-evidence").copied() {
+        None => AutoBindOptions::default().min_label_evidence,
+        Some(word) => sledgehammer_discover::naming::Evidence::from_word(word)
+            .ok_or_else(|| format!("unknown evidence grade '{word}' for --min-label-evidence"))?,
+    };
+
+    // Accepts an object-graph report (its `reconciliation` member) or a bare
+    // reconciliation report.
+    let reflection_reconciliation = flags
+        .get("--reconciliation")
+        .copied()
+        .map(|p| -> Result<_, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), 256 * 1024 * 1024)?;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| format!("{p}: invalid JSON: {e}"))?;
+            if let Some(inner) = value.get_mut("reconciliation") {
+                value = inner.take();
+            }
+            if value.is_null() {
+                return Err(format!(
+                    "{p}: the report holds no reflection reconciliation"
+                ));
+            }
+            serde_json::from_value::<sledgehammer_discover::reflection::ReconciliationReport>(value)
+                .map_err(|e| format!("{p}: invalid reconciliation report: {e}"))
         })
         .transpose()?;
 
@@ -3489,6 +3535,10 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
         watchpoint_observations,
         prologue_len,
         compile_runtime,
+        min_label_evidence,
+        include_unverified_reflection,
+        reflection_reconciliation,
+        emit_build_rvas,
         ..AutoBindOptions::default()
     };
 
@@ -3521,14 +3571,17 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
             "anchors_path": anchors_str,
             "sdk_path": sdk_str,
             "runtime_path": runtime_out,
+            "left_out": output.left_out,
         }))?;
     } else {
         println!(
-            "auto-bind {sha}: registry={}, rtti={}, watchpoint_fields={}, reflection_fields={}, icf_tagged={}, skipped={}",
+            "auto-bind {sha}: registry={}, rtti={}, watchpoint_fields={} ({} left out), reflection_fields={} ({} left out), icf_tagged={}, skipped={}",
             output.counts.registry_bound,
             output.counts.rtti_bound,
             output.counts.watchpoint_fields_bound,
+            output.counts.watchpoint_fields_left_out,
             output.counts.reflection_fields_emitted,
+            output.counts.reflection_fields_left_out,
             output.counts.icf_tagged,
             output.counts.skipped,
         );
@@ -3539,6 +3592,9 @@ fn run_auto_bind(args: &[String]) -> Result<ExitCode, String> {
                 output.counts.runtime_quarantined,
                 runtime_out.as_deref().unwrap_or("")
             );
+        }
+        for item in &output.left_out {
+            println!("  left out {} {}: {}", item.kind, item.id, item.reason);
         }
         println!("  out: {anchors_str}, {sdk_str} (hold game names: keep on your PC)");
     }

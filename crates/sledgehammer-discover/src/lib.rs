@@ -25,6 +25,8 @@
 //!   for the CLI and the MCP server.
 //! * [`audit`] checks a naming proposal against those facts without a model:
 //!   cited IDs, selectors, field shapes and the Windows x64 argument registers.
+//! * [`watch_observation`] holds watchpoint observations: a recorded locator and a
+//!   label whose evidence grade is kept apart from it.
 //! * [`worker`] optionally asks a local loopback model to name every queued function
 //!   from bounded packets, checkpointing each audited answer for review.
 //! * [`trace`] joins stored registration sites and field accesses into routes
@@ -99,6 +101,7 @@ pub mod structure;
 pub mod structure_v2;
 pub mod toolchain;
 pub mod trace;
+pub mod watch_observation;
 pub mod worker;
 
 pub use patch::{

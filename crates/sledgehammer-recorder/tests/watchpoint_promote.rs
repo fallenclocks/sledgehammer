@@ -2,9 +2,11 @@ use std::fs;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sledgehammer_discover::naming::Evidence;
+use sledgehammer_recorder::protocol::{Access, AccessForm, WatchKind};
 use sledgehammer_recorder::watch_promote::{
-    promote_watchpoint_hit, WatchpointObservation, WatchpointObservationBatch,
-    WATCHPOINT_OBSERVATION_SCHEMA,
+    promote_recorded_hit, promote_watchpoint_hit, RecordedHit, WatchpointObservation,
+    WatchpointObservationBatch, WATCHPOINT_OBSERVATION_SCHEMA,
 };
 use sledgehammer_scan::{PeImage, Rva, Signature};
 
@@ -43,6 +45,7 @@ struct SyntheticPe {
     insn_neg_disp: u32,
     out_of_pdata_insn: u32,
     rdata_rva: u32,
+    insn_indexed: u32,
 }
 
 fn build_synthetic_pe(qword_disp_override: Option<u8>) -> SyntheticPe {
@@ -115,6 +118,10 @@ fn build_synthetic_pe(qword_disp_override: Option<u8>) -> SyntheticPe {
     let fn_neg_disp = put_text(0x500, &[0x8B, 0x41, 0xF0, 0xC3]);
     let insn_neg_disp = fn_neg_disp;
     pdata_entries.push((fn_neg_disp, fn_neg_disp + 4));
+
+    // Function 6: indexed operand (`mov eax, [rcx + rax*8 + 0x10]; ret`)
+    let insn_indexed = put_text(0x700, &[0x8B, 0x44, 0xC1, 0x10, 0xC3]);
+    pdata_entries.push((insn_indexed, insn_indexed + 5));
 
     // Out-of-pdata instruction at text+0x600 (no RUNTIME_FUNCTION covers it)
     let out_of_pdata_insn = put_text(0x600, &[0x8B, 0x41, 0x20, 0xC3]);
@@ -197,11 +204,12 @@ fn build_synthetic_pe(qword_disp_override: Option<u8>) -> SyntheticPe {
         insn_neg_disp,
         out_of_pdata_insn,
         rdata_rva,
+        insn_indexed,
     }
 }
 
 #[test]
-fn promotes_field_read_and_write_to_verified_field_insn_and_persists_batch() {
+fn promotes_field_read_and_write_to_field_insn_and_persists_batch() {
     let pe = build_synthetic_pe(None);
     let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
 
@@ -452,4 +460,132 @@ fn fails_closed_on_out_of_function_rip_relative_and_invalid_inputs() {
         1,
     )
     .is_err());
+}
+
+#[test]
+fn indexed_operand_is_not_a_field() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let err = promote_watchpoint_hit(
+        &image,
+        &pe.sha256,
+        "entity.slot",
+        None,
+        pe.insn_indexed,
+        "write",
+        1,
+    )
+    .unwrap_err();
+    assert!(err.contains("indexes an array"), "{err}");
+}
+
+const OBJ: u64 = 0x2_0000_1000;
+
+/// What the game reports for `mov eax, [rcx + 0x130]` reading an object at `OBJ`.
+fn health_hit(pe: &SyntheticPe) -> RecordedHit {
+    RecordedHit {
+        watched_addr: OBJ + 0x130,
+        watched_len: 4,
+        kind: WatchKind::Access,
+        count: 5,
+        access: Access {
+            insn_rva: pe.insn_read_health,
+            text: "mov eax,[rcx+130h]".to_owned(),
+            form: AccessForm::Field,
+            base: Some(("rcx".to_owned(), OBJ)),
+            index: None,
+            scale: 1,
+            offset: 0x130,
+            global_rva: None,
+            class: Some(".?AVPlayer@game@@".to_owned()),
+            vtable_rva: Some(0x2_0000),
+        },
+        session: Some("4242:0x140000000".to_owned()),
+    }
+}
+
+#[test]
+fn a_recorded_field_hit_promotes_with_an_ai_proposed_label() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let obs =
+        promote_recorded_hit(&image, &pe.sha256, "player.health", None, &health_hit(&pe)).unwrap();
+    assert_eq!(obs.offset, 0x130);
+    assert_eq!(obs.width, 4);
+    assert_eq!(obs.access, "access");
+    assert_eq!(obs.hit_count, 5);
+    assert_eq!(obs.watched_len, Some(4));
+    assert_eq!(obs.owner_class.as_deref(), Some(".?AVPlayer@game@@"));
+    assert_eq!(obs.owner_vtable_rva, Some(0x2_0000));
+    assert_eq!(obs.sessions, 1);
+    assert_eq!(obs.session_ids, vec!["4242:0x140000000".to_owned()]);
+    assert_eq!(obs.label_evidence, Evidence::AiProposed);
+    assert!(obs.label_reason.is_none());
+    let json = serde_json::to_string(&obs).unwrap();
+    assert!(!json.contains("verified"), "{json}");
+}
+
+#[test]
+fn promotion_refuses_an_overlapping_wider_access() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+
+    // The watch is on +0x134; the 4-byte read at +0x130 touches different bytes.
+    let mut hit = health_hit(&pe);
+    hit.watched_addr = OBJ + 0x134;
+    let err = promote_recorded_hit(&image, &pe.sha256, "player.health", None, &hit).unwrap_err();
+    assert!(err.contains("another field"), "{err}");
+
+    // Same start, but the watch covers 2 bytes of a 4-byte access.
+    let mut hit = health_hit(&pe);
+    hit.watched_len = 2;
+    let err = promote_recorded_hit(&image, &pe.sha256, "player.health", None, &hit).unwrap_err();
+    assert!(
+        err.contains("accesses 4 bytes and the watch covers 2"),
+        "{err}"
+    );
+}
+
+#[test]
+fn promotion_refuses_array_and_global_hits() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+
+    let mut array = health_hit(&pe);
+    array.access.form = AccessForm::Array;
+    array.access.index = Some(("rax".to_owned(), 3));
+    array.access.scale = 8;
+    let err = promote_recorded_hit(&image, &pe.sha256, "x", None, &array).unwrap_err();
+    assert!(err.contains("array"), "{err}");
+
+    let mut global = health_hit(&pe);
+    global.access.form = AccessForm::Global;
+    global.access.base = None;
+    global.access.global_rva = Some(0x3_0040);
+    let err = promote_recorded_hit(&image, &pe.sha256, "x", None, &global).unwrap_err();
+    assert!(err.contains("global"), "{err}");
+
+    // A form that says field but carries an index register is refused too.
+    let mut sneaky = health_hit(&pe);
+    sneaky.access.index = Some(("rax".to_owned(), 0));
+    assert!(promote_recorded_hit(&image, &pe.sha256, "x", None, &sneaky).is_err());
+}
+
+#[test]
+fn promotion_refuses_when_disk_and_memory_disagree() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+
+    // The game ran [rdx + 0x130]; the file has [rcx + 0x130].
+    let mut reg = health_hit(&pe);
+    reg.access.base = Some(("rdx".to_owned(), OBJ));
+    let err = promote_recorded_hit(&image, &pe.sha256, "player.health", None, &reg).unwrap_err();
+    assert!(err.contains("protected build"), "{err}");
+
+    // The game ran [rcx + 0x138] at that address; the file has +0x130.
+    let mut disp = health_hit(&pe);
+    disp.access.offset = 0x138;
+    disp.access.base = Some(("rcx".to_owned(), OBJ - 8));
+    let err = promote_recorded_hit(&image, &pe.sha256, "player.health", None, &disp).unwrap_err();
+    assert!(err.contains("protected build"), "{err}");
 }

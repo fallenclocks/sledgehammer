@@ -10,11 +10,23 @@
 //!    methods -> `rtti.<sanitized_class>.slot_<N>`, domain `"cap.rtti"`), with
 //!    `Signature::VtableSlot` (+ optional `Pattern`), `/OPT:ICF` tagging +
 //!    [`HookPreference::RdataVtableSlot`] when folded, and masked prologues.
-//! 3. **Verified watchpoint field observations** (`sledgehammer.watchpoint-observation/1`),
-//!    verifying exact build SHA-256 and `obs.signature.resolve(image) == Ok(Rva(obs.offset))`
-//!    fail-closed before emitting `TargetKind::FieldOffset` anchors (`FieldInsn`).
-//! 4. **Static/imported reflection layouts** (`ReflectionSnapshot`), emitting typed
-//!    Rust offset constants (`pub const <FIELD>: u32 = ...;`) in generated `sdk.rs`.
+//! 3. **Watchpoint field observations** (`sledgehammer.watchpoint-observation/2`, `/1`
+//!    read as `ai_proposed`), verifying exact build SHA-256 and
+//!    `obs.signature.resolve(image) == Ok(Rva(obs.offset))` fail-closed before emitting
+//!    `TargetKind::FieldOffset` anchors (`FieldInsn`). A watchpoint proves the locator,
+//!    not the label: an observation whose label evidence is below
+//!    [`AutoBindOptions::min_label_evidence`] is left out of every output and listed in
+//!    [`AutoBindOutput::left_out`]. Suggestion grades ([`Evidence::is_suggestion`]) are
+//!    never bound.
+//! 4. **Static/imported reflection layouts** (`ReflectionSnapshot`). Nothing has checked
+//!    them against the running game, so they are left out of `sdk.rs` unless
+//!    [`AutoBindOptions::include_unverified_reflection`] is set; then they are emitted as
+//!    `Unverified<u32>`, whose value only comes out through `assume_verified()`. A field
+//!    that reconciliation marks as a conflict is never emitted.
+//!
+//! Per-build `_RVA` constants are left out of `sdk.rs` unless
+//! [`AutoBindOptions::emit_build_rvas`] is set: a binding should resolve by ID through
+//! the runtime session.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -33,13 +45,12 @@ use crate::catalog::{self, Catalog, EntryName};
 use crate::discover::{data_strings, lea_refs_to, wildcard_pattern};
 use crate::locator_review::check_locators;
 use crate::locator_synth::{capture_prologue_invariant, SynthesisIndex};
+use crate::naming::Evidence;
 use crate::reflection::{
-    ReflectionField, ReflectionSchema, MAX_REFLECTION_FIELD_SIZE, REFLECTION_SCHEMA,
+    ReconciliationReport, ReconciliationStatus, ReflectionField, ReflectionSchema,
+    MAX_REFLECTION_FIELD_SIZE, REFLECTION_SCHEMA,
 };
 use crate::reflection_scan::{ReflectionScanReport, REFLECTION_SCAN_SCHEMA};
-
-/// Schema identifier for verified watchpoint field observations shared with runtime probes.
-pub const WATCHPOINT_OBSERVATION_SCHEMA: &str = "sledgehammer.watchpoint-observation/1";
 
 /// Default cap for automatically bound RTTI virtual methods.
 pub const DEFAULT_MAX_RTTI_METHODS: usize = 5000;
@@ -52,42 +63,10 @@ pub const DEFAULT_PROLOGUE_LEN: usize = 12;
 
 const PATTERN_LENGTHS: [usize; 8] = [12, 16, 24, 32, 48, 64, 96, 128];
 
-/// Verified batch of runtime-observed field accesses (`sledgehammer.watchpoint-observation/1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatchpointObservationBatch {
-    /// Schema identifier ([`WATCHPOINT_OBSERVATION_SCHEMA`]).
-    pub schema: String,
-    /// Lowercase 64-hex SHA-256 of the exact executable build observed.
-    pub exe_sha256: String,
-    /// Verified field access observations carrying candidate `FieldInsn` signatures.
-    pub observations: Vec<WatchpointObservation>,
-}
-
-/// One verified runtime watchpoint field access observation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatchpointObservation {
-    /// Stable field anchor identifier (for example `"player.health"`).
-    pub id: String,
-    /// Optional capability domain name (defaults to `"cap.verified_fields"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-    /// Enclosing function entry RVA where the access instruction executes.
-    pub fn_rva: u32,
-    /// RVA of the memory-access instruction.
-    pub insn_rva: u32,
-    /// Observed struct field byte offset (`0..=0x10_0000`).
-    pub offset: u32,
-    /// Accessed field width in bytes (`1`, `2`, `4`, `8`, ...).
-    pub width: u32,
-    /// Access direction (`"read"`, `"write"`, or `"read_write"`).
-    pub access: String,
-    /// Runtime hit count observed on the watchpoint.
-    pub hit_count: u32,
-    /// Candidate `FieldInsn` signature that must resolve to `Rva(offset)` on disk.
-    pub signature: Signature,
-}
+pub use crate::watch_observation::{
+    WatchpointObservation, WatchpointObservationBatch, WATCHPOINT_OBSERVATION_SCHEMA,
+    WATCHPOINT_OBSERVATION_SCHEMA_V1,
+};
 
 /// Normalized reflection field snapshot consumed by [`auto_bind`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +141,22 @@ pub struct AutoBindOptions {
     pub max_registry_entries: usize,
     /// Optional reflection declarations emitted as typed Rust struct layout constants.
     pub reflection: Option<ReflectionSnapshot>,
-    /// Optional verified watchpoint observations emitted as `FieldOffset` anchors.
+    /// Optional watchpoint observations emitted as `FieldOffset` anchors when their label
+    /// evidence reaches [`AutoBindOptions::min_label_evidence`].
     pub watchpoint_observations: Option<WatchpointObservationBatch>,
+    /// Lowest label grade a watchpoint observation needs to be bound. Default: the
+    /// lowest grade that is not a suggestion ([`Evidence::RttiSlot`]). A suggestion
+    /// grade is refused: it cannot be bound however low the floor is set.
+    pub min_label_evidence: Evidence,
+    /// Emit reflection offsets into `sdk.rs` as `Unverified<u32>` (default `false`:
+    /// left out and listed in [`AutoBindOutput::left_out`]).
+    pub include_unverified_reflection: bool,
+    /// Reconciliation of the reflection snapshot against the object graph, when one was
+    /// made: conflicting fields are never emitted, and the status of the others goes
+    /// into their doc comment.
+    pub reflection_reconciliation: Option<ReconciliationReport>,
+    /// Emit per-build `_RVA` constants into `sdk.rs` (default `false`).
+    pub emit_build_rvas: bool,
     /// Prologue length captured into compiled runtime tables (`0` or `8..=16`, default `12`).
     pub prologue_len: usize,
     /// Whether to compile a stripped O(1) [`RuntimeTable`] (`sledgehammer.runtime-table/1`).
@@ -177,6 +170,10 @@ impl Default for AutoBindOptions {
             max_registry_entries: DEFAULT_MAX_REGISTRY_ENTRIES,
             reflection: None,
             watchpoint_observations: None,
+            min_label_evidence: Evidence::RttiSlot,
+            include_unverified_reflection: false,
+            reflection_reconciliation: None,
+            emit_build_rvas: false,
             prologue_len: DEFAULT_PROLOGUE_LEN,
             compile_runtime: false,
         }
@@ -191,10 +188,16 @@ pub struct AutoBindCounts {
     pub registry_bound: usize,
     /// RTTI vtable slot anchors bound under `rtti.*`.
     pub rtti_bound: usize,
-    /// Verified watchpoint field offset anchors bound.
+    /// Watchpoint field offset anchors bound (label evidence at or above the floor).
     pub watchpoint_fields_bound: usize,
-    /// Reflected struct field constants emitted into `sdk.rs`.
+    /// Watchpoint observations left out because their label evidence is below the floor.
+    #[serde(default)]
+    pub watchpoint_fields_left_out: usize,
+    /// Reflected struct field constants emitted into `sdk.rs` (as `Unverified<u32>`).
     pub reflection_fields_emitted: usize,
+    /// Reflected fields left out of `sdk.rs` (unverified, or in conflict).
+    #[serde(default)]
+    pub reflection_fields_left_out: usize,
     /// Bound anchors tagged `icf_shared = true`.
     pub icf_tagged: usize,
     /// Candidate entries skipped because no unique signature could be verified.
@@ -217,6 +220,20 @@ pub struct AutoBindOutput {
     pub sdk_rs: String,
     /// Shareable aggregate counts.
     pub counts: AutoBindCounts,
+    /// What was left out on purpose, and why. Holds game names: keep it private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// One input `auto-bind` read and chose not to emit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// `"watchpoint_field"` or `"reflection_field"`.
+    pub kind: String,
+    /// The observation's ID, or `Class.field` for a reflected field.
+    pub id: String,
+    /// Why it was left out.
+    pub reason: String,
 }
 
 #[derive(Clone)]
@@ -389,8 +406,18 @@ pub fn auto_bind(
 
     // 3. Verify and bind watchpoint field observations (strict fail-closed).
     let mut bound_fields: Vec<(&WatchpointObservation, String)> = Vec::new();
+    let mut left_out: Vec<LeftOut> = Vec::new();
+    if opts.min_label_evidence.is_suggestion() {
+        return Err(format!(
+            "min_label_evidence {} is a suggestion grade, and a suggestion cannot be bound: \
+             raise the label in the observation file with a label_reason instead",
+            opts.min_label_evidence.word()
+        ));
+    }
     if let Some(batch) = &opts.watchpoint_observations {
-        if batch.schema != WATCHPOINT_OBSERVATION_SCHEMA {
+        if batch.schema != WATCHPOINT_OBSERVATION_SCHEMA
+            && batch.schema != WATCHPOINT_OBSERVATION_SCHEMA_V1
+        {
             return Err(format!(
                 "unsupported watchpoint observation schema '{}' (expected '{WATCHPOINT_OBSERVATION_SCHEMA}')",
                 batch.schema
@@ -424,9 +451,14 @@ pub fn auto_bind(
                     "watchpoint observation '{id}' must have hit_count >= 1"
                 ));
             }
-            if !matches!(obs.access.as_str(), "read" | "write" | "read_write") {
+            obs.validate()
+                .map_err(|e| format!("watchpoint observation '{id}': {e}"))?;
+            if !matches!(
+                obs.access.as_str(),
+                "read" | "write" | "read_write" | "access"
+            ) {
                 return Err(format!(
-                    "watchpoint observation '{id}' has invalid access '{}' (expected read, write, or read_write)",
+                    "watchpoint observation '{id}' has invalid access '{}' (expected read, write, read_write, or access)",
                     obs.access
                 ));
             }
@@ -471,6 +503,22 @@ pub fn auto_bind(
                     "watchpoint observation '{id}' signature resolved to {resolved}, expected offset 0x{:X}",
                     obs.offset
                 ));
+            }
+
+            // The locator checked out. Whether the label may be bound is a separate
+            // question: a watchpoint hit says where, never what.
+            if obs.label_evidence < opts.min_label_evidence {
+                left_out.push(LeftOut {
+                    kind: "watchpoint_field".to_owned(),
+                    id: obs.id.clone(),
+                    reason: format!(
+                        "label evidence {} is below {}: the locator was observed, the label is a proposal",
+                        obs.label_evidence.word(),
+                        opts.min_label_evidence.word()
+                    ),
+                });
+                counts.watchpoint_fields_left_out += 1;
+                continue;
             }
 
             let domain = obs
@@ -547,6 +595,8 @@ pub fn auto_bind(
     } else {
         Vec::new()
     };
+    let reflection_fields =
+        select_reflection_fields(reflection_fields, opts, &build, &mut left_out, &mut counts)?;
     counts.reflection_fields_emitted = reflection_fields.len();
 
     table.builds.insert(
@@ -577,6 +627,7 @@ pub fn auto_bind(
         &bound_rtti,
         &bound_fields,
         &reflection_fields,
+        opts.emit_build_rvas,
     );
 
     Ok(AutoBindOutput {
@@ -584,7 +635,85 @@ pub fn auto_bind(
         runtime_table,
         sdk_rs,
         counts,
+        left_out,
     })
+}
+
+/// One reflected field chosen for `sdk.rs`, with what reconciliation said about it.
+struct EmittedReflection {
+    field: ReflectionField,
+    status: Option<ReconciliationStatus>,
+}
+
+/// Applies the reflection rules: nothing unless asked for, never a conflict.
+fn select_reflection_fields(
+    fields: Vec<ReflectionField>,
+    opts: &AutoBindOptions,
+    build: &str,
+    left_out: &mut Vec<LeftOut>,
+    counts: &mut AutoBindCounts,
+) -> Result<Vec<EmittedReflection>, String> {
+    let mut statuses = HashMap::<(String, String, u32), ReconciliationStatus>::new();
+    if let Some(rec) = &opts.reflection_reconciliation {
+        if rec.verified || rec.promotes_to_mutation_verified {
+            return Err("a reflection reconciliation report must have verified == false".into());
+        }
+        let rbuild = rec.build.to_ascii_lowercase();
+        if !rbuild.is_empty() && rbuild != build {
+            return Err(format!(
+                "reflection reconciliation build '{}' does not match target build '{build}'",
+                rec.build
+            ));
+        }
+        for e in &rec.entries {
+            let (Some(field), Ok(offset)) = (&e.field_name, u32::try_from(e.offset)) else {
+                continue;
+            };
+            let class = e.reflection_class_name.as_ref().unwrap_or(&e.class_name);
+            let key = (class.clone(), field.clone(), offset);
+            // Any conflict for the same declared field wins over agreement elsewhere.
+            let worst = match statuses.get(&key) {
+                Some(ReconciliationStatus::Conflict) => ReconciliationStatus::Conflict,
+                _ => e.status,
+            };
+            statuses.insert(key, worst);
+        }
+    }
+    let mut out = Vec::new();
+    for f in fields {
+        let id = format!("{}.{}", f.class_name, f.field_name);
+        let status = statuses
+            .get(&(f.class_name.clone(), f.field_name.clone(), f.offset))
+            .copied();
+        let reason = if status == Some(ReconciliationStatus::Conflict) {
+            Some("reconciliation found a conflicting access in code: never emitted")
+        } else if !opts.include_unverified_reflection {
+            Some("declared by static reflection and not observed in the game (pass --include-unverified-reflection to emit it as Unverified<u32>)")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            left_out.push(LeftOut {
+                kind: "reflection_field".to_owned(),
+                id,
+                reason: reason.to_owned(),
+            });
+            counts.reflection_fields_left_out += 1;
+        } else {
+            out.push(EmittedReflection { field: f, status });
+        }
+    }
+    Ok(out)
+}
+
+const fn reconciliation_word(status: Option<ReconciliationStatus>) -> &'static str {
+    match status {
+        Some(ReconciliationStatus::Matched) => "matched by code that uses it",
+        Some(ReconciliationStatus::Unexercised) => "not exercised by analyzed code",
+        Some(ReconciliationStatus::Conflict) => "conflict",
+        Some(ReconciliationStatus::DiscoveredOnly) => "discovered only",
+        None => "not reconciled",
+    }
 }
 
 fn is_valid_fn_start(image: &PeImage<'_>, rva: Rva) -> bool {
@@ -1468,7 +1597,8 @@ fn render_sdk_rs(
     registries: &[PendingRegistry],
     rtti: &[PendingRtti],
     fields: &[(&WatchpointObservation, String)],
-    reflection_fields: &[ReflectionField],
+    reflection_fields: &[EmittedReflection],
+    emit_build_rvas: bool,
 ) -> String {
     let mut src = String::new();
     let _ = writeln!(
@@ -1477,12 +1607,18 @@ fn render_sdk_rs(
          // Holds game-specific symbols/RVAs: keep out of public repositories.\n\
          //\n\
          // Target build (SHA-256): {build}\n\
-         // Registry anchors: {}, RTTI anchors: {}, Verified fields: {}, Reflection fields: {}\n\n\
+         // Registry anchors: {}, RTTI anchors: {}, Observed fields: {}, Unverified reflection fields: {}\n\
+         // Resolve anchors by ID through the runtime session; per-build RVAs are {}.\n\n\
          #![allow(dead_code, clippy::all)]\n",
         registries.len(),
         rtti.len(),
         fields.len(),
-        reflection_fields.len()
+        reflection_fields.len(),
+        if emit_build_rvas {
+            "included (--emit-build-rvas)"
+        } else {
+            "left out"
+        }
     );
 
     src.push_str(
@@ -1491,8 +1627,6 @@ fn render_sdk_rs(
          pub struct FunctionAnchor {\n\
          \x20   /// Key in `anchors.json` / `runtime.json`.\n\
          \x20   pub anchor: &'static str,\n\
-         \x20   /// Function RVA on the target build.\n\
-         \x20   pub rva: u32,\n\
          \x20   /// Capability domain name.\n\
          \x20   pub domain: &'static str,\n\
          \x20   /// True if `/OPT:ICF`-folded (inline prologue detours disallowed).\n\
@@ -1500,19 +1634,41 @@ fn render_sdk_rs(
          \x20   /// Preferred safe hook mechanism.\n\
          \x20   pub hook_mechanism: &'static str,\n\
          }\n\n\
-         /// Metadata for one verified runtime watchpoint field offset anchor.\n\
+         /// Metadata for one watchpoint field offset anchor whose label evidence passed\n\
+         /// the `auto-bind` floor.\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
          pub struct FieldAnchor {\n\
          \x20   /// Key in `anchors.json` / `runtime.json`.\n\
          \x20   pub anchor: &'static str,\n\
-         \x20   /// Verified byte offset from object base.\n\
+         \x20   /// Byte offset from object base, observed by a watchpoint.\n\
          \x20   pub offset: u32,\n\
          \x20   /// Observed access width in bytes.\n\
          \x20   pub width: u32,\n\
          \x20   /// Capability domain name.\n\
          \x20   pub domain: &'static str,\n\
+         \x20   /// Grade of the evidence behind the label (`naming::Evidence`).\n\
+         \x20   pub label_evidence: &'static str,\n\
          }\n\n",
     );
+    if !reflection_fields.is_empty() {
+        src.push_str(
+            "/// A value nothing has checked against the running game.\n\
+             #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+             pub struct Unverified<T>(T);\n\n\
+             impl<T: Copy> Unverified<T> {\n\
+             \x20   /// Wraps a value that has not been checked.\n\
+             \x20   #[must_use]\n\
+             \x20   pub const fn new(value: T) -> Self {\n\
+             \x20       Self(value)\n\
+             \x20   }\n\n\
+             \x20   /// Hands out the value. Call this only after checking it some other way.\n\
+             \x20   #[must_use]\n\
+             \x20   pub const fn assume_verified(self) -> T {\n\
+             \x20       self.0\n\
+             \x20   }\n\
+             }\n\n",
+        );
+    }
 
     // `pub mod registry`
     src.push_str("/// Bound engine and script registry functions (`cap.registry`).\npub mod registry {\n    use super::FunctionAnchor;\n\n");
@@ -1530,11 +1686,13 @@ fn render_sdk_rs(
             doc_safe(&item.raw_name),
             doc_safe(&item.anchor_id)
         );
-        let _ = writeln!(src, "    pub const {ident}_RVA: u32 = {:#X};", item.rva.0);
+        if emit_build_rvas {
+            let _ = writeln!(src, "    pub const {ident}_RVA: u32 = {:#X};", item.rva.0);
+        }
         let _ = writeln!(
             src,
-            "    pub const {ident}: FunctionAnchor = FunctionAnchor {{ anchor: {:?}, rva: {:#X}, domain: \"cap.registry\", icf_shared: {}, hook_mechanism: {:?} }};",
-            item.anchor_id, item.rva.0, item.icf_shared, hook
+            "    pub const {ident}: FunctionAnchor = FunctionAnchor {{ anchor: {:?}, domain: \"cap.registry\", icf_shared: {}, hook_mechanism: {:?} }};",
+            item.anchor_id, item.icf_shared, hook
         );
     }
     src.push_str("}\n\n");
@@ -1557,51 +1715,59 @@ fn render_sdk_rs(
             item.slot,
             doc_safe(&item.decorated)
         );
-        let _ = writeln!(src, "    pub const {ident}_RVA: u32 = {:#X};", item.rva.0);
+        if emit_build_rvas {
+            let _ = writeln!(src, "    pub const {ident}_RVA: u32 = {:#X};", item.rva.0);
+        }
         let _ = writeln!(
             src,
-            "    pub const {ident}: FunctionAnchor = FunctionAnchor {{ anchor: {:?}, rva: {:#X}, domain: \"cap.rtti\", icf_shared: {}, hook_mechanism: {:?} }};",
-            item.anchor_id, item.rva.0, item.icf_shared, hook
+            "    pub const {ident}: FunctionAnchor = FunctionAnchor {{ anchor: {:?}, domain: \"cap.rtti\", icf_shared: {}, hook_mechanism: {:?} }};",
+            item.anchor_id, item.icf_shared, hook
         );
     }
     src.push_str("}\n\n");
 
     // `pub mod fields`
     src.push_str(
-        "/// Verified watchpoint field offsets.\npub mod fields {\n    use super::FieldAnchor;\n\n",
+        "/// Watchpoint field offsets whose label evidence passed the `auto-bind` floor.\npub mod fields {\n    use super::FieldAnchor;\n\n",
     );
     let mut field_idents = HashSet::new();
     for (obs, domain) in fields {
         let ident = unique_const_ident(&mut field_idents, &obs.id, obs.offset, Some("_META"));
         let _ = writeln!(
             src,
-            "    /// `{}` ({}, {}B, hits: {})",
+            "    /// `{}` ({}, {}B, hits: {}, sessions: {}, label: {})",
             doc_safe(&obs.id),
             doc_safe(&obs.access),
             obs.width,
-            obs.hit_count
+            obs.hit_count,
+            obs.sessions,
+            obs.label_evidence.word()
         );
         let _ = writeln!(src, "    pub const {ident}: u32 = {:#X};", obs.offset);
         let _ = writeln!(
             src,
-            "    pub const {ident}_META: FieldAnchor = FieldAnchor {{ anchor: {:?}, offset: {:#X}, width: {}, domain: {:?} }};",
-            obs.id, obs.offset, obs.width, domain
+            "    pub const {ident}_META: FieldAnchor = FieldAnchor {{ anchor: {:?}, offset: {:#X}, width: {}, domain: {:?}, label_evidence: {:?} }};",
+            obs.id, obs.offset, obs.width, domain, obs.label_evidence.word()
         );
     }
     src.push_str("}\n\n");
 
     // `pub mod reflection`
-    src.push_str("/// Reflected struct layouts (static declarations; verify before runtime writes).\npub mod reflection {\n");
-    let mut by_class: BTreeMap<String, Vec<&ReflectionField>> = BTreeMap::new();
+    src.push_str("/// Reflected struct layouts: static declarations nothing has checked in the game.\npub mod reflection {\n");
+    let mut by_class: BTreeMap<String, Vec<&EmittedReflection>> = BTreeMap::new();
     for f in reflection_fields {
-        by_class.entry(f.class_name.clone()).or_default().push(f);
+        by_class
+            .entry(f.field.class_name.clone())
+            .or_default()
+            .push(f);
     }
     let mut used_mods = HashSet::new();
     for (class_name, mut class_fields) in by_class {
         class_fields.sort_by(|a, b| {
-            a.offset
-                .cmp(&b.offset)
-                .then(a.field_name.cmp(&b.field_name))
+            a.field
+                .offset
+                .cmp(&b.field.offset)
+                .then(a.field.field_name.cmp(&b.field.field_name))
         });
         let base_mod = sanitize_mod_ident(&class_name);
         let mut mod_name = base_mod.clone();
@@ -1616,18 +1782,25 @@ fn render_sdk_rs(
             doc_safe(&class_name)
         );
         let _ = writeln!(src, "    pub mod {mod_name} {{");
+        src.push_str("        use super::super::Unverified;\n\n");
         let mut used_fields = HashSet::new();
-        for f in class_fields {
+        for ef in class_fields {
+            let f = &ef.field;
             let ident =
                 unique_const_ident(&mut used_fields, &f.field_name, f.offset, Some("_SIZE"));
             let _ = writeln!(
                 src,
-                "        /// `{}` (`{}`, {}B)",
+                "        /// `{}` (`{}`, {}B). Declared, not observed; reconciliation: {}.",
                 doc_safe(&f.field_name),
                 doc_safe(&f.type_tag),
-                f.size
+                f.size,
+                reconciliation_word(ef.status)
             );
-            let _ = writeln!(src, "        pub const {ident}: u32 = {:#X};", f.offset);
+            let _ = writeln!(
+                src,
+                "        pub const {ident}: Unverified<u32> = Unverified::new({:#X});",
+                f.offset
+            );
             let _ = writeln!(src, "        pub const {ident}_SIZE: u32 = {};", f.size);
         }
         src.push_str("    }\n");

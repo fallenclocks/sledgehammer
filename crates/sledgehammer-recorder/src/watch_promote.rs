@@ -1,28 +1,29 @@
-//! Watchpoint-to-`FieldInsn` auto-promotion and observation batch persistence.
+//! Watchpoint-to-`FieldInsn` promotion.
 //!
-//! Turns a verified hardware-watchpoint instruction hit (`insn_rva`) on a PE32+
-//! image into a [`WatchpointObservation`] carrying a validated, displacement-width-resilient
-//! [`Signature::FieldInsn`] locator. Shared schema contract with
-//! `sledgehammer-discover::auto_bind`.
-
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+//! Turns an access the game recorded at a hardware watchpoint into a
+//! [`WatchpointObservation`] carrying a displacement-width-resilient
+//! [`Signature::FieldInsn`] locator. The observation types live in
+//! `sledgehammer_discover::watch_observation` and are re-exported here, so the recorder
+//! and `auto-bind` share one definition.
+//!
+//! A recorded hit proves the locator: this instruction touched the watched bytes
+//! through `[object + offset]`. It proves nothing about the label, so every promotion
+//! writes the label at [`Evidence::AiProposed`]. Use [`promote_recorded_hit`]: it
+//! promotes only what the game reported, and checks that the EXE on disk says the same.
 
 use serde::{Deserialize, Serialize};
+use sledgehammer_discover::naming::Evidence;
+use sledgehammer_discover::watch_observation::{validate_access, validate_domain, validate_id};
+pub use sledgehammer_discover::watch_observation::{
+    WatchpointObservation, WatchpointObservationBatch, WATCHPOINT_OBSERVATION_SCHEMA,
+    WATCHPOINT_OBSERVATION_SCHEMA_V1,
+};
 use sledgehammer_scan::pattern::BytePattern;
 use sledgehammer_scan::sig::{scan_code_unique, MAX_FIELD_INSN_INDEX};
 use sledgehammer_scan::x64::{self, DecodedInsn};
 use sledgehammer_scan::{is_valid_sha256, PeImage, Rva, Signature, MAX_FIELD_OFFSET};
 
-/// Schema identifier for serialized watchpoint observation batches.
-pub const WATCHPOINT_OBSERVATION_SCHEMA: &str = "sledgehammer.watchpoint-observation/1";
-
-/// Maximum byte length accepted for a capability domain string.
-const MAX_DOMAIN_LEN: usize = 64;
-
-/// Maximum byte length accepted for an observation anchor identifier.
-const MAX_ID_LEN: usize = 128;
+use crate::protocol::{Access, AccessForm, WatchKind};
 
 /// Maximum instructions decoded linearly within a single `.pdata` entry.
 const MAX_FUNCTION_INSNS: usize = 16_384;
@@ -36,191 +37,165 @@ const MAX_PATTERN_BYTES: usize = 64;
 /// Minimum number of concrete (non-wildcard) bytes required in a generated pattern.
 const MIN_CONCRETE_BYTES: usize = 3;
 
-/// Batch of promoted watchpoint field observations bound to one exact executable build.
+/// One access the game reported at an armed watchpoint, kept by whoever relays the
+/// live link so that a promotion can only refer to something that was observed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatchpointObservationBatch {
-    /// Schema identifier ([`WATCHPOINT_OBSERVATION_SCHEMA`]).
-    pub schema: String,
-    /// Lowercase hex SHA-256 of the executable file this batch belongs to.
-    pub exe_sha256: String,
-    /// Promoted field-access observations deduplicated by `id`.
-    pub observations: Vec<WatchpointObservation>,
-}
-
-/// One hardware-watchpoint instruction hit promoted into a validated `FieldInsn` locator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatchpointObservation {
-    /// Target anchor identifier (e.g. `"player.health"`).
-    pub id: String,
-    /// Optional capability domain name (e.g. `"cap.player"`).
+pub struct RecordedHit {
+    /// The address the watchpoint was armed on (from the game's own watch state).
+    pub watched_addr: u64,
+    /// Bytes watched (1, 2, 4 or 8).
+    pub watched_len: u8,
+    /// What the watch was armed for.
+    pub kind: WatchKind,
+    /// Times this instruction touched the watched bytes.
+    pub count: u64,
+    /// The instruction as the game decoded it at the hit.
+    pub access: Access,
+    /// The game session the hit came from (process id and module base), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-    /// Containing `.pdata` primary function entry RVA.
-    pub fn_rva: u32,
-    /// RVA of the decoded memory-access instruction.
-    pub insn_rva: u32,
-    /// Decoded field byte offset (`>= 0`, `<= MAX_FIELD_OFFSET`).
-    pub offset: u32,
-    /// Accessed memory width in bytes (e.g. `1`, `2`, `4`, `8`).
-    pub width: u32,
-    /// Access kind (`"write"`, `"read"`, or `"access"`).
-    pub access: String,
-    /// Observed watchpoint hit count (`>= 1`).
-    pub hit_count: u32,
-    /// Validated `Signature::FieldInsn` resolving uniquely back to `offset`.
-    pub signature: Signature,
+    pub session: Option<String>,
 }
 
-impl WatchpointObservationBatch {
-    /// Creates an empty batch bound to `exe_sha256`.
-    ///
-    /// # Errors
-    /// Returns an error if `exe_sha256` is not a valid lowercase 64-hex SHA-256 digest.
-    pub fn new(exe_sha256: &str) -> Result<Self, String> {
-        if !is_valid_sha256(exe_sha256) {
-            return Err(format!(
-                "invalid exe_sha256 '{exe_sha256}': expected 64 lowercase hex digits"
-            ));
-        }
-        Ok(Self {
-            schema: WATCHPOINT_OBSERVATION_SCHEMA.to_owned(),
-            exe_sha256: exe_sha256.to_owned(),
-            observations: Vec::new(),
-        })
-    }
+/// x64 general-purpose register names by encoding (`0..=15`), as the game reports them.
+const GPR_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
 
-    /// Loads an existing [`WatchpointObservationBatch`] from `path`, or initializes a new
-    /// empty batch bound to `exe_sha256` if `path` does not exist yet.
-    ///
-    /// Fails closed on schema mismatch, build SHA-256 mismatch, unknown JSON fields, or
-    /// invalid observation entries.
-    ///
-    /// # Errors
-    /// Returns an error if `exe_sha256` is invalid, reading `path` fails, JSON parsing fails,
-    /// or the existing batch violates schema/build/observation invariants.
-    pub fn load_or_new(path: &Path, exe_sha256: &str) -> Result<Self, String> {
-        if !is_valid_sha256(exe_sha256) {
-            return Err(format!(
-                "invalid exe_sha256 '{exe_sha256}': expected 64 lowercase hex digits"
-            ));
-        }
-        match fs::read(path) {
-            Ok(bytes) => {
-                let batch: Self = serde_json::from_slice(&bytes).map_err(|e| {
-                    format!("{}: invalid watchpoint batch JSON: {e}", path.display())
-                })?;
-                batch.validate_for(exe_sha256)?;
-                Ok(batch)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::new(exe_sha256),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
-    }
-
-    /// Validates batch metadata and every contained observation against `exe_sha256`.
-    ///
-    /// # Errors
-    /// Returns an error if schema, build digest, or any observation invariant fails.
-    pub fn validate_for(&self, exe_sha256: &str) -> Result<(), String> {
-        if self.schema != WATCHPOINT_OBSERVATION_SCHEMA {
-            return Err(format!(
-                "unsupported watchpoint batch schema '{}', expected '{WATCHPOINT_OBSERVATION_SCHEMA}'",
-                self.schema
-            ));
-        }
-        if !is_valid_sha256(&self.exe_sha256) {
-            return Err(format!(
-                "watchpoint batch has invalid exe_sha256 '{}'",
-                self.exe_sha256
-            ));
-        }
-        if self.exe_sha256 != exe_sha256 {
-            return Err(format!(
-                "watchpoint batch belongs to build {} but target build is {exe_sha256}",
-                self.exe_sha256
-            ));
-        }
-        for obs in &self.observations {
-            validate_observation(obs)?;
-        }
-        Ok(())
-    }
-
-    /// Inserts or updates `obs` deduplicated by `obs.id`, keeping the highest `hit_count`
-    /// when updating an existing site (or accumulating when `insn_rva` changes).
-    pub fn upsert(&mut self, obs: WatchpointObservation) {
-        if let Some(existing) = self.observations.iter_mut().find(|o| o.id == obs.id) {
-            let hit_count = if existing.insn_rva == obs.insn_rva {
-                existing.hit_count.max(obs.hit_count)
-            } else {
-                existing
-                    .hit_count
-                    .saturating_add(obs.hit_count)
-                    .max(obs.hit_count)
-            };
-            let domain = obs.domain.or_else(|| existing.domain.take());
-            *existing = WatchpointObservation {
-                hit_count,
-                domain,
-                ..obs
-            };
-        } else {
-            self.observations.push(obs);
-        }
-        self.observations.sort_by(|a, b| a.id.cmp(&b.id));
-    }
-
-    /// Validates and atomically writes this batch as pretty JSON to `path`.
-    ///
-    /// # Errors
-    /// Returns an error if batch validation fails, parent directory creation fails, or
-    /// atomic write/rename fails.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        self.validate_for(&self.exe_sha256)?;
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let mut tmp_name = path
-            .file_name()
-            .map(std::ffi::OsString::from)
-            .ok_or_else(|| format!("{}: missing file name", path.display()))?;
-        tmp_name.push(".tmp");
-        let tmp = path.with_file_name(tmp_name);
-        let write_res = (|| -> Result<(), String> {
-            let file = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, self)
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            writer
-                .write_all(b"\n")
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            writer
-                .flush()
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let inner = writer
-                .into_inner()
-                .map_err(|e| format!("{}: {}", tmp.display(), e.error()))?;
-            inner
-                .sync_all()
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })?;
-        Ok(())
+/// The access word an observation records for a watch kind.
+#[must_use]
+pub const fn watch_kind_word(kind: WatchKind) -> &'static str {
+    match kind {
+        WatchKind::Write => "write",
+        WatchKind::Access => "access",
     }
 }
 
-/// Promotes a watchpoint instruction hit at `insn_rva` in `image` into a verified
-/// [`WatchpointObservation`] with a unique [`Signature::FieldInsn`] locator.
+/// Promotes an access the game recorded into a [`WatchpointObservation`].
+///
+/// Every check must hold, each with its own message: the access is a field of an
+/// object (`[base + offset]`, no index register, not RIP-relative); base value plus
+/// offset is exactly the watched address, so a wider access that merely overlaps the
+/// watch (another field) is refused; the instruction decoded from the EXE on disk has
+/// the same base register, displacement and width as what the game ran. On a protected
+/// build the file differs from memory, and the promotion is refused with a message that
+/// says so.
+///
+/// The observation's label is written at [`Evidence::AiProposed`]: the hit proves where
+/// the field is, not what it is.
+///
+/// # Errors
+/// Returns a message naming the first check that failed. Nothing is written.
+pub fn promote_recorded_hit(
+    image: &PeImage<'_>,
+    exe_sha256: &str,
+    id: &str,
+    domain: Option<&str>,
+    hit: &RecordedHit,
+) -> Result<WatchpointObservation, String> {
+    let a = &hit.access;
+    match a.form {
+        AccessForm::Field => {}
+        AccessForm::Array => {
+            return Err(format!(
+                "the recorded access at 0x{:X} indexes an array ([base + index*scale + offset]): \
+                 its displacement is not a field offset",
+                a.insn_rva
+            ))
+        }
+        AccessForm::Global => {
+            return Err(format!(
+                "the recorded access at 0x{:X} is a global of the EXE, not a field of an object",
+                a.insn_rva
+            ))
+        }
+        AccessForm::Other => {
+            return Err(format!(
+                "the recorded access at 0x{:X} is not of the form [object + offset]",
+                a.insn_rva
+            ))
+        }
+    }
+    if a.index.is_some() {
+        return Err(format!(
+            "the recorded access at 0x{:X} has an index register: its displacement is not a field offset",
+            a.insn_rva
+        ));
+    }
+    let (base_name, base_value) = a.base.as_ref().ok_or_else(|| {
+        format!(
+            "the recorded access at 0x{:X} has no base register",
+            a.insn_rva
+        )
+    })?;
+    if !matches!(hit.watched_len, 1 | 2 | 4 | 8) {
+        return Err(format!(
+            "watched length {} is not 1, 2, 4 or 8",
+            hit.watched_len
+        ));
+    }
+    let touched = base_value.wrapping_add_signed(a.offset);
+    if touched != hit.watched_addr {
+        return Err(format!(
+            "the instruction touched {touched:#x}, the watch is on {:#x}: \
+             it overlaps the watched bytes but is another field",
+            hit.watched_addr
+        ));
+    }
+    let hit_count = u32::try_from(hit.count).unwrap_or(u32::MAX).max(1);
+    let mut obs = promote_watchpoint_hit(
+        image,
+        exe_sha256,
+        id,
+        domain,
+        a.insn_rva,
+        watch_kind_word(hit.kind),
+        hit_count,
+    )?;
+    let disk_base = decoded_base_register(image, a.insn_rva)?;
+    if i64::from(obs.offset) != a.offset || !disk_base.eq_ignore_ascii_case(base_name) {
+        return Err(format!(
+            "the instruction in the EXE file at 0x{:X} ([{disk_base} + {:#x}]) does not match what the \
+             game ran ([{base_name} + {:#x}]); a protected build keeps different bytes on disk. \
+             Nothing was promoted",
+            a.insn_rva, obs.offset, a.offset
+        ));
+    }
+    if obs.width != u32::from(hit.watched_len) {
+        return Err(format!(
+            "the instruction accesses {} bytes and the watch covers {}: \
+             it is another field, or a wider value that contains the watched one",
+            obs.width, hit.watched_len
+        ));
+    }
+    obs.watched_len = Some(hit.watched_len);
+    obs.owner_class = a.class.clone();
+    obs.owner_vtable_rva = a.vtable_rva;
+    obs.session_ids = hit.session.iter().cloned().collect();
+    obs.validate()?;
+    Ok(obs)
+}
+
+/// The name of the base register of the memory operand at `insn_rva`, decoded from
+/// `image` within its `.pdata` function.
+fn decoded_base_register(image: &PeImage<'_>, insn_rva: u32) -> Result<&'static str, String> {
+    let rf = image
+        .runtime_function_for(insn_rva)
+        .ok_or_else(|| format!("insn_rva 0x{insn_rva:X} has no covering RUNTIME_FUNCTION entry"))?;
+    let (insns, idx) = decode_function_to_site(image, rf.begin, rf.end, insn_rva)?;
+    insns[idx]
+        .1
+        .memory
+        .and_then(|m| m.base_reg)
+        .and_then(|r| GPR_NAMES.get(usize::from(r)).copied())
+        .ok_or_else(|| format!("instruction at 0x{insn_rva:X} has no base register"))
+}
+
+/// Builds a [`WatchpointObservation`] for the instruction at `insn_rva` in `image`, with
+/// a unique [`Signature::FieldInsn`] locator. This decodes the file only: it does not
+/// know whether the game ever ran the instruction. Live promotion goes through
+/// [`promote_recorded_hit`], which checks that first. The label is written at
+/// [`Evidence::AiProposed`].
 ///
 /// Fails closed if `exe_sha256`, `id`, `domain`, `access`, or `hit_count` is invalid,
 /// `insn_rva` is not executable code inside a `.pdata` function, `insn_rva` does not land
@@ -281,6 +256,12 @@ pub fn promote_watchpoint_hit(
             "instruction at 0x{insn_rva:X} uses RIP-relative addressing, not a struct field offset"
         ));
     }
+    if mem.index_reg.is_some() {
+        return Err(format!(
+            "instruction at 0x{insn_rva:X} indexes an array ([base + index*scale + disp]); \
+             its displacement is not a field offset"
+        ));
+    }
     let base_reg = mem
         .base_reg
         .ok_or_else(|| format!("instruction at 0x{insn_rva:X} has no base register"))?;
@@ -319,83 +300,16 @@ pub fn promote_watchpoint_hit(
         access: access.to_owned(),
         hit_count,
         signature,
+        watched_len: None,
+        owner_class: None,
+        owner_vtable_rva: None,
+        sessions: 1,
+        session_ids: Vec::new(),
+        label_evidence: Evidence::AiProposed,
+        label_reason: None,
     };
-    validate_observation(&obs)?;
+    obs.validate()?;
     Ok(obs)
-}
-
-fn validate_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.len() > MAX_ID_LEN {
-        return Err(format!("id must be 1 to {MAX_ID_LEN} bytes"));
-    }
-    if id.trim() != id || id.chars().any(char::is_control) {
-        return Err(
-            "id must not have leading/trailing whitespace or control characters".to_owned(),
-        );
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-    {
-        return Err(format!("id '{id}' must match ASCII [A-Za-z0-9._-:]"));
-    }
-    Ok(())
-}
-
-fn validate_domain(domain: &str) -> Result<(), String> {
-    if domain.is_empty() || domain.len() > MAX_DOMAIN_LEN {
-        return Err(format!("domain must be 1 to {MAX_DOMAIN_LEN} bytes"));
-    }
-    if !domain
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(format!("domain '{domain}' must match ASCII [a-z0-9._-]"));
-    }
-    Ok(())
-}
-
-fn validate_access(access: &str) -> Result<(), String> {
-    if matches!(access, "write" | "read" | "access" | "read_write") {
-        Ok(())
-    } else {
-        Err(format!(
-            "access must be 'write', 'read', 'access', or 'read_write', not '{access}'"
-        ))
-    }
-}
-
-fn validate_observation(obs: &WatchpointObservation) -> Result<(), String> {
-    validate_id(&obs.id)?;
-    if let Some(d) = &obs.domain {
-        validate_domain(d)?;
-    }
-    validate_access(&obs.access)?;
-    if obs.hit_count == 0 {
-        return Err(format!("observation '{}' hit_count must be >= 1", obs.id));
-    }
-    if obs.offset > MAX_FIELD_OFFSET {
-        return Err(format!(
-            "observation '{}' offset 0x{:X} exceeds 0x{MAX_FIELD_OFFSET:X}",
-            obs.id, obs.offset
-        ));
-    }
-    if !matches!(obs.width, 1 | 2 | 4 | 8 | 10 | 16 | 32 | 64) {
-        return Err(format!(
-            "observation '{}' has invalid width {}",
-            obs.id, obs.width
-        ));
-    }
-    obs.signature
-        .validate()
-        .map_err(|e| format!("observation '{}' invalid signature: {e}", obs.id))?;
-    if !matches!(obs.signature, Signature::FieldInsn { .. }) {
-        return Err(format!(
-            "observation '{}' signature must be field_insn",
-            obs.id
-        ));
-    }
-    Ok(())
 }
 
 fn read_code_window_bounded<'a>(

@@ -6,15 +6,21 @@
 //! `decreased`), confirms with `live_write`, then `live_watch`es what is left and asks
 //! them to fire again. `live_hits` names the functions that wrote it, innermost first,
 //! and those observations cannot certify a proposed role.
+//!
+//! `live_promote_watchpoint` turns an access the server itself relayed from `live_hits`
+//! into a private observation. It takes no facts from its caller: the instruction, its
+//! form, the watched address and the hit count all come from the recorded hit. The
+//! observation proves the locator; its label stays `ai_proposed`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 use sledgehammer_recorder::memscan::ValueType;
-use sledgehammer_recorder::protocol::PIPE_NAME;
+use sledgehammer_recorder::protocol::{Access, WatchSpec, PIPE_NAME};
+use sledgehammer_recorder::watch_promote::RecordedHit;
 use sledgehammer_scan::rtti::undecorate_type_name;
 use sledgehammer_scan::Rva;
 
@@ -34,6 +40,11 @@ pub(crate) struct Live {
     pub(crate) seen: HashSet<u32>,
     /// `true` when an explicit live link was attached via `--live-pipe` or `set_live_link`.
     pub(crate) link_configured: bool,
+    /// Accesses the game reported since the current watch was armed, by instruction RVA
+    /// (one per watched slot the instruction touched). Promotion reads only these.
+    recorded: HashMap<u32, Vec<RecordedHit>>,
+    /// The game session the link reached (process id and module base), from `status`.
+    game_session: Option<String>,
 }
 
 impl Default for Live {
@@ -50,6 +61,8 @@ impl Live {
             watch_type: ValueType::I32,
             seen: HashSet::new(),
             link_configured: false,
+            recorded: HashMap::new(),
+            game_session: None,
         }
     }
 
@@ -292,6 +305,21 @@ impl Session {
             let st = (self.live.link)(&json!({ "cmd": "status" }))?;
             let sha = st.get("exe_sha256").and_then(Value::as_str).unwrap_or("");
             self.live.checked = Some(sha.eq_ignore_ascii_case(&self.exe_sha256));
+            let session = match (st.get("pid"), st.get("module_base")) {
+                (Some(pid), Some(base)) if !pid.is_null() && !base.is_null() => Some(format!(
+                    "{}:{}",
+                    pid.as_u64()
+                        .map_or_else(|| pid.to_string(), |p| p.to_string()),
+                    base.as_str()
+                        .map_or_else(|| base.to_string(), str::to_owned)
+                )),
+                _ => None,
+            };
+            if session != self.live.game_session {
+                // Another game process: hits recorded in the old one mean nothing here.
+                self.live.recorded.clear();
+                self.live.game_session = session;
+            }
         }
         if self.live.checked == Some(false) {
             self.live.checked = None;
@@ -359,7 +387,9 @@ impl Session {
 
     pub(crate) fn live_watch(&mut self, args: &Value) -> Result<Value, String> {
         if args.get("stop").and_then(Value::as_bool) == Some(true) {
-            return self.ask(&json!({ "cmd": "unwatch" }));
+            let r = self.ask(&json!({ "cmd": "unwatch" }))?;
+            self.live.recorded.clear();
+            return Ok(r);
         }
         let ty = type_arg(args)?.unwrap_or(self.live.watch_type);
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or("write");
@@ -379,12 +409,76 @@ impl Session {
             .collect();
         self.live.watch_type = ty;
         let mut r = self.ask(&json!({ "cmd": "watch", "specs": specs }))?;
+        // A new watch: hits recorded for the old one are no longer promotable.
+        self.live.recorded.clear();
         r["next"] = json!("ask the player to do the action again, then call live_hits");
         Ok(r)
     }
 
+    /// Keeps every hit that carries a decoded access, with the watched address and length
+    /// of its slot as the game's own watch state reports them.
+    fn record_hits(&mut self, r: &Value) {
+        let specs: Vec<Option<WatchSpec>> = r
+            .get("state")
+            .and_then(|s| s.get("specs"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let Some(hits) = r.get("hits").and_then(Value::as_array) else {
+            return;
+        };
+        for h in hits {
+            let (Some(slot), Some(access)) = (
+                h.get("slot")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| usize::try_from(s).ok()),
+                h.get("access")
+                    .and_then(|a| serde_json::from_value::<Access>(a.clone()).ok()),
+            ) else {
+                continue;
+            };
+            let Some(Some(spec)) = specs.get(slot) else {
+                continue;
+            };
+            let count = h.get("count").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let list = self.live.recorded.entry(access.insn_rva).or_default();
+            let fresh = RecordedHit {
+                watched_addr: spec.addr,
+                watched_len: spec.len,
+                kind: spec.kind,
+                count,
+                access,
+                session: self.live.game_session.clone(),
+            };
+            // One instruction reaches the same slot by several call paths: the game
+            // counts each path, so the slot's total is their sum. Counts only grow
+            // between two calls, so keep the larger of the stored and the new total.
+            let path_total: u64 = hits
+                .iter()
+                .filter(|o| {
+                    o.get("slot").and_then(Value::as_u64) == Some(slot as u64)
+                        && o.get("access")
+                            .and_then(|a| a.get("insn_rva"))
+                            .and_then(Value::as_u64)
+                            == Some(u64::from(fresh.access.insn_rva))
+                })
+                .filter_map(|o| o.get("count").and_then(Value::as_u64))
+                .sum();
+            match list
+                .iter_mut()
+                .find(|e| e.watched_addr == fresh.watched_addr && e.access == fresh.access)
+            {
+                Some(e) => e.count = e.count.max(path_total.max(count)),
+                None => list.push(RecordedHit {
+                    count: path_total.max(count),
+                    ..fresh
+                }),
+            }
+        }
+    }
+
     pub(crate) fn live_hits(&mut self) -> Result<Value, String> {
         let r = self.ask(&json!({ "cmd": "hits" }))?;
+        self.record_hits(&r);
         let ty = self.live.watch_type;
         let hits: Vec<Value> = r
             .get("hits")
@@ -446,6 +540,13 @@ impl Session {
     }
 
     pub(crate) fn live_promote_watchpoint(&mut self, args: &Value) -> Result<Value, String> {
+        for forbidden in ["access", "hit_count"] {
+            if args.get(forbidden).is_some_and(|v| !v.is_null()) {
+                return Err(format!(
+                    "{forbidden} is taken from the recorded hit and cannot be passed"
+                ));
+            }
+        }
         let id = args
             .get("id")
             .and_then(Value::as_str)
@@ -454,20 +555,6 @@ impl Session {
             .get("insn_rva")
             .and_then(rva_arg_value)
             .ok_or("insn_rva (hex RVA like 0x1A2B30) is required")?;
-        let access = match args.get("access") {
-            None | Some(Value::Null) => "write",
-            Some(Value::String(s)) => s.as_str(),
-            Some(v) => return Err(format!("access must be a string, not {v}")),
-        };
-        let hit_count = match args.get("hit_count") {
-            None | Some(Value::Null) => 1u32,
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v >= 1)
-                .ok_or("hit_count must be an integer >= 1")?,
-            Some(v) => return Err(format!("hit_count must be an integer >= 1, not {v}")),
-        };
         let domain = match args.get("domain") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
@@ -475,17 +562,34 @@ impl Session {
         };
         let out_path = resolve_local_observation_path(args.get("out_path"), &self.exe_sha256)?;
 
+        let candidates = self.live.recorded.get(&insn_rva).cloned().ok_or(
+            "no recorded hit at this instruction since the watch was armed: \
+             live_watch the value, have the player change it, call live_hits, then promote",
+        )?;
         let image = sledgehammer_scan::PeImage::from_file_bytes(&self.exe_bytes)
             .map_err(|e| e.to_string())?;
-        let obs = sledgehammer_recorder::watch_promote::promote_watchpoint_hit(
-            &image,
-            &self.exe_sha256,
-            id,
-            domain,
-            insn_rva,
-            access,
-            hit_count,
-        )?;
+        // The instruction may have touched more than one watched slot (two candidates
+        // of one scan): promote from the first recorded hit that passes every check.
+        let mut first_err = None;
+        let mut promoted = None;
+        for hit in &candidates {
+            match sledgehammer_recorder::watch_promote::promote_recorded_hit(
+                &image,
+                &self.exe_sha256,
+                id,
+                domain,
+                hit,
+            ) {
+                Ok(obs) => {
+                    promoted = Some(obs);
+                    break;
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        let obs = promoted.ok_or_else(|| first_err.unwrap_or_default())?;
         let mut batch =
             sledgehammer_recorder::watch_promote::WatchpointObservationBatch::load_or_new(
                 &out_path,
@@ -493,24 +597,32 @@ impl Session {
             )?;
         batch.upsert(obs.clone());
         batch.save(&out_path)?;
-        self.live.seen.insert(obs.fn_rva);
+        let stored = batch
+            .observations
+            .iter()
+            .find(|o| o.id == obs.id)
+            .cloned()
+            .unwrap_or(obs);
+        self.live.seen.insert(stored.fn_rva);
         Ok(json!({
-            "id": obs.id,
-            "domain": obs.domain,
+            "id": stored.id,
+            "domain": stored.domain,
             "exe_sha256": self.exe_sha256,
-            "fn_rva": hex(Rva(obs.fn_rva)),
-            "insn_rva": hex(Rva(obs.insn_rva)),
-            "offset": format!("{:#x}", obs.offset),
-            "offset_bytes": obs.offset,
-            "width": obs.width,
-            "access": obs.access,
-            "hit_count": obs.hit_count,
-            "signature": obs.signature,
-            "field_insn": {
-                "status": "verified",
-                "verified": true,
-                "resolved_offset": format!("{:#x}", obs.offset),
+            "fn_rva": hex(Rva(stored.fn_rva)),
+            "insn_rva": hex(Rva(stored.insn_rva)),
+            "offset": format!("{:#x}", stored.offset),
+            "offset_bytes": stored.offset,
+            "width": stored.width,
+            "access": stored.access,
+            "signature": stored.signature,
+            "locator": {
+                "status": "observed",
+                "hits": stored.hit_count,
+                "sessions": stored.sessions,
+                "owner_class": stored.owner_class.as_deref().map(undecorate_type_name),
             },
+            "label": { "evidence": stored.label_evidence.word() },
+            "note": "the watchpoint shows where this field is, not what it is: the label stays a proposal until other recorded evidence supports it, and auto-bind leaves it out until then",
             "out_path": out_path.display().to_string(),
             "observations": batch.observations.len(),
         }))
@@ -567,14 +679,12 @@ pub(crate) fn tools(include_promote: bool) -> Value {
     if include_promote {
         list.push(json!({
             "name": "live_promote_watchpoint",
-            "description": "Promote a live watchpoint access instruction RVA into a verified Signature::FieldInsn observation and persist it to a private WatchpointObservationBatch JSON file for offline auto-bind review.",
+            "description": "Record a field the game was seen touching: takes an instruction from live_hits (access.insn_rva) since the current watch was armed, checks that it addressed the watched bytes as [object + offset] and that the EXE file agrees with what the game ran, and saves a FieldInsn locator to a private observation file. The locator is observed; the id you give it is a proposal (ai_proposed), and auto-bind leaves it out until other recorded evidence supports it. The access kind and hit count come from the recorded hit and cannot be passed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Target field identifier, e.g. player.health" },
+                    "id": { "type": "string", "description": "Proposed field identifier, e.g. player.health" },
                     "insn_rva": { "type": "string", "description": "Instruction RVA from live_hits.access.insn_rva, hex like 0x1A2B30" },
-                    "access": { "type": "string", "enum": ["write", "read", "read_write", "access"] },
-                    "hit_count": { "type": "integer", "minimum": 1 },
                     "domain": { "type": "string", "description": "Optional capability domain like cap.player" },
                     "out_path": { "type": "string", "description": "Optional relative filename or sub-path confined strictly inside .sledgehammer-local/" }
                 },
@@ -585,18 +695,20 @@ pub(crate) fn tools(include_promote: bool) -> Value {
     Value::Array(list)
 }
 
-#[cfg(all(test, windows))]
-mod tests {
+#[cfg(test)]
+mod promote_tests {
+    use std::sync::{Arc, Mutex};
+
     use serde_json::{json, Value};
     use sledgehammer_recorder::watch_promote::{
         WatchpointObservationBatch, WATCHPOINT_OBSERVATION_SCHEMA,
     };
     use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
 
-    use crate::research::Research;
     use crate::Session;
 
-    fn fixture_exe_with_pdata() -> (Vec<u8>, u32, u32) {
+    /// One function, `mov eax, [rcx + 0x130]; ret`, covered by `.pdata`.
+    pub(super) fn fixture_exe_with_pdata() -> (Vec<u8>, u32, u32) {
         let text_rva = section_rva(0);
         let rdata_rva = section_rva(1);
         let pdata_rva = section_rva(2);
@@ -617,9 +729,10 @@ mod tests {
         (bytes, fn_rva, fn_rva)
     }
 
-    struct LocalCleanup {
-        files: Vec<std::path::PathBuf>,
-        dirs: Vec<std::path::PathBuf>,
+    /// Removes test files under `.sledgehammer-local/` on drop.
+    pub(super) struct LocalCleanup {
+        pub(super) files: Vec<std::path::PathBuf>,
+        pub(super) dirs: Vec<std::path::PathBuf>,
     }
 
     impl Drop for LocalCleanup {
@@ -634,8 +747,299 @@ mod tests {
         }
     }
 
+    pub(super) const OBJ: u64 = 0x2_0000_1000;
+
+    /// What the game does, as far as these tests need: it reports its build, keeps the
+    /// armed specs, and answers `hits` with what `hits_for` makes of them.
+    pub(super) struct FakeGame {
+        pub(super) specs: Arc<Mutex<Vec<Value>>>,
+        pub(super) hits: Arc<Mutex<Vec<Value>>>,
+    }
+
+    pub(super) fn fake_game(session: &mut Session) -> FakeGame {
+        let sha = session.exe_sha256().to_owned();
+        let specs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let hits = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let (sp, hi) = (Arc::clone(&specs), Arc::clone(&hits));
+        session.set_live_link(Box::new(move |req: &Value| {
+            Ok(match req["cmd"].as_str().unwrap_or("") {
+                "status" => json!({
+                    "ok": true, "exe_sha256": sha, "pid": 4242, "module_base": "0x140000000"
+                }),
+                "watch" => {
+                    *sp.lock().unwrap() = req["specs"].as_array().cloned().unwrap_or_default();
+                    hi.lock().unwrap().clear();
+                    json!({ "ok": true, "armed": 1 })
+                }
+                "unwatch" => {
+                    sp.lock().unwrap().clear();
+                    json!({ "ok": true, "armed": 0 })
+                }
+                "hits" => json!({
+                    "ok": true,
+                    "state": { "specs": *sp.lock().unwrap(), "totals": [], "dropped": 0,
+                               "threads": 1, "rearmed": 0, "over_budget": [] },
+                    "hits": *hi.lock().unwrap(),
+                }),
+                _ => json!({ "ok": true }),
+            })
+        }));
+        FakeGame { specs, hits }
+    }
+
+    /// A hit on slot 0 by `mov eax, [rcx + disp]` at `insn_rva`, `rcx = base`.
+    pub(super) fn field_hit(insn_rva: u32, base: u64, disp: i64, count: u64) -> Value {
+        json!({
+            "slot": 0, "count": count, "frames": [insn_rva + 6], "functions": [insn_rva],
+            "last_bits": 0, "old_bits": 0,
+            "access": {
+                "insn_rva": insn_rva, "text": "mov eax,[rcx+130h]", "form": "field",
+                "base": ["rcx", base], "scale": 1, "offset": disp,
+                "class": ".?AVPlayer@game@@", "vtable_rva": 0x2_0000
+            }
+        })
+    }
+
+    pub(super) fn call(session: &mut Session, name: &str, args: Value) -> Value {
+        session
+            .handle(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .unwrap()["result"]
+            .clone()
+    }
+
+    /// Arms an access watch on `OBJ + 0x130` and has the game report `hits`.
+    pub(super) fn watch_and_hit(session: &mut Session, game: &FakeGame, hits: Vec<Value>) {
+        let r = call(
+            session,
+            "live_watch",
+            json!({ "addrs": [format!("{:#x}", OBJ + 0x130)], "type": "i32", "kind": "access" }),
+        );
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(game.specs.lock().unwrap().len(), 1);
+        *game.hits.lock().unwrap() = hits;
+        let r = call(session, "live_hits", json!({}));
+        assert!(r["isError"].is_null(), "{r}");
+    }
+
+    fn out_file(tag: &str) -> (String, std::path::PathBuf) {
+        let rel = format!("mcp-promote-{tag}-{}.json", std::process::id());
+        let path = std::path::Path::new(super::LOCAL_OBS_DIR).join(&rel);
+        (rel, path)
+    }
+
     #[test]
-    fn live_promote_watchpoint_promotes_and_writes_batch_while_research_blocks_it() {
+    fn promotion_without_a_recorded_hit_is_an_error_and_writes_nothing() {
+        let (exe, _, insn_rva) = fixture_exe_with_pdata();
+        let (rel, path) = out_file("none");
+        let _cleanup = LocalCleanup {
+            files: vec![path.clone()],
+            dirs: vec![],
+        };
+        let mut session = Session::open(&exe, None).unwrap();
+        let _game = fake_game(&mut session);
+        let r = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"), "out_path": rel }),
+        );
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.to_string().contains("no recorded hit"), "{r}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn promotion_needs_a_recorded_field_hit_at_that_instruction() {
+        let (exe, fn_rva, insn_rva) = fixture_exe_with_pdata();
+        let (rel, path) = out_file("field");
+        let _cleanup = LocalCleanup {
+            files: vec![path.clone()],
+            dirs: vec![],
+        };
+        let mut session = Session::open(&exe, None).unwrap();
+        let game = fake_game(&mut session);
+        // Two call paths through the same instruction: 3 + 2 hits.
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![
+                field_hit(insn_rva, OBJ, 0x130, 3),
+                field_hit(insn_rva, OBJ, 0x130, 2),
+            ],
+        );
+
+        let other = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{:#x}", insn_rva + 6), "out_path": rel }),
+        );
+        assert_eq!(other["isError"], true, "{other}");
+        assert!(!path.exists());
+
+        let r = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"),
+                    "domain": "cap.player", "out_path": rel }),
+        );
+        assert!(r["isError"].is_null(), "{r}");
+        let sc = &r["structuredContent"];
+        assert_eq!(sc["fn_rva"], format!("{fn_rva:#x}"));
+        assert_eq!(sc["offset"], "0x130");
+        assert_eq!(sc["width"], 4);
+        assert_eq!(sc["access"], "access");
+        assert_eq!(sc["signature"]["kind"], "field_insn");
+        assert_eq!(sc["locator"]["status"], "observed");
+        assert_eq!(sc["locator"]["hits"], 5);
+        assert_eq!(sc["locator"]["sessions"], 1);
+        assert_eq!(sc["label"]["evidence"], "ai_proposed");
+        let text = sc.to_string();
+        assert!(!text.contains("verified"), "{text}");
+        assert!(sc.get("field_insn").is_none());
+
+        let batch = WatchpointObservationBatch::load_or_new(&path, session.exe_sha256()).unwrap();
+        assert_eq!(batch.schema, WATCHPOINT_OBSERVATION_SCHEMA);
+        let o = &batch.observations[0];
+        assert_eq!(o.hit_count, 5);
+        assert_eq!(o.watched_len, Some(4));
+        assert_eq!(o.owner_class.as_deref(), Some(".?AVPlayer@game@@"));
+        assert_eq!(o.session_ids, vec!["4242:0x140000000".to_owned()]);
+        assert!(o.label_evidence.is_suggestion());
+    }
+
+    #[test]
+    fn promotion_refuses_a_hit_on_another_field() {
+        let (exe, _, insn_rva) = fixture_exe_with_pdata();
+        let (rel, path) = out_file("other");
+        let _cleanup = LocalCleanup {
+            files: vec![path.clone()],
+            dirs: vec![],
+        };
+        let mut session = Session::open(&exe, None).unwrap();
+        let game = fake_game(&mut session);
+        // The instruction touched OBJ + 8 + 0x130, which overlaps nothing we armed.
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![field_hit(insn_rva, OBJ + 8, 0x130, 1)],
+        );
+        let r = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"), "out_path": rel }),
+        );
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.to_string().contains("another field"), "{r}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn caller_supplied_access_or_hit_count_is_an_error() {
+        let (exe, _, insn_rva) = fixture_exe_with_pdata();
+        let (rel, path) = out_file("args");
+        let _cleanup = LocalCleanup {
+            files: vec![path.clone()],
+            dirs: vec![],
+        };
+        let mut session = Session::open(&exe, None).unwrap();
+        let game = fake_game(&mut session);
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![field_hit(insn_rva, OBJ, 0x130, 1)],
+        );
+        for (k, v) in [("access", json!("write")), ("hit_count", json!(3))] {
+            let mut args = json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"),
+                                   "out_path": rel });
+            args[k] = v;
+            let r = call(&mut session, "live_promote_watchpoint", args);
+            assert_eq!(r["isError"], true, "{r}");
+            assert!(r.to_string().contains("cannot be passed"), "{r}");
+        }
+        assert!(!path.exists());
+
+        let tools = session
+            .handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .unwrap();
+        let promote = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "live_promote_watchpoint")
+            .unwrap()
+            .clone();
+        let props = &promote["inputSchema"]["properties"];
+        assert!(props.get("access").is_none() && props.get("hit_count").is_none());
+        assert!(!promote["description"]
+            .as_str()
+            .unwrap()
+            .contains("verified"));
+    }
+
+    #[test]
+    fn arming_a_new_watch_forgets_earlier_hits() {
+        let (exe, _, insn_rva) = fixture_exe_with_pdata();
+        let (rel, path) = out_file("rearm");
+        let _cleanup = LocalCleanup {
+            files: vec![path.clone()],
+            dirs: vec![],
+        };
+        let mut session = Session::open(&exe, None).unwrap();
+        let game = fake_game(&mut session);
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![field_hit(insn_rva, OBJ, 0x130, 1)],
+        );
+        let r = call(
+            &mut session,
+            "live_watch",
+            json!({ "addrs": ["0x30000000"], "type": "i32", "kind": "write" }),
+        );
+        assert!(r["isError"].is_null(), "{r}");
+        let r = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"), "out_path": rel }),
+        );
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.to_string().contains("no recorded hit"), "{r}");
+
+        // Stopping the watch forgets them as well.
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![field_hit(insn_rva, OBJ, 0x130, 1)],
+        );
+        let r = call(&mut session, "live_watch", json!({ "stop": true }));
+        assert!(r["isError"].is_null(), "{r}");
+        let r = call(
+            &mut session,
+            "live_promote_watchpoint",
+            json!({ "id": "player.health", "insn_rva": format!("{insn_rva:#x}"), "out_path": rel }),
+        );
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use serde_json::{json, Value};
+    use sledgehammer_recorder::watch_promote::{
+        WatchpointObservationBatch, WATCHPOINT_OBSERVATION_SCHEMA,
+    };
+
+    use super::promote_tests::{
+        fake_game, field_hit, fixture_exe_with_pdata, watch_and_hit, LocalCleanup, OBJ,
+    };
+    use crate::research::Research;
+    use crate::Session;
+
+    #[test]
+    fn live_promote_watchpoint_stays_inside_the_local_folder_and_research_blocks_it() {
         let (exe, fn_rva, insn_rva) = fixture_exe_with_pdata();
         let tmp = tempfile::tempdir().unwrap();
         let pid = std::process::id();
@@ -672,23 +1076,20 @@ mod tests {
         assert_eq!(call_offline["result"]["isError"], true);
 
         // Attaching a live link exposes live_promote_watchpoint in tools/list.
-        let sha = session.exe_sha256().to_owned();
-        let sha_for_rec = sha.clone();
-        session.set_live_link(Box::new(move |_| {
-            Ok(json!({ "ok": true, "exe_sha256": sha }))
-        }));
+        let sha_for_rec = session.exe_sha256().to_owned();
+        let game = fake_game(&mut session);
         let list_live = session
             .handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
             .unwrap();
-        let promote_tool = list_live["result"]["tools"]
+        assert!(list_live["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|t| t["name"] == "live_promote_watchpoint")
-            .unwrap();
-        assert_eq!(
-            promote_tool["inputSchema"]["properties"]["access"]["enum"],
-            json!(["write", "read", "read_write", "access"])
+            .any(|t| t["name"] == "live_promote_watchpoint"));
+        watch_and_hit(
+            &mut session,
+            &game,
+            vec![field_hit(insn_rva, OBJ, 0x130, 3)],
         );
 
         let reply = session
@@ -701,8 +1102,6 @@ mod tests {
                     "arguments": {
                         "id": "player.health",
                         "insn_rva": format!("{insn_rva:#x}"),
-                        "access": "write",
-                        "hit_count": 3,
                         "domain": "cap.player",
                         "out_path": rel_out,
                     }
@@ -715,7 +1114,8 @@ mod tests {
         assert_eq!(sc["offset"], "0x130");
         assert_eq!(sc["offset_bytes"], 0x130);
         assert_eq!(sc["width"], 4);
-        assert_eq!(sc["field_insn"]["status"], "verified");
+        assert_eq!(sc["locator"]["status"], "observed");
+        assert_eq!(sc["label"]["evidence"], "ai_proposed");
         assert_eq!(sc["signature"]["kind"], "field_insn");
 
         let expected_out = std::path::Path::new(super::LOCAL_OBS_DIR).join(&rel_out);
@@ -737,8 +1137,6 @@ mod tests {
                     "arguments": {
                         "id": "player.health",
                         "insn_rva": format!("{insn_rva:#x}"),
-                        "access": "read_write",
-                        "hit_count": 4,
                         "out_path": rel_out_prefixed,
                     }
                 }
