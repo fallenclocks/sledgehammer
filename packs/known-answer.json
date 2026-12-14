@@ -1,0 +1,35 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "known-answer",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "recognise": [
+    { "signal": "rtti_contains", "needle": "@ka@@", "min_classes": 3, "weight": 3 }
+  ],
+  "min_recognition": 3,
+  "sources": [],
+  "hashes": [
+    { "id": "joaat", "family": "joaat", "bits": 32, "lowercase": true, "origin": "own" }
+  ],
+  "recipes": [
+    {
+      "id": "ka.natives",
+      "role": "script_natives",
+      "domain": "script",
+      "origin": ["own"],
+      "grade": "registry_hash",
+      "hash": "joaat",
+      "contract": "fn(ptr)",
+      "body": {
+        "kind": "label",
+        "select": { "hashed": true, "key_bits": 32, "min_entries": 9, "max_entries": 32, "call_sites": true }
+      },
+      "note": "The mini game registers nine natives through one registrar. CI compares the labelled registry with the game's own answer key."
+    }
+  ],
+  "hazards": [],
+  "titles": [
+    { "id": "mini-rpg", "exe": "", "role": "rehearsal", "note": "tests/known-answer, compiled into the test binary on Windows." }
+  ],
+  "oracles": []
+}

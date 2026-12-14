@@ -1,0 +1,63 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "redengine4",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "recognise": [
+    { "signal": "install_file", "suffix": "bin/x64/cyberpunk2077_addresses.json", "weight": 3 },
+    { "signal": "install_extension", "ext": "archive", "min_files": 5, "weight": 2 }
+  ],
+  "min_recognition": 3,
+  "sources": [
+    {
+      "id": "red4ext-issue-169",
+      "title": "Maintainer's statement about the address file that ships with the game",
+      "url": "https://github.com/wopss/RED4ext/issues/169",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "The developer ships the file with the game and the loader reads it at startup: about 1.03 million addresses."
+    },
+    {
+      "id": "shipped-address-file",
+      "title": "The address file inside the game's own installation",
+      "url": "",
+      "lane": "data_list",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "A game file. Never committed, uploaded or attached. Read on the owner's machine to score, and for nothing else."
+    },
+    {
+      "id": "cp2077-address-map",
+      "title": "Community map of addresses between two game builds, in trust tiers",
+      "url": "https://github.com/spuddeh/cp2077-address-map",
+      "lane": "permissive_code",
+      "license": "MIT",
+      "reviewed": "2026-12-14",
+      "note": "Prints a calibration for its tiers on every build. The idea is adopted for match-builds."
+    }
+  ],
+  "hashes": [],
+  "recipes": [],
+  "hazards": [
+    {
+      "id": "other-mod-loaders",
+      "titles": ["cyberpunk2077"],
+      "effect": "warn",
+      "reason": "Other mod loaders are usually installed. The proxy chain must load beside them, and the self-test profile lists their files.",
+      "origin": "own"
+    }
+  ],
+  "titles": [
+    { "id": "cyberpunk2077", "exe": "Cyberpunk2077.exe", "steam_app": 1091500, "role": "rehearsal", "note": "The rehearsal game with an answer key." }
+  ],
+  "oracles": [
+    {
+      "id": "shipped-addresses",
+      "title": "cyberpunk2077",
+      "scores": ["cross_build_matches", "function_starts", "names"],
+      "origin": "shipped-address-file",
+      "note": "Join the files of two builds on the hash field to get true old-to-new pairs. Print counts only."
+    }
+  ]
+}

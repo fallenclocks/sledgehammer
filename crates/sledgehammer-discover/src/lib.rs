@@ -46,6 +46,8 @@
 //!   to JSON for review.
 //! * [`structure_v2`] defines the typed `sledgehammer.structure/2` hypothesis schema
 //!   and indexed batch provider.
+//! * [`engine_pack`] loads and checks engine packs (`sledgehammer.engine-pack/1`),
+//!   runs their bounded recipes and identifies which pack applies to a game.
 //! * [`struct_diff`] compares two builds cleanly without mutating either single-build
 //!   project, classifying correspondences across the five strict epistemic buckets.
 //!
@@ -74,6 +76,7 @@ pub mod decode;
 pub mod dehash;
 pub mod differential;
 pub mod discover;
+pub mod engine_pack;
 pub mod evidence;
 pub mod experiment;
 pub mod explorer;
