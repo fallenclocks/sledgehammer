@@ -6,6 +6,7 @@
 
 mod guide_stream;
 mod pack_cli;
+mod trials_cli;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -122,6 +123,11 @@ Private offline projects (share only the report's counts.json):
         [--out-html <player.html>] [--out-plan <diff_plan.json>] [--json]
                                         align spoken narration with trace windows, rank
                                         lift, generate differential plan and HTML player
+  trials <calibrate|discover|confirm> --plan <plan.json> (--trace <t> --transcript <s>)...
+        [--shortlist <shortlist.json>] [--out <file.json>]
+                                        narration trials timed by markers: a plan fixed
+                                        in advance, a frozen short list, a verdict on
+                                        fresh sessions (`trials help`)
   differential --recordings <folder> --plan <json> [--limit N]
   freeze --recordings <folder> --plan <proposal.json>
   compare [--project <project>] --recordings <folder> --plan <json>
@@ -455,6 +461,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "narration-align" {
         return run_narration_align(rest);
+    }
+    if command == "trials" {
+        return trials_cli::run_trials(rest);
     }
     if command == "pack" {
         return pack_cli::run_pack(rest);
