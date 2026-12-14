@@ -17,6 +17,10 @@
 //! "STRS"  optional       UTF-8 pool
 //! ```
 //!
+//! The writer (`encode`) lives in the developer crate `sledgehammer-discover`, with the
+//! `shrt-pack` and `shrt-dump` commands; [`layout`] is the byte layout it shares with this
+//! reader.
+//!
 //! A reader rejects a different major version and any unknown section marked critical. It
 //! accepts a higher minor version and skips unknown sections that are not critical, so new
 //! optional data can be added without breaking installed readers.
@@ -35,36 +39,114 @@ pub const SHRT_MAJOR: u16 = 1;
 /// Minor format version this writer produces.
 pub const SHRT_MINOR: u16 = 0;
 
-const HEADER_LEN: usize = 88;
-const DIR_ENTRY_LEN: usize = 24;
-const MAX_SECTIONS: usize = 64;
-const SECTION_CRITICAL: u32 = 1;
-/// Sections and the header end on multiples of eight bytes; this is that mask.
-const ALIGN_MASK: usize = 7;
+/// The byte layout, for writers of the format (the writer lives in a developer crate).
+///
+/// Readers never need these: [`ShrtTable::parse`] is the only way in.
+pub mod layout {
+    use crate::anchor::{HookPreference, TargetKind};
 
-const TAG_RVA: [u8; 4] = *b"RVA ";
-const TAG_META: [u8; 4] = *b"META";
-const TAG_PROL: [u8; 4] = *b"PROL";
-const TAG_MASK: [u8; 4] = *b"MASK";
-const TAG_DOMN: [u8; 4] = *b"DOMN";
-const TAG_NAME: [u8; 4] = *b"NAME";
-const TAG_STRS: [u8; 4] = *b"STRS";
+    /// Bytes in the fixed header.
+    pub const HEADER_LEN: usize = 88;
+    /// Bytes per section directory entry.
+    pub const DIR_ENTRY_LEN: usize = 24;
+    /// Most sections a reader accepts.
+    pub const MAX_SECTIONS: usize = 64;
+    /// Directory flag: a reader that does not know the section must refuse the file.
+    pub const SECTION_CRITICAL: u32 = 1;
+    /// Sections and the header end on multiples of eight bytes; this is that mask.
+    pub const ALIGN_MASK: usize = 7;
 
-const META_KIND_MASK: u32 = 0b11;
-const META_QUARANTINED: u32 = 1 << 2;
-const META_ICF: u32 = 1 << 3;
-const META_HOOK_SHIFT: u32 = 4;
-const META_HOOK_MASK: u32 = 0b111;
-const META_PRESENT: u32 = 1 << 7;
-const META_PROLOGUE_SHIFT: u32 = 8;
-const META_DOMAIN_SHIFT: u32 = 16;
-const NO_DOMAIN: u16 = u16::MAX;
-const NO_MASK: u16 = u16::MAX;
-const MAX_PROLOGUE_LEN: usize = 32;
-const NAME_ENTRY_LEN: usize = 24;
+    /// Values (RVA or field offset), one `u32` per id slot.
+    pub const TAG_RVA: [u8; 4] = *b"RVA ";
+    /// Entry bits, one `u32` per id slot.
+    pub const TAG_META: [u8; 4] = *b"META";
+    /// Hashed entry invariants, eight bytes per id slot.
+    pub const TAG_PROL: [u8; 4] = *b"PROL";
+    /// Wildcard masks referenced from `PROL`.
+    pub const TAG_MASK: [u8; 4] = *b"MASK";
+    /// Domain names.
+    pub const TAG_DOMN: [u8; 4] = *b"DOMN";
+    /// Name index, sorted by hash.
+    pub const TAG_NAME: [u8; 4] = *b"NAME";
+    /// UTF-8 string pool.
+    pub const TAG_STRS: [u8; 4] = *b"STRS";
 
-const FNV64_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3;
+    /// `META` bits 0-1: the target kind.
+    pub const META_KIND_MASK: u32 = 0b11;
+    /// `META` bit 2: quarantined.
+    pub const META_QUARANTINED: u32 = 1 << 2;
+    /// `META` bit 3: shared body (`/OPT:ICF`).
+    pub const META_ICF: u32 = 1 << 3;
+    /// `META` bits 4-6: the hook preference.
+    pub const META_HOOK_SHIFT: u32 = 4;
+    /// Mask of the hook preference after shifting.
+    pub const META_HOOK_MASK: u32 = 0b111;
+    /// `META` bit 7: the slot holds an entry.
+    pub const META_PRESENT: u32 = 1 << 7;
+    /// `META` bits 8-15: invariant length, 0 for none.
+    pub const META_PROLOGUE_SHIFT: u32 = 8;
+    /// `META` bits 16-31: domain index.
+    pub const META_DOMAIN_SHIFT: u32 = 16;
+    /// Domain index meaning "no domain".
+    pub const NO_DOMAIN: u16 = u16::MAX;
+    /// Mask index meaning "every byte is concrete".
+    pub const NO_MASK: u16 = u16::MAX;
+    /// Longest entry invariant.
+    pub const MAX_PROLOGUE_LEN: usize = 32;
+    /// Bytes per `NAME` entry.
+    pub const NAME_ENTRY_LEN: usize = 24;
+
+    const FNV64_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+    /// FNV-1a-64 of `bytes`, with the bytes in `skip` read as zero (the checksum field).
+    #[must_use]
+    pub fn fnv64(bytes: &[u8], skip: std::ops::Range<usize>) -> u64 {
+        let mut hash = FNV64_BASIS;
+        for (i, byte) in bytes.iter().enumerate() {
+            let byte = if skip.contains(&i) { 0 } else { *byte };
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV64_PRIME);
+        }
+        hash
+    }
+
+    /// Hash used by the `NAME` index.
+    #[must_use]
+    pub fn fnv64_str(text: &str) -> u64 {
+        fnv64(text.as_bytes(), 0..0)
+    }
+
+    /// `META` kind bits of `kind`.
+    #[must_use]
+    pub const fn kind_bits(kind: TargetKind) -> u32 {
+        match kind {
+            TargetKind::Function => 0,
+            TargetKind::Data => 1,
+            TargetKind::Vtable => 2,
+            TargetKind::FieldOffset => 3,
+        }
+    }
+
+    /// `META` hook bits of `hook`, before shifting.
+    #[must_use]
+    pub const fn hook_bits(hook: Option<HookPreference>) -> u32 {
+        match hook {
+            None => 0,
+            Some(HookPreference::InlinePrologue) => 1,
+            Some(HookPreference::IntraFuncCallSite) => 2,
+            Some(HookPreference::RdataVtableSlot) => 3,
+            Some(HookPreference::InstanceShadowVtable) => 4,
+        }
+    }
+}
+
+use layout::{
+    fnv64, fnv64_str, ALIGN_MASK, DIR_ENTRY_LEN, HEADER_LEN, MAX_PROLOGUE_LEN, MAX_SECTIONS,
+    META_DOMAIN_SHIFT, META_HOOK_MASK, META_HOOK_SHIFT, META_ICF, META_KIND_MASK, META_PRESENT,
+    META_PROLOGUE_SHIFT, META_QUARANTINED, NAME_ENTRY_LEN, NO_DOMAIN, NO_MASK, SECTION_CRITICAL,
+    TAG_DOMN, TAG_MASK, TAG_META, TAG_NAME, TAG_PROL, TAG_RVA, TAG_STRS,
+};
+
 const FNV32_BASIS: u32 = 0x811c_9dc5;
 const FNV32_PRIME: u32 = 0x0100_0193;
 
@@ -108,19 +190,6 @@ impl fmt::Display for ShrtError {
 }
 
 impl std::error::Error for ShrtError {}
-
-fn fnv64(bytes: &[u8], skip: std::ops::Range<usize>) -> u64 {
-    let mut hash = FNV64_BASIS;
-    for (i, byte) in bytes.iter().enumerate() {
-        let byte = if skip.contains(&i) { 0 } else { *byte };
-        hash = (hash ^ u64::from(byte)).wrapping_mul(FNV64_PRIME);
-    }
-    hash
-}
-
-fn fnv64_str(text: &str) -> u64 {
-    fnv64(text.as_bytes(), 0..0)
-}
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -185,6 +254,24 @@ impl PrologueCheck {
         })
     }
 
+    /// Which of the [`Self::len`] bytes are concrete: bit `i` for byte `i`.
+    #[must_use]
+    pub const fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    /// FNV-1a-32 of the concrete bytes.
+    #[must_use]
+    pub const fn hash(&self) -> u32 {
+        self.hash
+    }
+
+    /// Low 16 bits of FNV-1a-32 of the concrete bytes after the first five.
+    #[must_use]
+    pub const fn tail_hash(&self) -> u16 {
+        self.tail_hash
+    }
+
     /// How many bytes to read at the entry.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -237,54 +324,12 @@ pub struct ShrtEntry {
     pub prologue: Option<PrologueCheck>,
 }
 
-/// One record handed to [`encode`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShrtRecord {
-    /// Numeric id; ids of one table should be dense.
-    pub id: u64,
-    /// Optional name for lookups by string.
-    pub name: Option<String>,
-    /// What the value locates.
-    pub kind: TargetKind,
-    /// RVA or field offset (ignored when quarantined).
-    pub value: u32,
-    /// No usable value in this build.
-    pub quarantined: bool,
-    /// Shares its code with other functions.
-    pub icf_shared: bool,
-    /// Preferred hook mechanism.
-    pub hook: Option<HookPreference>,
-    /// Capability domain.
-    pub domain: Option<String>,
-    /// Entry invariant; only its hash is written.
-    pub prologue: Option<BytePattern>,
-}
-
-const fn kind_bits(kind: TargetKind) -> u32 {
-    match kind {
-        TargetKind::Function => 0,
-        TargetKind::Data => 1,
-        TargetKind::Vtable => 2,
-        TargetKind::FieldOffset => 3,
-    }
-}
-
 const fn kind_from_bits(bits: u32) -> TargetKind {
     match bits & META_KIND_MASK {
         0 => TargetKind::Function,
         1 => TargetKind::Data,
         2 => TargetKind::Vtable,
         _ => TargetKind::FieldOffset,
-    }
-}
-
-const fn hook_bits(hook: Option<HookPreference>) -> u32 {
-    match hook {
-        None => 0,
-        Some(HookPreference::InlinePrologue) => 1,
-        Some(HookPreference::IntraFuncCallSite) => 2,
-        Some(HookPreference::RdataVtableSlot) => 3,
-        Some(HookPreference::InstanceShadowVtable) => 4,
     }
 }
 
@@ -297,184 +342,6 @@ const fn hook_from_bits(bits: u32) -> Result<Option<HookPreference>, ()> {
         4 => Ok(Some(HookPreference::InstanceShadowVtable)),
         _ => Err(()),
     }
-}
-
-/// Serialises `records` into a `.shrt` buffer.
-///
-/// # Errors
-/// Returns a description when ids repeat, the id range is not dense enough to index
-/// directly, or a name, domain or prologue cannot be represented.
-pub fn encode(
-    build_sha256: &[u8; 32],
-    table_version: u32,
-    records: &[ShrtRecord],
-) -> Result<Vec<u8>, String> {
-    let id_base = records.iter().map(|r| r.id).min().unwrap_or(0);
-    let id_max = records.iter().map(|r| r.id).max().unwrap_or(0);
-    let id_count = if records.is_empty() {
-        0
-    } else {
-        usize::try_from(id_max - id_base)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or("id range too large")?
-    };
-    if id_count > records.len().saturating_mul(4).saturating_add(1024) {
-        return Err("ids are too sparse for a direct index".to_owned());
-    }
-    if u32::try_from(id_count).is_err() {
-        return Err("too many ids".to_owned());
-    }
-
-    let mut rva = vec![0u8; id_count * 4];
-    let mut meta = vec![0u8; id_count * 4];
-    let mut prol = vec![0u8; id_count * 8];
-    let mut any_prologue = false;
-    let mut masks: Vec<u32> = Vec::new();
-    let mut domains: Vec<&str> = Vec::new();
-    let mut strs: Vec<u8> = Vec::new();
-    let mut names: Vec<(u64, u32, u32, u32)> = Vec::new();
-
-    for record in records {
-        let slot = usize::try_from(record.id - id_base).map_err(|_| "id out of range")?;
-        if u32_at(&meta, slot * 4).unwrap_or(0) & META_PRESENT != 0 {
-            return Err(format!("id {} appears twice", record.id));
-        }
-        let mut bits = kind_bits(record.kind) | META_PRESENT;
-        bits |= hook_bits(record.hook) << META_HOOK_SHIFT;
-        if record.icf_shared {
-            bits |= META_ICF;
-        }
-        let value = if record.quarantined {
-            bits |= META_QUARANTINED;
-            0
-        } else {
-            record.value
-        };
-        let domain_idx = match record.domain.as_deref() {
-            None => NO_DOMAIN,
-            Some(domain) => {
-                let idx = domains
-                    .iter()
-                    .position(|d| *d == domain)
-                    .unwrap_or_else(|| {
-                        domains.push(domain);
-                        domains.len() - 1
-                    });
-                u16::try_from(idx)
-                    .ok()
-                    .filter(|i| *i != NO_DOMAIN)
-                    .ok_or("too many domains")?
-            }
-        };
-        bits |= u32::from(domain_idx) << META_DOMAIN_SHIFT;
-
-        if let Some(pattern) = record.prologue.as_ref().filter(|_| !record.quarantined) {
-            let check = PrologueCheck::from_pattern(pattern)
-                .ok_or_else(|| format!("id {}: prologue must be 4 to 32 bytes", record.id))?;
-            let full = if check.len() == 32 {
-                u32::MAX
-            } else {
-                (1u32 << check.len()) - 1
-            };
-            let mask_idx = if check.mask == full {
-                NO_MASK
-            } else {
-                let idx = masks
-                    .iter()
-                    .position(|m| *m == check.mask)
-                    .unwrap_or_else(|| {
-                        masks.push(check.mask);
-                        masks.len() - 1
-                    });
-                u16::try_from(idx)
-                    .ok()
-                    .filter(|i| *i != NO_MASK)
-                    .ok_or("too many prologue masks")?
-            };
-            bits |= u32::from(check.len) << META_PROLOGUE_SHIFT;
-            prol[slot * 8..slot * 8 + 4].copy_from_slice(&check.hash.to_le_bytes());
-            prol[slot * 8 + 4..slot * 8 + 6].copy_from_slice(&check.tail_hash.to_le_bytes());
-            prol[slot * 8 + 6..slot * 8 + 8].copy_from_slice(&mask_idx.to_le_bytes());
-            any_prologue = true;
-        }
-
-        rva[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
-        meta[slot * 4..slot * 4 + 4].copy_from_slice(&bits.to_le_bytes());
-
-        if let Some(name) = &record.name {
-            let off = u32::try_from(strs.len()).map_err(|_| "string pool too large")?;
-            let len = u32::try_from(name.len()).map_err(|_| "name too long")?;
-            strs.extend_from_slice(name.as_bytes());
-            names.push((fnv64_str(name), slot as u32, off, len));
-        }
-    }
-    names.sort_unstable();
-
-    let mut domn = Vec::with_capacity(domains.len() * 8);
-    for domain in &domains {
-        let off = u32::try_from(strs.len()).map_err(|_| "string pool too large")?;
-        let len = u32::try_from(domain.len()).map_err(|_| "domain too long")?;
-        strs.extend_from_slice(domain.as_bytes());
-        domn.extend_from_slice(&off.to_le_bytes());
-        domn.extend_from_slice(&len.to_le_bytes());
-    }
-    let mut name_bytes = Vec::with_capacity(names.len() * NAME_ENTRY_LEN);
-    for (hash, slot, off, len) in &names {
-        name_bytes.extend_from_slice(&hash.to_le_bytes());
-        name_bytes.extend_from_slice(&slot.to_le_bytes());
-        name_bytes.extend_from_slice(&off.to_le_bytes());
-        name_bytes.extend_from_slice(&len.to_le_bytes());
-        name_bytes.extend_from_slice(&0u32.to_le_bytes());
-    }
-    let mask_bytes: Vec<u8> = masks.iter().flat_map(|m| m.to_le_bytes()).collect();
-
-    let mut sections: Vec<([u8; 4], u32, Vec<u8>)> = vec![
-        (TAG_RVA, SECTION_CRITICAL, rva),
-        (TAG_META, SECTION_CRITICAL, meta),
-    ];
-    if any_prologue {
-        sections.push((TAG_PROL, 0, prol));
-        sections.push((TAG_MASK, 0, mask_bytes));
-    }
-    if !domn.is_empty() {
-        sections.push((TAG_DOMN, SECTION_CRITICAL, domn));
-    }
-    if !name_bytes.is_empty() {
-        sections.push((TAG_NAME, 0, name_bytes));
-    }
-    if !strs.is_empty() {
-        sections.push((TAG_STRS, SECTION_CRITICAL, strs));
-    }
-
-    let mut out = vec![0u8; HEADER_LEN + sections.len() * DIR_ENTRY_LEN];
-    for (i, (tag, flags, body)) in sections.iter().enumerate() {
-        while out.len() & ALIGN_MASK != 0 {
-            out.push(0);
-        }
-        let dir = HEADER_LEN + i * DIR_ENTRY_LEN;
-        let offset = out.len() as u64;
-        out[dir..dir + 4].copy_from_slice(tag);
-        out[dir + 4..dir + 8].copy_from_slice(&flags.to_le_bytes());
-        out[dir + 8..dir + 16].copy_from_slice(&offset.to_le_bytes());
-        out[dir + 16..dir + 24].copy_from_slice(&(body.len() as u64).to_le_bytes());
-        out.extend_from_slice(body);
-    }
-
-    out[0..8].copy_from_slice(&SHRT_MAGIC);
-    out[8..10].copy_from_slice(&SHRT_MAJOR.to_le_bytes());
-    out[10..12].copy_from_slice(&SHRT_MINOR.to_le_bytes());
-    out[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-    let file_len = out.len() as u64;
-    out[16..24].copy_from_slice(&file_len.to_le_bytes());
-    out[32..36].copy_from_slice(&table_version.to_le_bytes());
-    out[36..40].copy_from_slice(&(sections.len() as u32).to_le_bytes());
-    out[40..72].copy_from_slice(build_sha256);
-    out[72..80].copy_from_slice(&id_base.to_le_bytes());
-    out[80..84].copy_from_slice(&(id_count as u32).to_le_bytes());
-    let checksum = fnv64(&out, 24..32);
-    out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    Ok(out)
 }
 
 /// A validated binary runtime table.
@@ -681,6 +548,12 @@ impl ShrtTable {
         self.table_version
     }
 
+    /// Lowest id in the table; slot 0 holds it.
+    #[must_use]
+    pub const fn id_base(&self) -> u64 {
+        self.id_base
+    }
+
     /// Number of id slots (including holes).
     #[must_use]
     pub const fn id_count(&self) -> usize {
@@ -743,6 +616,31 @@ impl ShrtTable {
         })
     }
 
+    /// Number of domain names.
+    #[must_use]
+    pub fn domain_count(&self) -> usize {
+        self.domains.len()
+    }
+
+    /// Every entry in id order, holes skipped.
+    pub fn entries(&self) -> impl Iterator<Item = (u64, ShrtEntry)> + '_ {
+        (0..self.id_count)
+            .filter_map(|slot| Some((self.id_base + slot as u64, self.entry_at(slot)?)))
+    }
+
+    /// Every `(id, name)` of the name index, in index (hash) order. Empty when the table
+    /// carries no names or a newer writer moved them to a section this reader skips.
+    pub fn names(&self) -> impl Iterator<Item = (u64, &str)> + '_ {
+        (0..self.names.1).filter_map(|i| {
+            let at = self.names.0 + i * NAME_ENTRY_LEN;
+            let slot = u32_at(&self.bytes, at + 8)? as usize;
+            let off = self.strs.0 + u32_at(&self.bytes, at + 12)? as usize;
+            let len = u32_at(&self.bytes, at + 16)? as usize;
+            let name = std::str::from_utf8(self.bytes.get(off..off + len)?).ok()?;
+            Some((self.id_base + slot as u64, name))
+        })
+    }
+
     /// Looks an entry up by numeric id: two reads, no hashing, no allocation.
     #[must_use]
     pub fn get(&self, id: u64) -> Option<ShrtEntry> {
@@ -775,219 +673,5 @@ impl ShrtTable {
             lo += 1;
         }
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn record(id: u64, name: Option<&str>, value: u32) -> ShrtRecord {
-        ShrtRecord {
-            id,
-            name: name.map(str::to_owned),
-            kind: TargetKind::Function,
-            value,
-            quarantined: false,
-            icf_shared: id & 1 == 0,
-            hook: Some(HookPreference::InlinePrologue),
-            domain: Some(["cap.a", "cap.b", "cap.b"][(id % 3) as usize].to_owned()),
-            prologue: Some(BytePattern::parse("48 89 5C 24 ?? 57 48 83 EC 20 8B DA").unwrap()),
-        }
-    }
-
-    fn sample() -> Vec<u8> {
-        let mut records = vec![
-            record(10, Some("player.apply_damage"), 0x1000),
-            record(11, None, 0x2000),
-            record(13, Some("world.spawn_item"), 0x3000),
-        ];
-        records[1].quarantined = true;
-        records[1].kind = TargetKind::Vtable;
-        encode(&[7u8; 32], 42, &records).unwrap()
-    }
-
-    fn reseal(bytes: &mut [u8]) {
-        let sum = fnv64(bytes, 24..32);
-        bytes[24..32].copy_from_slice(&sum.to_le_bytes());
-    }
-
-    #[test]
-    fn round_trips_every_field() {
-        let table = ShrtTable::parse(sample().into()).unwrap();
-        assert_eq!(table.build(), &[7u8; 32]);
-        assert_eq!(table.table_version(), 42);
-        assert_eq!(table.id_count(), 4);
-
-        let first = table.get(10).unwrap();
-        assert_eq!(first.kind, TargetKind::Function);
-        assert_eq!(first.value, 0x1000);
-        assert!(first.icf_shared && !first.quarantined);
-        assert_eq!(first.hook, Some(HookPreference::InlinePrologue));
-        assert_eq!(table.domain(first.domain.unwrap()), Some("cap.b"));
-
-        let check = first.prologue.unwrap();
-        let live = [
-            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xDA,
-        ];
-        assert!(check.matches(&live));
-        let mut other_slot = live;
-        other_slot[4] = 0x10; // under the wildcard
-        assert!(check.matches(&other_slot));
-        let mut detoured = live;
-        detoured[..5].copy_from_slice(&[0xE9, 1, 2, 3, 4]);
-        assert!(!check.matches(&detoured) && check.tail_matches(&detoured));
-        let mut wrong = live;
-        wrong[9] = 0x28;
-        assert!(!check.matches(&wrong) && !check.tail_matches(&wrong));
-
-        // With nothing concrete behind the jump there is nothing to recognise.
-        for pattern in ["48 89 5C 24 08", "48 89 5C 24 08 ?? ?? ??"] {
-            let short = PrologueCheck::from_pattern(&BytePattern::parse(pattern).unwrap()).unwrap();
-            assert!(short.matches(&live));
-            assert!(!short.tail_matches(&live) && !short.tail_matches(&detoured));
-        }
-
-        let second = table.get(11).unwrap();
-        assert!(second.quarantined && second.value == 0 && second.prologue.is_none());
-        assert_eq!(second.kind, TargetKind::Vtable);
-
-        assert!(table.get(12).is_none(), "a hole in the id range");
-        assert!(table.get(9).is_none() && table.get(14).is_none());
-        assert_eq!(
-            table.find("world.spawn_item").map(|(id, e)| (id, e.value)),
-            Some((13, 0x3000))
-        );
-        assert!(table.find("world.spawn_items").is_none());
-    }
-
-    #[test]
-    fn refuses_damaged_or_foreign_input() {
-        let good = sample();
-        assert_eq!(
-            ShrtTable::parse(good[..40].into()).unwrap_err(),
-            ShrtError::Truncated
-        );
-        assert_eq!(
-            ShrtTable::parse(good[..good.len() - 1].into()).unwrap_err(),
-            ShrtError::Truncated
-        );
-
-        let mut bad = good.clone();
-        bad[1] = b'X';
-        assert_eq!(
-            ShrtTable::parse(bad.into()).unwrap_err(),
-            ShrtError::BadMagic
-        );
-
-        let mut bad = good.clone();
-        bad[8] = 2;
-        reseal(&mut bad);
-        assert_eq!(
-            ShrtTable::parse(bad.into()).unwrap_err(),
-            ShrtError::UnsupportedVersion(2)
-        );
-
-        let mut bad = good.clone();
-        let last = bad.len() - 1;
-        bad[last] ^= 1;
-        assert_eq!(
-            ShrtTable::parse(bad.into()).unwrap_err(),
-            ShrtError::Checksum
-        );
-
-        // A section that points outside the file is refused even with a valid checksum.
-        let mut bad = good.clone();
-        bad[HEADER_LEN + 16..HEADER_LEN + 24].copy_from_slice(&u64::MAX.to_le_bytes());
-        reseal(&mut bad);
-        assert!(matches!(
-            ShrtTable::parse(bad.into()),
-            Err(ShrtError::Malformed(_))
-        ));
-
-        // Two sections with one tag: which one counts would be the reader's guess.
-        let mut bad = good.clone();
-        assert_eq!(bad[HEADER_LEN..HEADER_LEN + 4], TAG_RVA);
-        bad[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&TAG_META);
-        reseal(&mut bad);
-        assert_eq!(
-            ShrtTable::parse(bad.into()).unwrap_err(),
-            ShrtError::Malformed("duplicate section")
-        );
-    }
-
-    /// Every lookup a reader can make, so a damaged table that parses is exercised too.
-    fn exercise(table: &ShrtTable) {
-        for id in 0..32 {
-            if let Some(entry) = table.get(id) {
-                if let Some(domain) = entry.domain {
-                    let _ = table.domain(domain);
-                }
-                if let Some(check) = entry.prologue {
-                    let _ = check.matches(&[0x48; 16]) || check.tail_matches(&[0xE9; 16]);
-                }
-            }
-        }
-        for name in ["player.apply_damage", "world.spawn_item", "", "x"] {
-            let _ = table.find(name);
-        }
-    }
-
-    #[test]
-    fn every_truncation_of_a_valid_file_is_refused_without_panicking() {
-        let good = sample();
-        for len in 0..good.len() {
-            assert!(
-                ShrtTable::parse(good[..len].into()).is_err(),
-                "a file cut to {len} of {} bytes was accepted",
-                good.len()
-            );
-        }
-        assert!(ShrtTable::parse(good.into()).is_ok());
-    }
-
-    #[test]
-    fn every_single_byte_change_is_refused_or_harmless() {
-        let good = sample();
-        for at in 0..good.len() {
-            for flip in [0x01u8, 0x80, 0xFF] {
-                // As damaged: the checksum catches every change.
-                let mut bad = good.clone();
-                bad[at] ^= flip;
-                assert!(
-                    ShrtTable::parse(bad.clone().into()).is_err(),
-                    "byte {at} ^ {flip:#x} was accepted"
-                );
-                // As edited, with a valid checksum: refused, or parsed and safe to use.
-                reseal(&mut bad);
-                if let Ok(table) = ShrtTable::parse(bad.into()) {
-                    exercise(&table);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn newer_minor_versions_and_optional_sections_are_accepted() {
-        let mut newer = sample();
-        newer[10] = 9; // minor
-                       // Rename the optional name index to a tag this reader does not know.
-        let dir = (0..8)
-            .map(|i| HEADER_LEN + i * DIR_ENTRY_LEN)
-            .find(|d| newer[*d..*d + 4] == TAG_NAME)
-            .unwrap();
-        newer[dir..dir + 4].copy_from_slice(b"XTRA");
-        reseal(&mut newer);
-        let table = ShrtTable::parse(newer.clone().into()).unwrap();
-        assert_eq!(table.get(13).unwrap().value, 0x3000);
-        assert!(table.find("world.spawn_item").is_none());
-
-        // The same unknown section marked critical is refused.
-        newer[dir + 4] = 1;
-        reseal(&mut newer);
-        assert_eq!(
-            ShrtTable::parse(newer.into()).unwrap_err(),
-            ShrtError::UnknownCriticalSection(*b"XTRA")
-        );
     }
 }

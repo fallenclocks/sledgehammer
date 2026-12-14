@@ -37,3 +37,9 @@ __pycache__/
 *.rep/
 *.jar
 *.class
+
+# cargo-fuzz output (fuzz/Cargo.toml); seeds come from the shrt_fuzz_seeds example
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
