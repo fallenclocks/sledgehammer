@@ -16,8 +16,9 @@ neither of which the tools under test ever read:
       of every carried registry is checked: its two handlers must be the same
       function (by the map files), and in the hashed commands, whose keys the
       generator salts per build, the old and the new key must belong to the same
-      command (by the oracle). Exits 1 on any wrong pair, or when the hashed table
-      was not carried through its handlers at all.
+      command (by the oracle). Exits 1 on any wrong pair, when the hashed commands
+      were not carried through their handlers at all, or when the registry filled
+      by static initializers was not carried by key.
 
   score_fixture.py reflection ROOT BUILD REFLECTION.json [--json]
       `scan-reflection` report for private/BUILD/fixture.exe. Each table cluster is
@@ -279,7 +280,12 @@ def main(argv: list[str] | None = None) -> int:
         carried_by_handler = result["counts"].get("hashed_pairs_via_function", 0)
         if carried_by_handler == 0:
             print("the hashed commands were not carried through their handlers")
-        return 1 if result["wrong_total"] or carried_by_handler == 0 else 0
+        # The text-keyed commands are registered by static initializers, which MSVC
+        # compiles to leaf thunks that tail-jump to the registrar.
+        text_carried = result["counts"].get("registries_text_keys_survive", 0)
+        if text_carried == 0:
+            print("the commands registered by static initializers were not carried")
+        return 1 if result["wrong_total"] or carried_by_handler == 0 or text_carried == 0 else 0
 
     result = score_reflection(json.loads(args.scan.read_text(encoding="utf-8")), read_map(args.build), oracle, args.build)
     if args.json:
