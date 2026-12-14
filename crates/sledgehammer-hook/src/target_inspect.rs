@@ -7,8 +7,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::prologue::{decode_jump, JumpKind};
 use crate::ExistingDetour;
+use sledgehammer_scan::detour::{decode_jump, JumpKind};
 
 /// Most short jumps followed before giving up, so a jump loop can't hang the check.
 const MAX_HOPS: usize = 4;

@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::anchor::{
-    is_false, is_valid_sha256, matches_bytes_at, validate_domain, validate_hook_mechanism,
-    validate_prologue, AnchorTable, HookPreference, TargetKind,
+    classify_entry, is_false, is_valid_sha256, matches_bytes_at, validate_domain,
+    validate_hook_mechanism, validate_prologue, AnchorTable, EntryState, HookPreference,
+    TargetKind,
 };
 use crate::pattern::BytePattern;
 use crate::pe::PeImage;
@@ -279,7 +280,9 @@ impl RuntimeTable {
                 continue;
             }
             if let Some(prologue) = &entry.prologue {
-                if let Err(why) = matches_bytes_at(image, rva, prologue) {
+                // A detour another tool placed is not a wrong address: the entry stays
+                // resolved, and `entry_state` reports what was seen.
+                if let Err(why) = classify_entry(image, rva, prologue) {
                     resolution.failed.insert(
                         id.clone(),
                         ResolveFailure {
@@ -299,6 +302,18 @@ impl RuntimeTable {
         }
 
         resolution
+    }
+
+    /// How the entry bytes of `id` compare with its invariant in `image`. `None` when the
+    /// entry is unknown, quarantined, carries no invariant, or does not match at all.
+    #[must_use]
+    pub fn entry_state(&self, id: &str, image: &PeImage<'_>) -> Option<EntryState> {
+        let entry = self.entries.get(id)?;
+        if entry.quarantined {
+            return None;
+        }
+        let prologue = entry.prologue.as_ref()?;
+        classify_entry(image, Rva(entry.value), prologue).ok()
     }
 
     /// Computes capability-domain quarantine across this runtime table for `resolution`.
