@@ -21,6 +21,7 @@
 
 pub mod callsite;
 pub mod ledger;
+pub mod relay;
 pub mod vtable;
 
 #[cfg(windows)]
