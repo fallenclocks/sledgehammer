@@ -106,6 +106,7 @@ pub mod reflection_live;
 pub mod reflection_scan;
 pub mod regen;
 pub mod repair;
+pub mod roads;
 pub mod shrt_writer;
 pub mod struct_diff;
 pub mod structure;

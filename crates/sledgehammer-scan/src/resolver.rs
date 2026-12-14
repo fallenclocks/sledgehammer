@@ -532,6 +532,17 @@ pub fn resolve_with_policy(
         if holds.is_some() && resolution.failed.contains_key(id) {
             continue;
         }
+        if build.is_some_and(|b| b.held.contains(id)) {
+            resolution.failed.insert(
+                id.clone(),
+                ResolveFailure {
+                    attempts: vec![
+                        "held on this build: independent roads disagreed on patch day".to_owned(),
+                    ],
+                },
+            );
+            continue;
+        }
         let mut stale = None;
         let mut stored = None;
 
