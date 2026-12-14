@@ -44,6 +44,12 @@ pub struct FunctionFingerprint {
     /// FNV-1a 64-bit hash of ordered `iced_x86` mnemonics across all stitched chunks,
     /// ignoring RIP-relative and branch target operands (`0` if zero non-padding instructions).
     pub mnemonic_hash: u64,
+    /// FNV-1a 64-bit hash of every instruction with its operands (registers, memory base /
+    /// index / scale / non-RIP displacement, non-address immediates). RIP-relative
+    /// displacements, branch targets and in-image absolute addresses are replaced by a tag,
+    /// so the hash survives relinking but not a change of logic (`0` if not computed).
+    #[serde(default)]
+    pub body_hash: u64,
     /// FNV-1a 64-bit hash of `(chunk_count, insn_count, call_count, branch_count, ret_count, stack_imm_bucket)`.
     pub cfg_hash: u64,
     /// FNV-1a 64-bit hash of sorted deduplicated non-address 32/64-bit immediate constants (`0` if none).
@@ -520,6 +526,7 @@ struct DecodedFunctionSummary {
     chunk_count: u16,
     prologue: Option<String>,
     mnemonic_hash: u64,
+    body_hash: u64,
     cfg_hash: u64,
     const_hash: u64,
 }
@@ -551,6 +558,7 @@ fn decode_function_summary(
     }
 
     let mut mnemonic_hash = FNV1A_OFFSET_BASIS;
+    let mut body_hash = FNV1A_OFFSET_BASIS;
     let mut insn_count: u32 = 0;
     let mut call_count: u32 = 0;
     let mut branch_count: u32 = 0;
@@ -620,6 +628,7 @@ fn decode_function_summary(
 
             insn_count = insn_count.saturating_add(1);
             mnemonic_hash = fnv1a_mix_u16(mnemonic_hash, insn.mnemonic() as u16);
+            body_hash = mix_insn_body(body_hash, &insn, image);
 
             match insn.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
@@ -683,6 +692,14 @@ fn decode_function_summary(
         mnemonic_hash
     };
 
+    let body_hash = if insn_count == 0 {
+        0
+    } else if body_hash == 0 {
+        1
+    } else {
+        body_hash
+    };
+
     let stack_imm_bucket = if max_stack_alloc == 0 {
         0
     } else {
@@ -726,9 +743,79 @@ fn decode_function_summary(
         chunk_count,
         prologue,
         mnemonic_hash,
+        body_hash,
         cfg_hash,
         const_hash,
     }
+}
+
+/// Mixes one instruction, operands included, into `hash`. Everything a relink moves is
+/// replaced by a tag: RIP-relative displacements, branch targets, absolute in-image addresses.
+fn mix_insn_body(mut hash: u64, insn: &Instruction, image: &PeImage<'_>) -> u64 {
+    const TAG_REG: u16 = 1;
+    const TAG_MEM: u16 = 2;
+    const TAG_MEM_RIP: u16 = 3;
+    const TAG_BRANCH: u16 = 4;
+    const TAG_IMM: u16 = 5;
+    const TAG_IMM_ADDR: u16 = 6;
+    const TAG_OTHER: u16 = 7;
+
+    hash = fnv1a_mix_u16(hash, insn.mnemonic() as u16);
+    hash = fnv1a_mix_u16(hash, insn.op_count() as u16);
+    for op in 0..insn.op_count() {
+        match insn.op_kind(op) {
+            OpKind::Register => {
+                hash = fnv1a_mix_u16(hash, TAG_REG);
+                hash = fnv1a_mix_u16(hash, insn.op_register(op) as u16);
+            }
+            OpKind::Memory => {
+                if insn.is_ip_rel_memory_operand() {
+                    hash = fnv1a_mix_u16(hash, TAG_MEM_RIP);
+                } else {
+                    hash = fnv1a_mix_u16(hash, TAG_MEM);
+                    hash = fnv1a_mix_u16(hash, insn.memory_base() as u16);
+                    hash = fnv1a_mix_u16(hash, insn.memory_index() as u16);
+                    hash = fnv1a_mix_u32(hash, insn.memory_index_scale());
+                    hash = fnv1a_mix_u16(hash, insn.segment_prefix() as u16);
+                    let disp = insn.memory_displacement64();
+                    if is_in_image_address(disp, image) {
+                        hash = fnv1a_mix_u16(hash, TAG_IMM_ADDR);
+                    } else {
+                        hash = fnv1a_mix_u64(hash, disp);
+                    }
+                }
+                hash = fnv1a_mix_u16(hash, insn.memory_size() as u16);
+            }
+            OpKind::NearBranch16
+            | OpKind::NearBranch32
+            | OpKind::NearBranch64
+            | OpKind::FarBranch16
+            | OpKind::FarBranch32 => {
+                hash = fnv1a_mix_u16(hash, TAG_BRANCH);
+            }
+            OpKind::Immediate8
+            | OpKind::Immediate8_2nd
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => {
+                let imm = insn.immediate(op);
+                if is_in_image_address(imm, image) {
+                    hash = fnv1a_mix_u16(hash, TAG_IMM_ADDR);
+                } else {
+                    hash = fnv1a_mix_u16(hash, TAG_IMM);
+                    hash = fnv1a_mix_u64(hash, imm);
+                }
+            }
+            _ => {
+                hash = fnv1a_mix_u16(hash, TAG_OTHER);
+            }
+        }
+    }
+    hash
 }
 
 pub(crate) fn harvest_image_for_db(
@@ -787,6 +874,7 @@ pub(crate) fn harvest_image_for_db(
             prologue: decoded.prologue,
             fingerprint: FunctionFingerprint {
                 mnemonic_hash: decoded.mnemonic_hash,
+                body_hash: decoded.body_hash,
                 cfg_hash: decoded.cfg_hash,
                 const_hash: decoded.const_hash,
                 string_hashes: string_hashes.remove(&rva).unwrap_or_default(),
