@@ -31,6 +31,48 @@ $fake = @{ ProcessName = 'sh-selftest-no-such-process'; HelperProcesses = @() }
 Assert-That (@(Wait-GameExit $fake 0).Count -eq 0) 'Wait-GameExit returns at once when nothing runs'
 $threw = $false
 try { Import-GameProfile $gamesDir 'nope' | Out-Null } catch { $threw = $true }
+Write-Host 'profiles by path'
+# A framework's profile lives outside this folder, may carry keys only its own harness
+# reads, and may override keys for this harness under Sledgehammer = @{ ... }.
+$extDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sh-profile-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $extDir | Out-Null
+try {
+    $extFile = Join-Path $extDir 'Fable-Test.psd1'
+    Set-Content -LiteralPath $extFile -Encoding utf8 -Value @'
+@{
+    Name = 'A framework game'; SteamAppId = '123'; ExeRel = 'Game.exe'; LaunchVia = 'steam'
+    Timeouts = @{ StartSeconds = 1; NoBootSeconds = 1; NoFramesSeconds = 1; HangSeconds = 1; TotalMinutes = 1; CrashWaitSeconds = 1 }
+    FrameBudgets = @{ live_frames = 2400 }
+    SaveArg = '-save'
+    FaultAfterFrames = 300
+    Sledgehammer = @{ Stage1FallbackSeconds = 600; LiveFrames = 1500 }
+}
+'@
+    $ext = Import-GameProfileFile $extFile
+    Assert-That ($ext.Key -eq 'fable-test') 'a profile by path is named by its file, in lower case'
+    Assert-That ($ext.LiveFrames -eq 1500 -and $ext.Stage1FallbackSeconds -eq 600) 'Sledgehammer = @{ } overrides for this harness'
+    Assert-That (-not $ext.ContainsKey('Sledgehammer')) 'the override table is folded in'
+    Assert-That ($ext.SaveArg -eq '-save' -and $ext.SteamMode -eq 'recommended') 'keys for another harness are kept and defaults still apply'
+    $ext2File = Join-Path $extDir 'plain.psd1'
+    Set-Content -LiteralPath $ext2File -Encoding utf8 -Value "@{ Name = 'x'; ExeRel = 'x.exe'; LaunchVia = 'exe'; Timeouts = @{ StartSeconds = 1; NoBootSeconds = 1; NoFramesSeconds = 1; HangSeconds = 1; TotalMinutes = 1; CrashWaitSeconds = 1 } }"
+    Assert-That ((Import-GameProfileFile $ext2File).LiveFrames -eq 1200) 'LiveFrames defaults to 1200'
+    $badFile = Join-Path $extDir 'late.psd1'
+    Set-Content -LiteralPath $badFile -Encoding utf8 -Value "@{ Name = 'x'; ExeRel = 'x.exe'; LaunchVia = 'exe'; LiveFrames = 100; FaultAfterFrames = 100; Timeouts = @{ StartSeconds = 1; NoBootSeconds = 1; NoFramesSeconds = 1; HangSeconds = 1; TotalMinutes = 1; CrashWaitSeconds = 1 } }"
+    $threw = $false
+    try { Import-GameProfileFile $badFile | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'a profile that would fault after its run ends is refused'
+    $threw = $false
+    try { Import-GameProfileFile (Join-Path $extDir 'missing.psd1') | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'a missing profile path stops the run'
+    $txtFile = Join-Path $extDir 'x.txt'
+    Set-Content -LiteralPath $txtFile -Value '@{}'
+    $threw = $false
+    try { Import-GameProfileFile $txtFile | Out-Null } catch { $threw = $true }
+    Assert-That $threw 'only .psd1 files are read'
+} finally {
+    Remove-Item -LiteralPath $extDir -Recurse -Force
+}
+
 Write-Host 'report'
 $rmeta = [ordered]@{ run = 'r1'; verdict = 'FAIL'; scenarios = @('full', 'late-boot'); exe_sha256 = 'abcdef0123456789'; core_sha256 = '0123' }
 $rrows = @(

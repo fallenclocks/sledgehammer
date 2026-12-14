@@ -5,8 +5,10 @@
   removes everything it installed.
 
 .DESCRIPTION
-  Double-click Run-SelfTest.cmd (Cyberpunk 2077), Run-SelfTest-RDR2.cmd or
-  Run-SelfTest-FH6.cmd instead of running this directly. See README.txt.
+  Double-click Run-SelfTest.cmd (Cyberpunk 2077) or Run-SelfTest-RDR2.cmd instead of
+  running this directly. Frameworks pass their own games' profiles with -GameProfile
+  (fable-ext's Run-SledgehammerHarness-*.cmd for Fable and Forza Horizon 6). See
+  README.txt.
 
   For each scenario the script:
     1. checks the PC is safe to test on (Steam offline, no other mods hooking the game,
@@ -40,8 +42,13 @@
   folder on this PC.
 
 .PARAMETER Game
-  Game profile: the name of a file in the games folder next to this script
-  (cyberpunk, rdr2, fh6, or dummy for CI).
+  Game profile shipped with the harness: the name of a file in the games folder next to
+  this script (cyberpunk, rdr2, fh6, or dummy for CI).
+
+.PARAMETER GameProfile
+  Game profile by path: a .psd1 file anywhere, used instead of -Game. Frameworks keep
+  their games' profiles next to their engine packs and pass them here (fable-ext:
+  Fable and Forza Horizon 6). The file name, without .psd1, names the run.
 
 .PARAMETER GameDir
   Game install folder. Found from Steam when omitted (required for the dummy profile).
@@ -99,6 +106,7 @@
 param(
     [ValidatePattern('^[a-z0-9-]+$')]
     [string]$Game = 'cyberpunk',
+    [string]$GameProfile = '',
     [string]$GameDir = '',
     [string]$ExeRel = '',
     [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal', 'record', 'primitives')]
@@ -174,7 +182,14 @@ function Uninstall-Scratch($paths) {
 if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot 'bin' }
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'local\selftest' }
 
-$prof = Import-GameProfile (Join-Path $PSScriptRoot 'games') $Game
+if ($GameProfile) {
+    if ($PSBoundParameters.ContainsKey('Game')) { Stop-WithMessage 'Give -Game or -GameProfile, not both.' }
+    $prof = Import-GameProfileFile $GameProfile
+} else {
+    $prof = Import-GameProfile (Join-Path $PSScriptRoot 'games') $Game
+}
+# The run folder and the results name the profile, whichever way it came.
+$Game = $prof.Key
 Write-Step "Sledgehammer self-test: $($prof.Name)"
 foreach ($t in @($prof.Todo)) { Write-Warn2 "profile TODO: $t" }
 
