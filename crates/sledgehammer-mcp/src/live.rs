@@ -98,17 +98,18 @@ fn addr_value(v: &Value) -> Option<u64> {
 const LOCAL_OBS_DIR: &str = ".sledgehammer-local";
 
 fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || has_reparse_attribute(meta)
+}
+
+#[cfg(windows)]
+fn has_reparse_attribute(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn has_reparse_attribute(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -474,53 +475,45 @@ impl Session {
         };
         let out_path = resolve_local_observation_path(args.get("out_path"), &self.exe_sha256)?;
 
-        #[cfg(windows)]
-        {
-            let image = sledgehammer_scan::PeImage::from_file_bytes(&self.exe_bytes)
-                .map_err(|e| e.to_string())?;
-            let obs = sledgehammer_recorder::watch_promote::promote_watchpoint_hit(
-                &image,
+        let image = sledgehammer_scan::PeImage::from_file_bytes(&self.exe_bytes)
+            .map_err(|e| e.to_string())?;
+        let obs = sledgehammer_recorder::watch_promote::promote_watchpoint_hit(
+            &image,
+            &self.exe_sha256,
+            id,
+            domain,
+            insn_rva,
+            access,
+            hit_count,
+        )?;
+        let mut batch =
+            sledgehammer_recorder::watch_promote::WatchpointObservationBatch::load_or_new(
+                &out_path,
                 &self.exe_sha256,
-                id,
-                domain,
-                insn_rva,
-                access,
-                hit_count,
             )?;
-            let mut batch =
-                sledgehammer_recorder::watch_promote::WatchpointObservationBatch::load_or_new(
-                    &out_path,
-                    &self.exe_sha256,
-                )?;
-            batch.upsert(obs.clone());
-            batch.save(&out_path)?;
-            self.live.seen.insert(obs.fn_rva);
-            Ok(json!({
-                "id": obs.id,
-                "domain": obs.domain,
-                "exe_sha256": self.exe_sha256,
-                "fn_rva": hex(Rva(obs.fn_rva)),
-                "insn_rva": hex(Rva(obs.insn_rva)),
-                "offset": format!("{:#x}", obs.offset),
-                "offset_bytes": obs.offset,
-                "width": obs.width,
-                "access": obs.access,
-                "hit_count": obs.hit_count,
-                "signature": obs.signature,
-                "field_insn": {
-                    "status": "verified",
-                    "verified": true,
-                    "resolved_offset": format!("{:#x}", obs.offset),
-                },
-                "out_path": out_path.display().to_string(),
-                "observations": batch.observations.len(),
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (id, insn_rva, access, hit_count, domain, out_path);
-            Err("live_promote_watchpoint requires Windows build of sledgehammer-recorder".into())
-        }
+        batch.upsert(obs.clone());
+        batch.save(&out_path)?;
+        self.live.seen.insert(obs.fn_rva);
+        Ok(json!({
+            "id": obs.id,
+            "domain": obs.domain,
+            "exe_sha256": self.exe_sha256,
+            "fn_rva": hex(Rva(obs.fn_rva)),
+            "insn_rva": hex(Rva(obs.insn_rva)),
+            "offset": format!("{:#x}", obs.offset),
+            "offset_bytes": obs.offset,
+            "width": obs.width,
+            "access": obs.access,
+            "hit_count": obs.hit_count,
+            "signature": obs.signature,
+            "field_insn": {
+                "status": "verified",
+                "verified": true,
+                "resolved_offset": format!("{:#x}", obs.offset),
+            },
+            "out_path": out_path.display().to_string(),
+            "observations": batch.observations.len(),
+        }))
     }
 }
 

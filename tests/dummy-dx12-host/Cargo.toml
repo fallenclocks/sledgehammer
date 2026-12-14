@@ -13,11 +13,9 @@ build = "build.rs"
 name = "dummy-dx12-host"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 dummy-host-api = { path = "api" }
 sledgehammer-seh = { path = "../../crates/sledgehammer-seh" }
-
-[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

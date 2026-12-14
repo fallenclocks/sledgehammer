@@ -55,7 +55,6 @@ mod player;
 mod sampler;
 #[cfg(windows)]
 mod watch;
-#[cfg(windows)]
 pub mod watch_promote;
 #[cfg(windows)]
 pub use harvest::{HarvestSummary, Harvester};
@@ -65,7 +64,6 @@ pub use live::LiveServer;
 pub use player::{PlayOutcome, Player};
 #[cfg(windows)]
 pub use sampler::{EventSink, Recorder, RecorderConfig, RecorderStats};
-#[cfg(windows)]
 pub use watch_promote::{
     promote_watchpoint_hit, WatchpointObservation, WatchpointObservationBatch,
     WATCHPOINT_OBSERVATION_SCHEMA,
