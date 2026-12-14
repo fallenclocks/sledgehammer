@@ -19,17 +19,20 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+    PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadStackLimits,
+};
 
 use sledgehammer_discover::live_registry::{read_registries, ModuleMap, RegistryOptions};
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
@@ -121,42 +124,25 @@ pub(crate) fn guarded_read(addr: u64, buf: &mut [u8]) -> bool {
 /// [`GuardedMemory`] over this process, for the registry reader.
 struct GuardedProcess;
 
-/// `true` when every page of `[va, va + len)` is committed and readable. The SEH guard
-/// attributes a fault but never recovers from one, so a reader that follows arbitrary
-/// pointers (as the registry reader does) must check before it reads.
-fn readable(va: usize, len: usize) -> bool {
-    const READABLE: u32 = PAGE_READONLY
-        | PAGE_READWRITE
-        | PAGE_WRITECOPY
-        | PAGE_EXECUTE_READ
-        | PAGE_EXECUTE_READWRITE
-        | PAGE_EXECUTE_WRITECOPY;
-    let Some(end) = va.checked_add(len) else {
-        return false;
-    };
-    let mut at = va;
-    while at < end {
-        let Some(mbi) = query(at as u64) else {
-            return false;
-        };
-        if mbi.State != MEM_COMMIT
-            || mbi.Protect & READABLE == 0
-            || mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
-        {
-            return false;
-        }
-        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if next <= at {
-            return false;
-        }
-        at = next;
-    }
-    true
-}
-
 impl GuardedMemory for GuardedProcess {
+    /// `ReadProcessMemory` on this process: the kernel fails the call on an unmapped,
+    /// guard or no-access page instead of faulting. The SEH guard only attributes a
+    /// fault and lets it propagate, so the registry reader, which follows arbitrary
+    /// pointers, must not read through it.
     fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError> {
-        if va >= 0x1_0000 && readable(va, out.len()) && guarded_read(va as u64, out) {
+        let mut read = 0usize;
+        // SAFETY: `out` is valid for `out.len()` writable bytes; the kernel checks the
+        // source range and fails the call rather than faulting.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                va as *const std::ffi::c_void,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &raw mut read,
+            )
+        };
+        if ok != 0 && read == out.len() {
             Ok(())
         } else {
             Err(MemoryReadError::Unreadable { va, len: out.len() })
