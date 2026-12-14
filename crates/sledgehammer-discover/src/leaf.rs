@@ -1,0 +1,162 @@
+//! Functions that have no unwind data.
+//!
+//! On x64 Windows a leaf function that moves no stack pointer and saves no register
+//! needs no `.pdata` entry, and MSVC gives it none. Every index built from the
+//! exception directory misses those functions: N8 stage B's generated fixture lost
+//! about 1,100 of roughly 2,400 functions that way.
+//!
+//! [`find`] recovers them from what points at them. A start is a candidate only when
+//! another piece of evidence says code begins there: a direct call from a function
+//! with unwind data, an RTTI vtable slot, or a registry entry. Starts that an unwind
+//! range already covers are not leaves. Each candidate is then decoded along its own
+//! control flow, bounded by the next start anyone knows about, and kept only when
+//! every path ends in a `ret` or a jump to code outside it. A call, an indirect
+//! jump, an undecodable byte or a path that runs into the bound rejects it: a leaf
+//! cannot call (calling moves the stack pointer, which requires unwind data), and
+//! anything else this decoder cannot follow is not counted.
+
+use std::collections::BTreeSet;
+
+use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::rva::Rva;
+
+use crate::cfg::{self, Exit};
+
+/// Largest leaf function indexed. Leaf functions are small by nature; a longer run
+/// with no unwind data is more likely data or a decoding error than a function.
+pub const MAX_LEAF_BYTES: u32 = 4096;
+
+/// What pointed at a leaf function. A function can have several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeafEvidence {
+    /// A direct `call` from a function with unwind data.
+    Call,
+    /// A slot of an RTTI vtable.
+    VtableSlot,
+    /// The function of a registry entry.
+    Registry,
+}
+
+/// One recovered function with no unwind data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafFunction {
+    /// First byte.
+    pub start: u32,
+    /// One past the last byte of the last reachable instruction.
+    pub end: u32,
+}
+
+/// The outcome of [`find`], with counts of what was rejected and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeafScan {
+    /// Accepted functions, sorted by start, never overlapping.
+    pub functions: Vec<LeafFunction>,
+    /// Candidate starts outside unwind data that were considered.
+    pub candidates: usize,
+    /// Rejected: a path calls, jumps through a register, or does something the
+    /// decoder does not follow.
+    pub rejected_flow: usize,
+    /// Rejected: a path runs past the bound (the next known start, the end of the
+    /// section, or [`MAX_LEAF_BYTES`]) or into bytes that do not decode.
+    pub rejected_bound: usize,
+}
+
+impl LeafScan {
+    /// The leaf whose bytes contain `rva`, if any.
+    #[must_use]
+    pub fn containing(&self, rva: u32) -> Option<&LeafFunction> {
+        let idx = self.functions.partition_point(|f| f.start <= rva);
+        let f = self.functions.get(idx.checked_sub(1)?)?;
+        (rva < f.end).then_some(f)
+    }
+}
+
+/// Recovers functions with no unwind data from `candidates`: starts that a call, a
+/// vtable slot or a registry entry points at. See the module documentation.
+#[must_use]
+pub fn find(image: &PeImage<'_>, candidates: impl IntoIterator<Item = u32>) -> LeafScan {
+    let starts: BTreeSet<u32> = candidates
+        .into_iter()
+        .filter(|&rva| rva != 0 && image.is_code(u64::from(rva)))
+        .filter(|&rva| image.runtime_function_for(rva).is_none())
+        .collect();
+
+    // Every start anyone knows about bounds the bytes a candidate may own.
+    let mut bounds: Vec<u32> = (0..image.runtime_function_count())
+        .filter_map(|i| image.runtime_function(i))
+        .map(|rf| rf.begin)
+        .chain(starts.iter().copied())
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let mut scan = LeafScan {
+        candidates: starts.len(),
+        ..LeafScan::default()
+    };
+    for &start in &starts {
+        match decode_leaf(image, start, &bounds) {
+            Ok(end) => scan.functions.push(LeafFunction { start, end }),
+            Err(Reject::Flow) => scan.rejected_flow += 1,
+            Err(Reject::Bound) => scan.rejected_bound += 1,
+        }
+    }
+    scan
+}
+
+enum Reject {
+    Flow,
+    Bound,
+}
+
+fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<u32, Reject> {
+    let section = image.section_for(u64::from(start)).ok_or(Reject::Bound)?;
+    let section_end = section
+        .virtual_address
+        .saturating_add(section.virtual_size.max(section.raw_size));
+    let next_start = bounds
+        .get(bounds.partition_point(|&b| b <= start))
+        .copied()
+        .unwrap_or(u32::MAX);
+    let limit = section_end
+        .min(next_start)
+        .min(start.saturating_add(MAX_LEAF_BYTES));
+    // A file layout may back fewer bytes than the section's virtual size.
+    let mut len = limit.saturating_sub(start) as usize;
+    let bytes = loop {
+        if len == 0 {
+            return Err(Reject::Bound);
+        }
+        if let Some(bytes) = image.read(Rva(start), len) {
+            break bytes;
+        }
+        let backed = image
+            .section_bytes(section)
+            .map_or(0, |b| b.len())
+            .saturating_sub((start - section.virtual_address) as usize);
+        if backed >= len {
+            return Err(Reject::Bound);
+        }
+        len = backed;
+    };
+    let graph = cfg::build(start, bytes).map_err(|_| Reject::Bound)?;
+    let entry = graph.blocks.get(&start).ok_or(Reject::Bound)?;
+    if entry.instructions.is_empty() {
+        return Err(Reject::Bound);
+    }
+    let mut end = start;
+    for block in graph.blocks.values() {
+        match block.exit {
+            Exit::Return | Exit::Branch | Exit::Next => {}
+            // A jump out of the leaf must land on code that is not part of it.
+            Exit::Tail(target) if image.is_code(u64::from(target)) => {}
+            Exit::Gap => return Err(Reject::Bound),
+            Exit::Call(_) | Exit::Tail(_) | Exit::Unresolved => return Err(Reject::Flow),
+        }
+        if let Some(last) = block.instructions.last() {
+            let next = u32::try_from(last.next_ip()).map_err(|_| Reject::Bound)?;
+            end = end.max(next);
+        }
+    }
+    Ok(end)
+}

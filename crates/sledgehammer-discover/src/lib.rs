@@ -85,6 +85,7 @@ pub mod flow;
 pub mod ghidra;
 pub mod initializers;
 pub mod inventory;
+pub mod leaf;
 pub mod live;
 mod locator_review;
 pub mod locator_synth;

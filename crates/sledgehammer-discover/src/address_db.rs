@@ -2,7 +2,8 @@
 //! table export (`sledgehammer.runtime-table/1`).
 //!
 //! Indexes every primary function (stitching `UNW_FLAG_CHAININFO` cold chunks via
-//! [`FunctionIndex`]) and MSVC RTTI vtable in a PE32+ executable using strictly
+//! [`FunctionIndex`]), every function with no unwind data that a call, a vtable slot or
+//! a registry entry points at (see [`crate::leaf`]), and MSVC RTTI vtable in a PE32+ executable using strictly
 //! `O(N)` / `O(N log N)` passes and clean-room structural hashes: no plaintext game
 //! strings are stored inside [`AddressDb`]. Each function's masked `prologue` invariant
 //! does keep 8 to 16 of the executable's own code bytes, so a database or a runtime table
@@ -22,6 +23,7 @@ use sledgehammer_scan::rva::Rva;
 use crate::callgraph::CallGraph;
 use crate::catalog::{self, Catalog, EntryName};
 use crate::cfg::{FunctionIndex, MAX_FUNCTION_BYTES};
+use crate::leaf::{self, LeafScan};
 use crate::locator_synth;
 use crate::object_graph::ClassHierarchy;
 
@@ -34,6 +36,10 @@ const MAX_STRING_HASHES: usize = 16;
 const MIN_PROLOGUE_BYTES: usize = 8;
 const MAX_PROLOGUE_BYTES: usize = 16;
 const MIN_PROLOGUE_CONCRETE: usize = 4;
+
+/// A leaf shorter than this is never offered an inline prologue hook: a 14-byte
+/// absolute jump plus the instruction it splits would overrun it.
+const MIN_LEAF_INLINE_HOOK_BYTES: u32 = 16;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -95,6 +101,11 @@ pub struct FunctionRecord {
     /// Optional 8..=16-byte masked prologue invariant pattern (`None` if too short or masked out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prologue: Option<String>,
+    /// `true` for a function with no unwind data, recovered from a call, a vtable slot
+    /// or a registry entry that points at it ([`crate::leaf`]). Its `size` is the extent
+    /// of its decoded control flow, not a recorded range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaf: bool,
     /// Clean-room structural and semantic-hash fingerprint.
     pub fingerprint: FunctionFingerprint,
 }
@@ -137,6 +148,14 @@ pub struct AddressDbCounts {
     pub vtables: usize,
     /// Function records currently quarantined (`rva == 0`).
     pub quarantined_functions: usize,
+    /// Active functions with no unwind data ([`FunctionRecord::leaf`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub leaf_functions: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Clean-room universal address database for one PE32+ build (`sledgehammer.address-db/1`).
@@ -229,6 +248,9 @@ pub(crate) fn compute_counts(
             }
             if f.icf_shared {
                 counts.icf_shared_functions += 1;
+            }
+            if f.leaf {
+                counts.leaf_functions += 1;
             }
             if !f.fingerprint.rtti_slot_hashes.is_empty() {
                 counts.rtti_vtable_methods += 1;
@@ -374,13 +396,19 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
     result
 }
 
-fn collect_string_hashes(catalog: &Catalog) -> HashMap<u32, Vec<u64>> {
+fn collect_string_hashes(catalog: &Catalog, leaves: &LeafScan) -> HashMap<u32, Vec<u64>> {
     let mut by_fn: HashMap<u32, Vec<u64>> = HashMap::new();
     for cs in &catalog.strings {
         let h = sha256_u64(cs.text.as_bytes());
         for u in &cs.uses {
-            if let Some(func) = u.function {
-                by_fn.entry(func.0).or_default().push(h);
+            // The catalog knows owners only from unwind data; a use inside a recovered
+            // leaf belongs to that leaf.
+            let owner = u
+                .function
+                .map(|f| f.0)
+                .or_else(|| leaves.containing(u.insn.0).map(|l| l.start));
+            if let Some(func) = owner {
+                by_fn.entry(func).or_default().push(h);
             }
         }
     }
@@ -837,7 +865,8 @@ pub(crate) fn harvest_image_for_db(
     let icf_rvas = locator_synth::detect_icf_shared_rvas(&catalog);
 
     let primary_rvas = collect_primary_rvas(image, &func_index);
-    let mut string_hashes = collect_string_hashes(&catalog);
+    let leaves = leaf::find(image, leaf_candidates(&catalog, &call_graph));
+    let mut string_hashes = collect_string_hashes(&catalog, &leaves);
     let mut rtti_slot_hashes = collect_rtti_slot_hashes(&catalog, &icf_rvas);
     let mut registry_hashes = collect_registry_hashes(&catalog);
 
@@ -845,8 +874,30 @@ pub(crate) fn harvest_image_for_db(
     let mut functions = Vec::with_capacity(primary_rvas.len());
     let mut consts_scratch = Vec::with_capacity(32);
 
-    for rva in primary_rvas {
-        let ranges = func_index.ranges(Rva(rva));
+    // Leaves are numbered after every function with unwind data, so the IDs of those
+    // stay what an index built without leaves gave them.
+    let starts =
+        primary_rvas
+            .into_iter()
+            .map(|rva| (rva, None))
+            .chain(leaves.functions.iter().map(|l| {
+                let rf = RuntimeFunction {
+                    begin: l.start,
+                    end: l.end,
+                    unwind: 0,
+                };
+                (l.start, Some(rf))
+            }));
+
+    for (rva, leaf_range) in starts {
+        let leaf_slice;
+        let ranges = match leaf_range {
+            Some(rf) => {
+                leaf_slice = [rf];
+                &leaf_slice[..]
+            }
+            None => func_index.ranges(Rva(rva)),
+        };
         let decoded = decode_function_summary(image, rva, ranges, &mut consts_scratch);
         let func_rva = Rva(rva);
         let callee_degree = u32::try_from(call_graph.callees(func_rva).len()).unwrap_or(u32::MAX);
@@ -874,6 +925,7 @@ pub(crate) fn harvest_image_for_db(
             chunk_count: decoded.chunk_count,
             icf_shared: icf_rvas.contains(&rva),
             prologue: decoded.prologue,
+            leaf: leaf_range.is_some(),
             fingerprint: FunctionFingerprint {
                 mnemonic_hash: decoded.mnemonic_hash,
                 body_hash: decoded.body_hash,
@@ -932,6 +984,26 @@ pub(crate) fn harvest_image_for_db(
     Ok(HarvestedImage { db, call_graph })
 }
 
+/// Starts that a direct call, an RTTI vtable slot or a registry entry points at: the
+/// evidence [`leaf::find`] accepts for a function with no unwind data.
+fn leaf_candidates(catalog: &Catalog, call_graph: &CallGraph) -> Vec<u32> {
+    let mut out: Vec<u32> = call_graph
+        .to_edges()
+        .calls
+        .into_iter()
+        .map(|(_, to)| to)
+        .collect();
+    for cls in &catalog.classes {
+        for vt in &cls.vtables {
+            out.extend(vt.slots.iter().map(|s| s.0));
+        }
+    }
+    for reg in &catalog.registries {
+        out.extend(reg.entries.iter().map(|e| e.target.0));
+    }
+    out
+}
+
 /// Builds a clean-room universal [`AddressDb`] from `image` in a single `O(N log N)` pass.
 ///
 /// Runs [`FunctionIndex::from_image`], [`CallGraph::build`], [`catalog::harvest`], and
@@ -950,8 +1022,8 @@ pub fn build_address_db(image: &PeImage<'_>, exe_sha256: &str) -> Result<Address
 /// with `fn.<id>` and `vt.<id>` entries and zero AOB signatures.
 ///
 /// Quarantined entries are emitted with sentinel `value = 0` and `quarantined = true`.
-/// Functions flagged `icf_shared` never receive `HookPreference::InlinePrologue`; they
-/// are assigned `RdataVtableSlot` (if primary RTTI slot-backed) or `IntraFuncCallSite`.
+/// Functions flagged `icf_shared`, and leaf functions under 16 bytes, never receive
+/// `HookPreference::InlinePrologue`; they are assigned `RdataVtableSlot` (if primary RTTI slot-backed) or `IntraFuncCallSite`.
 ///
 /// # Errors
 /// Returns an error if `db` has an unsupported schema, invalid build digest, invalid
@@ -984,7 +1056,9 @@ pub fn export_runtime_table(db: &AddressDb, domain: Option<&str>) -> Result<Runt
             ),
             _ => None,
         };
-        let hook_mechanism = if f.icf_shared {
+        // A patch at the start of a short leaf would run into the next function.
+        let short_leaf = f.leaf && f.size < MIN_LEAF_INLINE_HOOK_BYTES;
+        let hook_mechanism = if f.icf_shared || short_leaf {
             if !f.fingerprint.rtti_slot_hashes.is_empty() {
                 Some(HookPreference::RdataVtableSlot)
             } else {
