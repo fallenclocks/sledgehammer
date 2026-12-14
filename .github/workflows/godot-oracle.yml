@@ -1,6 +1,6 @@
 name: Godot match oracle
 
-# N8 stage C: two releases of an open-source engine (Godot 4.2 and 4.3, MIT),
+# N8 stage C: two releases of an open-source engine (Godot 4.4 and 4.5, MIT),
 # built the way games ship (MSVC, /GL /LTCG, /OPT:REF /OPT:ICF) with map files
 # and PDBs. The map files are the function oracle for match-builds; the PDBs are
 # kept as artifacts for the layout and registry oracles to come. Godot binaries,
@@ -27,13 +27,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 4.2 spells the linker option LINKFLAGS, 4.3 spells it linkflags.
-          - version: "4.2"
-            ref: 4.2-stable
-            linkflags_option: LINKFLAGS
-          - version: "4.3"
-            ref: 4.3-stable
-            linkflags_option: linkflags
+          # 4.3 and older do not build with the current Visual Studio 2022 STL
+          # (thorvg: '_Mtx_init_in_situ': identifier not found).
+          - version: "4.4"
+            ref: 4.4-stable
+          - version: "4.5"
+            ref: 4.5-stable
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,7 +53,7 @@ jobs:
           # unless they are asked for again; shipped games have both.
           $flags = "/MAP:$out\godot.map /OPT:REF /OPT:ICF"
           scons platform=windows target=template_release lto=full debug_symbols=yes `
-            "${{ matrix.linkflags_option }}=$flags" -j4
+            "linkflags=$flags" -j4
           if ($LASTEXITCODE -ne 0) { throw "Godot build failed" }
           $exe = Get-ChildItem bin -Filter "godot.windows.template_release.x86_64*.exe" |
             Where-Object { $_.Name -notmatch "console" } | Select-Object -First 1
@@ -71,7 +70,7 @@ jobs:
           retention-days: 30
 
   score:
-    name: Score match-builds and scan-reflection on Godot 4.2 -> 4.3
+    name: Score match-builds and scan-reflection on Godot 4.4 -> 4.5
     needs: build
     runs-on: windows-latest
     steps:
@@ -82,12 +81,12 @@ jobs:
           key: godot-oracle
       - uses: actions/download-artifact@v8
         with:
-          name: godot-4.2
-          path: ${{ runner.temp }}/godot-4.2
+          name: godot-4.4
+          path: ${{ runner.temp }}/godot-4.4
       - uses: actions/download-artifact@v8
         with:
-          name: godot-4.3
-          path: ${{ runner.temp }}/godot-4.3
+          name: godot-4.5
+          path: ${{ runner.temp }}/godot-4.5
       - name: Build the tools
         run: cargo build --release --locked -p sledgehammer-discover
       - name: Score
@@ -95,19 +94,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tool = './target/release/sledgehammer-discover.exe'
-          $old = Join-Path $env:RUNNER_TEMP 'godot-4.2'
-          $new = Join-Path $env:RUNNER_TEMP 'godot-4.3'
+          $old = Join-Path $env:RUNNER_TEMP 'godot-4.4'
+          $new = Join-Path $env:RUNNER_TEMP 'godot-4.5'
           $report = Join-Path $env:RUNNER_TEMP 'match-report.json'
           & $tool match-builds --old-exe "$old/godot.exe" --new-exe "$new/godot.exe" --out-report $report
           if ($LASTEXITCODE -ne 0) { throw "match-builds failed" }
           python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" | Tee-Object -Variable table
           $scoreExit = $LASTEXITCODE
           python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" --json > (Join-Path $env:RUNNER_TEMP 'match-score.json')
-          foreach ($v in @('4.2', '4.3')) {
+          foreach ($v in @('4.4', '4.5')) {
             & $tool scan-reflection --exe (Join-Path $env:RUNNER_TEMP "godot-$v/godot.exe") --out (Join-Path $env:RUNNER_TEMP "reflection-$v.json")
             if ($LASTEXITCODE -ne 0) { throw "scan-reflection ($v) failed" }
           }
-          "## Godot 4.2 -> 4.3, match-builds against the map files`n" >> $env:GITHUB_STEP_SUMMARY
+          "## Godot 4.4 -> 4.5, match-builds against the map files`n" >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
           $table >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
