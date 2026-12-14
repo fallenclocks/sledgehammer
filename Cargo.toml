@@ -28,7 +28,7 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/fallenclocks/sledgehammer"
-rust-version = "1.85"
+rust-version = "1.89"
 publish = false
 
 # Release guards (scripts/release-guard.py, CI job "Release guards").

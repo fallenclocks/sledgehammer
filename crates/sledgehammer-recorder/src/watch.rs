@@ -154,7 +154,7 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
             unsafe { RtlLookupFunctionEntry(at, &raw mut image_base, std::ptr::null_mut()) };
         if entry.is_null() {
             // Leaf function: the return address is on top of this thread's own stack.
-            if c.0.Rsp == 0 || c.0.Rsp % 8 != 0 {
+            if c.0.Rsp == 0 || !c.0.Rsp.is_multiple_of(8) {
                 break;
             }
             // SAFETY: The live, aligned stack pointer of the stopped thread (this one).

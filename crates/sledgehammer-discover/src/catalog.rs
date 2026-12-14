@@ -382,7 +382,9 @@ fn pointer_tables(
     let mut out = Vec::new();
     for (section, bytes) in image.data_sections() {
         let slots: Vec<Slot> = bytes
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| {
                 let mut v = [0u8; 8];
                 v.copy_from_slice(c);
