@@ -111,7 +111,14 @@ def only_hashed(names: set[Identity]) -> bool:
 
 def own_name(name: str) -> str:
     """`?insert@?$Vector@UVector3@@@@QEAA...` -> `insert`, loosened like `loose_name`."""
-    own = name[1:].split("@", 1)[0] if name.startswith("?") else name.split("@", 1)[0]
+    if name.startswith("??") and not name.startswith("??$"):
+        # A special member (`??0` constructor, `??1` destructor, `??_G` deleting
+        # destructor, an operator): its code is its own name.
+        own = name[2:4] if name[2:3] == "_" else name[2:3]
+    elif name.startswith("?"):
+        own = name[1:].split("@", 1)[0]
+    else:
+        own = name.split("@", 1)[0]
     return re.sub(r"[0-9]+", "#", own.lower().replace("_", ""))
 
 

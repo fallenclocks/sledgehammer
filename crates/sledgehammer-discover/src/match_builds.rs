@@ -322,7 +322,7 @@ impl<'a> MatchState<'a> {
                 let Some(Some(v)) = new_by_hash.get(&h).copied() else {
                     continue;
                 };
-                if need_compatible_size && !close_byte_size(f.size, self.new_fns[v].size) {
+                if need_compatible_size && !sizes_agree(f, self.new_fns[v]) {
                     // The same key on bodies of unrelated sizes: the key moved.
                     self.ambiguous_flag[u] = true;
                     continue;
@@ -586,10 +586,14 @@ impl<'a> MatchState<'a> {
                 let Some(hit) = hit else { continue };
                 let v = hit.new_idx;
                 let (mut agree, mut against) = (0u32, 0u32);
-                for (old_side, new_side) in [
+                let mut agree_callers = 0u32;
+                for (side, (old_side, new_side)) in [
                     (&old_adj.callers[u], &new_adj.callers[v]),
                     (&old_adj.callees[u], &new_adj.callees[v]),
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     for &x in old_side {
                         if x as usize == u {
                             continue;
@@ -599,13 +603,22 @@ impl<'a> MatchState<'a> {
                         };
                         if new_side.binary_search(&y).is_ok() {
                             agree += 1;
+                            agree_callers += u32::from(side == 0);
                         } else {
                             against += 1;
                         }
                     }
                 }
                 let contradicted = against > 0 && (agree == 0 || against > agree.saturating_mul(3));
-                if contradicted || self.absorbed_by_caller(u, v, agree, old_adj, new_adj) {
+                let absorbed = || {
+                    let to_new = |w: u32| self.old_match[w as usize].map(|h| h.new_idx as u32);
+                    let to_old = |w: u32| self.new_matched_to[w as usize].map(|i| i as u32);
+                    // `u` inlined into a caller in the new build, or a callee inlined
+                    // into `u`'s partner in the old one (`v` is then that callee).
+                    absorbed_by_caller(u, v, agree_callers, old_adj, new_adj, to_new)
+                        || absorbed_by_caller(v, u, agree_callers, new_adj, old_adj, to_old)
+                };
+                if contradicted || absorbed() {
                     undo.push((u, v));
                 }
             }
@@ -621,54 +634,6 @@ impl<'a> MatchState<'a> {
                 self.contradicted += 1;
             }
         }
-    }
-
-    /// `true` when `v` looks more like an unmatched caller `x` of `u` than like `u`:
-    /// the build inlined `u` into `x`, and `x` now carries `u`'s strings or body.
-    /// Evidence for `v` being `x`: functions that call `x` but not `u` whose partners
-    /// call `v`, and functions `x` calls but `u` does not whose partners `v` calls.
-    /// It must reach the support `u`'s own neighbours give the pair (`agree`).
-    fn absorbed_by_caller(
-        &self,
-        u: usize,
-        v: usize,
-        agree: u32,
-        old_adj: &DenseAdjacency,
-        new_adj: &DenseAdjacency,
-    ) -> bool {
-        let partner = |w: u32| self.old_match[w as usize].map(|h| h.new_idx as u32);
-        for &x in &old_adj.callers[u] {
-            let xi = x as usize;
-            if xi == u || self.old_match[xi].is_some() {
-                continue;
-            }
-            if old_adj.callers[xi].len() > MAX_HUB_DEGREE
-                || old_adj.callees[xi].len() > MAX_HUB_DEGREE
-            {
-                continue;
-            }
-            let mut like_x = 0u32;
-            for &w in &old_adj.callers[xi] {
-                if w == x || old_adj.callers[u].binary_search(&w).is_ok() {
-                    continue;
-                }
-                if partner(w).is_some_and(|p| new_adj.callers[v].binary_search(&p).is_ok()) {
-                    like_x += 1;
-                }
-            }
-            for &c in &old_adj.callees[xi] {
-                if c as usize == u || c == x || old_adj.callees[u].binary_search(&c).is_ok() {
-                    continue;
-                }
-                if partner(c).is_some_and(|p| new_adj.callees[v].binary_search(&p).is_ok()) {
-                    like_x += 1;
-                }
-            }
-            if like_x > 0 && like_x >= agree {
-                return true;
-            }
-        }
-        false
     }
 
     /// Pass 2: iterative bijective call-graph wave propagation (up to 8 rounds).
@@ -981,6 +946,66 @@ impl<'a> MatchState<'a> {
         };
         (report, old_to_new_idx, self.new_matched_to)
     }
+}
+
+/// `true` when `b` (in build B) looks more like an unmatched caller `x` of `a` (in
+/// build A) than like `a`: B inlined `a` into `x`, and `x` now carries `a`'s strings
+/// or body. Evidence for `b` being `x`: functions that call `x` but not `a` whose
+/// partners call `b`, and functions `x` calls but `a` does not whose partners `b`
+/// calls. It must reach the support `a`'s own callers give the pair (`agree`).
+/// `partner` maps a function of A to its partner in B, if any; a caller with a
+/// partner is not a candidate.
+fn absorbed_by_caller(
+    a: usize,
+    b: usize,
+    agree: u32,
+    a_adj: &DenseAdjacency,
+    b_adj: &DenseAdjacency,
+    partner: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    for &x in &a_adj.callers[a] {
+        let xi = x as usize;
+        if xi == a || partner(x).is_some() {
+            continue;
+        }
+        if a_adj.callers[xi].len() > MAX_HUB_DEGREE || a_adj.callees[xi].len() > MAX_HUB_DEGREE {
+            continue;
+        }
+        let mut like_x = 0u32;
+        for &w in &a_adj.callers[xi] {
+            if w == x || a_adj.callers[a].binary_search(&w).is_ok() {
+                continue;
+            }
+            if partner(w).is_some_and(|p| b_adj.callers[b].binary_search(&p).is_ok()) {
+                like_x += 1;
+            }
+        }
+        for &c in &a_adj.callees[xi] {
+            if c as usize == a || c == x || a_adj.callees[a].binary_search(&c).is_ok() {
+                continue;
+            }
+            if partner(c).is_some_and(|p| b_adj.callees[b].binary_search(&p).is_ok()) {
+                like_x += 1;
+            }
+        }
+        if like_x > 0 && like_x >= agree {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether two bodies a slot pairs are plausibly one function: sizes close, or sizes
+/// compatible and some part of the bodies the same (shape, constants or a string).
+fn sizes_agree(old_fn: &FunctionRecord, new_fn: &FunctionRecord) -> bool {
+    if close_byte_size(old_fn.size, new_fn.size) {
+        return true;
+    }
+    let (o, n) = (&old_fn.fingerprint, &new_fn.fingerprint);
+    compatible_cfg_size(old_fn.size, new_fn.size)
+        && ((o.cfg_hash != 0 && o.cfg_hash == n.cfg_hash)
+            || (o.const_hash != 0 && o.const_hash == n.const_hash)
+            || count_shared_sorted(&o.string_hashes, &n.string_hashes) > 0)
 }
 
 fn compatible_cfg_size(old_size: u32, new_size: u32) -> bool {
