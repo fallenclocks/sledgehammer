@@ -11,12 +11,62 @@
 
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 use crate::ledger::{patch_ledger, PatchState};
 use crate::{HookError, HookErrorKind, HookMechanism};
 
 /// Maximum number of virtual method slots supported by [`InstanceShadowVtable`].
 pub const MAX_SHADOW_VTABLE_SLOTS: usize = 4096;
+
+/// Words in front of slot 0 that belong to a vtable. MSVC x64 keeps the pointer to the
+/// RTTI Complete Object Locator at `vftable[-1]`; `typeid` and `dynamic_cast` reach it
+/// through the object's vtable pointer, so a copy without it breaks them.
+pub const VTABLE_META_SLOTS: usize = 1;
+
+/// Shadow copies made so far, by `(original vtable, slot count, hooked slot, detour)`.
+/// Every instance hooked the same way shares one copy.
+type ShadowKey = (usize, usize, usize, usize);
+
+/// Returns the shared shadow copy for `key` (the address of its slot 0), making it on
+/// first use.
+///
+/// A copy is never freed: a thread that read an object's vtable pointer just before a
+/// restore may still be about to call through it. Sharing keeps the total small.
+///
+/// # Safety
+///
+/// `orig_vtable` must have [`VTABLE_META_SLOTS`] readable words in front of it and
+/// `slot_count` readable words from it.
+#[allow(unsafe_code)]
+unsafe fn shared_shadow(
+    orig_vtable: *const usize,
+    slot_count: usize,
+    hook_slot: usize,
+    detour: usize,
+) -> *const usize {
+    static SHADOWS: OnceLock<Mutex<BTreeMap<ShadowKey, usize>>> = OnceLock::new();
+    let key = (orig_vtable as usize, slot_count, hook_slot, detour);
+    let mut shadows = SHADOWS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot0 = *shadows.entry(key).or_insert_with(|| {
+        // SAFETY: The caller guarantees the words in front of and from `orig_vtable`.
+        let whole = unsafe {
+            core::slice::from_raw_parts(
+                orig_vtable.sub(VTABLE_META_SLOTS),
+                VTABLE_META_SLOTS + slot_count,
+            )
+        };
+        let mut copy = whole.to_vec().into_boxed_slice();
+        copy[VTABLE_META_SLOTS + hook_slot] = detour;
+        let copy: &'static mut [usize] = Box::leak(copy);
+        copy[VTABLE_META_SLOTS..].as_ptr() as usize
+    });
+    slot0 as *const usize
+}
 
 /// Callback used by [`RdataVtableSlotGuard::install_with_protect`] to toggle write
 /// access around a vtable slot before and after an atomic pointer swap.
@@ -40,14 +90,14 @@ pub type SlotProtectFn = unsafe fn(
 pub struct InstanceShadowVtable {
     instance_vptr_slot: *mut *const usize,
     orig_vtable: *const usize,
-    shadow_raw: *mut [usize],
+    shadow_vtable: *const usize,
     hook_slot: usize,
     original_fn: usize,
     active: bool,
 }
 
-// SAFETY: `InstanceShadowVtable` owns the heap-allocated `shadow_raw` slice and
-// only touches `instance_vptr_slot` through atomic pointer stores during `restore`.
+// SAFETY: `InstanceShadowVtable` points at a shadow copy that is never freed and only
+// touches `instance_vptr_slot` through atomic compare-exchanges.
 #[allow(unsafe_code)]
 unsafe impl Send for InstanceShadowVtable {}
 
@@ -59,18 +109,21 @@ unsafe impl Sync for InstanceShadowVtable {}
 impl InstanceShadowVtable {
     /// Installs a shadow vtable on a single object instance's vptr slot.
     ///
-    /// Copies `slot_count` entries from the object's original vtable into a heap
-    /// shadow buffer, replaces `hook_slot` with `detour`, atomically stores the
-    /// shadow vtable pointer into `instance_vptr_slot`, and records the hook in
-    /// [`patch_ledger()`].
+    /// Copies the object's original vtable (the [`VTABLE_META_SLOTS`] words in front
+    /// of it and `slot_count` entries) into a shadow shared by every instance hooked
+    /// the same way, replaces `hook_slot` with `detour`, swaps the shadow into
+    /// `instance_vptr_slot` if it still holds the vtable that was copied, and records
+    /// the hook in [`patch_ledger()`].
     ///
     /// # Safety
     ///
     /// - `instance_vptr_slot` must point to a valid, aligned `*const usize` vtable
     ///   pointer field inside an object that outlives this guard (or until
     ///   [`Self::restore`] is called).
-    /// - The original vtable stored at `*instance_vptr_slot` must contain at least
-    ///   `slot_count` readable `usize` entries and remain valid until restore.
+    /// - The original vtable stored at `*instance_vptr_slot` must have
+    ///   [`VTABLE_META_SLOTS`] readable words in front of it, contain at least
+    ///   `slot_count` readable `usize` entries, and remain valid for the process.
+    /// - `slot_count` must cover every slot the game can call through this object.
     /// - Concurrent accesses to `instance_vptr_slot` must tolerate an atomic
     ///   pointer swap (`Release`/`Acquire`).
     /// - `detour` must be a valid function pointer with the exact ABI and signature
@@ -132,14 +185,25 @@ impl InstanceShadowVtable {
 
         // SAFETY: Caller guarantees `orig_vtable` points to at least `slot_count`
         // readable `usize` entries.
-        let orig_slice = unsafe { core::slice::from_raw_parts(orig_vtable, slot_count) };
-        let mut shadow_box = orig_slice.to_vec().into_boxed_slice();
-        let original_fn = shadow_box[hook_slot];
-        shadow_box[hook_slot] = detour;
+        let original_fn = unsafe { orig_vtable.add(hook_slot).read() };
+        // SAFETY: Caller guarantees the meta words in front and `slot_count` entries.
+        let shadow_vtable = unsafe { shared_shadow(orig_vtable, slot_count, hook_slot, detour) };
 
-        let shadow_raw: *mut [usize] = Box::into_raw(shadow_box);
-        let shadow_ptr = shadow_raw as *mut usize;
-        vptr_atomic.store(shadow_ptr, Ordering::Release);
+        // Only if the object still has the vtable that was copied. A constructor or a
+        // destructor running on another thread rewrites this pointer.
+        if let Err(found) = vptr_atomic.compare_exchange(
+            orig_vtable.cast_mut(),
+            shadow_vtable.cast_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "the object's vtable pointer changed during install (found {found:p}, expected {orig_vtable:p})"
+                ),
+            ));
+        }
 
         patch_ledger().record(
             instance_vptr_slot as usize,
@@ -151,7 +215,7 @@ impl InstanceShadowVtable {
         Ok(Self {
             instance_vptr_slot,
             orig_vtable,
-            shadow_raw,
+            shadow_vtable,
             hook_slot,
             original_fn,
             active: true,
@@ -165,28 +229,48 @@ impl InstanceShadowVtable {
         self.original_fn
     }
 
-    /// Returns the address of the heap-allocated shadow vtable.
+    /// Returns the address of slot 0 of the shadow vtable (shared, never freed).
     #[must_use]
     pub fn shadow_vtable_ptr(&self) -> *const usize {
-        self.shadow_raw as *const usize
+        self.shadow_vtable
     }
 
-    /// Restores the instance's original vtable pointer and marks the ledger entry
-    /// as disabled. Idempotent.
+    /// Puts the instance's original vtable pointer back if the instance still holds
+    /// this hook's shadow, and marks the ledger entry as disabled. Does nothing once it
+    /// has succeeded; after an error it can be called again.
+    ///
+    /// # Errors
+    ///
+    /// [`HookErrorKind::PatchConflict`] when the pointer is no longer the shadow: the
+    /// object was destroyed (destructors rewrite the pointer, and the memory may hold
+    /// another object by now) or another hook sits on top. Nothing is written then.
     ///
     /// # Safety
     ///
-    /// `instance_vptr_slot` must still point to a live, writable vptr field when
-    /// this guard is active.
+    /// `instance_vptr_slot` must still be mapped, writable memory.
     #[allow(unsafe_code)]
-    pub unsafe fn restore(&mut self) {
+    pub unsafe fn restore(&mut self) -> Result<(), HookError> {
         if !self.active {
-            return;
+            return Ok(());
         }
         // SAFETY: Caller guarantees `instance_vptr_slot` remains valid until restore/Drop.
         let vptr_atomic =
             unsafe { AtomicPtr::from_ptr(self.instance_vptr_slot.cast::<*mut usize>()) };
-        vptr_atomic.store(self.orig_vtable.cast_mut(), Ordering::Release);
+        if let Err(found) = vptr_atomic.compare_exchange(
+            self.shadow_vtable.cast_mut(),
+            self.orig_vtable.cast_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            // Still active: a hook stacked on top can come off first, then this one.
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "the object's vtable pointer is no longer this hook's shadow (found {found:p}); it was left as found"
+                ),
+            ));
+        }
+        self.active = false;
         patch_ledger().record(
             self.instance_vptr_slot as usize,
             HookMechanism::InstanceShadowVtable {
@@ -195,18 +279,21 @@ impl InstanceShadowVtable {
             0,
             PatchState::Disabled,
         );
-        self.active = false;
+        Ok(())
     }
 }
 
 impl Drop for InstanceShadowVtable {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: Guard contract guarantees the instance outlives `Drop` unless
-        // already explicitly restored.
-        unsafe {
-            self.restore();
-            drop(Box::from_raw(self.shadow_raw));
+        // SAFETY: Guard contract guarantees the instance memory outlives `Drop` unless
+        // already explicitly restored. The shadow itself is never freed.
+        if let Err(err) = unsafe { self.restore() } {
+            tracing::warn!(
+                instance_vptr_slot = format_args!("{:p}", self.instance_vptr_slot),
+                error = %err,
+                "instance vtable hook was not taken out on drop"
+            );
         }
     }
 }

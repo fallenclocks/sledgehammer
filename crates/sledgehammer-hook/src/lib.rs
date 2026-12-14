@@ -40,6 +40,7 @@ pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_
 pub use prologue::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
     InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,
+    VTABLE_META_SLOTS,
 };
 
 #[cfg(windows)]
@@ -102,6 +103,13 @@ pub enum HookErrorKind {
     CallSiteNotFound,
     /// Target or detour address lies beyond ±2 GiB of the `E8 rel32` call site.
     DisplacementOutOfRange,
+    /// The four operand bytes of the call cross a cache line, so they cannot be
+    /// replaced in one atomic step while other threads may run the call. Hook another
+    /// call site or use another mechanism.
+    CallSiteStraddlesCacheLine,
+    /// The bytes or the pointer to replace no longer hold what this hook expects:
+    /// something else patched the same place. Nothing was written.
+    PatchConflict,
     /// Any other engine error; the message has the details.
     Other,
 }

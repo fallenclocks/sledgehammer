@@ -291,12 +291,23 @@ fn instance_shadow_vtable_redirects_single_instance_without_modifying_shared_vta
         orig(this, x).wrapping_add(1000)
     }
 
-    static SHARED_VTABLE: MockVtable = MockVtable {
-        compute: orig_compute,
-        secondary: orig_secondary,
-    };
+    /// A vtable as the compiler lays it out: the RTTI locator word, then the slots.
+    #[repr(C)]
+    struct MockVtableBlock {
+        locator: usize,
+        table: MockVtable,
+    }
 
-    let shared_ptr = (&raw const SHARED_VTABLE).cast::<usize>();
+    static SHARED_BLOCK: MockVtableBlock = MockVtableBlock {
+        locator: 0x5157_7711,
+        table: MockVtable {
+            compute: orig_compute,
+            secondary: orig_secondary,
+        },
+    };
+    static SHARED_VTABLE: &MockVtable = &SHARED_BLOCK.table;
+
+    let shared_ptr = (&raw const SHARED_BLOCK.table).cast::<usize>();
     // Keep mock instances inside `UnsafeCell` and interact strictly via raw pointers
     // derived from `.get()` so Stacked/Tree Borrows provenance stays valid across
     // `InstanceShadowVtable::install`, virtual calls, and `Drop`.

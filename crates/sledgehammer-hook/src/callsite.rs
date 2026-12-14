@@ -5,8 +5,6 @@
 //! prologue. Instruction boundaries are walked with [`sledgehammer_scan::x64::decode_insn`]
 //! so `0xE8` bytes inside immediates or displacements never produce false matches.
 
-use core::sync::atomic::{fence, AtomicU32, Ordering};
-
 use sledgehammer_scan::x64::decode_insn;
 
 use crate::ledger::{patch_ledger, PatchState};
@@ -386,22 +384,47 @@ impl IntraFuncCallSiteHook {
         let new_rel32 = compute_rel32(info.call_site_va, detour_va)?;
         let rel_addr = info.call_site_va + 1;
         let call_rva = compute_call_rva(info.call_site_va);
+        if straddles_cache_line(rel_addr) {
+            return Err(HookError::new(
+                HookErrorKind::CallSiteStraddlesCacheLine,
+                format!(
+                    "the rel32 of the call at {:#x} crosses a cache line and cannot be replaced atomically",
+                    info.call_site_va
+                ),
+            ));
+        }
 
         if let Some(protect) = protect_fn {
             // SAFETY: Caller guarantees `protect` handles `[rel_addr, rel_addr + 4)`.
             unsafe { protect(rel_addr, 4, true)? };
         }
 
-        // SAFETY: `[rel_addr, rel_addr + 4)` is now writable and valid.
-        unsafe { write_rel32(rel_addr, new_rel32) };
+        // SAFETY: `[rel_addr, rel_addr + 4)` is writable, valid and inside one cache line.
+        let swapped = unsafe { patch_rel32(rel_addr, info.original_rel32, new_rel32) };
 
-        if let Some(protect) = protect_fn {
+        let reprotected = match protect_fn {
             // SAFETY: Restoring protection on `[rel_addr, rel_addr + 4)`.
-            if let Err(err) = unsafe { protect(rel_addr, 4, false) } {
-                // SAFETY: Memory is still writable; roll back original displacement before returning error.
-                unsafe { write_rel32(rel_addr, info.original_rel32) };
-                return Err(err);
-            }
+            Some(protect) => unsafe { protect(rel_addr, 4, false) },
+            None => Ok(()),
+        };
+        if let Err(found) = swapped {
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "the call at {:#x} changed while it was being hooked (rel32 {found:#x}, expected {:#x})",
+                    info.call_site_va, info.original_rel32
+                ),
+            ));
+        }
+        // The hook is in place and works. A page that could not be put back to its old
+        // protection is reported, but taking the hook out again would need the same
+        // protection change that just failed.
+        if let Err(err) = reprotected {
+            tracing::warn!(
+                call_site_va = format_args!("{:#x}", info.call_site_va),
+                error = %err,
+                "call site hooked, but its page protection could not be restored"
+            );
         }
 
         patch_ledger().record(
@@ -481,14 +504,35 @@ impl IntraFuncCallSiteHook {
         }
 
         let rel_addr = self.call_site_va + 1;
+        // Only take out what this hook put in. If the bytes are no longer ours, another
+        // patch sits on top: restoring the old displacement would silently remove it.
+        let ours = compute_rel32(self.call_site_va, self.detour_va)?;
         if let Some(protect) = self.protect_fn {
             // SAFETY: Caller guarantees `protect` can make `[rel_addr, rel_addr + 4)` writable.
             unsafe { protect(rel_addr, 4, true)? };
         }
 
-        // SAFETY: `[rel_addr, rel_addr + 4)` is writable and valid.
-        unsafe { write_rel32(rel_addr, self.original_rel32) };
+        // SAFETY: `[rel_addr, rel_addr + 4)` is writable, valid and inside one cache line
+        // (checked at install).
+        let swapped = unsafe { patch_rel32(rel_addr, ours, self.original_rel32) };
 
+        let reprotected = match self.protect_fn {
+            // SAFETY: Restoring prior page protection on `[rel_addr, rel_addr + 4)`.
+            Some(protect) => unsafe { protect(rel_addr, 4, false) },
+            None => Ok(()),
+        };
+        if let Err(found) = swapped {
+            // Still active, and the ledger keeps saying Enabled: the site does not call
+            // the original yet. The caller may try again once the other patch is gone.
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "the call at {:#x} no longer holds this hook (rel32 {found:#x}); it was left as found, keep the detour loaded",
+                    self.call_site_va
+                ),
+            ));
+        }
+        self.active = false;
         patch_ledger().record(
             self.call_site_va,
             HookMechanism::IntraFuncCallSite {
@@ -497,14 +541,7 @@ impl IntraFuncCallSiteHook {
             4,
             PatchState::Disabled,
         );
-        self.active = false;
-
-        if let Some(protect) = self.protect_fn {
-            // SAFETY: Restoring prior page protection on `[rel_addr, rel_addr + 4)`.
-            unsafe { protect(rel_addr, 4, false)? };
-        }
-
-        Ok(())
+        reprotected
     }
 }
 
@@ -535,25 +572,37 @@ fn compute_call_rva(call_site_va: usize) -> u32 {
     0
 }
 
-/// Writes the 4-byte `rel32` displacement at `rel_addr` and flushes the Windows instruction cache.
+/// Bytes per cache line on every x86-64 processor this runs on.
+const CACHE_LINE: usize = 64;
+
+/// `true` when the four bytes at `addr` cross a cache-line boundary. Three of every 64
+/// start positions do.
+const fn straddles_cache_line(addr: usize) -> bool {
+    addr % CACHE_LINE > CACHE_LINE - 4
+}
+
+/// Replaces the `rel32` at `rel_addr` with `new` in one atomic step if it still holds
+/// `expected`, then flushes the instruction cache. Returns the value found when it was
+/// not `expected`; nothing is written then.
+///
+/// Another thread running the call sees the old displacement or the new one, never a
+/// mix, because the caller has ruled out operands that cross a cache line: a store
+/// inside one line reaches instruction fetch on other cores whole. That is the rule
+/// HotSpot and DynamoRIO patch live calls by; it is practice, not a promise in the
+/// processor manuals, which say that instruction fetch can pass locked instructions.
+/// The lock prefix is here for the compare: nothing is written unless the operand
+/// still holds `expected`.
 ///
 /// # Safety
 ///
-/// `[rel_addr, rel_addr + 4)` must be valid, writable process memory.
+/// `[rel_addr, rel_addr + 4)` must be valid, writable process memory inside one cache line.
 #[allow(unsafe_code)]
-unsafe fn write_rel32(rel_addr: usize, rel32: i32) {
-    let bytes = rel32.to_le_bytes();
-    let ptr = rel_addr as *mut u32;
-    if ptr.is_aligned() {
-        // SAFETY: `ptr` is non-null, 4-byte aligned, and writable.
-        let atomic = unsafe { AtomicU32::from_ptr(ptr) };
-        atomic.store(u32::from_ne_bytes(bytes), Ordering::Release);
-    } else {
-        // SAFETY: `[rel_addr, rel_addr + 4)` is valid writable memory; `write_unaligned` handles
-        // arbitrary call-site alignments cleanly without UB.
-        unsafe { core::ptr::write_unaligned(rel_addr as *mut [u8; 4], bytes) };
-        fence(Ordering::Release);
-    }
+unsafe fn patch_rel32(rel_addr: usize, expected: i32, new: i32) -> Result<(), i32> {
+    // SAFETY: Forwarded from the caller's contract.
+    let bits = |v: i32| u32::from_ne_bytes(v.to_ne_bytes());
+    // SAFETY: Forwarded from the caller's contract.
+    unsafe { cas_u32_unaligned(rel_addr, bits(expected), bits(new)) }
+        .map_err(|found| i32::from_ne_bytes(found.to_ne_bytes()))?;
 
     #[cfg(windows)]
     {
@@ -565,4 +614,40 @@ unsafe fn write_rel32(rel_addr: usize, rel32: i32) {
             FlushInstructionCache(GetCurrentProcess(), rel_addr as *const core::ffi::c_void, 4);
         }
     }
+    Ok(())
+}
+
+/// Atomic compare-exchange of four bytes at any alignment.
+///
+/// # Safety
+///
+/// `[addr, addr + 4)` must be valid, writable memory.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+unsafe fn cas_u32_unaligned(addr: usize, expected: u32, new: u32) -> Result<(), u32> {
+    let mut found = expected;
+    // SAFETY: The caller guarantees the four bytes are writable. `lock cmpxchg` compares
+    // them with EAX and stores `new` only when they are equal; EAX ends up holding what
+    // was there. It touches no stack and no other memory.
+    unsafe {
+        core::arch::asm!(
+            "lock cmpxchg dword ptr [{p}], {new:e}",
+            p = in(reg) addr,
+            new = in(reg) new,
+            inout("eax") found,
+            options(nostack),
+        );
+    }
+    if found == expected {
+        Ok(())
+    } else {
+        Err(found)
+    }
+}
+
+/// Call-site hooks exist for x86-64 only.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+unsafe fn cas_u32_unaligned(_addr: usize, expected: u32, _new: u32) -> Result<(), u32> {
+    Err(!expected)
 }
