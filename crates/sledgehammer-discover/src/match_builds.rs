@@ -516,21 +516,6 @@ impl<'a> MatchState<'a> {
         };
         let old_coarse = coarse_counts(&self.old_fns);
         let new_coarse = coarse_counts(&self.new_fns);
-        // A second, looser likeness: the same shape and constants with other
-        // instructions (one operation swapped for another, as in a variant).
-        let shape_counts = |fns: &[&FunctionRecord]| {
-            let mut counts: HashMap<(u64, u64), u32> = HashMap::new();
-            for f in fns {
-                if f.fingerprint.cfg_hash != 0 {
-                    *counts
-                        .entry((f.fingerprint.cfg_hash, f.fingerprint.const_hash))
-                        .or_default() += 1;
-                }
-            }
-            counts
-        };
-        let old_shape = shape_counts(&self.old_fns);
-        let new_shape = shape_counts(&self.new_fns);
         let mut old_by_fp: HashMap<(u64, u64, u64), Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
             if f.fingerprint.body_hash == 0 {
@@ -584,11 +569,8 @@ impl<'a> MatchState<'a> {
                     // instruction set) means the right partner may have changed while
                     // its twin stayed.
                     let coarse = f.fingerprint.mnemonic_hash;
-                    let shape = (f.fingerprint.cfg_hash, f.fingerprint.const_hash);
-                    let lone = old_coarse.get(&coarse) == Some(&1)
-                        && new_coarse.get(&coarse) == Some(&1)
-                        && old_shape.get(&shape).copied().unwrap_or(0) <= 1
-                        && new_shape.get(&shape).copied().unwrap_or(0) <= 1;
+                    let lone =
+                        old_coarse.get(&coarse) == Some(&1) && new_coarse.get(&coarse) == Some(&1);
                     if !lone {
                         self.ambiguous_flag[u] = true;
                     } else if self.new_fns[v].size >= MIN_EXACT_FP_BYTES {
@@ -679,17 +661,8 @@ impl<'a> MatchState<'a> {
                     hit.reason,
                     MatchReason::ExactUniqueStrings | MatchReason::ExactFingerprint
                 );
-                // A string set alone is not a name either: strings move to a new
-                // helper or into a caller. Without a vouching caller, the bodies must
-                // also agree on something (shape, instructions or constants).
-                let strings_alone = hit.reason == MatchReason::ExactUniqueStrings
-                    && agree_callers == 0
-                    && !bodies_agree(self.old_fns[u], self.new_fns[v]);
-                let unsupported = final_check
-                    && round == 0
-                    && body_only
-                    && agree_callers == 0
-                    && (has_callers || strings_alone);
+                let unsupported =
+                    final_check && round == 0 && body_only && has_callers && agree_callers == 0;
                 if contradicted || unsupported || absorbed() {
                     undo.push((u, v));
                 }
@@ -1078,15 +1051,6 @@ fn sizes_agree(old_fn: &FunctionRecord, new_fn: &FunctionRecord) -> bool {
         && ((o.cfg_hash != 0 && o.cfg_hash == n.cfg_hash)
             || (o.const_hash != 0 && o.const_hash == n.const_hash)
             || count_shared_sorted(&o.string_hashes, &n.string_hashes) > 0)
-}
-
-/// Whether two bodies share their instruction sequence, their shape or their
-/// constants: evidence about the code itself, apart from strings and sizes.
-fn bodies_agree(old_fn: &FunctionRecord, new_fn: &FunctionRecord) -> bool {
-    let (o, n) = (&old_fn.fingerprint, &new_fn.fingerprint);
-    (o.mnemonic_hash != 0 && o.mnemonic_hash == n.mnemonic_hash)
-        || (o.cfg_hash != 0 && o.cfg_hash == n.cfg_hash)
-        || (o.const_hash != 0 && o.const_hash == n.const_hash)
 }
 
 fn compatible_cfg_size(old_size: u32, new_size: u32) -> bool {

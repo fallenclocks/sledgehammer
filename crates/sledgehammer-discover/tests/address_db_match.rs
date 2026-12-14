@@ -826,13 +826,10 @@ fn match_builds_fails_closed_on_callgraph_wave_conflict() {
         text.put_lea_rcx(0x104, s_caller);
         text.put_call(0x10B, twin_a);
         text.put_call(0x110, twin_b);
-        // A constant the edited caller keeps: its body still agrees with the new
-        // one on something besides its string.
-        text.put(0x115, &mov_eax_imm(0x5EED_CA11));
-        text.put(0x11A, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        text.put(0x115, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
 
         let pdata_entries = vec![
-            (caller, caller + 31, plain_unwind),
+            (caller, caller + 26, plain_unwind),
             (twin_a, twin_a + 14, plain_unwind),
             (twin_b, twin_b + 14, plain_unwind),
         ];
@@ -865,11 +862,10 @@ fn match_builds_fails_closed_on_callgraph_wave_conflict() {
         let caller = text.put(0x180, &[0x48, 0x83, 0xEC, 0x28]);
         text.put_lea_rcx(0x184, s_caller);
         text.put_call(0x18B, only_twin);
-        text.put(0x190, &mov_eax_imm(0x5EED_CA11));
-        text.put(0x195, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        text.put(0x190, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
 
         let pdata_entries = vec![
-            (caller, caller + 26, plain_unwind),
+            (caller, caller + 21, plain_unwind),
             (only_twin, only_twin + 14, plain_unwind),
         ];
         let pdata_size = (pdata_entries.len() * 12) as u32;
