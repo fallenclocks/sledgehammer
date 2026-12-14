@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Repo content guard (CLEAN_ROOM.md). Fails when git tracks game or binary files,
-# executables under any name, files over 1 MiB, or local recon scratch.
+# executables under any name, files over 1 MiB, local recon scratch, or a per-build
+# JSON artifact (one that describes one executable) outside a fixtures folder.
 # Usage: scripts/content-guard.sh   (run from the repository root)
 set -euo pipefail
 
@@ -22,7 +23,7 @@ while IFS= read -r -d '' f; do
   case "$lower" in
     .sledgehammer-local/*)
       echo "::error file=$f::local recon scratch is tracked in git"; bad=1; continue ;;
-    *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.tar.gz|*.tgz|*.tar|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk|*.gpr|*.rep|*.rep/*|*.jar|*.class)
+    *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.tar.gz|*.tgz|*.tar|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk|*.gpr|*.rep|*.rep/*|*.jar|*.class|*.wav|*.shtrace|*.srt|*.vtt|*.shrt|*.map|*.obj|*.lib|*.exp|*.ilk)
       echo "::error file=$f::binary or game-format file is tracked in git"; bad=1 ;;
   esac
   magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
@@ -34,6 +35,22 @@ while IFS= read -r -d '' f; do
     echo "::error file=$f::file over 1 MiB is tracked in git"; bad=1
   fi
 done < <(git ls-files -z)
+
+# Artifacts of a real executable are plain JSON, which no extension rule sees. A JSON
+# file whose schema is one of the per-build kinds may only live in a fixtures folder,
+# where generated test inputs go.
+per_build='"schema"[[:space:]]*:[[:space:]]*"sledgehammer\.(address-db|runtime-table|match-builds|watchpoint-observation|structure|struct-diff|object-graph|mcp-object-graph|mcp-struct-diff|reflection-scan|rtti-targets|observations|trace|patch-report)/'
+while IFS= read -r -d '' f; do
+  [[ -f "$f" ]] || continue
+  is_allowed "$f" && continue
+  if head -c 4096 -- "$f" | grep -Eq "$per_build"; then
+    case "$f" in
+      */tests/fixtures/*|tests/fixtures/*|scripts/fixtures/*) ;;
+      *)
+        echo "::error file=$f::per-build artifact of an executable outside a fixtures folder"; bad=1 ;;
+    esac
+  fi
+done < <(git ls-files -z -- '*.json' '*.jsonl')
 
 if (( bad == 0 )); then echo "content guard: ok"; fi
 exit $bad

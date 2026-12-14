@@ -3,8 +3,10 @@
 //!
 //! Indexes every primary function (stitching `UNW_FLAG_CHAININFO` cold chunks via
 //! [`FunctionIndex`]) and MSVC RTTI vtable in a PE32+ executable using strictly
-//! `O(N)` / `O(N log N)` passes and clean-room structural hashes only: zero plaintext game
-//! strings and zero raw code bytes are stored inside [`AddressDb`].
+//! `O(N)` / `O(N log N)` passes and clean-room structural hashes: no plaintext game
+//! strings are stored inside [`AddressDb`]. Each function's masked `prologue` invariant
+//! does keep 8 to 16 of the executable's own code bytes, so a database or a runtime table
+//! exported from it carries that much code per function.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -37,7 +39,7 @@ const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
 
 /// Clean-room structural fingerprint for one primary function across all stitched `.pdata`
-/// chunks. Contains zero plaintext strings and zero raw code bytes.
+/// chunks. Contains no plaintext strings; `prologue` keeps up to 16 masked code bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionFingerprint {

@@ -23,7 +23,7 @@ sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 sledgehammer-seh = { path = "../sledgehammer-seh" }
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "intel"] }
 sha2 = "0.11"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
