@@ -401,6 +401,7 @@ mod tests {
             reason: MatchReason::ExactFingerprint,
             score: 100,
             confidence_margin: 10,
+            leaf: false,
         };
         // match-builds carries handlers 0, 1, 2 right, and sends 3 to handler 2.
         let report = MatchReport {
