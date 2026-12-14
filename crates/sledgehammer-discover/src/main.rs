@@ -99,6 +99,13 @@ Private offline projects (share only the report's counts.json):
                                         and writes sledgehammer.match-calibration/1;
                                         --carry-registries also carries every registry
                                         by key, or by handler when keys rotate (crossmap)
+  subtract-library --exe <game.exe> --lib-exe <ours.exe> --lib-names <names.json>
+        --out <library-match.json> [--book <names.json>] [--max-gap <bytes>]
+        [--min-block <n>] [--json]
+                                        name a public library the game links in from our
+                                        own build of it (sledgehammer.library-names/1):
+                                        exact matches in one block, at archive_matched;
+                                        --book offers them to the game's name book
   scan-reflection --exe <game.exe> --out <reflection.json> [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
@@ -436,6 +443,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "match-builds" {
         return run_match_builds(rest);
+    }
+    if command == "subtract-library" {
+        return run_subtract_library(rest);
     }
     if command == "scan-reflection" {
         return run_scan_reflection(rest);
@@ -4365,5 +4375,137 @@ fn run_narration_align(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_subtract_library(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::library_match::{records, subtract, LibraryNames, SubtractOptions};
+    use sledgehammer_discover::match_builds::match_builds;
+    use sledgehammer_discover::naming::{Offer, NAME_BOOK_FORMAT};
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--exe"
+                | "--lib-exe"
+                | "--lib-names"
+                | "--out"
+                | "--book"
+                | "--max-gap"
+                | "--min-block"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for subtract-library: {flag}"
+            ));
+        }
+    }
+    let need = |f: &str| {
+        flags
+            .get(f)
+            .copied()
+            .ok_or_else(|| format!("subtract-library needs {f}"))
+    };
+    let (exe, lib_exe, lib_names, out) = (
+        need("--exe")?,
+        need("--lib-exe")?,
+        need("--lib-names")?,
+        need("--out")?,
+    );
+    let mut opts = SubtractOptions::default();
+    if let Some(v) = flags.get("--max-gap") {
+        let parsed = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => v.parse(),
+        };
+        opts.max_gap = parsed.map_err(|_| format!("--max-gap: not a number: {v}"))?;
+    }
+    if let Some(v) = flags.get("--min-block") {
+        opts.min_block = v
+            .parse()
+            .map_err(|_| format!("--min-block: not a number: {v}"))?;
+    }
+
+    let names =
+        LibraryNames::from_slice(&read(lib_names)?).map_err(|e| format!("{lib_names}: {e}"))?;
+    let lib_bytes = read(lib_exe)?;
+    let lib_sha = file_sha256(&lib_bytes);
+    let game_bytes = read(exe)?;
+    let game_sha = file_sha256(&game_bytes);
+    let report = match_builds(
+        &image(lib_exe, &lib_bytes)?,
+        &lib_sha,
+        &image(exe, &game_bytes)?,
+        &game_sha,
+    )?;
+    let found = subtract(&names, &report, opts)?;
+    write_pretty_json_atomic(out, &found)?;
+
+    let mut offered = None;
+    if let Some(book_path) = flags.get("--book") {
+        let path = Path::new(book_path);
+        let (mut book, previous) = if path.exists() {
+            let bytes = read(book_path)?;
+            let book =
+                NameBook::open(&bytes, &game_sha).map_err(|e| format!("{book_path}: {e}"))?;
+            (book, Some(file_sha256(&bytes)))
+        } else {
+            (
+                NameBook {
+                    format: NAME_BOOK_FORMAT,
+                    exe_sha256: game_sha.clone(),
+                    names: std::collections::BTreeMap::new(),
+                },
+                None,
+            )
+        };
+        let mut taken = 0usize;
+        for r in records(&found) {
+            if !matches!(book.offer(r), Offer::Kept) {
+                taken += 1;
+            }
+        }
+        book.save(path, &game_sha, previous.as_deref())?;
+        offered = Some((book_path, taken));
+    }
+
+    if json {
+        print(&found)?;
+    } else {
+        let c = found.counts;
+        println!(
+            "subtract-library {} {}: named {} of {} library functions ({} exact, {} call-graph only, {} folded, {} outside the block)",
+            found.library,
+            found.version,
+            c.named,
+            c.library_functions,
+            c.matched_exact,
+            c.matched_wave_only,
+            c.folded,
+            c.outside_block,
+        );
+        match found.block {
+            Some(b) => println!(
+                "  block: {:#x}..={:#x} ({} functions)",
+                b.start, b.end, b.functions
+            ),
+            None => println!("  no single block: nothing named"),
+        }
+        println!("  out: {out}");
+        if let Some((p, n)) = offered {
+            println!("  book: {p} ({n} names taken)");
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
