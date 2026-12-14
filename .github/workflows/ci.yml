@@ -334,7 +334,9 @@ jobs:
           $play = Join-Path $env:RUNNER_TEMP "play.json"
           '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":8000}]}' | Set-Content $play
           # Harvest 1 s after the first frame; the script's last wait leaves time for it.
-          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -NoOpen
+          # The host saves, loads and writes a decoy log (tests/dummy-saves.psd1, passed by
+          # path): the operating-system labels must find its save and load functions.
+          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-saves.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -NoOpen
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
           foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl) {
@@ -343,6 +345,12 @@ jobs:
             Write-Host "::endgroup::"
           }
           if ($code -ne 0) { throw "the record scenario failed in the dummy host (exit code $code)" }
+          $labels = @(Get-Content (Join-Path $run.FullName "results.jsonl") | ConvertFrom-Json | Where-Object { $_.id -eq "record.os_events" })
+          if (-not ($labels | Where-Object { $_.status -eq "PASS" })) { throw "record.os_events did not pass: $($labels | ConvertTo-Json -Compress)" }
+          $events = Get-ChildItem $run.FullName -Recurse -File -Filter *.os-events.json | Select-Object -First 1
+          if (-not $events) { throw "no os-events file in the run folder" }
+          ./target/release/sledgehammer-discover.exe lifecycle $events.FullName --kind save
+          if ($LASTEXITCODE -ne 0) { throw "sledgehammer-discover lifecycle failed on $($events.Name)" }
           $trace = Get-ChildItem $run.FullName -Recurse -Filter *.shtrace | Select-Object -First 1
           if (-not $trace -or $trace.Length -lt 64) { throw "no trace was written" }
           Write-Host "trace: $($trace.Name), $($trace.Length) bytes"

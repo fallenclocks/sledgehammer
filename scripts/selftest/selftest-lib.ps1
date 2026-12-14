@@ -128,6 +128,11 @@ function Import-GameProfileFile([string]$file) {
         # how long WM_CLOSE gets, how long to wait for everything to exit, and a pause
         # after that so Steam and the game's launcher notice the game has gone.
         HelperProcesses = @(); CloseSeconds = 30; ExitWaitSeconds = 180; SettleSeconds = 10
+        # Record scenario: folders whose files are the game's saves ({GameDir},
+        # {Documents}, {LocalAppData}, {SavedGames} and environment variables expand).
+        # A file written there is a save, a file read there a load: free labels for the
+        # discovery tools (sledgehammer-discover lifecycle). Empty: no labels.
+        SaveDirs = @(); SaveDirsResolved = @()
         # 'recommended': warn when Steam is not offline. 'online': the game needs Steam
         # online (RDR2: the Rockstar Games Launcher must validate the copy).
         SteamMode = 'recommended'
@@ -261,7 +266,20 @@ function Expand-ProfilePath([string]$path) {
     # {Documents} follows a Documents folder moved to OneDrive or another drive.
     $docs = [Environment]::GetFolderPath('MyDocuments')
     $local = [Environment]::GetFolderPath('LocalApplicationData')
-    return [Environment]::ExpandEnvironmentVariables($path.Replace('{Documents}', $docs).Replace('{LocalAppData}', $local))
+    $saved = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Saved Games'
+    return [Environment]::ExpandEnvironmentVariables($path.Replace('{Documents}', $docs).Replace('{LocalAppData}', $local).Replace('{SavedGames}', $saved))
+}
+
+function Resolve-SaveDirs($prof, [string]$gameDir) {
+    # The profile's SaveDirs as absolute paths. TODO entries and anything that does not
+    # expand to an absolute path are left out: the tap matches absolute paths only.
+    $out = @()
+    foreach ($d in @($prof.SaveDirs)) {
+        if (-not $d -or (Test-Todo $d)) { continue }
+        $p = (Expand-ProfilePath ([string]$d)).Replace('{GameDir}', $gameDir)
+        if ([System.IO.Path]::IsPathRooted($p) -and $p -notmatch '[{}]') { $out += $p }
+    }
+    return , $out
 }
 
 function Test-SettingsChecks($prof) {
@@ -531,6 +549,8 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
             $plan.play_script = 'play.json'
             $plan.play_start_now = $playStartNow
         }
+        $saveDirs = @($prof.SaveDirsResolved | Where-Object { $_ })
+        if ($saveDirs.Count -gt 0) { $plan.record_save_dirs = $saveDirs }
     }
     return $plan
 }
@@ -804,6 +824,15 @@ function Invoke-Launch($ctx, [string]$scenario) {
             $traces += Get-Item -LiteralPath (Join-Path $launchDir $t.Name)
         }
     }
+    # Record scenario: operating-system labels (saves, loads and the call paths at them,
+    # as function RVAs; no game data).
+    $osEvents = @()
+    if ($scenario -eq 'record' -and (Test-Path -LiteralPath $traceDir)) {
+        foreach ($t in @(Get-ChildItem -LiteralPath $traceDir -Filter '*.os-events.json' -File -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $t.FullName -Destination $launchDir -Force
+            $osEvents += Get-Item -LiteralPath (Join-Path $launchDir $t.Name)
+        }
+    }
     # Record scenario: the in-process harvest (strings, names and call edges; no code).
     $harvests = @()
     $harvestDir = Join-Path $ctx.Paths.Root '_runtime\harvest'
@@ -834,6 +863,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
         Traces     = $traces
         Harvests   = $harvests
         HarvestSeconds = $harvestSeconds
+        OsEvents   = $osEvents
+        ExpectOsEvents = (@($prof.SaveDirsResolved | Where-Object { $_ }).Count -gt 0)
     }
 }
 
@@ -987,6 +1018,18 @@ function Get-LaunchRows($launch) {
         } elseif ($hs -gt 0) {
             $rows += New-Row $sc 'record.harvest_file' 'WARN' "no harvest file: it starts $hs s after the first frame, so the game may have closed first (play longer, or lower -HarvestSeconds)"
         }
+        if ([bool](Get-Prop $launch 'ExpectOsEvents' $false)) {
+            $oe = @(Get-Prop $launch 'OsEvents' @()) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
+            if ($oe) {
+                $rows += New-Row $sc 'record.os_events_file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $oe.Name, ($oe.Length / 1KB), $launch.Dir)
+            } else {
+                $rows += New-Row $sc 'record.os_events_file' 'WARN' 'no os-events file: it is written when the play script ends or the game exits normally'
+            }
+            # The core's verdict on the labels (a FAIL is already listed above).
+            if ($last.ContainsKey('record.os_events') -and $last['record.os_events'].status -ne 'FAIL') {
+                $rows += New-Row $sc 'record.os_events' ([string]$last['record.os_events'].status) ([string]$last['record.os_events'].detail)
+            }
+        }
     }
 
     if ($sc -eq 'full' -or $sc -eq 'late-boot') {
@@ -1028,6 +1071,8 @@ $CheckTitles = @{
     'record.harvest'      = 'The in-process harvest of the running game finished (counts only)'
     'record.live'         = 'The live link for the MCP live_* tools (value scans, watchpoints) is open while recording'
     'record.harvest_file' = 'The harvest file (strings, names, call edges; no code) was copied to the run folder'
+    'record.os_events'    = 'Saves and loads seen in the save folders, and the functions they point at (dummy host: the known save and load functions are found and the decoy is not)'
+    'record.os_events_file' = 'The operating-system labels (function RVAs at each save, load and other file open) were copied to the run folder'
 }
 
 function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {

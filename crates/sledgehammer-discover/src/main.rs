@@ -44,6 +44,11 @@ Private offline projects (share only the report's counts.json):
         [--reflection <reflection.json>] [--max-hops N] [--out <graph.json>] [--json]
                                         recover RTTI struct layouts, pointer/singleton
                                         propagation, and ABI drafts (unverified only)
+  lifecycle <os-events.json> [--kind save|load] [--test <os-events.json>]
+        [--min-event-bps N] [--max-other-bps N] [--json]
+                                        rank the functions that stand for a save or a
+                                        load from operating-system labels (record
+                                        scenario), and check the choice on a fresh session
   struct-diff --baseline <baseline.json> --current <current.json>
         [--baseline-exe <old.exe>] [--current-exe <new.exe>]
         [--baseline-review <rev.json>] [--current-review <rev.json>]
@@ -365,6 +370,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "struct-diff" {
         return run_struct_diff(rest);
+    }
+    if command == "lifecycle" {
+        return run_lifecycle(rest);
     }
     if command == "rtti-targets" {
         return run_rtti_targets(rest);
@@ -2206,6 +2214,113 @@ fn parse_hints_json(bytes: &[u8]) -> Result<std::collections::BTreeMap<u32, u32>
         out.insert(base_rva, cur_rva);
     }
     Ok(out)
+}
+
+fn run_lifecycle(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::lifecycle::{self, EventKind, OsEvents, Thresholds};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h") | None
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut events_path = None;
+    let mut test_path = None;
+    let mut kind = EventKind::Save;
+    let mut thresholds = Thresholds::default();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        let bps = |flag: &str, v: &str| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|n| *n <= 10_000)
+                .ok_or_else(|| format!("{flag} needs 0 to 10000, got '{v}'"))
+        };
+        match arg {
+            "--json" => json = true,
+            "--kind" => kind = EventKind::parse(value(arg)?)?,
+            "--test" => test_path = Some(value(arg)?),
+            "--min-event-bps" => thresholds.min_event_bps = bps(arg, value(arg)?)?,
+            "--max-other-bps" => thresholds.max_other_bps = bps(arg, value(arg)?)?,
+            a if a.starts_with("--") => {
+                return Err(format!("unexpected option for lifecycle: {a}"))
+            }
+            a if events_path.is_none() => events_path = Some(a),
+            a => {
+                return Err(format!(
+                    "lifecycle takes one os-events file, got another: {a}"
+                ))
+            }
+        }
+    }
+    let events_path = events_path.ok_or("lifecycle needs an os-events file")?;
+    let load = |p: &str| -> Result<OsEvents, String> {
+        OsEvents::from_slice(&read(p)?).map_err(|e| format!("{p}: {e}"))
+    };
+    let train = load(events_path)?;
+    let ranking = lifecycle::rank(&train, kind, thresholds);
+    let holdout = test_path
+        .map(|p| load(p).and_then(|test| lifecycle::holdout(&train, &test, kind, thresholds)))
+        .transpose()?;
+    if json {
+        let out = serde_json::json!({ "ranking": ranking, "holdout": holdout });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "lifecycle {}: {} events, {} other opens (on at least {} of 10000 event paths, at most {} of 10000 others)",
+            kind.as_str(),
+            ranking.events,
+            ranking.other,
+            thresholds.min_event_bps,
+            thresholds.max_other_bps
+        );
+        if let Some(why) = &ranking.refused {
+            println!("  no candidate: {why}");
+        }
+        for (i, c) in ranking.candidates.iter().take(10).enumerate() {
+            let role = match i {
+                0 => "candidate",
+                1 => "rival",
+                _ => "",
+            };
+            println!(
+                "  0x{:08X}  events {:>5}  other {:>5}  depth {:>3}.{:03}  {role}",
+                c.func,
+                c.in_event_bps,
+                c.in_other_bps,
+                c.depth_milli / 1000,
+                c.depth_milli % 1000
+            );
+        }
+        if let Some(h) = &holdout {
+            println!(
+                "  fresh session: {} ({} events, {} other opens){}",
+                if h.passed { "PASS" } else { "FAIL" },
+                h.test_events,
+                h.test_other,
+                h.reason
+                    .as_deref()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    Ok(if holdout.as_ref().is_some_and(|h| !h.passed) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn run_struct_diff(args: &[String]) -> Result<ExitCode, String> {

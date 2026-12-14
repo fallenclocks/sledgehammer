@@ -18,7 +18,8 @@ use windows_sys::Win32::Foundation::{E_FAIL, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use super::{
-    FileHookOptions, FileHookStatus, HookState, InHookGuard, OpenApi, OpenRequest, RedirectPolicy,
+    FileHookOptions, FileHookStatus, HookState, InHookGuard, OpenAccess, OpenApi, OpenRequest,
+    RedirectPolicy,
 };
 
 /// `{6924ea0c-c3cd-4826-b10a-f64f4ed927c1}` (`IID_IDStorageFactory`).
@@ -239,12 +240,13 @@ fn try_install_directstorage(backend: &dyn HookBackend) {
 fn offer<R>(
     api: OpenApi,
     raw_path: *const u16,
+    access: OpenAccess,
     mut open_original: impl FnMut(*const u16) -> R,
 ) -> Option<R> {
     let policy = &INSTALLED.get()?.policy;
     // SAFETY: The game passed `raw_path` as a NUL-terminated wide string (or null).
     let path = unsafe { wide_as_slice(raw_path) }?;
-    let request = OpenRequest::new(api, path);
+    let request = OpenRequest::new(api, path).with_access(access);
     let mut result = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         policy.redirect(&request, &mut |replacement| {
@@ -296,7 +298,11 @@ unsafe extern "system" fn create_file_w_detour(
     let Some(_guard) = InHookGuard::try_enter() else {
         return call(file_name);
     };
-    offer(OpenApi::CreateFileW, file_name, call).unwrap_or_else(|| call(file_name))
+    let access = OpenAccess {
+        desired_access,
+        creation_disposition,
+    };
+    offer(OpenApi::CreateFileW, file_name, access, call).unwrap_or_else(|| call(file_name))
 }
 
 unsafe extern "system" fn dstorage_open_file_detour(
@@ -318,7 +324,13 @@ unsafe extern "system" fn dstorage_open_file_detour(
     let Some(_guard) = InHookGuard::try_enter() else {
         return call(path);
     };
-    offer(OpenApi::DirectStorageOpenFile, path, call).unwrap_or_else(|| call(path))
+    offer(
+        OpenApi::DirectStorageOpenFile,
+        path,
+        OpenAccess::READ_ONLY,
+        call,
+    )
+    .unwrap_or_else(|| call(path))
 }
 
 /// Borrows a NUL-terminated wide string without copying (bounded at 32,768 units).

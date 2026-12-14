@@ -119,6 +119,20 @@ addresses, counts, your key presses and timings only: no game files or memory. L
 it into the discovery tools with:
   sledgehammer-mcp <game EXE> --names names.json --trace <the .shtrace file>
 
+Labels from the operating system (saves and loads)
+  When the game's profile lists its save folders (SaveDirs, for example
+  '{Documents}\My Games\<game>\Saves'), the recording also notes every file the
+  game writes there (a save) or reads there after the first frame (a load), with the
+  game functions on the stack at that moment, and every other file open as a control.
+  It changes nothing the game does. The result is <id>.os-events.json next to the
+  trace (function addresses and times only). To see which function stands for a save:
+    tools\sledgehammer-discover.exe lifecycle <the .os-events.json> --kind save
+  and to check that choice on a second recording of the same build:
+    tools\sledgehammer-discover.exe lifecycle <first> --kind save --test <second>
+  The record.os_events line in the results says what was seen. In CI the dummy host
+  saves through known functions and writes a decoy log, and the check must find the
+  former and not the latter.
+
 Play scripts (let the AI play, overnight)
   An AI model using sledgehammer-mcp can write a play script: timed key presses, mouse
   moves and markers, checked with its check_play_script tool. Save it as a .json file

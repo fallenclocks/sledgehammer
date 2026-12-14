@@ -25,6 +25,9 @@
 //!   for the CLI and the MCP server.
 //! * [`audit`] checks a naming proposal against those facts without a model:
 //!   cited IDs, selectors, field shapes and the Windows x64 argument registers.
+//! * [`lifecycle`] picks the function that stands for an event the operating system
+//!   saw (a save, a load) from call paths captured at that moment, and checks the
+//!   choice on a fresh session.
 //! * [`watch_observation`] holds watchpoint observations: a recorded locator and a
 //!   label whose evidence grade is kept apart from it.
 //! * [`worker`] optionally asks a local loopback model to name every queued function
@@ -86,6 +89,7 @@ pub mod ghidra;
 pub mod initializers;
 pub mod inventory;
 pub mod leaf;
+pub mod lifecycle;
 pub mod live;
 mod locator_review;
 pub mod locator_synth;

@@ -57,6 +57,49 @@ const PAGE_READONLY: u32 = 0x02;
 /// One check's verdict.
 pub(crate) type Outcome = (Status, String);
 
+/// Start RVAs of the dummy host's save fixtures, `Ok(None)` when this process does not
+/// export them (a real game).
+pub(crate) fn lifecycle_fixture() -> Result<Option<crate::checks::LifecycleFixture>, String> {
+    use dummy_host_api::{DummyLifecycle, DUMMY_LIFECYCLE_EXPORT, DUMMY_LIFECYCLE_VERSION};
+    // SAFETY: The main module's handle is its load address; no reference is taken.
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if module.is_null() {
+        return Err("no main module".into());
+    }
+    // SAFETY: `module` is loaded; the name is NUL-terminated.
+    let Some(sym) = (unsafe { GetProcAddress(module, DUMMY_LIFECYCLE_EXPORT.as_ptr()) }) else {
+        return Ok(None);
+    };
+    let ptr = sym as usize as *const DummyLifecycle;
+    // SAFETY: The export names a `DummyLifecycle` static of the host; its first two
+    // fields are read before the rest is trusted.
+    let (size, version) = unsafe { ((*ptr).struct_size, (*ptr).version) };
+    if version != DUMMY_LIFECYCLE_VERSION
+        || (size as usize) < core::mem::size_of::<DummyLifecycle>()
+    {
+        return Err(format!(
+            "the host's lifecycle table is version {version}, {size} bytes; this core reads version {DUMMY_LIFECYCLE_VERSION}"
+        ));
+    }
+    // SAFETY: Checked above; the static lives as long as the process.
+    let table = unsafe { &*ptr };
+    let base = module as usize;
+    let rva = |f: Option<dummy_host_api::LifecycleFn>, name: &str| -> Result<u32, String> {
+        let f = f.ok_or_else(|| format!("the host's lifecycle table has no {name}"))?;
+        (f as usize)
+            .checked_sub(base)
+            .and_then(|r| u32::try_from(r).ok())
+            .ok_or_else(|| format!("{name} is outside the host's image"))
+    };
+    Ok(Some(crate::checks::LifecycleFixture {
+        save_game: rva(table.save_game, "save_game")?,
+        write_save_file: rva(table.write_save_file, "write_save_file")?,
+        load_game: rva(table.load_game, "load_game")?,
+        read_save_file: rva(table.read_save_file, "read_save_file")?,
+        write_log: rva(table.write_log, "write_log")?,
+    }))
+}
+
 /// The host's fixtures and where its image is loaded.
 #[derive(Clone, Copy)]
 pub(crate) struct Fixtures {

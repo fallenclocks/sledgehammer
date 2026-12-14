@@ -22,6 +22,10 @@
 //! plays: [`memscan`] value scans ("which address holds the ammo?") and hardware
 //! watchpoints ("which function writes it?"), in [`protocol`] messages.
 //!
+//! An [`os_events::OsEventTap`] (Windows) wraps the framework's file policy and notes
+//! saves and loads with the call path of the thread that made them, for
+//! `sledgehammer_discover::lifecycle`.
+//!
 //! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`], [`memscan`],
 //! [`protocol`]) are platform-neutral and tested on any OS; the sampler, the player, the
 //! harvester and the live link are Windows-only.
@@ -35,6 +39,7 @@ use sledgehammer_trace::TraceWriter;
 
 pub mod audio;
 pub mod memscan;
+pub mod os_events;
 pub mod protocol;
 pub mod script;
 

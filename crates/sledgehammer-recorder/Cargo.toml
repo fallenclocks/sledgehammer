@@ -15,6 +15,7 @@ ships = "developer"
 sledgehammer-trace = { path = "../sledgehammer-trace" }
 sledgehammer-scan = { path = "../sledgehammer-scan" }
 sledgehammer-discover = { path = "../sledgehammer-discover" }
+sledgehammer-io = { path = "../sledgehammer-io" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
