@@ -64,6 +64,9 @@ pub struct MatchEntry {
     pub score: u32,
     /// Margin over the runner-up candidate (`0` when unmatched/ambiguous).
     pub confidence_margin: u32,
+    /// `true` when the old function has no unwind data ([`FunctionRecord::leaf`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaf: bool,
 }
 
 /// Shareable aggregate match counts across two builds.
@@ -92,6 +95,17 @@ pub struct MatchCounts {
     pub unmatched: usize,
     /// Match rate in basis points (`0..=10000`).
     pub match_rate_bps: u32,
+    /// Old functions with no unwind data, included in `old_functions`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub old_leaf_functions: usize,
+    /// Of those, how many were matched.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matched_leaf: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Whole-binary two-build matching report (`sledgehammer.match-builds/1`).
@@ -740,9 +754,11 @@ impl<'a> MatchState<'a> {
 
         for (u, f) in self.old_fns.iter().enumerate() {
             let old_id = include_old_id.then_some(f.id);
+            counts.old_leaf_functions += usize::from(f.leaf);
             if let Some(hit) = self.old_match[u] {
                 old_to_new_idx[u] = Some(hit.new_idx);
                 counts.matched_total += 1;
+                counts.matched_leaf += usize::from(f.leaf);
                 match hit.reason {
                     MatchReason::ExactRttiSlot => counts.matched_rtti_slot += 1,
                     MatchReason::ExactRegistry => counts.matched_registry += 1,
@@ -758,6 +774,7 @@ impl<'a> MatchState<'a> {
                     reason: hit.reason,
                     score: hit.score,
                     confidence_margin: hit.margin,
+                    leaf: f.leaf,
                 });
             } else {
                 let fp_key = (
@@ -781,6 +798,7 @@ impl<'a> MatchState<'a> {
                     reason,
                     score: 0,
                     confidence_margin: 0,
+                    leaf: f.leaf,
                 });
             }
         }
@@ -1001,6 +1019,7 @@ fn migrate_impl(
                     chunk_count: matched_new.chunk_count,
                     icf_shared: matched_new.icf_shared,
                     prologue: matched_new.prologue.clone(),
+                    leaf: matched_new.leaf,
                     fingerprint: matched_new.fingerprint.clone(),
                 });
                 continue;
@@ -1014,6 +1033,7 @@ fn migrate_impl(
             chunk_count: 0,
             icf_shared: old_fn.icf_shared,
             prologue: None,
+            leaf: old_fn.leaf,
             fingerprint: old_fn.fingerprint.clone(),
         });
     }
