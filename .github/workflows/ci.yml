@@ -253,7 +253,7 @@ jobs:
             $report = Join-Path $root 'match-report.json'
             & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report
             if ($LASTEXITCODE -ne 0) { throw "match-builds ($variant) failed" }
-            Write-Host "== $variant: match-builds =="
+            Write-Host "== ${variant}: match-builds =="
             python scripts/benchmark/score_fixture.py match $root $report
             if ($LASTEXITCODE -ne 0) { $failed += $variant }
             foreach ($build in @('v1', 'v2')) {
