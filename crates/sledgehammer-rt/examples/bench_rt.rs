@@ -78,12 +78,18 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e9 / f64::from(lookups)
     );
 
-    let resolution = session.table().resolve(&sha, &image);
+    let resolution = session
+        .table()
+        .expect("a JSON session")
+        .resolve(&sha, &image);
     let t = Instant::now();
     let k = 20u32;
     for i in 0..k {
         let id = format!("fn.{}", i + 1);
-        let _ = session.table().resolve_checked(&resolution, &id);
+        let _ = session
+            .table()
+            .expect("a JSON session")
+            .resolve_checked(&resolution, &id);
     }
     println!(
         "RuntimeTable::resolve_checked: {:.3} ms/lookup (domain={:?})",

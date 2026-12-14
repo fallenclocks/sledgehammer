@@ -27,6 +27,8 @@ ctrlc = "3.5.4"
 fs4 = "1.1.1"
 
 [dev-dependencies]
+sledgehammer-abi = { path = "../sledgehammer-abi" }
+sledgehammer-rt = { path = "../sledgehammer-rt" }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 
 [lints]

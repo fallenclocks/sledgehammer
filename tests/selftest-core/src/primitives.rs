@@ -295,7 +295,7 @@ fn session_inner(fx: &Fixtures, sha: Option<&str>) -> Result<String, String> {
         }
         let (second, live) = boot(&table, sha, fx.base)?;
         let image = PeImage::from_mapped(&live, fx.base as u64).map_err(|e| e.to_string())?;
-        let state = second.table().entry_state(GET_HEALTH, &image);
+        let state = second.entry_state(GET_HEALTH, &image);
         if !matches!(state, Some(EntryState::ForeignDetour(_))) {
             return Err(format!(
                 "get_health with a foreign detour reads as {state:?}, want ForeignDetour"
