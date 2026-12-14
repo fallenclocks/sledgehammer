@@ -81,6 +81,9 @@ pub struct Session {
     live: live::Live,
     /// A discovery project of this build, for the evidence tools.
     project: Option<evidence::Attached>,
+    /// Why the `live_*` tools are refused, when an engine-pack hazard forbids discovery
+    /// probes in this game.
+    probes_refused: Option<String>,
 }
 
 /// What [`scan_recordings`] found in a folder of self-test runs.
@@ -183,6 +186,7 @@ impl Session {
             harvest_source: None,
             notes: Vec::new(),
             live: live::Live::default(),
+            probes_refused: None,
             project: None,
         })
     }
@@ -222,6 +226,64 @@ impl Session {
         let eps = episodes(&trace);
         self.traces.push((label.to_owned(), trace, eps));
         Ok(())
+    }
+
+    /// Applies the hazards of the engine packs that recognise this EXE. When one
+    /// refuses discovery probes (or all work), every `live_*` tool answers with the
+    /// reason instead of reaching the game. A title a recognising pack does not list
+    /// refuses probes too.
+    ///
+    /// `install` is the game's folder, for file signals; `title` overrides the match by
+    /// the EXE's file name.
+    ///
+    /// # Errors
+    /// The EXE cannot be parsed, the folder cannot be listed, or `title` is not a title
+    /// of a pack that applies.
+    pub fn apply_pack_hazards(
+        &mut self,
+        packs: &[sledgehammer_discover::engine_pack::Pack],
+        exe_name: &str,
+        title: Option<&str>,
+        install: Option<&std::path::Path>,
+    ) -> Result<sledgehammer_discover::engine_pack::identify::IdentifyReport, String> {
+        use sledgehammer_discover::engine_pack::identify::{identify, InstallFacts};
+        use sledgehammer_discover::engine_pack::Effect;
+        let image = sledgehammer_scan::PeImage::from_file_bytes(&self.exe_bytes)
+            .map_err(|e| e.to_string())?;
+        let mut facts = InstallFacts::from_image(&image, &self.catalog);
+        if let Some(root) = install {
+            facts.add_install(root)?;
+        }
+        let report = identify(
+            &self.exe_bytes,
+            &image,
+            &facts,
+            install.is_some(),
+            packs,
+            exe_name,
+            title,
+        )?;
+        for m in &report.packs {
+            if m.effects.contains(&Effect::RefuseAll)
+                || m.effects.contains(&Effect::RefuseDiscoveryProbes)
+            {
+                let title = m.title.as_deref().map_or_else(
+                    || "a title it does not list".to_owned(),
+                    |t| format!("title {t}"),
+                );
+                self.probes_refused = Some(format!(
+                    "the live_* tools are refused: engine pack {} forbids discovery probes in this game ({title})",
+                    m.pack
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Why the `live_*` tools are refused, if they are.
+    #[must_use]
+    pub fn probes_refused(&self) -> Option<&str> {
+        self.probes_refused.as_deref()
     }
 
     /// Lowercase hex SHA-256 of the EXE.
@@ -306,6 +368,9 @@ impl Session {
             };
         }
         let out = match name {
+            live if live.starts_with("live_") && self.probes_refused.is_some() => {
+                Err(self.probes_refused.clone().unwrap_or_default())
+            }
             "overview" => Ok(self.overview()),
             "next_unnamed" => Ok(self.next_unnamed(&args)),
             "function_context" => self.function_context(&args),

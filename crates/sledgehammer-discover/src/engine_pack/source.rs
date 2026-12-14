@@ -121,6 +121,76 @@ impl Source {
     }
 }
 
+impl Lane {
+    /// The lane as written in a pack.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Technique => "technique",
+            Self::Facts => "facts",
+            Self::DataList => "data_list",
+            Self::PermissiveCode => "permissive_code",
+            Self::ReadOnlyCode => "read_only_code",
+            Self::Forbidden => "forbidden",
+        }
+    }
+
+    /// What the lane allows, in one phrase for a notice.
+    #[must_use]
+    pub const fn allowed(self) -> &'static str {
+        match self {
+            Self::Technique => "cited as the idea behind a recipe",
+            Self::Facts => "cited as the source of a layout or fact; may score our results",
+            Self::DataList => "scores our results on the owner's machine, counts only",
+            Self::PermissiveCode => "code may be copied with its notice",
+            Self::ReadOnlyCode => "read, not copied",
+            Self::Forbidden => "refused: never an input",
+        }
+    }
+}
+
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}
+
+/// The source ledgers of `packs` as Markdown, for `THIRD-PARTY.md`: one table per
+/// pack, every source with its lane, licence, the day it was read and what the lane
+/// allows. Generated, so the notice and the ledger cannot drift.
+#[must_use]
+pub fn notices(packs: &[&super::pack::Pack]) -> String {
+    let mut out = String::new();
+    for pack in packs {
+        out.push_str(&format!(
+            "### `{}` (version {}, maintained in {})\n\n",
+            pack.id, pack.version, pack.maintained_in
+        ));
+        if pack.sources.is_empty() {
+            out.push_str("No outside sources: every recipe, hash and hazard is our own.\n\n");
+            continue;
+        }
+        out.push_str(
+            "| Source | Lane | Licence | Read | Allowed use |\n| --- | --- | --- | --- | --- |\n",
+        );
+        for s in &pack.sources {
+            let name = if s.url.is_empty() {
+                cell(&s.title)
+            } else {
+                format!("[{}]({})", cell(&s.title), s.url)
+            };
+            out.push_str(&format!(
+                "| {name} (`{}`) | {} | {} | {} | {} |\n",
+                s.id,
+                s.lane.word(),
+                cell(&s.license),
+                s.reviewed,
+                s.lane.allowed()
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

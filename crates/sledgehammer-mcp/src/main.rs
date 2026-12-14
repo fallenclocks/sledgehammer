@@ -13,6 +13,12 @@
 //! `--live-pipe` names the recorder's live-link pipe, if not the default
 //! `sledgehammer-live` (the `live_*` tools).
 //!
+//! `--pack <pack.json>` (repeatable) names engine packs. When one recognises the EXE
+//! and its hazards refuse discovery probes in that game (or the pack does not list the
+//! title), every `live_*` tool is refused with the reason. `--title <id>` names the
+//! title when the EXE's file name does not; `--install <dir>` adds the game folder's
+//! files to the recognition signals.
+//!
 //! `--project` attaches a discovery project of the same build (from
 //! `sledgehammer-discover run`) and adds the paged evidence tools.
 //!
@@ -27,7 +33,7 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +53,9 @@ fn main() -> ExitCode {
     let mut recordings: Option<PathBuf> = None;
     let mut live_pipe: Option<String> = None;
     let mut project: Option<PathBuf> = None;
+    let mut packs: Vec<String> = Vec::new();
+    let mut title: Option<String> = None;
+    let mut install: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -55,6 +64,13 @@ fn main() -> ExitCode {
             "--recordings" => recordings = it.next().map(PathBuf::from),
             "--live-pipe" => live_pipe = it.next().cloned(),
             "--project" => project = it.next().map(PathBuf::from),
+            "--pack" => {
+                if let Some(p) = it.next() {
+                    packs.push(p.clone());
+                }
+            }
+            "--title" => title = it.next().cloned(),
+            "--install" => install = it.next().map(PathBuf::from),
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -98,6 +114,36 @@ fn main() -> ExitCode {
     }
     if let Some(name) = live_pipe {
         session.set_live_link(sledgehammer_mcp::pipe_link(name));
+    }
+    if !packs.is_empty() {
+        let mut loaded = Vec::new();
+        for p in &packs {
+            match std::fs::read(p)
+                .map_err(|e| e.to_string())
+                .and_then(|b| sledgehammer_discover::engine_pack::Pack::parse(&b))
+            {
+                Ok(pack) => loaded.push(pack),
+                Err(e) => {
+                    eprintln!("error: --pack {p}: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let name = std::path::Path::new(&exe)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if let Err(e) =
+            session.apply_pack_hazards(&loaded, &name, title.as_deref(), install.as_deref())
+        {
+            eprintln!("error: --pack: {e}");
+            return ExitCode::from(1);
+        }
+        if let Some(why) = session.probes_refused() {
+            let why = why.to_owned();
+            session.add_note(why);
+        }
     }
     // Harvests: the one given, then every one under --recordings, merged.
     let mut merged: Option<sledgehammer_discover::live::Harvest> = None;

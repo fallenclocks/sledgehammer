@@ -188,6 +188,20 @@ Game strings and names (keep on your PC):
 Engine packs (sledgehammer.engine-pack/1; reads files only):
   pack check <pack.json>...             load and check packs: schema, source lanes,
                                         recipe grades and origins, hazards, titles
+  pack notices <pack.json>...           the packs' source ledgers as Markdown, for
+                                        THIRD-PARTY.md
+  pack run --pack <pack.json> --exe <game.exe> [--out <run.json>]
+                                        run the pack's recipes on one build: label
+                                        recipes over the harvested registries, walk
+                                        recipes over the image; prints counts, the
+                                        rows go to --out (private, exit 2 if any fails)
+  pack verify --pack <pack.json> --exe <game.exe> --control <a.exe> --control <b.exe>
+        --control <c.exe> [--older <old.exe>]... [--carried <match-report.json>]
+        [--out <verify.json>]
+                                        decide whether each recipe is knowledge:
+                                        invariants, controls (must find nothing),
+                                        repeat, backtest on older builds, agreement
+                                        with match-builds (disagreeing rows held)
   identify <game.exe> --pack <pack.json>... [--install <root>] [--title <id>]
                                         which pack applies, linker and tool builds,
                                         whether the code is readable on disk, and the
