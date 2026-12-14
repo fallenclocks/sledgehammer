@@ -106,6 +106,7 @@ pub mod match_builds;
 pub mod module_index;
 pub mod naming;
 pub mod narration_report;
+pub mod narration_trials;
 pub mod next_session;
 pub mod object_graph;
 pub mod observations;
