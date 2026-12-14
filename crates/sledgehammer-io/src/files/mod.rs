@@ -56,18 +56,82 @@ pub enum OpenApi {
     DirectStorageOpenFile,
 }
 
+/// What an open asks for: the access and creation arguments as the game passed them.
+///
+/// `CreateFileW` passes both. A DirectStorage open always reads, and reports
+/// [`OpenAccess::READ_ONLY`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OpenAccess {
+    /// `dwDesiredAccess`.
+    pub desired_access: u32,
+    /// `dwCreationDisposition`.
+    pub creation_disposition: u32,
+}
+
+impl OpenAccess {
+    /// `GENERIC_READ` with `OPEN_EXISTING`: what a DirectStorage open does.
+    pub const READ_ONLY: Self = Self {
+        desired_access: 0x8000_0000,
+        creation_disposition: 3,
+    };
+
+    /// Whether the open may write: `GENERIC_WRITE`, `GENERIC_ALL`, `FILE_WRITE_DATA`
+    /// or `FILE_APPEND_DATA`, or a disposition that truncates (`CREATE_ALWAYS`,
+    /// `TRUNCATE_EXISTING`).
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_APPEND_DATA: u32 = 0x0004;
+        const CREATE_ALWAYS: u32 = 2;
+        const TRUNCATE_EXISTING: u32 = 5;
+        self.desired_access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)
+            != 0
+            || matches!(self.creation_disposition, CREATE_ALWAYS | TRUNCATE_EXISTING)
+    }
+
+    /// Whether the open may read: `GENERIC_READ`, `GENERIC_ALL` or `FILE_READ_DATA`.
+    #[must_use]
+    pub fn reads(&self) -> bool {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const FILE_READ_DATA: u32 = 0x0001;
+        self.desired_access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA) != 0
+    }
+}
+
 /// One file open, as the game asked for it.
 #[derive(Copy, Clone, Debug)]
 pub struct OpenRequest<'a> {
     api: OpenApi,
     path: &'a [u16],
+    access: OpenAccess,
 }
 
 impl<'a> OpenRequest<'a> {
-    /// A request for `path` (UTF-16, without the NUL) through `api`.
+    /// A request for `path` (UTF-16, without the NUL) through `api`, reading only.
+    /// Use [`OpenRequest::with_access`] for the arguments the game really passed.
     #[must_use]
     pub fn new(api: OpenApi, path: &'a [u16]) -> Self {
-        Self { api, path }
+        Self {
+            api,
+            path,
+            access: OpenAccess::READ_ONLY,
+        }
+    }
+
+    /// The same request with the access the game asked for.
+    #[must_use]
+    pub fn with_access(mut self, access: OpenAccess) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// What the open asks for. Tells a save (a write) from a load (a read).
+    #[must_use]
+    pub fn access(&self) -> OpenAccess {
+        self.access
     }
 
     /// Which hooked function the open came through.
@@ -247,6 +311,30 @@ pub fn status() -> FileHookStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_tells_writes_from_reads() {
+        let read = OpenRequest::new(OpenApi::DirectStorageOpenFile, &[0x61]);
+        assert!(read.access().reads() && !read.access().writes());
+        // std::fs::write: GENERIC_WRITE with CREATE_ALWAYS.
+        let save = read.with_access(OpenAccess {
+            desired_access: 0x4000_0000,
+            creation_disposition: 2,
+        });
+        assert!(save.access().writes() && !save.access().reads());
+        // Attributes only (FILE_READ_ATTRIBUTES), opening an existing file.
+        let probe = OpenAccess {
+            desired_access: 0x80,
+            creation_disposition: 3,
+        };
+        assert!(!probe.writes() && !probe.reads());
+        // A truncating disposition writes whatever the access says.
+        let truncate = OpenAccess {
+            desired_access: 0,
+            creation_disposition: 5,
+        };
+        assert!(truncate.writes());
+    }
 
     #[test]
     fn wide_path_requires_a_nul() {

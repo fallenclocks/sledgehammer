@@ -162,6 +162,11 @@ pub struct Plan {
     /// Record scenario: sample rate in Hz for synchronized narration audio capture.
     #[serde(default = "default_record_audio_sample_rate")]
     pub record_audio_sample_rate: u32,
+    /// Record scenario: absolute folders whose files are the game's saves. A write
+    /// there is a save and a read a load; each is noted with its call path for the
+    /// discovery tools (empty: no operating-system labels).
+    #[serde(default)]
+    pub record_save_dirs: Vec<String>,
     /// An engine-pack hazard refuses discovery probes in this game: no recorder, live
     /// link or harvest may start. A plan that asks for the record scenario as well is
     /// invalid, so the core falls back to the default plan, which probes nothing.
@@ -191,6 +196,7 @@ impl Default for Plan {
             record_structure_max_functions: default_record_structure_max_functions(),
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
+            record_save_dirs: Vec::new(),
             refuse_discovery_probes: false,
         }
     }
@@ -283,6 +289,22 @@ impl Plan {
                 "record_audio_sample_rate must be 8000 to 192000",
             ));
         }
+        if !self.record_save_dirs.is_empty() {
+            if self.scenario != Scenario::Record {
+                return Err(PlanError::Invalid(
+                    "record_save_dirs is only for the record scenario",
+                ));
+            }
+            if self
+                .record_save_dirs
+                .iter()
+                .any(|d| !is_absolute_windows_path(d))
+            {
+                return Err(PlanError::Invalid(
+                    "record_save_dirs must be absolute Windows paths",
+                ));
+            }
+        }
         if self.refuse_discovery_probes && self.scenario == Scenario::Record {
             return Err(PlanError::Invalid(
                 "an engine-pack hazard refuses discovery probes in this game, so it has no record scenario",
@@ -314,9 +336,31 @@ impl Plan {
     }
 }
 
+/// `C:\...` or `\\server\...`: the only forms the save-folder tap can match.
+fn is_absolute_windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || p.starts_with("\\\\")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_dirs_are_absolute_and_for_recording_only() {
+        let ok = Plan::parse(
+            r#"{"scenario":"record","record_save_dirs":["C:\\Games\\x\\saves","\\\\nas\\saves"]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.record_save_dirs.len(), 2);
+        for bad in [
+            r#"{"scenario":"record","record_save_dirs":["saves"]}"#,
+            r#"{"scenario":"full","record_save_dirs":["C:\\saves"]}"#,
+        ] {
+            assert!(Plan::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn minimal_plan_takes_defaults() {

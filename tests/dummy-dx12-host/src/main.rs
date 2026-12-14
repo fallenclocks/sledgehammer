@@ -15,6 +15,10 @@
 //!
 //! In every mode, `--plugin <dll>` loads a plugin whose `on_present` runs each frame,
 //! and `--expect-module <name>` fails unless that module is loaded (for a proxy DLL).
+//! `--save-every <n>` writes a save file every `n` frames (and reads one back every
+//! third save), and `--log-every <n>` writes and reads a log file every `n` frames,
+//! through the functions `sh_dummy_lifecycle` exports: fixtures for the
+//! operating-system labels of the self-test's record scenario.
 //! `--frame-ms <n>` waits that long after each frame, so a run lasts like a game's
 //! (the self-test's late-boot probe waits for a window that stays up for 5 seconds).
 //! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
@@ -30,6 +34,8 @@
 mod crash;
 #[cfg(windows)]
 mod dx12;
+#[cfg(windows)]
+mod lifecycle;
 #[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
@@ -74,6 +80,8 @@ struct Args {
     plugin_first: bool,
     expect_module: Option<String>,
     frame_ms: u64,
+    save_every: u64,
+    log_every: u64,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -83,6 +91,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut plugin_first = false;
     let mut expect_module = None;
     let mut frame_ms = 0u64;
+    let mut save_every = 0u64;
+    let mut log_every = 0u64;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let (key, inline) = match flag.split_once('=') {
@@ -116,6 +126,19 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .filter(|n| *n <= 1000)
                     .ok_or_else(|| format!("--frame-ms needs 0 to 1000, got '{v}'"))?;
             }
+            "--save-every" | "--log-every" => {
+                let v = value()?;
+                let n = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("{key} needs a positive number, got '{v}'"))?;
+                if key == "--save-every" {
+                    save_every = n;
+                } else {
+                    log_every = n;
+                }
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -133,6 +156,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         plugin_first,
         expect_module,
         frame_ms,
+        save_every,
+        log_every,
     })
 }
 
@@ -203,6 +228,7 @@ mod host {
             if frame_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(frame_ms));
             }
+            crate::lifecycle::tick(frame);
             if let Some(p) = plugin {
                 p.on_present(frame)?;
             }
@@ -229,6 +255,7 @@ mod host {
         }
         crate::crash::install();
         touch_version_import();
+        crate::lifecycle::configure(args.save_every, args.log_every)?;
         if let Some(name) = &args.expect_module {
             check_module(name)?;
         }
@@ -372,6 +399,10 @@ mod tests {
         assert!(parse_args(argv("--mode present --frames 0")).is_err());
         assert!(parse_args(argv("--mode present --frames")).is_err());
         assert!(parse_args(argv("--mode present --bogus")).is_err());
+        assert!(parse_args(argv("--mode present --save-every 0")).is_err());
+        let a = parse_args(argv("--mode present --save-every 30 --log-every=7")).unwrap();
+        assert_eq!((a.save_every, a.log_every), (30, 7));
+        assert_eq!(parse_args(argv("--mode present")).unwrap().save_every, 0);
     }
 
     #[test]

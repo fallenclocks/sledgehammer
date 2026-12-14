@@ -9,6 +9,7 @@ use sledgehammer_hook::{HookBackend, MinHookBackend};
 use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
+use sledgehammer_recorder::os_events::{OsEventTap, SaveFolders};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
 use sledgehammer_recorder::{
     AudioConfig, AudioError, AudioRecorder, Harvester, LiveServer, Player, Recorder, RecorderConfig,
@@ -78,6 +79,11 @@ pub(crate) struct TestCore {
     exe_sha256: Option<String>,
     /// Crash scenario: one patch of each mechanism, kept in until the fault.
     ledger_set: Option<crate::primitives::LedgerSet>,
+    /// Record scenario: the tap that notes saves and loads, when the plan names save
+    /// folders.
+    os_tap: Option<Arc<OsEventTap>>,
+    /// The operating-system labels were written (once per launch).
+    os_events_done: bool,
 }
 
 impl TestCore {
@@ -103,6 +109,8 @@ impl TestCore {
             audio: None,
             exe_sha256: None,
             ledger_set: None,
+            os_tap: None,
+            os_events_done: false,
         }
     }
 
@@ -204,7 +212,16 @@ impl TestCore {
             Err(e) => self.case(HOOKS_SWAPCHAIN, Status::Fail, &e.to_string()),
         }
 
-        let policy: Arc<dyn files::RedirectPolicy> = self.policy.clone();
+        let mut policy: Arc<dyn files::RedirectPolicy> = self.policy.clone();
+        if self.plan.scenario == Scenario::Record && !self.plan.record_save_dirs.is_empty() {
+            // In front of the redirects, changing nothing: notes saves and loads.
+            let tap = Arc::new(OsEventTap::new(
+                policy,
+                SaveFolders::new(&self.plan.record_save_dirs),
+            ));
+            self.os_tap = Some(tap.clone());
+            policy = tap;
+        }
         match files::install(backend, policy, FileHookOptions::default()) {
             Ok(status) => {
                 let ok = status.create_file_w == HookState::Installed;
@@ -240,6 +257,9 @@ impl TestCore {
             return;
         }
         if self.plan.scenario == Scenario::Record {
+            if let Some(tap) = &self.os_tap {
+                tap.arm();
+            }
             self.start_recorder();
             return;
         }
@@ -585,7 +605,36 @@ impl TestCore {
             // Joins the recorder: the trace is complete before the harness closes the game.
             let _ = r.stop();
         }
+        self.finish_os_events();
         self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
+    }
+
+    /// Record scenario: writes the operating-system labels next to the trace and
+    /// reports what they point at. Once per launch: when the play script ends, or at
+    /// exit without one.
+    fn finish_os_events(&mut self) {
+        if self.os_events_done {
+            return;
+        }
+        let Some(tap) = self.os_tap.clone() else {
+            return;
+        };
+        self.os_events_done = true;
+        let out = self
+            .root
+            .join("_runtime/traces")
+            .join(format!("{}.os-events.json", self.plan.nonce));
+        let (status, detail) = match tap.write(&out, self.exe_sha256.clone()) {
+            Ok(doc) => match crate::primitives::lifecycle_fixture() {
+                Ok(fixture) => checks::os_events(&doc, fixture.as_ref()),
+                Err(e) => (Status::Fail, e),
+            },
+            Err(e) => (
+                Status::Fail,
+                format!("cannot write the operating-system labels: {e}"),
+            ),
+        };
+        self.case(RECORD_OS_EVENTS, status, &detail);
     }
 
     /// Record scenario: reports each harvest pass as it finishes.
@@ -765,6 +814,7 @@ impl Framework for TestCore {
         drop(self.player.take());
         drop(self.recorder.take());
         drop(self.harvester.take());
+        self.finish_os_events();
         let ticks = self.ticks;
         if self.log.is_some() {
             self.log().shutdown(ticks);

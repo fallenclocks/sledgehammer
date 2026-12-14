@@ -1,5 +1,6 @@
 //! Case IDs and the pure judgements behind them, so they are unit-tested on any OS.
 
+use sledgehammer_discover::lifecycle::{rank, EventKind, OsEvents, Ranking, Thresholds};
 use sledgehammer_gate::{GateReason, Verdict};
 use sledgehammer_rt::Stage1Trigger;
 
@@ -53,6 +54,11 @@ pub const RECORD_LIVE: &str = "record.live";
 /// Record scenario: synchronized microphone narration audio capture. Not in the case
 /// list, like [`RECORD_HARVEST`]; skipped cleanly when no input device is available.
 pub const RECORD_AUDIO: &str = "record.audio";
+/// Record scenario: the operating-system labels (saves and loads in the profile's save
+/// folders, with their call paths). Not in the case list, like [`RECORD_HARVEST`]: it
+/// is written when the play script ends or the game exits. In the dummy host it must
+/// find the host's save and load functions and not its decoy.
+pub const RECORD_OS_EVENTS: &str = "record.os_events";
 /// Crash scenario: with one patch of each mechanism in place, the crash report's
 /// `patched_rvas.json` lists them. The core writes `started` with what it installed
 /// (see [`ledger_expectation`]); the harness judges it from the crash report.
@@ -281,10 +287,162 @@ pub fn record_sampling(samples: u64, game_samples: u64, windows: u64) -> (Status
     (Status::from_ok(game_samples > 0 && windows > 0), detail)
 }
 
+/// Start RVAs of the dummy host's save fixtures (`sh_dummy_lifecycle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleFixture {
+    /// Writes one save through `write_save_file`.
+    pub save_game: u32,
+    /// Opens the save file for writing.
+    pub write_save_file: u32,
+    /// Reads a save back through `read_save_file`.
+    pub load_game: u32,
+    /// Opens the save file for reading.
+    pub read_save_file: u32,
+    /// The decoy: writes and reads a log through the same helpers.
+    pub write_log: u32,
+}
+
+fn describe(r: &Ranking) -> String {
+    match (&r.refused, r.candidate(), r.rival()) {
+        (Some(why), _, _) => format!("{}: none ({why})", r.kind.as_str()),
+        (None, Some(c), Some(v)) => format!(
+            "{}: 0x{:X} (rival 0x{:X}, {} candidates)",
+            r.kind.as_str(),
+            c.func,
+            v.func,
+            r.candidates.len()
+        ),
+        (None, Some(c), None) => format!("{}: 0x{:X}", r.kind.as_str(), c.func),
+        (None, None, _) => format!("{}: none", r.kind.as_str()),
+    }
+}
+
+/// Record scenario: what the operating-system labels found. In a game the labels are
+/// leads, so the case passes once the file is written and says what it found; with
+/// the dummy host's fixtures it checks the answer.
+#[must_use]
+pub fn os_events(doc: &OsEvents, fixture: Option<&LifecycleFixture>) -> (Status, String) {
+    let counts = doc.counts();
+    let n = |k| counts.get(&k).copied().unwrap_or(0);
+    let dropped: u64 = doc.dropped.values().sum();
+    let save = rank(doc, EventKind::Save, Thresholds::default());
+    let load = rank(doc, EventKind::Load, Thresholds::default());
+    let mut detail = format!(
+        "{} saves, {} loads, {} other opens ({dropped} not kept); {}; {}",
+        n(EventKind::Save),
+        n(EventKind::Load),
+        n(EventKind::Other),
+        describe(&save),
+        describe(&load)
+    );
+    let Some(f) = fixture else {
+        return (Status::Pass, detail);
+    };
+    let has = |r: &Ranking, func: u32| r.candidates.iter().any(|c| c.func == func);
+    let mut problems = Vec::new();
+    if save.candidate().map(|c| c.func) != Some(f.write_save_file) {
+        problems.push(format!(
+            "the save candidate is not write_save_file (0x{:X})",
+            f.write_save_file
+        ));
+    }
+    if !has(&save, f.save_game) {
+        problems.push(format!(
+            "save_game (0x{:X}) is not a save candidate",
+            f.save_game
+        ));
+    }
+    if load.candidate().map(|c| c.func) != Some(f.read_save_file) {
+        problems.push(format!(
+            "the load candidate is not read_save_file (0x{:X})",
+            f.read_save_file
+        ));
+    }
+    if !has(&load, f.load_game) {
+        problems.push(format!(
+            "load_game (0x{:X}) is not a load candidate",
+            f.load_game
+        ));
+    }
+    if has(&save, f.write_log) || has(&load, f.write_log) {
+        problems.push(format!(
+            "the decoy write_log (0x{:X}) was picked",
+            f.write_log
+        ));
+    }
+    if problems.is_empty() {
+        detail.push_str("; the host's save and load functions were found, the decoy was not");
+        (Status::Pass, detail)
+    } else {
+        (Status::Fail, format!("{detail}; {}", problems.join("; ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sledgehammer_gate::{evaluate, GateInputs, GatePolicy};
+
+    fn host_events(swap_log: bool) -> OsEvents {
+        use sledgehammer_discover::lifecycle::OsEvent;
+        // Innermost first: std helper, shared write/read helper, the fixture, its
+        // callers, the frame tick.
+        const STD: u32 = 0x100;
+        const WRITE: u32 = 0x200;
+        const READ: u32 = 0x300;
+        const TICK: u32 = 0x900;
+        let mut d = OsEvents::new(None);
+        let mut push = |kind, path: Vec<u32>| {
+            let t = d.events.len() as u64;
+            d.events.push(OsEvent {
+                kind,
+                t_ms: t,
+                path,
+            });
+        };
+        for i in 0..12u32 {
+            let caller = if i % 2 == 0 { 0x700 } else { 0x710 };
+            push(
+                EventKind::Save,
+                vec![STD, WRITE, 0x1100, 0x1000, caller, TICK],
+            );
+            if i % 2 == 0 {
+                push(EventKind::Load, vec![STD, READ, 0x2100, 0x2000, TICK]);
+            }
+        }
+        let log = if swap_log { 0x1100 } else { 0x3000 };
+        for _ in 0..40 {
+            push(EventKind::Other, vec![STD, WRITE, log, TICK]);
+            push(EventKind::Other, vec![STD, READ, log, TICK]);
+        }
+        d
+    }
+
+    const FIXTURE: LifecycleFixture = LifecycleFixture {
+        save_game: 0x1000,
+        write_save_file: 0x1100,
+        load_game: 0x2000,
+        read_save_file: 0x2100,
+        write_log: 0x3000,
+    };
+
+    #[test]
+    fn os_events_find_the_hosts_save_functions() {
+        let (status, detail) = os_events(&host_events(false), Some(&FIXTURE));
+        assert_eq!(status, Status::Pass, "{detail}");
+        assert!(
+            detail.starts_with("12 saves, 6 loads, 80 other opens"),
+            "{detail}"
+        );
+        assert!(detail.contains("save: 0x1100 (rival 0x1000"), "{detail}");
+        // In a game nothing is checked, only reported.
+        assert_eq!(os_events(&host_events(false), None).0, Status::Pass);
+        // If the decoy goes through the save fixture, the save fixture is no longer
+        // specific to saves and the check fails.
+        let (status, detail) = os_events(&host_events(true), Some(&FIXTURE));
+        assert_eq!(status, Status::Fail, "{detail}");
+        assert!(detail.contains("not write_save_file"), "{detail}");
+    }
 
     #[test]
     fn boot_path_depends_on_the_scenario() {

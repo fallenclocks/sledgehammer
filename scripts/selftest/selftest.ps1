@@ -223,6 +223,7 @@ if (-not $GameDir) {
 }
 if (-not (Test-Path -LiteralPath $GameDir)) { Stop-WithMessage "Game folder not found: $GameDir" }
 $GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+$prof.SaveDirsResolved = Resolve-SaveDirs $prof $GameDir
 $rel = Resolve-GameExe $prof $GameDir $(if ($ExeRel) { $ExeRel } else { [string]$prof.ExeRel })
 Set-ProfileExe $prof $rel
 $exePath = Join-Path $GameDir $rel
@@ -295,7 +296,7 @@ try {
                 }
             }
             if (Test-Path -LiteralPath $launch.Dir) {
-                foreach ($extra in @(Get-ChildItem -LiteralPath $launch.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.structure.json' -or $_.Name -like '*.wav' -or $_.Name -like '*.audio.json' })) {
+                foreach ($extra in @(Get-ChildItem -LiteralPath $launch.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.structure.json' -or $_.Name -like '*.wav' -or $_.Name -like '*.audio.json' -or $_.Name -like '*.os-events.json' })) {
                     Write-Ok ("archived: {0} ({1:N0} KB)" -f $extra.Name, ($extra.Length / 1KB))
                 }
             }

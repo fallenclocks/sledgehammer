@@ -170,6 +170,40 @@ pub struct DummyPrimitives {
     pub rtti_kind: Option<RttiKindFn>,
 }
 
+/// Name of the data export through which the host hands its save fixtures to a test
+/// core loaded into it, NUL-terminated (see [`DummyLifecycle`]).
+pub const DUMMY_LIFECYCLE_EXPORT: &[u8] = b"sh_dummy_lifecycle\0";
+
+/// Layout version of [`DummyLifecycle`].
+pub const DUMMY_LIFECYCLE_VERSION: u32 = 1;
+
+/// Signature of the host's save fixtures: one integer in, one out.
+pub type LifecycleFn = extern "C" fn(u64) -> u64;
+
+/// The functions the host saves, loads and logs through when it runs with
+/// `--save-every` and `--log-every`. A test core compares them with what the
+/// operating-system labels found: `save_game` and `write_save_file` must be found for
+/// saves, `write_log` (a decoy that writes and reads other files through the same
+/// helpers) must not.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DummyLifecycle {
+    /// `size_of::<DummyLifecycle>()` as the host built it.
+    pub struct_size: u32,
+    /// [`DUMMY_LIFECYCLE_VERSION`] as the host built it.
+    pub version: u32,
+    /// Writes one save: calls `write_save_file`, from one of two callers.
+    pub save_game: Option<LifecycleFn>,
+    /// Writes `saves\slot<n>.sav` next to the host EXE.
+    pub write_save_file: Option<LifecycleFn>,
+    /// Reads a save back: calls `read_save_file`.
+    pub load_game: Option<LifecycleFn>,
+    /// Reads `saves\slot<n>.sav`.
+    pub read_save_file: Option<LifecycleFn>,
+    /// The decoy: writes and reads `logs\host.log` next to the host EXE.
+    pub write_log: Option<LifecycleFn>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

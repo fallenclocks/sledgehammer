@@ -1,6 +1,7 @@
 //! Compiles the RTTI fixture with MSVC when building for Windows on Windows.
 //! Elsewhere (Linux CI, cross-checks) the host builds without it. With MSVC it also
-//! exports `sh_dummy_primitives` (see `src/primitives.rs`).
+//! exports `sh_dummy_primitives` (see `src/primitives.rs`) and `sh_dummy_lifecycle`
+//! (see `src/lifecycle.rs`).
 
 fn main() {
     println!("cargo:rerun-if-changed=cpp/rtti_classes.cpp");
@@ -21,5 +22,6 @@ fn main() {
     let target_x64 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
     if target_msvc && target_x64 {
         println!("cargo:rustc-link-arg-bin=dummy-dx12-host=/EXPORT:sh_dummy_primitives,DATA");
+        println!("cargo:rustc-link-arg-bin=dummy-dx12-host=/EXPORT:sh_dummy_lifecycle,DATA");
     }
 }

@@ -72,6 +72,21 @@ try {
     Remove-Item -LiteralPath $extDir -Recurse -Force
 }
 
+Write-Host 'save folders'
+$saves = Import-GameProfileFile (Join-Path $PSScriptRoot 'dummy-saves.psd1')
+Assert-That ($saves.Key -eq 'dummy-saves' -and @($saves.Args) -contains '--save-every') 'the save-fixture profile loads by path'
+$gameDir = if ($IsLinux -or $IsMacOS) { '/games/dummy' } else { 'C:\Games\dummy' }
+$saves.SaveDirsResolved = Resolve-SaveDirs $saves $gameDir
+Assert-That (@($saves.SaveDirsResolved).Count -eq 1 -and $saves.SaveDirsResolved[0].StartsWith($gameDir)) '{GameDir} expands in SaveDirs'
+$recPlan = New-Plan $saves 'record' 'abc' 'dummy-dx12-host.exe' 60
+Assert-That (@($recPlan.record_save_dirs).Count -eq 1) 'the record plan names the save folders'
+$fullPlan = New-Plan $saves 'full' 'abc' 'dummy-dx12-host.exe'
+Assert-That (-not $fullPlan.Contains('record_save_dirs')) 'other scenarios get no save folders'
+$todo = @{ SaveDirs = @('TODO: where saves go', 'relative\saves', '{GameDir}\saves') }
+Assert-That (@(Resolve-SaveDirs $todo $gameDir).Count -eq 1) 'TODO and relative save folders are left out'
+$plainPlan = New-Plan (Import-GameProfile $gamesDir 'dummy') 'record' 'abc' 'x.exe' 60
+Assert-That (-not $plainPlan.Contains('record_save_dirs')) 'a profile without SaveDirs gets no labels'
+
 Write-Host 'report'
 $rmeta = [ordered]@{ run = 'r1'; verdict = 'FAIL'; scenarios = @('full', 'late-boot'); exe_sha256 = 'abcdef0123456789'; core_sha256 = '0123' }
 $rrows = @(
