@@ -200,6 +200,45 @@ jobs:
         shell: pwsh
         run: ./scripts/check-proxy-exports.ps1
 
+  match-oracle:
+    # N8 stage A: score match-builds on the two-build fixture against the linker's
+    # map files, built plainly and like a shipped game (/GL /LTCG /OPT:ICF). The maps
+    # and binaries stay in the runner's temp folder.
+    name: Match oracle (Windows, MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: match-oracle
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the matcher
+        run: cargo build --release --locked -p sledgehammer-discover
+      - name: Score match-builds against the map files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $failed = @()
+          foreach ($variant in @('plain', 'ltcg')) {
+            $root = Join-Path $env:RUNNER_TEMP "match-oracle-$variant"
+            # Assigned, not returned from an if: pwsh would unroll a one-item array.
+            $extra = @()
+            if ($variant -eq 'ltcg') { $extra = @('--ltcg') }
+            python scripts/benchmark/rtti_benchmark.py prepare $root @extra
+            if ($LASTEXITCODE -ne 0) { throw "prepare ($variant) failed" }
+            $old = Join-Path $root 'private/v1/rtti_fixture.exe'
+            $new = Join-Path $root 'private/v2/rtti_fixture.exe'
+            $report = Join-Path $root 'match-report.json'
+            ./target/release/sledgehammer-discover.exe match-builds --old-exe $old --new-exe $new --out-report $report
+            if ($LASTEXITCODE -ne 0) { throw "match-builds ($variant) failed" }
+            Write-Host "== $variant =="
+            python scripts/benchmark/score_map.py $report (Join-Path $root 'private/v1/rtti_fixture.map') (Join-Path $root 'private/v2/rtti_fixture.map')
+            if ($LASTEXITCODE -ne 0) { $failed += $variant }
+          }
+          if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+
   selftest:
     name: Self-test harness (Windows, dummy host)
     runs-on: windows-latest

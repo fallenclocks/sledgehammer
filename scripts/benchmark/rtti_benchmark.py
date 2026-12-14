@@ -20,6 +20,7 @@ ORACLE_SOURCE = BENCH_DIR / "rtti_oracle.cpp"
 
 EXE_NAME = "rtti_fixture.exe"
 ORACLE_EXE_NAME = "rtti_oracle.exe"
+MAP_NAME = "rtti_fixture.map"
 BUILDS = ("v1", "v2")
 FUNC_IDS = ("ep01", "ep02", "ep03", "ep04")
 
@@ -252,7 +253,12 @@ def _compile_msvc_cpp(
     version: str,
     out_exe: Path,
     msvc_env: dict[str, str],
+    map_path: Path | None = None,
+    ltcg: bool = False,
 ) -> None:
+    """Builds `source` for `version`. `map_path` asks the linker for a map file (the
+    function oracle, see score_map.py); `ltcg` builds the way shipped games are built:
+    whole-program optimisation, link-time code generation and identical-code folding."""
     if version not in BUILDS:
         raise ValueError(f"unsupported build version: {version!r}")
     cl_path = shutil.which("cl.exe", path=msvc_env.get("PATH") or msvc_env.get("Path") or "")
@@ -270,6 +276,7 @@ def _compile_msvc_cpp(
             "/GR",
             "/EHsc",
             "/DNDEBUG",
+            *(["/GL"] if ltcg else []),
             *defines,
             f"/I{BENCH_DIR}",
             f"/Fo{obj_dir}",
@@ -278,6 +285,8 @@ def _compile_msvc_cpp(
             "/link",
             "/OPT:REF",
             "/INCREMENTAL:NO",
+            *(["/LTCG", "/OPT:ICF"] if ltcg else []),
+            *([f"/MAP:{map_path}"] if map_path is not None else []),
         ]
         proc = subprocess.run(
             cmd,
@@ -298,9 +307,11 @@ def compile_fixture(
     version: str,
     out_exe: Path,
     msvc_env: dict[str, str] | None = None,
+    map_path: Path | None = None,
+    ltcg: bool = False,
 ) -> None:
     env = msvc_env if msvc_env is not None else find_msvc_env()
-    _compile_msvc_cpp(FIXTURE_SOURCE, version, out_exe, env)
+    _compile_msvc_cpp(FIXTURE_SOURCE, version, out_exe, env, map_path=map_path, ltcg=ltcg)
 
 
 def run_oracle_and_reflection(
@@ -410,7 +421,7 @@ def check_layout(oracle: dict[str, object]) -> dict[str, object]:
     }
 
 
-def prepare(root: Path) -> dict[str, object]:
+def prepare(root: Path, ltcg: bool = False) -> dict[str, object]:
     msvc_env = find_msvc_env()
     root.mkdir(parents=True)
     blind = root / "blind"
@@ -423,7 +434,9 @@ def prepare(root: Path) -> dict[str, object]:
         version_dir = root / "private" / version
         version_dir.mkdir(parents=True)
         exe_path = version_dir / EXE_NAME
-        compile_fixture(version, exe_path, msvc_env=msvc_env)
+        # The linker's map file is the function oracle; it stays in private/.
+        map_path = version_dir / MAP_NAME
+        compile_fixture(version, exe_path, msvc_env=msvc_env, map_path=map_path, ltcg=ltcg)
 
         exe_bytes = exe_path.read_bytes()
         check_no_oracle_leakage(exe_bytes, f"{version}/{EXE_NAME}")
@@ -441,6 +454,7 @@ def prepare(root: Path) -> dict[str, object]:
         builds_oracle[version] = {
             "exe": exe_path.relative_to(root).as_posix(),
             "exe_sha256": exe_sha,
+            "map": map_path.relative_to(root).as_posix(),
             "reflection": refl_path.relative_to(root).as_posix(),
             "reflection_sha256": sha256_bytes(refl_bytes),
             "entrypoints": {
@@ -482,6 +496,11 @@ def main() -> None:
 
     prep = commands.add_parser("prepare")
     prep.add_argument("root", type=Path)
+    prep.add_argument(
+        "--ltcg",
+        action="store_true",
+        help="build like a shipped game: /GL, /LTCG and /OPT:ICF",
+    )
 
     chk = commands.add_parser("check-layout")
     chk.add_argument("oracle_json", type=Path)
@@ -490,7 +509,7 @@ def main() -> None:
     try:
         if args.command == "prepare":
             root = args.root.resolve()
-            prepare(root)
+            prepare(root, ltcg=args.ltcg)
             print(root / "blind")
         elif args.command == "check-layout":
             oracle = load_json(args.oracle_json.resolve())
