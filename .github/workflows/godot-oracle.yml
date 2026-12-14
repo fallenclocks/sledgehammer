@@ -1,0 +1,120 @@
+name: Godot match oracle
+
+# N8 stage C: two releases of an open-source engine (Godot 4.2 and 4.3, MIT),
+# built the way games ship (MSVC, /GL /LTCG, /OPT:REF /OPT:ICF) with map files
+# and PDBs. The map files are the function oracle for match-builds; the PDBs are
+# kept as artifacts for the layout and registry oracles to come. Godot binaries,
+# maps and PDBs stay workflow artifacts and never enter the repository.
+#
+# Scheduled, never on a pull request: each build takes over an hour.
+on:
+  schedule:
+    - cron: "41 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Godot ${{ matrix.version }} (MSVC, full LTO)
+    runs-on: windows-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 4.2 spells the linker option LINKFLAGS, 4.3 spells it linkflags.
+          - version: "4.2"
+            ref: 4.2-stable
+            linkflags_option: LINKFLAGS
+          - version: "4.3"
+            ref: 4.3-stable
+            linkflags_option: linkflags
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: godotengine/godot
+          ref: ${{ matrix.ref }}
+          path: godot
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install SCons
+        run: python -m pip install "scons==4.8.1"
+      - name: Build template_release with map file and PDB
+        shell: pwsh
+        working-directory: godot
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP "godot-${{ matrix.version }}"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          # debug_symbols=yes adds /DEBUG:FULL, which turns /OPT:REF and /OPT:ICF off
+          # unless they are asked for again; shipped games have both.
+          $flags = "/MAP:$out\godot.map /OPT:REF /OPT:ICF"
+          scons platform=windows target=template_release lto=full debug_symbols=yes `
+            "${{ matrix.linkflags_option }}=$flags" -j4
+          if ($LASTEXITCODE -ne 0) { throw "Godot build failed" }
+          $exe = Get-ChildItem bin -Filter "godot.windows.template_release.x86_64*.exe" |
+            Where-Object { $_.Name -notmatch "console" } | Select-Object -First 1
+          if (-not $exe) { throw "no template_release EXE in bin/" }
+          Copy-Item $exe.FullName (Join-Path $out "godot.exe")
+          $pdb = [IO.Path]::ChangeExtension($exe.FullName, ".pdb")
+          if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $out "godot.pdb") }
+          if (-not (Test-Path (Join-Path $out "godot.map"))) { throw "the linker wrote no map file" }
+          Get-ChildItem $out | Format-Table Name, Length
+      - uses: actions/upload-artifact@v7
+        with:
+          name: godot-${{ matrix.version }}
+          path: ${{ runner.temp }}/godot-${{ matrix.version }}
+          retention-days: 30
+
+  score:
+    name: Score match-builds and scan-reflection on Godot 4.2 -> 4.3
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: godot-oracle
+      - uses: actions/download-artifact@v8
+        with:
+          name: godot-4.2
+          path: ${{ runner.temp }}/godot-4.2
+      - uses: actions/download-artifact@v8
+        with:
+          name: godot-4.3
+          path: ${{ runner.temp }}/godot-4.3
+      - name: Build the tools
+        run: cargo build --release --locked -p sledgehammer-discover
+      - name: Score
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tool = './target/release/sledgehammer-discover.exe'
+          $old = Join-Path $env:RUNNER_TEMP 'godot-4.2'
+          $new = Join-Path $env:RUNNER_TEMP 'godot-4.3'
+          $report = Join-Path $env:RUNNER_TEMP 'match-report.json'
+          & $tool match-builds --old-exe "$old/godot.exe" --new-exe "$new/godot.exe" --out-report $report
+          if ($LASTEXITCODE -ne 0) { throw "match-builds failed" }
+          python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" | Tee-Object -Variable table
+          $scoreExit = $LASTEXITCODE
+          python scripts/benchmark/score_map.py $report "$old/godot.map" "$new/godot.map" --json > (Join-Path $env:RUNNER_TEMP 'match-score.json')
+          foreach ($v in @('4.2', '4.3')) {
+            & $tool scan-reflection --exe (Join-Path $env:RUNNER_TEMP "godot-$v/godot.exe") --out (Join-Path $env:RUNNER_TEMP "reflection-$v.json")
+            if ($LASTEXITCODE -ne 0) { throw "scan-reflection ($v) failed" }
+          }
+          "## Godot 4.2 -> 4.3, match-builds against the map files`n" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          $table >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          if ($scoreExit -ne 0) { throw "exact_* matches were wrong on Godot" }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: godot-scores
+          path: |
+            ${{ runner.temp }}/match-report.json
+            ${{ runner.temp }}/match-score.json
+            ${{ runner.temp }}/reflection-*.json
+          retention-days: 30
