@@ -180,6 +180,24 @@ fn registries(mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<V
     Ok(value)
 }
 
+/// Runs one `loaded_image` walk recipe over a private copy of the main module.
+fn walk(
+    steps: Vec<sledgehammer_discover::engine_pack::recipe::Step>,
+    invariants: Vec<sledgehammer_discover::engine_pack::recipe::Invariant>,
+) -> Result<Value, String> {
+    use sledgehammer_discover::engine_pack::apply::LoadedView;
+    let (base, copy, holes) = crate::harvest::copy_main_module_with_holes()?;
+    let image = sledgehammer_scan::PeImage::from_mapped(&copy, base)
+        .map_err(|e| format!("main module: {e}"))?;
+    let rows = sledgehammer_discover::engine_pack::recipe::run(
+        &LoadedView::new(&image, &holes),
+        &steps,
+        &invariants,
+    )?;
+    let unreadable: u64 = holes.iter().map(|(lo, hi)| u64::from(hi - lo)).sum();
+    Ok(json!({ "columns": rows.columns, "rows": rows.rows, "unreadable_bytes": unreadable }))
+}
+
 fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
     let mem = ProcessMemory {
         module: main_module(),
@@ -321,6 +339,7 @@ impl State {
                 min_objects.unwrap_or(4),
                 limit.unwrap_or(MAX_LIST).min(MAX_LIST),
             ),
+            Request::Walk { steps, invariants } => walk(steps, invariants),
             Request::Unwatch => {
                 if let Some(w) = self.watcher.as_mut() {
                     w.disarm();

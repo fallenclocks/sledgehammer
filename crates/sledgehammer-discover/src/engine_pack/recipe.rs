@@ -201,7 +201,7 @@ pub enum Invariant {
 }
 
 /// What a recipe read.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Rows {
     /// Column names in step order.
     pub columns: Vec<String>,

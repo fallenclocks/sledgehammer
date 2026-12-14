@@ -492,6 +492,100 @@ impl Session {
         Ok(r)
     }
 
+    /// Runs the `loaded_image` walk recipes of the engine packs that recognise this
+    /// EXE in the running game, each twice (the two reads must agree), and writes the
+    /// rows to a private `pack-run` report under `.sledgehammer-local/`. Answers with
+    /// counts only.
+    pub(crate) fn live_pack_run(&mut self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_discover::engine_pack::apply::{
+            live_walk_result, needs, Needs, PackRun, PACK_RUN_SCHEMA,
+        };
+        use sledgehammer_discover::engine_pack::pack::Body;
+        use sledgehammer_discover::engine_pack::recipe::Rows;
+
+        if self.packs.is_empty() {
+            return Err(
+                "no engine pack recognises this EXE: start sledgehammer-mcp with --pack <pack.json>"
+                    .into(),
+            );
+        }
+        let wanted = args
+            .get("recipe")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let rows_of = |reply: Value| -> Result<Rows, String> {
+            serde_json::from_value(reply).map_err(|e| format!("bad walk reply from the game: {e}"))
+        };
+        let packs = self.packs.clone();
+        let mut runs = Vec::new();
+        let mut summary = Vec::new();
+        for pack in &packs {
+            let mut recipes = Vec::new();
+            for recipe in pack.recipes.iter().filter(|r| {
+                needs(r) == Needs::Loaded && wanted.as_deref().is_none_or(|w| w == r.id)
+            }) {
+                let Body::Walk {
+                    steps, invariants, ..
+                } = &recipe.body
+                else {
+                    continue;
+                };
+                let req = json!({ "cmd": "walk", "steps": steps, "invariants": invariants });
+                let first = self.ask(&req).and_then(rows_of);
+                let second = match &first {
+                    Ok(_) => self.ask(&req).and_then(rows_of),
+                    Err(_) => Err("not read: the first read failed".into()),
+                };
+                let result = live_walk_result(recipe, first, second);
+                summary.push(json!({
+                    "pack": pack.id,
+                    "recipe": result.recipe,
+                    "role": result.role,
+                    "grade": result.grade,
+                    "rows": result.rows.len(),
+                    "error": result.error,
+                }));
+                recipes.push(result);
+            }
+            if !recipes.is_empty() {
+                runs.push(PackRun {
+                    schema: PACK_RUN_SCHEMA.into(),
+                    pack: pack.id.clone(),
+                    version: pack.version,
+                    build: self.exe_sha256.clone(),
+                    recipes,
+                });
+            }
+        }
+        if runs.is_empty() {
+            return Err(wanted.map_or_else(
+                || "the recognising packs have no loaded_image walk recipe; disk recipes run with `sledgehammer-discover pack run`".to_owned(),
+                |w| format!("no loaded_image walk recipe with id {w} in the recognising packs"),
+            ));
+        }
+        let prefix = self
+            .exe_sha256
+            .get(..16)
+            .unwrap_or(&self.exe_sha256)
+            .to_owned();
+        let default_name = format!("pack-run-live-{prefix}.json");
+        let raw = args
+            .get("out_path")
+            .cloned()
+            .unwrap_or_else(|| json!(default_name));
+        let path = resolve_local_observation_path(Some(&raw), &self.exe_sha256)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let body = serde_json::to_vec_pretty(&runs).map_err(|e| e.to_string())?;
+        std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(json!({
+            "recipes": summary,
+            "report": path.display().to_string(),
+            "next": "rows hold RVAs of this build: the report stays private. Each recipe ran twice in the game and both reads had to agree and pass every invariant; controls and backtests still need disk images (`pack verify`)",
+        }))
+    }
+
     pub(crate) fn live_hits(&mut self) -> Result<Value, String> {
         let r = self.ask(&json!({ "cmd": "hits" }))?;
         self.record_hits(&r);
@@ -692,6 +786,14 @@ pub(crate) fn tools(include_promote: bool) -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "min_objects": { "type": "integer", "description": "Fewest objects that make a group (default 4)" },
                 "limit": { "type": "integer", "description": "Most entries listed per group (default and at most 200)" }
+            } }
+        }),
+        json!({
+            "name": "live_pack_run",
+            "description": "Run the loaded_image walk recipes of the engine packs that recognise this EXE (--pack) in the running game: each recipe reads a copy of the game module as it is mapped now, twice, and both reads must agree and pass every invariant. Writes the rows to a private report under .sledgehammer-local/ and answers with counts. Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "recipe": { "type": "string", "description": "Only this recipe ID (default: every loaded_image walk)" },
+                "out_path": { "type": "string", "description": "Report path inside .sledgehammer-local/ (default pack-run-live-<build>.json)" }
             } }
         }),
         json!({
@@ -1339,5 +1441,178 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(r_call["result"]["isError"], true);
+    }
+}
+
+#[cfg(test)]
+mod pack_run_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+    use sledgehammer_discover::engine_pack::Pack;
+
+    use super::promote_tests::{fixture_exe_with_pdata, LocalCleanup};
+    use crate::Session;
+
+    const PACK: &str = r#"{
+      "schema": "sledgehammer.engine-pack/1",
+      "id": "fixture-live",
+      "version": 2,
+      "maintained_in": "fallenclocks/sledgehammer",
+      "recognise": [{ "signal": "image_string", "text": "anything", "weight": 1 }],
+      "min_recognition": 1,
+      "sources": [],
+      "hashes": [],
+      "recipes": [
+        {
+          "id": "live.table", "role": "console_commands", "domain": "console",
+          "origin": ["own"], "grade": "registry_hash",
+          "body": { "kind": "walk", "read_from": "loaded_image", "steps": [
+            { "step": "string_ref", "text": "register console commands" },
+            { "step": "table", "stride": 8, "count": { "by": "fixed", "rows": 2 }, "max_rows": 4 },
+            { "step": "column", "name": "word", "at": 0, "kind": "u32" }
+          ], "invariants": [{ "check": "min_rows", "rows": 1 }] },
+          "note": "Fixture."
+        },
+        {
+          "id": "disk.table", "role": "console_commands", "domain": "console",
+          "origin": ["own"], "grade": "registry_hash",
+          "body": { "kind": "walk", "read_from": "disk_image", "steps": [
+            { "step": "string_ref", "text": "x" },
+            { "step": "table", "stride": 8, "count": { "by": "fixed", "rows": 1 }, "max_rows": 4 },
+            { "step": "column", "name": "word", "at": 0, "kind": "u32" }
+          ], "invariants": [{ "check": "min_rows", "rows": 1 }] },
+          "note": "Runs from disk, never through the link."
+        }
+      ],
+      "hazards": [],
+      "titles": [],
+      "oracles": []
+    }"#;
+
+    fn session(walk_replies: Vec<Value>) -> (Session, Arc<Mutex<Vec<Value>>>) {
+        let (exe, _, _) = fixture_exe_with_pdata();
+        let mut s = Session::open(&exe, None).unwrap();
+        let sha = s.exe_sha256().to_owned();
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let log = Arc::clone(&sent);
+        let replies = Arc::new(Mutex::new(walk_replies));
+        s.set_live_link(Box::new(move |req: &Value| {
+            log.lock().unwrap().push(req.clone());
+            Ok(match req["cmd"].as_str().unwrap() {
+                "status" => json!({ "ok": true, "exe_sha256": sha }),
+                "walk" => replies.lock().unwrap().remove(0),
+                _ => json!({ "ok": false, "error": "no" }),
+            })
+        }));
+        s.packs = vec![Pack::parse(PACK.as_bytes()).unwrap()];
+        (s, sent)
+    }
+
+    fn call(s: &mut Session, args: Value) -> Value {
+        s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "live_pack_run", "arguments": args } }))
+            .unwrap()["result"]
+            .clone()
+    }
+
+    fn rows(words: &[u64]) -> Value {
+        json!({ "ok": true, "columns": ["word"], "rows": words.iter().map(|w| json!([{ "number": w }])).collect::<Vec<_>>(), "unreadable_bytes": 0 })
+    }
+
+    #[test]
+    fn a_loaded_walk_runs_twice_in_the_game_and_writes_a_private_report() {
+        let rel = format!("mcp-test-pack-run-{}-a.json", std::process::id());
+        let _cleanup = LocalCleanup {
+            files: vec![std::path::Path::new(".sledgehammer-local").join(&rel)],
+            dirs: vec![],
+        };
+        let (mut s, sent) = session(vec![rows(&[7, 9]), rows(&[7, 9])]);
+        let r = call(&mut s, json!({ "out_path": rel }));
+        assert!(r["isError"].is_null(), "{r}");
+        let v = &r["structuredContent"];
+        assert_eq!(v["recipes"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["recipes"][0]["recipe"], "live.table");
+        assert_eq!(v["recipes"][0]["rows"], 2);
+        assert!(v["recipes"][0]["error"].is_null());
+        // Counts only in the answer: no RVAs or cell values.
+        assert!(!v.to_string().contains("\"number\""));
+        let walks: Vec<Value> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["cmd"] == "walk")
+            .cloned()
+            .collect();
+        assert_eq!(walks.len(), 2);
+        assert_eq!(walks[0]["steps"][0]["step"], "string_ref");
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(std::path::Path::new(".sledgehammer-local").join(&rel)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report[0]["schema"], "sledgehammer.pack-run/1");
+        assert_eq!(report[0]["build"], s.exe_sha256());
+        assert_eq!(report[0]["recipes"][0]["rows"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn two_reads_that_disagree_give_no_rows() {
+        let rel = format!("mcp-test-pack-run-{}-b.json", std::process::id());
+        let _cleanup = LocalCleanup {
+            files: vec![std::path::Path::new(".sledgehammer-local").join(&rel)],
+            dirs: vec![],
+        };
+        let (mut s, _) = session(vec![rows(&[7, 9]), rows(&[7, 9, 11])]);
+        let v = call(&mut s, json!({ "out_path": rel }))["structuredContent"].clone();
+        assert_eq!(v["recipes"][0]["rows"], 0);
+        assert!(v["recipes"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("repeat"));
+    }
+
+    #[test]
+    fn a_failed_invariant_in_the_game_is_reported_and_not_repeated() {
+        let rel = format!("mcp-test-pack-run-{}-c.json", std::process::id());
+        let _cleanup = LocalCleanup {
+            files: vec![std::path::Path::new(".sledgehammer-local").join(&rel)],
+            dirs: vec![],
+        };
+        let (mut s, sent) = session(vec![
+            json!({ "ok": false, "error": "invariant min_rows: 0 rows" }),
+        ]);
+        let v = call(&mut s, json!({ "out_path": rel }))["structuredContent"].clone();
+        assert!(v["recipes"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("min_rows"));
+        let walks = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["cmd"] == "walk")
+            .count();
+        assert_eq!(walks, 1);
+    }
+
+    #[test]
+    fn without_a_recognising_pack_or_with_a_refusing_one_nothing_reaches_the_game() {
+        let (mut s, sent) = session(vec![]);
+        s.packs.clear();
+        let r = call(&mut s, json!({}));
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("--pack"));
+        let (mut s, sent2) = session(vec![]);
+        s.probes_refused = Some("engine pack forbids discovery probes".into());
+        let r = call(&mut s, json!({}));
+        assert_eq!(r["isError"], true);
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(sent2.lock().unwrap().is_empty());
+        let (mut s, _) = session(vec![]);
+        let r = call(&mut s, json!({ "recipe": "disk.table" }));
+        assert!(r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disk.table"));
     }
 }

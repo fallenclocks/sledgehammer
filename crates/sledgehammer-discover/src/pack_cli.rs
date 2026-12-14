@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use sledgehammer_discover::catalog;
-use sledgehammer_discover::engine_pack::apply::run_pack as run_recipes;
+use sledgehammer_discover::engine_pack::apply::{run_pack as run_recipes, PackRun};
 use sledgehammer_discover::engine_pack::identify::{identify, InstallFacts};
 use sledgehammer_discover::engine_pack::source::Lane;
 use sledgehammer_discover::engine_pack::Pack;
@@ -19,6 +19,8 @@ struct Opts {
     older: Vec<String>,
     controls: Vec<String>,
     carried: Option<String>,
+    harvest: Option<String>,
+    live_reports: Vec<String>,
     out: Option<String>,
     install: Option<String>,
     title: Option<String>,
@@ -41,6 +43,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--older" => out.older.push(value("--older")?),
             "--control" => out.controls.push(value("--control")?),
             "--carried" => out.carried = Some(value("--carried")?),
+            "--harvest" => out.harvest = Some(value("--harvest")?),
+            "--live-report" => out.live_reports.push(value("--live-report")?),
             "--out" => out.out = Some(value("--out")?),
             "--install" => out.install = Some(value("--install")?),
             "--title" => out.title = Some(value("--title")?),
@@ -128,7 +132,12 @@ fn read_all(paths: &[String]) -> Result<Vec<Loaded>, String> {
 
 /// `pack verify --pack <p> --exe <game.exe> --control <a.exe> --control <b.exe>
 /// --control <c.exe> [--older <old.exe>]... [--carried <match-report.json>]
-/// [--out <verify.json>]`
+/// [--harvest <harvest.json>] [--live-report <pack-run.json>]... [--out <verify.json>]`
+///
+/// `--harvest` gives `--exe` the catalog of an in-process harvest of the running game
+/// (`harvest-*.json`), for a game whose code is scrambled on disk. `--live-report`
+/// gives the rows `live_pack_run` read in the game, for `loaded_image` walks; each
+/// report applies to the build whose hash it carries (`--exe` or an `--older`).
 fn verify(args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::engine_pack::verify::{verify_pack, Build, Verdict, MIN_CONTROLS};
     use sledgehammer_discover::match_builds::MatchReport;
@@ -150,15 +159,58 @@ fn verify(args: &[String]) -> Result<ExitCode, String> {
         .zip(&paths)
         .map(|(f, p)| PeImage::from_file_bytes(&f.bytes).map_err(|e| format!("{p}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let catalogs: Vec<_> = images.iter().map(catalog::harvest).collect();
-    let builds: Vec<Build<'_, '_>> = files
+    let shas: Vec<String> = files
+        .iter()
+        .map(|f| sledgehammer_discover::naming::file_sha256(&f.bytes))
+        .collect();
+    let mut catalogs: Vec<_> = images.iter().map(catalog::harvest).collect();
+    if let Some(path) = &o.harvest {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let harvest: sledgehammer_discover::live::Harvest = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{path}: not a harvest file: {e}"))?;
+        harvest
+            .check(&shas[0])
+            .map_err(|e| format!("--harvest {path}: {e}"))?;
+        catalogs[0] = harvest.catalog;
+    }
+    let live_runs = o
+        .live_reports
+        .iter()
+        .map(|p| -> Result<PackRun, String> {
+            let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            // live_pack_run writes one run per recognising pack.
+            let runs: Vec<PackRun> = serde_json::from_slice(&bytes)
+                .or_else(|_| serde_json::from_slice(&bytes).map(|r: PackRun| vec![r]))
+                .map_err(|e| format!("{p}: not a pack-run report: {e}"))?;
+            let mut runs = runs.into_iter().filter(|r| r.pack == pack.id);
+            let run = runs
+                .next()
+                .ok_or_else(|| format!("{p}: no run of pack {}", pack.id))?;
+            if run.version != pack.version {
+                return Err(format!(
+                    "{p}: run of pack version {}, this is version {}",
+                    run.version, pack.version
+                ));
+            }
+            if !shas
+                .iter()
+                .take(1 + o.older.len())
+                .any(|s| s.eq_ignore_ascii_case(&run.build))
+            {
+                return Err(format!("{p}: its build is neither --exe nor an --older"));
+            }
+            Ok(run)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let builds: Vec<Build<'_, '_>> = shas
         .iter()
         .zip(&images)
         .zip(&catalogs)
-        .map(|((f, image), catalog)| Build {
-            sha256: sledgehammer_discover::naming::file_sha256(&f.bytes),
+        .map(|((sha, image), catalog)| Build {
+            sha256: sha.clone(),
             image,
             catalog,
+            live: live_runs.iter().find(|r| r.build.eq_ignore_ascii_case(sha)),
         })
         .collect();
     let (current, rest) = builds.split_first().ok_or("no build")?;

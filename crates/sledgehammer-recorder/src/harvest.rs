@@ -280,6 +280,17 @@ fn run(
 /// Copies this process's main module into a new buffer laid out as mapped. Returns the
 /// load base, the copy and how many bytes could not be read (zero in the copy).
 pub fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
+    let (base, copy, holes) = copy_main_module_with_holes()?;
+    let unreadable = holes.iter().map(|(lo, hi)| u64::from(hi - lo)).sum();
+    Ok((base, copy, unreadable))
+}
+
+/// `[start, end)` RVA ranges of a module copy that could not be read.
+pub type Holes = Vec<(u32, u32)>;
+
+/// [`copy_main_module`], with the `[start, end)` RVA ranges that could not be read
+/// (zero in the copy) instead of their total.
+pub fn copy_main_module_with_holes() -> Result<(u64, Vec<u8>, Holes), String> {
     // SAFETY: The main module's handle is its load address; no reference is taken.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
     if base == 0 {
@@ -292,7 +303,17 @@ pub fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
         (nt as *const u8).add(0x50).cast::<u32>().read_unaligned() as usize
     };
     let mut copy = vec![0u8; size];
-    let mut unreadable = 0u64;
+    let mut holes: Holes = Vec::new();
+    let mut hole = |lo: usize, hi: usize| {
+        let (lo, hi) = (
+            u32::try_from(lo).unwrap_or(u32::MAX),
+            u32::try_from(hi).unwrap_or(u32::MAX),
+        );
+        match holes.last_mut() {
+            Some(last) if last.1 == lo => last.1 = hi,
+            _ => holes.push((lo, hi)),
+        }
+    };
     let mut at = 0usize;
     while at < size {
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data; all zeros is a valid value.
@@ -306,7 +327,7 @@ pub fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
             )
         };
         if got == 0 {
-            unreadable += (size - at) as u64;
+            hole(at, size);
             break;
         }
         let region_end = (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(base as usize);
@@ -330,14 +351,14 @@ pub fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
                 });
             if status != 0 {
                 copy[at..end].fill(0);
-                unreadable += (end - at) as u64;
+                hole(at, end);
             }
         } else {
-            unreadable += (end - at) as u64;
+            hole(at, end);
         }
         at = end;
     }
-    Ok((base, copy, unreadable))
+    Ok((base, copy, holes))
 }
 
 #[cfg(test)]

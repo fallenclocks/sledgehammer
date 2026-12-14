@@ -287,12 +287,14 @@ fn the_known_answer_pack_labels_the_native_registry() {
             sha256: sledgehammer_discover::naming::file_sha256(b),
             image,
             catalog,
+            live: None,
         })
         .collect();
     let current = Build {
         sha256: sledgehammer_discover::naming::file_sha256(&bytes),
         image: &image,
         catalog: &catalog,
+        live: None,
     };
     let verified = verify_pack(&pack, &current, &[], &controls, None);
     assert_eq!(
