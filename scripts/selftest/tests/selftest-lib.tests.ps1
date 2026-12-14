@@ -12,6 +12,59 @@ function Assert-That([bool]$cond, [string]$what) {
     else { Write-Host "  FAIL $what" -ForegroundColor Red; $script:failures++ }
 }
 
+Write-Host 'local narration'
+Assert-That ((Get-AudioTraceStart 'recording example (sidecar example.audio.json, trace_start_ms=245)') -eq 245) 'reads the audio start from the case detail'
+Assert-That ((Get-AudioTraceStart 'trace_start_ms=0') -eq 0) 'zero is a valid offset'
+Assert-That ($null -eq (Get-AudioTraceStart 'trace_start_ms=unknown')) 'missing timing stays unknown'
+& {
+    # Never access a developer's venv or download packages.
+    function Initialize-WhisperPython { return $null }
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    try {
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $row = Invoke-RecordTranscription $dir sample $dir '' small.en
+        Assert-That ($row.status -eq 'SKIP' -and $row.detail -match 'WAV') 'no archived WAV skips transcription'
+        New-Item -ItemType File -Path (Join-Path $dir 'sample.wav') | Out-Null
+        $row = Invoke-RecordTranscription $dir sample $dir '' small.en -NoTranscribe
+        Assert-That ($row.status -eq 'SKIP' -and $row.detail -match 'NoTranscribe') 'opt-out skips even with a WAV'
+        $row = Invoke-RecordTranscription $dir sample $dir '' small.en
+        Assert-That ($row.status -eq 'SKIP' -and $row.detail -match 'Install Python') 'missing Python gives installation guidance'
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+}
+
+& {
+    # Exercise the native argument lists without writing recordings or invoking tools.
+    function Initialize-WhisperPython { 'Mock-Python' }
+    function Mock-Python { if ($args[-3] -ne 'tiny.en') { throw 'wrong model' } }
+    function Test-Path($LiteralPath, $PathType) {
+        return ($LiteralPath -notlike '*.audio.json' -or $expected -eq '--audio-sync')
+    }
+    function Join-Path($path, $child) {
+        if ($child -eq 'sledgehammer-discover.exe') { return 'Mock-Align' }
+        return "$path/$child"
+    }
+    function Mock-Align {
+        if ($args[0] -ne 'narration-align' -or $args[5] -ne $expected -or $args[6] -ne $value -or $args[7] -ne '--audio-wav') {
+            throw "unexpected alignment arguments $args"
+        }
+    }
+    function Select-String($LiteralPath, $Pattern) { 'cue' }
+    function Get-Content($LiteralPath, [switch]$Raw, $Encoding) { '{"segments":[{},{}]}' }
+    $LASTEXITCODE = 0
+    $expected = '--offset-ms'
+    $value = '0'
+    $row = Invoke-RecordTranscription 'test folder' sample bin '' tiny.en
+    Assert-That ($row.status -eq 'WARN' -and $row.detail -match 'trace_start_ms') 'missing timing keeps the transcript and warns'
+    $row = Invoke-RecordTranscription 'test folder' sample bin 'trace_start_ms=0' tiny.en
+    Assert-That ($row.status -eq 'PASS' -and $row.detail -match '1 cues transcribed. 2 segments aligned') 'fallback passes zero and reports both counts'
+    $expected = '--audio-sync'
+    $value = 'test folder/sample.audio.json'
+    $row = Invoke-RecordTranscription 'test folder' sample bin 'trace_start_ms=100' tiny.en
+    Assert-That ($row.status -eq 'PASS') 'sidecar takes priority over the audio case'
+}
+
 Write-Host 'local crash reports'
 $reportTest = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 try {

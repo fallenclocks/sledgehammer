@@ -292,6 +292,19 @@ when nothing failed.
   gate.nothing_hooked  after the gate refused, no swapchain or file hook exists
 
 
+Transcribing narration
+----------------------
+With -Scenario record -RecordAudio, the runner uses Python 3.9 or newer
+(py -3 or python) to transcribe your microphone locally and align speech
+with the trace. Open narration.html in the run's record folder. The SRT
+and narration-aligned.json are there too. Nothing you record is uploaded.
+
+First use downloads a few hundred MB for faster-whisper and the small.en
+model from Hugging Face. The runner reuses local\whisper-venv and cached
+models. Use -WhisperModel tiny.en to choose another model or -NoTranscribe
+to keep just the recording and trace. Missing Python skips transcription.
+
+
 If something goes wrong
 -----------------------
 - "Windows blocked ..." or "Access is denied" on a Sledgehammer file: Windows Security

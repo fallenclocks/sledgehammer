@@ -1228,6 +1228,86 @@ code{font-size:.85em}
     return $sb.ToString()
 }
 
+function Find-TranscriptionPython {
+    foreach ($name in 'py', 'python') {
+        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { continue }
+        $options = @()
+        if ($name -eq 'py') { $options = @('-3') }
+        try {
+            $exe = & $cmd.Source @options -c 'import sys; sys.exit(1) if sys.version_info < (3,9) else print(sys.executable)' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $exe) { return $exe }
+        } catch { continue }
+    }
+}
+
+function Get-AudioTraceStart([string]$detail) {
+    if ($detail -match '\btrace_start_ms=(\d+)(?=[\s,;)]|$)') { return [long]$Matches[1] }
+}
+
+function Initialize-WhisperPython {
+    $venv = Join-Path $PSScriptRoot 'local\whisper-venv'
+    $python = Join-Path $venv 'Scripts\python.exe'
+    if (Test-Path -LiteralPath $python) {
+        try {
+            & $python -c 'import faster_whisper' 2>$null
+            if ($LASTEXITCODE -eq 0) { return $python }
+        } catch { } # Windows PowerShell can throw on redirected native stderr.
+    } else {
+        $base = Find-TranscriptionPython
+        if (-not $base) { return }
+        & $base -m venv $venv | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the Whisper virtual environment.' }
+    }
+    Write-Step 'One-time download of faster-whisper and the first model (a few hundred MB total)'
+    & $python -m pip install 'faster-whisper==1.2.1' | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install faster-whisper.' }
+    return $python
+}
+
+function Invoke-RecordTranscription([string]$dir, [string]$nonce, [string]$binDir, [string]$detail,
+                                    [string]$model, [switch]$NoTranscribe) {
+    $id = 'record.transcribe'
+    if ($NoTranscribe) { return New-Row record $id SKIP 'Disabled by -NoTranscribe.' }
+    $progressText = ''
+    try {
+        $stem = Join-Path $dir $nonce
+        $wav = "$stem.wav"
+        if (-not (Test-Path -LiteralPath $wav -PathType Leaf)) { return New-Row record $id SKIP 'No archived WAV.' }
+        $python = Initialize-WhisperPython
+        if (-not $python) {
+            return New-Row record $id SKIP 'Install Python 3.9+ from python.org and enable the launcher or add python to PATH.'
+        }
+        $srt = "$stem.srt"
+        Write-Step "Transcribing locally with $model (downloads the model on first use)"
+        & $python -X utf8 (Join-Path $PSScriptRoot 'transcribe.py') $wav --model $model --out $srt | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Whisper transcription failed.' }
+        $cues = @(Select-String -LiteralPath $srt -Pattern '^\d+:\d\d:\d\d,\d{3} --> ').Count
+        $progressText = "$cues cues transcribed. "
+
+        if (Test-Path -LiteralPath "$stem.audio.json") {
+            $timing = @('--audio-sync', "$stem.audio.json")
+        } else {
+            $offset = Get-AudioTraceStart $detail
+            if ($null -eq $offset) { throw 'Alignment skipped because audio sync and trace_start_ms are missing.' }
+            $timing = @('--offset-ms', "$offset")
+        }
+        $discover = Join-Path $binDir 'sledgehammer-discover.exe'
+        if (-not (Test-Path -LiteralPath $discover)) {
+            $discover = Join-Path $PSScriptRoot 'tools\sledgehammer-discover.exe'
+        }
+        $json = Join-Path $dir 'narration-aligned.json'
+        $html = Join-Path $dir 'narration.html'
+        & $discover narration-align --trace "$stem.shtrace" --transcript $srt @timing --audio-wav $wav `
+            --out-json $json --out-html $html | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'narration-align failed.' }
+        $report = Get-Content -LiteralPath $json -Raw -Encoding UTF8 | ConvertFrom-Json
+        return New-Row record $id PASS "$progressText$($report.segments.Count) segments aligned. $html"
+    } catch {
+        return New-Row record $id WARN "$progressText$($_.Exception.Message)"
+    }
+}
+
 function Get-RunVerdict($rows) {
     $fail = @($rows | Where-Object { $_.status -eq 'FAIL' }).Count
     if ($fail -gt 0) { return 'FAIL' }

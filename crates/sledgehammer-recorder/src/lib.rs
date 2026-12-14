@@ -62,7 +62,10 @@ mod sampler;
 mod watch;
 pub mod watch_promote;
 #[cfg(windows)]
-pub use harvest::{copy_main_module, copy_main_module_with_holes, HarvestSummary, Harvester};
+pub use harvest::{
+    copy_main_module, copy_main_module_with_holes, AddressDbSummary, HarvestOptions,
+    HarvestSummary, Harvester,
+};
 #[cfg(windows)]
 pub use live::LiveServer;
 #[cfg(windows)]
