@@ -22,6 +22,7 @@ Outcomes per old function, counted per match reason:
 
 Usage:
   score_map.py REPORT.json OLD.map NEW.map [--json] [--fail-on REASON ...]
+  score_map.py --describe MAP...   (counts of publics with and without the function flag)
 
 Exits 1 when any match with a reason named by --fail-on (default: every `exact_*`
 reason) is wrong.
@@ -163,7 +164,35 @@ def failing(rows: dict[str, collections.Counter], fail_on: list[str] | None) -> 
     )
 
 
+ANY_PUBLIC = re.compile(
+    r"^\s*(?P<sect>[0-9A-Fa-f]{4}):[0-9A-Fa-f]{8}\s+(?P<name>\S+)\s+(?P<va>[0-9A-Fa-f]{16})(?P<rest>.*)$"
+)
+
+
+def describe(text: str, samples: int = 8) -> dict:
+    """How a map lists its publics: how many carry the function flag, and samples of
+    those that do not, by section. For checking a new linker's map format."""
+    by_section: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    unflagged: dict[str, list[str]] = collections.defaultdict(list)
+    for line in text.splitlines():
+        m = ANY_PUBLIC.match(line)
+        if not m:
+            continue
+        flagged = SYMBOL.match(line) is not None
+        sect = m.group("sect")
+        by_section[sect]["function_flag" if flagged else "no_flag"] += 1
+        if not flagged and len(unflagged[sect]) < samples:
+            unflagged[sect].append(line.rstrip())
+    return {"by_section": {k: dict(v) for k, v in sorted(by_section.items())}, "unflagged_samples": dict(unflagged)}
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--describe"]:
+        for path in argv[1:]:
+            print(f"== {path}")
+            print(json.dumps(describe(Path(path).read_text(encoding="utf-8", errors="replace")), indent=2))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("report", type=Path)
     parser.add_argument("old_map", type=Path)

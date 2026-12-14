@@ -11,13 +11,20 @@ on:
   schedule:
     - cron: "41 3 * * 0"
   workflow_dispatch:
+    inputs:
+      reuse_run:
+        description: "Score the builds of this earlier run id instead of building again"
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
     name: Build Godot ${{ matrix.version }} (MSVC, full LTO)
+    if: ${{ !inputs.reuse_run }}
     # Visual Studio 2022: the toolset of these releases. On windows-latest
     # (Visual Studio 18) their SCons setup does not find MSVC and compiles the
     # resource file with MinGW's windres, which fails.
@@ -72,6 +79,7 @@ jobs:
   score:
     name: Score match-builds and scan-reflection on Godot 4.4 -> 4.5
     needs: build
+    if: ${{ always() && (needs.build.result == 'success' || inputs.reuse_run) }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -83,10 +91,22 @@ jobs:
         with:
           name: godot-4.4
           path: ${{ runner.temp }}/godot-4.4
+          run-id: ${{ inputs.reuse_run || github.run_id }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
           name: godot-4.5
           path: ${{ runner.temp }}/godot-4.5
+          run-id: ${{ inputs.reuse_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Describe the map files
+        shell: pwsh
+        run: |
+          # How the linker lists publics in these maps: with the function flag or not.
+          foreach ($v in @('4.4', '4.5')) {
+            $map = Join-Path $env:RUNNER_TEMP "godot-$v/godot.map"
+            python scripts/benchmark/score_map.py --describe $map
+          }
       - name: Build the tools
         run: cargo build --release --locked -p sledgehammer-discover
       - name: Score
