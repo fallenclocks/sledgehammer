@@ -247,3 +247,40 @@ fn bad_options_are_refused() {
         assert!(match_and_calibrate(&img, &sha, &img, &sha, options).is_err());
     }
 }
+
+#[test]
+fn the_held_out_check_compares_runs_with_and_without_the_strongest_evidence() {
+    use sledgehammer_discover::held_out::{held_out_check, DEFAULT_HELD_OUT, HELD_OUT_SCHEMA};
+    let order: Vec<usize> = (0..FUNCTIONS).collect();
+    let old = image(0, &order);
+    let new = image(0x20, &order);
+    let held = held_out_check(
+        &PeImage::from_file_bytes(&old).unwrap(),
+        &sha256_hex(&old),
+        &PeImage::from_file_bytes(&new).unwrap(),
+        &sha256_hex(&new),
+        &DEFAULT_HELD_OUT,
+    )
+    .unwrap();
+    assert_eq!(held.schema, HELD_OUT_SCHEMA);
+    let strings = held
+        .rows
+        .iter()
+        .find(|r| r.road == MatchReason::ExactUniqueStrings)
+        .unwrap();
+    // The string pass pairs every function; without it the fingerprints and the call
+    // graph pair every one the same way.
+    assert_eq!(strings.with_evidence, FUNCTIONS as u64, "{held:?}");
+    assert_eq!(strings.blind_same, FUNCTIONS as u64, "{held:?}");
+    assert!(held.disagreements.is_empty());
+    assert_eq!(held.blind_pairs, FUNCTIONS as u64);
+    // Only exact passes can be held out.
+    assert!(held_out_check(
+        &PeImage::from_file_bytes(&old).unwrap(),
+        &sha256_hex(&old),
+        &PeImage::from_file_bytes(&new).unwrap(),
+        &sha256_hex(&new),
+        &[MatchReason::CallGraphWave],
+    )
+    .is_err());
+}

@@ -93,13 +93,17 @@ Private offline projects (share only the report's counts.json):
         [--out-db <new_db.json>] [--out-report <report.json>]
         [--runtime-out <rt.json>] [--carry-registries <carry.json>] [--json]
         [--calibrate [--out-calibration <cal.json>] [--folds <n>] [--gate-ppm <x>]]
+        [--held-out <passes|default> [--out-held-out <held.json>]]
                                         match all functions across two builds or migrate
                                         an existing AddressDb preserving stable IDs;
                                         --calibrate also scores every road (exact passes
                                         against each other, the call graph by hold-out)
                                         and writes sledgehammer.match-calibration/1;
                                         --carry-registries also carries every registry
-                                        by key, or by handler when keys rotate (crossmap)
+                                        by key, or by handler when keys rotate (crossmap);
+                                        --held-out runs again without those exact passes
+                                        (default: rtti_slot,registry,unique_strings) and
+                                        reports where the two runs differ (N8 stage D)
   subtract-library --exe <game.exe> --lib-exe <ours.exe> --lib-names <names.json>
         --out <library-match.json> [--book <names.json>] [--max-gap <bytes>]
         [--min-block <n>] [--json]
@@ -3713,6 +3717,8 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
                 | "--folds"
                 | "--gate-ppm"
                 | "--carry-registries"
+                | "--held-out"
+                | "--out-held-out"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
@@ -3761,6 +3767,22 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     }
     let out_calibration_path = flags.get("--out-calibration").copied();
     let mut calibration = None;
+    let held_out = flags
+        .get("--held-out")
+        .map(|v| {
+            if *v == "default" {
+                Ok(sledgehammer_discover::held_out::DEFAULT_HELD_OUT.to_vec())
+            } else {
+                sledgehammer_discover::held_out::parse_passes(v)
+            }
+        })
+        .transpose()?;
+    if flags.contains_key("--out-held-out") && held_out.is_none() {
+        return Err("--out-held-out requires --held-out <passes|default>".into());
+    }
+    if held_out.is_some() && (old_db_path.is_some() || old_exe_path.is_none()) {
+        return Err("--held-out needs --old-exe and --new-exe, without --old-db".into());
+    }
 
     let new_bytes = read(new_exe_path)?;
     let new_img = image(new_exe_path, &new_bytes)?;
@@ -3829,6 +3851,15 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     }
     if let (Some(path), Some(cal)) = (out_calibration_path, &calibration) {
         write_pretty_json_atomic(path, cal)?;
+    }
+    if let (Some(passes), Some(o_img), Some((_, old_sha))) = (&held_out, &old_img, &old_loaded) {
+        let held = sledgehammer_discover::held_out::held_out_check(
+            o_img, old_sha, &new_img, &new_sha, passes,
+        )?;
+        if let Some(path) = flags.get("--out-held-out").copied() {
+            write_pretty_json_atomic(path, &held)?;
+        }
+        eprintln!("{}", sledgehammer_discover::held_out::summary(&held));
     }
     let carried = match (carry_path, &old_img) {
         (Some(p), Some(o_img)) => {
