@@ -171,6 +171,9 @@ struct Transfer {
     site: Rva,
     kind: TransferKind,
     args: [Option<Load>; 4],
+    /// A tail jump that ends a thunk with no unwind data: straight-line code from
+    /// its first instruction to the jump. As certain as a direct call.
+    thunk: bool,
 }
 
 pub(super) fn scan(
@@ -185,9 +188,17 @@ pub(super) fn scan(
     let mut block = Block::default();
     let mut factory = InstructionInfoFactory::new();
     let mut previous = None;
+    // Where the current straight-line block began, when it began right after a
+    // terminator (ret, unconditional jmp, int3 padding) or a decoding gap: the
+    // start of a function, as far as linear decoding can tell.
+    let mut entry: Option<u64> = None;
     crate::decode::walk(image, |i, caller| {
-        if previous != Some((i.ip(), caller)) || boundaries.contains(&(caller, i.ip())) {
+        if previous != Some((i.ip(), caller)) {
             block.clear();
+            entry = Some(i.ip());
+        } else if boundaries.contains(&(caller, i.ip())) {
+            block.clear();
+            entry = None;
         }
         previous = Some((i.next_ip(), caller));
         let site = Rva(i.ip() as u32);
@@ -234,7 +245,14 @@ pub(super) fn scan(
                                 && image.function_start(registrar.0) != caller
                         })
                 };
-                if !tail || exits() {
+                // MSVC's dynamic initializers (`static Registrar r("name", &fn);`) are
+                // leaf thunks with no unwind data: argument setup, then `jmp` to the
+                // registrar. Linear decoding sees them between runtime functions.
+                let thunk = tail
+                    && caller.is_none()
+                    && image.runtime_function_for(site.0).is_none()
+                    && entry.is_some_and(|e| e != i.ip());
+                if !tail || thunk || exits() {
                     let kind = if i.op0_kind() == OpKind::Register {
                         TransferKind::Indirect
                     } else if tail {
@@ -249,16 +267,29 @@ pub(super) fn scan(
                             consumers.insert(base);
                         }
                     }
+                    let caller = if thunk {
+                        entry.and_then(|e| u32::try_from(e).ok()).map(Rva)
+                    } else {
+                        caller
+                    };
                     calls.entry(registrar).or_default().push(Transfer {
                         caller,
                         site,
                         kind,
                         args,
+                        thunk,
                     });
                 }
             }
         }
         block.clear();
+        // Only a terminator starts a new function; after a conditional branch or a
+        // call the next instruction is still inside the same one.
+        entry = matches!(
+            i.flow_control(),
+            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::Interrupt
+        )
+        .then(|| i.next_ip());
     });
     classify(calls, strings)
 }
@@ -273,10 +304,14 @@ fn classify(
         if group.len() < MIN_REGISTRY_ENTRIES {
             continue;
         }
-        // Learn positions independently per registrar. Neither jumps nor
-        // duplicates can bootstrap a calling convention.
+        // Learn positions independently per registrar. Neither jumps (other than
+        // the last instruction of a thunk) nor duplicates can bootstrap a calling
+        // convention.
         let mut evidence = BTreeMap::<(usize, usize), BTreeSet<EntryName>>::new();
-        for c in group.iter().filter(|c| c.kind == TransferKind::Call) {
+        for c in group
+            .iter()
+            .filter(|c| c.kind == TransferKind::Call || c.thunk)
+        {
             for (k, key) in c.args.iter().enumerate() {
                 if let Some(name) = key.and_then(|v| v.key(strings)) {
                     for (h, handler) in c.args.iter().enumerate() {

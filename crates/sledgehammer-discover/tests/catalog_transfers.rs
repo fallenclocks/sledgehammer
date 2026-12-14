@@ -176,3 +176,66 @@ fn unowned_bytes_do_not_split_an_unrelated_runtime_function() {
     assert_eq!(cat.registries.len(), 1);
     assert_eq!(cat.registries[0].entries.len(), 8);
 }
+
+/// MSVC's dynamic initializers: leaf thunks with no unwind data that set up the
+/// arguments and tail-jump to the registrar, padded with int3. No direct call
+/// exists to learn the argument positions from.
+fn thunks(between: &[u8]) -> Catalog {
+    let base = section_rva(0) + 0x100;
+    let mut text = Blob::code(section_rva(0), 0x1000);
+    for i in 0..9u32 {
+        let at = base + i * 32;
+        let mut code = between.to_vec();
+        code.push(0xB9); // mov ecx, key
+        code.extend_from_slice(&(KEY + i).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8D, 0x15]); // lea rdx, handler
+        let next = at + code.len() as u32 + 4;
+        code.extend_from_slice(&handler(i).wrapping_sub(next).to_le_bytes());
+        code.push(0xE9); // jmp registrar
+        let next = at + code.len() as u32 + 4;
+        code.extend_from_slice(&REGISTRAR.wrapping_sub(next).to_le_bytes());
+        code.resize(32, 0xCC);
+        text.put((at - text.rva) as usize, &code);
+    }
+    text.put((base - 16 - text.rva) as usize, &[0xCC; 16]);
+    text.put((REGISTRAR - text.rva) as usize, &[0xC3]);
+    for i in 0..9 {
+        text.put((handler(i) - text.rva) as usize, &[0xC3]);
+    }
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .build_file();
+    harvest(&PeImage::from_file_bytes(&file).unwrap())
+}
+
+#[test]
+fn initializer_thunks_without_unwind_data_are_registrations() {
+    let cat = thunks(&[]);
+    let reg = cat
+        .registries
+        .iter()
+        .find(|r| {
+            r.shape
+                == RegistryShape::CallSites {
+                    function: Rva(REGISTRAR),
+                }
+        })
+        .expect("nine thunks establish a registrar");
+    assert_eq!(reg.entries.len(), 9);
+    assert_eq!(reg.entries[3].name, EntryName::Hash(u64::from(KEY + 3)));
+    assert_eq!(reg.entries[3].target, Rva(handler(3)));
+    let site = &cat.registration_sites.unwrap()[0];
+    assert_eq!(site.transfer, TransferKind::Tail);
+    assert_eq!(site.caller, Some(Rva(section_rva(0) + 0x100)));
+}
+
+#[test]
+fn a_jump_after_a_conditional_branch_is_not_a_thunk() {
+    // `test eax, eax; jne +0` before the arguments: the block no longer starts at
+    // what looks like a function entry, so the jumps prove nothing.
+    let cat = thunks(&[0x85, 0xC0, 0x75, 0x00]);
+    assert!(cat.registries.iter().all(|r| r.shape
+        != RegistryShape::CallSites {
+            function: Rva(REGISTRAR)
+        }));
+}
