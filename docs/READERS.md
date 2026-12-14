@@ -41,3 +41,23 @@ Input and exchange are each limited to 16 MiB, with at most 4,096 bytes per deco
 Implement [`readers::Reader`](../crates/sledgehammer-discover/src/readers.rs) in trusted Rust and wire an explicit CLI name. Choose a stable identity and bump its version when interpretation changes. Use an extension indexed as metadata. Decode only the supplied bytes, bound any expansion, emit typed declarations and propagate every error. Add hand-written synthetic tests covering malformed input and an index → read → import round trip.
 
 The host owns the build, source digest, locator, domain and record IDs. It validates the complete result through `Observations::read`. The trait is an in-process API for content declarations. For archive members or native evidence, use the full observations exchange described in [Offline indexing](OFFLINE-INDEX.md).
+
+## Reflection and property metadata (`read-reflection`)
+
+Use `read-reflection` to ingest engine reflection or property-offset declarations from an already indexed project file into a validated `sledgehammer.reflection/1` snapshot:
+
+```powershell
+& $tool read-reflection $root --project $out --source data/reflection.jsonl --domain reflection `
+  [--reader reflection-jsonl] [--out reflection.json] [--json]
+```
+
+* **Bytes-only reader trait:** decoders implement [`reflection::ReflectionReader`](../crates/sledgehammer-discover/src/reflection.rs) in trusted Rust and receive bounded bytes only (never filesystem paths or network access).
+* **`JsonLinesReflection` (`--reader reflection-jsonl`):** reads strict UTF-8 JSON Lines without a BOM. Each line must be a JSON object with `class_name`, `field_name`, `offset`, `size`, and `type_tag`:
+
+```jsonl
+{"class_name":"PlayerCharacter","field_name":"health","offset":304,"size":4,"type_tag":"f32"}
+```
+
+* **Provenance and bounds:** verifies the forward-slash locator against the indexed inventory and checks the SHA-256 of the parsed bytes and the project's main build SHA-256. Enforces a 16 MiB input limit, at most 100,000 entries, `offset <= MAX_FIELD_OFFSET` (`0x10_0000`, 1 MiB), `size` in `1..=4096` bytes, 4,096 bytes per text field, and at most 32 path components.
+* **Fail-closed duplicate rejection:** conflicting duplicate `(class_name, field_name)` declarations reject the entire snapshot rather than picking a winner.
+* **Reconciliation with `object-graph --reflection`:** passing `--reflection reflection.json` to `object-graph` produces a `sledgehammer.reflection-reconcile/1` report classifying fields as `Matched`, `Unexercised`, `Conflict`, or `DiscoveredOnly`. Reconciliation sets `promotes_to_mutation_verified: false`: agreement between reflection metadata and P-Code recovery never promotes a hypothesis to runtime-verified.

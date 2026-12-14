@@ -58,21 +58,20 @@ The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may
 | T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
 | T0 | `sledgehammer-trace` | No | 1b | Gameplay trace format, episodes and trace queries |
 | T3 | `sledgehammer-recorder` | No | 1b | Background sampling recorder that writes traces (Windows) |
-| T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures, RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
+| T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures (`FieldDisp` and pure-Rust `#![forbid(unsafe_code)]` x64 decoder `x64` for `FieldInsn`), RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
 | T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
 | T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
 | T1 | `sledgehammer-emu` | No | 4 | Sandboxed x86-64 micro-emulator for pure functions |
 | T1 | `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
-| T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, plus the `sledgehammer-discover` command |
-| T4 | `sledgehammer-mcp` | No | 1b | MCP tool server for the AI naming stage, trace queries and play-script checks |
+| T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, managed Ghidra P-Code toolchain/runner (`toolchain`, `ghidra`, `structure_v2`), two-build `struct_diff`, RTTI `object_graph`, `reflection` reader, `locator_synth`, and `patch_with_structure_diff`, plus the `sledgehammer-discover` command |
+| T4 | `sledgehammer-mcp` | No | 1b / 4 | MCP tool server for the AI naming stage, trace queries, play-script checks, and read-only `--research-only` conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`); live-probe tools behind `dev-` features |
 | T2 | `sledgehammer-seh` | Yes | 1 | SEH shim, guarded calls, panic catching, crashwatch |
 | T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends |
-| T2 | `sledgehammer-io` | Yes | 1 (DX12, files), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, `CreateFileW` and DirectStorage hooks |
+| T2 | `sledgehammer-io` | Yes | 1 (DX12, files, save bus), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, save-boundary callback bus (`save`), `CreateFileW` and DirectStorage hooks |
 | T2 | `sledgehammer-mem` | Allocator and TLS bridge only | 3 | Engine allocator and TLS context bridge |
 | T3 | `sledgehammer-proxy` | Yes | 1 | Proxy DLL bootstrap and the single-player safety gate |
 | T3 | `sledgehammer-rt` | Yes | 1 | Build identity, import scan, staged boot |
 | T4 | `sledgehammer-forge` | No | 4 | Offline pipeline and `.shdb` compiler (CLI) |
-| T4 | `sledgehammer-mcp` | No | 4 | Model Context Protocol server for AI-assisted recon |
 
 `-proxy` and `-rt` are **libraries first, each with a thin `cdylib` shell**. A framework that links Sledgehammer (fable-ext for launch) uses the libraries and builds its own proxy and core DLLs. The shells exist for the standalone test core and for a framework that might later choose to be hosted.
 
@@ -226,7 +225,7 @@ Status: **done** for hosted CI (`sledgehammer-io::swapchain`, tested on WARP in 
 
 **Files.** `CreateFileW` and DirectStorage `IDStorageFactory::OpenFile` hooks, with a per-thread re-entrancy guard so they stay safe under MO2's USVFS. The framework supplies the redirect policy as a callback; Sledgehammer only provides the mechanism. Hot reload polls rather than using `ReadDirectoryChangesW`.
 
-**Not in release 1:** the WndProc router and ImGui overlay (they stay in fable-ext), Vulkan swapchain hooks (release 2, with backlot), and save-boundary callbacks (see [section 7.4](#74-save-boundary-callbacks)).
+**Not in release 1:** the WndProc router and ImGui overlay (they stay in fable-ext), and Vulkan swapchain hooks (release 2, with backlot). The engine-independent save-boundary callback bus is now implemented in `sledgehammer_io::save`, while finding and hooking the game-specific native save function stays in the framework (see [section 7.4](#74-save-boundary-callbacks)).
 
 ### 5.7 `sledgehammer-rt`
 
@@ -327,7 +326,9 @@ This is **internal to frameworks** and versioned by `SLEDGEHAMMER_ABI_VERSION`, 
 
 ### 7.4 Save-boundary callbacks
 
-Mods that put their own IDs or components into live engine structures can corrupt a vanilla save if the mod is later removed. `sledgehammer-io` will offer `on_before_native_save` and `on_after_native_save` callbacks, so a framework can move mod-owned state into its own co-save just before the game serializes and restore it just after. Sledgehammer provides the callback bus. The hook point is a game-specific save function that the framework finds, so this is not a release 1 deliverable.
+Status: **done** for the engine-independent callback bus (`sledgehammer_io::save`).
+
+Mods that put their own IDs or components into live engine structures can corrupt a vanilla save if the mod is later removed. `sledgehammer_io::save` provides `on_before_native_save` and `on_after_native_save` callbacks backed by lock-free `HookMultiplexer` chains (`ArcSwap`, ascending `(priority, seq)` order), so a framework can move mod-owned state into its own co-save just before the game serializes and restore it just after. Every callback runs inside `std::panic::catch_unwind` for panic isolation, `enter_native_save` suppresses nested or re-entrant boundaries on the same thread via thread-local state, and the returned `SaveBoundaryGuard` fails safe on drop by dispatching after-save callbacks with `succeeded = false`. Finding and hooking the game-specific native save function remains framework work.
 
 ### 7.5 `sledgehammer-mem`
 

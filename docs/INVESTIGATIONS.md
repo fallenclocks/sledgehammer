@@ -40,6 +40,14 @@ The client can call `investigate` with `limit`, `cursor` or a build-scoped `func
 
 For [training-only discovery](DIFFERENTIAL.md), start a separate server with `--differential <training.json>` in place of `--comparison <plan.json>`. This enables `diff_traces` with no arguments. Keep the training project and its imported folder free of test recordings. The server allows one mode at a time. The complete report can include test-session activity, so give the investigator a training-only snapshot until the prediction is frozen. The [structure guide](STRUCTURE.md) covers call relationships, provider limitations and annotation exchange.
 
+The operator can also pass optional read-only triage and analysis artifacts at launch:
+
+* `--patch-report <report.json>` enables `triage_conflicts`, returning bounded `sledgehammer.mcp-triage/1` packets for `needs_attention` entries only, with zero raw game bytes, byte patterns, strings or pseudocode.
+* `--struct-diff <diff.json>` enables `inspect_struct_diff`, returning bounded paged slices of `sledgehammer.struct-diff/1` (paged `sledgehammer.mcp-struct-diff/1` responses with `static_agreement_is_not_verification: true`).
+* `--object-graph <graph.json>` enables `inspect_object_graph`, returning bounded paged slices of `sledgehammer.object-graph/1` across `structs`, `globals`, `pointer_edges` and `abi_drafts` (paged `sledgehammer.mcp-object-graph/1` responses with `verified: false` and `draft_only: true`).
+
+At startup, `sledgehammer-mcp` enforces link-checked regular files at or below 16 MiB, exact schema and project build-digest matching against `--project`, and epistemic invariants (such as rejecting carried-forward approvals in `struct-diff`, non-draft flags in `object-graph`, or mismatched `needs_attention` counts in `patch-report`). Every tool call rechecks project revision and import identity, aborting if inputs changed on disk. No write, patch-apply or ID-approval tools exist in research mode.
+
 ## Test an association
 
 1. Select a specific observable outcome. For example, compare opening a map with staying in place and opening another screen. Match the starting state and vary the order.
@@ -86,7 +94,7 @@ Use Fable-EXT as the framework acceptance test. From a Windows checkout with a t
 .\scripts\test-framework-consumer.ps1 -FableExt C:\dev\fable-ext
 ```
 
-This test substitutes local Sledgehammer crates in an isolated workspace. It regenerates a stable ID across two generated builds, checks table, scan and cache resolution, and runs the same Lua program against both locations. Missing and ambiguous IDs disable affected mods and dependents. A healthy mod continues and its saved state is readable by the SDK. The images contain synthetic markers, the engine bridge is mocked and the backend refuses hooks. Real startup, native plugins, title-specific behavior and patch compatibility require separate in-game acceptance.
+This test substitutes local Sledgehammer crates in an isolated workspace. It regenerates both `function` IDs and moved or disputed `field_offset` IDs across two generated builds, checks table, scan and cache resolution, and runs the same Lua program against both locations (`fablex.addr.resolve_id` and `fablex.addr.field`) with `CoSaveStore` isolation per mod. Missing, disputed and ambiguous IDs disable affected mods and dependents. A healthy mod continues and its saved state is readable by the SDK. The images contain synthetic markers, the engine bridge is mocked and the backend refuses hooks. Real startup, native plugins, title-specific behavior and patch compatibility require separate in-game acceptance.
 
 The generated comparison and worker tests cover known outcomes, reversed predictions, insufficient trials, mixed traces, forged citations, retries, resume and stale evidence. They establish pipeline behavior. They cannot measure the semantic accuracy of a real model.
 
@@ -113,3 +121,7 @@ The framework gate runs first. It uses the sibling address library and Lua runti
 | P1.14 | Blind evidence, independent key, predictions and abstention scoring | Synthetic results do not estimate game accuracy |
 | P1.15 | Application-owned operation inputs, state outcomes and function observations on a synthetic clock | No live game argument capture |
 | P1.16 | Real framework crates, generated builds, Lua dependency and save-state checks | Actual game loading and patch behavior remain live checks |
+| P2 | Managed Ghidra 12.2 + JDK 25 P-Code extraction (`structure/2`), resumable caching (`structure_v2:<build>:<cache_key>`), two-build `struct-diff` & HTML Build diff, and moved/disputed `field_offset` consumer acceptance | Static P-Code/CFG agreement is not independent verification and requires `export-review` per build; Ghidra and JDK remain optional developer-only tools |
+| P3 | RTTI-anchored `object-graph`, `reflection` reader (`read-reflection`), bounded singleton/pointer propagation, ABI drafts and `live::Harvest` bridge | Hypotheses remain unverified static drafts (`verified: false`, `draft_only: true`) and cannot establish runtime types or ABI safety |
+| P4 | Pure-Rust `x64` decoder + `FieldInsn` surviving `disp8` <-> `disp32`, orthogonal multi-locator `synth-locators`, fail-closed `patch-diff` and read-only MCP conflict triage | Ambiguities, competing offsets and address reuse fail closed (`suspect`/`needs_review`) and still require human review; synthetic fixtures do not measure real-game accuracy |
+| P5 | `sledgehammer-io::save` engine-independent save-boundary callback bus (`SaveBoundaryGuard`, panic-isolated `before`/`after` hooks) | Bus behavior is verified in isolation; real-game native save hooks and live serialization remain in-game acceptance checks |

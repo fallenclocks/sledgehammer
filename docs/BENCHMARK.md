@@ -102,3 +102,15 @@ accuracy of an external recorder. The test recording exists at setup time
 and stays out of candidate selection. The harness cannot demonstrate a
 prospective real-world experiment, establish that an unknown function caused
 a state change, or authorize a binding.
+
+## Two-build struct-discovery benchmark
+
+`scripts/benchmark/struct_benchmark.py` drives a leak-free two-build struct-layout benchmark built from `scripts/benchmark/struct_fixture.rs` and `scripts/benchmark/struct_oracle.rs`, tested by `scripts/tests/test_struct_benchmark.py`. The private ground-truth oracle (`struct_oracle.rs`) is compiled separately from the analyzed target binaries (`struct_fixture.rs`), and setup verifies zero leaked forbidden tokens across both ASCII and UTF-16LE bytes in the analyzed executables.
+
+The two builds (`v1` and `v2`) exercise clean accesses, same-offset and equal-width decoys, 16-byte SIMD (`vec16` / `[f32; 4]`), nested pointer dereferences, helper-calling functions that trigger native `Issue::Unfollowed`, and a `0x74 -> 0x90` `disp8 -> disp32` offset crossing on `Actor::mana`. The scorer evaluates both the native baseline and `sledgehammer.structure/2` batches against the separate private oracle.
+
+## Two-build C++ RTTI and reflection benchmark
+
+`scripts/benchmark/rtti_benchmark.py` drives a two-build MSVC C++ RTTI and reflection benchmark built from `scripts/benchmark/rtti_fixture.cpp` and `scripts/benchmark/rtti_oracle.cpp`, tested by `scripts/tests/test_rtti_benchmark.py`. Both builds compile with MSVC `/O2 /GR` to emit real RTTI for an `Entity` -> `Player`/`Horse` hierarchy and a `World` singleton alongside clean-room `reflection.jsonl` metadata, while keeping `rtti_oracle.cpp` compiled separately with zero leaked layout tokens in the analyzed binaries.
+
+The two builds enforce a `disp8 -> disp32` boundary crossing (`<= 0x7F` in `v1` to `>= 0x80` in `v2`) on `Player::stamina_cap`. Tests requiring `cl.exe` are gated on MSVC availability so Linux and non-MSVC CI runners skip them cleanly without failing.

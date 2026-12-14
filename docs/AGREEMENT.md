@@ -8,20 +8,29 @@ resolver withholds that ID in either signature order. Its error reports the
 two signature indices and their targets.
 
 The check compares final RVAs after applying offsets and following references.
-For fields it compares the decoded field offsets. Missing, ambiguous or
-out-of-kind signatures cannot supply targets. One surviving signature can
-still resolve a scan. If two surviving signatures disagree, even a majority
-of matching signatures cannot choose the winner.
+For fields it compares the decoded field offsets. `Signature::FieldInsn`
+(`field_insn`) complements `field_disp` by decoding x64 memory displacements
+dynamically—surviving `0x00 <-> 0x7F <-> 0x80+` (`disp8 <-> disp32`) boundary
+shifts and earlier instruction-length growth via `insn_index` and optional
+`base_reg`—while enforcing the exact same multi-signature agreement checks.
+Missing, ambiguous or out-of-kind signatures cannot supply targets. One
+surviving signature can still resolve a scan. If two surviving signatures
+disagree, even a majority of matching signatures cannot choose the winner.
 
 * For multiple signatures, startup verifies agreement again on a successful
   table or cache lookup. A valid table offset for an exact executable hash
   can stand alone if every signature fails. A cached result needs a surviving
   match. Single-signature anchors retain the bounds-checked lookup path.
   Cache format 2 invalidates results from the earlier first-match resolver.
+* Orthogonal multi-locator sets can be synthesized with `synth-locators` and
+  are validated through `locator_review` (`check_locators`) before return.
 * Regeneration reports a conflict as `broken` and omits the target from the
-  new build. Patch repair can suggest candidates, but automatic application
-  skips conflicts even at high confidence. Review the conflicting evidence
-  before explicitly accepting a repair.
+  new build. Patch repair—including decompiler-backed `patch-diff`
+  (`patch_with_structure_diff`)—can suggest candidates, but structural-diff
+  ambiguity (`AmbiguousConflicting`), address reuse and competing offsets fail
+  closed (`suspect` or `needs_review`) and never auto-apply even under
+  `--apply high`. Review the conflicting evidence before explicitly accepting a
+  repair.
 
 Agreement checks can detect contradictory locations. They cannot prove that
 one surviving signature still means the same thing, or that all signatures

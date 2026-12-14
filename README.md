@@ -1,6 +1,6 @@
 # Sledgehammer
 
-Sledgehammer is a shared Rust runtime for Windows x64 single-player game modding frameworks. It holds the engine-independent plumbing that each framework would otherwise build on its own: the proxy DLL bootstrap, the single-player safety gate, crash isolation, function hooks, and swapchain and file I/O hooks.
+Sledgehammer is a shared Rust runtime for Windows x64 single-player game modding frameworks. It holds the engine-independent plumbing that each framework would otherwise build on its own: the proxy DLL bootstrap, the single-player safety gate, crash isolation, function hooks, swapchain and file I/O hooks, and the engine-independent save-boundary callback bus (`sledgehammer_io::save`).
 
 It is a library for framework authors. Mods never see Sledgehammer: they build on their framework's own ABI, and `sledgehammer-abi` stays internal to frameworks.
 
@@ -10,7 +10,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 | Ships inside frameworks | Developer-only, never in a player download |
 | --- | --- |
-| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-discover` (discovery and patch-day tooling); recon, analysis and live-probe tooling (planned) |
+| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-discover`, `sledgehammer-mcp`, `sledgehammer-trace`, `sledgehammer-recorder`; optional managed Ghidra P-Code toolchain; live-probe tooling (behind `dev-` features) |
 
 - **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
@@ -22,7 +22,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 ## Finding things in a game
 
-`sledgehammer-scan` finds functions, globals, vtables and struct fields on any build of a game from signatures (unique byte patterns, the code that references a unique string, RTTI vtable slots, field reads), and caches the result per build. `sledgehammer-discover` is the developer side: it proposes signatures, regenerates a table for a new build and repairs what a patch broke. Try it on any game you own:
+`sledgehammer-scan` finds functions, globals, vtables and struct fields on any build of a game from signatures (unique byte patterns, the code that references a unique string, RTTI vtable slots, `field_disp` and `field_insn` — pure-Rust x64 instruction-decoded field locators that survive `disp8 <-> disp32` shifts), and caches the result per build. `sledgehammer-discover` is the developer side: it proposes signatures, regenerates a table for a new build and repairs what a patch broke. Try it on any game you own:
 
 ```
 cargo run -p sledgehammer-discover -- survey "C:\path\to\Game.exe"
@@ -33,9 +33,9 @@ cargo run -p sledgehammer-discover -- bind "C:\path\to\Game.exe" --names names.j
 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
 
-Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
+Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), including `--research-only` MCP conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
 
-Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) and freeze a prediction for a fresh session. Run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
+Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](docs/READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](docs/AGREEMENT.md), and run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
 
 ```mermaid
 flowchart LR

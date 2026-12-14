@@ -40,3 +40,69 @@ The last command accepts a saved `structure` result or its `neighborhood.exchang
 The JSON envelope has schema `sledgehammer.structure/1`, `build`, `provider`, `version` and `notes`. A call has numeric `caller` and `callee`. A read or write has numeric `function` and canonical `field` using uppercase hex displacement and a width tag of `u8`, `u16`, `u32` or `u64`. Every note has a `kind`. Limit each file to 100,000 notes and 16 MiB. The annotation provider returns the input digest, matching count and up to 32 distinct notes for this subject. Save the original input privately.
 
 Adapters exchange declarative metadata. They never execute imported scripts or read proprietary disassembler databases. An external claim remains unverified even if it agrees with a disk transfer. It cannot create a name, direct model citation, binding or address-library ID.
+
+## Optional managed Ghidra + JDK toolchain
+
+P-Code extraction uses an opt-in, developer-only managed toolchain managed by `sledgehammer-discover toolchain`:
+
+```powershell
+& $tool toolchain status [--tools-dir <dir>] [--json]
+& $tool toolchain verify [--tools-dir <dir>] [--json]
+& $tool toolchain install ghidra [--tools-dir <dir>] [--source-dir <dir>] [--force] [--json]
+```
+
+* **Pinned versions:** installs Ghidra `12.2` (`ghidra_12.2_PUBLIC_20261016.zip`) and Temurin JDK `25.0.5.1+2` (`OpenJDK25U-jdk_x64_*_25.0.5.1_2.*`), completely outside player builds and the repository. `toolchain status` performs no network access; `toolchain verify` checks files, `manifest.json` (`sledgehammer.toolchain/1`), and `java >= 25` (exiting with code `2` if invalid).
+* **Supply-chain and extraction safety:** downloads are HTTPS-only (or offline `--source-dir`), verified in pure Rust against exact byte size and SHA-256 before extraction, extracted with Zip-Slip / Tar-Slip path validation and archive size/entry limits (4 GiB uncompressed, 100,000 members), and published atomically.
+* **Install location and overrides:** by default installs into `%LOCALAPPDATA%\Sledgehammer\tools` on Windows (`$XDG_DATA_HOME/sledgehammer/tools` or `$HOME/.local/share/sledgehammer/tools` on Linux). Override with `--tools-dir`, `SLEDGEHAMMER_TOOLS_DIR`, `SLEDGEHAMMER_GHIDRA_HOME`, or `SLEDGEHAMMER_JAVA_HOME`.
+* **Safe Windows launch:** `sledgehammer-discover decompile` invokes Java directly with Ghidra's `Utility.jar` and `LaunchSupport` rather than `.bat` wrappers, so Windows paths containing parentheses (such as `Program Files (x86)`) execute safely.
+
+## Bounded headless P-Code extraction (`sledgehammer.structure/2`)
+
+Run targeted P-Code extraction against specific RVAs or a `TargetRequest` plan without emitting decompiled C:
+
+```powershell
+& $tool decompile --exe $exe [--project $out] [--rvas 0x1000,0x2000 | --targets targets.json] `
+  [--out structure_v2.json] [--timeout-secs N] [--batch-timeout-secs N] `
+  [--max-functions N] [--analysis-mode targeted|auto] [--no-cache] [--tools-dir <dir>] [--json]
+```
+
+* **Clean-room P-Code exporter:** runs [`scripts/ghidra/ExportSledgehammerPcode.java`](../scripts/ghidra/ExportSledgehammerPcode.java) (`provider: "ghidra.pcode"`). Output batches enforce `c_output: false` (never decompiled C source) and cap batches at 64 MiB and 50,000 functions.
+* **Targeted default and ephemeral project:** defaults to `--analysis-mode targeted` (passing `-noanalysis` to `analyzeHeadless`) for large or disk-scrambled EXEs, and runs inside an ephemeral temporary Ghidra project directory deleted after each run.
+* **Validation and resumable cache:** validates EXE SHA-256, `image_base`, and PE executable sections before accepting results. Per-function hypotheses are cached under `<project>/structure/v2/` and tracked in `ledger.json` unless `--no-cache` is passed.
+* **Explicit failure and isolation rules:** every requested function records an explicit status (`ok`, `timeout`, `unsupported`, `incomplete`, or `unmapped`). `sledgehammer.structure/2` batches are strictly excluded from `observations.json`; correlated static agreement between native analysis and P-Code never counts as independent verification.
+
+## Two-build structural diff (`sledgehammer.struct-diff/1`)
+
+Compare a baseline build and a current build without mutating either single-build project or carrying forward old review approvals:
+
+```powershell
+& $tool struct-diff --baseline baseline_v2.json --current current_v2.json `
+  [--baseline-exe old.exe] [--current-exe new.exe] `
+  [--baseline-review baseline_review.json] [--current-review current_review.json] `
+  [--out diff.json] [--json]
+```
+
+You can also attach baseline comparison directly to `run` via `--baseline <baseline_project> [--baseline-structure <baseline_v2.json>] [--structure <current_v2.json>]`.
+
+* **Five epistemic buckets:** every function and field comparison lands in exactly one bucket:
+  * `independently_reviewed` — verified independently on the current build via `export-review`.
+  * `corroborated_static_unverified` — clean cross-build static match with corroborating evidence and zero conflicts (`verified: false`).
+  * `changed` — clean cross-build match with a concrete offset, width, value-kind, or site-layout shift (including `disp8_to_disp32_crossing` when a field offset crosses the `disp8` boundary).
+  * `ambiguous_conflicting` — competing correspondences, phi alternatives, site conflicts, or same-offset decoy collisions.
+  * `unknown_unavailable` — missing function or site, `timeout`, `unsupported`, `incomplete`, `unmapped`, or unavailable batch.
+* **No carried-forward approvals:** every comparison record carries `approval_carried_forward: false`. Prior baseline reviews never approve a new build automatically.
+
+## RTTI-anchored object graph & ABI drafts (`sledgehammer.object-graph/1`)
+
+Extract deterministic virtual-method seeds and synthesize a static, unverified object graph from `sledgehammer.structure/2` batches:
+
+```powershell
+& $tool rtti-targets (--exe $exe | --harvest harvest.json) [--max-functions N] [--out targets.json] [--json]
+& $tool object-graph --structure structure_v2.json [--exe $exe] [--harvest harvest.json] `
+  [--reflection reflection.json] [--max-hops N] [--out graph.json] [--json]
+```
+
+* **P3.1 struct recovery and base-class overlap checks:** `rtti-targets` (`sledgehammer.rtti-targets/1`) extracts RTTI virtual-method seeds and direct callers (with `type_hints` attached only when class ownership is unambiguous). `object-graph` (`sledgehammer.object-graph/1`) aggregates field accesses into candidate struct layouts and records `BaseOverlapConflict` diagnostics when derived fields overlap inherited base layouts.
+* **P3.3 bounded pointer and singleton propagation:** propagates inferred `this`/struct types across call edges and global singletons up to `--max-hops` (default `3`, hard maximum `4`), scrubbing and failing closed on conflicting type assignments.
+* **P3.4 draft ABI and contract extraction:** emits static `AbiDraft` parameter/return shapes and draft `Contract` records. All outputs remain static unverified hypotheses (`verified: false`) and never enter `observations.json` or authorize bindings on their own.
+* **P3.5 `--harvest` runtime bridge:** for disk-scrambled binaries (such as RDR2), pass `--harvest <harvest.json>` to `rtti-targets` and `object-graph` to seed RTTI hierarchies and virtual methods from an in-game harvest without requiring unscrambled disk code.
