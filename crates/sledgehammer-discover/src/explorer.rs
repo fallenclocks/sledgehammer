@@ -335,6 +335,21 @@ pub fn publish(
     inputs: Inputs<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Report, String> {
+    publish_with_diff(out, inputs, None, cancelled)
+}
+
+/// Generate a standalone snapshot under the writer lock with an optional
+/// two-build structural diff report ([`StructDiffReport`](crate::struct_diff::StructDiffReport)).
+///
+/// # Errors
+/// Returns an error for a changed project, stale import, build mismatch,
+/// cancellation or I/O failure.
+pub fn publish_with_diff(
+    out: &Path,
+    inputs: Inputs<'_>,
+    struct_diff: Option<&crate::struct_diff::StructDiffReport>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Report, String> {
     let start = Instant::now();
     let absolute = out.canonicalize().map_err(error)?;
     let _writer = project::Writer::acquire(&absolute)?;
@@ -551,6 +566,12 @@ pub fn publish(
     }
     review::emit(&mut sink, &absolute, &active, inputs.reviewed)?;
     sink.finish_module()?;
+    let struct_diff_summary = if let Some(diff) = struct_diff {
+        emit_struct_diff(&mut sink, main, diff)?
+    } else {
+        Value::Null
+    };
+    sink.finish_module()?;
     let total = sink.kinds.values().sum::<usize>();
     let mode = if import.is_some_and(|i| i.verified().next().is_some() || !i.harvests.is_empty()) {
         "Disk + recordings"
@@ -569,11 +590,15 @@ pub fn publish(
     if remaining > 0 {
         run_details["partial"] = json!(true);
     }
-    let counts = json!({"disk":inputs.run.index,"kinds":sink.kinds,"total":total,"coverage":coverage,"reasons":reasons,"pilot":pilot.get("arms"),
+    let mut counts = json!({"disk":inputs.run.index,"kinds":sink.kinds,"total":total,"coverage":coverage,"reasons":reasons,"pilot":pilot.get("arms"),
         "investigation":{"eligible":research.get("eligible"),"typed":research.get("typed"),"remaining":remaining}});
+    if let (Some(diff), Some(obj)) = (struct_diff, counts.as_object_mut()) {
+        obj.insert("struct_diff".into(), json!(diff.counts));
+    }
     let manifest = json!({
         "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
         "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
+        "struct_diff":struct_diff_summary,
         "import":summary,"coverage":coverage,"import_ms":inputs.import_ms,"report_ms":start.elapsed().as_millis(),
         "bytes":sink.bytes,"project_bytes":project_bytes,"reasons":reasons,"modules":modules,
         "kinds":sink.kinds,"total":total,"pages":sink.pages,"statuses":sink.statuses,"activity":sink.activity,
@@ -641,4 +666,112 @@ pub fn publish(
         report_ms: start.elapsed().as_millis(),
         bytes,
     })
+}
+
+fn emit_struct_diff(
+    sink: &mut Sink<'_>,
+    main: &str,
+    diff: &crate::struct_diff::StructDiffReport,
+) -> Result<Value, String> {
+    if diff.schema != crate::struct_diff::STRUCT_DIFF_SCHEMA || diff.current_build != main {
+        return Err("struct diff report does not match active project build".into());
+    }
+    let fmt_opt_rva =
+        |rva: Option<u32>| rva.map_or_else(|| "missing".to_owned(), |r| format!("0x{r:X}"));
+    let fmt_opt_off = |off: Option<i64>| {
+        off.map_or_else(
+            || "missing".to_owned(),
+            |o| {
+                if o < 0 {
+                    format!("-0x{:X}", o.unsigned_abs())
+                } else {
+                    format!("+0x{o:X}")
+                }
+            },
+        )
+    };
+
+    for (idx, func) in diff.functions.iter().enumerate() {
+        let label = format!(
+            "fn {} → {}",
+            fmt_opt_rva(func.baseline_rva),
+            fmt_opt_rva(func.current_rva)
+        );
+        let status = format!(
+            "{} {}",
+            func.bucket.as_str(),
+            if func.verified {
+                "reviewed"
+            } else {
+                "unverified"
+            }
+        );
+        let mut detail = serde_json::to_value(func).map_err(error)?;
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert("entry_kind".into(), json!("function"));
+        }
+        let links: Vec<String> = func.current_rva.map(function_key).into_iter().collect();
+        sink.row(
+            "diff-function",
+            main,
+            &format!("diff-fn:{idx}"),
+            &label,
+            "struct-diff",
+            &status,
+            "",
+            detail,
+            links,
+        )?;
+    }
+
+    for (idx, field) in diff.fields.iter().enumerate() {
+        let owner_label = field.owner_type.as_deref().unwrap_or(&field.owner_kind);
+        let label = format!(
+            "{owner_label} {} → {}",
+            fmt_opt_off(field.old_offset),
+            fmt_opt_off(field.new_offset)
+        );
+        let mut status = format!(
+            "{} {}",
+            field.bucket.as_str(),
+            if field.verified {
+                "reviewed"
+            } else {
+                "unverified"
+            }
+        );
+        if field.disp8_to_disp32_crossing {
+            status.push_str(" disp8_to_disp32");
+        }
+        let mut detail = serde_json::to_value(field).map_err(error)?;
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert("entry_kind".into(), json!("field"));
+        }
+        let links: Vec<String> = field
+            .current_function_rva
+            .map(function_key)
+            .into_iter()
+            .collect();
+        sink.row(
+            "diff-field",
+            main,
+            &format!("diff-field:{idx}"),
+            &label,
+            "struct-diff",
+            &status,
+            "",
+            detail,
+            links,
+        )?;
+    }
+
+    Ok(json!({
+        "schema": diff.schema,
+        "baseline_build": diff.baseline_build,
+        "current_build": diff.current_build,
+        "counts": diff.counts,
+        "provenance": diff.provenance,
+        "limits": diff.limits,
+        "truncated": diff.truncated,
+    }))
 }

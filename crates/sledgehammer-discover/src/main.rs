@@ -24,8 +24,40 @@ Private offline projects (share only the report's counts.json):
   pilot-prepare --project <project> --recordings <folder> [--per-group N]
                                         print blinded naming packets for both arms
   read-metadata <root> --project <project> --source <relative.jsonl> --domain <domain> [--reader jsonl]
+  read-reflection <root> --project <project> --source <relative.jsonl> --domain <domain>
+        [--reader reflection-jsonl] [--out <reflection.json>] [--json]
+                                        read fingerprinted reflection metadata JSONL
   investigate --project <project> [--function <sha256+0xRVA> | --cursor <cursor>] [--limit N]
   structure --project <project> --function <sha256+0xRVA> [--depth 1|2] [--exe <path>] [--annotations <json>]
+  rtti-targets (--exe <game.exe> | --harvest <harvest.json>) [--max-functions N]
+        [--out <targets.json>] [--json]
+                                        extract deterministic RTTI virtual-method seeds
+                                        and direct callers as TargetRequests
+  decompile --exe <path> [--project <dir>] [--rvas <0x1000,0x2000> | --targets <json>]
+        [--out <file.json>] [--timeout-secs N] [--batch-timeout-secs N]
+        [--max-functions N] [--analysis-mode targeted|auto] [--no-cache]
+        [--tools-dir <dir>] [--json]
+                                        extract P-Code structure/2 hypotheses via Ghidra
+                                        headless (no C output; resumable project cache)
+  object-graph --structure <structure_v2.json> [--exe <game.exe>] [--harvest <harvest.json>]
+        [--reflection <reflection.json>] [--max-hops N] [--out <graph.json>] [--json]
+                                        recover RTTI struct layouts, pointer/singleton
+                                        propagation, and ABI drafts (unverified only)
+  struct-diff --baseline <baseline.json> --current <current.json>
+        [--baseline-exe <old.exe>] [--current-exe <new.exe>]
+        [--baseline-review <rev.json>] [--current-review <rev.json>]
+        [--out <diff.json>] [--json]
+                                        compare two builds cleanly across the five
+                                        epistemic diff buckets without carrying forward
+                                        prior review approvals
+  synth-locators --exe <game.exe> (--function <0xRVA> | --field <0xOFFSET> --sites <fn:site,...>) [--json]
+                                        synthesize orthogonal, check_locators-validated
+                                        multi-locators for a function or field offset
+  patch-diff --table <anchors.json> --new-exe <new.exe> [--old-exe <old.exe>]
+        [--struct-diff <diff.json>] [--apply none|high] [--out-table <updated.json>]
+        [--out-report <report.json>] [--json]
+                                        run patch-day regeneration and fail-closed repair
+                                        using optional two-build structural diff
   differential --recordings <folder> --plan <json> [--limit N]
   freeze --recordings <folder> --plan <proposal.json>
   compare [--project <project>] --recordings <folder> --plan <json>
@@ -34,6 +66,8 @@ Private offline projects (share only the report's counts.json):
         [--recordings <path> [--pilot-results <json>] [--differential <plan.json>] [--comparison <plan.json>]
          [--investigator <loopback-config.json>]] [--local-model <path>]
         [--selection <entries.json> --review <review.json> [--names <book>]]
+        [--baseline <baseline_project> [--baseline-structure <baseline_v2.json>]]
+        [--structure <current_v2.json>]
                                         verify disk inputs, import recordings and
                                         publish report.html (partial or pending,
                                         exit 2; Ctrl-C keeps checkpoints, exit 3)
@@ -106,6 +140,14 @@ Game strings and names (keep on your PC):
                                         combine in-game harvests of the same EXE build
                                         (from several recordings) into one; prints
                                         what each file added
+
+Optional managed toolchain (developer-only, opt-in):
+  toolchain status [--tools-dir <dir>] [--json]
+                                        inspect resolved Ghidra and JDK 25 paths (no network)
+  toolchain verify [--tools-dir <dir>] [--json]
+                                        verify files, manifest provenance, and java >= 25 (exit 2 if invalid)
+  toolchain install ghidra [--tools-dir <dir>] [--source-dir <dir>] [--force] [--json]
+                                        install pinned Ghidra 12.2 and Temurin JDK 25
 
 Add --json to any command for JSON output.";
 
@@ -269,6 +311,30 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "name-local" {
         return run_name_local(rest);
+    }
+    if command == "toolchain" {
+        return run_toolchain(rest);
+    }
+    if command == "decompile" {
+        return run_decompile(rest);
+    }
+    if command == "struct-diff" {
+        return run_struct_diff(rest);
+    }
+    if command == "rtti-targets" {
+        return run_rtti_targets(rest);
+    }
+    if command == "object-graph" {
+        return run_object_graph(rest);
+    }
+    if command == "read-reflection" {
+        return run_read_reflection(rest);
+    }
+    if command == "synth-locators" {
+        return run_synth_locators(rest);
+    }
+    if command == "patch-diff" {
+        return run_patch_diff(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -733,7 +799,12 @@ fn research_command(command: &str, args: &[String]) -> Result<ExitCode, String> 
             let exe = flags.get("--exe").map(|p| read(p)).transpose()?;
             let annotations = flags
                 .get("--annotations")
-                .map(|p| read_private_input(Path::new(p)))
+                .map(|p| {
+                    read_private_input_with_limit(
+                        Path::new(p),
+                        sledgehammer_discover::structure_v2::MAX_BATCH_BYTES as u64,
+                    )
+                })
                 .transpose()?;
             print(&sledgehammer_discover::structure::query(
                 dir,
@@ -780,19 +851,22 @@ fn research_command(command: &str, args: &[String]) -> Result<ExitCode, String> 
 }
 
 fn read_private_input(path: &Path) -> Result<Vec<u8>, String> {
+    read_private_input_with_limit(path, 16 * 1024 * 1024)
+}
+
+fn read_private_input_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    const LIMIT: u64 = 16 * 1024 * 1024;
     let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
     let root = absolute.ancestors().last().ok_or("invalid input path")?;
     let relative = absolute.strip_prefix(root).map_err(|e| e.to_string())?;
     let file = sledgehammer_discover::inventory::open_file(root, relative)
         .map_err(|e| format!("cannot open input: {e}"))?;
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LIMIT {
-        return Err("input exceeds 16 MiB".into());
+    if bytes.len() as u64 > limit {
+        return Err(format!("input exceeds {} MiB", limit / (1024 * 1024)));
     }
     Ok(bytes)
 }
@@ -1286,6 +1360,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut selection = None;
     let mut review = None;
     let mut names = None;
+    let mut baseline = None;
+    let mut baseline_structure_path = None;
+    let mut structure_path = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -1309,6 +1386,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             ("run", "--selection") => selection = Some(Path::new(value()?)),
             ("run", "--review") => review = Some(Path::new(value()?)),
             ("run", "--names") => names = Some(Path::new(value()?)),
+            ("run", "--baseline") => baseline = Some(Path::new(value()?)),
+            ("run", "--baseline-structure") => baseline_structure_path = Some(Path::new(value()?)),
+            ("run", "--structure") => structure_path = Some(Path::new(value()?)),
             ("run", "--local-model") => {
                 // Deferred capability only. Do not open the path.
                 value()?;
@@ -1374,7 +1454,11 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
         };
         if command == "run" {
-            use sledgehammer_discover::explorer::{publish, Inputs};
+            use sledgehammer_discover::explorer::{publish_with_diff, Inputs};
+            use sledgehammer_discover::struct_diff::{
+                diff_builds, load_project_snapshot, DiffOptions,
+            };
+            use sledgehammer_discover::structure_v2::{StructureBatch, MAX_BATCH_BYTES};
             if (pilot_results.is_some()
                 || differential.is_some()
                 || comparison.is_some()
@@ -1401,6 +1485,26 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                     "supply --selection and --review together, optionally with --names".into(),
                 );
             }
+            if baseline_structure_path.is_some() && baseline.is_none() {
+                return Err("--baseline-structure requires --baseline <baseline_project>".into());
+            }
+            let baseline_snapshot = baseline.map(load_project_snapshot).transpose()?;
+            let baseline_structure_override = baseline_structure_path
+                .map(|p| {
+                    let bytes = read_private_input_with_limit(p, MAX_BATCH_BYTES as u64)?;
+                    let batch = StructureBatch::parse(&bytes)?;
+                    if let Some(ref snap) = baseline_snapshot {
+                        batch.validate_build(&snap.build)?;
+                    }
+                    Ok::<_, String>(batch)
+                })
+                .transpose()?;
+            let current_structure_override = structure_path
+                .map(|p| {
+                    let bytes = read_private_input_with_limit(p, MAX_BATCH_BYTES as u64)?;
+                    StructureBatch::parse(&bytes)
+                })
+                .transpose()?;
             let mut result = match sledgehammer_discover::project::run_until(
                 root,
                 out,
@@ -1422,27 +1526,43 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             if stopped() {
                 return interrupted("recording import stopped".into());
             }
+            let main_exe_bytes = if (selection.is_some() && review.is_some())
+                || baseline_snapshot.is_some()
+                || current_structure_override.is_some()
+            {
+                Some(read_project_main_exe(root, out)?)
+            } else {
+                None
+            };
+            if let (Some(batch), Some(exe_bytes)) = (&current_structure_override, &main_exe_bytes) {
+                let img = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
+                batch.validate_against_image(exe_bytes, &img)?;
+            }
             let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
-                let project = sledgehammer_discover::project::Project::open(out)?;
-                let main = project
-                    .sources
-                    .iter()
-                    .find(|s| {
-                        s.sha256.as_ref() == Some(&project.main_sha256)
-                            && s.kind == sledgehammer_discover::inventory::Kind::Exe
-                    })
-                    .ok_or("main executable missing")?;
-                let mut file =
-                    sledgehammer_discover::inventory::open_file(root, Path::new(&main.locator))
-                        .map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
+                let bytes = main_exe_bytes.as_deref().ok_or("main executable missing")?;
                 Some(sledgehammer_discover::export::export_review(
                     out,
-                    &bytes,
+                    bytes,
                     &read_private_input(entries)?,
                     &read_private_input(decisions)?,
                     names.map(read_private_input).transpose()?.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let struct_diff = if let Some(ref base_snap) = baseline_snapshot {
+                let cur_snap = load_project_snapshot(out)?;
+                let base_inputs =
+                    base_snap.as_inputs(baseline_structure_override.as_ref(), None, None);
+                let cur_inputs = cur_snap.as_inputs(
+                    current_structure_override.as_ref(),
+                    main_exe_bytes.as_deref(),
+                    reviewed.as_ref(),
+                );
+                Some(diff_builds(
+                    &base_inputs,
+                    &cur_inputs,
+                    &DiffOptions::default(),
                 )?)
             } else {
                 None
@@ -1461,7 +1581,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                     .is_some_and(|v| v["rejected"].as_array().is_some_and(|a| !a.is_empty()));
             let disk_partial = result.partial;
             result.partial = partial;
-            let report = match publish(
+            let report = match publish_with_diff(
                 out,
                 Inputs {
                     run: &result,
@@ -1474,6 +1594,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                     reviewed: reviewed.as_ref(),
                     reserve: options.reserve_bytes,
                 },
+                struct_diff.as_ref(),
                 stopped,
             ) {
                 Ok(report) => report,
@@ -1488,6 +1609,12 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                         "report".into(),
                         serde_json::to_value(&report).map_err(|e| e.to_string())?,
                     );
+                    if let Some(ref diff) = struct_diff {
+                        fields.insert(
+                            "struct_diff".into(),
+                            serde_json::to_value(&diff.counts).map_err(|e| e.to_string())?,
+                        );
+                    }
                     match &imported {
                         Some(Ok((_, summary))) => {
                             fields.insert(
@@ -1516,6 +1643,17 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 }
                 if let Some(Ok((_, summary))) = &imported {
                     print_recordings(summary);
+                }
+                if let Some(ref diff) = struct_diff {
+                    println!(
+                        "build diff: matched {} functions, {} shifted fields ({} disp8->disp32), {} ambiguous, {} unavailable, {} prior reviews not carried forward",
+                        diff.counts.matched_functions,
+                        diff.counts.shifted_fields,
+                        diff.counts.disp8_to_disp32_crossings,
+                        diff.counts.ambiguous_functions,
+                        diff.counts.unavailable_functions,
+                        diff.counts.prior_reviews_not_carried_forward
+                    );
                 }
                 if let Some(warning) = &report.warning {
                     println!("{warning}");
@@ -1565,5 +1703,1172 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             println!("{} exact matches", hits.len());
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_toolchain(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::toolchain::{self, InstallOptions};
+    use std::path::PathBuf;
+
+    let Some((sub, tail)) = args.split_first() else {
+        return Err("toolchain needs a subcommand: status, verify, or install".into());
+    };
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !matches!(sub.as_str(), "status" | "verify" | "install") {
+        return Err(format!("unknown toolchain subcommand '{sub}'"));
+    }
+
+    let mut tools_dir: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut it = tail.iter().map(String::as_str);
+
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("{arg} needs a directory path"))
+        };
+        match arg {
+            "--json" => json = true,
+            "--tools-dir" if tools_dir.is_none() => tools_dir = Some(PathBuf::from(value()?)),
+            "--source-dir" if sub == "install" && source_dir.is_none() => {
+                source_dir = Some(PathBuf::from(value()?));
+            }
+            "--force" if sub == "install" => force = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!(
+                    "unexpected or duplicate option for toolchain {sub}: {flag}"
+                ));
+            }
+            pos => positionals.push(pos),
+        }
+    }
+
+    match sub.as_str() {
+        "status" => {
+            if !positionals.is_empty() {
+                return Err("toolchain status takes no positional arguments".into());
+            }
+            let report = toolchain::status(tools_dir.as_deref())?;
+            if json {
+                print(&report)?;
+            } else {
+                println!(
+                    "tools_dir: {}\ninstalled: {} (managed: {})",
+                    report.tools_dir.display(),
+                    report.installed,
+                    report.managed_installed
+                );
+                println!(
+                    "ghidra: {} ({}) -> {}",
+                    report.ghidra_source,
+                    report.ghidra_version.as_deref().unwrap_or("unknown"),
+                    report
+                        .ghidra_home
+                        .as_ref()
+                        .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+                );
+                println!(
+                    "  analyzeHeadless: {}",
+                    report
+                        .analyze_headless
+                        .as_ref()
+                        .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+                );
+                println!(
+                    "jdk: {} ({}) -> {}",
+                    report.java_source,
+                    report.jdk_version.as_deref().unwrap_or("unknown"),
+                    report
+                        .java_home
+                        .as_ref()
+                        .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+                );
+                println!(
+                    "  java: {}",
+                    report
+                        .java_bin
+                        .as_ref()
+                        .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+                );
+                println!(
+                    "manifest: {} ({})",
+                    if report.manifest_present {
+                        "present"
+                    } else {
+                        "missing"
+                    },
+                    report.manifest_path.display()
+                );
+                if let Some(err) = &report.manifest_error {
+                    println!("manifest_error: {err}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "verify" => {
+            if !positionals.is_empty() {
+                return Err("toolchain verify takes no positional arguments".into());
+            }
+            let report = toolchain::verify(tools_dir.as_deref())?;
+            if json {
+                print(&report)?;
+            } else {
+                println!(
+                    "toolchain verify: {} (manifest_valid: {}, java_major: {})",
+                    if report.valid { "PASS" } else { "FAIL" },
+                    report.manifest_valid,
+                    report
+                        .java_major
+                        .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+                );
+                if let Some(line) = &report.java_version_line {
+                    println!("  java -version: {line}");
+                }
+                for issue in &report.issues {
+                    println!("  issue: {issue}");
+                }
+            }
+            Ok(exit(report.valid))
+        }
+        "install" => {
+            let [target] = positionals.as_slice() else {
+                return Err("toolchain install requires a target (ghidra)".into());
+            };
+            if *target != "ghidra" {
+                return Err(format!(
+                    "unknown toolchain install target '{target}' (expected 'ghidra')"
+                ));
+            }
+            let report = toolchain::install_ghidra(&InstallOptions {
+                tools_dir,
+                source_dir,
+                force,
+            })?;
+            if json {
+                print(&report)?;
+            } else {
+                println!(
+                    "{}: ghidra {} and jdk {} under {}",
+                    if report.already_installed {
+                        "already installed"
+                    } else {
+                        "installed"
+                    },
+                    report.ghidra_version,
+                    report.jdk_version,
+                    report.tools_dir.display()
+                );
+                println!("  analyzeHeadless: {}", report.analyze_headless.display());
+                println!("  java: {}", report.java_bin.display());
+                println!("  manifest: {}", report.manifest_path.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_rva_token(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex RVA '{s}'"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|_| format!("invalid RVA '{s}' (expected 0x... hex or decimal u32)"))
+    }
+}
+
+fn run_decompile(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::ghidra::{
+        self, DecompileOptions, DecompileReport, TargetRequest, ToolchainIdentity,
+    };
+    use sledgehammer_discover::project::Project;
+    use sledgehammer_discover::structure_v2::FunctionStatus;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut exe_path: Option<String> = None;
+    let mut project_dir: Option<PathBuf> = None;
+    let mut rvas_raw: Option<String> = None;
+    let mut targets_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut tools_dir: Option<PathBuf> = None;
+    let mut options = DecompileOptions::default();
+    let mut saw_timeout = false;
+    let mut saw_batch_timeout = false;
+    let mut saw_max_functions = false;
+    let mut saw_analysis_mode = false;
+    let mut json = false;
+
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--json" => json = true,
+            "--no-cache" => options.use_cache = false,
+            "--exe" if exe_path.is_none() => exe_path = Some(value()?.to_owned()),
+            "--project" if project_dir.is_none() => project_dir = Some(PathBuf::from(value()?)),
+            "--rvas" if rvas_raw.is_none() => rvas_raw = Some(value()?.to_owned()),
+            "--targets" if targets_path.is_none() => targets_path = Some(value()?.to_owned()),
+            "--out" if out_path.is_none() => out_path = Some(value()?.to_owned()),
+            "--tools-dir" if tools_dir.is_none() => tools_dir = Some(PathBuf::from(value()?)),
+            "--timeout-secs" if !saw_timeout => {
+                saw_timeout = true;
+                options.decompile_timeout_secs = value()?
+                    .parse()
+                    .map_err(|_| "--timeout-secs needs a positive integer".to_owned())?;
+            }
+            "--batch-timeout-secs" if !saw_batch_timeout => {
+                saw_batch_timeout = true;
+                options.batch_timeout_secs = value()?
+                    .parse()
+                    .map_err(|_| "--batch-timeout-secs needs a positive integer".to_owned())?;
+            }
+            "--max-functions" if !saw_max_functions => {
+                saw_max_functions = true;
+                options.max_functions = value()?
+                    .parse()
+                    .map_err(|_| "--max-functions needs a positive integer".to_owned())?;
+            }
+            "--analysis-mode" if !saw_analysis_mode => {
+                saw_analysis_mode = true;
+                options.analysis_mode = value()?.to_owned();
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected or duplicate option for decompile: {flag}"
+                ))
+            }
+        }
+    }
+
+    if rvas_raw.is_some() && targets_path.is_some() {
+        return Err("cannot specify both --rvas and --targets".into());
+    }
+    let exe_str = exe_path.ok_or("decompile needs --exe <path>")?;
+    options.tools_dir = tools_dir;
+    options.validate()?;
+
+    let targets: Vec<TargetRequest> = if let Some(raw) = rvas_raw {
+        let mut parsed = Vec::new();
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                return Err("--rvas contains an empty entry".into());
+            }
+            parsed.push(TargetRequest::new(parse_rva_token(trimmed)?));
+        }
+        parsed
+    } else if let Some(path) = targets_path {
+        let bytes = read_private_input_with_limit(Path::new(&path), 32 * 1024 * 1024)?;
+        ghidra::parse_targets_json(&bytes)?
+    } else if let Some(ref proj_dir) = project_dir {
+        let exe_bytes = read(&exe_str)?;
+        let exe_sha = file_sha256(&exe_bytes);
+        let project = Project::open(proj_dir)?;
+        if project.main_sha256 != exe_sha {
+            return Err(format!(
+                "exe SHA-256 '{exe_sha}' does not match project main executable '{}'",
+                project.main_sha256
+            ));
+        }
+        let funcs = project.main_functions(proj_dir)?;
+        if funcs.is_empty() {
+            return Err("project main index contains no functions".into());
+        }
+        funcs
+            .into_iter()
+            .take(options.max_functions)
+            .map(TargetRequest::new)
+            .collect()
+    } else {
+        return Err("decompile needs --rvas, --targets, or --project".into());
+    };
+
+    let report = if let Some(ref proj_dir) = project_dir {
+        ghidra::run_cached(proj_dir, Path::new(&exe_str), &targets, &options)?
+    } else {
+        let started = Instant::now();
+        let batch = ghidra::run_ghidra_batch(Path::new(&exe_str), &targets, &options)?;
+        let identity = ToolchainIdentity {
+            provider: batch.provider.clone(),
+            tool_version: batch.tool_version.clone(),
+            jdk_version: batch.jdk_version.clone(),
+            exporter_sha256: batch.exporter_sha256.clone(),
+        };
+        let key = ghidra::cache_key(&batch.build, &identity, &batch.settings);
+        let executed = batch.functions.len();
+        DecompileReport {
+            batch,
+            cache_hits: 0,
+            executed,
+            cache_key: key,
+            cache_path: None,
+            elapsed_ms: started.elapsed().as_millis(),
+        }
+    };
+
+    if let Some(ref out_file) = out_path {
+        let out_p = Path::new(out_file);
+        if let Some(parent) = out_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(&report.batch).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        std::fs::write(out_p, bytes).map_err(|e| format!("{out_file}: {e}"))?;
+    }
+
+    if json {
+        print(&report)?;
+    } else {
+        let mut ok = 0usize;
+        let mut timeout = 0usize;
+        let mut unsupported = 0usize;
+        let mut incomplete = 0usize;
+        let mut unmapped = 0usize;
+        for func in &report.batch.functions {
+            match func.status {
+                FunctionStatus::Ok => ok += 1,
+                FunctionStatus::Timeout => timeout += 1,
+                FunctionStatus::Unsupported => unsupported += 1,
+                FunctionStatus::Incomplete => incomplete += 1,
+                FunctionStatus::Unmapped => unmapped += 1,
+            }
+        }
+        println!(
+            "decompile {}: {} functions (ok={ok}, timeout={timeout}, unsupported={unsupported}, incomplete={incomplete}, unmapped={unmapped})",
+            report.batch.build,
+            report.batch.functions.len()
+        );
+        println!(
+            "  cache_hits={}, executed={}, cache_key={}, elapsed_ms={}",
+            report.cache_hits, report.executed, report.cache_key, report.elapsed_ms
+        );
+        if let Some(ref path) = report.cache_path {
+            println!("  cache: {}", path.display());
+        }
+        if let Some(ref path) = out_path {
+            println!("  out: {path}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_project_main_exe(root: &Path, project_dir: &Path) -> Result<Vec<u8>, String> {
+    let project = sledgehammer_discover::project::Project::open(project_dir)?;
+    let main = project
+        .sources
+        .iter()
+        .find(|s| {
+            s.sha256.as_ref() == Some(&project.main_sha256)
+                && s.kind == sledgehammer_discover::inventory::Kind::Exe
+        })
+        .ok_or("main executable missing")?;
+    let mut file = sledgehammer_discover::inventory::open_file(root, Path::new(&main.locator))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+enum DiffSideSource {
+    Structure(Box<sledgehammer_discover::structure_v2::StructureBatch>),
+    Project(Box<sledgehammer_discover::struct_diff::LoadedProjectBuild>),
+}
+
+fn load_diff_side(path: &Path) -> Result<DiffSideSource, String> {
+    use sledgehammer_discover::struct_diff::load_project_snapshot;
+    use sledgehammer_discover::structure_v2::{StructureBatch, MAX_BATCH_BYTES};
+
+    if path.is_dir() {
+        Ok(DiffSideSource::Project(Box::new(load_project_snapshot(
+            path,
+        )?)))
+    } else {
+        let bytes = read_private_input_with_limit(path, MAX_BATCH_BYTES as u64)?;
+        Ok(DiffSideSource::Structure(Box::new(StructureBatch::parse(
+            &bytes,
+        )?)))
+    }
+}
+
+fn parse_hints_json(bytes: &[u8]) -> Result<std::collections::BTreeMap<u32, u32>, String> {
+    let raw: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid hints JSON: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in raw {
+        let base_rva = parse_rva_token(&k)?;
+        let cur_rva = match v {
+            serde_json::Value::String(s) => parse_rva_token(&s)?,
+            serde_json::Value::Number(n) => {
+                let u = n
+                    .as_u64()
+                    .ok_or_else(|| format!("invalid hints value for '{k}'"))?;
+                u32::try_from(u).map_err(|_| format!("hints RVA out of u32 range for '{k}'"))?
+            }
+            _ => return Err(format!("invalid hints target type for '{k}'")),
+        };
+        out.insert(base_rva, cur_rva);
+    }
+    Ok(out)
+}
+
+fn run_struct_diff(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::struct_diff::{diff_builds, BuildInputs, DiffOptions};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--baseline"
+                | "--current"
+                | "--baseline-exe"
+                | "--current-exe"
+                | "--baseline-review"
+                | "--current-review"
+                | "--hints"
+                | "--out"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for struct-diff: {flag}"
+            ));
+        }
+    }
+
+    let need = |key: &str| {
+        flags
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("struct-diff needs {key}"))
+    };
+
+    let base_side = load_diff_side(Path::new(need("--baseline")?))?;
+    let cur_side = load_diff_side(Path::new(need("--current")?))?;
+    let base_exe = flags.get("--baseline-exe").map(|p| read(p)).transpose()?;
+    let cur_exe = flags.get("--current-exe").map(|p| read(p)).transpose()?;
+    let base_review = flags
+        .get("--baseline-review")
+        .map(|p| {
+            let bytes = read_private_input(Path::new(p))?;
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("invalid --baseline-review JSON: {e}"))
+        })
+        .transpose()?;
+    let cur_review = flags
+        .get("--current-review")
+        .map(|p| {
+            let bytes = read_private_input(Path::new(p))?;
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("invalid --current-review JSON: {e}"))
+        })
+        .transpose()?;
+    let hints = flags
+        .get("--hints")
+        .map(|p| parse_hints_json(&read_private_input(Path::new(p))?))
+        .transpose()?
+        .unwrap_or_default();
+
+    let base_inputs = match &base_side {
+        DiffSideSource::Structure(batch) => BuildInputs {
+            build: &batch.build,
+            structure: Some(batch),
+            exe: base_exe.as_deref(),
+            module_index: None,
+            reviewed: base_review.as_ref(),
+        },
+        DiffSideSource::Project(snap) => {
+            snap.as_inputs(None, base_exe.as_deref(), base_review.as_ref())
+        }
+    };
+    let cur_inputs = match &cur_side {
+        DiffSideSource::Structure(batch) => BuildInputs {
+            build: &batch.build,
+            structure: Some(batch),
+            exe: cur_exe.as_deref(),
+            module_index: None,
+            reviewed: cur_review.as_ref(),
+        },
+        DiffSideSource::Project(snap) => {
+            snap.as_inputs(None, cur_exe.as_deref(), cur_review.as_ref())
+        }
+    };
+
+    let report = diff_builds(
+        &base_inputs,
+        &cur_inputs,
+        &DiffOptions {
+            hints,
+            ..DiffOptions::default()
+        },
+    )?;
+
+    if let Some(out_file) = flags.get("--out") {
+        let out_p = Path::new(out_file);
+        if let Some(parent) = out_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        std::fs::write(out_p, bytes).map_err(|e| format!("{out_file}: {e}"))?;
+    }
+
+    if json || !flags.contains_key("--out") {
+        print(&report)?;
+    } else {
+        println!(
+            "struct-diff {}: matched {} functions, {} shifted fields ({} disp8->disp32), {} ambiguous, {} unavailable, {} prior reviews not carried forward",
+            report.counts.total_current_functions,
+            report.counts.matched_functions,
+            report.counts.shifted_fields,
+            report.counts.disp8_to_disp32_crossings,
+            report.counts.ambiguous_functions,
+            report.counts.unavailable_functions,
+            report.counts.prior_reviews_not_carried_forward
+        );
+        if let Some(out_file) = flags.get("--out") {
+            println!("  out: {out_file}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_pretty_json_file<T: Serialize>(out_file: &str, value: &T) -> Result<(), String> {
+    let out_p = Path::new(out_file);
+    if let Some(parent) = out_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    std::fs::write(out_p, bytes).map_err(|e| format!("{out_file}: {e}"))
+}
+
+fn run_rtti_targets(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::object_graph::{
+        rtti_targets_from_harvest, rtti_targets_from_image, RttiTargetOptions,
+    };
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for rtti-targets: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--harvest" | "--max-functions" | "--out")
+            || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for rtti-targets: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags.get("--exe").copied();
+    let harvest_path = flags.get("--harvest").copied();
+    if exe_path.is_some() == harvest_path.is_some() {
+        return Err(
+            "rtti-targets requires exactly one of --exe <game.exe> or --harvest <harvest.json>"
+                .into(),
+        );
+    }
+
+    let mut options = RttiTargetOptions::default();
+    if let Some(raw_max) = flags.get("--max-functions") {
+        options.max_functions = raw_max
+            .parse()
+            .map_err(|_| "--max-functions needs a positive integer".to_owned())?;
+    }
+    options.validate()?;
+
+    let plan = if let Some(exe) = exe_path {
+        let bytes = read(exe)?;
+        let img = image(exe, &bytes)?;
+        rtti_targets_from_image(&img, &options)?
+    } else {
+        let path = harvest_path.ok_or("missing --harvest")?;
+        let bytes = read_private_input_with_limit(Path::new(path), 64 * 1024 * 1024)?;
+        let harvest: Harvest = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{path}: invalid harvest JSON: {e}"))?;
+        rtti_targets_from_harvest(&harvest, &options)?
+    };
+
+    if let Some(out_file) = flags.get("--out") {
+        write_pretty_json_file(out_file, &serde_json::json!({ "targets": &plan.targets }))?;
+    }
+
+    if json || !flags.contains_key("--out") {
+        print(&plan)?;
+    } else {
+        println!(
+            "rtti-targets ({}): {} classes ({} with vtables), {} seeded methods ({} conflicts), {} callers, {} total targets",
+            plan.source,
+            plan.counts.classes,
+            plan.counts.classes_with_vtables,
+            plan.counts.seeded_virtual_methods,
+            plan.counts.conflicted_virtual_methods,
+            plan.counts.caller_targets_added,
+            plan.counts.total_targets
+        );
+        if let Some(out_file) = flags.get("--out") {
+            println!("  out: {out_file}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_object_graph(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::object_graph::{analyze, ObjectGraphOptions};
+    use sledgehammer_discover::reflection::{
+        reconcile_with_object_graph, ReflectionSchema, MAX_REFLECTION_BYTES,
+    };
+    use sledgehammer_discover::structure_v2::{StructureBatch, MAX_BATCH_BYTES};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for object-graph: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--structure" | "--exe" | "--harvest" | "--reflection" | "--max-hops" | "--out"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for object-graph: {flag}"
+            ));
+        }
+    }
+
+    let structure_path = flags
+        .get("--structure")
+        .copied()
+        .ok_or("object-graph needs --structure <structure_v2.json>")?;
+    let batch_bytes =
+        read_private_input_with_limit(Path::new(structure_path), MAX_BATCH_BYTES as u64)?;
+    let batch = StructureBatch::parse(&batch_bytes)?;
+
+    let mut options = ObjectGraphOptions::default();
+    if let Some(raw_hops) = flags.get("--max-hops") {
+        options.max_hops = raw_hops
+            .parse()
+            .map_err(|_| "--max-hops needs a non-negative integer <= 4".to_owned())?;
+    }
+
+    let exe_bytes = flags.get("--exe").map(|p| read(p)).transpose()?;
+    let pe_image = match (&exe_bytes, flags.get("--exe")) {
+        (Some(bytes), Some(path)) => Some(image(path, bytes)?),
+        _ => None,
+    };
+
+    let harvest = flags
+        .get("--harvest")
+        .map(|p| -> Result<Harvest, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), 64 * 1024 * 1024)?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("{p}: invalid harvest JSON: {e}"))
+        })
+        .transpose()?;
+
+    let mut report = analyze(pe_image.as_ref(), harvest.as_ref(), &batch, &options)?;
+
+    report.reconciliation = flags
+        .get("--reflection")
+        .map(|p| -> Result<_, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), MAX_REFLECTION_BYTES as u64)?;
+            let refl = ReflectionSchema::parse(&bytes)?;
+            if refl.build != batch.build {
+                return Err(format!(
+                    "reflection build '{}' does not match structure/2 build '{}'",
+                    refl.build, batch.build
+                ));
+            }
+            Ok(reconcile_with_object_graph(&refl, &report))
+        })
+        .transpose()?;
+
+    if let Some(out_file) = flags.get("--out") {
+        write_pretty_json_file(out_file, &report)?;
+    }
+
+    if json || !flags.contains_key("--out") {
+        print(&report)?;
+    } else {
+        println!(
+            "object-graph ({}): {} classes, {} struct layouts, {} fields ({} conflicting), {} globals, {} pointer edges, {} ABI drafts ({} incompatible)",
+            report.source_mode,
+            report.counts.classes,
+            report.counts.struct_layouts,
+            report.counts.candidate_fields,
+            report.counts.conflicting_fields,
+            report.counts.global_candidates,
+            report.counts.pointer_edges,
+            report.counts.abi_drafts,
+            report.counts.abi_incompatible
+        );
+        if let Some(ref rec) = report.reconciliation {
+            println!(
+                "  reflection reconciliation: matched={}, unexercised={}, conflict={}, discovered_only={}",
+                rec.counts.matched,
+                rec.counts.unexercised,
+                rec.counts.conflict,
+                rec.counts.discovered_only
+            );
+        }
+        if let Some(out_file) = flags.get("--out") {
+            println!("  out: {out_file}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_read_reflection(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::project::Project;
+    use sledgehammer_discover::reflection::{read_reflection, JsonLinesReflection};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut root: Option<&str> = None;
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if arg == "--json" {
+            json = true;
+            continue;
+        }
+        if !arg.starts_with("--") {
+            if root.is_some() {
+                return Err(format!(
+                    "unexpected positional argument for read-reflection: {arg}"
+                ));
+            }
+            root = Some(arg);
+            continue;
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {arg}"))?;
+        if !matches!(
+            arg,
+            "--project" | "--source" | "--domain" | "--reader" | "--out"
+        ) || flags.insert(arg, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for read-reflection: {arg}"
+            ));
+        }
+    }
+
+    let root = Path::new(root.ok_or("read-reflection needs <root>")?);
+    let need = |key: &str| {
+        flags
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("read-reflection needs {key}"))
+    };
+    let project_dir = Path::new(need("--project")?);
+    let source = need("--source")?;
+    let domain = need("--domain")?;
+    if let Some(reader) = flags.get("--reader") {
+        if *reader != "reflection-jsonl" {
+            return Err(format!("unknown reflection reader '{reader}'"));
+        }
+    }
+
+    let project = Project::open(project_dir)?;
+    let schema = read_reflection(root, &project, source, domain, &JsonLinesReflection)?;
+    if Project::open(project_dir)?.revision != project.revision {
+        return Err("project changed during read".into());
+    }
+
+    if let Some(out_file) = flags.get("--out") {
+        write_pretty_json_file(out_file, &schema)?;
+    }
+
+    if json || !flags.contains_key("--out") {
+        print(&schema)?;
+    } else {
+        println!(
+            "read-reflection {}: {} fields from {} (sha256 {})",
+            schema.build,
+            schema.fields.len(),
+            schema.source.locator,
+            schema.source.sha256
+        );
+        if let Some(out_file) = flags.get("--out") {
+            println!("  out: {out_file}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_field_sites(
+    raw: &str,
+) -> Result<Vec<sledgehammer_discover::locator_synth::FieldAccessSite>, String> {
+    use sledgehammer_discover::locator_synth::FieldAccessSite;
+    let mut sites = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err("--sites contains an empty entry".into());
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let (fn_tok, site_tok, reg_tok) = match parts.as_slice() {
+            [f, s] => (*f, *s, None),
+            [f, s, r] => (*f, *s, Some(*r)),
+            _ => {
+                return Err(format!(
+                    "invalid --sites entry '{trimmed}' (expected <fn_rva>:<site_rva>[:<base_reg>])"
+                ))
+            }
+        };
+        let function_rva = parse_rva_token(fn_tok)?;
+        let site_rva = parse_rva_token(site_tok)?;
+        let base_reg = match reg_tok {
+            Some(tok) => {
+                let reg: u8 = tok
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid base_reg '{tok}' in --sites"))?;
+                if reg > 15 {
+                    return Err(format!("base_reg {reg} out of range (expected 0..=15)"));
+                }
+                Some(reg)
+            }
+            None => None,
+        };
+        sites.push(FieldAccessSite {
+            function_rva,
+            site_rva,
+            base_reg,
+        });
+    }
+    if sites.is_empty() {
+        return Err("--sites requires at least one <fn_rva>:<site_rva> entry".into());
+    }
+    Ok(sites)
+}
+
+fn run_synth_locators(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::locator_synth::{
+        synthesize_field_locators, synthesize_function_locators,
+    };
+    use sledgehammer_scan::Rva;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for synth-locators: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--function" | "--field" | "--sites")
+            || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for synth-locators: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("synth-locators needs --exe <game.exe>")?;
+    let func_raw = flags.get("--function").copied();
+    let field_raw = flags.get("--field").copied();
+    let sites_raw = flags.get("--sites").copied();
+
+    if func_raw.is_some() == field_raw.is_some() {
+        return Err(
+            "synth-locators requires exactly one of --function <0xRVA> or --field <0xOFFSET>"
+                .into(),
+        );
+    }
+    if func_raw.is_some() && sites_raw.is_some() {
+        return Err("--sites is only valid with --field".into());
+    }
+    if field_raw.is_some() && sites_raw.is_none() {
+        return Err("--field requires --sites <fn:site,...>".into());
+    }
+
+    let bytes = read(exe_path)?;
+    let img = image(exe_path, &bytes)?;
+    let cat = catalog::harvest(&img);
+
+    let synth = if let Some(raw) = func_raw {
+        let rva = parse_rva_token(raw)?;
+        synthesize_function_locators(&img, &cat, Rva(rva))?
+    } else {
+        let offset = parse_rva_token(field_raw.ok_or("missing --field")?)?;
+        let sites = parse_field_sites(sites_raw.ok_or("missing --sites")?)?;
+        synthesize_field_locators(&img, &cat, offset, &sites)?
+    };
+
+    if json {
+        print(&synth)?;
+    } else {
+        println!(
+            "synth-locators {} {}: {} signature(s), {} orthogonal kind(s)",
+            synth.kind.as_str(),
+            synth.expected,
+            synth.signatures.len(),
+            synth.orthogonal_kinds
+        );
+        for (idx, sig) in synth.signatures.iter().enumerate() {
+            println!("  #{idx}: {}", sig.describe());
+        }
+        for w in &synth.warnings {
+            println!("  warning: {w}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::struct_diff::StructDiffReport;
+    use sledgehammer_discover::{
+        patch_with_structure_diff, triage_packets, ApplyPolicy, NewBuild, PatchOptions, PatchStatus,
+    };
+    use sledgehammer_scan::AnchorTable;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for patch-diff: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--table"
+                | "--new-exe"
+                | "--old-exe"
+                | "--struct-diff"
+                | "--apply"
+                | "--out-table"
+                | "--out-report"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for patch-diff: {flag}"
+            ));
+        }
+    }
+
+    let table_path = flags
+        .get("--table")
+        .copied()
+        .ok_or("patch-diff needs --table <anchors.json>")?;
+    let new_exe_path = flags
+        .get("--new-exe")
+        .copied()
+        .ok_or("patch-diff needs --new-exe <new.exe>")?;
+
+    let apply = match flags.get("--apply").copied().unwrap_or("none") {
+        "none" => ApplyPolicy::None,
+        "high" => ApplyPolicy::High,
+        other => {
+            return Err(format!(
+                "invalid --apply '{other}' (expected 'none' or 'high')"
+            ))
+        }
+    };
+
+    let table_bytes = read_private_input_with_limit(Path::new(table_path), 64 * 1024 * 1024)?;
+    let table: AnchorTable = serde_json::from_slice(&table_bytes)
+        .map_err(|e| format!("{table_path}: invalid anchor table JSON: {e}"))?;
+    table.validate().map_err(|e| e.to_string())?;
+
+    let new_bytes = read(new_exe_path)?;
+    let new_img = image(new_exe_path, &new_bytes)?;
+    let new_build = NewBuild {
+        exe_sha256: file_sha256(&new_bytes),
+        exe_version: String::new(),
+        steam_build_id: None,
+    };
+
+    let old_bytes = flags.get("--old-exe").map(|p| read(p)).transpose()?;
+    let old_img = match (&old_bytes, flags.get("--old-exe")) {
+        (Some(bytes), Some(path)) => Some(image(path, bytes)?),
+        _ => None,
+    };
+
+    let struct_diff = flags
+        .get("--struct-diff")
+        .map(|p| -> Result<StructDiffReport, String> {
+            let bytes = read_private_input_with_limit(Path::new(p), 64 * 1024 * 1024)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{p}: invalid struct-diff JSON: {e}"))
+        })
+        .transpose()?;
+
+    let options = PatchOptions {
+        apply,
+        ..PatchOptions::default()
+    };
+    let (updated_table, report) = patch_with_structure_diff(
+        &table,
+        &new_build,
+        &new_img,
+        old_img.as_ref(),
+        struct_diff.as_ref(),
+        &options,
+    )?;
+
+    if let Some(out_table) = flags.get("--out-table") {
+        write_pretty_json_file(out_table, &updated_table)?;
+    }
+    if let Some(out_report) = flags.get("--out-report") {
+        write_pretty_json_file(out_report, &report)?;
+    }
+
+    if json {
+        print(&report)?;
+    } else {
+        let packets = triage_packets(&report);
+        println!(
+            "patch-diff: {} unchanged, {} moved, {} added, {} repaired, {} needs_review, {} suspect, {} unresolved (needs_attention={}, triage_packets={})",
+            report.count(PatchStatus::Unchanged),
+            report.count(PatchStatus::Moved),
+            report.count(PatchStatus::Added),
+            report.count(PatchStatus::Repaired),
+            report.count(PatchStatus::NeedsReview),
+            report.count(PatchStatus::Suspect),
+            report.count(PatchStatus::Unresolved),
+            report.needs_attention,
+            packets.len()
+        );
+        if let Some(out_table) = flags.get("--out-table") {
+            println!("  out-table: {out_table}");
+        }
+        if let Some(out_report) = flags.get("--out-report") {
+            println!("  out-report: {out_report}");
+        }
+    }
+
     Ok(ExitCode::SUCCESS)
 }

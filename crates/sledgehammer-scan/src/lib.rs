@@ -20,7 +20,8 @@
 //! Signature kinds: unique byte [patterns](sig::Signature::Pattern), the code that
 //! references a unique [string](sig::Signature::StringRef), a [vtable
 //! slot](sig::Signature::VtableSlot) found through MSVC RTTI, and the displacement of an
-//! instruction that reads a [field](sig::Signature::FieldDisp). [`rtti`] enumerates
+//! instruction that reads a field ([`FieldDisp`](sig::Signature::FieldDisp) or the
+//! instruction-decoded [`FieldInsn`](sig::Signature::FieldInsn)). [`rtti`] enumerates
 //! every RTTI class in an image, which is how an explorer browses an undocumented engine.
 //!
 //! The crate knows nothing about any particular game, and holds no file format: a
@@ -43,6 +44,7 @@ pub mod resolver;
 pub mod rtti;
 pub mod rva;
 pub mod sig;
+pub mod x64;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock_world;

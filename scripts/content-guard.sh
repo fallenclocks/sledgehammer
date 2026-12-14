@@ -22,7 +22,7 @@ while IFS= read -r -d '' f; do
   case "$lower" in
     .sledgehammer-local/*)
       echo "::error file=$f::local recon scratch is tracked in git"; bad=1; continue ;;
-    *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk)
+    *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.tar.gz|*.tgz|*.tar|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk|*.gpr|*.rep|*.rep/*|*.jar|*.class)
       echo "::error file=$f::binary or game-format file is tracked in git"; bad=1 ;;
   esac
   magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')

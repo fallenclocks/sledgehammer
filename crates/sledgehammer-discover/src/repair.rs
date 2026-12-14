@@ -30,11 +30,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pattern::BytePattern;
 
+use crate::catalog::{self, Catalog};
 use crate::discover::{self, CodeRef, StringHit, MAX_STRING_LEN, MIN_STRING_LEN};
+use crate::locator_synth::{
+    synthesize_field_locators, synthesize_function_locators, FieldAccessSite,
+};
+use crate::struct_diff::{
+    CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
+};
+use crate::structure_v2::AccessKind;
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
-use sledgehammer_scan::sig::{RipOperand, Signature};
+use sledgehammer_scan::sig::{RipOperand, Signature, MAX_FIELD_INSN_INDEX, MAX_FIELD_OFFSET};
+use sledgehammer_scan::x64;
 
 /// Bytes compared when the image has no exception directory to give function bounds.
 const FALLBACK_LEN: u32 = 64;
@@ -84,6 +93,8 @@ pub enum Source {
     Neighbor,
     /// Named by hand (an accepted RVA).
     Manual,
+    /// Matched or corroborated via two-build structural diff (`StructDiffReport`).
+    StructureDiff,
 }
 
 /// One place the anchor might be on the new build.
@@ -186,6 +197,7 @@ pub struct RepairContext<'t, 'o, 'n> {
     /// New build: string RVA -> `lea` instructions that reference it.
     new_refs: HashMap<u32, Vec<u32>>,
     sites: HashMap<String, Result<Site, String>>,
+    cached_new_catalog: Option<Catalog>,
 }
 
 impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
@@ -226,6 +238,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             new_strings: HashMap::new(),
             new_refs: HashMap::new(),
             sites: HashMap::new(),
+            cached_new_catalog: None,
         }
     }
 
@@ -378,6 +391,565 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         Repair {
             confidence,
             candidates: scored,
+            notes,
+        }
+    }
+
+    /// Repairs one broken or suspect anchor (`Function` or `FieldOffset`) using both
+    /// standard byte/string/neighbor matching and a two-build [`StructDiffReport`].
+    ///
+    /// Fails closed on `AmbiguousConflicting` correspondences or competing field offsets
+    /// (never emitting `Confidence::High` for conflicting or uncorroborated candidates).
+    #[must_use]
+    pub fn repair_with_structure_diff(
+        &mut self,
+        id: &str,
+        diff: &StructDiffReport,
+        new_catalog: Option<&Catalog>,
+    ) -> Repair {
+        let Some(entry) = self.entry(id).cloned() else {
+            return Repair::nothing(format!("'{id}' is not in the table"));
+        };
+        if entry.kind == TargetKind::FieldOffset {
+            return self.repair_field_with_structure_diff(id, &entry, diff, new_catalog);
+        }
+        if !self.sites.contains_key(id) {
+            let site = self.locate_old(id);
+            self.sites.insert(id.to_owned(), site);
+        }
+        let mut base = self.repair(id);
+        if entry.kind != TargetKind::Function {
+            return base;
+        }
+        let Some(old_rva) = self.old_offsets.get(id).copied() else {
+            return base;
+        };
+
+        let matching: Vec<&FunctionDiff> = diff
+            .functions
+            .iter()
+            .filter(|f| f.baseline_rva == Some(old_rva.0))
+            .collect();
+
+        let distinct_targets: BTreeSet<u32> =
+            matching.iter().filter_map(|f| f.current_rva).collect();
+        let has_conflict = matching.iter().any(|f| {
+            f.bucket == DiffBucket::AmbiguousConflicting
+                || f.correspondence == CorrespondenceMethod::CompeteConflict
+        }) || distinct_targets.len() > 1
+            || base.candidates.first().is_some_and(|c| {
+                is_ambiguous_current_function(diff, c.function.0)
+                    || struct_diff_other_owner_of_current(diff, c.function.0, old_rva.0).is_some()
+            });
+
+        if has_conflict {
+            for c in &mut base.candidates {
+                if let Some(other_base) =
+                    struct_diff_other_owner_of_current(diff, c.function.0, old_rva.0)
+                {
+                    let msg = format!(
+                        "structural diff address reuse conflict: 0x{:X} belongs to baseline 0x{other_base:X}, not {old_rva}",
+                        c.function.0
+                    );
+                    c.evidence.push(msg.clone());
+                    c.notes.push(msg);
+                }
+            }
+            let catalog_ref = match new_catalog {
+                Some(c) => c,
+                None => self
+                    .cached_new_catalog
+                    .get_or_insert_with(|| catalog::harvest(self.new)),
+            };
+            for fd in &matching {
+                for &comp in &fd.competing_candidates {
+                    if TargetKind::Function.check(self.new, Rva(comp)).is_err() {
+                        continue;
+                    }
+                    if let Some(existing) =
+                        base.candidates.iter_mut().find(|c| c.function == Rva(comp))
+                    {
+                        existing.sources.insert(Source::StructureDiff);
+                        existing.evidence.push(
+                            "competing structural diff candidate (ambiguous_conflicting)"
+                                .to_owned(),
+                        );
+                    } else {
+                        let sigs = synthesize_function_locators(self.new, catalog_ref, Rva(comp))
+                            .map(|s| s.signatures)
+                            .unwrap_or_default();
+                        base.candidates.push(Candidate {
+                            target: Rva(comp),
+                            function: Rva(comp),
+                            score: 40,
+                            similarity: 0,
+                            sources: BTreeSet::from([Source::StructureDiff]),
+                            evidence: vec![
+                                "competing structural diff candidate (ambiguous_conflicting)"
+                                    .to_owned(),
+                            ],
+                            signatures: sigs,
+                            notes: Vec::new(),
+                        });
+                    }
+                }
+            }
+            base.candidates
+                .sort_by(|a, b| b.score.cmp(&a.score).then(a.function.cmp(&b.function)));
+            base.candidates.truncate(MAX_CANDIDATES);
+            base.confidence = (!base.candidates.is_empty()).then_some(Confidence::Low);
+            base.notes.push(
+                "structural diff flagged ambiguous/conflicting function correspondence; manual review required"
+                    .to_owned(),
+            );
+            return base;
+        }
+
+        let trusted: Vec<&FunctionDiff> = matching
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.bucket,
+                    DiffBucket::IndependentlyReviewed
+                        | DiffBucket::CorroboratedStaticUnverified
+                        | DiffBucket::Changed
+                )
+            })
+            .collect();
+        let [fd] = trusted.as_slice() else {
+            return base;
+        };
+        let Some(new_fn_rva) = fd.current_rva else {
+            return base;
+        };
+        if TargetKind::Function
+            .check(self.new, Rva(new_fn_rva))
+            .is_err()
+        {
+            return base;
+        }
+        if self.new.runtime_function_count() > 0
+            && self
+                .new
+                .function_start(new_fn_rva)
+                .is_some_and(|start| start.0 != new_fn_rva)
+        {
+            base.notes.push(format!(
+                "structural diff target 0x{new_fn_rva:X} is mid-function on the new build"
+            ));
+            base.confidence = base.confidence.map(|c| c.max(Confidence::Low));
+            return base;
+        }
+        if is_ambiguous_current_function(diff, new_fn_rva) {
+            base.confidence = (!base.candidates.is_empty()).then_some(Confidence::Low);
+            base.notes.push(
+                "structural diff target is contested by competing baseline functions; manual review required"
+                    .to_owned(),
+            );
+            return base;
+        }
+
+        let catalog_ref = match new_catalog {
+            Some(c) => c,
+            None => self
+                .cached_new_catalog
+                .get_or_insert_with(|| catalog::harvest(self.new)),
+        };
+        let synth = synthesize_function_locators(self.new, catalog_ref, Rva(new_fn_rva));
+        let struct_score = fd.confidence.max(HIGH_SCORE.saturating_add(7));
+        let evidence_msg = format!(
+            "matched via two-build structural diff ({}, {:?}, {}%)",
+            fd.bucket.as_str(),
+            fd.correspondence,
+            fd.confidence
+        );
+
+        if let Some(existing) = base
+            .candidates
+            .iter_mut()
+            .find(|c| c.function == Rva(new_fn_rva))
+        {
+            existing.sources.insert(Source::StructureDiff);
+            existing.score = existing.score.max(struct_score);
+            existing
+                .evidence
+                .push("matched via two-build structural diff".to_owned());
+            existing.evidence.push(evidence_msg);
+            match synth {
+                Ok(loc) => {
+                    let mut sigs = loc.signatures;
+                    for old_sig in existing.signatures.drain(..) {
+                        if old_sig.resolve(self.new) == Ok(Rva(new_fn_rva))
+                            && !sigs.contains(&old_sig)
+                        {
+                            sigs.push(old_sig);
+                        }
+                    }
+                    existing.signatures = sigs;
+                    existing.notes.extend(loc.warnings);
+                }
+                Err(err) => {
+                    existing.notes.push(scrub(&err));
+                }
+            }
+        } else {
+            let similarity = self
+                .sites
+                .get(id)
+                .and_then(|res| res.as_ref().ok())
+                .and_then(|site| {
+                    let old_img = self.old?;
+                    let old_body = self.body(old_img, site.start, site.end);
+                    let (new_start, new_end) = extent(self.new, new_fn_rva);
+                    let new_body = self.body(self.new, new_start, new_end);
+                    Some(pct(jaccard(&old_body.grams, &new_body.grams)))
+                })
+                .unwrap_or(0);
+            let (signatures, notes) = match synth {
+                Ok(loc) => (loc.signatures, loc.warnings),
+                Err(err) => (Vec::new(), vec![scrub(&err)]),
+            };
+            base.candidates.push(Candidate {
+                target: Rva(new_fn_rva),
+                function: Rva(new_fn_rva),
+                score: struct_score,
+                similarity,
+                sources: BTreeSet::from([Source::StructureDiff]),
+                evidence: vec![
+                    "matched via two-build structural diff".to_owned(),
+                    evidence_msg,
+                ],
+                signatures,
+                notes,
+            });
+        }
+
+        base.candidates
+            .sort_by(|a, b| b.score.cmp(&a.score).then(a.function.cmp(&b.function)));
+        base.candidates.truncate(MAX_CANDIDATES);
+
+        let mut addr_reuse_note = None;
+        for (idx, c) in base.candidates.iter_mut().enumerate() {
+            if let Some(other_base) =
+                struct_diff_other_owner_of_current(diff, c.function.0, old_rva.0)
+            {
+                let msg = format!(
+                    "structural diff address reuse conflict: 0x{:X} belongs to baseline 0x{other_base:X}, not {old_rva}",
+                    c.function.0
+                );
+                if !c.notes.contains(&msg) {
+                    c.evidence.push(msg.clone());
+                    c.notes.push(msg.clone());
+                }
+                if (idx == 0 || c.function == Rva(new_fn_rva)) && addr_reuse_note.is_none() {
+                    addr_reuse_note = Some(msg);
+                }
+            }
+        }
+
+        if let Some(note) = addr_reuse_note {
+            base.notes.push(note);
+            base.confidence = (!base.candidates.is_empty()).then_some(Confidence::Low);
+            return base;
+        }
+
+        base.confidence = match base.candidates.first() {
+            None => None,
+            Some(best) if best.signatures.is_empty() => {
+                if best.score >= MEDIUM_SCORE {
+                    Some(Confidence::Medium)
+                } else {
+                    Some(Confidence::Low)
+                }
+            }
+            Some(best) if best.sources.contains(&Source::StructureDiff) => {
+                let runner_up = base.candidates.get(1).map_or(0, |c| c.score);
+                let clear = best.score.saturating_sub(runner_up) >= HIGH_MARGIN;
+                if best.score >= HIGH_SCORE && clear {
+                    Some(Confidence::High)
+                } else if best.score >= MEDIUM_SCORE {
+                    Some(Confidence::Medium)
+                } else {
+                    Some(Confidence::Low)
+                }
+            }
+            Some(_) => confidence_of(&base.candidates),
+        };
+        base
+    }
+
+    fn repair_field_with_structure_diff(
+        &mut self,
+        id: &str,
+        entry: &Anchor,
+        diff: &StructDiffReport,
+        new_catalog: Option<&Catalog>,
+    ) -> Repair {
+        let Some(old_rva) = self.old_offsets.get(id).copied() else {
+            return Repair::nothing(
+                "the baseline build has no offset for this field anchor".to_owned(),
+            );
+        };
+        let old_offset = i64::from(old_rva.0);
+
+        // Identify the accessing function(s) on the baseline build from existing signatures.
+        let mut old_access_fns = BTreeSet::new();
+        if let Some(old_img) = self.old {
+            for sig in &entry.signatures {
+                if let Some(Ok(anchor)) = sig.code_anchor(old_img) {
+                    let fn_start = old_img.function_start(anchor.0).unwrap_or(anchor);
+                    old_access_fns.insert(fn_start.0);
+                }
+            }
+        }
+        let old_fn_count = old_access_fns.len();
+
+        let fn_conflict = old_access_fns
+            .iter()
+            .any(|&old_fn| is_ambiguous_baseline_function(diff, old_fn));
+
+        let rows_by_offset: Vec<&FieldDiff> = diff
+            .fields
+            .iter()
+            .filter(|fd| {
+                fd.old_offset == Some(old_offset)
+                    && fd.deref_path.is_empty()
+                    && fd.access != Some(AccessKind::Address)
+            })
+            .collect();
+
+        let has_fn_match = !old_access_fns.is_empty()
+            && rows_by_offset.iter().any(|fd| {
+                fd.baseline_function_rva
+                    .is_some_and(|bfn| old_access_fns.contains(&bfn))
+            });
+
+        let mut relevant_rows: Vec<&FieldDiff> = if !old_access_fns.is_empty() {
+            if has_fn_match {
+                rows_by_offset
+                    .iter()
+                    .copied()
+                    .filter(|fd| {
+                        fd.baseline_function_rva
+                            .is_some_and(|bfn| old_access_fns.contains(&bfn))
+                            || (fd.baseline_function_rva.is_none()
+                                && fd.bucket == DiffBucket::AmbiguousConflicting)
+                    })
+                    .collect()
+            } else {
+                // Baseline signatures resolved to specific function(s), none of which matched in diff.
+                Vec::new()
+            }
+        } else {
+            rows_by_offset.clone()
+        };
+
+        // Also pull in any AmbiguousConflicting row sharing an owner_type with matched rows.
+        let matched_owners: BTreeSet<&str> = relevant_rows
+            .iter()
+            .filter_map(|fd| fd.owner_type.as_deref())
+            .collect();
+        if !matched_owners.is_empty() {
+            for fd in &rows_by_offset {
+                if fd.bucket == DiffBucket::AmbiguousConflicting
+                    && fd
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|ot| matched_owners.contains(ot))
+                    && !relevant_rows.iter().any(|r| std::ptr::eq(*r, *fd))
+                {
+                    relevant_rows.push(fd);
+                }
+            }
+        }
+
+        let row_fn_conflict = relevant_rows.iter().any(|fd| {
+            fd.baseline_function_rva
+                .is_some_and(|bfn| is_ambiguous_baseline_function(diff, bfn))
+                || fd
+                    .current_function_rva
+                    .is_some_and(|cfn| is_ambiguous_current_function(diff, cfn))
+        });
+
+        let mut has_conflict = fn_conflict
+            || row_fn_conflict
+            || relevant_rows
+                .iter()
+                .any(|fd| fd.bucket == DiffBucket::AmbiguousConflicting);
+
+        let mut by_offset: BTreeMap<u32, Vec<&FieldDiff>> = BTreeMap::new();
+        for fd in &relevant_rows {
+            if !matches!(
+                fd.bucket,
+                DiffBucket::IndependentlyReviewed
+                    | DiffBucket::CorroboratedStaticUnverified
+                    | DiffBucket::Changed
+            ) {
+                continue;
+            }
+            let Some(off) = fd.new_offset else {
+                continue;
+            };
+            let Ok(off_u32) = u32::try_from(off) else {
+                continue;
+            };
+            if off_u32 > MAX_FIELD_OFFSET {
+                continue;
+            }
+            by_offset.entry(off_u32).or_default().push(fd);
+        }
+
+        if by_offset.len() > 1 {
+            has_conflict = true;
+        }
+
+        let missing_old_exe = self.old.is_none();
+        let required_fn_count = if missing_old_exe {
+            entry.signatures.len()
+        } else {
+            old_fn_count
+        };
+
+        let mut notes = Vec::new();
+        if missing_old_exe {
+            notes.push(
+                "no copy of the previous build's EXE: baseline field sites could not be verified"
+                    .to_owned(),
+            );
+        }
+        if has_conflict {
+            notes.push(
+                "structural diff flagged ambiguous/conflicting field offset or competing values; manual review required"
+                    .to_owned(),
+            );
+        }
+        if by_offset.is_empty() {
+            if notes.is_empty() {
+                notes.push("no matching field offset candidate in structural diff".to_owned());
+            }
+            return Repair {
+                confidence: None,
+                candidates: Vec::new(),
+                notes,
+            };
+        }
+
+        let catalog_ref = match new_catalog {
+            Some(c) => c,
+            None => self
+                .cached_new_catalog
+                .get_or_insert_with(|| catalog::harvest(self.new)),
+        };
+
+        let multiple_offsets = by_offset.len() > 1;
+        let mut candidates = Vec::new();
+        for (cand_offset, rows) in by_offset {
+            let mut sites = Vec::new();
+            let mut distinct_fns = BTreeSet::new();
+            for fd in &rows {
+                let Some(c_fn) = fd.current_function_rva else {
+                    continue;
+                };
+                distinct_fns.insert(c_fn);
+                if let Some(c_site) = fd.current_site_rva {
+                    sites.push(FieldAccessSite {
+                        function_rva: c_fn,
+                        site_rva: c_site,
+                        base_reg: None,
+                    });
+                } else if let Some(found_site) = find_field_site_in_fn(self.new, c_fn, cand_offset)
+                {
+                    sites.push(FieldAccessSite {
+                        function_rva: c_fn,
+                        site_rva: found_site,
+                        base_reg: None,
+                    });
+                }
+            }
+
+            let first_fn = distinct_fns.iter().next().copied().unwrap_or(0);
+            let synth = synthesize_field_locators(self.new, catalog_ref, cand_offset, &sites);
+            let (signatures, mut cand_notes) = match synth {
+                Ok(loc) => (loc.signatures, loc.warnings),
+                Err(err) => (Vec::new(), vec![scrub(&err)]),
+            };
+
+            let matched_sig_fns = signatures.len();
+            let missing_prior_site = required_fn_count >= 2 && matched_sig_fns < 2;
+            let score = if has_conflict || multiple_offsets {
+                45
+            } else if signatures.is_empty() {
+                50
+            } else if missing_prior_site {
+                cand_notes.push(format!(
+                    "only {matched_sig_fns} accessing function matched when {required_fn_count} existed on baseline"
+                ));
+                75
+            } else if missing_old_exe {
+                75
+            } else {
+                92
+            };
+
+            let mut evidence = vec![
+                "matched via two-build structural diff".to_owned(),
+                format!(
+                    "field +0x{old_offset:X} -> +0x{cand_offset:X} across {} matched function(s)",
+                    distinct_fns.len()
+                ),
+            ];
+            if rows.iter().any(|fd| fd.disp8_to_disp32_crossing) {
+                evidence.push("disp8<->disp32 encoding boundary crossed".to_owned());
+            }
+            if has_conflict || multiple_offsets {
+                evidence.push("competing or ambiguous field correspondence".to_owned());
+            }
+
+            candidates.push(Candidate {
+                target: Rva(cand_offset),
+                function: Rva(first_fn),
+                score,
+                similarity: if has_conflict || multiple_offsets {
+                    50
+                } else {
+                    100
+                },
+                sources: BTreeSet::from([Source::StructureDiff]),
+                evidence,
+                signatures,
+                notes: cand_notes,
+            });
+        }
+
+        candidates.sort_by(|a, b| b.score.cmp(&a.score).then(a.target.cmp(&b.target)));
+        candidates.truncate(MAX_CANDIDATES);
+
+        let confidence = if has_conflict || multiple_offsets {
+            (!candidates.is_empty()).then_some(Confidence::Low)
+        } else if let Some(best) = candidates.first() {
+            if best.signatures.is_empty() {
+                if best.score >= MEDIUM_SCORE {
+                    Some(Confidence::Medium)
+                } else {
+                    Some(Confidence::Low)
+                }
+            } else if !missing_old_exe
+                && best.score >= HIGH_SCORE
+                && !(required_fn_count >= 2 && best.signatures.len() < 2)
+            {
+                Some(Confidence::High)
+            } else if best.score >= MEDIUM_SCORE {
+                Some(Confidence::Medium)
+            } else {
+                Some(Confidence::Low)
+            }
+        } else {
+            None
+        };
+
+        Repair {
+            confidence,
+            candidates,
             notes,
         }
     }
@@ -791,26 +1363,68 @@ fn pct(v: f64) -> u8 {
     (v.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
-/// Removes anything quoted (game strings) and hex byte runs from a message.
-fn scrub(msg: &str) -> String {
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    for ch in msg.chars() {
-        match quote {
-            Some(q) if ch == q => {
-                out.push_str("...");
-                out.push(ch);
-                quote = None;
-            }
-            Some(_) => {}
-            None if ch == '"' || ch == '\'' => {
-                out.push(ch);
-                quote = Some(ch);
-            }
-            None => out.push(ch),
-        }
+/// Removes quoted game strings, byte patterns, and decorated MSVC RTTI names from a message.
+///
+/// Handles interior `'` or `"` characters inside game strings by matching from the opening
+/// quote to the last matching closing quote (or end of string if unmatched).
+pub(crate) fn scrub(msg: &str) -> String {
+    let mut s = msg.to_owned();
+
+    // 1. Redact double-quoted spans from first `"` to last `"` so interior `'` or `"`
+    //    inside a game string can never break pairing and leak trailing text.
+    if let Some(first_dq) = s.find('"') {
+        let last_dq = s.rfind('"').unwrap_or(first_dq);
+        let suffix = if last_dq > first_dq {
+            &s[last_dq + 1..]
+        } else {
+            ""
+        };
+        s = format!("{}\"[redacted]\"{suffix}", &s[..first_dq]);
     }
-    out
+
+    // 2. Redact single-quoted spans (`pattern '...'` or `'id'`), preserving English
+    //    apostrophes like `build's` / `neighbours'` where `'` is preceded by ASCII alphanumeric.
+    let bytes = s.as_bytes();
+    let is_open_sq = |idx: usize| -> bool {
+        bytes[idx] == b'\'' && (idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric())
+    };
+    let is_close_sq = |idx: usize| -> bool {
+        bytes[idx] == b'\'' && (idx + 1 >= bytes.len() || !bytes[idx + 1].is_ascii_alphanumeric())
+    };
+    if let Some(open_sq) = s
+        .find("pattern '")
+        .map(|p| p + "pattern ".len())
+        .or_else(|| (0..bytes.len()).find(|&i| is_open_sq(i)))
+    {
+        let close_sq = (open_sq + 1..bytes.len())
+            .rev()
+            .find(|&j| is_close_sq(j))
+            .or_else(|| {
+                (open_sq + 1..bytes.len())
+                    .rev()
+                    .find(|&j| bytes[j] == b'\'')
+            });
+        let suffix = match close_sq {
+            Some(c) => &s[c + 1..],
+            None => "",
+        };
+        s = format!("{}'[redacted]'{suffix}", &s[..open_sq]);
+    }
+
+    // 3. Redact any decorated MSVC RTTI type names (`.?A...@@`).
+    while let Some(start) = s.find(".?A") {
+        let rest = &s[start + 3..];
+        let end = rest
+            .find("@@")
+            .map(|k| start + 3 + k + 2)
+            .unwrap_or_else(|| {
+                rest.find(|c: char| c.is_whitespace() || matches!(c, '[' | ')' | ':' | ','))
+                    .map_or(s.len(), |k| start + 3 + k)
+            });
+        s = format!("{}<rtti_type>{}", &s[..start], &s[end..]);
+    }
+
+    s
 }
 
 /// Function bounds around `rva`: the exception directory entry, else a fixed window.
@@ -909,6 +1523,71 @@ fn string_at(image: &PeImage<'_>, rva: u32) -> Option<String> {
         return None;
     }
     String::from_utf8(text).ok()
+}
+
+fn struct_diff_other_owner_of_current(
+    diff: &StructDiffReport,
+    current_rva: u32,
+    expected_baseline_rva: u32,
+) -> Option<u32> {
+    diff.functions.iter().find_map(|f| {
+        (matches!(
+            f.bucket,
+            DiffBucket::IndependentlyReviewed
+                | DiffBucket::CorroboratedStaticUnverified
+                | DiffBucket::Changed
+        ) && f.current_rva == Some(current_rva))
+        .then_some(f.baseline_rva)
+        .flatten()
+        .filter(|&base| base != expected_baseline_rva)
+    })
+}
+
+fn is_ambiguous_current_function(diff: &StructDiffReport, rva: u32) -> bool {
+    diff.functions.iter().any(|f| {
+        (f.bucket == DiffBucket::AmbiguousConflicting
+            || f.correspondence == CorrespondenceMethod::CompeteConflict)
+            && (f.current_rva == Some(rva) || f.competing_candidates.contains(&rva))
+    })
+}
+
+fn is_ambiguous_baseline_function(diff: &StructDiffReport, rva: u32) -> bool {
+    diff.functions.iter().any(|f| {
+        (f.bucket == DiffBucket::AmbiguousConflicting
+            || f.correspondence == CorrespondenceMethod::CompeteConflict)
+            && f.baseline_rva == Some(rva)
+    })
+}
+
+fn find_field_site_in_fn(image: &PeImage<'_>, fn_rva: u32, expected_offset: u32) -> Option<u32> {
+    let section = image.section_for(u64::from(fn_rva))?;
+    if !section.is_executable() {
+        return None;
+    }
+    let bytes = image.section_bytes(section)?;
+    let mut cur = fn_rva;
+    for _ in 0..=MAX_FIELD_INSN_INDEX {
+        let rel = usize::try_from(cur.checked_sub(section.virtual_address)?).ok()?;
+        let tail = bytes.get(rel..)?;
+        let window = &tail[..tail.len().min(x64::MAX_INSN_LEN)];
+        if window.first() == Some(&0xCC) {
+            return None;
+        }
+        let decoded = x64::decode_insn(window)?;
+        if let Some(mem) = decoded.memory {
+            if !mem.rip_relative
+                && mem.base_reg.is_some_and(|reg| reg != 4)
+                && u32::try_from(mem.disp) == Ok(expected_offset)
+            {
+                return Some(cur);
+            }
+        }
+        if matches!(window.first(), Some(0xC2 | 0xC3)) {
+            return None;
+        }
+        cur = cur.checked_add(u32::from(decoded.len))?;
+    }
+    None
 }
 
 /// `(lea RVA, string)` for every `lea r64, [rip+X]` in `[start, end)` that points at a

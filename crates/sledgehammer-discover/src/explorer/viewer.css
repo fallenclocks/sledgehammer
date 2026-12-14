@@ -128,7 +128,41 @@ dialog .bar { position: sticky; top: 0; background: var(--wash); border-bottom: 
 #detail { padding: 20px; }
 pre { margin: 0; white-space: pre-wrap; font: 13px/1.55 var(--code); overflow-wrap: anywhere; }
 footer { padding: 20px 0 28px; }
-#pilot-tab .badge { margin-left: 7px; padding: 1px 6px; }
+#pilot-tab .badge, #diff-tab .badge { margin-left: 7px; padding: 1px 6px; }
+.diff-warning { border-left-color: #b45309; background: #fef3c7; color: #78350f; font-weight: 600; }
+.diff-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
+.diff-card {
+  display: flex; flex-direction: column; align-items: flex-start; text-align: left;
+  padding: 12px; border: 1px solid var(--rule); border-top: 4px solid var(--dim);
+  border-radius: 7px; background: white; color: var(--ink); font-weight: 400;
+}
+.diff-card small { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; color: var(--dim); }
+.diff-card strong { font-size: 22px; line-height: 1.25; margin: 4px 0 2px; color: var(--ink); }
+.diff-card span { font-size: 12px; font-family: var(--code); color: var(--dim); }
+.diff-card em { font-style: normal; font-size: 12px; color: var(--dim); margin-top: 4px; }
+.diff-metrics { margin-bottom: 14px; }
+.diff-filters { display: grid; grid-template-columns: minmax(180px, 2fr) 1fr 1.4fr 1.2fr auto; gap: 10px; align-items: end; margin: 14px 0 6px; }
+.diff-filters label { font-size: 13px; color: var(--dim); font-weight: 600; min-width: 0; }
+.diff-filters :is(input, select) { display: block; margin-top: 4px; width: 100%; font-size: 14px; font-weight: 400; color: var(--ink); }
+.diff-filters :is(input, select, button) { height: 36px; }
+#diff-table { min-width: 960px; }
+#diff-table button { background: none; border: 0; padding: 0; font-size: 14px; margin-right: 8px; }
+#diff-table button:hover { text-decoration: underline; }
+#diff-table td small { display: block; color: var(--dim); font: 12px/1.4 var(--code); margin-top: 2px; }
+.diff-bucket-independently_reviewed { border-top-color: #0f766e; background: #ecfdf5; color: #065f46; }
+.diff-bucket-corroborated_static_unverified { border-top-color: #3b82f6; background: #eff6ff; color: #1e40af; }
+.diff-bucket-changed { border-top-color: #d97706; background: #fffbeb; color: #92400e; }
+.diff-bucket-ambiguous_conflicting { border-top-color: #dc2626; background: #fef2f2; color: #991b1b; }
+.diff-bucket-unknown_unavailable { border-top-color: #64748b; background: #f1f5f9; color: #334155; }
+.diff-card.diff-bucket-independently_reviewed,
+.diff-card.diff-bucket-corroborated_static_unverified,
+.diff-card.diff-bucket-changed,
+.diff-card.diff-bucket-ambiguous_conflicting,
+.diff-card.diff-bucket-unknown_unavailable { background: white; color: var(--ink); }
+.diff-badge { font-weight: 600; }
+.diff-unverified { background: #e2e8f0; color: #334155; }
+.diff-crossing { background: #fde68a; color: #92400e; font-weight: 600; }
+#diff-table td:last-child .diff-not-carried { background: #fef3c7; color: #92400e; font-weight: 600; }
 #pilot .bar { padding: 0; }
 #pilot .bar .actions { margin-top: 0; }
 #pilot-export { color: white; border-color: var(--teal); background: var(--teal); }
@@ -168,6 +202,8 @@ footer { padding: 20px 0 28px; }
 @media (max-width: 1100px) {
   .filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .search { grid-column: span 2; }
+  .diff-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .diff-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   #pilot-body { grid-template-columns: minmax(0, 1fr); }
@@ -178,7 +214,7 @@ footer { padding: 20px 0 28px; }
 @media (max-width: 720px) {
   .pilot-pair { grid-template-columns: minmax(0, 1fr); }
   .brand span { display: none; }
-  .filters, .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filters, .metrics, .diff-cards, .diff-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric { padding: 0 10px; margin: 10px 0; }
   .metric:nth-child(3) { border-left: none; }
   nav button { padding: 8px 7px; font-size: 13px; }

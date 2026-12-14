@@ -567,7 +567,9 @@ pub fn self_check(image: &PeImage<'_>, samples: usize) -> SelfCheckReport {
                         report.pattern_lengths.push(len);
                     }
                 }
-                Signature::VtableSlot { .. } | Signature::FieldDisp { .. } => {}
+                Signature::VtableSlot { .. }
+                | Signature::FieldDisp { .. }
+                | Signature::FieldInsn { .. } => {}
             }
         }
         if sref {

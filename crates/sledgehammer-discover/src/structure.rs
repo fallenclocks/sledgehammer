@@ -235,9 +235,24 @@ pub fn query(
         return Err("location is not indexed".into());
     }
     let native = exe.map(|b| Native(b).summarize(build, entry)).transpose()?;
-    let external = annotations
-        .map(|b| Annotations(b).summarize(build, entry))
-        .transpose()?;
+    let (external, static_comparison) = match annotations {
+        Some(bytes) if is_structure_v2(bytes) => {
+            let batch = crate::structure_v2::StructureBatch::parse(bytes)?;
+            batch.validate_build(build)?;
+            if let Some(exe_bytes) = exe {
+                let image = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
+                batch.validate_against_image(exe_bytes, &image)?;
+            }
+            let provider = crate::structure_v2::IndexedBatchProvider::new(batch)?;
+            let summary = provider.summarize(build, entry)?;
+            let comparison = native
+                .as_ref()
+                .map(|nat| provider.compare_with_native(nat, entry));
+            (Some(summary), comparison)
+        }
+        Some(bytes) => (Some(Annotations(bytes).summarize(build, entry)?), None),
+        None => (None, None),
+    };
     let mut fields = BTreeMap::new();
     if project.has_observations() {
         let facts = project.observations(out)?;
@@ -284,9 +299,28 @@ pub fn query(
     if Project::open(out)?.revision != project.revision {
         return Err("project changed during analysis".into());
     }
-    Ok(
-        json!({"schema":"sledgehammer.context/1","build":build,"revision":project.revision,"rva":entry,
+    let mut packet = json!({"schema":"sledgehammer.context/1","build":build,"revision":project.revision,"rva":entry,
         "neighborhood":neighborhood(&index,entry,depth),"observed_fields":fields.into_values().collect::<Vec<_>>(),
-        "native":native,"annotations":external,"scope":"Private static hypotheses. No verified name, type, execution, signature or ID."}),
-    )
+        "native":native,"annotations":external,"scope":"Private static hypotheses. No verified name, type, execution, signature or ID."});
+    if let Some(cmp) = static_comparison {
+        if let Some(obj) = packet.as_object_mut() {
+            obj.insert("static_comparison".to_owned(), cmp);
+        }
+    }
+    Ok(packet)
+}
+
+#[derive(Deserialize)]
+struct SchemaPeek {
+    #[serde(default)]
+    schema: Option<String>,
+}
+
+fn is_structure_v2(bytes: &[u8]) -> bool {
+    bytes.len() <= crate::structure_v2::MAX_BATCH_BYTES
+        && serde_json::from_slice::<SchemaPeek>(bytes)
+            .ok()
+            .and_then(|p| p.schema)
+            .as_deref()
+            == Some(crate::structure_v2::STRUCTURE_V2_SCHEMA)
 }

@@ -22,10 +22,13 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{self, Catalog};
 use crate::discover;
+use crate::locator_review::check_locators;
 use crate::naming::file_sha256;
 use crate::regen::{regenerate_from, DiffStatus, NewBuild};
-use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions};
+use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
+use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
@@ -34,6 +37,13 @@ use sledgehammer_scan::sig::Signature;
 /// Schema identifier written into every report. A framework with its own report schema
 /// replaces [`PatchReport::schema`] after [`patch`] returns.
 pub const PATCH_REPORT_SCHEMA: &str = "sledgehammer.patch-report/1";
+
+/// Maximum number of triage packets returned by [`triage_packets`].
+pub const MAX_TRIAGE_PACKETS: usize = 128;
+
+const MAX_TRIAGE_ITEMS: usize = 16;
+const MAX_TRIAGE_CANDIDATES: usize = 5;
+const MAX_TRIAGE_TEXT_LEN: usize = 240;
 
 /// Final state of one anchor after patch day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -289,6 +299,35 @@ pub fn patch(
     old_image: Option<&PeImage<'_>>,
     options: &PatchOptions,
 ) -> Result<(AnchorTable, PatchReport), String> {
+    patch_inner(table, build, new_image, old_image, None, options)
+}
+
+/// Runs patch day using optional two-build structural diff correspondence
+/// (`StructDiffReport`) to repair both broken/suspect `Function` anchors and
+/// broken/suspect `FieldOffset` anchors.
+///
+/// Preserves every fail-closed safeguard: never auto-applies `Suspect`,
+/// `AmbiguousConflicting`, duplicate-target conflicts, or anything below
+/// `Confidence::High`, and re-validates every applied repair against `new_image`.
+pub fn patch_with_structure_diff(
+    table: &AnchorTable,
+    build: &NewBuild,
+    new_image: &PeImage<'_>,
+    old_image: Option<&PeImage<'_>>,
+    diff: Option<&StructDiffReport>,
+    options: &PatchOptions,
+) -> Result<(AnchorTable, PatchReport), String> {
+    patch_inner(table, build, new_image, old_image, diff, options)
+}
+
+fn patch_inner(
+    table: &AnchorTable,
+    build: &NewBuild,
+    new_image: &PeImage<'_>,
+    old_image: Option<&PeImage<'_>>,
+    struct_diff: Option<&StructDiffReport>,
+    options: &PatchOptions,
+) -> Result<(AnchorTable, PatchReport), String> {
     for id in options.accept.keys() {
         if !table.anchors.contains_key(id) {
             return Err(format!("--accept names '{id}', which is not in the table"));
@@ -302,7 +341,44 @@ pub fn patch(
                 .ok_or("previous EXE must be a file image")
         })
         .transpose()?;
+    if let Some(d) = struct_diff {
+        let new_sha = build.exe_sha256.to_ascii_lowercase();
+        if d.current_build != new_sha {
+            return Err(format!(
+                "struct-diff current_build '{}' does not match new build '{new_sha}'",
+                d.current_build
+            ));
+        }
+        if let Some(prev_sha) = previous.as_deref() {
+            if d.baseline_build != prev_sha {
+                return Err(format!(
+                    "struct-diff baseline_build '{}' does not match baseline build '{prev_sha}'",
+                    d.baseline_build
+                ));
+            }
+        }
+    }
     let (first, diff) = regenerate_from(table, build, new_image, previous.as_deref())?;
+    if let Some(d) = struct_diff {
+        if !table.builds.contains_key(&d.baseline_build) {
+            return Err(format!(
+                "struct-diff baseline_build '{}' is not present in anchor table builds",
+                d.baseline_build
+            ));
+        }
+        let Some(base_sha) = diff.baseline_sha256.as_deref() else {
+            return Err(format!(
+                "struct-diff baseline_build '{}' could not be matched to a baseline build",
+                d.baseline_build
+            ));
+        };
+        if !base_sha.eq_ignore_ascii_case(&d.baseline_build) {
+            return Err(format!(
+                "struct-diff baseline_build '{}' does not match baseline build '{base_sha}'",
+                d.baseline_build
+            ));
+        }
+    }
     let baseline_entry = diff
         .baseline_sha256
         .as_ref()
@@ -312,6 +388,7 @@ pub fn patch(
 
     // Checks on everything that resolved.
     let mut checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut struct_diff_failed: HashSet<String> = HashSet::new();
     for e in &diff.entries {
         let entry = &table.anchors[&e.id];
         let Some(new_rva) = e.new_rva else {
@@ -350,6 +427,13 @@ pub fn patch(
                 failed.push("not a function start on the new build".to_owned());
             }
         }
+        if let (Some(sd), Some(old_rva)) = (struct_diff, e.old_rva) {
+            let before = failed.len();
+            check_resolved_against_struct_diff(entry, old_rva, new_rva, old_image, sd, &mut failed);
+            if failed.len() > before {
+                struct_diff_failed.insert(e.id.clone());
+            }
+        }
         if !failed.is_empty() {
             checks.insert(e.id.clone(), failed);
         }
@@ -377,10 +461,19 @@ pub fn patch(
     );
     ctx.prepare(&to_repair);
 
+    let new_catalog: Option<Catalog> = if struct_diff.is_some() && !to_repair.is_empty() {
+        Some(catalog::harvest(new_image))
+    } else {
+        None
+    };
+
     let mut repairs: BTreeMap<String, Repair> = BTreeMap::new();
     let mut chosen: BTreeMap<String, (Candidate, &'static str)> = BTreeMap::new();
     for id in &to_repair {
-        let mut repair = ctx.repair(id);
+        let mut repair = match struct_diff {
+            Some(sd) => ctx.repair_with_structure_diff(id, sd, new_catalog.as_ref()),
+            None => ctx.repair(id),
+        };
         let broken = diff
             .entries
             .iter()
@@ -432,6 +525,16 @@ pub fn patch(
         repairs.insert(id.clone(), repair);
     }
 
+    // Reject duplicate-target or address-collision auto-repairs fail-closed.
+    reject_conflicting_auto_targets(
+        table,
+        &diff.entries,
+        old_offsets,
+        &mut chosen,
+        &mut repairs,
+        &mut checks,
+    );
+
     // Apply: replace signatures, keeping old ones that still resolve to the new target.
     let mut final_table = first;
     if !chosen.is_empty() {
@@ -447,20 +550,32 @@ pub fn patch(
                 }
             }
             entry.signatures = sigs;
+            if struct_diff.is_some() {
+                check_locators(new_image, entry.kind, c.target, &entry.signatures)
+                    .map_err(|e| format!("repaired {id} failed locator check: {e}"))?;
+            }
         }
         edited.validate().map_err(|e| e.to_string())?;
         let (second, diff2) = regenerate_from(&edited, build, new_image, previous.as_deref())?;
         for (id, (c, _)) in &chosen {
-            let got = diff2
-                .entries
-                .iter()
-                .find(|e| &e.id == id)
-                .and_then(|e| e.new_rva);
-            if got != Some(c.target) {
+            let entry2 = diff2.entries.iter().find(|e| &e.id == id);
+            let got = entry2.and_then(|e| e.new_rva);
+            if got != Some(c.target) || entry2.is_some_and(|e| e.status == DiffStatus::Broken) {
                 return Err(format!(
                     "internal check failed: repaired {id} resolves to {got:?}, expected {}",
                     c.target
                 ));
+            }
+            let anchor = &edited.anchors[id];
+            for (idx, sig) in anchor.signatures.iter().enumerate() {
+                if let Ok(other) = sig.resolve(new_image) {
+                    if other != c.target {
+                        return Err(format!(
+                            "internal check failed: repaired {id} signature #{idx} resolves to {other}, expected {}",
+                            c.target
+                        ));
+                    }
+                }
             }
         }
         final_table = second;
@@ -511,12 +626,15 @@ pub fn patch(
                 PatchStatus::Unresolved
             };
         } else if !entry.checks.is_empty() {
-            // A high-confidence repair that lands on the same RVA confirms it.
-            let confirmed = entry
-                .repair
-                .as_ref()
-                .and_then(Repair::high)
-                .is_some_and(|c| Some(c.target) == e.new_rva);
+            // A high-confidence repair that lands on the same RVA confirms it,
+            // except structural-diff conflicts (address reuse, mismatch, ambiguity)
+            // may never be overridden by a single-build repair.
+            let confirmed = !struct_diff_failed.contains(&e.id)
+                && entry
+                    .repair
+                    .as_ref()
+                    .and_then(Repair::high)
+                    .is_some_and(|c| Some(c.target) == e.new_rva);
             if confirmed {
                 entry
                     .checks
@@ -550,22 +668,363 @@ pub fn patch(
     Ok((final_table, report))
 }
 
-/// Resolver messages quote the pattern or string that failed. Keep the reason only.
-fn scrub_attempt(a: &str) -> String {
-    let mut out = String::new();
-    let mut in_quote = false;
-    for ch in a.chars() {
-        if ch == '\'' || ch == '"' {
-            if in_quote {
-                out.push_str("...");
+fn check_resolved_against_struct_diff(
+    entry: &Anchor,
+    old_rva: Rva,
+    new_rva: Rva,
+    old_image: Option<&PeImage<'_>>,
+    struct_diff: &StructDiffReport,
+    failed: &mut Vec<String>,
+) {
+    match entry.kind {
+        TargetKind::Function => {
+            let matching: Vec<_> = struct_diff
+                .functions
+                .iter()
+                .filter(|f| f.baseline_rva == Some(old_rva.0))
+                .collect();
+            if matching.iter().any(|f| {
+                f.bucket == DiffBucket::AmbiguousConflicting
+                    || f.correspondence == CorrespondenceMethod::CompeteConflict
+            }) {
+                failed.push(
+                    "structural diff marks baseline function correspondence as ambiguous/conflicting"
+                        .to_owned(),
+                );
             }
-            in_quote = !in_quote;
-            out.push(ch);
-        } else if !in_quote {
+            for fd in &matching {
+                if matches!(
+                    fd.bucket,
+                    DiffBucket::IndependentlyReviewed
+                        | DiffBucket::CorroboratedStaticUnverified
+                        | DiffBucket::Changed
+                ) {
+                    if let Some(matched) = fd.current_rva {
+                        if matched != new_rva.0 {
+                            failed.push(format!(
+                                "address mismatch: locator resolved to {new_rva}, structural diff matched 0x{matched:X}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(reused) = struct_diff.functions.iter().find(|f| {
+                matches!(
+                    f.bucket,
+                    DiffBucket::IndependentlyReviewed
+                        | DiffBucket::CorroboratedStaticUnverified
+                        | DiffBucket::Changed
+                ) && f.current_rva == Some(new_rva.0)
+                    && f.baseline_rva.is_some_and(|b| b != old_rva.0)
+            }) {
+                if let Some(other_base) = reused.baseline_rva {
+                    failed.push(format!(
+                        "possible address reuse: structural diff maps baseline 0x{other_base:X} to {new_rva}, not {old_rva}"
+                    ));
+                }
+            }
+            if struct_diff.functions.iter().any(|f| {
+                (f.bucket == DiffBucket::AmbiguousConflicting
+                    || f.correspondence == CorrespondenceMethod::CompeteConflict)
+                    && (f.current_rva == Some(new_rva.0)
+                        || f.competing_candidates.contains(&new_rva.0))
+            }) {
+                failed.push(format!(
+                    "resolved target {new_rva} is marked ambiguous/conflicting in structural diff"
+                ));
+            }
+        }
+        TargetKind::FieldOffset => {
+            let mut old_fns = HashSet::new();
+            if let Some(old_img) = old_image {
+                for sig in &entry.signatures {
+                    if let Some(Ok(anchor)) = sig.code_anchor(old_img) {
+                        let fn_start = old_img.function_start(anchor.0).unwrap_or(anchor);
+                        old_fns.insert(fn_start.0);
+                    }
+                }
+            }
+            if old_fns.iter().any(|&fn_rva| {
+                struct_diff.functions.iter().any(|f| {
+                    f.baseline_rva == Some(fn_rva)
+                        && (f.bucket == DiffBucket::AmbiguousConflicting
+                            || f.correspondence == CorrespondenceMethod::CompeteConflict)
+                })
+            }) {
+                failed.push(
+                    "structural diff marks field accessing function as ambiguous/conflicting"
+                        .to_owned(),
+                );
+            }
+            let old_off = i64::from(old_rva.0);
+            if struct_diff.fields.iter().any(|fd| {
+                fd.bucket == DiffBucket::AmbiguousConflicting
+                    && fd.old_offset == Some(old_off)
+                    && (old_fns.is_empty()
+                        || fd
+                            .baseline_function_rva
+                            .is_none_or(|bfn| old_fns.contains(&bfn)))
+            }) {
+                failed
+                    .push("structural diff marks field offset as ambiguous/conflicting".to_owned());
+            }
+        }
+        TargetKind::Data | TargetKind::Vtable => {}
+    }
+}
+
+fn reject_conflicting_auto_targets(
+    table: &AnchorTable,
+    diff_entries: &[crate::regen::DiffEntry],
+    old_offsets: &BTreeMap<String, Rva>,
+    chosen: &mut BTreeMap<String, (Candidate, &'static str)>,
+    repairs: &mut BTreeMap<String, Repair>,
+    checks: &mut BTreeMap<String, Vec<String>>,
+) {
+    let mut by_addr_target: BTreeMap<(TargetKind, u32), Vec<String>> = BTreeMap::new();
+    let mut by_field_site: BTreeMap<(u32, u32), Vec<String>> = BTreeMap::new();
+    for (id, (cand, how)) in chosen.iter() {
+        if *how != "auto" {
+            continue;
+        }
+        let kind = table.anchors[id].kind;
+        if kind == TargetKind::FieldOffset {
+            if cand.function.0 != 0 {
+                by_field_site
+                    .entry((cand.function.0, cand.target.0))
+                    .or_default()
+                    .push(id.clone());
+            }
+        } else {
+            by_addr_target
+                .entry((kind, cand.target.0))
+                .or_default()
+                .push(id.clone());
+        }
+    }
+
+    let mut blocked = HashSet::new();
+    for ids in by_addr_target.values() {
+        if ids.len() > 1 {
+            for id in ids {
+                blocked.insert(id.clone());
+            }
+        }
+    }
+    for ids in by_field_site.values() {
+        if ids.len() > 1 {
+            for id in ids {
+                blocked.insert(id.clone());
+            }
+        }
+    }
+
+    // Check collisions between auto-repaired address anchors and cleanly resolved anchors.
+    for (id, (cand, how)) in chosen.iter() {
+        if *how != "auto" {
+            continue;
+        }
+        let kind = table.anchors[id].kind;
+        if kind == TargetKind::FieldOffset {
+            continue;
+        }
+        let old_of_id = old_offsets.get(id).copied();
+        let collides = diff_entries.iter().any(|e| {
+            e.id != *id
+                && !checks.contains_key(&e.id)
+                && table.anchors.get(&e.id).is_some_and(|a| a.kind == kind)
+                && e.new_rva == Some(cand.target)
+                && !(old_of_id.is_some() && e.old_rva == old_of_id)
+        });
+        if collides {
+            blocked.insert(id.clone());
+        }
+    }
+
+    for id in blocked {
+        chosen.remove(&id);
+        let msg =
+            "duplicate-target conflict during auto-repair; explicit review required".to_owned();
+        checks.entry(id.clone()).or_default().push(msg.clone());
+        if let Some(rep) = repairs.get_mut(&id) {
+            rep.confidence = Some(Confidence::Medium);
+            rep.notes.push(msg);
+        }
+    }
+}
+
+/// Ranked, clean-room candidate summary inside a [`TriagePacket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageCandidate {
+    /// 1-based candidate rank matching `--accept <id>=#<rank>`.
+    pub rank: usize,
+    /// Candidate target RVA (or byte offset for `field_offset`).
+    pub target: Rva,
+    /// Enclosing function RVA on the new build.
+    pub function: Rva,
+    /// Overall candidate score (`0..=100`).
+    pub score: u8,
+    /// Wildcarded 4-gram body similarity (`0..=100`).
+    pub similarity: u8,
+    /// Sources that discovered or corroborated this candidate.
+    pub sources: Vec<Source>,
+    /// Signature kinds synthesized for this candidate (without raw bytes or game strings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_kinds: Vec<String>,
+    /// Sanitized evidence summaries (counts, percentages, structural remarks only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// Sanitized notes for this candidate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Bounded, clean-room conflict triage packet for one anchor requiring attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriagePacket {
+    /// Anchor ID.
+    pub id: String,
+    /// Target kind (`function`, `data`, `vtable`, `field_offset`).
+    pub kind: TargetKind,
+    /// Patch status (`suspect`, `needs_review`, or `unresolved`).
+    pub status: PatchStatus,
+    /// Always `true`: only anchors with `status.needs_attention()` are included.
+    pub needs_attention: bool,
+    /// Baseline RVA or field offset, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_rva: Option<Rva>,
+    /// Resolved RVA or field offset on the new build, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_rva: Option<Rva>,
+    /// Repair confidence (`high`, `medium`, `low`), if repair ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+    /// Failed checks (for `suspect` or conflicted anchors).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// Scrubbed reasons old signatures failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<String>,
+    /// Sanitized repair-level notes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Ranked candidate summaries (best first, bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<TriageCandidate>,
+}
+
+fn sanitize_triage_text(raw: &str) -> String {
+    let scrubbed = scrub_attempt(raw);
+    let mut out = String::new();
+    for ch in scrubbed.chars().take(MAX_TRIAGE_TEXT_LEN) {
+        if ch.is_control() {
+            out.push(' ');
+        } else {
             out.push(ch);
         }
     }
     out
+}
+
+fn signature_kind_label(sig: &Signature) -> &'static str {
+    match sig {
+        Signature::Pattern { .. } => "pattern",
+        Signature::StringRef { .. } => "string_ref",
+        Signature::VtableSlot { .. } => "vtable_slot",
+        Signature::FieldDisp { .. } => "field_disp",
+        Signature::FieldInsn { .. } => "field_insn",
+    }
+}
+
+/// Builds bounded, deterministic, clean-room triage packets for all anchors in `report`
+/// that require attention (`status.needs_attention() == true`).
+///
+/// Emits zero raw game bytes, zero quoted game strings, and zero C pseudocode.
+#[must_use]
+pub fn triage_packets(report: &PatchReport) -> Vec<TriagePacket> {
+    let mut packets: Vec<TriagePacket> = report
+        .ids
+        .iter()
+        .filter(|e| e.status.needs_attention())
+        .map(|e| {
+            let checks = e
+                .checks
+                .iter()
+                .take(MAX_TRIAGE_ITEMS)
+                .map(|c| sanitize_triage_text(c))
+                .collect();
+            let attempts = e
+                .attempts
+                .iter()
+                .take(MAX_TRIAGE_ITEMS)
+                .map(|a| sanitize_triage_text(a))
+                .collect();
+            let (confidence, notes, candidates) = match &e.repair {
+                Some(rep) => {
+                    let notes = rep
+                        .notes
+                        .iter()
+                        .take(MAX_TRIAGE_ITEMS)
+                        .map(|n| sanitize_triage_text(n))
+                        .collect();
+                    let candidates = rep
+                        .candidates
+                        .iter()
+                        .take(MAX_TRIAGE_CANDIDATES)
+                        .enumerate()
+                        .map(|(idx, cand)| TriageCandidate {
+                            rank: idx + 1,
+                            target: cand.target,
+                            function: cand.function,
+                            score: cand.score,
+                            similarity: cand.similarity,
+                            sources: cand.sources.iter().copied().collect(),
+                            signature_kinds: cand
+                                .signatures
+                                .iter()
+                                .map(|s| signature_kind_label(s).to_owned())
+                                .collect(),
+                            evidence: cand
+                                .evidence
+                                .iter()
+                                .take(MAX_TRIAGE_ITEMS)
+                                .map(|ev| sanitize_triage_text(ev))
+                                .collect(),
+                            notes: cand
+                                .notes
+                                .iter()
+                                .take(MAX_TRIAGE_ITEMS)
+                                .map(|n| sanitize_triage_text(n))
+                                .collect(),
+                        })
+                        .collect();
+                    (rep.confidence, notes, candidates)
+                }
+                None => (None, Vec::new(), Vec::new()),
+            };
+            TriagePacket {
+                id: e.id.clone(),
+                kind: e.kind,
+                status: e.status,
+                needs_attention: true,
+                old_rva: e.old_rva,
+                new_rva: e.new_rva,
+                confidence,
+                checks,
+                attempts,
+                notes,
+                candidates,
+            }
+        })
+        .collect();
+    packets.sort_by(|a, b| a.id.cmp(&b.id));
+    packets.truncate(MAX_TRIAGE_PACKETS);
+    packets
+}
+
+/// Resolver messages quote the pattern or string that failed. Keep the reason only.
+fn scrub_attempt(a: &str) -> String {
+    crate::repair::scrub(a)
 }
 
 /// Functions that use a unique string (8 to 64 characters) through exactly one `lea`:

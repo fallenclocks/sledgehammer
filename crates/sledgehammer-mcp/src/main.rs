@@ -62,7 +62,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
-                eprintln!("       sledgehammer-mcp --research-only --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>]");
+                eprintln!("       sledgehammer-mcp --research-only --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");
                 return ExitCode::SUCCESS;
             }
             _ if exe.is_none() && !a.starts_with("--") => exe = Some(a.clone()),

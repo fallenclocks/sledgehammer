@@ -286,12 +286,263 @@
     if (!m.statuses.includes("reviewed")) add(panel, "p", "Independent decisions unavailable. No reviewed candidates were included.");
   }
 
+  const diffBuckets = [
+    ["independently_reviewed", "Independently reviewed", "Verified on current build via export-review"],
+    ["corroborated_static_unverified", "Corroborated static (unverified)", "Clean static correspondence (verified: false)"],
+    ["changed", "Changed", "Shifted offset, width, kind, or site layout"],
+    ["ambiguous_conflicting", "Ambiguous / conflicting", "Competing matches, phi alternatives, or decoy collisions"],
+    ["unknown_unavailable", "Unknown / unavailable", "Missing, timeout, unsupported, or batch unavailable"],
+  ];
+  const diffBucketLabel = key => (diffBuckets.find(b => b[0] === key) || [key, title(key)])[1];
+  const fmtSignedOff = n => n == null ? "—" : (n < 0 ? "-" + hex(-n) : "+" + hex(n));
+  const fmtDelta = n => n == null ? "—" : (n > 0 ? "+" + n + " (+" + hex(n) + ")" : n < 0 ? n + " (-" + hex(-n) + ")" : "0");
+  let diffState, diffLoading;
+
+  function buildDiff() {
+    const s = m.struct_diff;
+    if (!s) return;
+    const tab = $("diff-tab");
+    tab.hidden = false;
+    const c = s.counts;
+    const attention = (c.shifted_fields || 0) + (c.ambiguous_functions || 0) + (c.fields?.ambiguous_conflicting || 0);
+    if (attention > 0) add(tab, "span", fmt(attention), "badge");
+
+    const panel = $("diff");
+    add(panel, "h2", "Build diff");
+    add(panel, "p", "Baseline " + s.baseline_build.slice(0, 16) + " → Current " + s.current_build.slice(0, 16)
+      + " · Matching mode: " + s.provenance.matching_mode);
+    if (c.prior_reviews_not_carried_forward > 0) {
+      add(panel, "p", fmt(c.prior_reviews_not_carried_forward)
+        + " prior baseline review record(s) are shown for history only. Approval is NOT carried forward automatically to the current build; independent export-review is required on the current build.",
+        "notice diff-warning");
+    }
+    add(panel, "p", "Static agreement across builds or between native CFG/flow and decompiler P-Code is NOT independent verification.", "notice");
+
+    const cards = add(panel, "div", null, "diff-cards");
+    let bucketSelect;
+    for (const [key, label, desc] of diffBuckets) {
+      const card = add(cards, "button", null, "diff-card diff-bucket-" + key);
+      card.type = "button";
+      add(card, "small", label);
+      add(card, "strong", fmt(c.by_bucket[key]));
+      add(card, "span", "Fn " + fmt(c.functions[key]) + " · Field " + fmt(c.fields[key]));
+      add(card, "em", desc);
+      card.onclick = () => {
+        if (bucketSelect) {
+          bucketSelect.value = key;
+          diffState?.render(1);
+        }
+      };
+    }
+
+    const stats = add(panel, "div", null, "metrics diff-metrics");
+    for (const [label, value] of [
+      ["Matched functions", fmt(c.matched_functions) + " / " + fmt(c.total_baseline_functions) + " → " + fmt(c.total_current_functions)],
+      ["Shifted fields", fmt(c.shifted_fields)],
+      ["disp8 → disp32 crossings", fmt(c.disp8_to_disp32_crossings)],
+      ["Prior reviews not carried forward", fmt(c.prior_reviews_not_carried_forward)],
+    ]) {
+      const cell = add(stats, "div", null, "metric");
+      add(cell, "strong", value);
+      add(cell, "span", label);
+    }
+
+    const details = add(panel, "details");
+    add(details, "summary", "Provenance & epistemic limits");
+    facts(details, {
+      "Baseline build": s.baseline_build,
+      "Current build": s.current_build,
+      "Baseline provenance": s.provenance.baseline,
+      "Current provenance": s.provenance.current,
+      "Native corroboration": s.provenance.native_corroboration_enabled,
+      Limits: s.limits,
+    });
+
+    const filters = add(panel, "div", null, "diff-filters");
+    const qLabel = add(filters, "label", "Search diff");
+    const queryInput = add(qLabel, "input");
+    queryInput.type = "search";
+    queryInput.placeholder = "RVA, offset, owner, bucket, or prior note…";
+    queryInput.autocomplete = "off";
+    queryInput.spellcheck = false;
+
+    const kindLabel = add(filters, "label", "Entry");
+    const kindSelect = add(kindLabel, "select");
+    kindSelect.add(new Option("All entries", ""));
+    kindSelect.add(new Option("Fields", "field"));
+    kindSelect.add(new Option("Functions", "function"));
+
+    const bLabel = add(filters, "label", "Bucket");
+    bucketSelect = add(bLabel, "select");
+    bucketSelect.add(new Option("All buckets", ""));
+    for (const [key, label] of diffBuckets) bucketSelect.add(new Option(label, key));
+
+    const fLabel = add(filters, "label", "Flag");
+    const flagSelect = add(fLabel, "select");
+    flagSelect.add(new Option("All rows", ""));
+    flagSelect.add(new Option("disp8 → disp32 crossing", "crossing"));
+    flagSelect.add(new Option("With prior review note", "prior_review"));
+    flagSelect.add(new Option("Shifted (non-zero delta)", "shifted"));
+
+    const clearBtn = button(filters, "Clear", () => {
+      queryInput.value = kindSelect.value = bucketSelect.value = flagSelect.value = "";
+      diffState?.render(1);
+    });
+    clearBtn.type = "button";
+
+    const bar = add(panel, "div", null, "bar");
+    const status = add(bar, "div");
+    status.setAttribute("role", "status");
+    const paging = add(bar, "div", null, "paging");
+    const prevBtn = button(paging, "Previous", () => diffState?.render(diffState.page - 1));
+    const pageInfo = add(paging, "span");
+    const nextBtn = button(paging, "Next", () => diffState?.render(diffState.page + 1));
+    prevBtn.disabled = nextBtn.disabled = true;
+
+    const msg = add(panel, "p", "Open this tab to load side-by-side diff rows…");
+    const scroll = add(panel, "div", null, "scroll");
+    const table = add(scroll, "table");
+    table.id = "diff-table";
+    const head = add(add(table, "thead"), "tr");
+    for (const h of [
+      "Entry",
+      "Baseline RVA / Offset",
+      "Current RVA / Offset",
+      "Delta",
+      "Width / Kind",
+      "Bucket",
+      "Prior review note",
+    ]) {
+      add(head, "th", h);
+    }
+    const tbody = add(table, "tbody");
+    const emptyMsg = add(panel, "p", "No diff rows match the current filter.");
+    emptyMsg.hidden = true;
+
+    diffState = {
+      page: 1,
+      rows: [],
+      textIndex: new Map(),
+      render(targetPage = 1) {
+        const q = queryInput.value.trim().toLowerCase();
+        const k = kindSelect.value;
+        const b = bucketSelect.value;
+        const f = flagSelect.value;
+        const filtered = this.rows.filter(row => {
+          const d = row.detail;
+          if (k && d.entry_kind !== k) return false;
+          if (b && d.bucket !== b) return false;
+          if (f === "crossing" && !d.disp8_to_disp32_crossing) return false;
+          if (f === "prior_review" && !d.prior_review_note) return false;
+          if (f === "shifted" && (d.delta == null || d.delta === 0)) return false;
+          if (q && !this.textIndex.get(row).includes(q)) return false;
+          return true;
+        });
+        const size = 50;
+        const last = Math.max(1, Math.ceil(filtered.length / size));
+        this.page = Math.min(last, Math.max(1, targetPage));
+        const start = (this.page - 1) * size;
+        const slice = filtered.slice(start, start + size);
+
+        tbody.replaceChildren();
+        for (const row of slice) {
+          const d = row.detail;
+          const tr = add(tbody, "tr");
+          const entryCell = add(tr, "td");
+          button(entryCell, row.label || row.key, () => inspect(row));
+          add(entryCell, "small", title(d.entry_kind) + (d.reason ? " · " + d.reason : ""));
+          const curFnRva = d.entry_kind === "function" ? d.current_rva : d.current_function_rva;
+          if (curFnRva != null) {
+            button(entryCell, "Catalog ↗", () => follow(row, fn(curFnRva), false));
+          }
+
+          if (d.entry_kind === "function") {
+            add(tr, "td", d.baseline_rva != null ? hex(d.baseline_rva) : "—");
+            add(tr, "td", d.current_rva != null ? hex(d.current_rva) : "—");
+            const rvaDelta = d.baseline_rva != null && d.current_rva != null ? d.current_rva - d.baseline_rva : null;
+            add(tr, "td", rvaDelta != null ? fmtDelta(rvaDelta) : "—");
+            add(tr, "td", [
+              fmt(d.baseline_site_count) + " → " + fmt(d.current_site_count) + " sites",
+              title(d.correspondence || ""),
+            ].filter(Boolean).join(" · "));
+          } else {
+            const bRva = d.baseline_function_rva != null ? hex(d.baseline_function_rva) : "—";
+            const cRva = d.current_function_rva != null ? hex(d.current_function_rva) : "—";
+            add(tr, "td", bRva + (d.old_offset != null ? " " + fmtSignedOff(d.old_offset) : ""));
+            add(tr, "td", cRva + (d.new_offset != null ? " " + fmtSignedOff(d.new_offset) : ""));
+            const deltaCell = add(tr, "td", fmtDelta(d.delta));
+            if (d.disp8_to_disp32_crossing) {
+              add(deltaCell, "span", "disp8 → disp32", "diff-crossing");
+            }
+            const widths = (d.old_width != null || d.new_width != null)
+              ? (d.old_width ?? "—") + "B → " + (d.new_width ?? "—") + "B"
+              : "—";
+            const meta = [
+              widths,
+              d.value_kind ? title(d.value_kind) : "",
+              d.access ? title(d.access) : "",
+              d.owner_type || title(d.owner_kind || ""),
+            ].filter(Boolean).join(" · ");
+            add(tr, "td", meta);
+          }
+
+          const bucketCell = add(tr, "td");
+          add(bucketCell, "span", diffBucketLabel(d.bucket), "diff-badge diff-bucket-" + d.bucket);
+          if (!d.verified) add(bucketCell, "span", "unverified", "diff-unverified");
+
+          const noteCell = add(tr, "td");
+          if (d.prior_review_note) {
+            add(noteCell, "span", "Not carried forward", "diff-not-carried");
+            add(noteCell, "small", d.prior_review_note);
+          } else if (d.current_review_id) {
+            add(noteCell, "span", "Current review: " + d.current_review_id);
+          } else {
+            noteCell.textContent = "—";
+          }
+        }
+
+        emptyMsg.hidden = filtered.length > 0;
+        status.textContent = fmt(filtered.length) + " of " + fmt(this.rows.length) + " diff entries";
+        pageInfo.textContent = "Page " + fmt(this.page) + " of " + fmt(last);
+        prevBtn.disabled = this.page <= 1;
+        nextBtn.disabled = this.page >= last;
+      },
+    };
+
+    queryInput.oninput = () => diffState.render(1);
+    kindSelect.onchange = bucketSelect.onchange = flagSelect.onchange = () => diffState.render(1);
+    diffState.msg = msg;
+  }
+
+  async function openDiff() {
+    if (!m.struct_diff || !diffState) return;
+    if (!diffLoading) {
+      diffState.msg.hidden = false;
+      diffState.msg.textContent = "Loading build diff entries…";
+      const pages = m.pages.filter(p => p.kind === "diff-function" || p.kind === "diff-field");
+      diffLoading = Promise.all(pages.map(load)).then(chunks => {
+        const rows = chunks.flat();
+        diffState.rows = rows;
+        diffState.textIndex = new Map(rows.map(r => [r, JSON.stringify(r).toLowerCase()]));
+        diffState.msg.hidden = true;
+        diffState.render(1);
+      }).catch(error => {
+        diffLoading = null;
+        diffState.msg.hidden = false;
+        diffState.msg.className = "notice";
+        diffState.msg.textContent = "Could not load build diff entries. " + error.message;
+      });
+    }
+    await diffLoading;
+  }
+
   function show(view, pilotId) {
     const list = $("sessions");
     if (view === "coverage" && list && !list.childElementCount) sessions(list);
     for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== view;
     pilot?.clock();
     if (view === "pilot") openPilot(pilotId);
+    if (view === "diff") openDiff();
     for (const b of document.querySelectorAll("nav button")) {
       if (b.dataset.view === view) b.setAttribute("aria-current", "page");
       else b.removeAttribute("aria-current");
@@ -926,12 +1177,14 @@
     recordingCoverage();
     investigations();
     review();
+    buildDiff();
     controls();
     $("startup").hidden = true;
     $("overview").hidden = false;
     search();
     if (m.pilot && location.hash === "#pilot") show("pilot");
     if (m.investigation && location.hash === "#research") show("research");
+    if (m.struct_diff && location.hash === "#diff") show("diff");
   } catch (error) {
     $("startup").textContent = "Could not open the report. Check its manifest and data files. " + error.message;
   }

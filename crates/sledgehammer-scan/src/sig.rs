@@ -16,6 +16,9 @@
 //! * [`Signature::FieldDisp`]: an instruction that reads a field (for example
 //!   `mov eax, [rcx+130h]`), found by a pattern or a string anchor; the field offset is the
 //!   instruction's displacement. Used only by `field_offset` anchors.
+//! * [`Signature::FieldInsn`]: a displacement-width-resilient variant of `FieldDisp` that
+//!   decodes the target x64 instruction (after stepping `insn_index` decoded instructions)
+//!   instead of hardcoding `disp_at` and `size`, surviving `disp8` <-> `disp32` shifts.
 //!
 //! Pattern and string anchors can then move by `offset` bytes and optionally follow a
 //! RIP-relative operand (`call rel32`, `mov rax, [rip+disp32]`, and so on) to reach
@@ -23,11 +26,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::pattern::{BytePattern, ScanError};
-
 use crate::error::SigError;
+use crate::pattern::{BytePattern, ScanError};
 use crate::pe::PeImage;
 use crate::rva::Rva;
+use crate::x64;
 
 const MAX_REPORTED: usize = 8;
 
@@ -38,6 +41,9 @@ pub const MAX_FIELD_OFFSET: u32 = 0x10_0000;
 /// Highest vtable slot a signature may name. Real vtables are far smaller; the
 /// bound catches typos before they reach pointer arithmetic.
 pub const MAX_VTABLE_SLOT: u32 = 4096;
+
+/// Highest decoded instruction index a [`Signature::FieldInsn`] may step forward from its anchor.
+pub const MAX_FIELD_INSN_INDEX: u16 = 128;
 
 /// Follows a RIP-relative 32-bit displacement found at the anchor.
 ///
@@ -102,10 +108,43 @@ pub enum Signature {
         /// Displacement width: `1` (disp8, sign-extended) or `4` (disp32).
         size: u8,
     },
+    /// Displacement-width-resilient field offset locator decoded from an x64 instruction.
+    /// Survives offsets shifting across `0x00` / `0x7F` (`disp8`) <-> `0x80` (`disp32`)
+    /// without hardcoding `disp_at` or `size`.
+    FieldInsn {
+        /// Unique byte pattern anchoring the instruction (or a preceding anchor instruction).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<BytePattern>,
+        /// Unique string whose `lea` anchors the instruction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        string: Option<String>,
+        /// MSVC RTTI decorated type name (paired with `slot`) anchoring a virtual method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        type_name: Option<String>,
+        /// Zero-based virtual method slot index (paired with `type_name`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<u32>,
+        /// Byte offset from the anchor (pattern, string `lea`, or vtable target) to start decoding.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: i32,
+        /// Zero-based decoded instruction index to step forward from `anchor + offset` before
+        /// extracting the memory displacement (survives earlier instruction-length changes!).
+        #[serde(default, skip_serializing_if = "is_zero_u16")]
+        insn_index: u16,
+        /// Optional expected x64 base register (`0..=15`, e.g. `1` = RCX). Fails closed if the
+        /// decoded instruction uses a different base register or RIP-relative addressing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_reg: Option<u8>,
+    },
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(v: &i32) -> bool {
+    *v == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
@@ -124,13 +163,25 @@ impl Signature {
                 (None, Some(s)) => format!("field displacement near string \"{s}\""),
                 (None, None) => "field displacement (no anchor)".to_owned(),
             },
+            Self::FieldInsn {
+                pattern,
+                string,
+                type_name,
+                slot,
+                ..
+            } => match (pattern, string, type_name, slot) {
+                (Some(p), None, None, None) => format!("field instruction at pattern '{p}'"),
+                (None, Some(s), None, None) => format!("field instruction near string \"{s}\""),
+                (None, None, Some(t), Some(sl)) => format!("field instruction in vtable {t}[{sl}]"),
+                _ => "field instruction (invalid anchor)".to_owned(),
+            },
         }
     }
 
     /// `true` for signatures that resolve to a field offset rather than an RVA.
     #[must_use]
     pub const fn is_field(&self) -> bool {
-        matches!(self, Self::FieldDisp { .. })
+        matches!(self, Self::FieldDisp { .. } | Self::FieldInsn { .. })
     }
 
     /// Resolves this signature against `image`, returning the target RVA.
@@ -172,12 +223,25 @@ impl Signature {
                 };
                 read_field_disp(image, &what, anchor, *offset, *disp_at, *size)
             }
+            Self::FieldInsn {
+                offset,
+                insn_index,
+                base_reg,
+                ..
+            } => {
+                let what = self.describe();
+                let anchor = self
+                    .code_anchor(image)
+                    .ok_or_else(|| SigError::NotFound { what: what.clone() })??;
+                read_field_insn(image, &what, anchor, *offset, *insn_index, *base_reg)
+            }
         }
     }
 
     /// Where this signature matches before `offset` and `rip` are applied: the
-    /// pattern's match start or the `lea` instruction. `None` for vtable slots, which
-    /// have no code anchor. Used by patch repair to find the same spot on a new build.
+    /// pattern's match start or the `lea` instruction. `None` for vtable slots and
+    /// field signatures, which have no relocated target address. Used by patch repair
+    /// to find the same spot on a new build.
     pub fn anchor(&self, image: &PeImage<'_>) -> Option<Result<Rva, SigError>> {
         match self {
             Self::Pattern { pattern, .. } => Some(scan_code_unique(image, pattern)),
@@ -186,7 +250,46 @@ impl Signature {
                     .and_then(|text| find_unique_lea_ref(image, string, text)),
             ),
             // Field offsets are not addresses: patch repair does not move them.
-            Self::VtableSlot { .. } | Self::FieldDisp { .. } => None,
+            Self::VtableSlot { .. } | Self::FieldDisp { .. } | Self::FieldInsn { .. } => None,
+        }
+    }
+
+    /// Resolves the underlying code anchor of a signature before `offset`, `rip`, or
+    /// instruction stepping are applied.
+    ///
+    /// Unlike [`Self::anchor`], this also resolves the code anchor of [`Self::FieldDisp`]
+    /// and [`Self::FieldInsn`] (pattern match, string `lea`, or vtable slot method RVA),
+    /// returning `None` only for [`Self::VtableSlot`] or malformed field signatures.
+    pub fn code_anchor(&self, image: &PeImage<'_>) -> Option<Result<Rva, SigError>> {
+        match self {
+            Self::Pattern { .. } | Self::StringRef { .. } | Self::VtableSlot { .. } => {
+                self.anchor(image)
+            }
+            Self::FieldDisp {
+                pattern, string, ..
+            } => match (pattern, string) {
+                (Some(p), None) => Some(scan_code_unique(image, p)),
+                (None, Some(s)) => Some(
+                    find_unique_string(image, s)
+                        .and_then(|text| find_unique_lea_ref(image, s, text)),
+                ),
+                _ => None,
+            },
+            Self::FieldInsn {
+                pattern,
+                string,
+                type_name,
+                slot,
+                ..
+            } => match (pattern, string, type_name, slot) {
+                (Some(p), None, None, None) => Some(scan_code_unique(image, p)),
+                (None, Some(s), None, None) => Some(
+                    find_unique_string(image, s)
+                        .and_then(|text| find_unique_lea_ref(image, s, text)),
+                ),
+                (None, None, Some(t), Some(sl)) => Some(resolve_vtable_slot(image, t, *sl)),
+                _ => None,
+            },
         }
     }
 
@@ -197,7 +300,7 @@ impl Signature {
             Self::Pattern { offset, rip, .. } | Self::StringRef { offset, rip, .. } => {
                 Some((*offset, *rip))
             }
-            Self::VtableSlot { .. } | Self::FieldDisp { .. } => None,
+            Self::VtableSlot { .. } | Self::FieldDisp { .. } | Self::FieldInsn { .. } => None,
         }
     }
 
@@ -212,33 +315,14 @@ impl Signature {
         };
         match self {
             Self::Pattern { pattern, rip, .. } => {
-                if pattern.len() < 5 {
-                    return Err(format!(
-                        "pattern '{pattern}' is shorter than 5 bytes and will not stay unique"
-                    ));
-                }
+                validate_pattern(pattern)?;
                 check_rip(rip)
             }
             Self::StringRef { string, rip, .. } => {
-                if string.len() < 4 {
-                    return Err(format!("string \"{string}\" is shorter than 4 bytes"));
-                }
-                if string.contains('\0') {
-                    return Err("string must not contain NUL".to_owned());
-                }
+                validate_string(string)?;
                 check_rip(rip)
             }
-            Self::VtableSlot { type_name, slot } => {
-                if !type_name.starts_with(".?A") || !type_name.ends_with("@@") {
-                    return Err(format!(
-                        "type_name '{type_name}' is not a decorated MSVC RTTI name (.?AV...@@)"
-                    ));
-                }
-                if *slot > MAX_VTABLE_SLOT {
-                    return Err(format!("vtable slot {slot} exceeds {MAX_VTABLE_SLOT}"));
-                }
-                Ok(())
-            }
+            Self::VtableSlot { type_name, slot } => validate_vtable(type_name, *slot),
             Self::FieldDisp {
                 pattern,
                 string,
@@ -252,17 +336,8 @@ impl Signature {
                             "field_disp needs exactly one of 'pattern' or 'string'".to_owned()
                         )
                     }
-                    (Some(p), None) if p.len() < 5 => {
-                        return Err(format!(
-                            "pattern '{p}' is shorter than 5 bytes and will not stay unique"
-                        ))
-                    }
-                    (None, Some(s)) if s.len() < 4 || s.contains('\0') => {
-                        return Err(format!(
-                            "string \"{s}\" must be at least 4 bytes with no NUL"
-                        ))
-                    }
-                    _ => {}
+                    (Some(p), None) => validate_pattern(p)?,
+                    (None, Some(s)) => validate_string(s)?,
                 }
                 if !matches!(size, 1 | 4) {
                     return Err(format!("field_disp size must be 1 or 4, not {size}"));
@@ -274,7 +349,143 @@ impl Signature {
                 }
                 Ok(())
             }
+            Self::FieldInsn {
+                pattern,
+                string,
+                type_name,
+                slot,
+                insn_index,
+                base_reg,
+                ..
+            } => {
+                match (pattern, string, type_name, slot) {
+                    (Some(p), None, None, None) => validate_pattern(p)?,
+                    (None, Some(s), None, None) => validate_string(s)?,
+                    (None, None, Some(t), Some(sl)) => validate_vtable(t, *sl)?,
+                    (None, None, Some(_), None) | (None, None, None, Some(_)) => {
+                        return Err(
+                            "field_insn vtable anchor requires both 'type_name' and 'slot'"
+                                .to_owned(),
+                        )
+                    }
+                    _ => {
+                        return Err(
+                            "field_insn needs exactly one anchor mode: 'pattern', 'string', or ('type_name' + 'slot')"
+                                .to_owned(),
+                        )
+                    }
+                }
+                if *insn_index > MAX_FIELD_INSN_INDEX {
+                    return Err(format!(
+                        "field_insn insn_index {insn_index} exceeds {MAX_FIELD_INSN_INDEX}"
+                    ));
+                }
+                if let Some(reg) = base_reg {
+                    if *reg > 15 {
+                        return Err(format!("field_insn base_reg {reg} must be 0..=15"));
+                    }
+                }
+                Ok(())
+            }
         }
+    }
+}
+
+fn validate_pattern(pattern: &BytePattern) -> Result<(), String> {
+    if pattern.len() < 5 {
+        return Err(format!(
+            "pattern '{pattern}' is shorter than 5 bytes and will not stay unique"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_string(string: &str) -> Result<(), String> {
+    if string.len() < 4 {
+        return Err(format!("string \"{string}\" is shorter than 4 bytes"));
+    }
+    if string.contains('\0') {
+        return Err("string must not contain NUL".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_vtable(type_name: &str, slot: u32) -> Result<(), String> {
+    if !type_name.starts_with(".?A") || !type_name.ends_with("@@") {
+        return Err(format!(
+            "type_name '{type_name}' is not a decorated MSVC RTTI name (.?AV...@@)"
+        ));
+    }
+    if slot > MAX_VTABLE_SLOT {
+        return Err(format!("vtable slot {slot} exceeds {MAX_VTABLE_SLOT}"));
+    }
+    Ok(())
+}
+
+/// Reads up to 15 bytes from an executable section starting at `rva`.
+fn read_code_window<'a>(image: &'a PeImage<'_>, rva: u32) -> Option<&'a [u8]> {
+    let section = image.section_for(u64::from(rva))?;
+    if !section.is_executable() {
+        return None;
+    }
+    let bytes = image.section_bytes(section)?;
+    let rel = (rva - section.virtual_address) as usize;
+    let tail = bytes.get(rel..)?;
+    Some(&tail[..tail.len().min(x64::MAX_INSN_LEN)])
+}
+
+/// Decodes `insn_index` instructions forward from `anchor + offset` and extracts the
+/// non-RIP base-register displacement of the resulting instruction.
+fn read_field_insn(
+    image: &PeImage<'_>,
+    what: &str,
+    anchor: Rva,
+    offset: i32,
+    insn_index: u16,
+    base_reg: Option<u8>,
+) -> Result<Rva, SigError> {
+    let oob = |rva: i64, expected| SigError::OutOfBounds {
+        what: what.to_owned(),
+        rva: rva as u64,
+        expected,
+    };
+    if insn_index > MAX_FIELD_INSN_INDEX {
+        return Err(oob(i64::from(insn_index), "a bounded insn_index (0..=128)"));
+    }
+    let start = i64::from(anchor.0) + i64::from(offset);
+    let mut cur = u32::try_from(start).map_err(|_| oob(start, "the image"))?;
+
+    for _ in 0..insn_index {
+        let window = read_code_window(image, cur)
+            .ok_or_else(|| oob(i64::from(cur), "an executable section"))?;
+        let insn = x64::decode_insn(window)
+            .ok_or_else(|| oob(i64::from(cur), "a valid x64 instruction"))?;
+        cur = cur
+            .checked_add(u32::from(insn.len))
+            .ok_or_else(|| oob(i64::from(cur), "an executable section"))?;
+    }
+
+    let window =
+        read_code_window(image, cur).ok_or_else(|| oob(i64::from(cur), "an executable section"))?;
+    let target =
+        x64::decode_insn(window).ok_or_else(|| oob(i64::from(cur), "a valid x64 instruction"))?;
+    let mem = target
+        .memory
+        .ok_or_else(|| oob(i64::from(cur), "an instruction with a memory operand"))?;
+    if mem.rip_relative {
+        return Err(oob(i64::from(cur), "a non-RIP-relative memory operand"));
+    }
+    let actual_base = mem
+        .base_reg
+        .ok_or_else(|| oob(i64::from(cur), "a base-register memory operand"))?;
+    if let Some(expected) = base_reg {
+        if actual_base != expected {
+            return Err(oob(i64::from(cur), "the expected base register"));
+        }
+    }
+    match u32::try_from(mem.disp) {
+        Ok(v) if v <= MAX_FIELD_OFFSET => Ok(Rva(v)),
+        _ => Err(oob(i64::from(mem.disp), "a field offset (0..=0x100000)")),
     }
 }
 

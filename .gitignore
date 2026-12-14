@@ -31,3 +31,9 @@ desktop.ini
 
 # Python bytecode from scripts/
 __pycache__/
+
+# Ghidra project databases and Java archives/bytecode
+*.gpr
+*.rep/
+*.jar
+*.class

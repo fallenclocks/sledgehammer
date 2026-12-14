@@ -34,6 +34,15 @@
 //!   source separately countable.
 //! * [`next_session`] recommends the smallest useful next session, or none, and
 //!   launches nothing.
+//! * [`toolchain`] manages opt-in developer-only external analysis tools (pinned
+//!   Ghidra and Temurin JDK 25), verified strictly offline/via HTTPS SHA-256 before
+//!   extraction.
+//! * [`ghidra`] runs bounded Ghidra headless P-Code extraction (`-noanalysis` by
+//!   default, zero C output) and caches validated results per project build.
+//! * [`structure_v2`] defines the typed `sledgehammer.structure/2` hypothesis schema
+//!   and indexed batch provider.
+//! * [`struct_diff`] compares two builds cleanly without mutating either single-build
+//!   project, classifying correspondences across the five strict epistemic buckets.
 //!
 //! Everything reads images through `sledgehammer-scan`; nothing here runs game code.
 //! Keep private projects, reports, proposals and drill tables on the developer's
@@ -63,26 +72,34 @@ pub mod experiment;
 pub mod explorer;
 pub mod export;
 pub mod flow;
+pub mod ghidra;
 pub mod inventory;
 pub mod live;
 mod locator_review;
+pub mod locator_synth;
 pub mod module_index;
 pub mod naming;
 pub mod next_session;
+pub mod object_graph;
 pub mod observations;
 pub mod patch;
 pub mod project;
 pub mod readers;
 pub mod recordings;
+pub mod reflection;
 pub mod regen;
 pub mod repair;
+pub mod struct_diff;
 pub mod structure;
+pub mod structure_v2;
+pub mod toolchain;
 pub mod trace;
 pub mod worker;
 
 pub use patch::{
-    drill, drill_table, patch, Accept, ApplyPolicy, DrillReport, DrillScore, PatchEntry,
-    PatchOptions, PatchReport, PatchStatus, PATCH_REPORT_SCHEMA,
+    drill, drill_table, patch, patch_with_structure_diff, triage_packets, Accept, ApplyPolicy,
+    DrillReport, DrillScore, PatchEntry, PatchOptions, PatchReport, PatchStatus, TriageCandidate,
+    TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
 };
 pub use regen::{regenerate, DiffEntry, DiffReport, DiffStatus, NewBuild};
-pub use repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions};
+pub use repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};

@@ -320,6 +320,7 @@ fn signature_kind(sig: &Signature) -> &'static str {
         Signature::StringRef { .. } => "string_ref",
         Signature::VtableSlot { .. } => "vtable_slot",
         Signature::FieldDisp { .. } => "field_disp",
+        Signature::FieldInsn { .. } => "field_insn",
     }
 }
 
