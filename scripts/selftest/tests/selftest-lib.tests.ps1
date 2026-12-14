@@ -127,6 +127,15 @@ try {
     $r = Import-GameProfile $gamesDir 'cyberpunk'; $r.EnginePack = 'odd.json'
     $threw = $false; try { Use-PackHazards $r @($tmp) | Out-Null } catch { $threw = $true }
     Assert-That $threw 'an unknown effect stops the run'
+    # A framework's layout: <repo>/engine-packs/x.json and <repo>/scripts/selftest/games/x.psd1.
+    $fw = Join-Path $tmp 'framework'
+    $fwGames = Join-Path $fw 'scripts/selftest/games'
+    New-Item -ItemType Directory -Force -Path $fwGames, (Join-Path $fw 'engine-packs') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $tmp 'strict.json') -Destination (Join-Path $fw 'engine-packs/fw.json')
+    Copy-Item -LiteralPath (Join-Path $gamesDir 'cyberpunk.psd1') -Destination (Join-Path $fwGames 'fwgame.psd1')
+    $f = Import-GameProfileFile (Join-Path $fwGames 'fwgame.psd1'); $f.EnginePack = 'fw.json'
+    Use-PackHazards $f @() | Out-Null
+    Assert-That ($f.PackFile -like '*engine-packs*fw.json') "a framework profile finds its pack in an engine-packs folder above it"
     $r = Import-GameProfile $gamesDir 'cyberpunk'; $r.EnginePack = 'missing.json'
     $threw = $false; try { Use-PackHazards $r @($tmp) | Out-Null } catch { $threw = $true }
     Assert-That $threw 'a missing pack stops the run'

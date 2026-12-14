@@ -594,7 +594,13 @@ def run_native_baseline(root: Path, oracle: dict[str, object], tool: Path) -> di
     return baseline
 
 
-def prepare(root: Path, tool: Path | None = None) -> dict[str, object]:
+def prepare(root: Path, tool: Path | None = None, native: bool | None = None) -> dict[str, object]:
+    """Build both fixture versions and the oracle under `root`.
+
+    The native baseline (`sledgehammer-discover index` over each build) runs when
+    `native` is true, or, when it is None, when a tool is given or
+    SLEDGEHAMMER_BENCH_TOOL is set. It needs a PE fixture, so only Windows can run it.
+    """
     root.mkdir(parents=True)
     blind = root / "blind"
     blind.mkdir()
@@ -664,12 +670,20 @@ def prepare(root: Path, tool: Path | None = None) -> dict[str, object]:
     save_json(blind / "manifest.json", {"schema": 1, "builds": builds_blind})
 
     resolved_tool = tool
-    if resolved_tool is None:
+    if resolved_tool is None and native is not False:
         env_tool = os.environ.get("SLEDGEHAMMER_BENCH_TOOL")
         if env_tool:
             resolved_tool = Path(env_tool).resolve()
+    if native is False:
+        resolved_tool = None
+    elif native and resolved_tool is None:
+        raise ValueError("native baseline asked for, but no sledgehammer-discover tool was given")
 
     if resolved_tool is not None:
+        if os.name != "nt":
+            raise ValueError(
+                "the native baseline indexes the fixture as a PE image, so it runs on Windows only"
+            )
         baseline = run_native_baseline(root, oracle, resolved_tool)
         save_json(root / "private" / "native_baseline.json", baseline)
 

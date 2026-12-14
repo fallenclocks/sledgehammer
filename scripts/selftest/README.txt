@@ -207,8 +207,9 @@ its self-test wrapper has moved to fable-ext.
 Engine packs
 ------------
 A profile can name its engine pack (EnginePack = 'redengine4.json') and its title in
-that pack (PackTitle). The pack is looked up next to the profile, then in the packs
-folder of this bundle. Its hazards bind before anything is installed: warn prints the
+that pack (PackTitle). The pack is looked up next to the profile, then in an
+engine-packs folder in the profile's folder or any folder above it (where a framework
+keeps its packs), then in the packs folder of this bundle. Its hazards bind before anything is installed: warn prints the
 reason, require_firewall_block needs the firewall rule as for FH6,
 refuse_discovery_probes refuses the record scenario (and the core refuses to start a
 recorder, live link or harvest), and refuse_all refuses the run. A title the pack does
