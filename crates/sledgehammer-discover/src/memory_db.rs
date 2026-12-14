@@ -13,7 +13,7 @@
 //! decodes the first bytes and compares. Two agreeing steps, or one push and one
 //! allocation, prove the bytes are the function's own code. Functions without codes
 //! get a weaker test ([`body_decodes`]): the whole body decodes to ordinary
-//! instructions and ends in a return or a jump.
+//! instructions and ends in a return, a jump or a call that does not return.
 //!
 //! *Virtualised functions.* An entry that jumps straight out of its own section into
 //! another executable section (a protector's) has no native body to fingerprint or to
@@ -290,7 +290,8 @@ pub fn prologue_agrees(code: &[u8], unwind: &[u8]) -> PrologueCheck {
 }
 
 /// The weak test: every instruction of `code` decodes and is ordinary (no
-/// privileged or I/O instruction), and the last one returns or jumps.
+/// privileged or I/O instruction), and the last one returns, jumps, or ends a path
+/// that does not return.
 #[must_use]
 pub fn body_decodes(code: &[u8]) -> bool {
     let code = &code[..code.len().min(MAX_BODY)];
@@ -312,11 +313,17 @@ pub fn body_decodes(code: &[u8]) -> bool {
         }
         last = Some(insn);
     }
+    // A body may end in a return or a jump, or after a call that does not return:
+    // the call itself, a trap (`ud2`, which LLVM puts after such calls) or `int3`.
     last.is_some_and(|i| {
         matches!(
             i.flow_control(),
-            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-        ) || i.code() == Code::Int3
+            FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Call
+                | FlowControl::Exception
+        ) || matches!(i.code(), Code::Int3 | Code::Int_imm8)
     })
 }
 
@@ -622,6 +629,8 @@ mod tests {
         assert!(body_decodes(&code));
         assert!(!body_decodes(&[0x48, 0x83, 0xEC, 0x20])); // runs off the end
         assert!(!body_decodes(&[0xFA, 0xC3])); // cli: privileged
+                                               // A call that does not return, then LLVM's trap.
+        assert!(body_decodes(&[0xE8, 0, 0, 0, 0, 0x0F, 0x0B]));
     }
 
     /// A module: `.text` with a real function, a scrambled one and one that jumps

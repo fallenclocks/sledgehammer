@@ -98,16 +98,18 @@ fn a_memory_database_matches_its_file_database_on_an_unprotected_host() {
     let bytes = std::fs::read(&exe).unwrap();
     let image = sledgehammer_scan::PeImage::from_file_bytes(&bytes).unwrap();
     let file = build_address_db(&image, &memory.build).unwrap();
-    // Nothing of this host is scrambled: almost every function is kept, most of them
-    // proven by their unwind codes.
+    // Nothing of this host is scrambled: almost every function is kept, and a good
+    // share is proven by its unwind codes (many compiled functions only reserve
+    // stack, one step, which proves nothing alone).
     let c = &report.counts;
     let kept = c.proven + c.weak;
     assert!(
-        kept * 100 >= file.functions.len() * 95,
-        "{c:?} of {}",
-        file.functions.len()
+        kept * 100 >= file.functions.len() * 98,
+        "{c:?} of {}; not kept, for example:\n{}",
+        file.functions.len(),
+        not_kept_examples(&image, 12)
     );
-    assert!(c.proven * 2 >= kept, "{c:?}");
+    assert!(c.proven * 5 >= kept, "{c:?}");
     // Kept records equal the file's, ID for ID.
     let by_id: std::collections::HashMap<u64, _> =
         file.functions.iter().map(|f| (f.id, f)).collect();
@@ -128,4 +130,47 @@ fn a_memory_database_matches_its_file_database_on_an_unprotected_host() {
         memory.functions.len()
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Functions of `image` the memory harvest would not keep, described for a failure
+/// message: RVA, size, what the unwind codes said, the first bytes and the last
+/// instruction.
+fn not_kept_examples(image: &sledgehammer_scan::PeImage<'_>, max: usize) -> String {
+    use iced_x86::{Decoder, DecoderOptions};
+    use sledgehammer_discover::memory_db::{classify, prologue_agrees, Plaintext};
+    use sledgehammer_scan::Rva;
+    let mut out = String::new();
+    let mut shown = 0;
+    for i in 0..image.runtime_function_count() {
+        let Some(rf) = image.runtime_function(i) else {
+            continue;
+        };
+        let class = classify(image, &[], rf.begin, rf.end, rf.unwind);
+        if matches!(class, Plaintext::Proven | Plaintext::Weak) {
+            continue;
+        }
+        let len = (rf.end - rf.begin) as usize;
+        let code = image.read(Rva(rf.begin), len).unwrap_or_default();
+        let count = image
+            .read(Rva(rf.unwind), 4)
+            .map_or(0, |h| usize::from(h[2]));
+        let check = image
+            .read(Rva(rf.unwind), 4 + 2 * count)
+            .map(|u| format!("{:?} {:02x?}", prologue_agrees(code, u), u));
+        let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+        let mut last = String::new();
+        for insn in &mut decoder {
+            last = format!("{insn} @{:#x}", insn.ip());
+        }
+        out.push_str(&format!(
+            "  {:#x} +{len} {class:?} codes {check:?} head {:02x?} last {last}\n",
+            rf.begin,
+            &code[..code.len().min(24)]
+        ));
+        shown += 1;
+        if shown == max {
+            break;
+        }
+    }
+    out
 }
