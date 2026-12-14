@@ -58,7 +58,9 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           # debug_symbols=yes adds /DEBUG:FULL, which turns /OPT:REF and /OPT:ICF off
           # unless they are asked for again; shipped games have both.
-          $flags = "/MAP:$out\godot.map /OPT:REF /OPT:ICF"
+          # A bare /MAP writes each linked EXE's map next to it. A fixed path would
+          # be overwritten by the console wrapper, which is linked last.
+          $flags = "/MAP /OPT:REF /OPT:ICF"
           scons platform=windows target=template_release lto=full debug_symbols=yes `
             "linkflags=$flags" -j4
           if ($LASTEXITCODE -ne 0) { throw "Godot build failed" }
@@ -68,7 +70,9 @@ jobs:
           Copy-Item $exe.FullName (Join-Path $out "godot.exe")
           $pdb = [IO.Path]::ChangeExtension($exe.FullName, ".pdb")
           if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $out "godot.pdb") }
-          if (-not (Test-Path (Join-Path $out "godot.map"))) { throw "the linker wrote no map file" }
+          $map = [IO.Path]::ChangeExtension($exe.FullName, ".map")
+          if (-not (Test-Path $map)) { throw "the linker wrote no map file for $($exe.Name)" }
+          Copy-Item $map (Join-Path $out "godot.map")
           Get-ChildItem $out | Format-Table Name, Length
       - uses: actions/upload-artifact@v7
         with:
