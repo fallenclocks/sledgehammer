@@ -15,13 +15,16 @@ Outcomes per old function, counted per match reason:
 - correct: the new address holds the same function (one of the names at the old
   address is among the names at the new one).
 - wrong: the new address holds a different function. A silent wrong match.
+- signature_changed: the new address holds a function of the same qualified name
+  whose parameters or return type changed, and the old signature is gone from the
+  new build. The same function, edited; not counted as wrong.
 - missed: left unmatched although the function exists in the new build.
 - rightly_unmatched: left unmatched, and the function is gone from the new build.
 - unscored: the old address is not a function start in the old map (a funclet,
   padding, a thunk the linker does not name).
 
 Usage:
-  score_map.py REPORT.json OLD.map NEW.map [--json] [--fail-on REASON ...]
+  score_map.py REPORT.json OLD.map NEW.map [--json] [--fail-on REASON ...] [--examples N]
   score_map.py --describe MAP...   (counts of publics with and without the function flag)
 
 Exits 1 when any match with a reason named by --fail-on (default: every `exact_*`
@@ -46,7 +49,7 @@ SYMBOL = re.compile(
 )
 STATIC_HEADER = re.compile(r"^\s*Static symbols\s*$")
 
-OUTCOMES = ("correct", "wrong", "missed", "rightly_unmatched", "unscored")
+OUTCOMES = ("correct", "wrong", "signature_changed", "missed", "rightly_unmatched", "unscored")
 
 Identity = tuple[str, str]
 
@@ -86,6 +89,24 @@ def load_map_file(path: Path) -> dict[int, set[Identity]]:
     return load_map(path.read_text(encoding="utf-8", errors="replace"))
 
 
+def qualified(name: str) -> str | None:
+    """`?get@Foo@@QEBAHXZ` -> `?get@Foo@@`: a decorated C++ name without its signature.
+    `None` for a name that carries no signature (C names, specials like `??_G`)."""
+    if not name.startswith("?") or name.startswith("??"):
+        return None
+    cut = name.find("@@")
+    return name[: cut + 2] if cut > 0 else None
+
+
+def same_function_edited(old: set[Identity], new: set[Identity], everything_new: set[Identity]) -> bool:
+    """The same qualified function with another signature, when the old one is gone."""
+    if old & everything_new:
+        return False
+    old_q = {(qualified(n), obj) for n, obj in old} - {(None, o) for _, o in old}
+    new_q = {(qualified(n), obj) for n, obj in new}
+    return bool(old_q & new_q)
+
+
 def score(
     report: dict, old_map: dict[int, set[Identity]], new_map: dict[int, set[Identity]]
 ) -> dict[str, collections.Counter]:
@@ -102,6 +123,8 @@ def score(
             outcome = "missed" if old & everything_new else "rightly_unmatched"
         elif old & new_map.get(int(new_rva), set()):
             outcome = "correct"
+        elif same_function_edited(old, new_map.get(int(new_rva), set()), everything_new):
+            outcome = "signature_changed"
         else:
             outcome = "wrong"
         rows[reason][outcome] += 1
@@ -113,17 +136,34 @@ def wrong_examples(
     old_map: dict[int, set[Identity]],
     new_map: dict[int, set[Identity]],
     limit: int = 20,
+    per_reason: int = 0,
 ) -> list[dict]:
-    """The first wrong matches, with the names on both sides, for the log."""
-    out = []
+    """Wrong matches, with the names on both sides, for the log: the first `limit`, or
+    with `per_reason`, up to that many of each reason spread over the whole report."""
+    everything_new: set[Identity] = set().union(*new_map.values()) if new_map else set()
+    wrong = []
     for entry in report["matches"]:
         old = old_map.get(int(entry["old_rva"]))
         new_rva = entry.get("new_rva")
         if not old or new_rva is None:
             continue
         new = new_map.get(int(new_rva), set())
-        if old & new:
+        if old & new or same_function_edited(old, new, everything_new):
             continue
+        wrong.append((entry, old, new_rva, new))
+    if per_reason:
+        by_reason: dict[str, list] = collections.defaultdict(list)
+        for w in wrong:
+            by_reason[str(w[0].get("grade", w[0]["reason"]))].append(w)
+        picked = []
+        for reason in sorted(by_reason):
+            items = by_reason[reason]
+            step = max(1, len(items) // per_reason)
+            picked.extend(items[::step][:per_reason])
+        wrong = picked
+        limit = len(picked)
+    out = []
+    for entry, old, new_rva, new in wrong:
         out.append(
             {
                 "reason": str(entry.get("grade", entry["reason"])),
@@ -204,6 +244,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="reasons whose wrong matches fail the run (default: every exact_* reason)",
     )
+    parser.add_argument(
+        "--examples",
+        type=int,
+        default=0,
+        help="list up to this many wrong matches of each reason, spread over the report",
+    )
     args = parser.parse_args(argv)
     report = json.loads(args.report.read_text(encoding="utf-8"))
     old_map = load_map_file(args.old_map)
@@ -216,7 +262,9 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "schema": "sledgehammer.match-score/1",
                     "by_reason": {r: dict(c) for r, c in sorted(rows.items())},
-                    "wrong_examples": wrong_examples(report, old_map, new_map),
+                    "wrong_examples": wrong_examples(
+                        report, old_map, new_map, per_reason=args.examples
+                    ),
                     "failing_wrong": bad,
                 },
                 indent=2,
@@ -225,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print(render(rows))
-        for ex in wrong_examples(report, old_map, new_map):
+        for ex in wrong_examples(report, old_map, new_map, per_reason=args.examples):
             print(f"wrong ({ex['reason']}): {ex['old_rva']} {ex['old']} -> {ex['new_rva']} {ex['new']}")
     return 1 if bad else 0
 

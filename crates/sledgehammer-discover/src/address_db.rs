@@ -25,7 +25,7 @@ use crate::catalog::{self, Catalog, EntryName};
 use crate::cfg::{FunctionIndex, MAX_FUNCTION_BYTES};
 use crate::leaf::{self, LeafScan};
 use crate::locator_synth;
-use crate::object_graph::ClassHierarchy;
+use crate::object_graph::{ClassHierarchy, ClassInfo};
 
 /// Schema identifier for serialized universal address databases.
 pub const ADDRESS_DB_SCHEMA: &str = "sledgehammer.address-db/1";
@@ -65,8 +65,10 @@ pub struct FunctionFingerprint {
     /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of referenced strings (capped at 16).
     #[serde(default)]
     pub string_hashes: Vec<u64>,
-    /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of `"{decorated_class}#{slot}"` for
-    /// primary vtable owners.
+    /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of
+    /// `"{owner}#{introducer}#{index}/{length}"` for primary vtable owners: the slot's
+    /// position inside the section of the vtable its introducing class adds, so a
+    /// virtual added elsewhere in the hierarchy does not shift it.
     #[serde(default)]
     pub rtti_slot_hashes: Vec<u64>,
     /// Sorted, deduplicated 64-bit truncated SHA-256 hashes of registry entry names.
@@ -333,6 +335,7 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
     }
 
     let mut result: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut sections_by_owner: HashMap<&str, Option<Vec<(&str, u32, u32)>>> = HashMap::new();
     for (method_rva, owners) in by_method {
         if icf_rvas.contains(&method_rva) || owners.is_empty() {
             continue;
@@ -382,7 +385,13 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
         if matching_slots.next().is_some() {
             continue;
         }
-        let preimage = format!("{}#{only_slot}", info.decorated);
+        let sections = sections_by_owner
+            .entry(owner)
+            .or_insert_with(|| vtable_sections(&hierarchy, owner));
+        let Some(key) = sections.as_deref().and_then(|s| slot_key(s, only_slot)) else {
+            continue;
+        };
+        let preimage = format!("{}#{key}", info.decorated);
         result
             .entry(method_rva)
             .or_default()
@@ -394,6 +403,99 @@ fn collect_rtti_slot_hashes(catalog: &Catalog, icf_rvas: &BTreeSet<u32>) -> Hash
         hashes.dedup();
     }
     result
+}
+
+/// Primary vtable length of a class: one past its highest known slot.
+fn primary_slot_count(info: &ClassInfo) -> Option<u32> {
+    info.method_rvas
+        .keys()
+        .next_back()
+        .map(|&s| s.saturating_add(1))
+}
+
+/// The sections of `owner`'s primary vtable, root first: for each class in its chain
+/// of primary bases that has a vtable in the image, that class's decorated name and
+/// the slot range `[start, end)` it adds.
+///
+/// A primary vtable is its primary base's vtable followed by the slots the class
+/// introduces. A virtual added to a base shifts every later slot of every class
+/// below it, so a bare slot index pairs the wrong methods across such a change.
+/// Keyed by section, a slot keeps its key unless its own section grew or shrank.
+///
+/// `None` when the chain cannot be trusted: a base longer than a class below it, or
+/// a base whose methods sit in other slots of the class below (it is then not the
+/// primary base, and its length says nothing about where the slots start).
+fn vtable_sections<'h>(
+    hierarchy: &'h ClassHierarchy,
+    owner: &str,
+) -> Option<Vec<(&'h str, u32, u32)>> {
+    // Owner first, then its primary bases, nearest first.
+    let mut chain: Vec<(&ClassInfo, u32)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cur = Some(owner);
+    while let Some(name) = cur {
+        if !seen.insert(name) || chain.len() > 64 {
+            return None;
+        }
+        let Some(info) = hierarchy.classes.get(name) else {
+            break;
+        };
+        // A base whose vtable is not in the image (stripped, or never emitted) is
+        // folded into the section of the nearest class below it that has one.
+        if let Some(n) = primary_slot_count(info) {
+            if let Some(&(below, below_n)) = chain.last() {
+                if n > below_n || !is_vtable_prefix(info, below) {
+                    return None;
+                }
+            }
+            chain.push((info, n));
+        }
+        cur = info.bases.first().map(String::as_str);
+    }
+    let mut sections = Vec::with_capacity(chain.len());
+    let mut start = 0u32;
+    for &(info, end) in chain.iter().rev() {
+        if end > start {
+            sections.push((info.decorated.as_str(), start, end));
+            start = end;
+        }
+    }
+    (!sections.is_empty()).then_some(sections)
+}
+
+/// `true` when `base`'s primary vtable reads as the first slots of `derived`'s: at
+/// least one method in the same slot, and no method that sits in one slot of each
+/// (a shared trivial body can fill several) sits in different slots.
+fn is_vtable_prefix(base: &ClassInfo, derived: &ClassInfo) -> bool {
+    fn single_slots(info: &ClassInfo) -> HashMap<u32, Option<u32>> {
+        let mut by_rva: HashMap<u32, Option<u32>> = HashMap::new();
+        for (&slot, &rva) in &info.method_rvas {
+            by_rva
+                .entry(rva)
+                .and_modify(|s| *s = None)
+                .or_insert(Some(slot));
+        }
+        by_rva
+    }
+    let in_base = single_slots(base);
+    let in_derived = single_slots(derived);
+    let mut agree = 0usize;
+    for (&slot, &rva) in &base.method_rvas {
+        if derived.method_rvas.get(&slot) == Some(&rva) {
+            agree += 1;
+        } else if let (Some(Some(_)), Some(Some(_))) = (in_base.get(&rva), in_derived.get(&rva)) {
+            return false;
+        }
+    }
+    agree > 0
+}
+
+/// `"{introducer}#{index}/{length}"` for `slot` in `sections` (see [`vtable_sections`]).
+fn slot_key(sections: &[(&str, u32, u32)], slot: u32) -> Option<String> {
+    sections
+        .iter()
+        .find(|&&(_, start, end)| slot >= start && slot < end)
+        .map(|&(decorated, start, end)| format!("{decorated}#{}/{}", slot - start, end - start))
 }
 
 fn collect_string_hashes(catalog: &Catalog, leaves: &LeafScan) -> HashMap<u32, Vec<u64>> {

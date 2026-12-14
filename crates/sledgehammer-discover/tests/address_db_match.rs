@@ -672,12 +672,14 @@ fn match_builds_handles_chained_cold_chunks_and_icf_flags() {
         );
         let fn_icf_len = 17u32;
 
-        // Alpha-only slot 1 method.
+        // Alpha-only slot 1 method. It subtracts where the ICF method adds: a body that
+        // differs from another only in its constants is a near-twin, and near-twins never
+        // pair by fingerprint.
         let fn_alpha = text.put(0x300 + shift, &[0x48, 0x83, 0xEC, 0x28]);
         text.put(0x304 + shift, &mov_eax_imm(0x9999_AAAA));
         text.put(
             0x309 + shift,
-            &[0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3],
+            &[0x83, 0xE8, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3],
         );
         let fn_alpha_len = 17u32;
 
