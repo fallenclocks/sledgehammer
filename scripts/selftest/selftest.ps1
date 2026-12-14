@@ -95,6 +95,11 @@
   Record scenario: also emit a metadata-only sledgehammer.structure/2 batch during
   in-process harvest passes (<nonce>.structure.json).
 
+.PARAMETER RecordAddressDb
+  Record scenario: also build the address database from memory during in-process
+  harvest passes (<nonce>.address-db.json, no code bytes, and its report
+  <nonce>.address-db.report.json), for games whose code is scrambled on disk.
+
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
   (default 5000).
@@ -125,6 +130,7 @@ param(
     [int]$HarvestEvery = 0,
     [switch]$RecordAudio,
     [switch]$RecordStructure,
+    [switch]$RecordAddressDb,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$NoOpen
@@ -137,6 +143,7 @@ $script:OrigNewPlan = (Get-Command -Name 'New-Plan' -CommandType Function).Scrip
 $script:OrigUninstallScratch = (Get-Command -Name 'Uninstall-Scratch' -CommandType Function).ScriptBlock
 $script:RecordAudioEnabled = [bool]$RecordAudio
 $script:RecordStructureEnabled = [bool]$RecordStructure
+$script:RecordAddressDbEnabled = [bool]$RecordAddressDb
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
@@ -151,6 +158,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         if ($script:RecordAudioEnabled) {
             $plan.record_audio = $true
         }
+        if ($script:RecordAddressDbEnabled) {
+            $plan.record_address_db = $true
+        }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')
     return $plan
@@ -161,8 +171,10 @@ function Uninstall-Scratch($paths) {
         New-Item -ItemType Directory -Force -Path $script:ActiveRecordLaunchDir | Out-Null
         $harvestDir = Join-Path $paths.Root '_runtime\harvest'
         if (Test-Path -LiteralPath $harvestDir) {
-            foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue)) {
-                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json')) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+                }
             }
         }
         $traceDir = Join-Path $paths.Root '_runtime\traces'
@@ -206,6 +218,12 @@ if ($RecordAudio -and -not ($Scenario -contains 'record')) {
 }
 if ($RecordStructure -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-RecordStructure goes with -Scenario record.'
+}
+if ($RecordAddressDb -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordAddressDb goes with -Scenario record.'
+}
+if ($RecordAddressDb -and $HarvestSeconds -eq 0) {
+    Write-Warn2 '-RecordAddressDb has no effect when -HarvestSeconds is 0.'
 }
 if ($RecordStructure -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordStructure has no effect when -HarvestSeconds is 0.'

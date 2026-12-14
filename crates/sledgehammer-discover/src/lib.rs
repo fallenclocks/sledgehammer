@@ -103,6 +103,7 @@ pub mod live_registry;
 mod locator_review;
 pub mod locator_synth;
 pub mod match_builds;
+pub mod memory_db;
 pub mod module_index;
 pub mod naming;
 pub mod narration_report;

@@ -17,9 +17,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sledgehammer_discover::address_db::AddressDb;
 use sledgehammer_discover::live::{
     harvest_image, harvest_structure_with_catalog, Harvest, MergeCounts,
 };
+use sledgehammer_discover::memory_db::{harvest_memory_db, merge_passes, PlaintextCounts};
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -52,6 +54,33 @@ pub struct HarvestSummary {
     pub added: MergeCounts,
     /// Milliseconds the copy and harvest took.
     pub millis: u64,
+    /// With an address database requested: what this pass found, by plaintext class
+    /// (`sledgehammer_discover::memory_db`), and the functions in the merged database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_db: Option<AddressDbSummary>,
+}
+
+/// The address-database part of one pass, in counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AddressDbSummary {
+    /// Functions of this pass by class.
+    pub pass: PlaintextCounts,
+    /// Functions in the database after merging every pass.
+    pub functions: usize,
+}
+
+/// What a harvest writes besides the harvest file.
+#[derive(Debug, Clone, Default)]
+pub struct HarvestOptions {
+    /// Metadata-only `sledgehammer.structure/2` JSON, written each pass.
+    pub structure_out: Option<PathBuf>,
+    /// Most functions in the structure harvest.
+    pub max_structure_functions: usize,
+    /// The address database built from memory (`sledgehammer.address-db/1`, no code
+    /// bytes, only functions whose bytes are shown to be real code), merged across
+    /// passes. Its report (`sledgehammer.memory-db-report/1`, `image_source: memory`)
+    /// goes next to it as `<stem>.report.json`.
+    pub address_db_out: Option<PathBuf>,
 }
 
 type Results = Arc<Mutex<Vec<Result<HarvestSummary, String>>>>;
@@ -98,6 +127,32 @@ impl Harvester {
         first: Duration,
         every: Option<Duration>,
     ) -> std::io::Result<Self> {
+        Self::start_with_options(
+            out,
+            HarvestOptions {
+                structure_out,
+                max_structure_functions,
+                address_db_out: None,
+            },
+            exe,
+            first,
+            every,
+        )
+    }
+
+    /// [`Harvester::start`] with the extra outputs of `options`. The module copy never
+    /// leaves memory; only the outputs named are written.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be started.
+    pub fn start_with_options(
+        out: PathBuf,
+        options: HarvestOptions,
+        exe: PathBuf,
+        first: Duration,
+        every: Option<Duration>,
+    ) -> std::io::Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         let results: Results = Arc::default();
         let (flag, sink) = (Arc::clone(&cancel), Arc::clone(&results));
@@ -119,6 +174,7 @@ impl Harvester {
                     Err(e) => return push(Err(format!("{}: {e}", exe.display()))),
                 };
                 let mut merged: Option<Harvest> = None;
+                let mut merged_db: Option<AddressDb> = None;
                 let mut next = first;
                 let mut pass = 0u32;
                 loop {
@@ -135,12 +191,12 @@ impl Harvester {
                     );
                     push(run(
                         &out,
-                        structure_out.as_deref(),
-                        max_structure_functions,
+                        &options,
                         &sha,
                         &taken,
                         pass,
                         &mut merged,
+                        &mut merged_db,
                     ));
                     match every {
                         Some(e) if !e.is_zero() => next = begun.elapsed() + e,
@@ -221,20 +277,32 @@ fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> Result<
 
 fn run(
     out: &std::path::Path,
-    structure_out: Option<&std::path::Path>,
-    max_structure_functions: usize,
+    options: &HarvestOptions,
     sha: &str,
     taken: &str,
     pass: u32,
     merged: &mut Option<Harvest>,
+    merged_db: &mut Option<AddressDb>,
 ) -> Result<HarvestSummary, String> {
     let started = Instant::now();
-    let (base, copy, unreadable) = copy_main_module()?;
+    let structure_out = options.structure_out.as_deref();
+    let (base, copy, holes) = copy_main_module_with_holes()?;
+    let unreadable: u64 = holes.iter().map(|(lo, hi)| u64::from(hi - lo)).sum();
     let image = PeImage::from_mapped(&copy, base).map_err(|e| e.to_string())?;
     let h = harvest_image(&image, sha, taken);
     let structure_batch = structure_out.map(|_| {
-        harvest_structure_with_catalog(&image, sha, &h.catalog, &[], max_structure_functions)
+        harvest_structure_with_catalog(
+            &image,
+            sha,
+            &h.catalog,
+            &[],
+            options.max_structure_functions,
+        )
     });
+    let db_pass = match &options.address_db_out {
+        Some(_) => Some(harvest_memory_db(&image, sha, &holes)?),
+        None => None,
+    };
     let image_bytes = copy.len() as u64;
     drop(image);
     drop(copy);
@@ -263,6 +331,22 @@ fn run(
         batch.validate_structural()?;
         write_json_atomic(path, &batch)?;
     }
+    let address_db = match (&options.address_db_out, db_pass) {
+        (Some(path), Some((mut db, report))) => {
+            if let Some(earlier) = merged_db.as_ref() {
+                merge_passes(earlier, &mut db)?;
+            }
+            write_json_atomic(path, &db)?;
+            write_json_atomic(&path.with_extension("report.json"), &report)?;
+            let functions = db.functions.len();
+            *merged_db = Some(db);
+            Some(AddressDbSummary {
+                pass: report.counts,
+                functions,
+            })
+        }
+        _ => None,
+    };
     let counts = m.catalog.counts();
     Ok(HarvestSummary {
         pass,
@@ -274,6 +358,7 @@ fn run(
         call_edges: m.graph.calls.len(),
         added,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        address_db,
     })
 }
 
