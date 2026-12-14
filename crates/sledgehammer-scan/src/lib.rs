@@ -42,6 +42,7 @@ pub mod pattern;
 pub mod pe;
 pub mod resolver;
 pub mod rtti;
+pub mod runtime_table;
 pub mod rva;
 pub mod sig;
 pub mod x64;
@@ -51,14 +52,18 @@ pub mod mock_world;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
-pub use anchor::{is_valid_sha256, Anchor, AnchorTable, BuildEntry, TargetKind};
+pub use anchor::{
+    is_valid_sha256, matches_bytes_at, Anchor, AnchorTable, BuildEntry, HookPreference, TargetKind,
+};
 pub use error::{Error, SigError};
 pub use pattern::{BytePattern, PatternError, ScanError};
 pub use pe::{PeImage, PeLayout, PeSection, RuntimeFunction};
 pub use resolver::{
-    missing_ids, resolve, scan_anchor, scan_id, CacheFile, Resolution, ResolveFailure,
-    ResolveOptions, Resolved, ResolvedSource,
+    missing_ids, resolve, resolve_with_holds, resolve_with_policy, scan_anchor, scan_id, CacheFile,
+    DomainLookupError, DomainQuarantine, Resolution, ResolutionHolds, ResolveFailure,
+    ResolveOptions, ResolvePolicy, Resolved, ResolvedSource,
 };
 pub use rtti::{enumerate_classes, undecorate_type_name, RttiClass, RttiVtable};
+pub use runtime_table::{RuntimeEntry, RuntimeTable, RUNTIME_TABLE_SCHEMA};
 pub use rva::Rva;
 pub use sig::{RipOperand, Signature, MAX_FIELD_OFFSET};

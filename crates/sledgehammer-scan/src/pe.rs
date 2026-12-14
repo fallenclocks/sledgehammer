@@ -60,6 +60,7 @@ pub struct PeImage<'a> {
     data: &'a [u8],
     layout: PeLayout,
     image_base: u64,
+    preferred_image_base: u64,
     size_of_image: u32,
     sections: Vec<PeSection>,
     /// Exception directory (`.pdata`): RVA and size, when present.
@@ -179,6 +180,7 @@ impl<'a> PeImage<'a> {
             data,
             layout,
             image_base: load_base.unwrap_or(preferred_base),
+            preferred_image_base: preferred_base,
             size_of_image,
             sections,
             exception_dir,
@@ -211,6 +213,13 @@ impl<'a> PeImage<'a> {
     #[must_use]
     pub const fn image_base(&self) -> u64 {
         self.image_base
+    }
+
+    /// Returns the canonical preferred `ImageBase` from the PE optional header,
+    /// unaffected by runtime ASLR load relocation.
+    #[must_use]
+    pub const fn preferred_image_base(&self) -> u64 {
+        self.preferred_image_base
     }
 
     /// Returns `SizeOfImage` from the optional header.
@@ -317,10 +326,10 @@ impl<'a> PeImage<'a> {
         if index >= self.runtime_function_count() {
             return None;
         }
-        let at = dir.checked_add(u32::try_from(index * 12).ok()?)?;
+        let at = dir.checked_add(u32::try_from(index.checked_mul(12)?).ok()?)?;
         let begin = self.read_u32_rva(at)?;
-        let end = self.read_u32_rva(at + 4)?;
-        let unwind = self.read_u32_rva(at + 8)?;
+        let end = self.read_u32_rva(at.checked_add(4)?)?;
+        let unwind = self.read_u32_rva(at.checked_add(8)?)?;
         (begin < end).then_some(RuntimeFunction { begin, end, unwind })
     }
 
@@ -344,33 +353,98 @@ impl<'a> PeImage<'a> {
         None
     }
 
-    /// Start RVA of the function containing `rva`, from the exception directory.
-    ///
-    /// Chained fragments (`UNW_FLAG_CHAININFO`, used for shrink-wrapped and split
-    /// functions) are followed back to the primary entry, so the result is the real
-    /// function start. `None` for leaf functions without unwind data, or when the
-    /// image has no exception directory.
+    /// Returns `true` if `rf` carries `UNW_FLAG_CHAININFO` in a valid (`1` or `2`)
+    /// `UNWIND_INFO` header.
     #[must_use]
-    pub fn function_start(&self, rva: u32) -> Option<Rva> {
-        let mut f = self.runtime_function_for(rva)?;
-        for _ in 0..MAX_CHAIN_DEPTH {
+    pub fn is_chained_fragment(&self, rf: RuntimeFunction) -> bool {
+        let Some(header) = self.read(Rva(rf.unwind), 4) else {
+            return false;
+        };
+        let ver_flags = header[0];
+        let version = ver_flags & 0x07;
+        matches!(version, 1 | 2) && (ver_flags >> 3) & UNW_FLAG_CHAININFO != 0
+    }
+
+    fn resolve_primary_start(&self, mut f: RuntimeFunction) -> Option<Rva> {
+        let mut visited = [(0u32, 0u32); MAX_CHAIN_DEPTH];
+        for depth in 0..MAX_CHAIN_DEPTH {
+            let key = (f.begin, f.unwind);
+            // Stop immediately if a malformed chain loops back onto itself.
+            if visited[..depth].contains(&key) {
+                return None;
+            }
+            visited[depth] = key;
+
             let header = self.read(Rva(f.unwind), 4)?;
-            let flags = header[0] >> 3;
+            let ver_flags = header[0];
+            let version = ver_flags & 0x07;
+            if !matches!(version, 1 | 2) {
+                return None;
+            }
+            let flags = ver_flags >> 3;
             if flags & UNW_FLAG_CHAININFO == 0 {
                 return Some(Rva(f.begin));
             }
-            // UNWIND_INFO: 4-byte header, CountOfCodes u16 slots (padded to even),
-            // then the parent RUNTIME_FUNCTION.
+            // UNWIND_INFO: 4-byte header, CountOfCodes u16 slots (padded to 4-byte boundary),
+            // then the 12-byte parent RUNTIME_FUNCTION.
             let codes = u32::from(header[2]);
-            let parent = f.unwind + 4 + (codes + (codes & 1)) * 2;
-            let begin = self.read_u32_rva(parent)?;
-            let end = self.read_u32_rva(parent + 4)?;
-            let unwind = self.read_u32_rva(parent + 8)?;
-            if begin >= end {
+            let parent_off = f.unwind.checked_add(4 + (codes + (codes & 1)) * 2)?;
+            let parent_bytes = self.read(Rva(parent_off), 12)?;
+            let begin = read_u32(parent_bytes, 0)?;
+            let end = read_u32(parent_bytes, 4)?;
+            let unwind = read_u32(parent_bytes, 8)?;
+            if begin >= end || !self.is_code(u64::from(begin)) {
                 return None;
             }
             f = RuntimeFunction { begin, end, unwind };
         }
         None
+    }
+
+    /// Resolves a `.pdata` `RuntimeFunction` entry to its primary function start RVA,
+    /// walking any `UNW_FLAG_CHAININFO` chain directly without re-searching `.pdata`.
+    #[must_use]
+    pub fn primary_function_start(&self, rf: RuntimeFunction) -> Option<Rva> {
+        self.resolve_primary_start(rf)
+    }
+
+    /// Start RVA of the function containing `rva`, from the exception directory.
+    ///
+    /// Chained fragments (`UNW_FLAG_CHAININFO`, used for shrink-wrapped and split
+    /// functions) are followed back to the primary entry, so the result is the real
+    /// function start. `None` for leaf functions without unwind data, on cycles, or
+    /// when the image has no exception directory.
+    #[must_use]
+    pub fn function_start(&self, rva: u32) -> Option<Rva> {
+        let f = self.runtime_function_for(rva)?;
+        self.resolve_primary_start(f)
+    }
+
+    /// Returns all valid executable `.pdata` ranges belonging to `primary` (the
+    /// primary `RUNTIME_FUNCTION` plus all `UNW_FLAG_CHAININFO` cold fragments whose
+    /// unwind chain resolves back to `primary`), sorted by `begin` and deduplicated.
+    #[must_use]
+    pub fn function_ranges(&self, primary: Rva) -> Vec<RuntimeFunction> {
+        let mut ranges = Vec::new();
+        for index in 0..self.runtime_function_count() {
+            let Some(rf) = self.runtime_function(index) else {
+                continue;
+            };
+            if rf.begin >= rf.end {
+                continue;
+            }
+            let in_exec_section = self
+                .section_for(u64::from(rf.begin))
+                .is_some_and(|sec| sec.is_executable() && sec.contains(u64::from(rf.end - 1)));
+            if !in_exec_section {
+                continue;
+            }
+            if self.resolve_primary_start(rf) == Some(primary) {
+                ranges.push(rf);
+            }
+        }
+        ranges.sort_by_key(|rf| (rf.begin, rf.end, rf.unwind));
+        ranges.dedup();
+        ranges
     }
 }

@@ -31,9 +31,11 @@ use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pattern::BytePattern;
 
 use crate::catalog::{self, Catalog};
+use crate::cfg::FunctionIndex;
 use crate::discover::{self, CodeRef, StringHit, MAX_STRING_LEN, MIN_STRING_LEN};
 use crate::locator_synth::{
-    synthesize_field_locators, synthesize_function_locators, FieldAccessSite,
+    synthesize_field_locators_indexed, synthesize_function_locators_indexed, FieldAccessSite,
+    SynthesisIndex,
 };
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
@@ -172,15 +174,33 @@ struct Site {
 /// Body features of one function.
 #[derive(Debug, Clone, Default)]
 struct Body {
-    start: u32,
-    end: u32,
-    tokens: Vec<u16>,
+    byte_len: u32,
+    chunks: Vec<Vec<u16>>,
     grams: HashSet<u64>,
     strings: Vec<(u32, String)>,
 }
 
 /// Wildcard token (any byte).
 const WILD: u16 = 0x100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogKey {
+    ptr: usize,
+    classes: usize,
+    strings: usize,
+    registries: usize,
+}
+
+impl CatalogKey {
+    fn of(catalog: &Catalog) -> Self {
+        Self {
+            ptr: std::ptr::from_ref(catalog) as usize,
+            classes: catalog.classes.len(),
+            strings: catalog.strings.len(),
+            registries: catalog.registries.len(),
+        }
+    }
+}
 
 /// Shared state for repairing several anchors between one old and one new build.
 #[derive(Debug)]
@@ -189,6 +209,8 @@ pub struct RepairContext<'t, 'o, 'n> {
     old: Option<&'o PeImage<'o>>,
     old_offsets: &'t BTreeMap<String, Rva>,
     new: &'n PeImage<'n>,
+    old_fn_index: Option<FunctionIndex>,
+    new_fn_index: FunctionIndex,
     /// (old RVA, new RVA) of anchors that resolved, sorted by old RVA.
     anchors: Vec<(u32, u32)>,
     options: RepairOptions,
@@ -198,6 +220,7 @@ pub struct RepairContext<'t, 'o, 'n> {
     new_refs: HashMap<u32, Vec<u32>>,
     sites: HashMap<String, Result<Site, String>>,
     cached_new_catalog: Option<Catalog>,
+    cached_new_synth: Option<(CatalogKey, SynthesisIndex)>,
 }
 
 impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
@@ -233,13 +256,48 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             old,
             old_offsets,
             new,
+            old_fn_index: old.map(FunctionIndex::from_image),
+            new_fn_index: FunctionIndex::from_image(new),
             anchors,
             options,
             new_strings: HashMap::new(),
             new_refs: HashMap::new(),
             sites: HashMap::new(),
             cached_new_catalog: None,
+            cached_new_synth: None,
         }
+    }
+
+    fn new_synth_index(&mut self, new_catalog: Option<&Catalog>) -> &SynthesisIndex {
+        let key = match new_catalog {
+            Some(c) => CatalogKey::of(c),
+            None => {
+                let c = self
+                    .cached_new_catalog
+                    .get_or_insert_with(|| catalog::harvest(self.new));
+                CatalogKey::of(c)
+            }
+        };
+        let needs_rebuild = self
+            .cached_new_synth
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key);
+        if needs_rebuild {
+            let catalog_ref = match new_catalog {
+                Some(c) => c,
+                None => self
+                    .cached_new_catalog
+                    .as_ref()
+                    .expect("cached_new_catalog populated above"),
+            };
+            let idx = SynthesisIndex::build(self.new, catalog_ref);
+            self.cached_new_synth = Some((key, idx));
+        }
+        &self
+            .cached_new_synth
+            .as_ref()
+            .expect("cached_new_synth populated above")
+            .1
     }
 
     /// Locates every anchor's old site and indexes the strings they use on the new build,
@@ -250,7 +308,9 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             let site = self.locate_old(id);
             if let (Ok(site), Some(old)) = (&site, self.old) {
                 if self.options.use_strings {
-                    for (_, s) in strings_in(old, site.start, site.end) {
+                    for (_, s) in
+                        strings_in_function(old, self.old_fn_index.as_ref(), site.start, site.end)
+                    {
                         wanted.insert(s);
                     }
                 }
@@ -341,7 +401,9 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             None => return Repair::nothing("not prepared".to_owned()),
         };
         let mut found: BTreeMap<u32, BTreeSet<Source>> = BTreeMap::new();
-        let old_body = self.old.map(|old| self.body(old, site.start, site.end));
+        let old_body = self
+            .old
+            .map(|old| self.body(old, self.old_fn_index.as_ref(), site.start, site.end));
         if let Some(body) = &old_body {
             for f in self.byte_candidates(body) {
                 found.entry(f).or_default().insert(Source::Bytes);
@@ -455,12 +517,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                     c.notes.push(msg);
                 }
             }
-            let catalog_ref = match new_catalog {
-                Some(c) => c,
-                None => self
-                    .cached_new_catalog
-                    .get_or_insert_with(|| catalog::harvest(self.new)),
-            };
+            let mut missing_candidates = Vec::new();
             for fd in &matching {
                 for &comp in &fd.competing_candidates {
                     if TargetKind::Function.check(self.new, Rva(comp)).is_err() {
@@ -474,24 +531,32 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                             "competing structural diff candidate (ambiguous_conflicting)"
                                 .to_owned(),
                         );
-                    } else {
-                        let sigs = synthesize_function_locators(self.new, catalog_ref, Rva(comp))
+                    } else if !missing_candidates.contains(&comp) {
+                        missing_candidates.push(comp);
+                    }
+                }
+            }
+            if !missing_candidates.is_empty() {
+                let new_img = self.new;
+                let synth_index = self.new_synth_index(new_catalog);
+                for comp in missing_candidates {
+                    let sigs =
+                        synthesize_function_locators_indexed(new_img, synth_index, Rva(comp))
                             .map(|s| s.signatures)
                             .unwrap_or_default();
-                        base.candidates.push(Candidate {
-                            target: Rva(comp),
-                            function: Rva(comp),
-                            score: 40,
-                            similarity: 0,
-                            sources: BTreeSet::from([Source::StructureDiff]),
-                            evidence: vec![
-                                "competing structural diff candidate (ambiguous_conflicting)"
-                                    .to_owned(),
-                            ],
-                            signatures: sigs,
-                            notes: Vec::new(),
-                        });
-                    }
+                    base.candidates.push(Candidate {
+                        target: Rva(comp),
+                        function: Rva(comp),
+                        score: 40,
+                        similarity: 0,
+                        sources: BTreeSet::from([Source::StructureDiff]),
+                        evidence: vec![
+                            "competing structural diff candidate (ambiguous_conflicting)"
+                                .to_owned(),
+                        ],
+                        signatures: sigs,
+                        notes: Vec::new(),
+                    });
                 }
             }
             base.candidates
@@ -549,13 +614,11 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             return base;
         }
 
-        let catalog_ref = match new_catalog {
-            Some(c) => c,
-            None => self
-                .cached_new_catalog
-                .get_or_insert_with(|| catalog::harvest(self.new)),
+        let new_img = self.new;
+        let synth = {
+            let synth_index = self.new_synth_index(new_catalog);
+            synthesize_function_locators_indexed(new_img, synth_index, Rva(new_fn_rva))
         };
-        let synth = synthesize_function_locators(self.new, catalog_ref, Rva(new_fn_rva));
         let struct_score = fd.confidence.max(HIGH_SCORE.saturating_add(7));
         let evidence_msg = format!(
             "matched via two-build structural diff ({}, {:?}, {}%)",
@@ -599,9 +662,11 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                 .and_then(|res| res.as_ref().ok())
                 .and_then(|site| {
                     let old_img = self.old?;
-                    let old_body = self.body(old_img, site.start, site.end);
+                    let old_body =
+                        self.body(old_img, self.old_fn_index.as_ref(), site.start, site.end);
                     let (new_start, new_end) = extent(self.new, new_fn_rva);
-                    let new_body = self.body(self.new, new_start, new_end);
+                    let new_body =
+                        self.body(self.new, Some(&self.new_fn_index), new_start, new_end);
                     Some(pct(jaccard(&old_body.grams, &new_body.grams)))
                 })
                 .unwrap_or(0);
@@ -834,15 +899,8 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             };
         }
 
-        let catalog_ref = match new_catalog {
-            Some(c) => c,
-            None => self
-                .cached_new_catalog
-                .get_or_insert_with(|| catalog::harvest(self.new)),
-        };
-
         let multiple_offsets = by_offset.len() > 1;
-        let mut candidates = Vec::new();
+        let mut prepared_offsets = Vec::new();
         for (cand_offset, rows) in by_offset {
             let mut sites = Vec::new();
             let mut distinct_fns = BTreeSet::new();
@@ -866,9 +924,17 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                     });
                 }
             }
+            prepared_offsets.push((cand_offset, rows, sites, distinct_fns));
+        }
 
+        let new_img = self.new;
+        let mut candidates = Vec::new();
+        for (cand_offset, rows, sites, distinct_fns) in prepared_offsets {
             let first_fn = distinct_fns.iter().next().copied().unwrap_or(0);
-            let synth = synthesize_field_locators(self.new, catalog_ref, cand_offset, &sites);
+            let synth = {
+                let synth_index = self.new_synth_index(new_catalog);
+                synthesize_field_locators_indexed(new_img, synth_index, cand_offset, &sites)
+            };
             let (signatures, mut cand_notes) = match synth {
                 Ok(loc) => (loc.signatures, loc.warnings),
                 Err(err) => (Vec::new(), vec![scrub(&err)]),
@@ -960,7 +1026,9 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         let Some(Ok(site)) = self.sites.get(id) else {
             return None;
         };
-        let old_body = self.old.map(|old| self.body(old, site.start, site.end));
+        let old_body = self
+            .old
+            .map(|old| self.body(old, self.old_fn_index.as_ref(), site.start, site.end));
         let start = self
             .new
             .function_start(function.0)
@@ -976,62 +1044,81 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         Some(c)
     }
 
-    fn body(&self, image: &PeImage<'_>, start: u32, end: u32) -> Body {
-        let len = end.saturating_sub(start).min(MAX_BODY) as usize;
-        let tokens = image
-            .read(Rva(start), len)
-            .map(tokens_of)
-            .unwrap_or_default();
-        let grams = grams_of(&tokens);
-        let strings = if self.options.use_strings {
-            strings_in(image, start, end)
+    fn body(
+        &self,
+        image: &PeImage<'_>,
+        fn_index: Option<&FunctionIndex>,
+        start: u32,
+        end: u32,
+    ) -> Body {
+        let ranges = if image.function_start(start).is_some() {
+            function_chunks(image, fn_index, start)
         } else {
-            Vec::new()
+            let capped = start.saturating_add(end.saturating_sub(start).min(MAX_BODY));
+            vec![(start, capped)]
         };
+        let mut byte_len = 0u32;
+        let mut chunks = Vec::with_capacity(ranges.len());
+        let mut grams = HashSet::new();
+        let mut strings = Vec::new();
+        for (chunk_start, chunk_end) in ranges {
+            let len = chunk_end.saturating_sub(chunk_start) as usize;
+            let tokens = image
+                .read(Rva(chunk_start), len)
+                .map(tokens_of)
+                .unwrap_or_default();
+            byte_len = byte_len.saturating_add(len as u32);
+            grams.extend(grams_of(&tokens));
+            if self.options.use_strings {
+                strings.extend(strings_in(image, chunk_start, chunk_end));
+            }
+            chunks.push(tokens);
+        }
         Body {
-            start,
-            end,
-            tokens,
+            byte_len,
+            chunks,
             grams,
             strings,
         }
     }
 
     fn byte_candidates(&self, body: &Body) -> BTreeSet<u32> {
-        let n = body.tokens.len();
         let mut out = BTreeSet::new();
-        if n == 0 {
-            return out;
-        }
-        let mut offsets: Vec<usize> = vec![0, n / 4, n / 2, (3 * n) / 4];
-        offsets.dedup();
-        for off in offsets {
-            let end = (off + WINDOW).min(n);
-            let window = &body.tokens[off..end];
-            if window.iter().filter(|&&t| t != WILD).count() < MIN_CONCRETE {
+        for tokens in &body.chunks {
+            let n = tokens.len();
+            if n == 0 {
                 continue;
             }
-            let Ok(pattern) = BytePattern::parse(&pattern_text(window)) else {
-                continue;
-            };
-            let mut hits = Vec::new();
-            for (section, bytes) in self.new.code_sections() {
-                for rel in pattern.scan(bytes) {
-                    hits.push(section.virtual_address + rel as u32);
+            let mut offsets: Vec<usize> = vec![0, n / 4, n / 2, (3 * n) / 4];
+            offsets.dedup();
+            for off in offsets {
+                let end = (off + WINDOW).min(n);
+                let window = &tokens[off..end];
+                if window.iter().filter(|&&t| t != WILD).count() < MIN_CONCRETE {
+                    continue;
+                }
+                let Ok(pattern) = BytePattern::parse(&pattern_text(window)) else {
+                    continue;
+                };
+                let mut hits = Vec::new();
+                for (section, bytes) in self.new.code_sections() {
+                    for rel in pattern.scan(bytes) {
+                        hits.push(section.virtual_address + rel as u32);
+                        if hits.len() > MAX_WINDOW_HITS {
+                            break;
+                        }
+                    }
                     if hits.len() > MAX_WINDOW_HITS {
                         break;
                     }
                 }
                 if hits.len() > MAX_WINDOW_HITS {
-                    break;
+                    continue;
                 }
-            }
-            if hits.len() > MAX_WINDOW_HITS {
-                continue;
-            }
-            for hit in hits {
-                let fallback = hit.saturating_sub(off as u32);
-                out.insert(self.new.function_start(hit).map_or(fallback, |r| r.0));
+                for hit in hits {
+                    let fallback = hit.saturating_sub(off as u32);
+                    out.insert(self.new.function_start(hit).map_or(fallback, |r| r.0));
+                }
             }
         }
         out
@@ -1039,7 +1126,14 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
 
     fn string_candidates(&self, site: &Site, body: &Body) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
-        for (old_insn, text) in body.strings.iter().take(MAX_STRINGS) {
+        let mut seen_texts = HashSet::new();
+        for (old_insn, text) in &body.strings {
+            if !seen_texts.insert(text.as_str()) {
+                continue;
+            }
+            if seen_texts.len() > MAX_STRINGS {
+                break;
+            }
             let Some(rvas) = self.new_strings.get(text) else {
                 continue;
             };
@@ -1094,14 +1188,14 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                 function + site.end.saturating_sub(site.start).max(FALLBACK_LEN),
             )
         };
-        let new_body = self.body(self.new, start, end);
+        let new_body = self.body(self.new, Some(&self.new_fn_index), start, end);
         let mut evidence = Vec::new();
         let agrees = neighbor_shift.is_some_and(|d| i64::from(start) - i64::from(site.start) == d);
         let total = match old_body {
             Some(old) => {
                 let sim = jaccard(&old.grams, &new_body.grams);
-                let old_len = old.end.saturating_sub(old.start).max(1);
-                let new_len = end.saturating_sub(start).max(1);
+                let old_len = old.byte_len.max(1);
+                let new_len = new_body.byte_len.max(1);
                 let size = f64::from(old_len.min(new_len)) / f64::from(old_len.max(new_len));
                 evidence.push(format!("body {:.0}% similar", sim * 100.0));
                 evidence.push(format!("size {old_len} -> {new_len} bytes"));
@@ -1176,7 +1270,13 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         // Data / vtable anchor: find the old anchor instruction again inside the new function.
         let Some(old) = self.old else { return };
         let rel = site.anchor.saturating_sub(site.start);
-        let Some(anchor) = self.find_anchor(old, site.anchor, new_start, new_end, rel) else {
+        let chunks = if self.new.function_start(c.function.0).is_some() {
+            function_chunks(self.new, Some(&self.new_fn_index), c.function.0)
+        } else {
+            vec![(new_start, new_end)]
+        };
+        let Some(anchor) = self.find_anchor(old, site.anchor, new_start, new_end, rel, &chunks)
+        else {
             c.notes
                 .push("the anchor instruction was not found in this function".to_owned());
             return;
@@ -1228,8 +1328,9 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         c.signatures = sigs;
     }
 
-    /// Searches `[start, end)` on the new build for the bytes at `old_anchor`,
-    /// returning the match nearest to `start + rel`.
+    /// Searches `[start, end)` and any chained cold fragments on the new build for
+    /// the bytes at `old_anchor`, returning the match nearest to `start + rel` in the
+    /// primary chunk or the first match in a chained cold chunk.
     fn find_anchor(
         &self,
         old: &PeImage<'_>,
@@ -1237,21 +1338,21 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         start: u32,
         end: u32,
         rel: u32,
+        chunks: &[(u32, u32)],
     ) -> Option<u32> {
         let slack = 0x100;
         let from = start.saturating_sub(slack);
         let to = end.saturating_add(slack);
-        let hay = self
+        let primary_hay = self
             .new
             .read(Rva(from), to.saturating_sub(from) as usize)
             .or_else(|| {
                 self.new
                     .read(Rva(start), end.saturating_sub(start) as usize)
-            })?;
-        let from = if hay.len() == to.saturating_sub(from) as usize {
-            from
-        } else {
-            start
+            });
+        let primary_from = match primary_hay {
+            Some(hay) if hay.len() == to.saturating_sub(from) as usize => from,
+            _ => start,
         };
         let want = start + rel;
         for len in [16usize, 12, 8] {
@@ -1262,13 +1363,29 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             let Ok(pattern) = BytePattern::parse(&pattern_text(&tokens)) else {
                 continue;
             };
-            let best = pattern
-                .scan(hay)
-                .into_iter()
-                .map(|o| from + o as u32)
-                .min_by_key(|r| r.abs_diff(want));
-            if best.is_some() {
-                return best;
+            if let Some(hay) = primary_hay {
+                let best = pattern
+                    .scan(hay)
+                    .into_iter()
+                    .map(|o| primary_from + o as u32)
+                    .min_by_key(|r| r.abs_diff(want));
+                if best.is_some() {
+                    return best;
+                }
+            }
+            for &(c_start, c_end) in chunks {
+                if c_start == start {
+                    continue;
+                }
+                let Some(hay) = self
+                    .new
+                    .read(Rva(c_start), c_end.saturating_sub(c_start) as usize)
+                else {
+                    continue;
+                };
+                if let Some(off) = pattern.scan(hay).into_iter().next() {
+                    return Some(c_start + off as u32);
+                }
             }
         }
         None
@@ -1298,7 +1415,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
     fn anchor_hits(&self, start: u32, end: u32) -> Vec<StringHit> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for (_, text) in strings_in(self.new, start, end) {
+        for (_, text) in strings_in_function(self.new, Some(&self.new_fn_index), start, end) {
             if !seen.insert(text.clone()) {
                 continue;
             }
@@ -1440,6 +1557,72 @@ fn extent(image: &PeImage<'_>, rva: u32) -> (u32, u32) {
             (rva + FALLBACK_LEN).min(s.virtual_address + s.virtual_size.max(s.raw_size))
         });
     (rva, end)
+}
+
+/// All owned `.pdata` fragments for `rva`, primary chunk first and chained cold
+/// fragments in RVA order, capped at `MAX_BODY` total bytes across chunks.
+fn function_chunks(
+    image: &PeImage<'_>,
+    fn_index: Option<&FunctionIndex>,
+    rva: u32,
+) -> Vec<(u32, u32)> {
+    if let Some(start) = image.function_start(rva) {
+        let owned;
+        let ranges = match fn_index {
+            Some(idx) => idx.ranges(start),
+            None => {
+                owned = image.function_ranges(start);
+                owned.as_slice()
+            }
+        };
+        if !ranges.is_empty() {
+            let mut out = Vec::with_capacity(ranges.len());
+            let mut budget = MAX_BODY;
+            if let Some(primary) = ranges.iter().find(|rf| rf.begin == start.0) {
+                let len = primary.end.saturating_sub(primary.begin).min(budget);
+                if len > 0 {
+                    out.push((primary.begin, primary.begin + len));
+                    budget -= len;
+                }
+            }
+            for rf in ranges {
+                if rf.begin == start.0 {
+                    continue;
+                }
+                if budget == 0 {
+                    break;
+                }
+                let len = rf.end.saturating_sub(rf.begin).min(budget);
+                if len > 0 {
+                    out.push((rf.begin, rf.begin + len));
+                    budget -= len;
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    vec![extent(image, rva)]
+}
+
+/// Collects `(lea RVA, string)` across all chained `.pdata` fragments of `start`
+/// (or `[start, end)` when `.pdata` has no entry).
+fn strings_in_function(
+    image: &PeImage<'_>,
+    fn_index: Option<&FunctionIndex>,
+    start: u32,
+    end: u32,
+) -> Vec<(u32, String)> {
+    if image.function_start(start).is_some() {
+        let mut out = Vec::new();
+        for (chunk_start, chunk_end) in function_chunks(image, fn_index, start) {
+            out.extend(strings_in(image, chunk_start, chunk_end));
+        }
+        out
+    } else {
+        strings_in(image, start, end)
+    }
 }
 
 fn tokens_of(code: &[u8]) -> Vec<u16> {

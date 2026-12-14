@@ -5,7 +5,9 @@ use core::ffi::c_void;
 
 use minhook::{MinHook, MH_STATUS};
 
-use crate::{inspect_target, HookBackend, HookError, HookErrorKind};
+use crate::{
+    inspect_target, patch_ledger, HookBackend, HookError, HookErrorKind, HookMechanism, PatchState,
+};
 
 /// MinHook-based backend used in the game process.
 ///
@@ -43,6 +45,12 @@ impl HookBackend for MinHookBackend {
         let trampoline =
             unsafe { MinHook::create_hook(target as *mut c_void, detour as *mut c_void) }
                 .map_err(|status| engine_error("MH_CreateHook", status))?;
+        patch_ledger().record(
+            target,
+            HookMechanism::InlinePrologue,
+            5,
+            PatchState::Created,
+        );
         Ok(trampoline as usize)
     }
 
@@ -51,7 +59,15 @@ impl HookBackend for MinHookBackend {
         // SAFETY: Enabling a hook created by `create`; MinHook suspends the other
         // threads and moves any whose instruction pointer is in the patched bytes.
         match unsafe { MinHook::enable_hook(target as *mut c_void) } {
-            Ok(()) | Err(MH_STATUS::MH_ERROR_ENABLED) => Ok(()),
+            Ok(()) | Err(MH_STATUS::MH_ERROR_ENABLED) => {
+                patch_ledger().record(
+                    target,
+                    HookMechanism::InlinePrologue,
+                    5,
+                    PatchState::Enabled,
+                );
+                Ok(())
+            }
             Err(status) => Err(engine_error("MH_EnableHook", status)),
         }
     }
@@ -61,7 +77,15 @@ impl HookBackend for MinHookBackend {
         // SAFETY: Disabling a hook this backend created restores the original bytes;
         // the trampoline stays allocated for threads still running in it.
         match unsafe { MinHook::disable_hook(target as *mut c_void) } {
-            Ok(()) | Err(MH_STATUS::MH_ERROR_DISABLED) => Ok(()),
+            Ok(()) | Err(MH_STATUS::MH_ERROR_DISABLED) => {
+                patch_ledger().record(
+                    target,
+                    HookMechanism::InlinePrologue,
+                    5,
+                    PatchState::Disabled,
+                );
+                Ok(())
+            }
             Err(status) => Err(engine_error("MH_DisableHook", status)),
         }
     }

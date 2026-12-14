@@ -32,6 +32,75 @@ disagree, even a majority of matching signatures cannot choose the winner.
   `--apply high`. Review the conflicting evidence before explicitly accepting a
   repair.
 
+## Anchor hardening metadata
+
+Each `Anchor` in an `AnchorTable` accepts four optional, backwards-compatible
+fields (omitted when unset or `false`):
+
+* `domain` (`Option<String>`): capability domain name (`[a-z0-9._-]`, up to 64
+  bytes) grouping anchors that must succeed or fail together.
+* `prologue` (`Option<BytePattern>`): 4–32-byte invariant (at least 2 concrete
+  bytes; disallowed on `field_offset`) verified in O(1) directly at the target
+  RVA via `matches_bytes_at` across stored table, cache, and scan paths.
+* `icf_shared` (`bool`): marks RVAs folded by MSVC `/OPT:ICF` across unrelated
+  functions where inline prologue detours are unsafe.
+* `hook_mechanism` (`Option<HookPreference>`): declarative preferred hook
+  mechanism (`inline_prologue`, `intra_func_call_site`, `rdata_vtable_slot`, or
+  `instance_shadow_vtable`). Table validation rejects `inline_prologue` on
+  non-`function` anchors and whenever `icf_shared` is `true`.
+
+## Resolution policies and stripped runtime tables (`sledgehammer.runtime-table/1`)
+
+Startup resolution against an `AnchorTable` via `resolve_with_policy` supports
+three `ResolvePolicy` modes:
+
+* `Standard` (default): checks stored offsets, verifies multi-signature
+  agreement and any local `prologue` invariant, and uses the per-build cache or
+  fresh scans on unknown builds or missing/stale offsets.
+* `KnownBuildPrologueOnly`: on a known build, resolves strictly via O(1) stored
+  offset lookup, `TargetKind::check`, and any local `prologue` invariant with
+  zero `.text` sweeps and no scan-cache reads or writes (missing or stale
+  offsets fail closed rather than scanning). Unknown builds still fall back to
+  scanning.
+* `StrictKnownBuild`: disables `.text` scanning on every build; unknown builds
+  fail closed immediately, and known builds run only O(1) stored offset lookup,
+  kind checks, and local `prologue` verification.
+
+To ship zero signatures to players, compile an offline `AnchorTable` and
+verified build EXE into a stripped, single-build `RuntimeTable`
+(`sledgehammer.runtime-table/1`):
+
+```powershell
+sledgehammer-discover compile-runtime --table anchors.json --exe Game.exe --out runtime.json [--prologue-len N] [--json]
+```
+
+* `RuntimeTable::compile` strips all AOB patterns, string references, and RTTI
+  descriptors, retaining only resolved values (or explicit quarantine sentinels:
+  `0` for address kinds and `u32::MAX` for `field_offset`), `domain`,
+  `icf_shared`, `hook_mechanism`, and `prologue` invariants. For `function`
+  anchors without an explicit `prologue`, `--prologue-len` (default `12`; `0` to
+  disable or `8..=16`) captures exact bytes from the target image; explicit
+  prologue mismatches fail closed into `quarantined: true`.
+* `RuntimeTable::resolve` validates the schema and entries, requires an exact
+  build SHA-256 match, rejects quarantined entries, checks `TargetKind::check`,
+  and verifies any `prologue` bytes in O(1) with zero `.text` scanning.
+
+## Capability-domain quarantine
+
+Both `Resolution` (against an `AnchorTable`) and `RuntimeTable` enforce atomic
+capability-domain quarantine via `domain_quarantine` (`DomainQuarantine`) and
+`rva_checked` / `resolve_checked`:
+
+* If *any* anchor declaring `domain: Some(d)` fails to resolve, is held by
+  `ResolutionHolds`, or is marked `quarantined` in a `RuntimeTable`, the entire
+  domain `d` is quarantined with the sorted list of failed anchor IDs.
+* Looking up *any* anchor in a quarantined domain via `rva_checked` or
+  `resolve_checked` fails closed with `DomainLookupError::Quarantined`, even if
+  that individual anchor resolved.
+* Frameworks map quarantined capability domains to
+  `ShStatus::DomainQuarantined = 7` (`sledgehammer-abi`), disabling only the
+  affected domain while independent domains continue to run.
+
 Agreement checks can detect contradictory locations. They cannot prove that
 one surviving signature still means the same thing, or that all signatures
 have avoided the same decoy. [Framework acceptance](INVESTIGATIONS.md#evidence-integrity-and-consumer-acceptance)

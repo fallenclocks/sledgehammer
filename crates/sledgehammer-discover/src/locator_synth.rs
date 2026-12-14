@@ -11,15 +11,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use serde::{Deserialize, Serialize};
+use sledgehammer_scan::anchor::{MAX_PROLOGUE_LEN, MIN_PROLOGUE_CONCRETE_BYTES, MIN_PROLOGUE_LEN};
 use sledgehammer_scan::pattern::BytePattern;
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 use sledgehammer_scan::sig::{scan_code_unique, Signature, MAX_FIELD_INSN_INDEX};
 use sledgehammer_scan::x64;
-use sledgehammer_scan::{Anchor, AnchorTable, TargetKind};
+use sledgehammer_scan::{matches_bytes_at, Anchor, AnchorTable, HookPreference, TargetKind};
 
-use crate::catalog::{vtable_slots, Catalog};
+use crate::catalog::{vtable_slots, Catalog, EntryName};
+use crate::cfg::FunctionIndex;
 use crate::discover::{self, CodeRef, StringHit};
 use crate::locator_review::check_locators;
 use crate::object_graph::ClassHierarchy;
@@ -55,6 +58,349 @@ pub struct SynthesizedLocators {
     /// Non-fatal warnings (including when `orthogonal_kinds < 2`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `true` when the target RVA appears folded by MSVC `/OPT:ICF` across unrelated
+    /// RTTI classes or distinct registry entries.
+    #[serde(default)]
+    pub icf_shared: bool,
+    /// Recommended hook mechanism guarding against inline detours on ICF-folded stubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_hook: Option<HookPreference>,
+}
+
+/// Detects function RVAs that appear folded by MSVC `/OPT:ICF`.
+///
+/// Marks a function RVA as `icf_shared` when:
+/// 1. Two or more unrelated RTTI classes (neither is an ancestor of the other via
+///    [`ClassHierarchy`]) share that exact virtual method RVA in their primary vtables; OR
+/// 2. The same class references that exact RVA in two or more distinct vtable slots; OR
+/// 3. Two or more distinct registry entries (different canonical names in the same or
+///    different registries) map to that exact function RVA.
+#[must_use]
+pub fn detect_icf_shared_rvas(catalog: &Catalog) -> BTreeSet<u32> {
+    let hierarchy = ClassHierarchy::from_rtti_classes(&catalog.classes);
+    detect_icf_shared_rvas_with_hierarchy(catalog, &hierarchy)
+}
+
+fn detect_icf_shared_rvas_with_hierarchy(
+    catalog: &Catalog,
+    hierarchy: &ClassHierarchy,
+) -> BTreeSet<u32> {
+    let mut icf_rvas = BTreeSet::new();
+
+    let (_, conflicts) = hierarchy.resolve_virtual_method_owners();
+    for conflict in conflicts {
+        if conflict.method_rva != 0 {
+            icf_rvas.insert(conflict.method_rva);
+        }
+    }
+
+    for cls in &catalog.classes {
+        let mut slots_by_rva: HashMap<u32, HashSet<(u32, usize)>> = HashMap::new();
+        for vt in &cls.vtables {
+            for (slot_idx, &target) in vt.slots.iter().enumerate() {
+                if target.0 != 0 {
+                    slots_by_rva
+                        .entry(target.0)
+                        .or_default()
+                        .insert((vt.offset, slot_idx));
+                }
+            }
+        }
+        for (rva, slots) in slots_by_rva {
+            if slots.len() >= 2 {
+                icf_rvas.insert(rva);
+            }
+        }
+    }
+
+    let mut registry_names_by_rva: HashMap<u32, HashSet<&EntryName>> = HashMap::new();
+    for registry in &catalog.registries {
+        for entry in &registry.entries {
+            if entry.target.0 != 0 {
+                registry_names_by_rva
+                    .entry(entry.target.0)
+                    .or_default()
+                    .insert(&entry.name);
+            }
+        }
+    }
+    for (rva, names) in registry_names_by_rva {
+        if names.len() >= 2 {
+            icf_rvas.insert(rva);
+        }
+    }
+
+    icf_rvas
+}
+
+const MIN_CAPTURED_PROLOGUE_LEN: usize = 8;
+const MAX_CAPTURED_PROLOGUE_LEN: usize = 16;
+const MIN_CAPTURED_CONCRETE_BYTES: usize = 4;
+
+/// Captures an instruction-boundary `8..=16`-byte masked prologue invariant at
+/// `target` using `iced_x86` decoding, wildcarding RIP-relative memory displacements,
+/// near branch targets, and 64-bit pointer immediates.
+///
+/// Returns `None` if complete decoded instructions before hitting invalid/padding
+/// bytes or `16` bytes total fewer than `8` bytes, or contain fewer than `4`
+/// concrete bytes.
+#[must_use]
+pub fn capture_prologue_invariant(image: &PeImage<'_>, target: Rva) -> Option<BytePattern> {
+    let section = image.section_for(u64::from(target.0))?;
+    if !section.is_executable() {
+        return None;
+    }
+    let sec_bytes = image.section_bytes(section)?;
+    let rel = usize::try_from(target.0.checked_sub(section.virtual_address)?).ok()?;
+    let avail = sec_bytes.len().saturating_sub(rel);
+    let pdata_bound = image
+        .runtime_function_for(target.0)
+        .filter(|rf| rf.begin == target.0)
+        .map_or(usize::MAX, |rf| (rf.end - rf.begin) as usize);
+    let max_read = avail
+        .min(pdata_bound)
+        .min(MAX_CAPTURED_PROLOGUE_LEN.min(MAX_PROLOGUE_LEN));
+    if max_read < MIN_CAPTURED_PROLOGUE_LEN {
+        return None;
+    }
+
+    let slice = image.read(target, max_read)?;
+    let base_ip = image.image_base().saturating_add(u64::from(target.0));
+    let mut decoder = Decoder::with_ip(64, slice, base_ip, DecoderOptions::NONE);
+    let mut tokens: Vec<Option<u8>> = Vec::with_capacity(MAX_CAPTURED_PROLOGUE_LEN);
+    let mut cursor = 0usize;
+    let mut insn = Instruction::default();
+
+    while decoder.can_decode() {
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            break;
+        }
+        let insn_len = insn.len();
+        if insn_len == 0 || cursor + insn_len > MAX_CAPTURED_PROLOGUE_LEN {
+            break;
+        }
+        let insn_bytes = &slice[cursor..cursor + insn_len];
+        // Stop before trailing `int 3` padding between functions.
+        if insn_bytes == [0xCC] {
+            break;
+        }
+
+        let mut mask = vec![true; insn_len];
+        let offsets = decoder.get_constant_offsets(&insn);
+
+        if insn.is_ip_rel_memory_operand() && offsets.has_displacement() {
+            let start = offsets.displacement_offset();
+            let end = start
+                .saturating_add(offsets.displacement_size())
+                .min(insn_len);
+            if let Some(span) = mask.get_mut(start..end) {
+                span.fill(false);
+            }
+        }
+
+        if matches!(
+            insn.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            let mut masked = false;
+            if offsets.has_displacement() {
+                let start = offsets.displacement_offset();
+                let end = start
+                    .saturating_add(offsets.displacement_size())
+                    .min(insn_len);
+                if let Some(span) = mask.get_mut(start..end) {
+                    span.fill(false);
+                    masked = true;
+                }
+            }
+            if offsets.has_immediate() {
+                let start = offsets.immediate_offset();
+                let end = start.saturating_add(offsets.immediate_size()).min(insn_len);
+                if let Some(span) = mask.get_mut(start..end) {
+                    span.fill(false);
+                    masked = true;
+                }
+            }
+            if !masked && insn_len > 1 {
+                let op_len = if insn_bytes[0] == 0x0F && insn_len > 2 {
+                    2
+                } else {
+                    1
+                };
+                mask[op_len..].fill(false);
+            }
+        }
+
+        if offsets.has_immediate() && offsets.immediate_size() == 8 {
+            let start = offsets.immediate_offset();
+            let end = start.saturating_add(8).min(insn_len);
+            if let Some(span) = mask.get_mut(start..end) {
+                span.fill(false);
+            }
+        }
+        if offsets.has_immediate2() && offsets.immediate_size2() == 8 {
+            let start = offsets.immediate_offset2();
+            let end = start.saturating_add(8).min(insn_len);
+            if let Some(span) = mask.get_mut(start..end) {
+                span.fill(false);
+            }
+        }
+
+        for (&byte, keep) in insn_bytes.iter().zip(mask) {
+            tokens.push(keep.then_some(byte));
+        }
+        cursor += insn_len;
+
+        if matches!(
+            insn.flow_control(),
+            FlowControl::Return | FlowControl::UnconditionalBranch
+        ) {
+            break;
+        }
+    }
+
+    if !(MIN_CAPTURED_PROLOGUE_LEN..=MAX_CAPTURED_PROLOGUE_LEN).contains(&tokens.len())
+        || !(MIN_PROLOGUE_LEN..=MAX_PROLOGUE_LEN).contains(&tokens.len())
+    {
+        return None;
+    }
+    let concrete = tokens.iter().filter(|t| t.is_some()).count();
+    if concrete < MIN_PROLOGUE_CONCRETE_BYTES.max(MIN_CAPTURED_CONCRETE_BYTES) {
+        return None;
+    }
+
+    let pat_text = tokens
+        .iter()
+        .map(|t| match t {
+            Some(b) => format!("{b:02X}"),
+            None => "??".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pattern = BytePattern::parse(&pat_text).ok()?;
+    matches_bytes_at(image, target, &pattern).ok()?;
+    Some(pattern)
+}
+
+/// Reusable precomputed image and catalog index eliminating repeated `O(C)` /
+/// `O(IMAGE_SIZE)` scans across batch locator synthesis and repair.
+#[derive(Debug, Clone)]
+pub struct SynthesisIndex {
+    /// Function RVAs flagged as `/OPT:ICF`-shared.
+    pub icf_rvas: BTreeSet<u32>,
+    /// Recovered RTTI class hierarchy.
+    pub hierarchy: ClassHierarchy,
+    /// Single-pass `.pdata` function index.
+    pub function_index: FunctionIndex,
+    method_to_vtable_hits: HashMap<u32, Vec<(String, String, u32)>>,
+    function_string_refs: HashMap<u32, Vec<(String, Rva)>>,
+    unowned_string_refs: Vec<(String, Rva)>,
+}
+
+impl SynthesisIndex {
+    /// Builds a [`SynthesisIndex`] in one pass over `catalog` and `image`.
+    #[must_use]
+    pub fn build(image: &PeImage<'_>, catalog: &Catalog) -> Self {
+        let hierarchy = ClassHierarchy::from_rtti_classes(&catalog.classes);
+        let icf_rvas = detect_icf_shared_rvas_with_hierarchy(catalog, &hierarchy);
+        let function_index = FunctionIndex::from_image(image);
+
+        let mut method_to_vtable_hits: HashMap<u32, Vec<(String, String, u32)>> = HashMap::new();
+        for cls in &catalog.classes {
+            let Some(slots) = vtable_slots(cls).remove(&0) else {
+                continue;
+            };
+            let mut per_method_slots: HashMap<u32, Vec<usize>> = HashMap::new();
+            for (idx, target) in slots.iter().enumerate() {
+                if let Some(rva) = target {
+                    per_method_slots.entry(rva.0).or_default().push(idx);
+                }
+            }
+            for (method_rva, slot_hits) in per_method_slots {
+                if let [only_slot] = slot_hits.as_slice() {
+                    if let Ok(slot_u32) = u32::try_from(*only_slot) {
+                        method_to_vtable_hits.entry(method_rva).or_default().push((
+                            cls.name.clone(),
+                            cls.decorated.clone(),
+                            slot_u32,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let data_strings = discover::data_strings(image);
+        let mut text_counts: HashMap<String, usize> = HashMap::new();
+        for (_, text) in &data_strings {
+            *text_counts.entry(text.clone()).or_default() += 1;
+        }
+
+        let mut function_string_refs: HashMap<u32, Vec<(String, Rva)>> = HashMap::new();
+        let mut unowned_string_refs: Vec<(String, Rva)> = Vec::new();
+        if !catalog.strings.is_empty() {
+            for cs in &catalog.strings {
+                if cs.wide || text_counts.get(&cs.text).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let [only] = cs.uses.as_slice() else {
+                    continue;
+                };
+                match only.function {
+                    Some(owner) => {
+                        function_string_refs
+                            .entry(owner.0)
+                            .or_default()
+                            .push((cs.text.clone(), only.insn));
+                    }
+                    None => unowned_string_refs.push((cs.text.clone(), only.insn)),
+                }
+            }
+        } else {
+            let unique_texts: Vec<(Rva, String)> = data_strings
+                .into_iter()
+                .filter(|(_, text)| text_counts.get(text).copied().unwrap_or(0) == 1)
+                .collect();
+            let targets: HashSet<u32> = unique_texts.iter().map(|(r, _)| r.0).collect();
+            let refs = discover::lea_refs_to(image, &targets);
+            for (rva, text) in unique_texts {
+                if let Some(insns) = refs.get(&rva.0) {
+                    if let [only_insn] = insns.as_slice() {
+                        match image.function_start(*only_insn) {
+                            Some(owner) => {
+                                function_string_refs
+                                    .entry(owner.0)
+                                    .or_default()
+                                    .push((text, Rva(*only_insn)));
+                            }
+                            None => unowned_string_refs.push((text, Rva(*only_insn))),
+                        }
+                    }
+                }
+            }
+        }
+
+        let sort_refs = |list: &mut Vec<(String, Rva)>| {
+            list.sort_by(|a, b| {
+                std::cmp::Reverse(a.0.len())
+                    .cmp(&std::cmp::Reverse(b.0.len()))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        };
+        for refs in function_string_refs.values_mut() {
+            sort_refs(refs);
+        }
+        sort_refs(&mut unowned_string_refs);
+
+        Self {
+            icf_rvas,
+            hierarchy,
+            function_index,
+            method_to_vtable_hits,
+            function_string_refs,
+            unowned_string_refs,
+        }
+    }
 }
 
 /// Request to synthesize multi-locator signatures for one anchor inside a draft table.
@@ -156,51 +502,38 @@ fn read_code_window<'a>(image: &'a PeImage<'_>, rva: u32) -> Option<&'a [u8]> {
     Some(&tail[..tail.len().min(x64::MAX_INSN_LEN)])
 }
 
-/// Checks if `fn_rva` is a unique primary vtable slot of an MSVC RTTI class in `catalog.classes`
+/// Checks if `fn_rva` is a unique primary vtable slot of an MSVC RTTI class in `index`
 /// and resolves back to `fn_rva` on `image`.
-fn find_unique_vtable_slot(
+fn find_unique_vtable_slot_indexed(
     image: &PeImage<'_>,
-    catalog: &Catalog,
+    index: &SynthesisIndex,
     fn_rva: Rva,
 ) -> Result<Option<(String, u32)>, String> {
-    let mut matches: Vec<(&str, &str, u32)> = Vec::new();
-    for cls in &catalog.classes {
-        let Some(slots) = vtable_slots(cls).remove(&0) else {
-            continue;
-        };
-        let slot_hits: Vec<usize> = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, target)| (*target == Some(fn_rva)).then_some(idx))
-            .collect();
-        if let [only_slot] = slot_hits.as_slice() {
-            if let Ok(slot_u32) = u32::try_from(*only_slot) {
-                matches.push((cls.name.as_str(), cls.decorated.as_str(), slot_u32));
-            }
-        }
-    }
+    let Some(matches) = index.method_to_vtable_hits.get(&fn_rva.0) else {
+        return Ok(None);
+    };
     if matches.is_empty() {
         return Ok(None);
     }
 
     let picked = if matches.len() == 1 {
-        matches[0]
+        &matches[0]
     } else {
-        let hierarchy = ClassHierarchy::from_rtti_classes(&catalog.classes);
         let owners: BTreeSet<String> = matches
             .iter()
             .filter_map(|(_, decorated, _)| {
-                hierarchy
+                index
+                    .hierarchy
                     .resolve_name(decorated)
                     .map(str::to_owned)
-                    .or_else(|| Some((*decorated).to_owned()))
+                    .or_else(|| Some(decorated.clone()))
             })
             .collect();
-        match hierarchy.resolve_most_base_owner(&owners) {
+        match index.hierarchy.resolve_most_base_owner(&owners) {
             Ok(base_name) => {
-                let found = matches.into_iter().find(|(name, decorated, _)| {
+                let found = matches.iter().find(|(name, decorated, _)| {
                     *name == base_name
-                        || hierarchy.resolve_name(decorated) == Some(base_name.as_str())
+                        || index.hierarchy.resolve_name(decorated) == Some(base_name.as_str())
                 });
                 match found {
                     Some(m) => m,
@@ -222,11 +555,11 @@ fn find_unique_vtable_slot(
     };
 
     let sig = Signature::VtableSlot {
-        type_name: picked.1.to_owned(),
+        type_name: picked.1.clone(),
         slot: picked.2,
     };
     if sig.validate().is_ok() && sig.resolve(image) == Ok(fn_rva) {
-        Ok(Some((picked.1.to_owned(), picked.2)))
+        Ok(Some((picked.1.clone(), picked.2)))
     } else {
         Ok(None)
     }
@@ -274,65 +607,41 @@ fn insn_in_function(image: &PeImage<'_>, function_rva: Rva, insn_rva: Rva) -> bo
 
 /// Finds all unique narrow strings referenced once by `lea r64, [rip+disp32]` inside `fn_rva`,
 /// ordered longest text first, then lexicographically.
-fn find_unique_function_string_refs(
+fn find_unique_function_string_refs_indexed(
     image: &PeImage<'_>,
-    catalog: &Catalog,
+    index: &SynthesisIndex,
     fn_rva: Rva,
 ) -> Vec<(String, Rva)> {
-    let mut text_counts: HashMap<String, usize> = HashMap::new();
-    for (_, text) in discover::data_strings(image) {
-        *text_counts.entry(text).or_default() += 1;
-    }
+    let mut candidates = index
+        .function_string_refs
+        .get(&fn_rva.0)
+        .cloned()
+        .unwrap_or_default();
 
-    let mut candidates: Vec<(String, Rva)> = Vec::new();
-    for cs in &catalog.strings {
-        if cs.wide || text_counts.get(&cs.text).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        let [only] = cs.uses.as_slice() else {
-            continue;
-        };
-        let inside = match only.function {
-            Some(owner) => owner == fn_rva,
-            None => insn_in_function(image, fn_rva, only.insn),
-        };
-        if inside {
-            candidates.push((cs.text.clone(), only.insn));
-        }
-    }
-
-    if candidates.is_empty() && catalog.strings.is_empty() {
-        let unique_texts: Vec<(Rva, String)> = discover::data_strings(image)
-            .into_iter()
-            .filter(|(_, text)| text_counts.get(text).copied().unwrap_or(0) == 1)
-            .collect();
-        let targets: HashSet<u32> = unique_texts.iter().map(|(r, _)| r.0).collect();
-        let refs = discover::lea_refs_to(image, &targets);
-        for (rva, text) in unique_texts {
-            if let Some(insns) = refs.get(&rva.0) {
-                if let [only_insn] = insns.as_slice() {
-                    if insn_in_function(image, fn_rva, Rva(*only_insn)) {
-                        candidates.push((text, Rva(*only_insn)));
-                    }
-                }
+    if (image.runtime_function_count() == 0 || image.function_start(fn_rva.0).is_none())
+        && !index.unowned_string_refs.is_empty()
+    {
+        for (text, insn) in &index.unowned_string_refs {
+            if insn_in_function(image, fn_rva, *insn) {
+                candidates.push((text.clone(), *insn));
             }
         }
+        candidates.sort_by(|a, b| {
+            std::cmp::Reverse(a.0.len())
+                .cmp(&std::cmp::Reverse(b.0.len()))
+                .then_with(|| a.0.cmp(&b.0))
+        });
     }
 
-    candidates.sort_by(|a, b| {
-        std::cmp::Reverse(a.0.len())
-            .cmp(&std::cmp::Reverse(b.0.len()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
     candidates
 }
 
 fn propose_function_string_ref(
     image: &PeImage<'_>,
-    catalog: &Catalog,
+    index: &SynthesisIndex,
     fn_rva: Rva,
 ) -> Option<Signature> {
-    let hits: Vec<StringHit> = find_unique_function_string_refs(image, catalog, fn_rva)
+    let hits: Vec<StringHit> = find_unique_function_string_refs_indexed(image, index, fn_rva)
         .into_iter()
         .map(|(text, insn)| StringHit {
             rva: Rva(0),
@@ -403,6 +712,20 @@ pub fn synthesize_function_locators(
     catalog: &Catalog,
     target_rva: Rva,
 ) -> Result<SynthesizedLocators, String> {
+    let index = SynthesisIndex::build(image, catalog);
+    synthesize_function_locators_indexed(image, &index, target_rva)
+}
+
+/// Indexed variant of [`synthesize_function_locators`] reusing a precomputed [`SynthesisIndex`].
+///
+/// # Errors
+/// Returns an error if `target_rva` is invalid/mid-function, no valid unique signature
+/// can be synthesized, or `check_locators` rejects the resulting set.
+pub fn synthesize_function_locators_indexed(
+    image: &PeImage<'_>,
+    index: &SynthesisIndex,
+    target_rva: Rva,
+) -> Result<SynthesizedLocators, String> {
     TargetKind::Function.check(image, target_rva)?;
     if image.runtime_function_count() > 0 {
         if let Some(start) = image.function_start(target_rva.0) {
@@ -417,7 +740,7 @@ pub fn synthesize_function_locators(
     let mut signatures = Vec::new();
     let mut warnings = Vec::new();
 
-    match find_unique_vtable_slot(image, catalog, target_rva) {
+    match find_unique_vtable_slot_indexed(image, index, target_rva) {
         Ok(Some((type_name, slot))) => {
             let sig = Signature::VtableSlot { type_name, slot };
             if check_locators(
@@ -435,7 +758,7 @@ pub fn synthesize_function_locators(
         Err(warn) => warnings.push(warn),
     }
 
-    if let Some(sig) = propose_function_string_ref(image, catalog, target_rva) {
+    if let Some(sig) = propose_function_string_ref(image, index, target_rva) {
         if check_locators(
             image,
             TargetKind::Function,
@@ -476,12 +799,29 @@ pub fn synthesize_function_locators(
         ));
     }
 
+    let icf_shared = index.icf_rvas.contains(&target_rva.0);
+    let recommended_hook = if icf_shared {
+        warnings.push("RVA appears ICF-shared; inline prologue detours disabled".to_owned());
+        let has_vtable_slot = signatures
+            .iter()
+            .any(|s| matches!(s, Signature::VtableSlot { .. }));
+        Some(if has_vtable_slot {
+            HookPreference::RdataVtableSlot
+        } else {
+            HookPreference::IntraFuncCallSite
+        })
+    } else {
+        Some(HookPreference::InlinePrologue)
+    };
+
     Ok(SynthesizedLocators {
         kind: TargetKind::Function,
         expected: target_rva,
         signatures,
         orthogonal_kinds,
         warnings,
+        icf_shared,
+        recommended_hook,
     })
 }
 
@@ -772,13 +1112,13 @@ fn propose_field_pattern_for_site(
 
 fn synthesize_single_field_site(
     image: &PeImage<'_>,
-    catalog: &Catalog,
+    index: &SynthesisIndex,
     expected_offset: u32,
     decoded: &DecodedFieldSite,
 ) -> Option<(Signature, Option<String>)> {
     // 1. Prefer RTTI VtableSlot anchor (resilient to both body rewrites and disp8<->disp32).
     if let Ok(Some((type_name, slot))) =
-        find_unique_vtable_slot(image, catalog, Rva(decoded.function_rva))
+        find_unique_vtable_slot_indexed(image, index, Rva(decoded.function_rva))
     {
         let sig = Signature::FieldInsn {
             pattern: None,
@@ -803,7 +1143,7 @@ fn synthesize_single_field_site(
 
     // 2. Prefer unique StringRef anchor.
     for (text, lea_rva) in
-        find_unique_function_string_refs(image, catalog, Rva(decoded.function_rva))
+        find_unique_function_string_refs_indexed(image, index, Rva(decoded.function_rva))
     {
         let candidate = if lea_rva.0 <= decoded.site_rva {
             let mut steps = 0u16;
@@ -885,6 +1225,21 @@ pub fn synthesize_field_locators(
     expected_offset: u32,
     sites: &[FieldAccessSite],
 ) -> Result<SynthesizedLocators, String> {
+    let index = SynthesisIndex::build(image, catalog);
+    synthesize_field_locators_indexed(image, &index, expected_offset, sites)
+}
+
+/// Indexed variant of [`synthesize_field_locators`] reusing a precomputed [`SynthesisIndex`].
+///
+/// # Errors
+/// Returns an error if `expected_offset` exceeds `MAX_FIELD_OFFSET`, no accessing site
+/// produces a valid `FieldInsn` locator, or `check_locators` rejects the combined set.
+pub fn synthesize_field_locators_indexed(
+    image: &PeImage<'_>,
+    index: &SynthesisIndex,
+    expected_offset: u32,
+    sites: &[FieldAccessSite],
+) -> Result<SynthesizedLocators, String> {
     TargetKind::FieldOffset.check(image, Rva(expected_offset))?;
     if sites.is_empty() {
         return Err("no field access sites provided for synthesis".to_owned());
@@ -906,7 +1261,7 @@ pub fn synthesize_field_locators(
             }
         };
         let Some((sig, maybe_warn)) =
-            synthesize_single_field_site(image, catalog, expected_offset, &decoded)
+            synthesize_single_field_site(image, index, expected_offset, &decoded)
         else {
             warnings.push(format!(
                 "no unique FieldInsn anchor found for site 0x{:X} in function 0x{:X}",
@@ -960,6 +1315,8 @@ pub fn synthesize_field_locators(
         signatures,
         orthogonal_kinds,
         warnings,
+        icf_shared: false,
+        recommended_hook: None,
     })
 }
 
@@ -981,6 +1338,7 @@ pub fn synthesize_table_draft(
     let mut summaries = Vec::new();
     let mut failed = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
+    let index = SynthesisIndex::build(image, catalog);
 
     for req in requests {
         if !seen_ids.insert(req.id.clone()) {
@@ -990,9 +1348,11 @@ pub fn synthesize_table_draft(
             ));
         }
         let synth_res = match req.kind {
-            TargetKind::Function => synthesize_function_locators(image, catalog, req.expected),
+            TargetKind::Function => {
+                synthesize_function_locators_indexed(image, &index, req.expected)
+            }
             TargetKind::FieldOffset => {
-                synthesize_field_locators(image, catalog, req.expected.0, &req.field_sites)
+                synthesize_field_locators_indexed(image, &index, req.expected.0, &req.field_sites)
             }
             TargetKind::Data | TargetKind::Vtable => Err(format!(
                 "automatic locator synthesis supports Function and FieldOffset, not {:?}",
@@ -1002,10 +1362,13 @@ pub fn synthesize_table_draft(
 
         match synth_res {
             Ok(synth) => {
-                table.anchors.insert(
-                    req.id.clone(),
-                    Anchor::new(req.kind, synth.signatures.clone()),
-                );
+                let mut anchor = Anchor::new(req.kind, synth.signatures.clone());
+                anchor.icf_shared = synth.icf_shared;
+                anchor.hook_mechanism = synth.recommended_hook;
+                if !synth.icf_shared && req.kind == TargetKind::Function {
+                    anchor.prologue = capture_prologue_invariant(image, req.expected);
+                }
+                table.anchors.insert(req.id.clone(), anchor);
                 let mut warnings = synth.warnings;
                 if synth.orthogonal_kinds < 2 && !warnings.iter().any(|w| w.contains("orthogonal"))
                 {

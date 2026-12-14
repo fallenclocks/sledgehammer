@@ -17,7 +17,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sledgehammer_discover::live::{harvest_image, Harvest, MergeCounts};
+use sledgehammer_discover::live::{
+    harvest_image, harvest_structure_with_catalog, Harvest, MergeCounts,
+};
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -76,6 +78,26 @@ impl Harvester {
         first: Duration,
         every: Option<Duration>,
     ) -> std::io::Result<Self> {
+        Self::start_with_structure(out, None, 0, exe, first, every)
+    }
+
+    /// Waits `first` (cancellable), then harvests the main module of this process into
+    /// `out` (JSON, see [`sledgehammer_discover::live::Harvest`]) and optionally runs
+    /// [`sledgehammer_discover::live::harvest_structure`] on the in-memory module copy
+    /// before dropping it, atomically writing metadata-only `sledgehammer.structure/2`
+    /// JSON to `structure_out`. The memory copy never leaves RAM.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be started.
+    pub fn start_with_structure(
+        out: PathBuf,
+        structure_out: Option<PathBuf>,
+        max_structure_functions: usize,
+        exe: PathBuf,
+        first: Duration,
+        every: Option<Duration>,
+    ) -> std::io::Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         let results: Results = Arc::default();
         let (flag, sink) = (Arc::clone(&cancel), Arc::clone(&results));
@@ -111,7 +133,15 @@ impl Harvester {
                         "in-process, {pass} pass(es), the last {} s after the first frame",
                         begun.elapsed().as_secs()
                     );
-                    push(run(&out, &sha, &taken, pass, &mut merged));
+                    push(run(
+                        &out,
+                        structure_out.as_deref(),
+                        max_structure_functions,
+                        &sha,
+                        &taken,
+                        pass,
+                        &mut merged,
+                    ));
                     match every {
                         Some(e) if !e.is_zero() => next = begun.elapsed() + e,
                         _ => return,
@@ -160,8 +190,39 @@ impl Drop for Harvester {
     }
 }
 
+fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .ok_or_else(|| format!("{}: missing file name", path.display()))?;
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+        writer
+            .flush()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let inner = writer
+            .into_inner()
+            .map_err(|e| format!("{}: {}", tmp.display(), e.error()))?;
+        inner
+            .sync_all()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
 fn run(
     out: &std::path::Path,
+    structure_out: Option<&std::path::Path>,
+    max_structure_functions: usize,
     sha: &str,
     taken: &str,
     pass: u32,
@@ -171,6 +232,9 @@ fn run(
     let (base, copy, unreadable) = copy_main_module()?;
     let image = PeImage::from_mapped(&copy, base).map_err(|e| e.to_string())?;
     let h = harvest_image(&image, sha, taken);
+    let structure_batch = structure_out.map(|_| {
+        harvest_structure_with_catalog(&image, sha, &h.catalog, &[], max_structure_functions)
+    });
     let image_bytes = copy.len() as u64;
     drop(image);
     drop(copy);
@@ -194,13 +258,11 @@ fn run(
     let Some(m) = merged.as_ref() else {
         return Err("nothing harvested".into());
     };
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_json_atomic(out, m)?;
+    if let (Some(path), Some(batch)) = (structure_out, structure_batch) {
+        batch.validate_structural()?;
+        write_json_atomic(path, &batch)?;
     }
-    let tmp = out.with_extension("tmp");
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    serde_json::to_writer(std::io::BufWriter::new(file), m).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))?;
     let counts = m.catalog.counts();
     Ok(HarvestSummary {
         pass,
@@ -276,4 +338,45 @@ fn copy_main_module() -> Result<(u64, Vec<u8>, u64), String> {
         at = end;
     }
     Ok((base, copy, unreadable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sledgehammer_discover::structure_v2::{StructureBatch, STRUCTURE_V2_SCHEMA};
+
+    #[test]
+    fn start_with_structure_emits_metadata_only_structure_v2() {
+        let dir = std::env::temp_dir().join(format!("sh-harvest-struct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("harvest.json");
+        let struct_out = dir.join("structure.json");
+        let exe = std::env::current_exe().unwrap();
+
+        let h = Harvester::start_with_structure(
+            out.clone(),
+            Some(struct_out.clone()),
+            16,
+            exe,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        let results = h.join();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok(), "{results:?}");
+
+        let harvest_bytes = std::fs::read(&out).unwrap();
+        let _harvest: Harvest = serde_json::from_slice(&harvest_bytes).unwrap();
+
+        let struct_bytes = std::fs::read(&struct_out).unwrap();
+        let batch = StructureBatch::parse(&struct_bytes).unwrap();
+        assert_eq!(batch.schema, STRUCTURE_V2_SCHEMA);
+        assert_eq!(batch.provider, "sledgehammer.live_flow");
+        assert!(!batch.settings.c_output);
+        assert_eq!(batch.settings.analysis_mode, "in_memory_flow");
+        assert!(batch.functions.len() <= 16);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

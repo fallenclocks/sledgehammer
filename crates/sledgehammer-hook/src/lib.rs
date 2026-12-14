@@ -17,7 +17,9 @@
 //! The trait matches fable-ext's `HookBackend` (create, enable, disable), so a
 //! framework that already has one implements it by delegating.
 
+pub mod ledger;
 mod prologue;
+pub mod vtable;
 
 #[cfg(windows)]
 mod minhook_backend;
@@ -26,7 +28,11 @@ mod target_inspect;
 
 use std::fmt;
 
+pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_ENTRIES};
 pub use prologue::{decode_jump, JumpKind, PrologueJump};
+pub use vtable::{
+    InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,
+};
 
 #[cfg(windows)]
 pub use minhook_backend::MinHookBackend;
@@ -80,8 +86,79 @@ pub enum HookErrorKind {
     MemoryAlloc,
     /// The engine could not change the target's page protection.
     MemoryProtect,
+    /// The target is folded by ICF with one or more unrelated functions, so an
+    /// inline prologue hook was refused; use a vtable-slot or call-site hook.
+    IcfSharedTarget,
     /// Any other engine error; the message has the details.
     Other,
+}
+
+/// Declarative description of how a hook redirects execution.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HookMechanism {
+    /// Overwrites the target function's prologue bytes in `.text`.
+    InlinePrologue,
+    /// Rewrites a single `E8 rel32` call site inside a caller at `call_rva` in `.text`.
+    IntraFuncCallSite {
+        /// RVA of the patched `E8 rel32` call instruction.
+        call_rva: u32,
+    },
+    /// Swaps a single slot pointer in a `.rdata` vtable (zero `.text` bytes modified).
+    RdataVtableSlot {
+        /// Zero-based slot index within the vtable.
+        slot: usize,
+    },
+    /// Swaps one object instance's vtable pointer to a shadow vtable copy
+    /// (zero `.text` bytes modified, zero `.rdata` bytes modified).
+    InstanceShadowVtable {
+        /// Zero-based hooked slot index within the shadow vtable.
+        slot: usize,
+    },
+}
+
+impl HookMechanism {
+    /// Returns `true` when installing this mechanism modifies executable `.text` bytes.
+    #[must_use]
+    pub const fn modifies_text(self) -> bool {
+        match self {
+            Self::InlinePrologue | Self::IntraFuncCallSite { .. } => true,
+            Self::RdataVtableSlot { .. } | Self::InstanceShadowVtable { .. } => false,
+        }
+    }
+}
+
+/// Guardrail policy evaluated before creating an inline prologue hook.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HookGuardPolicy {
+    /// Whether the target address is shared by multiple ICF-folded functions.
+    pub icf_shared: bool,
+    /// Explicit override permitting an inline prologue hook on an ICF-shared target.
+    pub allow_inline_on_icf: bool,
+}
+
+/// Creates a hook through `backend`, failing closed with
+/// [`HookErrorKind::IcfSharedTarget`] when `policy.icf_shared` is set and
+/// `policy.allow_inline_on_icf` is `false`.
+///
+/// Refused targets never invoke `backend` and never modify target bytes; callers
+/// should switch to a [`HookMechanism::RdataVtableSlot`],
+/// [`HookMechanism::InstanceShadowVtable`], or [`HookMechanism::IntraFuncCallSite`]
+/// hook instead.
+pub fn guarded_create(
+    backend: &dyn HookBackend,
+    target: usize,
+    detour: usize,
+    policy: HookGuardPolicy,
+) -> Result<usize, HookError> {
+    if policy.icf_shared && !policy.allow_inline_on_icf {
+        return Err(HookError::new(
+            HookErrorKind::IcfSharedTarget,
+            format!(
+                "refusing inline prologue hook at {target:#x}: target is ICF-shared with other functions; use a vtable-slot or intra-function call-site hook instead"
+            ),
+        ));
+    }
+    backend.create(target, detour)
 }
 
 /// A failed hook operation: a [`HookErrorKind`] plus a message for logs.

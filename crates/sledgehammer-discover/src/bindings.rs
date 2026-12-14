@@ -20,10 +20,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_scan::{Anchor, AnchorTable, BuildEntry, PeImage, Rva, Signature, TargetKind};
+use sledgehammer_scan::{
+    Anchor, AnchorTable, BuildEntry, HookPreference, PeImage, Rva, Signature, TargetKind,
+};
 
 use crate::catalog::Catalog;
 use crate::discover::{data_strings, propose_signatures, CodeRef, StringHit};
+use crate::locator_synth::detect_icf_shared_rvas;
 use crate::naming::{Evidence, NameBook, NameRecord};
 
 /// Most parameters a [`FnSig`] may have.
@@ -383,6 +386,7 @@ pub fn bind(
         *name_count.entry(r.name.as_str()).or_default() += 1;
     }
 
+    let icf_shared_rvas = detect_icf_shared_rvas(catalog);
     let mut table = AnchorTable::new();
     let mut offsets = BTreeMap::new();
     let mut bound = Vec::new();
@@ -439,10 +443,20 @@ pub fn bind(
             record.name.clone()
         };
         let signature_kinds = signatures.iter().map(signature_kind).collect();
-        table.anchors.insert(
-            anchor_key.clone(),
-            Anchor::new(TargetKind::Function, signatures),
-        );
+        let mut anchor = Anchor::new(TargetKind::Function, signatures);
+        if icf_shared_rvas.contains(&rva.0) {
+            let has_vtable_slot = anchor
+                .signatures
+                .iter()
+                .any(|s| matches!(s, Signature::VtableSlot { .. }));
+            anchor.icf_shared = true;
+            anchor.hook_mechanism = Some(if has_vtable_slot {
+                HookPreference::RdataVtableSlot
+            } else {
+                HookPreference::IntraFuncCallSite
+            });
+        }
+        table.anchors.insert(anchor_key.clone(), anchor);
         offsets.insert(anchor_key.clone(), rva);
         bound.push(BoundName {
             anchor: anchor_key,

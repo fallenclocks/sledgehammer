@@ -19,6 +19,14 @@ The entry must be indexed on disk. A trace-only location can still be investigat
 * The existing data-flow analysis follows up to four direct helper targets. A group shares an argument identity **within the root function**, a dereference path, displacement and width. An unresolved path keeps competing offsets separate. A read, a write and taking an address have distinct meanings. Width alone cannot establish a type.
 * Project field uses are grouped only when both source identity and field key match. Model-origin observations are excluded. Use `inspect-struct` to check possible overlaps. The packet is a partial view, with up to 32 observed groups and eight uses per group.
 
+### Chained `.pdata` cold-chunk stitching (`UNW_FLAG_CHAININFO`)
+
+MSVC PGO, shrink-wrapped, and split functions place cold blocks in separate `.pdata` `RUNTIME_FUNCTION` ranges linked back to their primary entry with `UNW_FLAG_CHAININFO`:
+
+* `PeImage::is_chained_fragment`, `PeImage::primary_function_start` (walking unwind chains with cycle detection up to depth `32`), and `PeImage::function_ranges` resolve every valid executable fragment back to its primary function start RVA.
+* `cfg::FunctionIndex::from_image` groups all valid executable `.pdata` fragments by primary function in a single `O(N)` pass. `cfg::build_ranges` (called by `cfg::from_image` and `cfg::from_image_indexed`) stitches sorted, non-overlapping primary and cold chunks up to `MAX_FUNCTION_BYTES` (`64 KiB` total across chunks), turning cross-chunk branches into local `Exit::Branch` edges rather than false `Exit::Tail` exits.
+* `repair::RepairContext` retains precomputed `FunctionIndex` tables for both baseline and new builds so patch-day body similarity, n-grams, string references, and anchor-instruction searches span every chained fragment of a split function.
+
 ## Exchange calls and fields with a local tool
 
 Use the JSON envelope directly or map a local export to the following UTF-8 CSV columns. Each file describes one executable digest, tool and version. Replace the example digest with the lowercase SHA-256 of the original executable. Convert virtual addresses to relative addresses in the exporting tool.
@@ -71,6 +79,14 @@ Run targeted P-Code extraction against specific RVAs or a `TargetRequest` plan w
 * **Validation and resumable cache:** validates EXE SHA-256, `image_base`, and PE executable sections before accepting results. Per-function hypotheses are cached under `<project>/structure/v2/` and tracked in `ledger.json` unless `--no-cache` is passed.
 * **Explicit failure and isolation rules:** every requested function records an explicit status (`ok`, `timeout`, `unsupported`, `incomplete`, or `unmapped`). `sledgehammer.structure/2` batches are strictly excluded from `observations.json`; correlated static agreement between native analysis and P-Code never counts as independent verification.
 
+## Metadata-only live structural harvesting (`sledgehammer.live_flow`)
+
+On disk-scrambled builds where offline file analysis sees little valid code, `sledgehammer-discover` and `sledgehammer-recorder` can produce `sledgehammer.structure/2` metadata directly from a transient in-memory copy of the loaded module without invoking Ghidra or writing code to disk:
+
+* **In-memory native flow analysis:** `live::harvest_structure` (and `live::harvest_structure_with_catalog`, reusing a harvested `Catalog`) builds a `cfg::FunctionIndex`, decodes each target's stitched primary + chained `.pdata` ranges via `cfg::from_image_indexed`, and runs bounded `flow::analyze_with_helpers` (up to `4` direct/tail helper targets per function) over a `PeImage`—including loader-mapped copies (`PeImage::from_mapped`).
+* **Clean-room `sledgehammer.structure/2` output:** emits `provider: "sledgehammer.live_flow"`, `analysis_mode: "in_memory_flow"`, `simplify_style: "live_flow"`, `jdk_version: "none"`, `c_output: false`, and canonical ASLR-independent `image_base: image.preferred_image_base()`. When `targets` is empty, RTTI virtual-method targets are prioritized ahead of registry targets up to `max_functions` (capped at `MAX_FUNCTIONS`).
+* **In-process capture:** `Harvester::start_with_structure` copies the loaded main module into a private RAM buffer on a `THREAD_PRIORITY_LOWEST` background thread, runs `live::harvest_image` and `live::harvest_structure_with_catalog`, drops the memory copy immediately, runs `validate_structural()`, and atomically writes the metadata-only JSON to `structure_out`. Zero code bytes, disassembly, pseudocode, or memory dumps ever leave RAM or touch disk.
+
 ## Two-build structural diff (`sledgehammer.struct-diff/1`)
 
 Compare a baseline build and a current build without mutating either single-build project or carrying forward old review approvals:
@@ -106,3 +122,10 @@ Extract deterministic virtual-method seeds and synthesize a static, unverified o
 * **P3.3 bounded pointer and singleton propagation:** propagates inferred `this`/struct types across call edges and global singletons up to `--max-hops` (default `3`, hard maximum `4`), scrubbing and failing closed on conflicting type assignments.
 * **P3.4 draft ABI and contract extraction:** emits static `AbiDraft` parameter/return shapes and draft `Contract` records. All outputs remain static unverified hypotheses (`verified: false`) and never enter `observations.json` or authorize bindings on their own.
 * **P3.5 `--harvest` runtime bridge:** for disk-scrambled binaries (such as RDR2), pass `--harvest <harvest.json>` to `rtti-targets` and `object-graph` to seed RTTI hierarchies and virtual methods from an in-game harvest without requiring unscrambled disk code.
+
+## `/OPT:ICF` detection and prologue invariant capture
+
+During locator synthesis and binding (`locator_synth` and `bindings`), `sledgehammer-discover` flags linker-folded targets and captures instruction-boundary prologue invariants for O(1) runtime verification:
+
+* **`/OPT:ICF` `icf_shared` tagging:** `locator_synth::detect_icf_shared_rvas` (also cached in `SynthesisIndex::build`) flags a function RVA as `icf_shared` when (1) two or more unrelated RTTI classes in `ClassHierarchy` share that exact primary-vtable method RVA, (2) one class references that RVA in two or more distinct vtable slots, or (3) two or more distinct registry entry names map to that RVA. `synthesize_function_locators`, `synthesize_table_draft`, and `bindings::bind` set `icf_shared: true` and steer `hook_mechanism` away from `inline_prologue` (`rdata_vtable_slot` when a `VtableSlot` signature exists, otherwise `intra_func_call_site`).
+* **`iced_x86` masked prologue invariants:** `locator_synth::capture_prologue_invariant` decodes complete x64 instructions from the function entry (bounded by `.pdata` extent, `0xCC` padding, return/unconditional-branch terminators, and `8..=16` bytes total with at least `4` concrete bytes), wildcarding RIP-relative memory displacements, near branch targets, and 64-bit pointer immediates. `synthesize_table_draft` attaches the validated `BytePattern` to non-ICF `Function` anchors for O(1) startup checks (`matches_bytes_at`) and `compile-runtime` emission (see [AGREEMENT.md](AGREEMENT.md)).

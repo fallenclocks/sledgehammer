@@ -28,6 +28,8 @@ pub enum ShStatus {
     SinglePlayerGateTripped = 5,
     /// An argument was invalid.
     InvalidArgument = 6,
+    /// A capability domain was quarantined because one or more anchors failed.
+    DomainQuarantined = 7,
 }
 
 impl ShStatus {
@@ -46,6 +48,7 @@ impl ShStatus {
             4 => ShStatus::SehFaultCaught,
             5 => ShStatus::SinglePlayerGateTripped,
             6 => ShStatus::InvalidArgument,
+            7 => ShStatus::DomainQuarantined,
             _ => return None,
         })
     }
@@ -57,11 +60,11 @@ mod tests {
 
     #[test]
     fn raw_values_round_trip() {
-        for raw in 0..=6 {
+        for raw in 0..=7 {
             let status = ShStatus::from_raw(raw).expect("known value");
             assert_eq!(status as u32, raw);
         }
-        assert_eq!(ShStatus::from_raw(7), None);
+        assert_eq!(ShStatus::from_raw(8), None);
     }
 
     #[test]

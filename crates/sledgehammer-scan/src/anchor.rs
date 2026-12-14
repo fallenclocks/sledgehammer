@@ -17,9 +17,19 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
+use crate::pattern::BytePattern;
 use crate::pe::PeImage;
 use crate::rva::Rva;
 use crate::sig::{Signature, MAX_FIELD_OFFSET};
+
+/// Maximum byte length of a capability domain name.
+pub const MAX_DOMAIN_LEN: usize = 64;
+/// Minimum byte length of an anchor prologue invariant.
+pub const MIN_PROLOGUE_LEN: usize = 4;
+/// Maximum byte length of an anchor prologue invariant.
+pub const MAX_PROLOGUE_LEN: usize = 32;
+/// Minimum number of concrete (non-wildcard) bytes required in a prologue invariant.
+pub const MIN_PROLOGUE_CONCRETE_BYTES: usize = 2;
 
 /// What an anchor points at. Drives bounds checks after resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,6 +81,111 @@ impl TargetKind {
     }
 }
 
+/// Preferred hook mechanism for an anchor, used to guard against unsafe
+/// hook choices (such as inline prologue detours on `/OPT:ICF`-folded targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPreference {
+    /// Inline prologue detour at the resolved function entry.
+    InlinePrologue,
+    /// Call-site patch inside a caller rather than the shared callee prologue.
+    IntraFuncCallSite,
+    /// Read-only `.rdata` vtable slot replacement.
+    RdataVtableSlot,
+    /// Per-instance shadow vtable swap.
+    InstanceShadowVtable,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub(crate) fn validate_domain(domain: &str) -> Result<(), String> {
+    if domain.is_empty() {
+        return Err("domain must not be empty".to_owned());
+    }
+    if domain.len() > MAX_DOMAIN_LEN {
+        return Err(format!(
+            "domain '{domain}' exceeds {MAX_DOMAIN_LEN} bytes ({})",
+            domain.len()
+        ));
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("domain '{domain}' must match ASCII [a-z0-9._-]"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_prologue(prologue: &BytePattern, kind: TargetKind) -> Result<(), String> {
+    if kind == TargetKind::FieldOffset {
+        return Err("prologue invariant is not allowed on field_offset anchors".to_owned());
+    }
+    let len = prologue.len();
+    if !(MIN_PROLOGUE_LEN..=MAX_PROLOGUE_LEN).contains(&len) {
+        return Err(format!(
+            "prologue length {len} must be within {MIN_PROLOGUE_LEN}..={MAX_PROLOGUE_LEN} bytes"
+        ));
+    }
+    let concrete = prologue.mask().iter().filter(|&&m| m).count();
+    if concrete < MIN_PROLOGUE_CONCRETE_BYTES {
+        return Err(format!(
+            "prologue must contain at least {MIN_PROLOGUE_CONCRETE_BYTES} concrete bytes (found {concrete})"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_hook_mechanism(
+    kind: TargetKind,
+    icf_shared: bool,
+    hook_mechanism: Option<HookPreference>,
+) -> Result<(), String> {
+    if hook_mechanism == Some(HookPreference::InlinePrologue) {
+        if kind != TargetKind::Function {
+            return Err(format!(
+                "inline_prologue hook mechanism is only valid on function anchors (got {})",
+                kind.as_str()
+            ));
+        }
+        if icf_shared {
+            return Err("icf_shared anchor cannot use inline_prologue hook mechanism".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Checks in O(1) that the bytes directly at `rva` in `image` match `pattern`.
+///
+/// Performs a single bounded local read of `pattern.len()` bytes with zero section scanning.
+pub fn matches_bytes_at(
+    image: &PeImage<'_>,
+    rva: Rva,
+    pattern: &BytePattern,
+) -> Result<(), String> {
+    let Some(bytes) = image.read(rva, pattern.len()) else {
+        return Err(format!(
+            "cannot read {} prologue bytes at RVA {rva}",
+            pattern.len()
+        ));
+    };
+    if pattern.matches_at(bytes, 0) {
+        Ok(())
+    } else {
+        let actual = bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Err(format!(
+            "prologue mismatch at RVA {rva}: expected '{pattern}', got '{actual}'"
+        ))
+    }
+}
+
 /// One thing to find on every build: its kind and the signatures that locate it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,17 +194,64 @@ pub struct Anchor {
     pub kind: TargetKind,
     /// Signatures, tried in order on builds whose offsets are not known.
     pub signatures: Vec<Signature>,
+    /// Optional capability domain name (e.g. `"combat"`, `"world_clock"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Optional 4..=32-byte prologue invariant verified in O(1) directly at the target RVA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prologue: Option<BytePattern>,
+    /// Marks `/OPT:ICF`-folded RVAs where inline prologue detours are unsafe.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub icf_shared: bool,
+    /// Declarative preferred hook mechanism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_mechanism: Option<HookPreference>,
 }
 
 impl Anchor {
     /// Creates an anchor.
     #[must_use]
     pub fn new(kind: TargetKind, signatures: Vec<Signature>) -> Self {
-        Self { kind, signatures }
+        Self {
+            kind,
+            signatures,
+            domain: None,
+            prologue: None,
+            icf_shared: false,
+            hook_mechanism: None,
+        }
     }
 
-    /// Validates the signatures against the kind: at least one, each well formed, and
-    /// `field_disp` signatures exactly when the kind is `field_offset`.
+    /// Assigns a capability domain name to this anchor.
+    #[must_use]
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = Some(domain.into());
+        self
+    }
+
+    /// Assigns an O(1) prologue invariant pattern to this anchor.
+    #[must_use]
+    pub fn with_prologue(mut self, prologue: BytePattern) -> Self {
+        self.prologue = Some(prologue);
+        self
+    }
+
+    /// Marks whether this anchor's RVA may be `/OPT:ICF`-folded with other functions.
+    #[must_use]
+    pub fn with_icf_shared(mut self, icf_shared: bool) -> Self {
+        self.icf_shared = icf_shared;
+        self
+    }
+
+    /// Sets the declarative preferred hook mechanism for this anchor.
+    #[must_use]
+    pub fn with_hook_mechanism(mut self, hook_mechanism: HookPreference) -> Self {
+        self.hook_mechanism = Some(hook_mechanism);
+        self
+    }
+
+    /// Validates the signatures against the kind and checks hardening metadata
+    /// (`domain`, `prologue`, and `icf_shared` vs `hook_mechanism`).
     pub fn validate(&self) -> Result<(), String> {
         if self.signatures.is_empty() {
             return Err("needs at least one fallback signature".to_owned());
@@ -109,6 +271,13 @@ impl Anchor {
                 ));
             }
         }
+        if let Some(domain) = &self.domain {
+            validate_domain(domain)?;
+        }
+        if let Some(prologue) = &self.prologue {
+            validate_prologue(prologue, self.kind)?;
+        }
+        validate_hook_mechanism(self.kind, self.icf_shared, self.hook_mechanism)?;
         Ok(())
     }
 }

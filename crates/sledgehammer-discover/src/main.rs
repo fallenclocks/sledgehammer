@@ -58,6 +58,10 @@ Private offline projects (share only the report's counts.json):
         [--out-report <report.json>] [--json]
                                         run patch-day regeneration and fail-closed repair
                                         using optional two-build structural diff
+  compile-runtime --table <anchors.json> --exe <game.exe> --out <runtime.json>
+        [--prologue-len N] [--json]
+                                        compile a stripped O(1) runtime lookup table
+                                        (sledgehammer.runtime-table/1) for one exact build
   differential --recordings <folder> --plan <json> [--limit N]
   freeze --recordings <folder> --plan <proposal.json>
   compare [--project <project>] --recordings <folder> --plan <json>
@@ -335,6 +339,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "patch-diff" {
         return run_patch_diff(rest);
+    }
+    if command == "compile-runtime" {
+        return run_compile_runtime(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -2868,6 +2875,137 @@ fn run_patch_diff(args: &[String]) -> Result<ExitCode, String> {
         if let Some(out_report) = flags.get("--out-report") {
             println!("  out-report: {out_report}");
         }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_pretty_json_atomic<T: Serialize>(out_file: &str, value: &T) -> Result<(), String> {
+    use std::io::Write;
+    let out_p = Path::new(out_file);
+    let parent = out_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("{out_file}: {e}"))?;
+    tmp.persist(out_p)
+        .map_err(|e| format!("{out_file}: {}", e.error))?;
+    Ok(())
+}
+
+fn run_compile_runtime(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_scan::{AnchorTable, RuntimeTable};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for compile-runtime: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--table" | "--exe" | "--out" | "--prologue-len")
+            || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for compile-runtime: {flag}"
+            ));
+        }
+    }
+
+    let table_path = flags
+        .get("--table")
+        .copied()
+        .ok_or("compile-runtime needs --table <anchors.json>")?;
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("compile-runtime needs --exe <game.exe>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("compile-runtime needs --out <runtime.json>")?;
+    let prologue_len: usize = match flags.get("--prologue-len").copied() {
+        Some(raw) => {
+            let len: usize = raw
+                .parse()
+                .map_err(|_| "--prologue-len needs 0 or an integer in 8..=16".to_owned())?;
+            if len != 0 && !(8..=16).contains(&len) {
+                return Err(format!(
+                    "invalid --prologue-len {len} (expected 0 to disable or 8..=16)"
+                ));
+            }
+            len
+        }
+        None => 12,
+    };
+
+    let table_bytes = read_private_input_with_limit(Path::new(table_path), 64 * 1024 * 1024)?;
+    let table: AnchorTable = serde_json::from_slice(&table_bytes)
+        .map_err(|e| format!("{table_path}: invalid anchor table JSON: {e}"))?;
+    table.validate().map_err(|e| e.to_string())?;
+
+    let exe_bytes = read(exe_path)?;
+    let img = image(exe_path, &exe_bytes)?;
+    let sha = file_sha256(&exe_bytes);
+
+    let runtime = RuntimeTable::compile(&table, &sha, &img, prologue_len)?;
+    runtime.validate()?;
+    write_pretty_json_atomic(out_path, &runtime)?;
+
+    let total = runtime.entries.len();
+    let quarantined = runtime.entries.values().filter(|e| e.quarantined).count();
+    let active = total.saturating_sub(quarantined);
+    let with_prologue = runtime
+        .entries
+        .values()
+        .filter(|e| e.prologue.is_some())
+        .count();
+    let icf_shared = runtime.entries.values().filter(|e| e.icf_shared).count();
+
+    if json {
+        print(&serde_json::json!({
+            "schema": runtime.schema,
+            "build": runtime.build,
+            "table_version": runtime.table_version,
+            "entries": total,
+            "active": active,
+            "quarantined": quarantined,
+            "with_prologue": with_prologue,
+            "icf_shared": icf_shared,
+            "out": out_path,
+        }))?;
+    } else {
+        println!(
+            "compile-runtime {}: {total} entries ({active} active, {quarantined} quarantined, {with_prologue} with prologue, {icf_shared} icf_shared)\n  out: {out_path}",
+            runtime.build
+        );
     }
 
     Ok(ExitCode::SUCCESS)

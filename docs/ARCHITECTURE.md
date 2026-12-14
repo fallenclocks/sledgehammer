@@ -57,16 +57,16 @@ The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may
 | T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 (done: `ShStatus`) | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
 | T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
 | T0 | `sledgehammer-trace` | No | 1b | Gameplay trace format, episodes and trace queries |
-| T3 | `sledgehammer-recorder` | No | 1b | Background sampling recorder that writes traces (Windows) |
-| T1 | `sledgehammer-scan` | Yes | 1b | PE parsing, byte patterns, signatures (`FieldDisp` and pure-Rust `#![forbid(unsafe_code)]` x64 decoder `x64` for `FieldInsn`), RTTI enumeration, named anchors and their startup resolution. No OS dependencies, no `unsafe` |
+| T3 | `sledgehammer-recorder` | No | 1b | Background sampling recorder that writes traces, live harvests, and metadata-only `sledgehammer.structure/2` batches (Windows) |
+| T1 | `sledgehammer-scan` | Yes | 1b | PE parsing (`.pdata` chained fragments, `preferred_image_base`), byte patterns, signatures (`FieldDisp` and pure-Rust `#![forbid(unsafe_code)]` x64 decoder `x64` for `FieldInsn`), RTTI enumeration, named anchors, `ResolvePolicy`, stripped O(1) `RuntimeTable` (`sledgehammer.runtime-table/1`), and `DomainQuarantine`. No OS dependencies, no `unsafe` |
 | T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
 | T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
 | T1 | `sledgehammer-emu` | No | 4 | Sandboxed x86-64 micro-emulator for pure functions |
 | T1 | `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
-| T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, managed Ghidra P-Code toolchain/runner (`toolchain`, `ghidra`, `structure_v2`), two-build `struct_diff`, RTTI `object_graph`, `reflection` reader, `locator_synth`, and `patch_with_structure_diff`, plus the `sledgehammer-discover` command |
+| T2 | `sledgehammer-discover` | No | 1b | Discovery, regeneration, patch-day repair and drills, managed Ghidra P-Code toolchain/runner (`toolchain`, `ghidra`, `structure_v2`), two-build `struct_diff`, RTTI `object_graph`, `reflection` reader, `locator_synth` (`/OPT:ICF` tagging + `iced_x86` prologue capture), `patch_with_structure_diff`, `live::harvest_structure`, and the `sledgehammer-discover` command (`compile-runtime`, etc.) |
 | T4 | `sledgehammer-mcp` | No | 1b / 4 | MCP tool server for the AI naming stage, trace queries, play-script checks, and read-only `--research-only` conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`); live-probe tools behind `dev-` features |
 | T2 | `sledgehammer-seh` | Yes | 1 | SEH shim, guarded calls, panic catching, crashwatch |
-| T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends |
+| T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends, declarative `HookMechanism`, `guarded_create` ICF guardrails, non-`.text` vtable primitives (`InstanceShadowVtable`, `RdataVtableSlotGuard`), and lock-free `PatchLedger` (`sledgehammer.patch-ledger/1`) |
 | T2 | `sledgehammer-io` | Yes | 1 (DX12, files, save bus), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, save-boundary callback bus (`save`), `CreateFileW` and DirectStorage hooks |
 | T2 | `sledgehammer-mem` | Allocator and TLS bridge only | 3 | Engine allocator and TLS context bridge |
 | T3 | `sledgehammer-proxy` | Yes | 1 | Proxy DLL bootstrap and the single-player safety gate |
@@ -144,7 +144,10 @@ Decided Dec 11, 2026: the generic half of fable-ext's address library moves to S
 | `crates/fablex-addrlib/src/{testing,mockworld}.rs` | `sledgehammer-scan` feature `test-support` | Synthetic PE builder, sample games, the RTTI mock world. |
 | `crates/fablex-addrlib/src/{discover,regen,repair,patch}.rs` | `sledgehammer-discover` | Operate on `AnchorTable`. Patch reports keep fable-ext's JSON shape; a framework replaces the `schema` value. |
 
-A framework converts its own table into an `AnchorTable` (stable name, kind and signatures per anchor, plus known builds), calls `resolve` at startup, and calls `regenerate` or `patch` on a developer machine, then writes the results back into its own format. `sledgehammer-discover survey <exe>` prints counts that show how much a game gives the tools to work with (functions with unwind data, strings, RTTI classes, a discovery self-check); `drill <old.exe> <new.exe>` rehearses patch-day repair on two real builds of any game. Both print counts only.
+A framework converts its own table into an `AnchorTable` (stable name, kind, signatures, and optional hardening metadata per anchor, plus known builds), calls `resolve` or `resolve_with_policy` at startup, and calls `regenerate` or `patch` on a developer machine, then writes the results back into its own format. `sledgehammer-discover survey <exe>` prints counts that show how much a game gives the tools to work with (functions with unwind data, strings, RTTI classes, a discovery self-check); `drill <old.exe> <new.exe>` rehearses patch-day repair on two real builds of any game. Both print counts only.
+
+- **Offline forge table vs. compiled runtime lookup table & `ResolvePolicy`:** `AnchorTable` is the offline forge model holding full multi-signature sets, build history, and optional hardening fields (`domain`, `prologue`, `icf_shared`, `hook_mechanism`). For production boots that want zero `.text` scanning and minimal shipped metadata, `sledgehammer-discover compile-runtime` (`RuntimeTable::compile`) compiles an `AnchorTable` and verified build EXE into a stripped, single-build `sledgehammer.runtime-table/1` (`RuntimeTable`). It strips every AOB signature, string reference, and RTTI descriptor—retaining only resolved values (or explicit quarantine sentinels: `0` for address kinds, `u32::MAX` for `field_offset`), domain/ICF/hook metadata, and bounded 4–32-byte prologue invariants (auto-capturing 8–16 bytes, default 12, for functions without an explicit `prologue`). `RuntimeTable::resolve` verifies build SHA-256, kind bounds, and local prologue bytes in O(1) with zero section sweeps. When resolving an `AnchorTable` directly, `resolve_with_policy` selects between `ResolvePolicy::Standard` (default multi-signature verification + cache/scan fallback), `ResolvePolicy::KnownBuildPrologueOnly` (O(1) stored offset + kind check + local `prologue` on known builds with zero `.text` sweeps, failing closed on missing/stale offsets while still scanning unknown builds), and `ResolvePolicy::StrictKnownBuild` (zero `.text` scanning on all builds; unknown builds fail closed immediately).
+- **Capability-domain quarantine:** Anchors may declare an optional `domain` (ASCII `[a-z0-9._-]`, max 64 bytes). `Resolution::domain_quarantine` and `RuntimeTable::domain_quarantine` compute a `DomainQuarantine` set: if *any* anchor in a domain fails to resolve, is held by review holds, or is quarantined in a `RuntimeTable`, the entire domain is quarantined. `Resolution::rva_checked` and `RuntimeTable::resolve_checked` fail closed with `DomainLookupError::Quarantined` even for sibling anchors that individually resolved, preventing partial-subsystem activation. Frameworks map quarantined domains to `ShStatus::DomainQuarantined = 7`.
 
 #### Discovery pipeline (developer only)
 
@@ -158,6 +161,8 @@ Goal: no hand-mapping. Each stage feeds the next, and anything a verified stage 
 | 4. Bind eligible records above the configured floor. Each proposed anchor must resolve to the expected location. Both legacy trace labels and model guesses are excluded, even at the lowest floor. No MCP operation can supply a production signature. Gameplay IDs require separate verification. | `sledgehammer-discover::bindings`, CLI `bind` | Built |
 
 The catalog file holds game strings and class names and stays on the developer's machine; `Catalog::counts` is the shareable summary. Imports are not harvested yet (the PE import reader lives in `sledgehammer-rt`, a higher tier).
+
+For disk-scrambled binaries, `sledgehammer-recorder`'s `Harvester::start_with_structure` copies the loaded main module into a private transient RAM buffer on a lowest-priority background thread, runs `live::harvest_image` and `live::harvest_structure_with_catalog` (in-memory native CFG + bounded helper flow analysis, `provider: "sledgehammer.live_flow"`), drops the memory copy immediately, validates the batch structurally, and atomically writes metadata-only `sledgehammer.structure/2` JSON (`c_output: false`, canonical ASLR-independent `PeImage::preferred_image_base()`). Zero code bytes, disassembly, pseudocode, or memory dumps ever leave RAM or touch disk—reinforcing [section 2](#2-hard-rules) and [section 8](#8-protected-builds).
 
 ### 5.2 `sledgehammer-proxy`: bootstrap
 
@@ -190,7 +195,7 @@ The gate returns a reason enum, never an FX code, and the framework maps it to i
 - **Panics are caught** at every FFI boundary and reported as a status, never unwound into game code.
 - **A caught fault is not a recovery.** Game state may be half-changed. Callers treat `SehFaultCaught` as "stop using this code path", and never continue into a save after it.
 
-Crashwatch (`sledgehammer_seh::crashwatch`) is a small out-of-process supervisor, spawned with `CREATE_NO_WINDOW`, that writes the dump and a report when the game dies. A framework starts a `crashwatch::Session` at Stage 0; the session installs the crate's fault hooks and an unhandled-exception filter, and calls `reassert_filter` from the frame tick when the game installs its own filter later. The report, `crash_report_<unix ms>.zip`, holds `crash.dmp`, `attribution.json`, up to four named snapshots the framework keeps current (for example `load_order.json`) and the last 250 log lines. The framework supplies:
+Crashwatch (`sledgehammer_seh::crashwatch`) is a small out-of-process supervisor, spawned with `CREATE_NO_WINDOW`, that writes the dump and a report when the game dies. A framework starts a `crashwatch::Session` at Stage 0; the session installs the crate's fault hooks and an unhandled-exception filter, and calls `reassert_filter` from the frame tick when the game installs its own filter later. The report, `crash_report_<unix ms>.zip`, holds `crash.dmp`, `attribution.json`, up to four named snapshots the framework keeps current (for example `load_order.json` and `patched_rvas.json` from `sledgehammer_hook::patch_ledger().to_crashwatch_json()`) and the last 250 log lines. The framework supplies:
 
 - **The watcher's file name,** so two frameworks' watchers never collide. A framework's watcher is a three-line binary that calls `crashwatch::watcher::run`; `sledgehammer-crashwatch.exe` is Sledgehammer's own.
 - **An attributor,** called on the crash path to name the owner of a fault: it can refine a guarded call's owner, or pin an unhandled fault on the module that holds the faulting address.
@@ -212,6 +217,12 @@ pub trait HookBackend: Send + Sync {
 ```
 
 The first backend wraps MinHook (the `minhook` crate at the same version fable-ext uses, so Cargo unifies them into one copy). MinHook already patches with 5-byte `E9 rel32` jumps through a relay allocated near the target, and relocates a leading jump left by another tool. Release 1 adds detection and logging of existing detours on a target, so overlay, ReShade and frame-generation hooks show up in logs.
+
+Hardening primitives in `sledgehammer-hook` govern hook selection, non-`.text` patching, and crash attribution:
+
+- **Declarative `HookMechanism` and ICF guardrails:** `HookMechanism` classifies hooks as `InlinePrologue`, `IntraFuncCallSite { call_rva }`, `RdataVtableSlot { slot }`, or `InstanceShadowVtable { slot }`, exposing `modifies_text()` so callers can enforce zero-`.text`-patch policies. `guarded_create(backend, target, detour, HookGuardPolicy)` checks `icf_shared` before invoking `HookBackend::create` and fails closed with `HookErrorKind::IcfSharedTarget` (without touching target bytes) unless `allow_inline_on_icf` is explicitly set—steering `/OPT:ICF`-folded targets to vtable-slot or intra-function call-site hooks.
+- **Non-`.text` vtable primitives (`sledgehammer_hook::vtable`):** `InstanceShadowVtable` clones a single object's vtable to the heap (up to `MAX_SHADOW_VTABLE_SLOTS = 4096`), replaces one slot, and atomically swaps that instance's vtable pointer (`0` `.text` bytes and `0` `.rdata` bytes modified). `RdataVtableSlotGuard` atomically swaps a single vtable slot (`0` `.text` bytes modified), accepting an optional `SlotProtectFn` callback to toggle read-only `.rdata` page protection around the swap. Both guards restore the original pointer on `restore()` and `Drop`.
+- **Lock-free `PatchLedger` (`sledgehammer_hook::ledger`, schema `sledgehammer.patch-ledger/1`):** a process-wide, fixed-capacity (`MAX_LEDGER_ENTRIES = 256`), lock-free, allocation-free, zero-`unsafe` seqlock ring buffer (`patch_ledger()`) updated automatically by `MinHookBackend`, `InstanceShadowVtable`, and `RdataVtableSlotGuard` across `PatchState::{Created, Enabled, Disabled}`. `set_module_base` computes RVAs from patched virtual addresses, `active_text_patches()` filters enabled `.text`-modifying hooks, and `to_crashwatch_json()` serializes a `sledgehammer.patch-ledger/1` snapshot suitable for `crashwatch::Session::set_snapshot(..., "patched_rvas.json", ...)`.
 
 Resolving IDs to addresses is the framework's job. Sledgehammer only ever receives addresses.
 
@@ -306,6 +317,7 @@ These are designed but not built until after their gates in [section 3](#3-relea
 | `SehFaultCaught = 4` | A structured exception was caught; state may be inconsistent |
 | `SinglePlayerGateTripped = 5` | The safety gate refused to arm |
 | `InvalidArgument = 6` | Invalid argument |
+| `DomainQuarantined = 7` | A capability domain was quarantined because one or more anchors in that domain failed or were held |
 
 ### 7.2 `iced-x86` hook backend
 
@@ -313,7 +325,7 @@ A pure-Rust backend for the same `HookBackend` trait, built from backlot's `back
 
 - **Mid-function register-context hooks.** A generated thunk saves `rflags`, the general-purpose registers and `xmm0` to `xmm15` into a `#[repr(C)]` `HookContext`, calls the callback, writes back registers the callback changed, runs the relocated instructions and resumes. This reaches code that the compiler inlined deep inside a large function.
 - **Chaining.** Before patching, inspect the target for existing `E9` or `FF 25` detours and chain behind them instead of failing or corrupting them.
-- **VTable shadowing.** Swap a vtable slot in a copy of the table, changing no code bytes.
+- **VTable shadowing.** Swap a vtable slot in a copy of the table, changing no code bytes (per-instance `InstanceShadowVtable` and `.rdata` `RdataVtableSlotGuard` primitives are already implemented in `sledgehammer-hook::vtable`; see [section 5.5](#55-sledgehammer-hook)).
 - **No C dependency.**
 
 Detours prefer a 5-byte `E9 rel32` jump to a relay allocated within ±2 GiB, falling back to a 14-byte `FF 25` absolute jump only when the prologue is long enough and no nearby memory is free.
@@ -349,9 +361,10 @@ Many commercial games ship with code-integrity checks, virtualized code sections
 
 What compatibility means in practice:
 
-- **Prefer hooks that change no code bytes.** Where a game checks its own code for changes, frameworks should prefer vtable slot swaps, registration-table entries and data-pointer hooks, and place code detours only where they don't conflict with the game's checks. If a target is in a range the hook engine won't patch, it returns `GuardProtectedRange` and the framework chooses another target.
+- **Prefer hooks that change no code bytes.** Where a game checks its own code for changes, frameworks should prefer `HookMechanism::InstanceShadowVtable` (`InstanceShadowVtable`), `HookMechanism::RdataVtableSlot` (`RdataVtableSlotGuard`), registration-table entries and data-pointer hooks (`modifies_text() == false`), audit active `.text` patches through `PatchLedger::active_text_patches()`, and place code detours only where they don't conflict with the game's checks. If a target is in a range the hook engine won't patch, it returns `GuardProtectedRange` and the framework chooses another target.
 - **Leave protected code alone.** Virtualized or packed sections are treated as opaque. Tools never disassemble, trace into or alter them, and work only with the game's ordinary code that those sections call.
 - **Read data the way the game does.** Frameworks redirect or add files through the file hooks in [section 5.6](#56-sledgehammer-io), using the game's own loading path. Nothing distributed decrypts archives or writes game data to disk. Developer recon that looks at data the game has already loaded stays on the developer's own machine under `.sledgehammer-local/`, and the clean-room rules forbid sharing any of it.
+- **Metadata-only live structural harvesting.** On disk-scrambled builds, `Harvester::start_with_structure` / `live::harvest_structure` runs native CFG and bounded flow analysis directly over a transient private RAM copy of the loaded module, drops the copy before writing, and emits only canonical `preferred_image_base`-anchored `sledgehammer.structure/2` structural metadata (`c_output: false`)—never writing code bytes, disassembly, pseudocode, or memory dumps to disk (reinforcing [section 2](#2-hard-rules)).
 
 ## 9. Testing
 
