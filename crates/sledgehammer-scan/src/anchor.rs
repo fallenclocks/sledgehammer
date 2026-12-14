@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::detour::{decode_jump, JumpKind, PrologueJump};
 use crate::error::Error;
 use crate::pattern::BytePattern;
 use crate::pe::PeImage;
@@ -184,6 +185,146 @@ pub fn matches_bytes_at(
             "prologue mismatch at RVA {rva}: expected '{pattern}', got '{actual}'"
         ))
     }
+}
+
+/// What a function's entry bytes look like next to the invariant its table recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryState {
+    /// The bytes match the invariant.
+    Clean,
+    /// The entry starts with a jump out of the image that another tool wrote. The
+    /// address is still the function's; only its first bytes were replaced.
+    ForeignDetour(JumpKind),
+}
+
+/// Bytes read at an entry to recognise the longest jump form (`push`/`mov`/`ret`).
+const DETOUR_PROBE_LEN: usize = 16;
+
+/// Short hops followed before judging where a detour leads (a hot-patch style
+/// `jmp $-5` lands on the real jump).
+const MAX_DETOUR_HOPS: usize = 4;
+
+/// Bytes a detour writer may leave between its jump and the next whole instruction.
+const fn is_detour_padding(byte: u8) -> bool {
+    matches!(byte, 0xCC | 0x90)
+}
+
+/// Reads up to [`DETOUR_PROBE_LEN`] bytes at `rva`, or as many as `at_least`.
+fn probe<'a>(image: &PeImage<'a>, rva: Rva, at_least: usize) -> Option<&'a [u8]> {
+    image
+        .read(rva, DETOUR_PROBE_LEN.max(at_least))
+        .or_else(|| image.read(rva, at_least))
+}
+
+/// Bytes of the absolute form `FF 25 00 00 00 00` plus the eight-byte target behind it.
+const ABSOLUTE_INDIRECT_LEN: usize = 14;
+
+/// Compares the bytes at `rva` with `pattern` and tells a detour another tool placed
+/// from a real mismatch.
+///
+/// A jump counts as foreign when both of these hold:
+///
+/// - It leaves the image: directly, after short hops inside the image, through the
+///   eight bytes right behind it (`jmp [rip+0]`), or through a pointer slot outside
+///   the image. A jump through a slot elsewhere inside the image is the game's own
+///   code (an import thunk looks like that) and is a mismatch.
+/// - Behind it, after optional padding, at least one of the expected bytes is still
+///   there and none of them differs. A jump with nothing recognisable behind it is a
+///   mismatch, because nothing ties it to the function the table means.
+///
+/// # Errors
+/// Returns the mismatch description when the bytes are unreadable or differ for any
+/// other reason.
+pub fn classify_entry(
+    image: &PeImage<'_>,
+    rva: Rva,
+    pattern: &BytePattern,
+) -> Result<EntryState, String> {
+    let why = match matches_bytes_at(image, rva, pattern) {
+        Ok(()) => return Ok(EntryState::Clean),
+        Err(why) => why,
+    };
+    let Some(actual) = probe(image, rva, pattern.len()) else {
+        return Err(why);
+    };
+    let base = image.image_base();
+    let va_of = |rva: Rva| base.wrapping_add(u64::from(rva.0));
+    let rva_of = |va: u64| {
+        va.checked_sub(base)
+            .and_then(|off| u32::try_from(off).ok())
+            .filter(|off| *off < image.size_of_image())
+            .map(Rva)
+    };
+    let Some(first) = decode_jump(actual, va_of(rva)) else {
+        return Err(why);
+    };
+
+    // Where a jump read from `bytes` at `at` leads, and how many bytes it occupies.
+    // `None` when that cannot be told.
+    let lands = |jump: &PrologueJump, bytes: &[u8], at: Rva| -> Option<(u64, usize)> {
+        match (jump.destination, jump.slot) {
+            (Some(destination), _) => Some((destination, jump.len)),
+            (None, Some(slot)) if slot == va_of(at).wrapping_add(jump.len as u64) => {
+                let target = bytes.get(jump.len..ABSOLUTE_INDIRECT_LEN)?;
+                Some((
+                    u64::from_le_bytes(target.try_into().ok()?),
+                    ABSOLUTE_INDIRECT_LEN,
+                ))
+            }
+            // A slot somewhere else: the slot's own address decides. Inside the image
+            // it is the game's pointer, outside it is a relay some tool allocated.
+            (None, Some(slot)) => Some((slot, jump.len)),
+            (None, None) => None,
+        }
+    };
+
+    let Some((mut destination, first_len)) = lands(&first, actual, rva) else {
+        return Err(why);
+    };
+    let mut kind = first.kind;
+    for _ in 0..MAX_DETOUR_HOPS {
+        // Only a short jump is followed: the hot-patch form `jmp $-5` lands on the
+        // real jump in the padding above the function.
+        let (JumpKind::Rel8, Some(hop)) = (kind, rva_of(destination)) else {
+            break;
+        };
+        let Some(bytes) = probe(image, hop, 2) else {
+            break;
+        };
+        let Some(next) = decode_jump(bytes, va_of(hop)) else {
+            break;
+        };
+        let Some((next_destination, _)) = lands(&next, bytes, hop) else {
+            return Err(why);
+        };
+        destination = next_destination;
+        kind = next.kind;
+    }
+    if rva_of(destination).is_some() {
+        // Still inside the image: the game's own code, not somebody's detour.
+        return Err(why);
+    }
+
+    // Behind the first jump: an optional run of padding, then the original bytes.
+    let tail = actual
+        .iter()
+        .zip(pattern.bytes())
+        .zip(pattern.mask())
+        .skip(first_len)
+        .skip_while(|((actual, _), _)| is_detour_padding(**actual));
+    let mut recognised = 0_usize;
+    for ((actual, expected), concrete) in tail {
+        if *concrete {
+            if actual != expected {
+                return Err(why);
+            }
+            recognised += 1;
+        }
+    }
+    if recognised == 0 {
+        return Err(why);
+    }
+    Ok(EntryState::ForeignDetour(first.kind))
 }
 
 /// One thing to find on every build: its kind and the signatures that locate it.
@@ -423,4 +564,172 @@ pub fn is_valid_sha256(hash: &str) -> bool {
         && hash
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{section_rva, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE};
+
+    /// The first 16 bytes of the function, as a table would have recorded them.
+    const ORIGINAL: [u8; 16] = [
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x8B, 0xFA,
+        0x33,
+    ];
+    /// Where the function sits in the code section, with room in front of it.
+    const FUNC: usize = 0x40;
+    /// A displacement that leaves the two-section-sized fixture image by a wide margin.
+    const FAR: [u8; 4] = [0x00, 0x00, 0x30, 0x00];
+    /// An address in some other module.
+    const ELSEWHERE: u64 = 0x7FF8_1234_5678;
+
+    /// Classifies the function after `edit` changed the code section, against the first
+    /// `recorded` bytes of [`ORIGINAL`].
+    fn classify(recorded: usize, edit: impl FnOnce(&mut [u8])) -> Result<EntryState, String> {
+        let mut code = vec![0xCC; 0x200];
+        code[FUNC..FUNC + ORIGINAL.len()].copy_from_slice(&ORIGINAL);
+        edit(&mut code);
+        let mapped = PeBuilder::new()
+            .section(".text", SCN_CODE, code)
+            .build_mapped();
+        let image = PeImage::from_mapped(&mapped, DEFAULT_IMAGE_BASE).unwrap();
+        let hex: Vec<String> = ORIGINAL[..recorded]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let pattern = BytePattern::parse(&hex.join(" ")).unwrap();
+        classify_entry(&image, Rva(section_rva(0) + FUNC as u32), &pattern)
+    }
+
+    fn jmp_rel32(disp: [u8; 4]) -> [u8; 5] {
+        [0xE9, disp[0], disp[1], disp[2], disp[3]]
+    }
+
+    #[test]
+    fn untouched_bytes_are_clean() {
+        assert_eq!(classify(12, |_| {}), Ok(EntryState::Clean));
+    }
+
+    #[test]
+    fn a_jump_out_of_the_image_over_the_first_bytes_is_a_foreign_detour() {
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 5].copy_from_slice(&jmp_rel32(FAR))
+        });
+        assert_eq!(state, Ok(EntryState::ForeignDetour(JumpKind::Rel32)));
+    }
+
+    #[test]
+    fn padding_behind_the_jump_is_skipped() {
+        // The detour writer filled the rest of a cut instruction with `int3` or `nop`.
+        for pad in [0xCC, 0x90] {
+            let state = classify(12, |code| {
+                code[FUNC..FUNC + 5].copy_from_slice(&jmp_rel32(FAR));
+                code[FUNC + 5] = pad;
+            });
+            assert_eq!(state, Ok(EntryState::ForeignDetour(JumpKind::Rel32)));
+        }
+    }
+
+    #[test]
+    fn a_jump_that_stays_inside_the_image_is_not_a_foreign_detour() {
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 5].copy_from_slice(&jmp_rel32([0x10, 0x00, 0x00, 0x00]));
+        });
+        assert!(state.is_err(), "{state:?}");
+    }
+
+    #[test]
+    fn a_jump_followed_by_other_bytes_is_a_mismatch() {
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 5].copy_from_slice(&jmp_rel32(FAR));
+            code[FUNC + 7] ^= 0xFF;
+        });
+        assert!(state.is_err(), "{state:?}");
+    }
+
+    #[test]
+    fn a_jump_with_nothing_recognisable_behind_it_is_a_mismatch() {
+        // Only padding up to the end of what the table recorded: nothing says that this
+        // is the function the table means.
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 5].copy_from_slice(&jmp_rel32(FAR));
+            code[FUNC + 5..FUNC + 12].fill(0xCC);
+        });
+        assert!(state.is_err(), "{state:?}");
+        // Same when the jump is as long as the recorded bytes.
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 2].copy_from_slice(&[0x48, 0xB8]);
+            code[FUNC + 2..FUNC + 10].copy_from_slice(&ELSEWHERE.to_le_bytes());
+            code[FUNC + 10..FUNC + 12].copy_from_slice(&[0xFF, 0xE0]);
+        });
+        assert!(state.is_err(), "{state:?}");
+    }
+
+    #[test]
+    fn a_long_absolute_jump_is_recognised_when_recorded_bytes_remain_behind_it() {
+        let state = classify(16, |code| {
+            code[FUNC..FUNC + 2].copy_from_slice(&[0x48, 0xB8]);
+            code[FUNC + 2..FUNC + 10].copy_from_slice(&ELSEWHERE.to_le_bytes());
+            code[FUNC + 10..FUNC + 12].copy_from_slice(&[0xFF, 0xE0]);
+        });
+        assert_eq!(state, Ok(EntryState::ForeignDetour(JumpKind::MovRaxJump)));
+    }
+
+    #[test]
+    fn an_import_thunk_at_the_address_is_a_mismatch() {
+        // `jmp [rip+disp]` through a slot elsewhere in the image is how the game's own
+        // import thunks look. A wrong address that lands on one must not pass as a
+        // detour, whatever follows it.
+        let slot = 0x100_i32 - (FUNC as i32 + 6);
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 2].copy_from_slice(&[0xFF, 0x25]);
+            code[FUNC + 2..FUNC + 6].copy_from_slice(&slot.to_le_bytes());
+            code[0x100..0x108].copy_from_slice(&ELSEWHERE.to_le_bytes());
+        });
+        assert!(state.is_err(), "{state:?}");
+    }
+
+    #[test]
+    fn a_jump_through_a_slot_outside_the_image_is_a_foreign_detour() {
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 2].copy_from_slice(&[0xFF, 0x25]);
+            code[FUNC + 2..FUNC + 6].copy_from_slice(&FAR);
+        });
+        assert_eq!(state, Ok(EntryState::ForeignDetour(JumpKind::RipIndirect)));
+    }
+
+    #[test]
+    fn an_absolute_jump_through_the_next_eight_bytes_follows_its_target() {
+        let absolute = |target: u64| {
+            move |code: &mut [u8]| {
+                code[FUNC..FUNC + 6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+                code[FUNC + 6..FUNC + 14].copy_from_slice(&target.to_le_bytes());
+            }
+        };
+        assert_eq!(
+            classify(16, absolute(ELSEWHERE)),
+            Ok(EntryState::ForeignDetour(JumpKind::RipIndirect))
+        );
+        // The same form with a target inside the image is the game's own code.
+        let inside = DEFAULT_IMAGE_BASE + u64::from(section_rva(0)) + 0x180;
+        let state = classify(16, absolute(inside));
+        assert!(state.is_err(), "{state:?}");
+        // With only 12 recorded bytes nothing is left behind the 14 the jump takes.
+        let state = classify(12, absolute(ELSEWHERE));
+        assert!(state.is_err(), "{state:?}");
+    }
+
+    #[test]
+    fn a_hot_patch_hop_is_followed_to_the_jump_above_the_function() {
+        let state = classify(12, |code| {
+            code[FUNC - 5..FUNC].copy_from_slice(&jmp_rel32(FAR));
+            code[FUNC..FUNC + 2].copy_from_slice(&[0xEB, 0xF9]);
+        });
+        assert_eq!(state, Ok(EntryState::ForeignDetour(JumpKind::Rel8)));
+        // A short jump to ordinary code inside the image is not a detour.
+        let state = classify(12, |code| {
+            code[FUNC..FUNC + 2].copy_from_slice(&[0xEB, 0x10])
+        });
+        assert!(state.is_err(), "{state:?}");
+    }
 }

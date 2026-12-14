@@ -21,7 +21,6 @@
 
 pub mod callsite;
 pub mod ledger;
-mod prologue;
 pub mod vtable;
 
 #[cfg(windows)]
@@ -37,7 +36,7 @@ pub use callsite::{
     compute_rel32, find_nth_e8_call, CallSiteInfo, CodeProtectFn, IntraFuncCallSiteHook,
 };
 pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_ENTRIES};
-pub use prologue::{decode_jump, JumpKind, PrologueJump};
+pub use sledgehammer_scan::detour::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
     InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,
     VTABLE_META_SLOTS,

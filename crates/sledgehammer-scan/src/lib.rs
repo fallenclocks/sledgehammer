@@ -37,6 +37,7 @@
 #![deny(missing_docs)]
 
 pub mod anchor;
+pub mod detour;
 pub mod error;
 pub mod pattern;
 pub mod pe;
@@ -53,8 +54,10 @@ pub mod mock_world;
 pub mod testing;
 
 pub use anchor::{
-    is_valid_sha256, matches_bytes_at, Anchor, AnchorTable, BuildEntry, HookPreference, TargetKind,
+    classify_entry, is_valid_sha256, matches_bytes_at, Anchor, AnchorTable, BuildEntry, EntryState,
+    HookPreference, TargetKind,
 };
+pub use detour::{decode_jump, JumpKind, PrologueJump};
 pub use error::{Error, SigError};
 pub use pattern::{BytePattern, PatternError, ScanError};
 pub use pe::{PeImage, PeLayout, PeSection, RuntimeFunction};
