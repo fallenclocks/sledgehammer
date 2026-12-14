@@ -483,6 +483,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sledgehammer-abi",
+ "sledgehammer-rt",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",

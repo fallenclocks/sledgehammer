@@ -25,11 +25,19 @@
 //! accepts a higher minor version and skips unknown sections that are not critical, so new
 //! optional data can be added without breaking installed readers.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::anchor::{HookPreference, TargetKind};
+use crate::anchor::{EntryState, HookPreference, TargetKind};
+use crate::detour::{decode_jump, JumpKind};
 use crate::pattern::BytePattern;
+use crate::pe::PeImage;
+use crate::resolver::{
+    collect_domain_quarantine, DomainQuarantine, Resolution, ResolveFailure, Resolved,
+    ResolvedSource,
+};
+use crate::rva::Rva;
 
 /// First eight bytes of every `.shrt` file. The high bit and the line endings catch
 /// transfers that mangle binary data.
@@ -302,6 +310,49 @@ impl PrologueCheck {
             && actual.get(..self.len()).is_some_and(|bytes| {
                 Self::hash_of(bytes, self.mask, DETOUR_HEAD) as u16 == self.tail_hash
             })
+    }
+}
+
+impl PrologueCheck {
+    /// The hashed counterpart of [`crate::classify_entry`]: compares the bytes at `rva`
+    /// with this check and tells a detour another tool placed from a real mismatch.
+    ///
+    /// Only the common five-byte `jmp rel32` is recognised, because the tail hash
+    /// covers the bytes right behind it: the jump must lead out of the image and
+    /// [`Self::tail_matches`] must hold. Every other form (a 14-byte absolute jump,
+    /// padding behind the jump, a short hop) fails closed: with hashes there is no way
+    /// to line the original bytes up behind it.
+    ///
+    /// # Errors
+    /// Returns the mismatch description when the bytes are unreadable or differ for any
+    /// other reason.
+    pub fn classify(&self, image: &PeImage<'_>, rva: Rva) -> Result<EntryState, String> {
+        let Some(actual) = image.read(rva, self.len()) else {
+            return Err(format!(
+                "cannot read {} prologue bytes at RVA {rva}",
+                self.len()
+            ));
+        };
+        if self.matches(actual) {
+            return Ok(EntryState::Clean);
+        }
+        let why = format!(
+            "prologue mismatch at RVA {rva}: the bytes do not hash to the table's invariant"
+        );
+        let base = image.image_base();
+        let Some(jump) = decode_jump(actual, base.wrapping_add(u64::from(rva.0))) else {
+            return Err(why);
+        };
+        let leaves_image = jump.destination.is_some_and(|destination| {
+            destination
+                .checked_sub(base)
+                .is_none_or(|offset| offset >= u64::from(image.size_of_image()))
+        });
+        if jump.kind == JumpKind::Rel32 && leaves_image && self.tail_matches(actual) {
+            Ok(EntryState::ForeignDetour(JumpKind::Rel32))
+        } else {
+            Err(why)
+        }
     }
 }
 
@@ -673,5 +724,127 @@ impl ShrtTable {
             lo += 1;
         }
         None
+    }
+}
+
+/// The runtime-table view of a [`ShrtTable`]: the same answers as
+/// [`crate::RuntimeTable::resolve`] gives for the JSON form, keyed the same way. An
+/// entry is keyed by its name, or `#<id>` when the table carries none.
+impl ShrtTable {
+    /// Every entry's key (its name, or `#<id>`), by id.
+    #[must_use]
+    pub fn keys(&self) -> BTreeMap<u64, String> {
+        let mut keys: BTreeMap<u64, String> = BTreeMap::new();
+        for (id, name) in self.names() {
+            keys.entry(id).or_insert_with(|| name.to_owned());
+        }
+        for (id, _) in self.entries() {
+            keys.entry(id).or_insert_with(|| format!("#{id}"));
+        }
+        keys
+    }
+
+    /// Looks an entry up by key: its name, or `#<id>`.
+    #[must_use]
+    pub fn find_key(&self, key: &str) -> Option<(u64, ShrtEntry)> {
+        if let Some(found) = self.find(key) {
+            return Some(found);
+        }
+        let id: u64 = key.strip_prefix('#')?.parse().ok()?;
+        Some((id, self.get(id)?))
+    }
+
+    fn build_hex(&self) -> String {
+        self.build.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Resolves every entry in O(1) per entry without scanning `.text`: the build
+    /// SHA-256, the quarantine flag, [`TargetKind::check`] and the hashed invariant
+    /// ([`PrologueCheck::classify`]). A detour another tool placed leaves the entry
+    /// resolved, as in the JSON form.
+    #[must_use]
+    pub fn resolve(&self, exe_sha256: &str, image: &PeImage<'_>) -> Resolution {
+        let exe_sha256 = exe_sha256.to_ascii_lowercase();
+        let known_build = self.build_hex() == exe_sha256;
+        let mut resolution = Resolution {
+            exe_sha256: exe_sha256.clone(),
+            known_build,
+            table_version: self.table_version,
+            resolved: BTreeMap::new(),
+            failed: BTreeMap::new(),
+        };
+        let keys = self.keys();
+        for (id, entry) in self.entries() {
+            let key = keys.get(&id).cloned().unwrap_or_else(|| format!("#{id}"));
+            let failure = if !known_build {
+                Some(format!(
+                    "unknown build: runtime table targets {}, running {exe_sha256}",
+                    self.build_hex()
+                ))
+            } else if entry.quarantined {
+                Some("entry is quarantined".to_owned())
+            } else {
+                let rva = Rva(entry.value);
+                entry.kind.check(image, rva).err().or_else(|| {
+                    entry
+                        .prologue
+                        .as_ref()
+                        .and_then(|check| check.classify(image, rva).err())
+                })
+            };
+            match failure {
+                Some(why) => {
+                    resolution.failed.insert(
+                        key,
+                        ResolveFailure {
+                            attempts: vec![why],
+                        },
+                    );
+                }
+                None => {
+                    resolution.resolved.insert(
+                        key,
+                        Resolved {
+                            rva: Rva(entry.value),
+                            source: ResolvedSource::Table,
+                        },
+                    );
+                }
+            }
+        }
+        resolution
+    }
+
+    /// How the entry bytes of `key` compare with its hashed invariant in `image`.
+    /// `None` when the entry is unknown, quarantined, carries no invariant, or does not
+    /// match at all.
+    #[must_use]
+    pub fn entry_state(&self, key: &str, image: &PeImage<'_>) -> Option<EntryState> {
+        let (_, entry) = self.find_key(key)?;
+        if entry.quarantined {
+            return None;
+        }
+        entry.prologue?.classify(image, Rva(entry.value)).ok()
+    }
+
+    /// Capability-domain quarantine across this table for `resolution`.
+    #[must_use]
+    pub fn domain_quarantine(&self, resolution: &Resolution) -> DomainQuarantine {
+        let keys = self.keys();
+        let pairs: Vec<(String, Option<String>)> = self
+            .entries()
+            .map(|(id, entry)| {
+                (
+                    keys.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
+                    entry.domain.and_then(|d| self.domain(d)).map(str::to_owned),
+                )
+            })
+            .collect();
+        collect_domain_quarantine(
+            resolution,
+            pairs
+                .iter()
+                .map(|(id, domain)| (id.as_str(), domain.as_deref())),
+        )
     }
 }

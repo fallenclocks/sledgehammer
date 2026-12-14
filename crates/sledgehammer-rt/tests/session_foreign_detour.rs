@@ -48,13 +48,10 @@ fn foreign_detour_on_one_function_leaves_the_domain_usable() {
     assert!(session.resolve_rva(SIBLING).is_ok());
     assert!(session.resolve_rva(HOOKED).is_ok());
     assert_eq!(
-        session.table().entry_state(HOOKED, &live),
+        session.entry_state(HOOKED, &live),
         Some(EntryState::ForeignDetour(JumpKind::Rel32))
     );
-    assert_eq!(
-        session.table().entry_state(SIBLING, &live),
-        Some(EntryState::Clean)
-    );
+    assert_eq!(session.entry_state(SIBLING, &live), Some(EntryState::Clean));
 }
 
 #[test]
@@ -90,13 +87,13 @@ fn bytes_that_are_simply_wrong_still_fail_closed() {
         session.resolve_rva(HOOKED),
         Err(ShStatus::DomainQuarantined)
     );
-    assert_eq!(session.table().entry_state(HOOKED, &live), None);
+    assert_eq!(session.entry_state(HOOKED, &live), None);
 
     // A jump that stays inside the image is not a foreign detour either.
     let mut mapped = game.builder.build_mapped();
     mapped[hooked_rva..hooked_rva + 5].copy_from_slice(&[0xE9, 0x10, 0x00, 0x00, 0x00]);
     let live = PeImage::from_mapped(&mapped, DEFAULT_IMAGE_BASE).unwrap();
-    assert_eq!(session.table().entry_state(HOOKED, &live), None);
+    assert_eq!(session.entry_state(HOOKED, &live), None);
 
     // A hot-patch style detour: `jmp $-5` at the entry, the long jump in the five bytes
     // before it. The short hop is followed to see that the detour leaves the image.
@@ -105,7 +102,7 @@ fn bytes_that_are_simply_wrong_still_fail_closed() {
     mapped[hooked_rva..hooked_rva + 2].copy_from_slice(&[0xEB, 0xF9]);
     let live = PeImage::from_mapped(&mapped, DEFAULT_IMAGE_BASE).unwrap();
     assert_eq!(
-        session.table().entry_state(HOOKED, &live),
+        session.entry_state(HOOKED, &live),
         Some(EntryState::ForeignDetour(JumpKind::Rel8))
     );
 }
