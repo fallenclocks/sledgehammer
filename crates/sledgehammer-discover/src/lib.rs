@@ -41,6 +41,9 @@
 //!   extraction.
 //! * [`ghidra`] runs bounded Ghidra headless P-Code extraction (`-noanalysis` by
 //!   default, zero C output) and caches validated results per project build.
+//! * [`shrt_writer`] writes the binary runtime table (`.shrt`) that
+//!   `sledgehammer-scan` reads, packs a JSON runtime table into it and dumps one back
+//!   to JSON for review.
 //! * [`structure_v2`] defines the typed `sledgehammer.structure/2` hypothesis schema
 //!   and indexed batch provider.
 //! * [`struct_diff`] compares two builds cleanly without mutating either single-build
@@ -98,6 +101,7 @@ pub mod reflection_live;
 pub mod reflection_scan;
 pub mod regen;
 pub mod repair;
+pub mod shrt_writer;
 pub mod struct_diff;
 pub mod structure;
 pub mod structure_v2;

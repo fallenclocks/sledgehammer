@@ -62,6 +62,12 @@ Private offline projects (share only the report's counts.json):
         [--prologue-len N] [--json]
                                         compile a stripped O(1) runtime lookup table
                                         (sledgehammer.runtime-table/1) for one exact build
+  shrt-pack --table <runtime.json> --out <table.shrt> [--json]
+                                        pack a runtime table into the binary form
+                                        (.shrt) and check it reads back the same
+  shrt-dump --shrt <table.shrt> [--out <dump.json>] [--json]
+                                        show a .shrt table as JSON for review and diffs
+                                        (invariants appear as hashes)
   address-db --exe <game.exe> --out <db.json> [--runtime-out <rt.json>]
         [--domain <name>] [--json]
                                         build a clean-room universal address database
@@ -367,6 +373,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "compile-runtime" {
         return run_compile_runtime(rest);
+    }
+    if command == "shrt-pack" {
+        return run_shrt_pack(rest);
+    }
+    if command == "shrt-dump" {
+        return run_shrt_dump(rest);
     }
     if command == "address-db" {
         return run_address_db(rest);
@@ -3048,6 +3060,137 @@ fn run_compile_runtime(args: &[String]) -> Result<ExitCode, String> {
         );
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--flag value` pairs plus `--json` for the `.shrt` commands.
+fn shrt_flags<'a>(
+    command: &str,
+    args: &'a [String],
+    allowed: &[&str],
+) -> Result<(std::collections::BTreeMap<&'a str, &'a str>, bool), String> {
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for {command}: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !allowed.contains(&flag) || flags.insert(flag, value).is_some() {
+            return Err(format!(
+                "unexpected or duplicate option for {command}: {flag}"
+            ));
+        }
+    }
+    Ok((flags, json))
+}
+
+fn run_shrt_pack(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::shrt_writer;
+    use sledgehammer_scan::shrt::ShrtTable;
+    use sledgehammer_scan::RuntimeTable;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (flags, json) = shrt_flags("shrt-pack", args, &["--table", "--out"])?;
+    let table_path = flags
+        .get("--table")
+        .copied()
+        .ok_or("shrt-pack needs --table <runtime.json>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("shrt-pack needs --out <table.shrt>")?;
+
+    let table_bytes = read_private_input_with_limit(Path::new(table_path), 512 * 1024 * 1024)?;
+    let table: RuntimeTable = serde_json::from_slice(&table_bytes)
+        .map_err(|e| format!("{table_path}: invalid runtime table JSON: {e}"))?;
+    let bytes = shrt_writer::pack(&table).map_err(|e| format!("{table_path}: {e}"))?;
+
+    // Read the result back before writing it: what lands on disk answers like the JSON.
+    let parsed = ShrtTable::parse(bytes.clone().into())
+        .map_err(|e| format!("packed table does not read back: {e}"))?;
+    if shrt_writer::dump(&parsed) != shrt_writer::expected_dump(&table)? {
+        return Err("packed table does not read back the same as the JSON".to_owned());
+    }
+    write_bytes_atomic(out_path, &bytes)?;
+
+    if json {
+        print(&serde_json::json!({
+            "build": table.build,
+            "table_version": table.table_version,
+            "entries": table.entries.len(),
+            "json_bytes": table_bytes.len(),
+            "shrt_bytes": bytes.len(),
+            "out": out_path,
+        }))?;
+    } else {
+        println!(
+            "shrt-pack {}: {} entries, {} bytes of JSON -> {} bytes\n  out: {out_path}",
+            table.build,
+            table.entries.len(),
+            table_bytes.len(),
+            bytes.len()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_shrt_dump(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::shrt_writer;
+    use sledgehammer_scan::shrt::ShrtTable;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (flags, json) = shrt_flags("shrt-dump", args, &["--shrt", "--out"])?;
+    let shrt_path = flags
+        .get("--shrt")
+        .copied()
+        .ok_or("shrt-dump needs --shrt <table.shrt>")?;
+    let bytes = read_private_input_with_limit(Path::new(shrt_path), 256 * 1024 * 1024)?;
+    let table = ShrtTable::parse(bytes.into()).map_err(|e| format!("{shrt_path}: {e}"))?;
+    let dumped = shrt_writer::dump(&table);
+
+    match flags.get("--out").copied() {
+        None => print(&dumped)?,
+        Some(out_path) => {
+            write_pretty_json_atomic(out_path, &dumped)?;
+            if json {
+                print(&serde_json::json!({
+                    "build": dumped.build,
+                    "table_version": dumped.table_version,
+                    "entries": dumped.entries.len(),
+                    "out": out_path,
+                }))?;
+            } else {
+                println!(
+                    "shrt-dump {}: {} entries\n  out: {out_path}",
+                    dumped.build,
+                    dumped.entries.len()
+                );
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 

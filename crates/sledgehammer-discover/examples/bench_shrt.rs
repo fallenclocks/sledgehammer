@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use sledgehammer_discover::shrt_writer::{encode, ShrtRecord};
 use sledgehammer_scan::runtime_table::{RuntimeEntry, RuntimeTable, RUNTIME_TABLE_SCHEMA};
-use sledgehammer_scan::shrt::{encode, ShrtRecord, ShrtTable};
+use sledgehammer_scan::shrt::ShrtTable;
 use sledgehammer_scan::{BytePattern, HookPreference, TargetKind};
 
 fn main() {

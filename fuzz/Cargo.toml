@@ -1,0 +1,25 @@
+[package]
+name = "sledgehammer-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a workspace member: cargo-fuzz needs a nightly toolchain and sanitizer flags.
+# Run with `cargo +nightly fuzz run shrt_parse` from the repository root
+# (see .github/workflows/fuzz.yml).
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sledgehammer-scan = { path = "../crates/sledgehammer-scan" }
+
+[[bin]]
+name = "shrt_parse"
+path = "fuzz_targets/shrt_parse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

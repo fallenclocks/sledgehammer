@@ -1,0 +1,40 @@
+name: Fuzz
+
+# Runs the .shrt reader fuzz target (fuzz/) for an hour once a week and on demand.
+# It never gates a pull request; a finding fails the run and uploads the input.
+on:
+  schedule:
+    - cron: "41 7 * * 2"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "How long to fuzz"
+        default: "3600"
+
+permissions:
+  contents: read
+
+jobs:
+  shrt-parse:
+    name: Fuzz the .shrt reader
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo +1.100.0 install cargo-fuzz --version 0.13.2 --locked
+      - name: Seed the corpus with valid tables
+        run: cargo +1.100.0 run --locked -p sledgehammer-discover --example shrt_fuzz_seeds -- fuzz/corpus/shrt_parse
+      - name: Fuzz
+        working-directory: fuzz
+        run: >
+          cargo +nightly fuzz run shrt_parse corpus/shrt_parse --
+          -max_total_time=${{ inputs.seconds || '3600' }} -rss_limit_mb=2048
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shrt-parse-finding
+          path: fuzz/artifacts/
