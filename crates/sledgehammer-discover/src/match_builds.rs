@@ -623,6 +623,24 @@ impl<'a> MatchState<'a> {
                         }
                     }
                 }
+                // The same question from the new side: matched callers and callees of
+                // `v` whose old partners are not callers or callees of `u`.
+                for (new_side, old_side) in [
+                    (&new_adj.callers[v], &old_adj.callers[u]),
+                    (&new_adj.callees[v], &old_adj.callees[u]),
+                ] {
+                    for &y in new_side {
+                        if y as usize == v {
+                            continue;
+                        }
+                        let Some(w) = self.new_matched_to[y as usize] else {
+                            continue;
+                        };
+                        if old_side.binary_search(&(w as u32)).is_err() {
+                            against += 1;
+                        }
+                    }
+                }
                 let contradicted = against > 0 && (agree == 0 || against > agree.saturating_mul(3));
                 let absorbed = || {
                     let to_new = |w: u32| self.old_match[w as usize].map(|h| h.new_idx as u32);
