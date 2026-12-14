@@ -10,8 +10,10 @@
 //!   answer for the same old function, each is a witness for the other: they rest on
 //!   different evidence (see the engine-knowledge doc, section 6.1). A pass is scored
 //!   right where every other answering pass names the same partner and wrong where any
-//!   names another. Any disagreement at all is a defect to fix, and is counted on its
-//!   own in [`MatchCalibration::exact_disagreements`].
+//!   names another. A disagreement means at least one pass is wrong there; the matcher
+//!   pairs neither side ([`crate::match_builds`] leaves them ambiguous). Each one is
+//!   counted in [`MatchCalibration::exact_disagreements`] and listed in
+//!   [`MatchCalibration::disagreements`] so the weaker evidence can be found and fixed.
 //! * **The call-graph road by hold-out.** The full matcher's exact answers are split
 //!   into stable folds ([`fold_of`]). For each fold, the call-graph pass runs seeded
 //!   with the other folds only, and its answers for the hidden functions are scored
@@ -37,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
 
 use crate::match_builds::{
-    exact_pass_alone, full_run, wave_from_seeds, HarvestedPair, MatchReason, MatchReport,
+    full_run, wave_from_seeds, ExactConflicts, HarvestedPair, MatchReason, MatchReport,
     EXACT_PASSES,
 };
 
@@ -113,6 +115,26 @@ pub struct PairCalibration {
     pub clears_gate: bool,
 }
 
+/// One old function the exact passes contradict each other on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactDisagreement {
+    /// The old function's RVA.
+    pub old_rva: u32,
+    /// Each exact pass that answered, with the new RVA it named.
+    pub answers: Vec<ExactAnswer>,
+}
+
+/// What one exact pass, run alone, said for an old function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactAnswer {
+    /// The pass.
+    pub road: MatchReason,
+    /// The new RVA it named.
+    pub new_rva: u32,
+}
+
 /// Calibration of one `match-builds` run (`sledgehammer.match-calibration/1`). Counts
 /// only, written beside the match report so the report's strict schema stays as is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,8 +153,13 @@ pub struct MatchCalibration {
     /// Exact answers of the full run that seeded the hold-out.
     pub holdout_pairs: u64,
     /// Old functions for which two exact passes, each run alone, name different
-    /// partners. Should be zero; each one is a defect in a pass.
+    /// partners, or name a partner another pass gives to a different old function.
+    /// The matcher leaves every one of them ambiguous.
     pub exact_disagreements: u64,
+    /// Those old functions, with what each exact pass said, for finding the pass at
+    /// fault. For the log only ([`summary`]): the file stays counts only.
+    #[serde(skip)]
+    pub disagreements: Vec<ExactDisagreement>,
     /// Per road, in pass order.
     pub roads: Vec<RoadCalibration>,
     /// Per pair of exact roads that answered together at least once.
@@ -199,21 +226,31 @@ pub fn match_and_calibrate(
     let gate = options.gate_wrong_ppm;
 
     // Exact passes alone.
-    let alone: Vec<(MatchReason, Vec<Option<usize>>)> = EXACT_PASSES
-        .iter()
-        .map(|&r| (r, exact_pass_alone(r, &old_fns, &new_fns)))
-        .collect();
+    let conflicts = ExactConflicts::find(&old_fns, &new_fns);
+    let alone = &conflicts.alone;
 
     let mut roads = Vec::with_capacity(EXACT_PASSES.len() + 1);
-    let mut exact_disagreements = 0u64;
-    for u in 0..old_fns.len() {
-        let mut said = alone.iter().filter_map(|(_, a)| a[u]);
-        if let Some(first) = said.next() {
-            if said.any(|v| v != first) {
-                exact_disagreements += 1;
-            }
-        }
+    let mut disagreements = Vec::new();
+    for (u, _) in conflicts
+        .contested_old
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c)
+    {
+        disagreements.push(ExactDisagreement {
+            old_rva: old_fns[u].rva,
+            answers: alone
+                .iter()
+                .filter_map(|(road, a)| {
+                    a[u].map(|v| ExactAnswer {
+                        road: *road,
+                        new_rva: new_fns[v].rva,
+                    })
+                })
+                .collect(),
+        });
     }
+    let exact_disagreements = disagreements.len() as u64;
     for (i, (road, answers)) in alone.iter().enumerate() {
         let mut score = Score::default();
         let mut answered = 0u64;
@@ -350,6 +387,7 @@ pub fn match_and_calibrate(
         gate_wrong_ppm: gate,
         holdout_pairs: truth.len() as u64,
         exact_disagreements,
+        disagreements,
         roads,
         pairs,
     };
@@ -403,6 +441,18 @@ pub fn summary(c: &MatchCalibration) -> String {
     );
     for (road, line) in by_road {
         out.push_str(&format!("\n  {road:20} {line}"));
+    }
+    for d in &c.disagreements {
+        let said: Vec<String> = d
+            .answers
+            .iter()
+            .map(|a| format!("{:?}=0x{:x}", a.road, a.new_rva))
+            .collect();
+        out.push_str(&format!(
+            "\n  disagreement old=0x{:x}: {} (left ambiguous)",
+            d.old_rva,
+            said.join(" ")
+        ));
     }
     out
 }

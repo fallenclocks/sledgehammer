@@ -101,6 +101,10 @@ pub struct MatchCounts {
     /// Of those, how many were matched.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub matched_leaf: usize,
+    /// Old functions two exact passes paired differently, left ambiguous (counted in
+    /// `ambiguous`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub contested_exact: usize,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -203,6 +207,11 @@ struct MatchState<'a> {
     old_match: Vec<Option<MatchHit>>,
     new_matched_to: Vec<Option<usize>>,
     ambiguous_flag: Vec<bool>,
+    /// Old functions that two exact passes, each run alone, pair differently (or pair
+    /// with a new function another pass gives to someone else). Never committed.
+    contested_old: Vec<bool>,
+    /// New functions on the other side of such a disagreement. Never committed.
+    contested_new: Vec<bool>,
 }
 
 impl<'a> MatchState<'a> {
@@ -215,11 +224,19 @@ impl<'a> MatchState<'a> {
             old_match: vec![None; n_old],
             new_matched_to: vec![None; n_new],
             ambiguous_flag: vec![false; n_old],
+            contested_old: vec![false; n_old],
+            contested_new: vec![false; n_new],
         }
     }
 
     fn commit(&mut self, u: usize, v: usize, reason: MatchReason, score: u32, margin: u32) -> bool {
         if self.old_match[u].is_some() || self.new_matched_to[v].is_some() {
+            return false;
+        }
+        if self.contested_old[u] || self.contested_new[v] {
+            // Two exact roads read this function differently: neither is trusted, and
+            // nothing weaker may settle it either.
+            self.ambiguous_flag[u] = true;
             return false;
         }
         self.old_match[u] = Some(MatchHit {
@@ -755,6 +772,7 @@ impl<'a> MatchState<'a> {
         for (u, f) in self.old_fns.iter().enumerate() {
             let old_id = include_old_id.then_some(f.id);
             counts.old_leaf_functions += usize::from(f.leaf);
+            counts.contested_exact += usize::from(self.contested_old[u]);
             if let Some(hit) = self.old_match[u] {
                 old_to_new_idx[u] = Some(hit.new_idx);
                 counts.matched_total += 1;
@@ -783,6 +801,7 @@ impl<'a> MatchState<'a> {
                     f.fingerprint.const_hash,
                 );
                 let is_ambig = self.ambiguous_flag[u]
+                    || self.contested_old[u]
                     || (f.fingerprint.mnemonic_hash != 0 && unmatched_new_fp.contains_key(&fp_key));
                 let reason = if is_ambig {
                     counts.ambiguous += 1;
@@ -899,7 +918,10 @@ fn run_passes<'a>(
     old_cg: Option<&CallGraph>,
     new_cg: &CallGraph,
 ) -> MatchState<'a> {
+    let conflicts = ExactConflicts::find(&old_fns, &new_fns);
     let mut state = MatchState::new(old_fns, new_fns);
+    state.contested_old = conflicts.contested_old;
+    state.contested_new = conflicts.contested_new;
     for reason in EXACT_PASSES {
         state.run_exact_pass(reason);
     }
@@ -968,6 +990,72 @@ pub(crate) fn exact_pass_alone(
         .iter()
         .map(|h| h.map(|h| h.new_idx))
         .collect()
+}
+
+/// Where the exact passes, each run alone over every function, contradict one
+/// another. Each pass is sound on its own evidence only as long as that evidence is
+/// unique: an RTTI slot that moved to another method, or a changed function whose old
+/// body now belongs to a different one, still looks unique. When two passes disagree,
+/// at least one of them is wrong and nothing says which, so the matcher pairs neither.
+pub(crate) struct ExactConflicts {
+    /// Each exact pass's answers alone, by old index, in pass order.
+    pub(crate) alone: Vec<(MatchReason, Vec<Option<usize>>)>,
+    /// Old functions caught in a disagreement.
+    pub(crate) contested_old: Vec<bool>,
+    /// New functions caught in a disagreement.
+    pub(crate) contested_new: Vec<bool>,
+}
+
+impl ExactConflicts {
+    pub(crate) fn find(old_fns: &[&FunctionRecord], new_fns: &[&FunctionRecord]) -> Self {
+        let alone: Vec<(MatchReason, Vec<Option<usize>>)> = EXACT_PASSES
+            .iter()
+            .map(|&r| (r, exact_pass_alone(r, old_fns, new_fns)))
+            .collect();
+        let mut contested_old = vec![false; old_fns.len()];
+        let mut contested_new = vec![false; new_fns.len()];
+
+        // One old function, two partners.
+        for (u, contested) in contested_old.iter_mut().enumerate() {
+            let mut said = alone.iter().filter_map(|(_, a)| a[u]);
+            if let Some(first) = said.next() {
+                if said.any(|v| v != first) {
+                    *contested = true;
+                }
+            }
+        }
+        // One new function, two old partners.
+        let mut claimed_by: Vec<Option<usize>> = vec![None; new_fns.len()];
+        for (_, answers) in &alone {
+            for (u, v) in answers.iter().enumerate() {
+                let Some(v) = *v else { continue };
+                match claimed_by[v] {
+                    None => claimed_by[v] = Some(u),
+                    Some(other) if other != u => {
+                        contested_new[v] = true;
+                        contested_old[u] = true;
+                        contested_old[other] = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        // Every partner any pass named for a contested old function is contested too.
+        for (_, answers) in &alone {
+            for (u, v) in answers.iter().enumerate() {
+                if let Some(v) = *v {
+                    if contested_old[u] {
+                        contested_new[v] = true;
+                    }
+                }
+            }
+        }
+        Self {
+            alone,
+            contested_old,
+            contested_new,
+        }
+    }
 }
 
 /// What the call-graph pass says when only `seeds` are known: the answers it commits

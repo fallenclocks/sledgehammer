@@ -353,6 +353,7 @@ mod tests {
             gate_wrong_ppm: 100.0,
             holdout_pairs: 0,
             exact_disagreements: 0,
+            disagreements: Vec::new(),
             roads: vec![RoadCalibration {
                 road: reason,
                 method: "holdout".to_owned(),
