@@ -196,10 +196,11 @@ fn patch_ledger_tracks_lifecycle_rvas_ring_wrap_and_crashwatch_json() {
     ));
     assert_valid_json_structure(&json);
 
-    // Ring-buffer wrap beyond MAX_LEDGER_ENTRIES (256).
+    // Past MAX_LEDGER_ENTRIES enabled records, the oldest are overwritten and counted.
     let wrap_ledger = PatchLedger::new();
     wrap_ledger.set_module_base(0x1000_0000);
-    for i in 0..300usize {
+    let extra = 44usize;
+    for i in 0..MAX_LEDGER_ENTRIES + extra {
         wrap_ledger.record(
             0x1000_0000 + i * 0x10,
             HookMechanism::InlinePrologue,
@@ -208,12 +209,20 @@ fn patch_ledger_tracks_lifecycle_rvas_ring_wrap_and_crashwatch_json() {
         );
     }
     let wrapped = wrap_ledger.snapshot();
+    let last = MAX_LEDGER_ENTRIES - 1;
     assert_eq!(wrapped.len(), MAX_LEDGER_ENTRIES);
-    assert_eq!(wrapped[0].target_va, 0x1000_0000 + 44 * 0x10);
-    assert_eq!(wrapped[255].target_va, 0x1000_0000 + 299 * 0x10);
+    assert_eq!(wrapped[0].target_va, 0x1000_0000 + extra * 0x10);
+    assert_eq!(
+        wrapped[last].target_va,
+        0x1000_0000 + (MAX_LEDGER_ENTRIES + extra - 1) * 0x10
+    );
     assert!(wrapped.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(wrap_ledger.lost_enabled_records(), extra as u64);
+    assert!(wrap_ledger
+        .to_crashwatch_json()
+        .contains(&format!("\"lost_enabled_records\":{extra}")));
 
-    // Updating a retained entry keeps count at 256 and bumps its seq to the end.
+    // Updating a retained entry keeps the count and bumps its seq to the end.
     wrap_ledger.record(
         0x1000_0000 + 200 * 0x10,
         HookMechanism::InlinePrologue,
@@ -222,8 +231,56 @@ fn patch_ledger_tracks_lifecycle_rvas_ring_wrap_and_crashwatch_json() {
     );
     let updated = wrap_ledger.snapshot();
     assert_eq!(updated.len(), MAX_LEDGER_ENTRIES);
-    assert_eq!(updated[255].target_va, 0x1000_0000 + 200 * 0x10);
-    assert_eq!(updated[255].state, PatchState::Disabled);
+    assert_eq!(updated[last].target_va, 0x1000_0000 + 200 * 0x10);
+    assert_eq!(updated[last].state, PatchState::Disabled);
+    assert_eq!(wrap_ledger.lost_enabled_records(), extra as u64);
+}
+
+#[test]
+fn a_full_ledger_keeps_enabled_records_and_counts_what_it_lost() {
+    let ledger = PatchLedger::new();
+    // Fill it: every tenth patch has been taken out again.
+    for i in 0..MAX_LEDGER_ENTRIES {
+        let state = if i % 10 == 0 {
+            PatchState::Disabled
+        } else {
+            PatchState::Enabled
+        };
+        ledger.record(
+            0x5000_0000 + i * 0x10,
+            HookMechanism::InlinePrologue,
+            5,
+            state,
+        );
+    }
+    let disabled = MAX_LEDGER_ENTRIES.div_ceil(10);
+    // New patches take the slots of disabled ones first, oldest first.
+    for j in 0..disabled {
+        ledger.record(
+            0x6000_0000 + j * 0x10,
+            HookMechanism::InlinePrologue,
+            5,
+            PatchState::Enabled,
+        );
+    }
+    assert_eq!(ledger.lost_enabled_records(), 0);
+    let snap = ledger.snapshot();
+    assert_eq!(snap.len(), MAX_LEDGER_ENTRIES);
+    assert!(snap.iter().all(|r| r.state == PatchState::Enabled));
+    for i in (0..MAX_LEDGER_ENTRIES).filter(|i| i % 10 != 0) {
+        assert!(snap.iter().any(|r| r.target_va == 0x5000_0000 + i * 0x10));
+    }
+    // Now every record is enabled: the next one costs the oldest, and is counted.
+    ledger.record(
+        0x7000_0000,
+        HookMechanism::InlinePrologue,
+        5,
+        PatchState::Enabled,
+    );
+    assert_eq!(ledger.lost_enabled_records(), 1);
+    let snap = ledger.snapshot();
+    assert!(!snap.iter().any(|r| r.target_va == 0x5000_0000 + 0x10));
+    assert!(snap.iter().any(|r| r.target_va == 0x7000_0000));
 }
 
 #[allow(unsafe_code)]
@@ -442,20 +499,24 @@ fn rdata_vtable_slot_guard_swaps_and_restores_atomically() {
 
     static PROTECT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+    static WRITABLE_USERS: AtomicUsize = AtomicUsize::new(0);
+
     unsafe fn mock_protect(
-        _slot_ptr: *mut usize,
+        _addr: usize,
         byte_len: usize,
         make_writable: bool,
-        prev: u32,
-    ) -> Result<u32, HookError> {
+    ) -> Result<(), HookError> {
         assert_eq!(byte_len, core::mem::size_of::<usize>());
         PROTECT_CALLS.fetch_add(1, Ordering::AcqRel);
         if make_writable {
-            Ok(0x02) // mock PAGE_READONLY
+            WRITABLE_USERS.fetch_add(1, Ordering::AcqRel);
         } else {
-            assert_eq!(prev, 0x02);
-            Ok(0x04)
+            assert!(
+                WRITABLE_USERS.fetch_sub(1, Ordering::AcqRel) > 0,
+                "release without take"
+            );
         }
+        Ok(())
     }
 
     // SAFETY: `slot_ptr` points to live writable slot 1 in `table_cell`.
@@ -491,9 +552,11 @@ fn rdata_vtable_slot_guard_swaps_and_restores_atomically() {
     // Explicit restore + idempotency.
     // SAFETY: `table_cell` is still live.
     unsafe {
-        guard.restore();
-        guard.restore();
+        guard.restore().unwrap();
+        guard.restore().unwrap();
     }
+    assert!(!guard.is_active());
+    assert_eq!(WRITABLE_USERS.load(Ordering::Acquire), 0);
     // SAFETY: `slot_ptr` is valid, aligned, and only accessed atomically.
     let restored_after_explicit =
         unsafe { AtomicUsize::from_ptr(slot_ptr) }.load(Ordering::Acquire);
@@ -520,7 +583,6 @@ fn rdata_vtable_slot_guard_swaps_and_restores_atomically() {
 #[allow(unsafe_code)]
 #[test]
 fn rdata_vtable_slot_guard_toggles_readonly_page_on_windows() {
-    use core::ffi::c_void;
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION,
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
@@ -533,29 +595,6 @@ fn rdata_vtable_slot_guard_toggles_readonly_page_on_windows() {
     }
     extern "C" fn detour(x: u64) -> u64 {
         x + 99
-    }
-
-    unsafe fn win_protect(
-        slot_ptr: *mut usize,
-        byte_len: usize,
-        make_writable: bool,
-        prev_prot: u32,
-    ) -> Result<u32, HookError> {
-        let new_prot = if make_writable {
-            PAGE_READWRITE
-        } else {
-            prev_prot
-        };
-        let mut old = 0u32;
-        // SAFETY: `slot_ptr` lies in a committed VirtualAlloc page of size 4096.
-        let ok = unsafe { VirtualProtect(slot_ptr.cast::<c_void>(), byte_len, new_prot, &mut old) };
-        if ok == 0 {
-            return Err(HookError::new(
-                HookErrorKind::MemoryProtect,
-                "VirtualProtect failed",
-            ));
-        }
-        Ok(old)
     }
 
     // SAFETY: Allocating one read/write page for a mock read-only vtable.
@@ -588,7 +627,7 @@ fn rdata_vtable_slot_guard_toggles_readonly_page_on_windows() {
                 table,
                 0,
                 detour as Fn0 as usize,
-                Some(win_protect),
+                Some(sledgehammer_hook::windows_page_protect),
             )
         }
         .expect("Windows VirtualProtect slot swap");

@@ -26,6 +26,7 @@ pub mod vtable;
 
 #[cfg(windows)]
 mod minhook_backend;
+mod page_protect;
 #[cfg(windows)]
 mod target_inspect;
 
@@ -37,6 +38,9 @@ pub use callsite::{
     compute_rel32, find_nth_e8_call, CallSiteInfo, CodeProtectFn, IntraFuncCallSiteHook,
 };
 pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_ENTRIES};
+#[cfg(windows)]
+pub use page_protect::windows_page_protect;
+pub use page_protect::{PageProtectFn, PAGE_SIZE};
 pub use prologue::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
     InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,

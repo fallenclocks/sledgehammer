@@ -12,8 +12,8 @@ use std::collections::HashSet;
 
 use crate::HookMechanism;
 
-/// Fixed capacity of [`PatchLedger`]'s lock-free ring buffer.
-pub const MAX_LEDGER_ENTRIES: usize = 256;
+/// Fixed capacity of [`PatchLedger`]'s lock-free table of records.
+pub const MAX_LEDGER_ENTRIES: usize = 1024;
 
 const MECH_INLINE_PROLOGUE: u8 = 1;
 const MECH_INTRA_FUNC_CALL_SITE: u8 = 2;
@@ -99,13 +99,19 @@ impl AtomicPatchSlot {
     }
 }
 
-/// Fixed-size, lock-free ring buffer tracking all runtime code and vtable patches.
+/// Fixed-size, lock-free table tracking all runtime code and vtable patches.
+///
+/// Once every slot is in use, a new record takes the oldest slot whose patch is no
+/// longer enabled. Only when every record describes an enabled patch does it overwrite
+/// the oldest one, and then [`PatchLedger::lost_enabled_records`] counts the loss, so a
+/// crash report can say that it may not list every active patch.
 #[derive(Debug)]
 pub struct PatchLedger {
     slots: [AtomicPatchSlot; MAX_LEDGER_ENTRIES],
     claim_count: AtomicUsize,
     next_seq: AtomicU64,
     module_base: AtomicUsize,
+    lost_enabled: AtomicU64,
 }
 
 static GLOBAL_LEDGER: PatchLedger = PatchLedger::new();
@@ -131,7 +137,15 @@ impl PatchLedger {
             claim_count: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
             module_base: AtomicUsize::new(0),
+            lost_enabled: AtomicU64::new(0),
         }
+    }
+
+    /// Records of enabled patches that were overwritten because the ledger was full, or
+    /// that could not be written at all.
+    #[must_use]
+    pub fn lost_enabled_records(&self) -> u64 {
+        self.lost_enabled.load(Ordering::Acquire)
     }
 
     /// Registers the primary target module base address used to compute RVAs.
@@ -148,9 +162,10 @@ impl PatchLedger {
     /// Records or updates a patch entry without blocking or heap allocation.
     ///
     /// If an existing slot holds `(target_va, mechanism)`, it is updated in place
-    /// with a fresh sequence number and `state`. Otherwise, the next slot in the
-    /// fixed 256-entry ring buffer is claimed (wrapping cleanly over the oldest
-    /// slot once full).
+    /// with a fresh sequence number and `state`. Otherwise the next unused slot is
+    /// claimed; once all [`MAX_LEDGER_ENTRIES`] are in use, the oldest slot whose patch
+    /// is not enabled, and only if there is none the oldest slot of all (counted in
+    /// [`Self::lost_enabled_records`]).
     pub fn record(
         &self,
         target_va: usize,
@@ -172,14 +187,84 @@ impl PatchLedger {
             }
         }
 
-        // Claim the next ring slot; advance if another writer holds the target slot busy.
-        for _ in 0..MAX_LEDGER_ENTRIES {
-            let ticket = self.claim_count.fetch_add(1, Ordering::AcqRel);
-            let slot = &self.slots[ticket % MAX_LEDGER_ENTRIES];
-            if self.try_claim_slot(slot, target_va, mech_kind, mech_param, patch_len, state) {
+        // A slot nobody has used yet.
+        loop {
+            let ticket = self.claim_count.load(Ordering::Acquire);
+            if ticket >= MAX_LEDGER_ENTRIES {
+                break;
+            }
+            if self
+                .claim_count
+                .compare_exchange(ticket, ticket + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && self.try_claim_slot(
+                    &self.slots[ticket],
+                    None,
+                    target_va,
+                    mech_kind,
+                    mech_param,
+                    patch_len,
+                    state,
+                )
+            {
                 return;
             }
         }
+
+        // Full: reuse the oldest record of a patch that is no longer enabled, else the
+        // oldest record of all, and count that loss.
+        for _ in 0..SLOT_SPIN_LIMIT {
+            let Some((idx, version, was_enabled)) = self.pick_victim() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            if self.try_claim_slot(
+                &self.slots[idx],
+                Some(version),
+                target_va,
+                mech_kind,
+                mech_param,
+                patch_len,
+                state,
+            ) {
+                if was_enabled {
+                    self.lost_enabled.fetch_add(1, Ordering::AcqRel);
+                }
+                return;
+            }
+        }
+        if state == PatchState::Enabled {
+            self.lost_enabled.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The slot to overwrite once the ledger is full: `(index, version, enabled)` of the
+    /// oldest committed slot whose patch is not enabled, or of the oldest committed slot.
+    fn pick_victim(&self) -> Option<(usize, u64, bool)> {
+        let mut oldest_free: Option<(u64, usize, u64)> = None;
+        let mut oldest_any: Option<(u64, usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let v1 = slot.version.load(Ordering::Acquire);
+            if v1 == 0 || v1 & 1 == 1 {
+                continue;
+            }
+            let seq = slot.seq.load(Ordering::Relaxed);
+            let state = slot.state.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if slot.version.load(Ordering::Relaxed) != v1 {
+                continue;
+            }
+            let cand = (seq, idx, v1);
+            if state != PatchState::Enabled as u8 && oldest_free.is_none_or(|o| seq < o.0) {
+                oldest_free = Some(cand);
+            }
+            if oldest_any.is_none_or(|o| seq < o.0) {
+                oldest_any = Some(cand);
+            }
+        }
+        oldest_free
+            .map(|(_, i, v)| (i, v, false))
+            .or_else(|| oldest_any.map(|(_, i, v)| (i, v, true)))
     }
 
     fn try_update_matching_slot(
@@ -226,9 +311,13 @@ impl PatchLedger {
         false
     }
 
+    /// Claims `slot`. With `expected`, only if its version is still that one (the
+    /// record that was chosen to be overwritten has not changed since).
+    #[allow(clippy::too_many_arguments)]
     fn try_claim_slot(
         &self,
         slot: &AtomicPatchSlot,
+        expected: Option<u64>,
         target_va: usize,
         mech_kind: u8,
         mech_param: u64,
@@ -237,6 +326,9 @@ impl PatchLedger {
     ) -> bool {
         for _ in 0..SLOT_SPIN_LIMIT {
             let v = slot.version.load(Ordering::Acquire);
+            if expected.is_some_and(|e| e != v) {
+                return false;
+            }
             if v & 1 == 1 {
                 core::hint::spin_loop();
                 continue;
@@ -366,8 +458,16 @@ impl PatchLedger {
     /// (`Session::set_snapshot(..., "patched_rvas.json", ...)`).
     #[must_use]
     pub fn to_crashwatch_json(&self) -> String {
-        let base = self.module_base();
+        self.to_json_with_base(self.module_base())
+    }
+
+    /// The `sledgehammer.patch-ledger/1` JSON with RVAs relative to `base` (`0`: none).
+    /// The one writer of that format: crash snapshots and sessions both use it.
+    /// Readers must ignore keys they do not know.
+    #[must_use]
+    pub fn to_json_with_base(&self, base: usize) -> String {
         let entries = self.snapshot_with_base(base);
+        let lost = self.lost_enabled_records();
         let active_text = entries
             .iter()
             .filter(|r| r.state == PatchState::Enabled && r.mechanism.modifies_text())
@@ -376,7 +476,7 @@ impl PatchLedger {
         let mut out = String::with_capacity(128 + entries.len() * 176);
         let _ = write!(
             out,
-            "{{\"schema\":\"sledgehammer.patch-ledger/1\",\"module_base\":\"0x{base:x}\",\"active_text_patches\":{active_text},\"entries\":["
+            "{{\"schema\":\"sledgehammer.patch-ledger/1\",\"module_base\":\"0x{base:x}\",\"active_text_patches\":{active_text},\"lost_enabled_records\":{lost},\"entries\":["
         );
 
         for (idx, entry) in entries.iter().enumerate() {

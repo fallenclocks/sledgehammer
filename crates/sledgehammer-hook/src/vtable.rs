@@ -68,20 +68,11 @@ unsafe fn shared_shadow(
     slot0 as *const usize
 }
 
-/// Callback used by [`RdataVtableSlotGuard::install_with_protect`] to toggle write
-/// access around a vtable slot before and after an atomic pointer swap.
-///
-/// Arguments are `(slot_ptr, byte_len, make_writable, previous_protection)`:
-/// - When `make_writable` is `true`, `[slot_ptr, slot_ptr + byte_len)` must be
-///   made writable and the returned `u32` is an opaque prior-protection token
-///   (for example Win32 `flOldProtect` from `VirtualProtect`).
-/// - When `make_writable` is `false`, `previous_protection` should be restored.
-pub type SlotProtectFn = unsafe fn(
-    slot_ptr: *mut usize,
-    byte_len: usize,
-    make_writable: bool,
-    previous_protection: u32,
-) -> Result<u32, HookError>;
+/// Callback used by [`RdataVtableSlotGuard`] to make the slot's page writable and
+/// release it again. The same shape as every other protection callback: calls come in
+/// pairs, `(addr, len, true)` then `(addr, len, false)`, and the callback keeps track of
+/// what to restore (see [`crate::windows_page_protect`]).
+pub type SlotProtectFn = crate::page_protect::PageProtectFn;
 
 /// Per-instance vtable hook that redirects one virtual slot on a single object
 /// without modifying `.text` or shared `.rdata` vtables.
@@ -300,20 +291,25 @@ impl Drop for InstanceShadowVtable {
 
 /// Atomic single-slot vtable guard for writable or `.rdata`-protected vtables.
 ///
-/// Modifies zero `.text` bytes and restores the original slot pointer on
-/// [`Self::restore`] or [`Drop`].
+/// Modifies zero `.text` bytes. Install and restore are compare-and-exchange on the
+/// slot: install fails with [`HookErrorKind::PatchConflict`] if the slot does not hold
+/// what was expected, and restore leaves a slot that no longer holds this guard's detour
+/// alone, stays active and reports the conflict, so a hook stacked on top can come off
+/// first. A restore that cannot make the page writable also stays active and reports
+/// the error: the guard never forgets a hook that is still installed.
 #[must_use = "dropping RdataVtableSlotGuard restores the original vtable slot"]
 #[derive(Debug)]
 pub struct RdataVtableSlotGuard {
     slot_ptr: *mut usize,
     slot: usize,
     original_fn: usize,
+    detour: usize,
     protect_fn: Option<SlotProtectFn>,
     active: bool,
 }
 
-// SAFETY: `RdataVtableSlotGuard` only accesses `slot_ptr` via atomic swaps (plus the
-// caller-supplied `SlotProtectFn` when configured).
+// SAFETY: `RdataVtableSlotGuard` only accesses `slot_ptr` with atomic operations (plus
+// the caller-supplied `SlotProtectFn` when configured).
 #[allow(unsafe_code)]
 unsafe impl Send for RdataVtableSlotGuard {}
 
@@ -322,7 +318,7 @@ unsafe impl Send for RdataVtableSlotGuard {}
 unsafe impl Sync for RdataVtableSlotGuard {}
 
 impl RdataVtableSlotGuard {
-    /// Atomically swaps a single writable vtable slot at `slot_ptr` to `detour`.
+    /// Swaps a single writable vtable slot at `slot_ptr` to `detour`.
     ///
     /// Use [`Self::install_with_protect`] when the vtable resides in read-only
     /// `.rdata` memory that must be toggled writable before swapping.
@@ -340,12 +336,35 @@ impl RdataVtableSlotGuard {
         detour: usize,
     ) -> Result<Self, HookError> {
         // SAFETY: Forwarded from caller contract with no page-protection callback.
-        unsafe { Self::install_with_protect(slot_ptr, slot, detour, None) }
+        unsafe { Self::install_checked(slot_ptr, slot, None, detour, None) }
     }
 
-    /// Atomically swaps a single vtable slot at `slot_ptr` to `detour`, using
-    /// `protect_fn` (when `Some`) to toggle page write access before and after
-    /// the swap on both install and restore.
+    /// Swaps a single vtable slot at `slot_ptr` to `detour`, using `protect_fn` (when
+    /// `Some`) to make the page writable around the swap on install and restore.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::install_checked`].
+    #[allow(unsafe_code)]
+    pub unsafe fn install_with_protect(
+        slot_ptr: *mut usize,
+        slot: usize,
+        detour: usize,
+        protect_fn: Option<SlotProtectFn>,
+    ) -> Result<Self, HookError> {
+        // SAFETY: Forwarded from caller contract.
+        unsafe { Self::install_checked(slot_ptr, slot, None, detour, protect_fn) }
+    }
+
+    /// Swaps the slot at `slot_ptr` from `expected` (or whatever it holds, when `None`)
+    /// to `detour` with one compare-and-exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`HookErrorKind::PatchConflict`] when the slot holds something other than
+    /// `expected`, or changed between the read and the swap; nothing is written then.
+    /// A protection error from `protect_fn` before the swap; nothing is written then
+    /// either.
     ///
     /// # Safety
     ///
@@ -356,9 +375,10 @@ impl RdataVtableSlotGuard {
     ///   writable when invoked with `make_writable = true`.
     /// - `detour` must be a valid function pointer compatible with slot `slot`.
     #[allow(unsafe_code)]
-    pub unsafe fn install_with_protect(
+    pub unsafe fn install_checked(
         slot_ptr: *mut usize,
         slot: usize,
+        expected: Option<usize>,
         detour: usize,
         protect_fn: Option<SlotProtectFn>,
     ) -> Result<Self, HookError> {
@@ -381,25 +401,43 @@ impl RdataVtableSlotGuard {
             ));
         }
 
-        let prev_prot = if let Some(protect) = protect_fn {
-            // SAFETY: Caller contract guarantees `protect` handles `slot_ptr`.
-            Some((protect, unsafe {
-                protect(slot_ptr, size_of::<usize>(), true, 0)
-            }?))
-        } else {
-            None
-        };
-
-        // SAFETY: `slot_ptr` is non-null, aligned, and now writable.
+        // SAFETY: `slot_ptr` is non-null and aligned; reading it atomically is valid.
         let atomic_slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
-        let original_fn = atomic_slot.swap(detour, Ordering::AcqRel);
+        let current = atomic_slot.load(Ordering::Acquire);
+        let original_fn = expected.unwrap_or(current);
+        if current != original_fn {
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "vtable slot {slot} holds {current:#x}, expected {original_fn:#x}; nothing was written"
+                ),
+            ));
+        }
 
-        if let Some((protect, old_prot)) = prev_prot {
-            // SAFETY: Restoring prior page protection on `slot_ptr`.
-            if let Err(err) = unsafe { protect(slot_ptr, size_of::<usize>(), false, old_prot) } {
-                atomic_slot.swap(original_fn, Ordering::AcqRel);
-                return Err(err);
+        if let Some(protect) = protect_fn {
+            // SAFETY: Caller contract guarantees `protect` handles `slot_ptr`.
+            unsafe { protect(slot_ptr as usize, size_of::<usize>(), true) }?;
+        }
+        let swapped =
+            atomic_slot.compare_exchange(original_fn, detour, Ordering::AcqRel, Ordering::Acquire);
+        if let Some(protect) = protect_fn {
+            // SAFETY: Releasing the write access taken above.
+            if let Err(err) = unsafe { protect(slot_ptr as usize, size_of::<usize>(), false) } {
+                tracing::warn!(
+                    slot,
+                    slot_ptr = format_args!("{:#x}", slot_ptr as usize),
+                    error = %err,
+                    "vtable slot swapped, but its page protection could not be restored"
+                );
             }
+        }
+        if let Err(found) = swapped {
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "vtable slot {slot} changed while it was being hooked (found {found:#x}, expected {original_fn:#x})"
+                ),
+            ));
         }
 
         patch_ledger().record(
@@ -413,94 +451,112 @@ impl RdataVtableSlotGuard {
             slot_ptr,
             slot,
             original_fn,
+            detour,
             protect_fn,
             active: true,
         })
     }
 
-    /// Returns the original function pointer read from the vtable slot.
+    /// Returns the original function pointer saved from the slot so the detour can
+    /// chain to the original virtual method.
     #[must_use]
     pub fn original_fn(&self) -> usize {
         self.original_fn
     }
 
-    /// Returns the address of the patched vtable slot.
+    /// Returns the slot address this guard patches.
     #[must_use]
     pub fn slot_ptr(&self) -> *mut usize {
         self.slot_ptr
     }
 
-    /// Returns the zero-based vtable slot index.
+    /// Returns the zero-based vtable index this guard patches.
     #[must_use]
     pub fn slot(&self) -> usize {
         self.slot
     }
 
-    /// Atomically restores the original slot pointer and records `Disabled` in
-    /// [`patch_ledger()`]. Idempotent.
+    /// `true` until a restore has succeeded.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Puts the original pointer back if the slot still holds this guard's detour, and
+    /// marks the ledger entry as disabled. Does nothing once it has succeeded; after an
+    /// error the guard stays active and the call can be repeated.
+    ///
+    /// # Errors
+    ///
+    /// [`HookErrorKind::PatchConflict`] when the slot no longer holds this guard's
+    /// detour (another hook took it over); nothing is written. A protection error when
+    /// the page cannot be made writable; nothing is written.
     ///
     /// # Safety
     ///
-    /// `slot_ptr` must still point to valid vtable memory (and be writable or
-    /// handled by `protect_fn`).
+    /// `slot_ptr` must still be valid, and `protect_fn` (if any) must still be able to
+    /// make it writable.
     #[allow(unsafe_code)]
-    pub unsafe fn restore(&mut self) {
+    pub unsafe fn restore(&mut self) -> Result<(), HookError> {
         if !self.active {
-            return;
+            return Ok(());
         }
-
-        let prev_prot = if let Some(protect) = self.protect_fn {
+        if let Some(protect) = self.protect_fn {
             // SAFETY: Caller guarantees `protect` can toggle write access on `slot_ptr`.
-            match unsafe { protect(self.slot_ptr, size_of::<usize>(), true, 0) } {
-                Ok(old_prot) => Some((protect, old_prot)),
-                Err(err) => {
-                    tracing::warn!(
-                        slot = self.slot,
-                        slot_ptr = format_args!("{:#x}", self.slot_ptr as usize),
-                        error = %err,
-                        "failed to make vtable slot writable while restoring"
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        // SAFETY: `slot_ptr` is valid, aligned, and writable.
+            unsafe { protect(self.slot_ptr as usize, size_of::<usize>(), true) }?;
+        }
+        // SAFETY: `slot_ptr` is valid, aligned, and writable now.
         let atomic_slot = unsafe { AtomicUsize::from_ptr(self.slot_ptr) };
-        atomic_slot.swap(self.original_fn, Ordering::AcqRel);
-
-        if let Some((protect, old_prot)) = prev_prot {
-            // SAFETY: Restoring prior page protection on `slot_ptr`.
-            if let Err(err) = unsafe { protect(self.slot_ptr, size_of::<usize>(), false, old_prot) }
+        let swapped = atomic_slot.compare_exchange(
+            self.detour,
+            self.original_fn,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if let Some(protect) = self.protect_fn {
+            // SAFETY: Releasing the write access taken above.
+            if let Err(err) = unsafe { protect(self.slot_ptr as usize, size_of::<usize>(), false) }
             {
                 tracing::warn!(
                     slot = self.slot,
                     slot_ptr = format_args!("{:#x}", self.slot_ptr as usize),
                     error = %err,
-                    "failed to restore vtable slot protection after restore"
+                    "vtable slot page protection could not be restored"
                 );
             }
         }
-
+        if let Err(found) = swapped {
+            return Err(HookError::new(
+                HookErrorKind::PatchConflict,
+                format!(
+                    "vtable slot {} no longer holds this hook's detour (found {found:#x}); it was left as found",
+                    self.slot
+                ),
+            ));
+        }
+        self.active = false;
         patch_ledger().record(
             self.slot_ptr as usize,
             HookMechanism::RdataVtableSlot { slot: self.slot },
             0,
             PatchState::Disabled,
         );
-        self.active = false;
+        Ok(())
     }
 }
 
 impl Drop for RdataVtableSlotGuard {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: Guard contract guarantees `slot_ptr` outlives `Drop` unless
-        // already explicitly restored.
-        unsafe {
-            self.restore();
+        // SAFETY: Guard contract guarantees `slot_ptr` outlives `Drop` unless already
+        // restored.
+        if let Err(err) = unsafe { self.restore() } {
+            tracing::warn!(
+                slot = self.slot,
+                slot_ptr = format_args!("{:#x}", self.slot_ptr as usize),
+                error = %err,
+                "vtable slot hook was not taken out on drop"
+            );
         }
     }
 }
