@@ -238,12 +238,29 @@ fn print<T: serde::Serialize>(value: &T) -> Result<(), String> {
 /// `pack <check> ...`
 pub fn run_pack(args: &[String]) -> Result<ExitCode, String> {
     let Some((sub, rest)) = args.split_first() else {
-        return Err("pack needs a subcommand: check, run or verify".into());
+        return Err("pack needs a subcommand: check, run, verify or notices".into());
     };
     match sub.as_str() {
         "check" => check(rest),
         "run" => run(rest),
         "verify" => verify(rest),
+        "notices" => {
+            let o = parse(rest)?;
+            if o.positional.is_empty() {
+                return Err("pack notices needs at least one pack file".into());
+            }
+            let packs = o
+                .positional
+                .iter()
+                .map(|p| load(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let refs: Vec<&Pack> = packs.iter().collect();
+            print!(
+                "{}",
+                sledgehammer_discover::engine_pack::source::notices(&refs)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         other => Err(format!("unknown pack subcommand '{other}'")),
     }
 }

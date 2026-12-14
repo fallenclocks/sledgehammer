@@ -266,9 +266,48 @@ fn the_known_answer_pack_labels_the_native_registry() {
         .collect();
     let key: BTreeSet<u32> = answer_key().iter().map(|(_, r)| *r).collect();
     assert_eq!(labelled, key);
+
+    // E4/E13: pack verify, with three system DLLs as unrelated controls.
+    use sledgehammer_discover::engine_pack::verify::{verify_pack, Build, Verdict};
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let control_files: Vec<Vec<u8>> = ["kernel32.dll", "user32.dll", "ntdll.dll"]
+        .iter()
+        .map(|d| std::fs::read(std::path::Path::new(&root).join("System32").join(d)).unwrap())
+        .collect();
+    let control_images: Vec<PeImage<'_>> = control_files
+        .iter()
+        .map(|b| PeImage::from_file_bytes(b).unwrap())
+        .collect();
+    let control_catalogs: Vec<Catalog> = control_images.iter().map(harvest).collect();
+    let controls: Vec<Build<'_, '_>> = control_files
+        .iter()
+        .zip(&control_images)
+        .zip(&control_catalogs)
+        .map(|((b, image), catalog)| Build {
+            sha256: sledgehammer_discover::naming::file_sha256(b),
+            image,
+            catalog,
+        })
+        .collect();
+    let current = Build {
+        sha256: sledgehammer_discover::naming::file_sha256(&bytes),
+        image: &image,
+        catalog: &catalog,
+    };
+    let verified = verify_pack(&pack, &current, &[], &controls, None);
+    assert_eq!(
+        verified.recipes[0].verdict,
+        Verdict::SingleBuild,
+        "{verified:?}"
+    );
     println!(
         "known-answer pack: {}",
-        json!({ "recipe": natives.recipe, "rows": natives.rows.len(), "answer_key": key.len() })
+        json!({
+            "recipe": natives.recipe,
+            "rows": natives.rows.len(),
+            "answer_key": key.len(),
+            "verify": verified.recipes[0].verdict,
+        })
     );
 }
 
