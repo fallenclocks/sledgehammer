@@ -67,6 +67,12 @@ Private offline projects (share only the report's counts.json):
         [--prologue-len N] [--json]
                                         compile a stripped O(1) runtime lookup table
                                         (sledgehammer.runtime-table/1) for one exact build
+  registries --exe <game.exe> --out <registries.json> [--all-functions]
+        [--min-callers N] [--json]
+                                        registries from static initializers: registrars,
+                                        registered functions and builder chains
+                                        (--all-functions evaluates every function, for
+                                        engines that register outside initializers)
   shrt-pack --table <runtime.json> --out <table.shrt> [--json]
                                         pack a runtime table into the binary form
                                         (.shrt) and check it reads back the same
@@ -405,6 +411,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "compile-runtime" {
         return run_compile_runtime(rest);
+    }
+    if command == "registries" {
+        return run_registries(rest);
     }
     if command == "shrt-pack" {
         return run_shrt_pack(rest);
@@ -3182,6 +3191,107 @@ fn shrt_flags<'a>(
         }
     }
     Ok((flags, json))
+}
+
+fn run_registries(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::initializers;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let all_functions = args.iter().any(|a| a == "--all-functions");
+    let rest: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--all-functions")
+        .cloned()
+        .collect();
+    let (flags, json) = shrt_flags("registries", &rest, &["--exe", "--out", "--min-callers"])?;
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("registries needs --exe <game.exe>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("registries needs --out <registries.json>")?;
+    let min_callers: usize = match flags.get("--min-callers") {
+        Some(raw) => raw
+            .parse()
+            .ok()
+            .filter(|n| *n >= 2)
+            .ok_or("--min-callers needs a number of at least 2")?,
+        None => 8,
+    };
+
+    let bytes = read(exe_path)?;
+    let img = image(exe_path, &bytes)?;
+    let tables = initializers::find_initializer_tables(&img);
+    let mut sources: std::collections::BTreeSet<u32> = tables
+        .iter()
+        .flat_map(|t| t.initializers.iter().copied())
+        .collect();
+    let initializer_count = sources.len();
+    if all_functions {
+        for i in 0..img.runtime_function_count() {
+            if let Some(start) = img
+                .runtime_function(i)
+                .and_then(|f| img.primary_function_start(f))
+            {
+                sources.insert(start.0);
+            }
+        }
+    }
+    let calls: Vec<initializers::InitCall> = sources
+        .iter()
+        .flat_map(|rva| initializers::evaluate_initializer(&img, *rva))
+        .collect();
+    let registrars = initializers::registrars(&calls, min_callers);
+    let functions = initializers::registered_functions(&img, &calls, &registrars);
+    let chains = initializers::builder_chains(&img, &calls);
+    let members: usize = chains.iter().map(|c| c.members.len()).sum();
+
+    let report = serde_json::json!({
+        "schema": "sledgehammer.registries/1",
+        "exe_sha256": file_sha256(&bytes),
+        "all_functions": all_functions,
+        "min_callers": min_callers,
+        "initializer_tables": tables.len(),
+        "initializers": initializer_count,
+        "evaluated": sources.len(),
+        "calls": calls.len(),
+        "registrars": registrars,
+        "functions": functions,
+        "builder_chains": chains,
+    });
+    write_pretty_json_atomic(out_path, &report)?;
+    if json {
+        print(&serde_json::json!({
+            "initializer_tables": tables.len(),
+            "initializers": initializer_count,
+            "evaluated": sources.len(),
+            "calls": calls.len(),
+            "registrars": registrars.len(),
+            "functions": functions.len(),
+            "builder_chains": chains.len(),
+            "builder_members": members,
+            "out": out_path,
+        }))?;
+    } else {
+        println!(
+            "registries: {} initializer table(s), {initializer_count} initializer(s), {} function(s) evaluated, {} call(s)\n  {} registrar(s), {} registered function(s), {} builder chain(s) with {members} member(s)\n  out: {out_path}",
+            tables.len(),
+            sources.len(),
+            calls.len(),
+            registrars.len(),
+            functions.len(),
+            chains.len()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_shrt_pack(args: &[String]) -> Result<ExitCode, String> {
