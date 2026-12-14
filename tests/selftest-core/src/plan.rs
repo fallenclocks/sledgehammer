@@ -156,6 +156,11 @@ pub struct Plan {
     /// Record scenario: maximum functions included in the live structure harvest pass.
     #[serde(default = "default_record_structure_max_functions")]
     pub record_structure_max_functions: usize,
+    /// Record scenario: also build the address database from memory during harvest
+    /// passes (`<nonce>.address-db.json`, no code bytes, with its
+    /// `<nonce>.address-db.report.json`), for builds scrambled on disk.
+    #[serde(default)]
+    pub record_address_db: bool,
     /// Record scenario: capture synchronized microphone narration audio beside the trace.
     #[serde(default)]
     pub record_audio: bool,
@@ -194,6 +199,7 @@ impl Default for Plan {
             record_harvest_every_seconds: 0,
             record_structure: false,
             record_structure_max_functions: default_record_structure_max_functions(),
+            record_address_db: false,
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
@@ -370,6 +376,7 @@ mod tests {
         assert_eq!(plan.live_frames, 600);
         assert!(plan.expect_game_opens);
         assert!(!plan.record_structure);
+        assert!(!plan.record_address_db);
         assert_eq!(plan.record_structure_max_functions, 5000);
         assert!(!plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 16_000);
@@ -445,6 +452,11 @@ mod tests {
         )
         .unwrap();
         assert!(plan.record_structure);
+        assert!(
+            Plan::parse(r#"{"scenario":"record","record_address_db":true}"#)
+                .unwrap()
+                .record_address_db
+        );
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 48_000);

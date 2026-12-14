@@ -59,3 +59,73 @@ fn later_passes_merge_into_the_same_file() {
     assert!(back.taken.contains("pass"), "{}", back.taken);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// N11 on an unprotected host: the database harvested in-process from this test
+/// binary agrees with the one built from its file, function for function, apart from
+/// the prologue bytes the memory database never keeps.
+#[test]
+fn a_memory_database_matches_its_file_database_on_an_unprotected_host() {
+    use sledgehammer_discover::address_db::{build_address_db, AddressDb};
+    use sledgehammer_discover::memory_db::MemoryDbReport;
+    use sledgehammer_recorder::HarvestOptions;
+
+    let dir = std::env::temp_dir().join(format!("sh-harvest-db-{}", std::process::id()));
+    let out = dir.join("harvest.json");
+    let db_out = dir.join("x.address-db.json");
+    let exe = std::env::current_exe().unwrap();
+    let h = Harvester::start_with_options(
+        out,
+        HarvestOptions {
+            address_db_out: Some(db_out.clone()),
+            ..HarvestOptions::default()
+        },
+        exe.clone(),
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut results = h.join();
+    let summary = results.remove(0).unwrap();
+    let db_summary = summary.address_db.clone().unwrap();
+    let memory: AddressDb = serde_json::from_slice(&std::fs::read(&db_out).unwrap()).unwrap();
+    let report: MemoryDbReport =
+        serde_json::from_slice(&std::fs::read(dir.join("x.address-db.report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report.image_source, "memory");
+    assert_eq!(memory.functions.len(), db_summary.functions);
+    assert!(memory.functions.iter().all(|f| f.prologue.is_none()));
+
+    let bytes = std::fs::read(&exe).unwrap();
+    let image = sledgehammer_scan::PeImage::from_file_bytes(&bytes).unwrap();
+    let file = build_address_db(&image, &memory.build).unwrap();
+    // Nothing of this host is scrambled: almost every function is kept, most of them
+    // proven by their unwind codes.
+    let c = &report.counts;
+    let kept = c.proven + c.weak;
+    assert!(
+        kept * 100 >= file.functions.len() * 95,
+        "{c:?} of {}",
+        file.functions.len()
+    );
+    assert!(c.proven * 2 >= kept, "{c:?}");
+    // Kept records equal the file's, ID for ID.
+    let by_id: std::collections::HashMap<u64, _> =
+        file.functions.iter().map(|f| (f.id, f)).collect();
+    let same = memory
+        .functions
+        .iter()
+        .filter(|f| {
+            by_id.get(&f.id).is_some_and(|g| {
+                let mut g = (*g).clone();
+                g.prologue = None;
+                &g == *f
+            })
+        })
+        .count();
+    assert!(
+        same * 100 >= memory.functions.len() * 95,
+        "{same} of {} records agree",
+        memory.functions.len()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

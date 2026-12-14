@@ -396,22 +396,25 @@ impl TestCore {
                 .join(format!("{}.json", self.plan.nonce));
             let every = Some(Duration::from_secs(self.plan.record_harvest_every_seconds))
                 .filter(|d| !d.is_zero());
-            let harvest_res = if self.plan.record_structure {
-                let structure_file = self
-                    .root
-                    .join("_runtime/harvest")
-                    .join(format!("{}.structure.json", self.plan.nonce));
-                Harvester::start_with_structure(
-                    file,
-                    Some(structure_file),
-                    self.plan.record_structure_max_functions,
-                    exe.clone(),
-                    Duration::from_secs(secs),
-                    every,
-                )
-            } else {
-                Harvester::start(file, exe.clone(), Duration::from_secs(secs), every)
+            let dir = self.root.join("_runtime/harvest");
+            let options = sledgehammer_recorder::HarvestOptions {
+                structure_out: self
+                    .plan
+                    .record_structure
+                    .then(|| dir.join(format!("{}.structure.json", self.plan.nonce))),
+                max_structure_functions: self.plan.record_structure_max_functions,
+                address_db_out: self
+                    .plan
+                    .record_address_db
+                    .then(|| dir.join(format!("{}.address-db.json", self.plan.nonce))),
             };
+            let harvest_res = Harvester::start_with_options(
+                file,
+                options,
+                exe.clone(),
+                Duration::from_secs(secs),
+                every,
+            );
             match harvest_res {
                 Ok(h) => self.harvester = Some(h),
                 Err(e) => self.case(
