@@ -76,8 +76,12 @@ Private offline projects (share only the report's counts.json):
   match-builds --old-exe <old.exe> --new-exe <new.exe> [--old-db <db.json>]
         [--out-db <new_db.json>] [--out-report <report.json>]
         [--runtime-out <rt.json>] [--json]
+        [--calibrate [--out-calibration <cal.json>] [--folds <n>] [--gate-ppm <x>]]
                                         match all functions across two builds or migrate
-                                        an existing AddressDb preserving stable IDs
+                                        an existing AddressDb preserving stable IDs;
+                                        --calibrate also scores every road (exact passes
+                                        against each other, the call graph by hold-out)
+                                        and writes sledgehammer.match-calibration/1
   scan-reflection --exe <game.exe> --out <reflection.json> [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
@@ -3376,10 +3380,15 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
 
     let mut flags = std::collections::BTreeMap::<&str, &str>::new();
     let mut json = false;
+    let mut calibrate = false;
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
         if flag == "--json" {
             json = true;
+            continue;
+        }
+        if flag == "--calibrate" {
+            calibrate = true;
             continue;
         }
         if !flag.starts_with("--") {
@@ -3393,7 +3402,15 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
             .ok_or_else(|| format!("missing value for {flag}"))?;
         if !matches!(
             flag,
-            "--old-exe" | "--new-exe" | "--old-db" | "--out-db" | "--out-report" | "--runtime-out"
+            "--old-exe"
+                | "--new-exe"
+                | "--old-db"
+                | "--out-db"
+                | "--out-report"
+                | "--runtime-out"
+                | "--out-calibration"
+                | "--folds"
+                | "--gate-ppm"
         ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
@@ -3418,6 +3435,26 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     if old_db_path.is_none() && (out_db_path.is_some() || runtime_out_path.is_some()) {
         return Err("--out-db and --runtime-out require --old-db <db.json>".into());
     }
+    let calibration_flags = ["--out-calibration", "--folds", "--gate-ppm"];
+    if !calibrate && calibration_flags.iter().any(|f| flags.contains_key(f)) {
+        return Err("--out-calibration, --folds and --gate-ppm require --calibrate".into());
+    }
+    if calibrate && (old_db_path.is_some() || old_exe_path.is_none()) {
+        return Err("--calibrate needs --old-exe and --new-exe, without --old-db".into());
+    }
+    let mut cal_options = sledgehammer_discover::calibration::CalibrationOptions::default();
+    if let Some(v) = flags.get("--folds") {
+        cal_options.folds = v
+            .parse()
+            .map_err(|_| format!("--folds: not a whole number: {v}"))?;
+    }
+    if let Some(v) = flags.get("--gate-ppm") {
+        cal_options.gate_wrong_ppm = v
+            .parse()
+            .map_err(|_| format!("--gate-ppm: not a number: {v}"))?;
+    }
+    let out_calibration_path = flags.get("--out-calibration").copied();
+    let mut calibration = None;
 
     let new_bytes = read(new_exe_path)?;
     let new_img = image(new_exe_path, &new_bytes)?;
@@ -3456,7 +3493,19 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     } else {
         let (_, old_sha) = old_loaded.as_ref().ok_or("missing --old-exe")?;
         let o_img = old_img.as_ref().ok_or("missing --old-exe")?;
-        let report = match_builds(o_img, old_sha, &new_img, &new_sha)?;
+        let report = if calibrate {
+            let (report, cal) = sledgehammer_discover::calibration::match_and_calibrate(
+                o_img,
+                old_sha,
+                &new_img,
+                &new_sha,
+                cal_options,
+            )?;
+            calibration = Some(cal);
+            report
+        } else {
+            match_builds(o_img, old_sha, &new_img, &new_sha)?
+        };
         (None, report)
     };
 
@@ -3471,6 +3520,9 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     }
     if let Some(out_report) = out_report_path {
         write_pretty_json_atomic(out_report, &report)?;
+    }
+    if let (Some(path), Some(cal)) = (out_calibration_path, &calibration) {
+        write_pretty_json_atomic(path, cal)?;
     }
 
     if json || (out_db_path.is_none() && out_report_path.is_none() && runtime_out_path.is_none()) {
@@ -3499,6 +3551,15 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
         }
         if let Some(p) = runtime_out_path {
             println!("  runtime_out: {p}");
+        }
+    }
+    if let Some(cal) = &calibration {
+        let text = sledgehammer_discover::calibration::summary(cal);
+        // Keep stdout one JSON document when --json asked for it.
+        if json {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
         }
     }
 

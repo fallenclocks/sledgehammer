@@ -12,7 +12,7 @@
   Path to the game executable to record (for example C:\Games\MyGame\Game.exe).
 
 .PARAMETER Game
-  Optional game profile override (cyberpunk, rdr2, fh6, dummy). Inferred from -Exe when
+  Optional game profile override (cyberpunk, rdr2, dummy). Inferred from -Exe when
   omitted.
 
 .PARAMETER Duration
@@ -111,7 +111,7 @@ if ($Exe) {
         switch -Regex ($leaf.ToLowerInvariant()) {
             '^cyberpunk2077\.exe$' { $Game = 'cyberpunk' }
             '^rdr2\.exe$' { $Game = 'rdr2' }
-            '^forzahorizon6\.exe$' { $Game = 'fh6' }
+            '^forzahorizon6\.exe$' { throw 'Recording is refused in Forza Horizon 6: no discovery probe runs in a Horizon game (hazard horizon-discovery-off in the ForzaTech engine pack).' }
             default { $Game = 'dummy' }
         }
     }

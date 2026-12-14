@@ -1,5 +1,5 @@
-Sledgehammer standalone self-test (Cyberpunk 2077, Red Dead Redemption 2 and
-Forza Horizon 6)
+Sledgehammer standalone self-test (Cyberpunk 2077, Red Dead Redemption 2, and any
+game whose framework passes its own profile)
 ================================================================================
 
 What this does
@@ -74,7 +74,8 @@ Run it
 Double-click the file for the game:
   Run-SelfTest.cmd        Cyberpunk 2077
   Run-SelfTest-RDR2.cmd   Red Dead Redemption 2
-  Run-SelfTest-FH6.cmd    Forza Horizon 6 (read the section below first)
+Fable and Forza Horizon 6 are fable-ext's games, so their profiles live in fable-ext
+(see "Games from a framework" below).
 If Windows shows "Windows protected your PC", click "More info" > "Run anyway".
 
 Leave the PC alone until the window says Done. During the crash run the game is
@@ -179,6 +180,30 @@ Red Dead Redemption 2
   mods. Move them out of the game folder for the run.
 
 
+Games from a framework
+----------------------
+A game's launch profile (where the EXE is, how it starts, which other mods to look
+for, its timeouts and safety rules) lives with the framework that wants the game, next
+to its engine pack, so adding a game never needs a change here. The harness takes such
+a profile by path:
+  .\Run-SelfTest.cmd -GameProfile "<path of the profile .psd1>"
+Keys the harness does not read are ignored, and keys inside Sledgehammer = @{ ... }
+in the profile override the others for this harness only.
+
+fable-ext ships wrappers for its games in its own self-test bundle:
+  Run-SledgehammerHarness-FH6.cmd     Forza Horizon 6 (offline only, see below)
+  Run-SledgehammerHarness-Fable.cmd   Fable
+They look for this folder next to theirs, as sledgehammer-selftest (for example
+Documents\sledgehammer-selftest beside Documents\fable-ext-selftest), or where the
+SLEDGEHAMMER_SELFTEST environment variable points.
+
+The games folder here keeps the dummy host (CI), Cyberpunk 2077 (the rehearsal game)
+and Red Dead Redemption 2 (until backlot runs the harness with its own profile).
+There is no FH6 profile here any more: recording in Forza titles is refused (the
+ForzaTech engine pack in fable-ext has the hazard refuse_discovery_probes for FH6), and
+its self-test wrapper has moved to fable-ext.
+
+
 Engine packs
 ------------
 A profile can name its engine pack (EnginePack = 'redengine4.json') and its title in
@@ -194,8 +219,9 @@ script cannot read, stops the run.
 Forza Horizon 6 (offline only)
 ------------------------------
 FH6 has its own anti-cheat, which Sledgehammer's safety gate does not recognise yet,
-and players have been banned for modding it. Run it offline only. Run-SelfTest-FH6.cmd
-refuses to start unless Windows Firewall blocks the game from the network.
+and players have been banned for modding it. Run it offline only. The FH6 self-test
+(fable-ext's Run-SledgehammerHarness-FH6.cmd) refuses to start
+unless Windows Firewall blocks the game from the network.
 
 One time, before the first run:
 1. Launch FH6 once online with no mods, get past the intro, quit.

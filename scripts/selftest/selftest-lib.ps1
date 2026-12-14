@@ -79,13 +79,42 @@ function Test-Todo($value) {
 }
 
 function Import-GameProfile([string]$gamesDir, [string]$name) {
+    # A profile shipped with the harness, by name (games\<name>.psd1).
     $file = Join-Path $gamesDir "$name.psd1"
     if (-not (Test-Path -LiteralPath $file)) {
         $known = @(Get-ChildItem -LiteralPath $gamesDir -Filter '*.psd1' -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName })
-        Stop-WithMessage "There is no game profile '$name'. Known profiles: $($known -join ', ')."
+        Stop-WithMessage ("There is no game profile '$name'. Known profiles: $($known -join ', ').`n" +
+            'A framework that keeps its own profile passes it with -GameProfile <path of the .psd1>.')
+    }
+    return Import-GameProfileFile $file
+}
+
+function Import-GameProfileFile([string]$file) {
+    # A profile by path. Frameworks keep each game's profile next to their engine pack
+    # and pass it here, so a new game never needs a file in Sledgehammer. A profile
+    # written for a framework's own harness may carry keys this harness does not read;
+    # they are ignored. Keys under Sledgehammer = @{ ... } override the top-level ones
+    # for this harness only (for example LiveFrames, when the framework's own harness
+    # counts frames differently).
+    if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        Stop-WithMessage "Game profile not found: $file"
+    }
+    if ([System.IO.Path]::GetExtension($file) -ne '.psd1') {
+        Stop-WithMessage "Game profile $file is not a .psd1 file."
+    }
+    $file = (Resolve-Path -LiteralPath $file).Path
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($file).ToLowerInvariant()
+    if ($name -notmatch '^[a-z0-9-]+$') {
+        Stop-WithMessage "Game profile file names use a-z, 0-9 and '-' only (the name goes into run folder names): $file"
     }
     $p = Import-PowerShellDataFile -LiteralPath $file
-    foreach ($k in @('Name', 'ExeRel', 'LaunchVia', 'Timeouts', 'LiveFrames')) {
+    if ($p.ContainsKey('Sledgehammer')) {
+        $over = $p.Sledgehammer
+        if ($over -isnot [hashtable]) { Stop-WithMessage "Game profile $file has a Sledgehammer entry that is not a table (@{ ... })." }
+        foreach ($k in @($over.Keys)) { $p[$k] = $over[$k] }
+        $p.Remove('Sledgehammer')
+    }
+    foreach ($k in @('Name', 'ExeRel', 'LaunchVia', 'Timeouts')) {
         if (-not $p.ContainsKey($k)) { Stop-WithMessage "Game profile $file is missing $k." }
     }
     $defaults = @{
@@ -94,7 +123,7 @@ function Import-GameProfile([string]$gamesDir, [string]$name) {
         VersionDllOwnerHint = 'another mod loader'; CrashReporterHint = ''; SettingsChecks = @()
         RefuseScenarios = @{}; RequireFirewallBlock = $false; FirewallBlockAlso = @()
         ExpectGameFileOpens = $true; ClosesItself = $false; Stage1FallbackSeconds = 300
-        FaultAfterFrames = 120; HeartbeatFrames = 60; Todo = @()
+        LiveFrames = 1200; FaultAfterFrames = 120; HeartbeatFrames = 60; Todo = @()
         # Between launches: other processes of the game to wait for (besides the EXE),
         # how long WM_CLOSE gets, how long to wait for everything to exit, and a pause
         # after that so Steam and the game's launcher notice the game has gone.
@@ -112,6 +141,9 @@ function Import-GameProfile([string]$gamesDir, [string]$name) {
     }
     if ($p.SteamMode -notin @('recommended', 'online')) { Stop-WithMessage "Game profile $file has SteamMode '$($p.SteamMode)' (recommended or online)." }
     if ($p.LaunchVia -notin @('steam', 'exe')) { Stop-WithMessage "Game profile $file has LaunchVia '$($p.LaunchVia)' (steam or exe)." }
+    if ([int]$p.FaultAfterFrames -ge [int]$p.LiveFrames) {
+        Stop-WithMessage "Game profile $file faults after $($p.FaultAfterFrames) frames, which is not before LiveFrames ($($p.LiveFrames))."
+    }
     $p.Key = $name
     $p.File = $file
     $p.ProcessName = ''

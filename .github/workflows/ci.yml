@@ -251,7 +251,7 @@ jobs:
             python scripts/benchmark/generated_fixture.py prepare $root @extra
             if ($LASTEXITCODE -ne 0) { throw "generated fixture ($variant) failed to build" }
             $report = Join-Path $root 'match-report.json'
-            & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report
+            & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report --calibrate --out-calibration (Join-Path $root 'calibration.json')
             if ($LASTEXITCODE -ne 0) { throw "match-builds ($variant) failed" }
             Write-Host "== ${variant}: match-builds =="
             python scripts/benchmark/score_fixture.py match $root $report
@@ -305,9 +305,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path $game | Out-Null
           Copy-Item target/release/dummy-dx12-host.exe $game
           $out = Join-Path $env:RUNNER_TEMP "selftest"
+          # The profile comes by path from outside the harness folder, the way a
+          # framework passes its own games' profiles (-GameProfile).
+          $profiles = Join-Path $env:RUNNER_TEMP "framework-profiles"
+          New-Item -ItemType Directory -Force -Path $profiles | Out-Null
+          Copy-Item scripts/selftest/games/dummy.psd1 (Join-Path $profiles "dummy-host.psd1")
           # The default scenarios, plus primitives (the hook primitives on the host's
           # own fixtures; games skip it, so it is not in the default run).
-          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario full, late-boot, crash, gate-refusal, primitives
+          ./scripts/selftest/selftest.ps1 -GameProfile (Join-Path $profiles "dummy-host.psd1") -GameDir $game -BinDir target/release -OutDir $out -Scenario full, late-boot, crash, gate-refusal, primitives
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
           foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, stdout.txt, stderr.txt) {
