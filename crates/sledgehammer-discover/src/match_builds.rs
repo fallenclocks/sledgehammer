@@ -266,12 +266,14 @@ impl<'a> MatchState<'a> {
         score: u32,
         need_compatible_size: bool,
         max_hashes: usize,
+        min_size: u32,
     ) where
         F: Fn(&FunctionRecord) -> &[u64],
     {
         let mut old_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (u, f) in self.old_fns.iter().enumerate() {
-            if self.old_match[u].is_some() || get_hashes(f).len() > max_hashes {
+            if self.old_match[u].is_some() || get_hashes(f).len() > max_hashes || f.size < min_size
+            {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -288,7 +290,10 @@ impl<'a> MatchState<'a> {
 
         let mut new_by_hash: HashMap<u64, Option<usize>> = HashMap::new();
         for (v, f) in self.new_fns.iter().enumerate() {
-            if self.new_matched_to[v].is_some() || get_hashes(f).len() > max_hashes {
+            if self.new_matched_to[v].is_some()
+                || get_hashes(f).len() > max_hashes
+                || f.size < min_size
+            {
                 continue;
             }
             for &h in get_hashes(f) {
@@ -317,7 +322,7 @@ impl<'a> MatchState<'a> {
                 let Some(Some(v)) = new_by_hash.get(&h).copied() else {
                     continue;
                 };
-                if need_compatible_size && !compatible_cfg_size(f.size, self.new_fns[v].size) {
+                if need_compatible_size && !close_byte_size(f.size, self.new_fns[v].size) {
                     // The same key on bodies of unrelated sizes: the key moved.
                     self.ambiguous_flag[u] = true;
                     continue;
@@ -599,7 +604,8 @@ impl<'a> MatchState<'a> {
                         }
                     }
                 }
-                if against > 0 && (agree == 0 || against > agree.saturating_mul(3)) {
+                let contradicted = against > 0 && (agree == 0 || against > agree.saturating_mul(3));
+                if contradicted || self.absorbed_by_caller(u, v, agree, old_adj, new_adj) {
                     undo.push((u, v));
                 }
             }
@@ -615,6 +621,54 @@ impl<'a> MatchState<'a> {
                 self.contradicted += 1;
             }
         }
+    }
+
+    /// `true` when `v` looks more like an unmatched caller `x` of `u` than like `u`:
+    /// the build inlined `u` into `x`, and `x` now carries `u`'s strings or body.
+    /// Evidence for `v` being `x`: functions that call `x` but not `u` whose partners
+    /// call `v`, and functions `x` calls but `u` does not whose partners `v` calls.
+    /// It must reach the support `u`'s own neighbours give the pair (`agree`).
+    fn absorbed_by_caller(
+        &self,
+        u: usize,
+        v: usize,
+        agree: u32,
+        old_adj: &DenseAdjacency,
+        new_adj: &DenseAdjacency,
+    ) -> bool {
+        let partner = |w: u32| self.old_match[w as usize].map(|h| h.new_idx as u32);
+        for &x in &old_adj.callers[u] {
+            let xi = x as usize;
+            if xi == u || self.old_match[xi].is_some() {
+                continue;
+            }
+            if old_adj.callers[xi].len() > MAX_HUB_DEGREE
+                || old_adj.callees[xi].len() > MAX_HUB_DEGREE
+            {
+                continue;
+            }
+            let mut like_x = 0u32;
+            for &w in &old_adj.callers[xi] {
+                if w == x || old_adj.callers[u].binary_search(&w).is_ok() {
+                    continue;
+                }
+                if partner(w).is_some_and(|p| new_adj.callers[v].binary_search(&p).is_ok()) {
+                    like_x += 1;
+                }
+            }
+            for &c in &old_adj.callees[xi] {
+                if c as usize == u || c == x || old_adj.callees[u].binary_search(&c).is_ok() {
+                    continue;
+                }
+                if partner(c).is_some_and(|p| new_adj.callees[v].binary_search(&p).is_ok()) {
+                    like_x += 1;
+                }
+            }
+            if like_x > 0 && like_x >= agree {
+                return true;
+            }
+        }
+        false
     }
 
     /// Pass 2: iterative bijective call-graph wave propagation (up to 8 rounds).
@@ -1038,6 +1092,7 @@ impl MatchState<'_> {
                 100,
                 true,
                 usize::MAX,
+                0,
             ),
             MatchReason::ExactRegistry => self.match_unique_hashes(
                 |f| &f.fingerprint.registry_hashes,
@@ -1045,8 +1100,11 @@ impl MatchState<'_> {
                 95,
                 false,
                 // A body registered under two names is one the linker folded
-                // (`/OPT:ICF`): a name says nothing about which function it was.
+                // (`/OPT:ICF`): a name says nothing about which function it was. A
+                // body too short to tell apart (an accessor) is folded so often that
+                // its one name does not say it either.
                 1,
+                MIN_EXACT_FP_BYTES,
             ),
             MatchReason::ExactUniqueStrings => self.pass_unique_strings(),
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),

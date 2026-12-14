@@ -109,11 +109,31 @@ def only_hashed(names: set[Identity]) -> bool:
     return bool(names) and all(HASHED.match(n) for n, _ in names)
 
 
-def same_function_edited(old: set[Identity], new: set[Identity], everything_new: set[Identity]) -> bool:
-    """The same function under an edited name, when the old name is gone."""
+def own_name(name: str) -> str:
+    """`?insert@?$Vector@UVector3@@@@QEAA...` -> `insert`, loosened like `loose_name`."""
+    own = name[1:].split("@", 1)[0] if name.startswith("?") else name.split("@", 1)[0]
+    return re.sub(r"[0-9]+", "#", own.lower().replace("_", ""))
+
+
+def same_function_edited(
+    old: set[Identity],
+    new: set[Identity],
+    everything_new: set[Identity],
+    everything_old: set[Identity] | None = None,
+) -> bool:
+    """The same function under an edited name, when the old name is gone: the scoped
+    names read the same once loosened, or (with `everything_old`) the function's own
+    name is the same and the new name did not exist before either (a class or a
+    template argument renamed: `SortArray<_DefaultComparator>::sort` and
+    `SortArray<Comparator>::sort`). A pair of names that both existed in both builds
+    is never a rename."""
     if old & everything_new:
         return False
-    return bool({loose_name(n) for n, _ in old} & {loose_name(n) for n, _ in new})
+    if {loose_name(n) for n, _ in old} & {loose_name(n) for n, _ in new}:
+        return True
+    if everything_old is None or new & everything_old:
+        return False
+    return bool({own_name(n) for n, _ in old} & {own_name(n) for n, _ in new})
 
 
 def score(
@@ -121,6 +141,7 @@ def score(
 ) -> dict[str, collections.Counter]:
     """Outcome counts per match reason."""
     everything_new: set[Identity] = set().union(*new_map.values()) if new_map else set()
+    everything_old: set[Identity] = set().union(*old_map.values()) if old_map else set()
     rows: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     for entry in report["matches"]:
         reason = str(entry.get("grade", entry["reason"]))
@@ -132,7 +153,9 @@ def score(
             outcome = "missed" if old & everything_new else "rightly_unmatched"
         elif old & new_map.get(int(new_rva), set()):
             outcome = "correct"
-        elif same_function_edited(old, new_map.get(int(new_rva), set()), everything_new):
+        elif same_function_edited(
+            old, new_map.get(int(new_rva), set()), everything_new, everything_old
+        ):
             outcome = "renamed"
         elif only_hashed(old) or only_hashed(new_map.get(int(new_rva), set())):
             outcome = "unscored"
@@ -152,6 +175,7 @@ def wrong_examples(
     """Wrong matches, with the names on both sides, for the log: the first `limit`, or
     with `per_reason`, up to that many of each reason spread over the whole report."""
     everything_new: set[Identity] = set().union(*new_map.values()) if new_map else set()
+    everything_old: set[Identity] = set().union(*old_map.values()) if old_map else set()
     wrong = []
     for entry in report["matches"]:
         old = old_map.get(int(entry["old_rva"]))
@@ -161,7 +185,7 @@ def wrong_examples(
         new = new_map.get(int(new_rva), set())
         if (
             old & new
-            or same_function_edited(old, new, everything_new)
+            or same_function_edited(old, new, everything_new, everything_old)
             or only_hashed(old)
             or only_hashed(new)
         ):

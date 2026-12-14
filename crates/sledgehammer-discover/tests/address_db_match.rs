@@ -916,9 +916,14 @@ fn match_builds_handles_registry_entries_and_db_only_migration() {
         let mut pdata_entries = Vec::new();
         for i in 0..8usize {
             let slot = if reverse_order { 7 - i } else { i };
-            let rva = text.put(0x100 + shift + slot * 0x20, &[0x31, 0xC0, 0xC3]);
+            // A handler long enough to tell apart: the registry pass leaves bodies
+            // under 16 bytes alone, since the linker folds such accessors together.
+            let at = 0x100 + shift + slot * 0x20;
+            let rva = text.put(at, &[0x48, 0x83, 0xEC, 0x28]);
+            text.put(at + 4, &mov_eax_imm(0x100 + i as u32));
+            text.put(at + 9, &[0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
             fns.push(rva);
-            pdata_entries.push((rva, rva + 3, plain_unwind));
+            pdata_entries.push((rva, rva + 17, plain_unwind));
 
             let name_rva = rdata.put_cstr(0x20 + i * 0x20, &format!("REG_NATIVE_{i}"));
             rdata.put_u64(0x400 + i * 16, DEFAULT_IMAGE_BASE + u64::from(name_rva));
