@@ -17,11 +17,13 @@ sledgehammer-gate = { path = "../sledgehammer-gate" }
 sledgehammer-hook = { path = "../sledgehammer-hook" }
 sledgehammer-io = { path = "../sledgehammer-io" }
 sledgehammer-scan = { path = "../sledgehammer-scan" }
-sledgehammer-seh = { path = "../sledgehammer-seh" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Same major as fable-ext, so the two unify when fable-ext links Sledgehammer.
 sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+sledgehammer-seh = { path = "../sledgehammer-seh" }
 
 [dev-dependencies]
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }

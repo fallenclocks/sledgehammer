@@ -1,0 +1,28 @@
+name: Toolchain canary
+
+# Lints with the newest stable Rust once a week, so the next release's lints are
+# seen before rust-toolchain.toml moves. It never gates a pull request.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  next-stable:
+    name: Lint with the newest stable Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      RUSTUP_TOOLCHAIN: stable # wins over rust-toolchain.toml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
