@@ -223,7 +223,9 @@ jobs:
           $failed = @()
           foreach ($variant in @('plain', 'ltcg')) {
             $root = Join-Path $env:RUNNER_TEMP "match-oracle-$variant"
-            $extra = if ($variant -eq 'ltcg') { @('--ltcg') } else { @() }
+            # Assigned, not returned from an if: pwsh would unroll a one-item array.
+            $extra = @()
+            if ($variant -eq 'ltcg') { $extra = @('--ltcg') }
             python scripts/benchmark/rtti_benchmark.py prepare $root @extra
             if ($LASTEXITCODE -ne 0) { throw "prepare ($variant) failed" }
             $old = Join-Path $root 'private/v1/rtti_fixture.exe'
