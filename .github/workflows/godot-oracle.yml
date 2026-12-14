@@ -18,7 +18,10 @@ permissions:
 jobs:
   build:
     name: Build Godot ${{ matrix.version }} (MSVC, full LTO)
-    runs-on: windows-latest
+    # Visual Studio 2022: the toolset of these releases. On windows-latest
+    # (Visual Studio 18) their SCons setup does not find MSVC and compiles the
+    # resource file with MinGW's windres, which fails.
+    runs-on: windows-2022
     timeout-minutes: 330
     strategy:
       fail-fast: false
