@@ -176,6 +176,7 @@ def score_reflection(scan: dict, at: dict[int, set[str]], oracle: dict, build: s
         "build": build,
         "clusters": dict(sorted(counts.items())),
         "entries": dict(sorted(entries.items())),
+        "tables_in_map": len(spans),
         "real_tables": len(real),
         "real_tables_found": len(found_real),
         "decoy_tables": sum(1 for t in oracle["tables"] if not t["real"]),
@@ -233,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"scan-reflection on {args.build}: {result['real_tables_found']}/{result['real_tables']} real tables found "
               f"(recall {fmt(result['recall'])}), precision {fmt(result['precision'])} "
               f"against {result['decoy_tables']} decoys; entries right {fmt(result['entry_precision'])}")
+        print(f"  {'tables found in the map':34} {result['tables_in_map']} of {len(oracle['tables'])}")
         for k, v in result["clusters"].items():
             print(f"  {k:34} {v}")
         for k, v in result["entries"].items():

@@ -265,6 +265,16 @@ jobs:
             }
           }
           if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+      # Generated binaries and maps only (no repository content), for looking into
+      # a score by hand.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: generated-fixture
+          path: |
+            ${{ runner.temp }}/generated-fixture-*/private/v*/fixture.*
+            ${{ runner.temp }}/generated-fixture-*/*.json
+          retention-days: 7
 
   selftest:
     name: Self-test harness (Windows, dummy host)
