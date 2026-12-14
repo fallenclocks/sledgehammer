@@ -53,6 +53,21 @@ pub const RECORD_LIVE: &str = "record.live";
 /// Record scenario: synchronized microphone narration audio capture. Not in the case
 /// list, like [`RECORD_HARVEST`]; skipped cleanly when no input device is available.
 pub const RECORD_AUDIO: &str = "record.audio";
+/// Crash scenario: with one patch of each mechanism in place, the crash report's
+/// `patched_rvas.json` lists them. The core writes `started` with what it installed
+/// (see [`ledger_expectation`]); the harness judges it from the crash report.
+pub const CRASH_PATCH_LEDGER: &str = "crash.patch_ledger";
+/// Primitives scenario: a runtime session over the live image, a foreign detour that
+/// leaves its domain usable, and a hook placed through the session.
+pub const PRIMITIVES_SESSION: &str = "primitives.session";
+/// Primitives scenario: a call-site hook installed and removed while another thread
+/// runs the call, and the refusal of a call whose operand crosses a cache line.
+pub const PRIMITIVES_CALL_SITE: &str = "primitives.call_site";
+/// Primitives scenario: a per-instance vtable copy keeps `typeid` and `dynamic_cast`
+/// working, and refuses to restore over a new object in the same memory.
+pub const PRIMITIVES_VTABLE_COPY: &str = "primitives.vtable_copy";
+/// Primitives scenario: two slot guards on one read-only vtable, from two threads.
+pub const PRIMITIVES_SLOT_GUARDS: &str = "primitives.slot_guards";
 
 /// Owner the deliberate fault is attributed to.
 pub const FAULT_OWNER: &str = "sledgehammer_selftest";
@@ -88,6 +103,7 @@ pub fn cases(scenario: Scenario) -> &'static [&'static str] {
             HOOKS_FILES,
             BOOT_STAGE1,
             CRASHWATCH_WATCHER,
+            CRASH_PATCH_LEDGER,
             CRASH_GUARDED_FAULT,
         ],
         Scenario::GateRefusal => &[PLAN_READ, BOOT_PROXY, GATE_STAGE0, GATE_NOTHING_HOOKED],
@@ -106,7 +122,61 @@ pub fn cases(scenario: Scenario) -> &'static [&'static str] {
             RECORD_SAMPLING,
             RECORD_SCRIPT,
         ],
+        Scenario::Primitives => &[
+            PLAN_READ,
+            BOOT_PROXY,
+            GATE_STAGE0,
+            BUILD_IDENTITY,
+            CRASHWATCH_START,
+            HOOKS_SWAPCHAIN,
+            HOOKS_FILES,
+            BOOT_STAGE1,
+            CRASHWATCH_WATCHER,
+            PRIMITIVES_SESSION,
+            PRIMITIVES_CALL_SITE,
+            PRIMITIVES_VTABLE_COPY,
+            PRIMITIVES_SLOT_GUARDS,
+            PRESENT_FRAMES,
+        ],
     }
+}
+
+/// `primitives.call_site`: what the calling thread saw while the hook went in and out.
+/// Every call must return the original or the detoured result, and both must have been
+/// seen, or the check proved nothing.
+#[must_use]
+pub fn call_site_under_load(
+    cycles: u32,
+    original: u64,
+    detoured: u64,
+    other: u64,
+    last_other: u64,
+) -> (Status, String) {
+    let mut detail = format!(
+        "{cycles} install/remove cycles while another thread called through the site: {original} original, {detoured} detoured"
+    );
+    if other > 0 {
+        detail.push_str(&format!(
+            ", {other} other (last {last_other}): the call saw a torn or wrong target"
+        ));
+        return (Status::Fail, detail);
+    }
+    if original == 0 || detoured == 0 {
+        detail.push_str(": the other thread must see both results");
+        return (Status::Fail, detail);
+    }
+    (Status::Pass, detail)
+}
+
+/// The `started` detail of [`CRASH_PATCH_LEDGER`]: `mechanism@0xRVA` for each patch the
+/// core put in, which the harness looks up in the report's `patched_rvas.json`.
+#[must_use]
+pub fn ledger_expectation(patches: &[(&str, u32)]) -> String {
+    let list: Vec<String> = patches
+        .iter()
+        .map(|(mechanism, rva)| format!("{mechanism}@{rva:#x}"))
+        .collect();
+    format!("expect {}", list.join(" "))
 }
 
 /// `boot.proxy`: which proxy path loaded the core (the proxy's `boot_path_env`).
@@ -292,6 +362,7 @@ mod tests {
             Scenario::Crash,
             Scenario::GateRefusal,
             Scenario::Record,
+            Scenario::Primitives,
         ] {
             let c = cases(s);
             assert_eq!(&c[..3], &[PLAN_READ, BOOT_PROXY, GATE_STAGE0]);
@@ -299,6 +370,33 @@ mod tests {
         assert!(cases(Scenario::Crash).contains(&CRASH_GUARDED_FAULT));
         assert!(!cases(Scenario::GateRefusal).contains(&HOOKS_SWAPCHAIN));
         assert!(cases(Scenario::Record).contains(&RECORD_SAMPLING));
+        assert!(cases(Scenario::Crash).contains(&CRASH_PATCH_LEDGER));
+        for id in [
+            PRIMITIVES_SESSION,
+            PRIMITIVES_CALL_SITE,
+            PRIMITIVES_VTABLE_COPY,
+            PRIMITIVES_SLOT_GUARDS,
+        ] {
+            assert!(cases(Scenario::Primitives).contains(&id), "{id}");
+        }
+    }
+
+    #[test]
+    fn call_site_under_load_needs_both_results_and_nothing_else() {
+        assert_eq!(call_site_under_load(10_000, 5, 7, 0, 0).0, Status::Pass);
+        assert_eq!(call_site_under_load(10_000, 5, 0, 0, 0).0, Status::Fail);
+        assert_eq!(call_site_under_load(10_000, 0, 7, 0, 0).0, Status::Fail);
+        let (status, detail) = call_site_under_load(10_000, 5, 7, 1, 0xdead);
+        assert_eq!(status, Status::Fail);
+        assert!(detail.contains("57005"), "{detail}");
+    }
+
+    #[test]
+    fn ledger_expectation_lists_mechanisms_and_rvas() {
+        assert_eq!(
+            ledger_expectation(&[("inline_prologue", 0x1230), ("rdata_vtable_slot", 0x5008)]),
+            "expect inline_prologue@0x1230 rdata_vtable_slot@0x5008"
+        );
     }
 
     #[test]

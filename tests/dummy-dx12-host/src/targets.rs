@@ -15,6 +15,19 @@
 //!
 //! All use the Win64 calling convention with four integer arguments. The hook
 //! fixture (`hook-plugin`) hooks all but the short pair through `sledgehammer-hook`.
+//!
+//! Three more serve the self-test's `primitives` scenario (see [`crate::primitives`]),
+//! not the target table:
+//!
+//! - `caller`: calls `apply_damage` with its own arguments. The `E8` is at +4, so its
+//!   operand lies inside one cache line and a call-site hook can replace it atomically.
+//! - `straddle`: calls `get_health`. The `E8` is at +60 of a 64-byte-aligned start, so
+//!   its operand crosses a cache line and a call-site hook must refuse it.
+//! - `detour`: returns 777. It is in the host's own image, so a `rel32` call in the host
+//!   always reaches it.
+//!
+//! `caller` and `straddle` move the stack pointer, so they carry unwind information;
+//! they are the host's only hand-written functions with a `.pdata` entry.
 
 #![allow(unsafe_code)]
 
@@ -88,16 +101,50 @@ core::arch::global_asm!(
     "sh_dummy_rip_const:",
     ".quad 40",
     ".text",
+    // caller: calls apply_damage. The E8 is at +4, its operand at +5..+8.
+    ".p2align 6",
+    ".globl sh_dummy_caller",
+    "sh_dummy_caller:",
+    ".seh_proc sh_dummy_caller",
+    "sub rsp, 40",
+    ".seh_stackalloc 40",
+    ".seh_endprologue",
+    "call sh_dummy_apply_damage",
+    "add rsp, 40",
+    "ret",
+    ".seh_endproc",
+    // straddle: the E8 is at +60, so its operand (+61..+64) crosses the cache line.
+    ".p2align 6",
+    ".globl sh_dummy_straddle",
+    "sh_dummy_straddle:",
+    ".seh_proc sh_dummy_straddle",
+    "sub rsp, 40",
+    ".seh_stackalloc 40",
+    ".seh_endprologue",
+    ".fill 56, 1, 0x90",
+    "call sh_dummy_get_health",
+    "add rsp, 40",
+    "ret",
+    ".seh_endproc",
+    // detour: returns 777.
+    ".p2align 4",
+    ".globl sh_dummy_detour",
+    "sh_dummy_detour:",
+    "mov eax, 777",
+    "ret",
 );
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 extern "C" {
-    fn sh_dummy_get_health(a: u64, b: u64, c: u64, d: u64) -> u64;
-    fn sh_dummy_apply_damage(a: u64, b: u64, c: u64, d: u64) -> u64;
+    pub(crate) fn sh_dummy_get_health(a: u64, b: u64, c: u64, d: u64) -> u64;
+    pub(crate) fn sh_dummy_apply_damage(a: u64, b: u64, c: u64, d: u64) -> u64;
     fn sh_dummy_short_ret(a: u64, b: u64, c: u64, d: u64) -> u64;
     fn sh_dummy_short_neighbor(a: u64, b: u64, c: u64, d: u64) -> u64;
     fn sh_dummy_pre_detoured(a: u64, b: u64, c: u64, d: u64) -> u64;
     fn sh_dummy_rip_relative(a: u64, b: u64, c: u64, d: u64) -> u64;
+    pub(crate) fn sh_dummy_caller(a: u64, b: u64, c: u64, d: u64) -> u64;
+    pub(crate) fn sh_dummy_straddle(a: u64, b: u64, c: u64, d: u64) -> u64;
+    pub(crate) fn sh_dummy_detour(a: u64, b: u64, c: u64, d: u64) -> u64;
 }
 
 /// One named target and the result it gives for [`Target::args`] when unhooked.

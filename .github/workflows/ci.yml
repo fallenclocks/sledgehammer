@@ -229,7 +229,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $game | Out-Null
           Copy-Item target/release/dummy-dx12-host.exe $game
           $out = Join-Path $env:RUNNER_TEMP "selftest"
-          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out
+          # The default scenarios, plus primitives (the hook primitives on the host's
+          # own fixtures; games skip it, so it is not in the default run).
+          ./scripts/selftest/selftest.ps1 -Game dummy -GameDir $game -BinDir target/release -OutDir $out -Scenario full, late-boot, crash, gate-refusal, primitives
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
           foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, stdout.txt, stderr.txt) {

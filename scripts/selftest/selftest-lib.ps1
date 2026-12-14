@@ -71,7 +71,7 @@ function Get-Prop($obj, [string]$name, $default = $null) {
 # ------------------------------------------------------------------------------------
 # Game profiles (games\<name>.psd1)
 # ------------------------------------------------------------------------------------
-$AllScenarios = @('full', 'late-boot', 'crash', 'gate-refusal')
+$AllScenarios = @('full', 'late-boot', 'crash', 'gate-refusal', 'primitives')
 
 function Test-Todo($value) {
     # Profile values starting with TODO are unknown and are never used as they are.
@@ -806,7 +806,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
 }
 
 function Read-CrashReport([string]$zip) {
-    # Returns @{ Owner; Site; Status; DumpBytes; Error }.
+    # Returns @{ Owner; Site; Status; DumpBytes; Ledger; Error }.
     try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
@@ -818,7 +818,15 @@ function Read-CrashReport([string]$zip) {
                 $sr = New-Object System.IO.StreamReader($e.Open())
                 try { $attr = $sr.ReadToEnd() | ConvertFrom-Json } finally { $sr.Dispose() }
             }
+            # The patch ledger snapshot: RVAs and mechanisms only, no game bytes.
+            $l = $z.GetEntry('patched_rvas.json')
+            $ledger = $null
+            if ($l) {
+                $sr = New-Object System.IO.StreamReader($l.Open())
+                try { $ledger = $sr.ReadToEnd() | ConvertFrom-Json } catch { $ledger = $null } finally { $sr.Dispose() }
+            }
             return @{
+                Ledger    = $ledger
                 Owner     = [string](Get-Prop $attr 'owner' '')
                 Site      = [string](Get-Prop $attr 'site' '')
                 Status    = [string](Get-Prop $attr 'status' '')
@@ -827,8 +835,34 @@ function Read-CrashReport([string]$zip) {
             }
         } finally { $z.Dispose() }
     } catch {
-        return @{ Owner = ''; Site = ''; Status = ''; DumpBytes = 0; Error = "the crash report could not be read: $($_.Exception.Message)" }
+        return @{ Owner = ''; Site = ''; Status = ''; DumpBytes = 0; Ledger = $null; Error = "the crash report could not be read: $($_.Exception.Message)" }
     }
+}
+
+function Get-PatchLedgerRow([string]$sc, [string]$expect, $crashCheck) {
+    # The core wrote 'expect mechanism@0xRVA ...' for the patches it put in before the
+    # fault; each must be in the report's patched_rvas.json as enabled at that RVA.
+    $id = 'crash.patch_ledger'
+    $want = @([regex]::Matches($expect, '([a-z_]+)@0x([0-9a-f]+)') | ForEach-Object {
+            @{ Mechanism = $_.Groups[1].Value; Rva = [Convert]::ToUInt64($_.Groups[2].Value, 16) }
+        })
+    if ($want.Count -eq 0) { return New-Row $sc $id 'FAIL' "the core named no patches ('$expect')" }
+    if ($null -eq $crashCheck) { return New-Row $sc $id 'FAIL' 'no crash report was written' }
+    $ledger = Get-Prop $crashCheck 'Ledger' $null
+    if ($null -eq $ledger) { return New-Row $sc $id 'FAIL' 'the crash report has no readable patched_rvas.json' }
+    $entries = @(Get-Prop $ledger 'entries' @())
+    $missing = @()
+    foreach ($w in $want) {
+        $hit = @($entries | Where-Object {
+                $rva = [string](Get-Prop $_ 'target_rva' '')
+                $_.mechanism -eq $w.Mechanism -and $_.state -eq 'enabled' -and $rva -match '^0x[0-9a-f]+$' -and [Convert]::ToUInt64($rva.Substring(2), 16) -eq $w.Rva
+            })
+        if ($hit.Count -eq 0) { $missing += ('{0}@0x{1:x}' -f $w.Mechanism, $w.Rva) }
+    }
+    if ($missing.Count -eq 0) {
+        return New-Row $sc $id 'PASS' "patched_rvas.json lists all $($want.Count) patches as enabled at their RVAs ($(($want | ForEach-Object { $_.Mechanism }) -join ', '))"
+    }
+    return New-Row $sc $id 'FAIL' "patched_rvas.json lacks these as enabled: $($missing -join ', ') ($($entries.Count) entries)"
 }
 
 # ------------------------------------------------------------------------------------
@@ -866,6 +900,8 @@ function Get-LaunchRows($launch) {
     }
     foreach ($id in $cases) {
         if ($id -eq 'crash.guarded_fault') { continue }
+        # Judged from the crash report below, unless the core settled it (SKIP, FAIL).
+        if ($id -eq 'crash.patch_ledger' -and $last.ContainsKey($id) -and $last[$id].status -eq 'started') { continue }
         if ($last.ContainsKey($id) -and $last[$id].status -ne 'started') {
             $rows += New-Row $sc $id ([string]$last[$id].status) ([string]$last[$id].detail)
         } else {
@@ -899,6 +935,10 @@ function Get-LaunchRows($launch) {
                 $rows += New-Row $sc 'crash.guarded_fault' 'FAIL' ($problems -join '; ')
             }
         }
+    }
+
+    if ($sc -eq 'crash' -and $last.ContainsKey('crash.patch_ledger') -and $last['crash.patch_ledger'].status -eq 'started') {
+        $rows += Get-PatchLedgerRow $sc ([string]$last['crash.patch_ledger'].detail) $launch.CrashCheck
     }
 
     if ($sc -eq 'record') {
@@ -943,6 +983,11 @@ $CheckTitles = @{
     'files.game_opens'    = "The game's own file opens went through the hook"
     'exit.shutdown'       = 'The ExitProcess hook ran when the game closed (WARN if not)'
     'crash.guarded_fault' = 'The crash report names the test core as the owner'
+    'crash.patch_ledger'  = "The crash report's patched_rvas.json lists one patch of each hook mechanism (dummy host only; SKIP elsewhere)"
+    'primitives.session'  = 'A runtime session over the loaded EXE; a foreign detour leaves its domain usable; a hook through the session works (dummy host only)'
+    'primitives.call_site' = 'A call-site hook goes in and out 10,000 times while another thread calls through it; a call across a cache line is refused (dummy host only)'
+    'primitives.vtable_copy' = "One object's vtable copy keeps typeid and dynamic_cast; restoring over a new object is refused (dummy host only)"
+    'primitives.slot_guards' = 'Two slot guards on one read-only vtable from two threads; the page ends read-only (dummy host only)'
     'gate.nothing_hooked' = 'After the gate refused, nothing was hooked'
     'record.started'      = 'The background recorder started'
     'record.sampling'     = 'The recorder finds game functions on thread stacks and writes windows'

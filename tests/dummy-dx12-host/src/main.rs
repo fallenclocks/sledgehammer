@@ -33,6 +33,8 @@ mod dx12;
 #[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
+mod primitives;
+#[cfg(windows)]
 mod rtti;
 #[cfg(windows)]
 mod targets;
@@ -231,6 +233,8 @@ mod host {
             check_module(name)?;
         }
         targets::check(&[], "baseline")?;
+        #[cfg(target_arch = "x86_64")]
+        crate::primitives::check_layout()?;
 
         if args.mode == Mode::Rtti {
             return crate::rtti::run();

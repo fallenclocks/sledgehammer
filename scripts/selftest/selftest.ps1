@@ -25,8 +25,13 @@
                   crashwatch, Present hook, file hook and redirect, guarded calls
     late-boot     the same, booted from the proxy's fallback thread
     crash         a guarded call faults on purpose; the crash report must name it
+                  (in the dummy host, with one patch of each hook mechanism in place
+                  that the report's patched_rvas.json must list)
     gate-refusal  kernel32.dll is added to the gate's anti-cheat list: the gate must
                   refuse at Stage 0 and nothing may be hooked
+    primitives    not in the default run: boot, then prove the hook primitives
+                  (runtime session, call-site hook, vtable copy, slot guards) on
+                  fixtures only the dummy host has; elsewhere its checks are skipped
     record        not in the default run: boot, then keep a background recorder
                   sampling which game functions run while you play; quit the game
                   when done and the trace is copied to the run folder
@@ -96,7 +101,7 @@ param(
     [string]$Game = 'cyberpunk',
     [string]$GameDir = '',
     [string]$ExeRel = '',
-    [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal', 'record')]
+    [ValidateSet('full', 'late-boot', 'crash', 'gate-refusal', 'record', 'primitives')]
     [string[]]$Scenario = @('full', 'late-boot', 'crash', 'gate-refusal'),
     [string]$BinDir = '',
     [string]$OutDir = '',

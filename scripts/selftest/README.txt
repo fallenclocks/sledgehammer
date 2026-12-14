@@ -18,6 +18,12 @@ frameworks build on:
   gate-refusal  the safety gate is told that kernel32.dll is an anti-cheat module, so
                 it must refuse to arm and nothing may be hooked
 
+Not in the default run: -Scenario record (see below) and -Scenario primitives, which
+proves Sledgehammer's hook primitives (runtime session, call-site hook, per-object
+vtable copy, read-only vtable slot guards) on fixtures that only the CI dummy host
+has. In a game its checks are skipped, and so is the crash run's patch-ledger check
+(crash.patch_ledger).
+
 The game opens and closes by itself each time. A run takes about 10-20 minutes and you
 do not need to touch anything while it runs. Everything it puts in the game folder
 (version.dll and a Sledgehammer folder next to the game EXE) is removed after every

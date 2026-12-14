@@ -20,6 +20,11 @@
 //! The `record` scenario (not part of the default run) boots the same way, starts the
 //! background recorder from `sledgehammer-recorder` at Stage 1 and keeps it running
 //! while someone plays, writing `Sledgehammer\_runtime\traces\<nonce>.shtrace`.
+//! The `primitives` scenario boots the same way and then proves the hook primitives
+//! (runtime session, call-site hook, per-instance vtable copy, `.rdata` slot guards) on
+//! fixtures that only the dummy host exports; the crash scenario also puts in one patch
+//! of each mechanism before its fault, so the harness can find them in the report's
+//! `patched_rvas.json`.
 //!
 //! This DLL is a developer tool. It never ships inside a framework.
 
@@ -32,6 +37,8 @@ pub mod results;
 mod fault;
 #[cfg(windows)]
 mod framework;
+#[cfg(windows)]
+mod primitives;
 
 /// The Sledgehammer root folder for this process: `Sledgehammer` next to the game EXE,
 /// matching the proxy's default core path `Sledgehammer/_bin/sledgehammer_core.dll`.
