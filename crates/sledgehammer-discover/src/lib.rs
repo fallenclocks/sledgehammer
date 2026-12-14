@@ -23,6 +23,8 @@
 //!   two real builds of any game with no table at all.
 //! * [`registry_carry`] carries registries across two builds by key, or by handler when
 //!   the keys rotate (a crossmap), with the build matcher as the second witness.
+//! * [`library_match`] names a public library a game links in, from our own build of
+//!   it: exact matches only, inside one contiguous block (`archive_matched`).
 //! * [`evidence`] answers bounded, paged, read-only queries over a project revision
 //!   for the CLI and the MCP server.
 //! * [`audit`] checks a naming proposal against those facts without a model:
@@ -94,6 +96,7 @@ pub mod ghidra;
 pub mod initializers;
 pub mod inventory;
 pub mod leaf;
+pub mod library_match;
 pub mod lifecycle;
 pub mod live;
 pub mod live_registry;

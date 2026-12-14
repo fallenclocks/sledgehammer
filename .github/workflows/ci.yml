@@ -278,6 +278,25 @@ jobs:
             }
           }
           if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+      - name: Name zlib in a generated game by library subtraction (E12)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Our own MSVC build of zlib names the zlib linked into the generated game;
+          # the game's map file checks every name. zlib is fetched at a fixed tag.
+          $root = Join-Path $env:RUNNER_TEMP 'library-fixture'
+          $zlib = Join-Path $env:RUNNER_TEMP 'zlib-src'
+          git clone --quiet --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git $zlib
+          if ($LASTEXITCODE -ne 0) { throw 'zlib clone failed' }
+          python scripts/benchmark/library_fixture.py prepare $root --zlib $zlib
+          if ($LASTEXITCODE -ne 0) { throw 'library fixture failed to build' }
+          python scripts/benchmark/library_fixture.py names $root
+          if ($LASTEXITCODE -ne 0) { throw 'reading the reference map failed' }
+          $report = Join-Path $root 'library-match.json'
+          ./target/release/sledgehammer-discover.exe subtract-library --exe (Join-Path $root 'private/game/game.exe') --lib-exe (Join-Path $root 'private/ref/zlib_ref.exe') --lib-names (Join-Path $root 'private/ref-names.json') --out $report --book (Join-Path $root 'game-names.json')
+          if ($LASTEXITCODE -ne 0) { throw 'subtract-library failed' }
+          python scripts/benchmark/library_fixture.py score $root $report
+          if ($LASTEXITCODE -ne 0) { throw 'library subtraction named a function wrongly, or named nothing' }
       # Generated binaries and maps only (no repository content), for looking into
       # a score by hand.
       - uses: actions/upload-artifact@v7
