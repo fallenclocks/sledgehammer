@@ -23,7 +23,8 @@ Commands:
 
   answer_key.py index KEY.json GAME.exe ADDRESS_DB.json
       Function index coverage: of the key's entries in code, how many are function
-      starts in `build-address-db` output (and how many of those are leaves).
+      starts in `build-address-db` output (and how many of those are leaves). The
+      ones it misses are sorted by what sits there (see `classify_missing`).
 
   answer_key.py match OLD_KEY OLD.exe NEW_KEY NEW.exe MATCH_REPORT.json
                 [--calibration CAL.json] [--gate-ppm 100]
@@ -212,12 +213,115 @@ def inspect(key: Path, exe: Path | None) -> dict:
     return out
 
 
+UNW_FLAG_CHAININFO = 0x4
+
+
+def pe_layout(exe: bytes) -> tuple[list[tuple[int, int, int, int]], tuple[int, int] | None]:
+    """Sections as (virtual address, virtual size, raw pointer, raw size), and the
+    exception directory (RVA, size) when the optional header has one."""
+    pe = struct.unpack_from("<I", exe, 0x3C)[0]
+    count = struct.unpack_from("<H", exe, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", exe, pe + 20)[0]
+    opt = pe + 24
+    exception = None
+    if opt_size >= 112 + 4 * 8 and struct.unpack_from("<H", exe, opt)[0] == 0x20B:
+        dirs = struct.unpack_from("<I", exe, opt + 108)[0]
+        if dirs > 3:
+            exception = struct.unpack_from("<II", exe, opt + 112 + 3 * 8)
+    sections = []
+    for i in range(count):
+        base = opt + opt_size + i * 40
+        vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", exe, base + 8)
+        sections.append((va, max(vsize, rawsize), rawptr, rawsize))
+    return sections, exception
+
+
+def read_at(exe: bytes, sections, rva: int, n: int) -> bytes:
+    for va, size, rawptr, rawsize in sections:
+        if va <= rva < va + size:
+            off = rva - va
+            if off >= rawsize:
+                return b""
+            return exe[rawptr + off : rawptr + min(off + n, rawsize)]
+    return b""
+
+
+def runtime_functions(exe: bytes, sections, exception) -> list[tuple[int, int, bool]]:
+    """(begin, end, is a chained chunk) for each `.pdata` entry, sorted."""
+    if not exception or not exception[1]:
+        return []
+    raw = read_at(exe, sections, exception[0], exception[1])
+    out = []
+    for i in range(len(raw) // 12):
+        begin, end, unwind = struct.unpack_from("<III", raw, i * 12)
+        if not begin or end <= begin:
+            continue
+        if unwind & 1:
+            chained = True  # points at another RUNTIME_FUNCTION
+        else:
+            head = read_at(exe, sections, unwind, 1)
+            chained = bool(head) and bool((head[0] >> 3) & UNW_FLAG_CHAININFO)
+        out.append((begin, end, chained))
+    out.sort()
+    return out
+
+
+def jump_thunk(code: bytes) -> bool:
+    """`jmp rel32`, `jmp rel8`, `jmp [rip+x]` or `rex.w jmp [rip+x]`."""
+    return (code[:1] in (b"\xe9", b"\xeb") or code[:2] == b"\xff\x25"
+            or code[:3] == b"\x48\xff\x25")
+
+
+def classify_missing(missing: list[int], exe: bytes, db_functions: list[dict]) -> dict:
+    """Why a key entry in code is not one of our function starts, by what is there:
+
+    * inside_indexed_function: inside one of our functions, past its start (a label,
+      a funclet or a cold part the key names on its own).
+    * pdata_chained_chunk: the start of a `.pdata` entry that continues another
+      function (UNW_FLAG_CHAININFO); we fold those into their parent.
+    * pdata_primary_start: the start of a primary `.pdata` entry that we did not list
+      (should be zero: a defect in the index).
+    * inside_pdata_range: inside a `.pdata` range past its start, where our function
+      record does not reach.
+    * no_unwind_jump_thunk / no_unwind_other: no unwind data covers it, so it is a
+      leaf (or a thunk) the leaf pass did not find or rejected.
+    """
+    import bisect
+
+    sections, exception = pe_layout(exe)
+    rf = runtime_functions(exe, sections, exception)
+    rf_begins = [b for b, _, _ in rf]
+    rf_at = {b: chained for b, _, chained in rf}
+    ours = sorted((int(f["rva"]), int(f.get("size") or 0)) for f in db_functions)
+    our_starts = [r for r, _ in ours]
+    out = collections.Counter()
+    for r in missing:
+        i = bisect.bisect_right(our_starts, r) - 1
+        if i >= 0 and r < ours[i][0] + ours[i][1]:
+            out["inside_indexed_function"] += 1
+            continue
+        if r in rf_at:
+            out["pdata_chained_chunk" if rf_at[r] else "pdata_primary_start"] += 1
+            continue
+        j = bisect.bisect_right(rf_begins, r) - 1
+        if j >= 0 and r < rf[j][1]:
+            out["inside_pdata_range"] += 1
+            continue
+        code = read_at(exe, sections, r, 3)
+        out["no_unwind_jump_thunk" if jump_thunk(code) else "no_unwind_other"] += 1
+    return dict(sorted(out.items()))
+
+
 def index(key: Path, exe: Path, db_path: Path) -> dict:
-    sections = pe_sections(exe.read_bytes())
+    refuse_inside_repo(key)
+    exe_bytes = exe.read_bytes()
+    sections = pe_sections(exe_bytes)
     starts = code_starts(load_key(key), sections)
     db = json.loads(db_path.read_text(encoding="utf-8"))
-    ours = {int(f["rva"]): bool(f.get("leaf")) for f in db["functions"] if not f.get("quarantined")}
+    live = [f for f in db["functions"] if not f.get("quarantined")]
+    ours = {int(f["rva"]): bool(f.get("leaf")) for f in live}
     found = [r for r in starts if r in ours]
+    missing = [r for r in starts if r not in ours]
     return {
         "key_code_entries": len(starts),
         "indexed": len(found),
@@ -225,6 +329,7 @@ def index(key: Path, exe: Path, db_path: Path) -> dict:
         "not_indexed": len(starts) - len(found),
         "indexed_not_in_key": sum(1 for r in ours if r not in starts),
         "coverage_bps": (len(found) * 10_000) // len(starts) if starts else 0,
+        "not_indexed_by_kind": classify_missing(missing, exe_bytes, live),
     }
 
 
