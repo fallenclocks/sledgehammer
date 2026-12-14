@@ -238,6 +238,33 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $variant }
           }
           if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+      - name: Score match-builds and scan-reflection on the generated fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $failed = @()
+          $tool = './target/release/sledgehammer-discover.exe'
+          foreach ($variant in @('plain', 'ltcg')) {
+            $root = Join-Path $env:RUNNER_TEMP "generated-fixture-$variant"
+            $extra = @()
+            if ($variant -eq 'ltcg') { $extra = @('--ltcg') }
+            python scripts/benchmark/generated_fixture.py prepare $root @extra
+            if ($LASTEXITCODE -ne 0) { throw "generated fixture ($variant) failed to build" }
+            $report = Join-Path $root 'match-report.json'
+            & $tool match-builds --old-exe (Join-Path $root 'private/v1/fixture.exe') --new-exe (Join-Path $root 'private/v2/fixture.exe') --out-report $report
+            if ($LASTEXITCODE -ne 0) { throw "match-builds ($variant) failed" }
+            Write-Host "== $variant: match-builds =="
+            python scripts/benchmark/score_fixture.py match $root $report
+            if ($LASTEXITCODE -ne 0) { $failed += $variant }
+            foreach ($build in @('v1', 'v2')) {
+              $scan = Join-Path $root "reflection-$build.json"
+              & $tool scan-reflection --exe (Join-Path $root "private/$build/fixture.exe") --out $scan
+              if ($LASTEXITCODE -ne 0) { throw "scan-reflection ($variant, $build) failed" }
+              python scripts/benchmark/score_fixture.py reflection $root $build $scan
+              if ($LASTEXITCODE -ne 0) { throw "scoring scan-reflection ($variant, $build) failed" }
+            }
+          }
+          if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
 
   selftest:
     name: Self-test harness (Windows, dummy host)

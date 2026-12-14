@@ -1,0 +1,199 @@
+"""Tests for the generated two-build fixture and its scorer (N8 stage B)."""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH = REPO_ROOT / "scripts" / "benchmark"
+sys.path.insert(0, str(BENCH))
+
+
+import generated_fixture as gen  # noqa: E402
+import score_fixture as score  # noqa: E402
+
+
+def generate(root, modules=4, seed=7):
+    return gen.generate(Path(root), modules=modules, seed=seed)
+
+
+def sources(root, build):
+    src = Path(root) / "private" / "src" / build
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(src.glob("*.cpp"))}
+
+
+class GeneratorTests(unittest.TestCase):
+    def test_same_seed_gives_the_same_fixture(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.assertEqual(generate(a), generate(b))
+            for build in gen.BUILDS:
+                self.assertEqual(sources(a, build), sources(b, build))
+
+    def test_layout_is_natural_alignment(self):
+        fields = [gen.Field("a", "unsigned char", 1, 1), gen.Field("b", "long long", 8, 8), gen.Field("c", "short", 2, 2)]
+        lay, size = gen.layout(fields)
+        self.assertEqual([e["offset"] for e in lay], [0, 8, 16])
+        self.assertEqual(size, 24)
+
+    def test_edits_match_the_sources(self):
+        with tempfile.TemporaryDirectory() as root:
+            oracle = generate(root, modules=6)
+            v1 = "".join(sources(root, "v1").values())
+            v2 = "".join(sources(root, "v2").values())
+            defined = lambda text, tok: re.search(rf"int {tok}\(", text) is not None  # noqa: E731
+            edits = {f["edit"] for f in oracle["functions"]}
+            self.assertTrue({"unchanged", "changed", "shifted", "removed", "added"} <= edits)
+            for f in oracle["functions"]:
+                if f["kind"] not in ("accessor", "constant", "command"):
+                    continue
+                self.assertEqual(defined(v1, f["token"]), f["edit"] != "added", f)
+                self.assertEqual(defined(v2, f["token"]), f["edit"] != "removed", f)
+
+    def test_shifted_accessors_read_fields_that_moved(self):
+        with tempfile.TemporaryDirectory() as root:
+            oracle = generate(root, modules=6)
+            layouts = oracle["layouts"]
+            shifted = [f for f in oracle["functions"] if f["edit"] == "shifted"]
+            self.assertTrue(shifted)
+            for f in shifted:
+                # Only a struct that gained a field in v2 can shift an offset.
+                self.assertGreater(len(layouts["v2"][f["owner"]]["fields"]), len(layouts["v1"][f["owner"]]["fields"]))
+
+    def test_tokens_never_appear_inside_string_literals(self):
+        # Tokens are names the binary never carries; the leak check after each build
+        # relies on this.
+        with tempfile.TemporaryDirectory() as root:
+            generate(root)
+            for build in gen.BUILDS:
+                for name, text in sources(root, build).items():
+                    for literal in re.findall(r'"([^"]*)"', text):
+                        self.assertIsNone(gen.TOKEN.search(literal.encode()), (name, literal))
+
+    def test_tables_real_and_decoy(self):
+        with tempfile.TemporaryDirectory() as root:
+            oracle = generate(root, modules=5)
+            real = [t for t in oracle["tables"] if t["real"]]
+            decoy = [t for t in oracle["tables"] if not t["real"]]
+            self.assertEqual(len(real), 15)
+            self.assertEqual(len(decoy), 10)
+            for t in real:
+                for b in gen.BUILDS:
+                    self.assertEqual(t["entries"][b], len(oracle["layouts"][b][t["struct"]]["fields"]))
+
+    def test_both_kinds_of_function_are_generated(self):
+        with tempfile.TemporaryDirectory() as root:
+            oracle = generate(root, modules=6)
+            for kind in ("accessor", "constant", "method", "command"):
+                leaf = {f["leaf"] for f in oracle["functions"] if f["kind"] == kind}
+                self.assertEqual(leaf, {True, False}, kind)
+
+    @unittest.skipUnless(shutil.which("clang++"), "clang++ not installed")
+    def test_sources_compile_for_an_msvc_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            generate(root, modules=3)
+            for build in gen.BUILDS:
+                for p in sorted((Path(root) / "private" / "src" / build).glob("*.cpp")):
+                    proc = subprocess.run(
+                        ["clang++", "--target=x86_64-pc-windows-msvc", "-std=c++17", "-fsyntax-only", str(p)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+MAP_HEAD = """\
+ fixture
+
+ Preferred load address is 0000000140000000
+
+  Address         Publics by Value              Rva+Base               Lib:Object
+
+"""
+
+
+def map_text(rows):
+    return MAP_HEAD + "\n".join(
+        f" 0001:00000000       {name:26} {0x140000000 + rva:016x} {'f ' if flag else '  '}  mod000.obj"
+        for name, rva, flag in rows
+    ) + "\n"
+
+
+ORACLE = {
+    "functions": [
+        {"token": "fx00001", "kind": "constant", "edit": "unchanged", "leaf": False},
+        {"token": "fx00002", "kind": "constant", "edit": "changed", "leaf": False},
+        {"token": "fx00003", "kind": "constant", "edit": "removed", "leaf": False},
+        {"token": "fx00004", "kind": "method", "edit": "unchanged", "leaf": True, "owner": "Node0"},
+        {"token": "fx00004", "kind": "method", "edit": "unchanged", "leaf": False, "owner": "Node0_1"},
+    ],
+    "tables": [
+        {"symbol": "fx00010", "real": True, "kind": "fields", "struct": "S0_0", "stride": 16, "entries": {"v1": 2, "v2": 2}},
+        {"symbol": "fx00011", "real": False, "kind": "status_codes", "stride": 16, "entries": 3},
+    ],
+    "layouts": {
+        "v1": {"S0_0": {"fields": [{"name": "f_a", "offset": 0}, {"name": "f_b", "offset": 8}]}},
+    },
+}
+
+
+class ScorerTests(unittest.TestCase):
+    def test_reads_publics_with_and_without_the_function_flag(self):
+        at = score.load_publics(map_text([("fx00001", 0x1000, True), ("fx00010", 0x5000, False)]))
+        self.assertEqual(at, {0x1000: {"fx00001"}, 0x5000: {"fx00010"}})
+
+    def test_keys_methods_by_class(self):
+        self.assertEqual(score.key_of("?fx00004@Node0_1@@UEAAHH@Z"), ("fx00004", "Node0_1"))
+        self.assertEqual(score.key_of("??$fx00007@$0A@@@YAHH@Z"), ("fx00007", ""))
+        self.assertEqual(score.key_of("fx00001"), ("fx00001", ""))
+        self.assertIsNone(score.key_of("main"))
+
+    def test_match_outcomes_per_label_and_coverage(self):
+        old = score.load_publics(map_text([
+            ("fx00001", 0x1000, True), ("fx00002", 0x1010, True), ("fx00003", 0x1020, True),
+            ("?fx00004@Node0@@UEAAHH@Z", 0x1030, True), ("?fx00004@Node0_1@@UEAAHH@Z", 0x1040, True),
+        ]))
+        new = score.load_publics(map_text([
+            ("fx00001", 0x2000, True), ("fx00002", 0x2010, True),
+            ("?fx00004@Node0@@UEAAHH@Z", 0x2030, True), ("?fx00004@Node0_1@@UEAAHH@Z", 0x2040, True),
+        ]))
+        report = {"matches": [
+            {"old_rva": 0x1000, "new_rva": 0x2000, "reason": "exact_fingerprint"},
+            {"old_rva": 0x1010, "new_rva": 0x2000, "reason": "call_graph_wave"},
+            {"old_rva": 0x1020, "new_rva": None, "reason": "unmatched"},
+            {"old_rva": 0x1040, "new_rva": 0x2030, "reason": "exact_rtti_slot"},
+        ]}
+        result = score.score_match(report, old, new, ORACLE)
+        self.assertEqual(result["by_label"]["constant/unchanged/frame"], {"correct": 1})
+        self.assertEqual(result["by_label"]["constant/changed/frame"], {"wrong": 1})
+        self.assertEqual(result["by_label"]["constant/removed/frame"], {"rightly_unmatched": 1})
+        self.assertEqual(result["by_label"]["method/unchanged/frame"], {"wrong": 1})
+        self.assertEqual(result["coverage"]["method/leaf"], {"not_listed": 1})
+        self.assertEqual(result["coverage"]["constant/frame"], {"listed": 3})
+        self.assertEqual(result["failing_wrong"], 1)  # the exact_rtti_slot one
+
+    def test_reflection_clusters_and_entries(self):
+        at = score.load_publics(map_text([("fx00010", 0x5000, False), ("fx00011", 0x5020, False)]))
+        scan = {"clusters": [
+            {"kind": "table", "registrar_rva": 0x5000, "entries": [
+                {"field_name": "f_a", "offset": 0, "site_rva": 0x5000},
+                {"field_name": "f_b", "offset": 4, "site_rva": 0x5010},
+                {"field_name": "st_x", "offset": 400, "site_rva": 0x5020},
+            ]},
+            {"kind": "table", "registrar_rva": 0x5030, "entries": []},
+            {"kind": "table", "registrar_rva": 0x9000, "entries": []},
+        ]}
+        result = score.score_reflection(scan, at, ORACLE, "v1")
+        self.assertEqual(result["clusters"], {
+            "clusters_on_real_tables": 1, "clusters_on_decoy_status_codes": 1, "clusters_on_other_data": 1,
+        })
+        self.assertEqual(result["entries"], {"entry_correct": 1, "entry_wrong": 1, "entry_on_decoy": 1})
+        self.assertEqual(result["real_tables_found"], 1)
+        self.assertAlmostEqual(result["precision"], 1 / 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
