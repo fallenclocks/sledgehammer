@@ -7,7 +7,9 @@ them. The fixture holds the shapes that make matching and scanning hard:
 - families of small functions that differ only in a field offset or a constant;
 - classes with virtual methods and multiple inheritance;
 - template instantiations, some with identical bodies (folded by /OPT:ICF);
-- a registry filled by static initializers;
+- a registry filled by static initializers (text keys, the same in both builds);
+- a hashed command table whose keys are salted per build, so every key rotates
+  between v1 and v2 while the handlers stay (registry carry, E5);
 - reflection tables (name, field offset, size) and decoy tables of the same shape
   that hold status codes, option indexes and buffer sizes instead of offsets;
 - edits from build 1 to build 2: functions changed, removed and added, definitions
@@ -390,10 +392,47 @@ def module_source(m: Module, build: str, rng: random.Random) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def main_source(modules: list[Module]) -> str:
+def fnv1a64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def hashed_key(build: str, command: str) -> int:
+    """The command's key in BUILD: salted by the build, so every key rotates.
+
+    Re-salted until it looks like a hash to the catalog (16 to 48 bits set) and
+    cannot be read as an address inside the image."""
+    salt = build
+    while True:
+        key = fnv1a64(f"{salt}:{command}".encode())
+        if 16 <= bin(key).count("1") <= 48 and not (0x13F000000 <= key < 0x150000000):
+            return key
+        salt += "#"
+
+
+def hashed_commands(modules: list[Module], build: str) -> list[tuple[int, str]]:
+    """(key, token) for every command present in BUILD, in a fixed order."""
+    return [
+        (hashed_key(build, fn.command), fn.token)
+        for m in modules
+        for fn in m.functions
+        if fn.kind == "command" and build in fn.body
+    ]
+
+
+def main_source(modules: list[Module], build: str) -> str:
     drivers = [next(fn.token for fn in m.functions if fn.kind == "driver") for m in modules]
+    hashed = hashed_commands(modules, build)
     lines = [HEADER]
     lines += [f'extern "C" int {d}(int x);' for d in drivers]
+    lines += [f'extern "C" int {t}(int x);' for _, t in hashed]
+    lines.append("struct ShHashedCmd { unsigned long long key; ShCmd fn; };")
+    lines.append("static const ShHashedCmd g_hashed[] = {")
+    lines += [f"    {{ 0x{k:016X}ULL, &{t} }}," for k, t in hashed]
+    lines.append("};")
     lines.append(
         """static const char* g_names[4096];
 static ShCmd g_cmds[4096];
@@ -412,6 +451,10 @@ int main(int argc, char** argv)
     lines += [f"    x += {d}(x);" for d in drivers]
     lines.append(
         """    for (int i = 0; i < g_count; ++i) x += g_cmds[i](x) + g_names[i][0];
+    // Through a volatile pointer, so the optimizer keeps the table and its base.
+    const ShHashedCmd* volatile hashed = g_hashed;
+    for (unsigned i = 0; i < sizeof(g_hashed) / sizeof(g_hashed[0]); ++i)
+        x += hashed[i].fn(x) + (int)(hashed[i].key & 1);
     return x & 0x7f;
 }"""
     )
@@ -448,6 +491,9 @@ def oracle_of(modules: list[Module], seed: int) -> dict:
         "functions": functions,
         "tables": tables,
         "registry_v2": registry,
+        "hashed_registry": {
+            b: [{"key": k, "token": t} for k, t in hashed_commands(modules, b)] for b in BUILDS
+        },
         "layouts": layouts,
         "reordered_modules": [m.index for m in modules if m.reordered],
     }
@@ -465,7 +511,7 @@ def generate(root: Path, modules: int = 40, seed: int = 1) -> dict:
         order_rng = random.Random(f"{seed}-{b}")
         for m in mods:
             (src / f"mod{m.index:03d}.cpp").write_text(module_source(m, b, order_rng), encoding="utf-8")
-        (src / "main.cpp").write_text(main_source(mods), encoding="utf-8")
+        (src / "main.cpp").write_text(main_source(mods, b), encoding="utf-8")
     oracle = oracle_of(mods, seed)
     (private / "oracle.json").write_text(json.dumps(oracle, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return oracle

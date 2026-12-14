@@ -11,6 +11,14 @@ neither of which the tools under test ever read:
       coverage: how many of the oracle's functions the report lists at all.
       Exits 1 when any exact_* match is wrong.
 
+  score_fixture.py carry ROOT CARRY.json [--json]
+      `match-builds --carry-registries` report for the same two builds. Every pair
+      of every carried registry is checked: its two handlers must be the same
+      function (by the map files), and in the hashed command table, whose keys the
+      generator salts per build, the old and the new key must belong to the same
+      command (by the oracle). Exits 1 on any wrong pair, or when the hashed table
+      was not carried through its handlers at all.
+
   score_fixture.py reflection ROOT BUILD REFLECTION.json [--json]
       `scan-reflection` report for private/BUILD/fixture.exe. Each table cluster is
       a real reflection table, a decoy (same shape, other meaning) or neither; for
@@ -42,6 +50,7 @@ TOKEN = re.compile(r"fx\d{5}")
 METHOD = re.compile(r"^\?(?P<token>fx\d{5})@(?P<owner>\w+)@@")
 
 Key = tuple[str, str]
+BUILDS = ("v1", "v2")
 
 
 def load_publics(text: str) -> dict[int, set[str]]:
@@ -124,6 +133,33 @@ def score_match(report: dict, old: dict[int, set[str]], new: dict[int, set[str]]
     }
 
 
+def score_carry(carry: dict, old: dict[int, set[str]], new: dict[int, set[str]], oracle: dict) -> dict:
+    tokens = lambda at, rva: {t.group() for n in at.get(rva, ()) for t in [TOKEN.search(n)] if t}  # noqa: E731
+    hashed = {b: {int(r["key"]): r["token"] for r in oracle.get("hashed_registry", {}).get(b, [])} for b in BUILDS}
+    out = collections.Counter()
+    wrong = []
+    for reg in carry["registries"]:
+        if reg.get("new_index") is None:
+            out["registries_not_carried"] += 1
+            continue
+        case = reg.get("case", "")
+        out[f"registries_{reg['keys']}_{case}"] += 1
+        for p in reg["pairs"]:
+            a, b = tokens(old, int(p["old"]["func"])), tokens(new, int(p["new"]["func"]))
+            ok = bool(a & b)
+            if reg["keys"] == "hash":
+                ka, kb = hashed["v1"].get(int(p["old"]["key"])), hashed["v2"].get(int(p["new"]["key"]))
+                if ka is not None or kb is not None:
+                    ok = ok and ka is not None and ka == kb
+                    out[f"hashed_pairs_via_{p['via']}"] += 1
+            out[f"pairs_{'right' if ok else 'wrong'}"] += 1
+            if not ok:
+                wrong.append({"keys": reg["keys"], "via": p["via"], "old": sorted(a), "new": sorted(b)})
+        out["unresolved"] += len(reg["unresolved"])
+        out["conflicts"] += len(reg["conflicts"])
+    return {"counts": dict(sorted(out.items())), "wrong": wrong[:10], "wrong_total": len(wrong)}
+
+
 def score_reflection(scan: dict, at: dict[int, set[str]], oracle: dict, build: str) -> dict:
     by_symbol = {n: rva for rva, names in at.items() for n in names}
     spans = []  # (start, end, table)
@@ -200,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("root", type=Path)
     m.add_argument("report", type=Path)
     m.add_argument("--json", action="store_true")
+    c = sub.add_parser("carry")
+    c.add_argument("root", type=Path)
+    c.add_argument("carry", type=Path)
+    c.add_argument("--json", action="store_true")
     r = sub.add_parser("reflection")
     r.add_argument("root", type=Path)
     r.add_argument("build", choices=("v1", "v2"))
@@ -225,6 +265,21 @@ def main(argv: list[str] | None = None) -> int:
             for ex in result["wrong_examples"]:
                 print(f"wrong ({ex['reason']}): {ex['old_rva']} {ex['old']} -> {ex['new_rva']} {ex['new']}")
         return 1 if result["failing_wrong"] else 0
+
+    if args.command == "carry":
+        result = score_carry(json.loads(args.carry.read_text(encoding="utf-8")), read_map("v1"), read_map("v2"), oracle)
+        if args.json:
+            print(json.dumps({"schema": "sledgehammer.fixture-carry-score/1", **result}, indent=2, sort_keys=True))
+        else:
+            print(f"registry carry: {result['counts'].get('pairs_right', 0)} pairs right, {result['wrong_total']} wrong")
+            for k, v in result["counts"].items():
+                print(f"  {k:34} {v}")
+            for w in result["wrong"]:
+                print(f"  wrong ({w['keys']}, via {w['via']}): {w['old']} -> {w['new']}")
+        carried_by_handler = result["counts"].get("hashed_pairs_via_function", 0)
+        if carried_by_handler == 0:
+            print("the hashed command table was not carried through its handlers")
+        return 1 if result["wrong_total"] or carried_by_handler == 0 else 0
 
     result = score_reflection(json.loads(args.scan.read_text(encoding="utf-8")), read_map(args.build), oracle, args.build)
     if args.json:
