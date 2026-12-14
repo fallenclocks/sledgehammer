@@ -91,6 +91,12 @@
   the trace (<nonce>.wav and <nonce>.audio.json). Skips cleanly when no input device
   is available.
 
+.PARAMETER NoTranscribe
+  Keep recorded audio without transcribing or aligning it.
+
+.PARAMETER WhisperModel
+  Local faster-whisper model name (default small.en).
+
 .PARAMETER RecordStructure
   Record scenario: also emit a metadata-only sledgehammer.structure/2 batch during
   in-process harvest passes (<nonce>.structure.json).
@@ -127,7 +133,9 @@ param(
     [switch]$RecordStructure,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$NoTranscribe,
+    [string]$WhisperModel = 'small.en'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -302,6 +310,13 @@ try {
             }
         }
         $rows += $launchRows
+        if ($sc -eq 'record' -and $RecordAudio) {
+            $detail = if ($audioCase) { $audioCase.detail } else { '' }
+            $result = Invoke-RecordTranscription $launch.Dir $launch.Nonce $BinDir $detail $WhisperModel -NoTranscribe:$NoTranscribe
+            $rows += $result
+            if ($result.status -eq 'PASS') { Write-Ok "record.transcribe: $($result.detail)" }
+            else { Write-Warn2 "record.transcribe [$($result.status)]: $($result.detail)" }
+        }
     }
 } finally {
     Uninstall-Scratch $paths
