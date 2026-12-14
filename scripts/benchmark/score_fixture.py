@@ -14,7 +14,7 @@ neither of which the tools under test ever read:
   score_fixture.py carry ROOT CARRY.json [--json]
       `match-builds --carry-registries` report for the same two builds. Every pair
       of every carried registry is checked: its two handlers must be the same
-      function (by the map files), and in the hashed command table, whose keys the
+      function (by the map files), and in the hashed commands, whose keys the
       generator salts per build, the old and the new key must belong to the same
       command (by the oracle). Exits 1 on any wrong pair, or when the hashed table
       was not carried through its handlers at all.
@@ -278,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  wrong ({w['keys']}, via {w['via']}): {w['old']} -> {w['new']}")
         carried_by_handler = result["counts"].get("hashed_pairs_via_function", 0)
         if carried_by_handler == 0:
-            print("the hashed command table was not carried through its handlers")
+            print("the hashed commands were not carried through their handlers")
         return 1 if result["wrong_total"] or carried_by_handler == 0 else 0
 
     result = score_reflection(json.loads(args.scan.read_text(encoding="utf-8")), read_map(args.build), oracle, args.build)

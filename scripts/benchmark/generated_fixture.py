@@ -8,7 +8,8 @@ them. The fixture holds the shapes that make matching and scanning hard:
 - classes with virtual methods and multiple inheritance;
 - template instantiations, some with identical bodies (folded by /OPT:ICF);
 - a registry filled by static initializers (text keys, the same in both builds);
-- a hashed command table whose keys are salted per build, so every key rotates
+- hashed commands registered by calls (key, function) whose keys are salted per
+  build, so every key rotates
   between v1 and v2 while the handlers stay (registry carry, E5);
 - reflection tables (name, field offset, size) and decoy tables of the same shape
   that hold status codes, option indexes and buffer sizes instead of offsets;
@@ -429,10 +430,23 @@ def main_source(modules: list[Module], build: str) -> str:
     lines = [HEADER]
     lines += [f'extern "C" int {d}(int x);' for d in drivers]
     lines += [f'extern "C" int {t}(int x);' for _, t in hashed]
-    lines.append("struct ShHashedCmd { unsigned long long key; ShCmd fn; };")
-    lines.append("static const ShHashedCmd g_hashed[] = {")
-    lines += [f"    {{ 0x{k:016X}ULL, &{t} }}," for k, t in hashed]
-    lines.append("};")
+    # Registered by calls with a constant key and a function pointer, the shape
+    # engines use for hashed natives (and the shape the catalog reads).
+    lines.append(
+        """static unsigned long long g_hkeys[4096];
+static ShCmd g_hcmds[4096];
+static int g_hcount;
+
+__declspec(noinline) void sh_register_hashed(unsigned long long key, ShCmd fn)
+{
+    if (g_hcount < 4096) { g_hkeys[g_hcount] = key; g_hcmds[g_hcount] = fn; ++g_hcount; }
+}
+
+__declspec(noinline) void sh_register_all_hashed()
+{"""
+    )
+    lines += [f"    sh_register_hashed(0x{k:016X}ULL, &{t});" for k, t in hashed]
+    lines.append("}")
     lines.append(
         """static const char* g_names[4096];
 static ShCmd g_cmds[4096];
@@ -446,15 +460,13 @@ __declspec(noinline) ShRegistrar::ShRegistrar(const char* name, ShCmd fn)
 int main(int argc, char** argv)
 {
     (void)argv;
-    int x = argc;"""
+    int x = argc;
+    sh_register_all_hashed();"""
     )
     lines += [f"    x += {d}(x);" for d in drivers]
     lines.append(
         """    for (int i = 0; i < g_count; ++i) x += g_cmds[i](x) + g_names[i][0];
-    // Through a volatile pointer, so the optimizer keeps the table and its base.
-    const ShHashedCmd* volatile hashed = g_hashed;
-    for (unsigned i = 0; i < sizeof(g_hashed) / sizeof(g_hashed[0]); ++i)
-        x += hashed[i].fn(x) + (int)(hashed[i].key & 1);
+    for (int i = 0; i < g_hcount; ++i) x += g_hcmds[i](x) + (int)(g_hkeys[i] & 1);
     return x & 0x7f;
 }"""
     )
