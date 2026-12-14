@@ -1,0 +1,104 @@
+{
+  "schema": "sledgehammer.run-directions/1",
+  "id": "cyberpunk2077",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "game": { "pack": "redengine4", "title": "cyberpunk2077", "exe": "Cyberpunk2077.exe" },
+  "mode": "Single player. The developer loads a save and stands somewhere quiet, on foot, with no weapon drawn, before the session starts. Key bindings are the game's defaults.",
+  "never": [
+    "Never choose Save Game, Load Game, Settings or Exit in the pause menu.",
+    "Never answer a call, start a conversation, draw a weapon or get into a vehicle.",
+    "Never buy, sell, craft, upgrade or drop anything in a menu, and never spend attribute or perk points."
+  ],
+  "limits": { "max_minutes": 30, "max_actions": 400 },
+  "states": [
+    {
+      "id": "world",
+      "looks_like": "First-person view of the game world with the minimap in the top right corner. No menu, dialogue choice or phone screen covers the view."
+    },
+    {
+      "id": "map",
+      "looks_like": "The full-screen city map: streets and districts with icons, and a legend or filter list at the side."
+    },
+    {
+      "id": "inventory",
+      "looks_like": "The inventory screen: the character model in the middle with weapon, clothing and cyberware slots around it."
+    },
+    {
+      "id": "journal",
+      "looks_like": "The journal: a list of jobs on the left and the details of the selected job on the right."
+    },
+    {
+      "id": "hub",
+      "looks_like": "The game menu hub: a row of large panels for Crafting, Inventory, Map, Character and Journal, with the character's level and money shown."
+    },
+    {
+      "id": "pause",
+      "looks_like": "The pause menu: a short vertical list with Resume, Save Game, Load Game, Settings and Exit over a dimmed or blurred game view.",
+      "note": "Reached only by mistake. Leave it with pause.close and choose nothing in it."
+    }
+  ],
+  "start": "world",
+  "actions": [
+    { "id": "map.open", "from": "world", "to": "map", "steps": [{ "press": "M" }], "settle_ms": 2500 },
+    { "id": "map.close", "from": "map", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
+    { "id": "inventory.open", "from": "world", "to": "inventory", "steps": [{ "press": "O" }], "settle_ms": 2500 },
+    { "id": "inventory.close", "from": "inventory", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
+    { "id": "journal.open", "from": "world", "to": "journal", "steps": [{ "press": "J" }], "settle_ms": 2500 },
+    { "id": "journal.close", "from": "journal", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
+    { "id": "hub.open", "from": "world", "to": "hub", "steps": [{ "press": "I" }], "settle_ms": 2500 },
+    { "id": "hub.close", "from": "hub", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
+    { "id": "jump", "from": "world", "to": "world", "steps": [{ "press": "SPACE" }], "settle_ms": 2000 },
+    {
+      "id": "idle",
+      "from": "world",
+      "to": "world",
+      "steps": [],
+      "settle_ms": 2000,
+      "note": "The matched negative of every wish that starts in the world: the same wait with no input."
+    },
+    { "id": "pause.close", "from": "pause", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
+    {
+      "id": "back",
+      "from": "*",
+      "to": "?",
+      "steps": [{ "press": "ESC" }],
+      "settle_ms": 2000,
+      "note": "Recovery: backs out of one menu level. In the world it opens the pause menu."
+    }
+  ],
+  "wishes": [
+    {
+      "id": "ui.map.open",
+      "action": "map.open",
+      "negative": "idle",
+      "competing": ["inventory.open", "journal.open", "hub.open"],
+      "domain": "cap.ui",
+      "note": "The code that opens the map, apart from the code any full-screen menu runs."
+    },
+    {
+      "id": "ui.inventory.open",
+      "action": "inventory.open",
+      "negative": "idle",
+      "competing": ["map.open", "journal.open", "hub.open"],
+      "domain": "cap.ui",
+      "note": "The code that opens the inventory, apart from the code any full-screen menu runs."
+    },
+    {
+      "id": "ui.journal.open",
+      "action": "journal.open",
+      "negative": "idle",
+      "competing": ["map.open", "inventory.open", "hub.open"],
+      "domain": "cap.ui",
+      "note": "The code that opens the journal, apart from the code any full-screen menu runs."
+    },
+    {
+      "id": "player.jump",
+      "action": "jump",
+      "negative": "idle",
+      "domain": "cap.player",
+      "note": "The start of a jump on foot."
+    }
+  ],
+  "values": []
+}
