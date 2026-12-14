@@ -108,7 +108,7 @@ fn agreeing_roads_are_scored_right_and_the_wave_is_held_out() {
     assert_eq!(cal.exact_disagreements, 0);
     assert_eq!(cal.holdout_pairs, FUNCTIONS as u64);
 
-    let strings = cal.road(MatchReason::ExactUniqueStrings).unwrap();
+    let strings = cal.road(MatchReason::UniqueStrings).unwrap();
     assert_eq!(strings.method, "cross_exact");
     assert_eq!(strings.score.right, FUNCTIONS as u64, "{strings:?}");
     assert_eq!(strings.score.wrong, 0);
@@ -129,7 +129,7 @@ fn agreeing_roads_are_scored_right_and_the_wave_is_held_out() {
     let bound = upper_bound_95(0, FUNCTIONS as u64) * 1e6;
     assert!((strings.wrong_ppm_upper - bound).abs() < 1e-6);
     assert!(!strings.clears_gate);
-    assert!(!cal.road_clears_gate(MatchReason::ExactUniqueStrings));
+    assert!(!cal.road_clears_gate(MatchReason::UniqueStrings));
     // A loose gate lets them through; a road with nothing scored never clears.
     let loose = calibrate(
         &old,
@@ -139,26 +139,17 @@ fn agreeing_roads_are_scored_right_and_the_wave_is_held_out() {
             ..CalibrationOptions::default()
         },
     );
-    assert!(loose.road_clears_gate(MatchReason::ExactUniqueStrings));
+    assert!(loose.road_clears_gate(MatchReason::UniqueStrings));
     assert!(!loose.road_clears_gate(MatchReason::ExactRttiSlot));
 
     let pair = cal
         .pairs
         .iter()
-        .find(|p| {
-            p.roads
-                == [
-                    MatchReason::ExactUniqueStrings,
-                    MatchReason::ExactFingerprint,
-                ]
-        })
+        .find(|p| p.roads == [MatchReason::UniqueStrings, MatchReason::ExactFingerprint])
         .unwrap();
     assert_eq!(pair.agreed, FUNCTIONS as u64);
     assert_eq!(pair.disagreed, 0);
-    assert!(cal.pair_is_trusted(
-        MatchReason::ExactUniqueStrings,
-        MatchReason::ExactFingerprint
-    ));
+    assert!(cal.pair_is_trusted(MatchReason::UniqueStrings, MatchReason::ExactFingerprint));
     assert!(!cal.pair_is_trusted(MatchReason::ExactFingerprint, MatchReason::ExactFingerprint));
 
     // Counts only: no address and no name in the file.
@@ -179,24 +170,15 @@ fn two_exact_roads_that_disagree_are_counted_and_neither_is_paired() {
     // Strings follow the swapped text; the bodies did not move. Both functions get
     // two answers that name different partners.
     assert_eq!(cal.exact_disagreements, 2, "{cal:?}");
-    let strings = cal.road(MatchReason::ExactUniqueStrings).unwrap();
+    let strings = cal.road(MatchReason::UniqueStrings).unwrap();
     assert_eq!(strings.score.wrong, 2);
     let pair = cal
         .pairs
         .iter()
-        .find(|p| {
-            p.roads
-                == [
-                    MatchReason::ExactUniqueStrings,
-                    MatchReason::ExactFingerprint,
-                ]
-        })
+        .find(|p| p.roads == [MatchReason::UniqueStrings, MatchReason::ExactFingerprint])
         .unwrap();
     assert_eq!(pair.disagreed, 2);
-    assert!(!cal.pair_is_trusted(
-        MatchReason::ExactUniqueStrings,
-        MatchReason::ExactFingerprint
-    ));
+    assert!(!cal.pair_is_trusted(MatchReason::UniqueStrings, MatchReason::ExactFingerprint));
     assert_eq!(cal.disagreements.len(), 2);
     assert!(sledgehammer_discover::calibration::summary(&cal).contains("disagreement old=0x"));
 
