@@ -603,13 +603,33 @@ impl TestCore {
             out.actions,
             out.paused_ms / 1000
         );
+        // Not at process exit: join both, so the trace and the audio are complete
+        // before the harness closes the game.
+        if let Some(r) = &self.recorder {
+            r.request_stop();
+        }
         let _ = self.audio.take().map(AudioRecorder::stop);
         if let Some(r) = self.recorder.take() {
-            // Joins the recorder: the trace is complete before the harness closes the game.
             let _ = r.stop();
         }
         self.finish_os_events();
         self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
+    }
+
+    fn stop_recording(&mut self) {
+        let started = Instant::now();
+        let recorder = self.recorder.take();
+        if let Some(r) = &recorder {
+            r.request_stop();
+        }
+        // Audio Drop signals and waits at most two seconds. Give the sampler
+        // the remainder of that same budget. Never join in ExitProcess.
+        drop(self.audio.take());
+        while recorder.as_ref().is_some_and(Recorder::is_running)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Record scenario: writes the operating-system labels next to the trace and
@@ -810,12 +830,8 @@ impl Framework for TestCore {
     }
 
     fn shutdown(&mut self) {
-        // Finalize WAV header & sync sidecar JSON before joining/dropping recorder.
-        let _ = self.audio.take().map(AudioRecorder::stop);
-        // Ask the recorder to stop without waiting: at process exit its thread may
-        // already be gone. It flushes every window, so at most one is lost.
+        self.stop_recording();
         drop(self.player.take());
-        drop(self.recorder.take());
         drop(self.harvester.take());
         self.finish_os_events();
         let ticks = self.ticks;
@@ -849,6 +865,6 @@ impl Framework for TestCore {
 
 impl Drop for TestCore {
     fn drop(&mut self) {
-        let _ = self.audio.take().map(AudioRecorder::stop);
+        self.stop_recording();
     }
 }

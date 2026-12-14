@@ -511,7 +511,16 @@ impl<W: Write + Seek> WavWriter<W> {
         if self.finished {
             return Ok(());
         }
+        self.checkpoint_header()?;
         self.finished = true;
+        Ok(())
+    }
+
+    /// Publishes the current PCM length and restores the append position.
+    ///
+    /// # Errors
+    /// On seek, write or flush failure, stop appending to this writer.
+    pub fn checkpoint_header(&mut self) -> io::Result<()> {
         let data_size = u32::try_from(self.data_bytes).unwrap_or(u32::MAX - 44);
         let riff_size = 36u32.saturating_add(data_size);
         self.out.flush()?;
@@ -519,6 +528,8 @@ impl<W: Write + Seek> WavWriter<W> {
         self.out.write_all(&riff_size.to_le_bytes())?;
         self.out.seek(SeekFrom::Start(self.header_offset + 40))?;
         self.out.write_all(&data_size.to_le_bytes())?;
+        self.out
+            .seek(SeekFrom::Start(self.header_offset + 44 + self.data_bytes))?;
         self.out.flush()?;
         Ok(())
     }
@@ -1075,6 +1086,10 @@ impl AudioRecorder {
             u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
         });
 
+        write_json_atomic(
+            &cfg.sync_path,
+            &capture_metadata(&cfg, actual_trace_start_ms, 0, 0),
+        )?;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = std::sync::Arc::clone(&stop);
         let event_ref = std::sync::Arc::clone(&event);
@@ -1095,6 +1110,7 @@ impl AudioRecorder {
             Ok(handle) => handle,
             Err(err) => {
                 let _ = fs::remove_file(&cfg.wav_path);
+                let _ = fs::remove_file(&cfg.sync_path);
                 return Err(err.into());
             }
         };
@@ -1126,9 +1142,14 @@ impl AudioRecorder {
         self.stop_inner()
     }
 
-    fn stop_inner(&mut self) -> AudioSyncMetadata {
+    /// Signals capture to drain without waiting for device cleanup.
+    pub fn request_stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.event.signal();
+    }
+
+    fn stop_inner(&mut self) -> AudioSyncMetadata {
+        self.request_stop();
         if let Some(handle) = self.thread.take() {
             if let Ok(meta) = handle.join() {
                 return meta;
@@ -1153,7 +1174,12 @@ impl AudioRecorder {
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
         if self.thread.is_some() {
-            let _ = self.stop_inner();
+            self.request_stop();
+            // A driver can stall during teardown. The worker owns its resources.
+            let start = std::time::Instant::now();
+            while self.is_running() && start.elapsed() < std::time::Duration::from_secs(2) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 }
@@ -1167,6 +1193,7 @@ fn capture_worker(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event: std::sync::Arc<winmm::EventHandle>,
 ) -> AudioSyncMetadata {
+    let mut last_checkpoint = std::time::Instant::now();
     let mut next_idx = 0usize;
     let mut dropped_buffers = 0u64;
 
@@ -1182,6 +1209,26 @@ fn capture_worker(
         dropped_buffers = dropped_buffers
             .saturating_add(queue_dropped)
             .saturating_add(write_dropped);
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(2) {
+            if wav.checkpoint_header().is_err() {
+                // The file cursor may still be inside the header.
+                dropped_buffers = dropped_buffers.saturating_add(1);
+                session.stop_and_drain_all(next_idx, |_| {
+                    dropped_buffers = dropped_buffers.saturating_add(1);
+                });
+                return finish_capture(wav, &cfg, actual_trace_start_ms, dropped_buffers);
+            }
+            let meta = capture_metadata(
+                &cfg,
+                actual_trace_start_ms,
+                wav.pcm_bytes(),
+                dropped_buffers,
+            );
+            if write_json_atomic(&cfg.sync_path, &meta).is_err() {
+                dropped_buffers = dropped_buffers.saturating_add(1);
+            }
+            last_checkpoint = std::time::Instant::now();
+        }
     }
 
     session.stop_and_drain_all(next_idx, |data| match wav.write_pcm_bytes(data) {
@@ -1190,8 +1237,34 @@ fn capture_worker(
         Ok(_) => {}
     });
 
+    finish_capture(wav, &cfg, actual_trace_start_ms, dropped_buffers)
+}
+
+#[cfg(windows)]
+fn finish_capture(
+    wav: WavWriter<BufWriter<File>>,
+    cfg: &AudioConfig,
+    start_ms: u64,
+    mut dropped_buffers: u64,
+) -> AudioSyncMetadata {
     let pcm_bytes = wav.pcm_bytes();
-    let _ = wav.finish();
+    if wav.finish().is_err() {
+        dropped_buffers = dropped_buffers.saturating_add(1);
+    }
+    let mut meta = capture_metadata(cfg, start_ms, pcm_bytes, dropped_buffers);
+    if write_json_atomic(&cfg.sync_path, &meta).is_err() {
+        meta.dropped_buffers = meta.dropped_buffers.saturating_add(1);
+    }
+    meta
+}
+
+#[cfg(windows)]
+fn capture_metadata(
+    cfg: &AudioConfig,
+    actual_trace_start_ms: u64,
+    pcm_bytes: u64,
+    dropped_buffers: u64,
+) -> AudioSyncMetadata {
     let duration_ms = pcm_duration_ms(
         pcm_bytes,
         cfg.sample_rate_hz,
@@ -1199,10 +1272,10 @@ fn capture_worker(
         DEFAULT_BITS_PER_SAMPLE,
     );
 
-    let meta = AudioSyncMetadata {
+    AudioSyncMetadata {
         schema: AUDIO_SYNC_SCHEMA.to_owned(),
         wav_file: wav_basename(&cfg.wav_path),
-        exe_sha256: cfg.exe_sha256,
+        exe_sha256: cfg.exe_sha256.clone(),
         trace_start_ms: actual_trace_start_ms,
         sample_rate_hz: cfg.sample_rate_hz,
         channels: DEFAULT_CHANNELS,
@@ -1210,7 +1283,5 @@ fn capture_worker(
         pcm_bytes,
         duration_ms,
         dropped_buffers,
-    };
-    let _ = write_json_atomic(&cfg.sync_path, &meta);
-    meta
+    }
 }

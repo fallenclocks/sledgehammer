@@ -780,6 +780,22 @@ function Wait-CrashReport([string]$crashDir, [int]$seconds) {
     return $null
 }
 
+function Copy-LaunchCrashReport($scenario, $outcome, $exitCode, $crashDir, $launchDir) {
+    # Also check the final exit code when the harness requested a normal close.
+    $expected = $scenario -eq 'crash' -or $outcome -eq 'crashed' -or
+        ($null -ne $exitCode -and (Test-CrashExitCode $exitCode))
+    if (-not $expected -and -not (Get-ChildItem -LiteralPath $crashDir -Filter 'crash_report_*.zip' -File -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+    $zip = Wait-CrashReport $crashDir 30
+    if ($zip) {
+        # Keep dumps local to the launch folder. Only the crash scenario evaluates them.
+        Copy-Item -LiteralPath $zip -Destination $launchDir -Force
+        if ($scenario -eq 'crash') { return Read-CrashReport $zip }
+    }
+    return $null
+}
+
 function Invoke-Launch($ctx, [string]$scenario) {
     $prof = $ctx.Profile
     $nonce = [guid]::NewGuid().ToString('N')
@@ -908,8 +924,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         elseif ([int]$prof.SettleSeconds -gt 0) { Start-Sleep -Seconds ([int]$prof.SettleSeconds) }
     }
 
-    $zip = $null
-    if ($scenario -eq 'crash') { $zip = Wait-CrashReport $crashDir 30 }
+    $crashCheck = Copy-LaunchCrashReport $scenario $outcome $exitCode $crashDir $launchDir
 
     # Collect what this launch produced. It stays on this PC: a crash report holds part of
     # the game's memory (CLEAN_ROOM.md).
@@ -942,11 +957,6 @@ function Invoke-Launch($ctx, [string]$scenario) {
             Copy-Item -LiteralPath $h.FullName -Destination $dest -Force
             $harvests += Get-Item -LiteralPath $dest
         }
-    }
-    $crashCheck = $null
-    if ($zip) {
-        Copy-Item -LiteralPath $zip -Destination $launchDir -Force
-        $crashCheck = Read-CrashReport $zip
     }
     Uninstall-Scratch $ctx.Paths
 
