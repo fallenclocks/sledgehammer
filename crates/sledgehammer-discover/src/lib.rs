@@ -93,6 +93,7 @@ pub mod explorer;
 pub mod export;
 pub mod flow;
 pub mod ghidra;
+pub mod held_out;
 pub mod initializers;
 pub mod inventory;
 pub mod leaf;
