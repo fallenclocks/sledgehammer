@@ -406,3 +406,39 @@ fn a_walk_recipe_runs_on_a_copy_of_the_module_and_fails_cleanly() {
     assert_eq!(st["ok"], true, "{st}");
     server.stop();
 }
+
+/// A client that asks again the moment it has its answer finds the pipe: a spare
+/// instance listens while each request is answered. The burst opens the pipe once per
+/// request and never tries twice, as a tool that sends several requests in a row does.
+#[test]
+fn a_client_that_asks_again_at_once_finds_the_pipe() {
+    const BURST_PIPE: &str = "sledgehammer-live-selftest-burst";
+    let _watchdog = Watchdog::arm(
+        "a_client_that_asks_again_at_once_finds_the_pipe",
+        Duration::from_secs(60),
+    );
+    let mut server = LiveServer::start(BURST_PIPE, std::env::current_exe().unwrap()).unwrap();
+    // Only the first request waits: for the server's thread to listen at all.
+    let st = exchange_on(BURST_PIPE, &json!({ "cmd": "status" }));
+    assert_eq!(st["ok"], true, "{st}");
+    let path = format!(r"\\.\pipe\{BURST_PIPE}");
+    for n in 0..300 {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("request {n} found no pipe: {e}"));
+        f.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(f).read_line(&mut reply).unwrap();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["ok"], true, "request {n}: {v}");
+    }
+    server.stop();
+    // Once the server has stopped, its spare instance is gone too.
+    assert!(std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .is_err());
+}

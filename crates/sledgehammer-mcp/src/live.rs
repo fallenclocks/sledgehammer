@@ -14,8 +14,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sledgehammer_recorder::memscan::ValueType;
@@ -71,19 +72,74 @@ impl Live {
     }
 }
 
+/// How long a request waits for a pipe that is not there. A recorder that listens again
+/// only once it has closed the last connection has no pipe for a moment after every
+/// answer, so a request sent right after another must not take that for "no game".
+const PIPE_GONE_WAIT: Duration = Duration::from_millis(500);
+/// How long a request waits while the game answers another client.
+const PIPE_BUSY_WAIT: Duration = Duration::from_secs(5);
+/// The pause between two tries to open the pipe.
+const PIPE_RETRY: Duration = Duration::from_millis(5);
+/// Windows' `ERROR_PIPE_BUSY`: every instance of the pipe is taken.
+const ERROR_PIPE_BUSY: i32 = 231;
+
+fn pipe_is_busy(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+}
+
+/// Calls `open` until it succeeds, for as long as the pipe is only busy or between two
+/// clients: `gone_wait` when it was never seen, `busy_wait` once it was seen busy. Any
+/// other error, and one that outlasts the wait, is returned as it is.
+fn open_when_free<T>(
+    mut open: impl FnMut() -> std::io::Result<T>,
+    gone_wait: Duration,
+    busy_wait: Duration,
+) -> std::io::Result<T> {
+    let started = Instant::now();
+    let mut seen_busy = false;
+    loop {
+        let e = match open() {
+            Ok(f) => return Ok(f),
+            Err(e) => e,
+        };
+        let busy = pipe_is_busy(&e);
+        seen_busy |= busy;
+        let wait = if seen_busy { busy_wait } else { gone_wait };
+        if !(busy || e.kind() == ErrorKind::NotFound) || started.elapsed() >= wait {
+            return Err(e);
+        }
+        std::thread::sleep(PIPE_RETRY);
+    }
+}
+
 /// The named-pipe link to `\\.\pipe\<name>` (Windows; elsewhere every call fails).
+///
+/// The game answers one client at a time, one request per connection. A request waits
+/// a moment for its turn before it reports that no game is there.
 pub fn pipe_link(name: String) -> LiveLink {
     Box::new(move |req: &Value| {
         let path = format!(r"\\.\pipe\{name}");
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| {
+        let mut f = open_when_free(
+            || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+            },
+            PIPE_GONE_WAIT,
+            PIPE_BUSY_WAIT,
+        )
+        .map_err(|e| {
+            if pipe_is_busy(&e) {
+                format!(
+                    "the game's live link at {path} is still answering another request ({e}). Ask again in a moment"
+                )
+            } else {
                 format!(
                     "no game with the live link at {path} ({e}). The developer starts the game with Record-<game>.cmd; the link is up while the recording runs"
                 )
-            })?;
+            }
+        })?;
         let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         line.push(b'\n');
         f.write_all(&line).map_err(|e| e.to_string())?;
@@ -1614,5 +1670,111 @@ mod pack_run_tests {
             .as_str()
             .unwrap()
             .contains("disk.table"));
+    }
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use std::cell::Cell;
+    use std::io::{Error, ErrorKind};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::{open_when_free, pipe_is_busy, pipe_link, ERROR_PIPE_BUSY};
+
+    const GONE: Duration = Duration::from_millis(30);
+    const BUSY: Duration = Duration::from_millis(500);
+
+    /// An opener that fails with each of `errors` in turn and then succeeds, and the
+    /// count of its calls.
+    fn opener(errors: Vec<Error>) -> (impl FnMut() -> std::io::Result<u32>, Rc<Cell<u32>>) {
+        let tries = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&tries);
+        let mut errors = errors.into_iter();
+        let open = move || {
+            seen.set(seen.get() + 1);
+            errors.next().map_or(Ok(7), Err)
+        };
+        (open, tries)
+    }
+
+    fn gone() -> Error {
+        Error::from(ErrorKind::NotFound)
+    }
+
+    fn busy() -> Error {
+        Error::from_raw_os_error(ERROR_PIPE_BUSY)
+    }
+
+    #[test]
+    fn a_request_sent_right_after_another_waits_for_the_pipe() {
+        // What a client sees after an answer: the old instance is still closing (busy),
+        // then no instance exists (gone), then the game listens again.
+        let (open, tries) = opener(vec![busy(), busy(), gone(), gone()]);
+        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(tries.get(), 5);
+        // A pipe that was only gone is waited for as well.
+        let (open, tries) = opener(vec![gone(), gone(), gone()]);
+        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(tries.get(), 4);
+        // And one that is there is opened once.
+        let (open, tries) = opener(vec![]);
+        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[test]
+    fn no_game_is_reported_after_the_short_wait_and_a_busy_one_after_the_long_wait() {
+        let started = Instant::now();
+        let e = open_when_free(|| Err::<u32, _>(gone()), GONE, BUSY).unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(!pipe_is_busy(&e));
+        assert!(took >= GONE && took < BUSY, "{took:?}");
+
+        let started = Instant::now();
+        let e = open_when_free(|| Err::<u32, _>(busy()), GONE, BUSY).unwrap_err();
+        assert!(pipe_is_busy(&e));
+        assert!(started.elapsed() >= BUSY);
+
+        // A pipe that was seen busy exists: when it is then gone for a moment, the
+        // request keeps the long wait.
+        let started = Instant::now();
+        let mut first = true;
+        let e = open_when_free(
+            || {
+                Err::<u32, _>(if std::mem::take(&mut first) {
+                    busy()
+                } else {
+                    gone()
+                })
+            },
+            GONE,
+            BUSY,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(started.elapsed() >= BUSY);
+    }
+
+    #[test]
+    fn any_other_error_is_not_tried_again() {
+        let (open, tries) = opener(vec![Error::from(ErrorKind::PermissionDenied), gone()]);
+        let e = open_when_free(open, GONE, BUSY).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[test]
+    fn the_link_says_no_game_when_nothing_listens() {
+        let name = format!("sledgehammer-live-nobody-{}", std::process::id());
+        let mut link = pipe_link(name.clone());
+        let started = Instant::now();
+        let e = link(&json!({ "cmd": "status" })).unwrap_err();
+        assert!(e.starts_with("no game with the live link at"), "{e}");
+        assert!(e.contains(&name), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{e}");
     }
 }
