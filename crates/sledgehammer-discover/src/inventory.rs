@@ -252,6 +252,41 @@ pub fn scan(root: &Path, output: &Path) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+fn relative_exe<'a>(root: &Path, exe: &'a Path) -> Result<&'a Path, String> {
+    if !exe.is_absolute() {
+        return Ok(exe);
+    }
+    let root = std::path::absolute(root).map_err(|e| format!("installation root: {e}"))?;
+    exe.strip_prefix(root)
+        .map_err(|_| "--exe must be inside the installation".into())
+}
+
+// Reuse traversal's component and PE checks without listing any directories.
+pub(crate) fn single_exe(root: &Path, exe: &Path) -> Result<Entry, String> {
+    let path = relative_exe(root, exe)?;
+    if path.to_str().is_none_or(|s| s.contains(':'))
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err("--exe-only requires a regular .exe under the installation".into());
+    }
+    let file = open_file(root, path).map_err(|e| format!("--exe: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("--exe: {e}"))?.len();
+    if header(file)
+        .map_err(|e| format!("--exe header: {e}"))?
+        .is_some()
+    {
+        return Err("--exe must select a compatible x64 executable".into());
+    }
+    Ok(Entry {
+        path: path.to_owned(),
+        kind: Kind::Exe,
+        size,
+        reason: None,
+    })
+}
+
 /// Choose a single eligible executable, returning its root-relative path.
 /// Explicit choices can be absolute or relative to the installation.
 ///
@@ -265,13 +300,7 @@ pub fn select_exe(root: &Path, entries: &[Entry], exe: Option<&Path>) -> Result<
         .map(|e| e.path.as_path())
         .collect();
     if let Some(exe) = exe {
-        let relative = if exe.is_absolute() {
-            let root = std::path::absolute(root).map_err(|e| format!("installation root: {e}"))?;
-            exe.strip_prefix(root)
-                .map_err(|_| "--exe must be inside the installation")?
-        } else {
-            exe
-        };
+        let relative = relative_exe(root, exe)?;
         if choices.contains(&relative) {
             return Ok(relative.to_owned());
         }

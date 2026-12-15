@@ -350,9 +350,20 @@ pub fn publish_with_diff(
     struct_diff: Option<&crate::struct_diff::StructDiffReport>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Report, String> {
+    let writer = project::Writer::acquire(&out.canonicalize().map_err(error)?)?;
+    publish_locked(out, inputs, struct_diff, cancelled, &writer, None)
+}
+
+pub(crate) fn publish_locked(
+    out: &Path,
+    inputs: Inputs<'_>,
+    struct_diff: Option<&crate::struct_diff::StructDiffReport>,
+    cancelled: impl Fn() -> bool,
+    _writer: &project::Writer,
+    offline_run: Option<Value>,
+) -> Result<Report, String> {
     let start = Instant::now();
     let absolute = out.canonicalize().map_err(error)?;
-    let _writer = project::Writer::acquire(&absolute)?;
     let active = Project::open(&absolute)?;
     if active.revision != inputs.run.revision {
         return Err("project changed after disk run, retry with --resume".into());
@@ -595,7 +606,7 @@ pub fn publish_with_diff(
     if let (Some(diff), Some(obj)) = (struct_diff, counts.as_object_mut()) {
         obj.insert("struct_diff".into(), json!(diff.counts));
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
         "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
         "struct_diff":struct_diff_summary,
@@ -612,6 +623,15 @@ pub fn publish_with_diff(
             "Observation paths stop at 16 levels or 1,024 edges. Truncated queries retain their individual observations. A proposed label never authorizes an ID."
         ]
     });
+    if let Some(mut descriptor) = offline_run {
+        descriptor["build"] = json!(main);
+        descriptor["revision"] = json!(active.revision);
+        descriptor["import_sha256"] = json!(summary.map(|s| &s.import_sha256));
+        descriptor["evidence_sha256"] = json!(active.observation_digest);
+        descriptor["derived_trace_sha256"] = json!(active.trace_digest);
+        descriptor["partial"] = run_details["partial"].clone();
+        manifest["offline_run"] = descriptor;
+    }
     let bytes = sink.bytes;
     let data = serde_json::to_string(&manifest).map_err(error)?;
     let files = [
@@ -653,6 +673,16 @@ pub fn publish_with_diff(
             bytes,
         )?;
     }
+    // A non-cooperating editor can still replace project files while pages are built.
+    if Project::open(&absolute)?.revision != active.revision {
+        return Err("project changed during report publication".into());
+    }
+    if let Some(expected) = summary {
+        if saved_import(&absolute, &active)?.as_ref() != Some(expected) {
+            return Err("recording import changed during report publication".into());
+        }
+    }
+    sink.check()?;
     project::atomic(&absolute.join("report.html"), entry.as_bytes())?;
     let _published = temp.keep();
     Ok(Report {

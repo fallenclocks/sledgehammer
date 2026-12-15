@@ -267,9 +267,122 @@
     else add(panel, "p", "No investigation model ran during this refresh. Stored pilot results are separate.");
   }
 
+  // A local compatibility export is advisory even when its producer verified a signature.
+  function validateImpact(report, build) {
+    const data = report.impact, trust = report.trust;
+    const digest = s => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+    const text = s => typeof s === "string" && s.trim() && s.length <= 256;
+    const kinds = ["function", "vtable", "data", "field_offset"];
+    const typed = s => s && kinds.includes(s.kind) && text(s.domain)
+      && Number.isSafeInteger(s.contract_revision) && s.contract_revision > 0;
+    const state = s => s === null || (typed(s) && ["available", "held", "retired"].includes(s.status));
+    const changes = ["added", "moved", "unchanged", "restored", "contract_changed", "held", "retired", "missing"];
+    if (data.schema !== "sledgehammer.package-impact/1" || data.build !== build || trust.build !== build
+        || !digest(data.previous_build) || !digest(data.parent_sha256) || trust.parent_sha256 !== data.parent_sha256
+        || !text(data.library) || trust.library !== data.library || !Number.isSafeInteger(data.release)
+        || data.release < 2 || data.release !== trust.release || !Array.isArray(data.rows)
+        || !data.rows.length || data.rows.length > 5000) throw Error();
+    const counts = {required:0, available:0, optional:0, optional_available:0, held:0, missing:0, unscored:data.rows.length};
+    const blocked = new Set();
+    for (const r of data.rows) {
+      if (!text(r.feature) || typeof r.enabled !== "boolean" || typeof r.optional !== "boolean"
+          || typeof r.address_reused !== "boolean" || !changes.includes(r.change)
+          || !typed(r.expected) || !state(r.prior) || !state(r.current)
+          || (r.key !== null && !text(r.key)) || (r.id !== null && (typeof r.id !== "string" || !/^[1-9][0-9]{0,19}$/.test(r.id)))
+          || (!r.id && !r.key) || (r.current && (!r.id || !r.key))) throw Error();
+      const s = r.current, want = r.expected;
+      const reason = !s ? "missing" : s.kind !== want.kind ? "wrong_kind" : s.domain !== want.domain ? "wrong_domain"
+        : s.contract_revision !== want.contract_revision ? "wrong_contract" : s.status !== "available" ? s.status : null;
+      if (r.reason !== reason || (s?.status !== "available" && r.change !== (s?.status || "missing"))
+          || (s?.status === "available" && ["held", "retired", "missing"].includes(r.change))) throw Error();
+      counts[r.optional ? "optional" : "required"]++;
+      if (!reason) counts[r.optional ? "optional_available" : "available"]++;
+      if (reason && !r.optional) blocked.add(r.feature);
+      if (r.change === "held" || r.change === "missing") counts[r.change]++;
+    }
+    if (data.rows.some(r => r.enabled === blocked.has(r.feature))
+        || Object.keys(counts).some(k => counts[k] !== data.totals[k])) throw Error();
+    return data;
+  }
+
+  function packageImpact(panel) {
+    const box = add(panel, "section", null, "package-impact");
+    add(box, "h3", "Package compatibility");
+    add(box, "p", "Imported results are advisory. A JSON file cannot authenticate a publisher or approve a binding.");
+    const label = add(box, "label", "Load compatibility report ");
+    const input = add(label, "input");
+    input.type = "file";
+    input.accept = ".json";
+    const message = add(box, "p");
+    message.setAttribute("role", "status");
+    const results = add(box, "div");
+    input.onchange = async () => {
+      const file = input.files[0];
+      if (!file) return;
+      input.disabled = true;
+      results.replaceChildren();
+      try {
+        if (file.size > 4 * 1024 * 1024) throw Error();
+        const data = validateImpact(JSON.parse(await file.text()), m.build);
+        const t = data.totals;
+        const blocked = new Set(data.rows.filter(r => !r.enabled).map(r => r.feature)).size;
+        message.textContent = data.library + " · Release " + data.release + " · Prior build " + data.previous_build;
+        add(results, "p", t.available + "/" + t.required + " required available · " + t.optional_available + "/" + t.optional
+          + " optional available · " + t.held + (t.held === 1 ? " held request" : " held requests")
+          + " · " + blocked + (blocked === 1 ? " blocked feature" : " blocked features") + " · " + t.missing + " missing · " + t.unscored + " without independent correctness scores");
+        const search = add(add(results, "label", "Search features, keys or IDs "), "input");
+        search.type = "search";
+        const filter = add(add(results, "label", " Show "), "select");
+        for (const option of ["All", "Unmet", "Changed", "Address reused"]) filter.add(new Option(option, option));
+        const count = add(results, "p");
+        const list = add(results, "div", null, "scroll");
+        const describe = s => s ? [s.kind, s.domain, "v" + s.contract_revision, s.status].filter(Boolean).join(" · ") : "Absent";
+        let offset = 0;
+        function draw() {
+          const q = search.value.trim().toLowerCase();
+          const rows = data.rows.filter(r => [r.feature, r.key, r.id].some(v => v && v.toLowerCase().includes(q))
+            && (filter.value === "All" || (filter.value === "Unmet" && r.reason) || (filter.value === "Changed" && r.change !== "unchanged")
+              || (filter.value === "Address reused" && r.address_reused)));
+          list.replaceChildren();
+          count.textContent = rows.length ? (offset + 1) + "–" + Math.min(offset + 50, rows.length) + " of " + rows.length : "No matching dependencies";
+          prev.disabled = !offset;
+          next.disabled = offset + 50 >= rows.length;
+          const table = add(list, "table");
+          const head = add(add(table, "thead"), "tr");
+          for (const h of ["Feature", "Dependency", "Requested", "Previous", "Current", "Change", "Result"]) add(head, "th", h);
+          const body = add(table, "tbody");
+          for (const r of rows.slice(offset, offset + 50)) {
+            const tr = add(body, "tr");
+            if (!r.enabled) tr.classList.add("impact-blocked");
+            if (r.change === "held") tr.classList.add("impact-held");
+            add(tr, "td", r.feature + (r.enabled ? " · enabled" : " · blocked"));
+            const dep = add(tr, "td", [r.key, r.id].filter(Boolean).join(" · "));
+            if (r.key && m.kinds.review) button(dep, "Find review evidence", () => browse({kind:"review", query:r.key}));
+            add(tr, "td", describe(r.expected) + (r.optional ? " · optional" : " · required"));
+            add(tr, "td", describe(r.prior));
+            add(tr, "td", describe(r.current));
+            add(tr, "td", title(r.change) + (r.address_reused ? " · address reused" : ""));
+            add(tr, "td", r.reason ? title(r.reason) : "Met");
+          }
+        }
+        const prev = button(results, "Previous", () => { offset -= 50; draw(); });
+        const next = button(results, "Next", () => { offset += 50; draw(); });
+        search.oninput = filter.onchange = () => { offset = 0; draw(); };
+        draw();
+      } catch {
+        results.replaceChildren();
+        message.textContent = "Choose a check-package comparison for this build (up to 4 MiB and 5,000 dependencies).";
+      } finally {
+        input.disabled = false;
+        input.value = "";
+      }
+    };
+  }
+
   function review() {
     const panel = $("review");
     add(panel, "h2", "Review");
+    packageImpact(panel);
     add(panel, "p", "Recorded observations describe supplied evidence. Derived routes and proposed roles are inferences. Open a review record to inspect its evidence, conflicts and reasons for withholding it.");
     shortcuts(panel, ["observation", "observation-source", "review", "role", "binding", "route", "write", "unresolved", "field", "owner", "proposal"]);
     if (!m.kinds.observation) add(panel, "p", "Typed observations unavailable. No validated exchange was included.", "notice");

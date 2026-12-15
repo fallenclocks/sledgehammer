@@ -1,6 +1,24 @@
 # Offline discovery and metadata
 
+## Run or reopen a project
+
+The CLI and Desktop can call the same developer library function, `sledgehammer_discover::offline::run(&options, cancelled, progress)`. `offline::Options` owns the installation root, separate project output, index limits, executable and observation selection, optional recording and experiment paths, and review inputs. Set `resume` to reuse an existing project. Reopening a saved investigation only reads the active report. It does not start a new run or silently import fresh recordings.
+
+A run reports indexing, import, comparison/review and publishing in order. Optional stages may have no inputs. The done event follows atomic replacement of `report.html`. Check `Outcome.run.partial` even when the function succeeds. The result also includes the active disk revision, the stable report entry and the immutable snapshot manifest. A single writer lock spans disk processing, recording import and publication. Cancellation is cooperative at batch and stage boundaries and while writing pages. Large imports may finish before cancellation takes effect. An interrupted attempt leaves completed module checkpoints for an explicit resume. A disk revision or import may already have advanced while the previous report remains on disk. Verify the revision and import before using that report as current evidence.
+
+During a recording refresh the writer temporarily backs up the previous private import on the project volume. Leave room for a copy of the saved session list, combined harvest and summary. Cooperative cancellation or a publication error restores these files and the pre-import ledger while the writer lock is held. With the same disk revision the previous investigation is usable again after rollback. Readers may report stale inputs while replacement is in progress. A disk revision change, forced termination, OS crash or storage failure can still require an explicit resume and fresh import. Standalone recording analysis continues to update its saved import immediately.
+
+Each successful run adds a private `offline_run` object with schema `sledgehammer.offline-run/1` to the snapshot manifest. It records tool version, build, disk revision, canonical observation and derived trace digests, fresh import digest, resource policy, enabled stages and final partial status. `inputs_sha256` binds the exact supplied experiment, review and related input bytes. Use `run --engine-pack <pack.json> --directions <directions.json>` or the corresponding library options to validate and fingerprint either file independently. This step never applies pack recipes, launches a program or performs the recorded actions. The digests identify the supplied files. They make no claim that a recording was produced with them. A different experiment can reuse the same disk revision and still yield a distinct report. These pins stay out of the shareable aggregate counts.
+
 ## Open a private discovery report
+
+For a narrow first pass use `--exe-only` with an explicit executable under the input root. This leaves siblings such as launchers and unrelated DLLs out of the inventory. Omit the switch for normal folder indexing. From an extracted profile bundle, choose a new private output and replace the sample paths.
+
+```powershell
+.\sledgehammer-discover.exe run 'D:\Games\RDR2' --exe RDR2.exe --exe-only --out 'D:\Research\Story' --engine-pack .\profiles\rage-ext\engine-packs\rage.json --directions .\profiles\rage-ext\run-directions\rdr2-story.json --json
+```
+
+The metadata files provide checked context for the [offline Story Mode check](DESKTOP.md#open-from-home). No game input is sent.
 
 On Windows x64, close the game, leave the input folders unchanged and choose a project outside the installation. Build once from the checkout. Replace the example paths with yours.
 
@@ -379,3 +397,19 @@ whole pass. A held ID cannot use a stored offset, cached result or fresh scan.
 Active holds leave the ordinary cache untouched. The caller must supply the
 correct image digest and retain the holds across calls. The existing
 `resolve` entry point has no review policy.
+
+## Localized text in desktop Evidence
+
+Browse keys searches key names and observed `display_text` messages without regard to case.
+A message match shows the full direct record count for that key. Text-only keys appear
+in the Localized text group. Open a key to page through path evidence first, then
+messages sorted by locale and record ID. Inspect a message for its locale and source.
+The text documents content only. It establishes neither routing nor execution and
+adds no support to path conclusions. These messages stay in the local desktop view
+and are excluded from CLI and MCP explanation packets.
+
+Use All, Functions or Text to narrow the directory before paging. Text includes
+keys that also have path evidence. Functions includes both ends of observed calls,
+counting a self-call once per key. Select a main executable location and choose
+Look up function to see incoming callers and outgoing callees by relative address.
+Explain key follows the key's path evidence separately.

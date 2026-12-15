@@ -67,6 +67,24 @@ struct Decision {
     rationale: String,
     alternatives: String,
     reviewed: Option<Contract>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reopening_digest"
+    )]
+    reopens_parent_sha256: Option<String>,
+}
+
+fn reopening_digest<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    let digest = String::deserialize(input)?;
+    if !sledgehammer_scan::is_valid_sha256(&digest) {
+        return Err(serde::de::Error::custom(
+            "expected lowercase SHA-256 in reopens_parent_sha256",
+        ));
+    }
+    Ok(Some(digest))
 }
 
 fn valid_id(id: &str) -> bool {

@@ -73,7 +73,7 @@ pub struct ModuleIndex {
     pub harvest: Harvest,
     /// All candidate starts, including those with no name or graph edges.
     pub functions: BTreeMap<Rva, Function>,
-    names: BTreeMap<String, BTreeSet<Rva>>,
+    pub(crate) names: BTreeMap<String, BTreeSet<Rva>>,
 }
 
 impl ModuleIndex {

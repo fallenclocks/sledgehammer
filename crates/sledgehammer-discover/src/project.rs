@@ -22,8 +22,8 @@ mod derived;
 mod ledger;
 mod run;
 pub use ledger::{id as ledger_id, Job, Ledger, State};
-pub(crate) use run::Writer;
 pub use run::{run, run_until, RunSummary};
+pub(crate) use run::{run_locked, Writer};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
@@ -36,6 +36,8 @@ const DECODE: &str = "disk-v1-sites1";
 pub struct IndexOptions {
     /// Absolute or installation-relative path, required for multiple EXEs.
     pub exe: Option<PathBuf>,
+    /// Inventory only the explicitly selected executable.
+    pub exe_only: bool,
     /// Maximum concurrent decodes, from 1 through 32. Defaults to two.
     pub workers: usize,
     /// Maximum total module input bytes per batch. Defaults to 512 MiB.
@@ -51,6 +53,7 @@ impl Default for IndexOptions {
     fn default() -> Self {
         Self {
             exe: None,
+            exe_only: false,
             observations: None,
             workers: 2,
             max_bytes: 512 * 1024 * 1024,
@@ -163,7 +166,7 @@ pub struct Project {
     pub revision: String,
     /// Source occurrences in path order.
     pub sources: Vec<Source>,
-    observation_digest: Option<String>,
+    pub(crate) observation_digest: Option<String>,
     pub(crate) trace_digest: Option<String>,
 }
 
@@ -428,7 +431,15 @@ pub fn with_writer<T>(
     out: &Path,
     f: impl FnOnce(&mut Ledger) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _writer = run::Writer::acquire(out)?;
+    let writer = run::Writer::acquire(out)?;
+    with_ledger(out, &writer, f)
+}
+
+pub(crate) fn with_ledger<T>(
+    out: &Path,
+    _writer: &Writer,
+    f: impl FnOnce(&mut Ledger) -> Result<T, String>,
+) -> Result<T, String> {
     let mut jobs = Ledger::load(out)?;
     jobs.requeue();
     let result = f(&mut jobs);
@@ -455,6 +466,82 @@ pub fn search(out: &Path, query: &str) -> Result<Vec<SearchHit>, String> {
         }
     }
     Ok(hits)
+}
+
+impl Project {
+    /// Search distinct modules in source order. Count all matching aliases but
+    /// materialize only the requested window, even when browsing an empty prefix.
+    ///
+    /// # Errors
+    /// A referenced module is missing, invalid or stale.
+    pub fn search_window(
+        &self,
+        out: &Path,
+        query: &str,
+        contains: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<SearchHit>), String> {
+        let needle = query.to_lowercase();
+        let mut hits = Vec::new();
+        let mut total = 0;
+        for (sha, object) in self.search_objects()? {
+            let module = read_object(out, sha, object)?;
+            let mut collect = |name: &str, targets: &BTreeSet<sledgehammer_scan::Rva>| {
+                for &rva in targets {
+                    let Some(function) = module.functions.get(&rva) else {
+                        continue;
+                    };
+                    if total >= offset && hits.len() < limit {
+                        hits.push(SearchHit {
+                            module_sha256: sha.to_owned(),
+                            name: name.to_owned(),
+                            rva,
+                            origins: function.origins.clone(),
+                            uncertain: function.uncertain(),
+                        });
+                    }
+                    total += 1;
+                }
+            };
+            if contains {
+                for (name, targets) in &module.names {
+                    if needle.is_empty() || name.to_lowercase().contains(&needle) {
+                        collect(name, targets);
+                    }
+                }
+            } else if let Some(targets) = module.names.get(query) {
+                collect(query, targets);
+            }
+        }
+        Ok((total, hits))
+    }
+
+    fn search_objects(&self) -> Result<Vec<(&str, &str)>, String> {
+        let mut objects = Vec::new();
+        let mut seen = BTreeSet::new();
+        for source in self.sources.iter().filter(|s| s.status == Status::Indexed) {
+            let sha = source.sha256.as_deref().ok_or("missing module SHA-256")?;
+            if seen.insert(sha) {
+                objects.push((
+                    sha,
+                    source.object.as_deref().ok_or("missing module object")?,
+                ));
+            }
+        }
+        Ok(objects)
+    }
+
+    /// Verify object digests before reusing search hits from this revision.
+    ///
+    /// # Errors
+    /// A referenced module is missing or its content has changed.
+    pub fn verify_search_objects(&self, out: &Path) -> Result<(), String> {
+        for (sha, object) in self.search_objects()? {
+            verified_object(out, sha, object)?;
+        }
+        Ok(())
+    }
 }
 
 // Check even a not-yet-created destination before writing the first directory.
@@ -536,7 +623,7 @@ fn stream_hash(mut file: impl Read) -> io::Result<String> {
     Ok(hex(&sha.finalize()))
 }
 
-pub(crate) fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
+fn verified_object(out: &Path, input: &str, object: &str) -> Result<fs::File, String> {
     if !is_valid_sha256(input) || !is_valid_sha256(object) {
         return Err("invalid module digest".into());
     }
@@ -545,6 +632,11 @@ pub(crate) fn read_object(out: &Path, input: &str, object: &str) -> Result<Modul
     if stream_hash(&mut file).map_err(io_error)? != object {
         return Err("cached module digest mismatch".into());
     }
+    Ok(file)
+}
+
+pub(crate) fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
+    let mut file = verified_object(out, input, object)?;
     file.rewind().map_err(io_error)?;
     let module: ModuleIndex = serde_json::from_reader(BufReader::new(file)).map_err(io_error)?;
     if input != module.sha256 {
@@ -825,8 +917,21 @@ pub fn index_until(
     options: &IndexOptions,
     cancelled: impl FnMut() -> bool,
 ) -> Result<IndexSummary, String> {
-    execute(root, out, options, None, &[], cancelled).map(|(summary, _, _)| summary)
+    execute(root, out, options, None, &[], cancelled).map(|(summary, _, _, _)| summary)
 }
+
+fn inventory_for(root: &Path, out: &Path, options: &IndexOptions) -> Result<Vec<Entry>, String> {
+    if !options.exe_only {
+        return inventory::scan(root, out);
+    }
+    let exe = options.exe.as_deref().ok_or("--exe-only requires --exe")?;
+    let entry = inventory::single_exe(root, exe)?;
+    if entry.size > options.max_bytes {
+        return Err("--exe exceeds --max-bytes".into());
+    }
+    Ok(vec![entry])
+}
+
 fn execute(
     root: &Path,
     out: &Path,
@@ -834,14 +939,14 @@ fn execute(
     resume: Option<bool>,
     deferred: &[String],
     mut cancelled: impl FnMut() -> bool,
-) -> Result<(IndexSummary, bool, String), String> {
+) -> Result<(IndexSummary, bool, String, Writer), String> {
     if !(1..=32).contains(&options.workers) || options.max_bytes == 0 {
         return Err("expected 1 to 32 workers and a nonzero input byte budget".into());
     }
-    let entries = inventory::scan(root, out)?;
+    let entries = inventory_for(root, out, options)?;
     let selected = inventory::select_exe(root, &entries, options.exe.as_deref())?;
     let out = prepare(root, out)?;
-    let _writer = run::Writer::acquire(&out)?;
+    let writer = run::Writer::acquire(&out)?;
     let resumed = resume.is_some() && run::existing(&out)?;
     if resumed && resume == Some(false) {
         return Err("existing project or checkpoints require --resume".into());
@@ -993,7 +1098,7 @@ fn execute(
         return Err("index cancelled".into());
     }
     if let Some(snapshot) = snapshot {
-        run::verify(root, &out, &snapshot, &sources, &mut cancelled)?;
+        run::verify(root, &out, options, &snapshot, &sources, &mut cancelled)?;
         if let Some(path) = &options.observations {
             let meta = fs::symlink_metadata(path).map_err(io_error)?;
             if !meta.is_file() || inventory::linked(&meta) {
@@ -1048,5 +1153,5 @@ fn execute(
     jobs.declare(&job, READER, upstream);
     jobs.set(&job, State::Done);
     jobs.save(&out)?;
-    Ok((summary, resumed, revision))
+    Ok((summary, resumed, revision, writer))
 }

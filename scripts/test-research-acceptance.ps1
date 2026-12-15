@@ -25,6 +25,21 @@ try {
         $verdicts.Count -ne 8 -or @($verdicts | Where-Object { $_ -ne 'supported' }).Count) {
         throw "Unexpected controlled result. Inspect $run/summary.json"
     }
+    $cross = $summary.cross_build
+    $queuePath = Join-Path $run 'review-queue.json'
+    $queue = Get-Content -LiteralPath $queuePath -Raw | ConvertFrom-Json
+    $disputed = @($queue.rows | Where-Object { $_.reason -in 'ambiguous', 'unmatched' })
+    if ($queue.schema -ne 'sledgehammer.behavior-review/1' -or $queue.rows.Count -ne 4 -or
+        (Get-FileHash -LiteralPath $queuePath -Algorithm SHA256).Hash -ne $cross.queue_sha256 -or
+        $disputed.Count -ne $cross.before.held -or
+        @($disputed | Where-Object { $_.disposition -ne 'held' -or $null -ne $_.migrated -or
+            $_.old.id -eq $_.proposed.id -or !$_.needed_review }).Count) {
+        throw "Invalid review queue or automatic promotion. Inspect $queuePath"
+    }
+    if ($cross.after.correct -ne 4 -or $cross.bindings.wrong -ne 0 -or
+        $cross.bindings.unscored -ne 0 -or $cross.bindings.held -lt $cross.before.held) {
+        throw "Unexpected migration. Inspect $run/review-queue.json"
+    }
     # Publish an illustrative result and assert the actual report contents.
     $install = Join-Path $run 'private/v1'
     $project = Join-Path $run 'report'

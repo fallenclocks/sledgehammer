@@ -1,0 +1,59 @@
+# Optional assistants over stdio
+
+Build the developer binary with `cargo build -p sledgehammer-mcp`. No assistant is required for discovery. The following PowerShell example assumes an existing private, offline project.
+
+```powershell
+$mcp = ".\target\debug\sledgehammer-mcp.exe"
+$project = "C:\Private Research\Synthetic Project"
+& $mcp --assistant-project $project --describe
+& $mcp --assistant-project $project --client-config codex
+& $mcp --assistant-project $project --client-config claude
+& $mcp --assistant-project $project --client-config antigravity
+```
+
+Review the description and **choose one client**. The commands only print snippets. They contain local paths and a snapshot pin, so keep them private. All snippets name the server `sledgehammer_research`. Follow the [Codex MCP guide](https://developers.openai.com/codex/mcp/) or [Claude Code MCP guide](https://code.claude.com/docs/en/mcp). Merge the Codex TOML table into your trusted local Codex configuration or the Claude Code JSON server entry into a private MCP configuration loaded with `claude --mcp-config <file>`. For [Antigravity](https://antigravity.google/docs/cli/mcp/), merge the JSON entry under `mcpServers.sledgehammer_research` into the workspace file `.agents/mcp_config.json` or the global file `~/.gemini/config/mcp_config.json`. Keep only `command` and `args` in this entry. Reload with `/mcp`. Keep snippets out of version control. Confirm the executable and project paths before enabling it. Remove the entry or stop loading the file to disconnect.
+
+The client launches the executable directly with separate arguments. For a manual stdio session use `& $mcp --assistant-project $project --pin <digest>` with the pin from the description. The server refuses to serve without `--pin`. Without one only `--describe` and `--client-config` run, so stale evidence cannot look current. All generated configurations require the same snapshot on reconnect. Every tool call checks inputs again. After a project revision, import or published report changes, inspect a fresh description and replace the old snippet deliberately. A corrupt imported report must be repaired or republished locally.
+
+Every published report, including disk-only reports, is pinned by its checked snapshot marker and manifest. Publishing a replacement invalidates the old pin even on the same disk revision. A disk-only publication ignores leftover recording files and exposes inventory only. A recording-backed publication requires its matching verified import. A bare disk project works before its first report if it has no saved import.
+
+A canceled refresh on the same revision restores the prior import before releasing the writer lock. Retry the same connection after the writer finishes. A changed revision, forced exit, OS crash or failed restore can require a fresh local publication and new connection.
+
+## Desktop activity
+
+Open **Assistant setup**, enable **Show tool activity in Desktop** and choose **Run local check**. Desktop starts the local MCP helper, requests evidence from the open project and closes the session. This needs no external client or provider. A passing check confirms only that local exchange.
+
+**Preview configuration** prints a snippet without opening a monitored session. Existing clients keep their previous behavior until you regenerate and apply the snippet and restart the client or reload with `/mcp` in Antigravity. Ask the client to explain project evidence to see a call. A client may share evidence with its provider. Treat Codex, Claude, Antigravity and LocalCheck as unverified launcher labels.
+
+From the bundle folder, replace `DIR` with the private project directory. These commands leave client settings unchanged.
+
+```powershell
+.\sledgehammer-desktop.exe --smoke --project DIR --assistant codex
+.\sledgehammer-desktop.exe --smoke --project DIR --assistant codex --desktop-activity
+.\sledgehammer-desktop.exe --smoke --project DIR --assistant local-check --desktop-activity
+.\sledgehammer-desktop.exe --smoke --project DIR --activity
+.\sledgehammer-mcp.exe --assistant-project DIR --pin PIN --desktop-activity codex --client-config codex
+```
+
+Use the pin from `--describe` for `PIN`. The activity query returns `{"sessions":[]}` when nothing recent matches the project folder, build, revision and current report. The assistant tracks only `explain_evidence` and `next_experiment`. The separate `--research-only --desktop-activity codex --project DIR` mode groups calls under `Research`. Either client mode accepts `claude` or `antigravity` in place of `codex`. Live and game modes have no activity feed.
+
+Snapshots contain session identifiers, tool categories, timing and outcomes. They omit prompts, arguments, result contents and paths. Keep this state private and exclude it from backups. Windows uses `%LOCALAPPDATA%\Sledgehammer\Activity`. Other systems use `$XDG_STATE_HOME/Sledgehammer/Activity` or `~/.local/state/Sledgehammer/Activity`.
+
+Desktop groups empty idle sessions by client and shows running calls first. The helper reserves two slots for local checks alongside 24 ordinary slots. If all ordinary slots are busy, the helper retries on a later recognized request. Each session has up to eight recent completions and a heartbeat every four seconds. Desktop marks sessions closed after more than 15 seconds without an update and ignores entries older than 60 seconds. Files may remain on disk until a slot is reused.
+
+## Check the connection
+
+Compare MCP `initialize.result.serverInfo` with `--describe`. Check version, sourceRevision (Git HEAD at build time, or unknown outside Git), mode `assistant-read-only`, schemaDigest (SHA-256 of the compact tools array), allowedTools, build, revision, import_sha256 and pin. Git HEAD does not attest to uncommitted changes. Verify `tools/list` contains only these two tools, each accepting `{}` for the first page.
+
+- `explain_evidence` returns inventory counts and, when available, up to 16 unnamed sampled locations per page from a published investigation. Cite the pin, build-relative subject and fact ID together. A disk-only project has an inventory citation and no imported comparison.
+- `next_experiment` adds a competing explanation, controls, predictions and a result that would weaken the hypothesis. A rival location appears only when the published comparison explicitly paired those subjects.
+
+Both tools accept `{"limit":4}` for a smaller page, `{"cursor":"<next>"}` for the next page or `{"subject":"<exact subject from a result>"}` for a single location. The experiment targets the first subject returned. The pin stays the same across pages. Rejected predictions are contrary evidence. Missing comparisons or incomplete coverage are inconclusive. Only newly published investigations have typed counters and paired train/test details. Unknown counts remain null. Positive and control hits are counts of labeled trials and can share a recording. Manual and independent marker label totals are separate.
+
+Try asking “Which citations support the first candidate, which come from the same recording, and what evidence is missing?” Then ask “What held-out result would contradict the state-change hypothesis?” The server groups cues by source type. It cannot establish independence between individual recordings or observations. Treat repeated hits from one session as correlated and keep failed comparisons visible.
+
+## Sharing boundary
+
+This process uses local files and stdio. It has no provider login, network client, shell tool, approval, publication, live control or write tool. The answers contain digests, locations, aggregate counts, evidence categories and fixed guidance. They omit paths, raw strings, private notes, binaries and recordings. Even derived facts may be sensitive. Your chosen client may send them to its provider or retain conversation history. Review client permissions, other connected tools and workspace access separately. Never give a client access to private files solely to use these tools.
+
+Keep the separate `--research-only` interface and the developer executable-image mode out of this configuration. Their data and tool permissions differ. Each reports its own initial tool list during initialization. Developer tools may change during a session, so refresh the list on a change notification.

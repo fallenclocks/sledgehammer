@@ -92,7 +92,7 @@ Private offline projects (share only the report's counts.json):
                                         (sledgehammer.address-db/1) and optional runtime table
   match-builds --old-exe <old.exe> --new-exe <new.exe> [--old-db <db.json>]
         [--out-db <new_db.json>] [--out-report <report.json>]
-        [--runtime-out <rt.json>] [--carry-registries <carry.json>] [--json]
+        [--runtime-out <rt.json> [--domain <name>]] [--carry-registries <carry.json>] [--json]
         [--calibrate [--out-calibration <cal.json>] [--folds <n>] [--gate-ppm <x>]]
         [--held-out <passes|default> [--out-held-out <held.json>]]
                                         match all functions across two builds or migrate
@@ -136,13 +136,15 @@ Private offline projects (share only the report's counts.json):
   differential --recordings <folder> --plan <json> [--limit N]
   freeze --recordings <folder> --plan <proposal.json>
   compare [--project <project>] --recordings <folder> --plan <json>
-  run <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
+  run <root> --out <project> [--exe <path>] [--exe-only] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
         [--recordings <path> [--pilot-results <json>] [--differential <plan.json>] [--comparison <plan.json>]
          [--investigator <loopback-config.json>]] [--local-model <path>]
         [--selection <entries.json> --review <review.json> [--names <book>]]
         [--baseline <baseline_project> [--baseline-structure <baseline_v2.json>]]
         [--structure <current_v2.json>]
+        [--engine-pack <pack.json>] [--directions <directions.json>]
+                                        validate and fingerprint only, no execution
                                         verify disk inputs, import recordings and
                                         publish report.html (partial or pending,
                                         exit 2; Ctrl-C keeps checkpoints, exit 3)
@@ -160,7 +162,7 @@ Private offline projects (share only the report's counts.json):
                                         --labels, brief actions scored by occurrence;
                                         with --groups, repeated moments grouped
                                         across all sessions of the build
-  index <root> --out <project> [--exe <path>] [--workers N] [--max-bytes N]
+  index <root> --out <project> [--exe <path>] [--exe-only] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
                                         (select --exe if multiple EXEs are present)
@@ -1006,26 +1008,7 @@ fn research_command(command: &str, args: &[String]) -> Result<ExitCode, String> 
     Ok(ExitCode::SUCCESS)
 }
 
-fn read_private_input(path: &Path) -> Result<Vec<u8>, String> {
-    read_private_input_with_limit(path, 16 * 1024 * 1024)
-}
-
-fn read_private_input_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let root = absolute.ancestors().last().ok_or("invalid input path")?;
-    let relative = absolute.strip_prefix(root).map_err(|e| e.to_string())?;
-    let file = sledgehammer_discover::inventory::open_file(root, relative)
-        .map_err(|e| format!("cannot open input: {e}"))?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("input exceeds {} MiB", limit / (1024 * 1024)));
-    }
-    Ok(bytes)
-}
+use sledgehammer_discover::offline::{read_private_input, read_private_input_with_limit};
 
 fn print_recordings(s: &sledgehammer_discover::recordings::Summary) {
     let join = |m: &std::collections::BTreeMap<String, usize>| {
@@ -1517,6 +1500,8 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut review = None;
     let mut names = None;
     let mut baseline = None;
+    let mut engine_pack = None;
+    let mut directions = None;
     let mut baseline_structure_path = None;
     let mut structure_path = None;
     let mut seen = std::collections::BTreeSet::new();
@@ -1532,6 +1517,8 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
         };
         match (command, arg) {
             (_, "--json") | ("run", "--resume") => {}
+            ("run", "--engine-pack") => engine_pack = Some(value()?.into()),
+            ("run", "--directions") => directions = Some(value()?.into()),
             ("run", "--recordings") => recordings = Some(Path::new(value()?)),
             ("run", "--pilot-results") => pilot_results = Some(Path::new(value()?)),
             ("run", "--differential") if differential.is_none() => {
@@ -1556,6 +1543,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
             ("search" | "explain", "--query") => query = Some(value()?),
             ("index" | "run", "--observations") => options.observations = Some(value()?.into()),
+            ("index" | "run", "--exe-only") => options.exe_only = true,
             ("index" | "run", "--exe") => options.exe = Some(value()?.into()),
             ("index" | "run", "--workers") => {
                 options.workers = value()?.parse().map_err(|_| "--workers needs a number")?;
@@ -1610,154 +1598,39 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
         };
         if command == "run" {
-            use sledgehammer_discover::explorer::{publish_with_diff, Inputs};
-            use sledgehammer_discover::struct_diff::{
-                diff_builds, load_project_snapshot, DiffOptions,
+            use sledgehammer_discover::offline::{self, Options, Outcome};
+            let request = Options {
+                root: root.into(),
+                out: out.into(),
+                index: options,
+                resume: seen.contains("--resume"),
+                framework: None,
+                local_model: seen.contains("--local-model"),
+                recordings: recordings.map(Path::to_owned),
+                pilot_results: pilot_results.map(Path::to_owned),
+                comparison: comparison.map(Path::to_owned),
+                differential: differential.map(Path::to_owned),
+                investigator: investigator.map(Path::to_owned),
+                selection: selection.map(Path::to_owned),
+                review: review.map(Path::to_owned),
+                names: names.map(Path::to_owned),
+                baseline: baseline.map(Path::to_owned),
+                baseline_structure: baseline_structure_path.map(Path::to_owned),
+                structure: structure_path.map(Path::to_owned),
+                engine_pack,
+                directions,
             };
-            use sledgehammer_discover::structure_v2::{StructureBatch, MAX_BATCH_BYTES};
-            if (pilot_results.is_some()
-                || differential.is_some()
-                || comparison.is_some()
-                || investigator.is_some())
-                && recordings.is_none()
-            {
-                return Err(
-                    "--pilot-results, --differential, --comparison and --investigator require --recordings".into(),
-                );
-            }
-            let pilot_results = pilot_results.map(read_private_input).transpose()?;
-            let differential = differential.map(read_private_input).transpose()?;
-            let comparison = comparison.map(read_private_input).transpose()?;
-            let investigator = investigator
-                .map(read_private_input)
-                .transpose()?
-                .map(|v| {
-                    serde_json::from_slice::<sledgehammer_discover::worker::Config>(&v)
-                        .map_err(|e| format!("invalid investigator config: {e}"))
-                })
-                .transpose()?;
-            if selection.is_some() != review.is_some() || names.is_some() && review.is_none() {
-                return Err(
-                    "supply --selection and --review together, optionally with --names".into(),
-                );
-            }
-            if baseline_structure_path.is_some() && baseline.is_none() {
-                return Err("--baseline-structure requires --baseline <baseline_project>".into());
-            }
-            let baseline_snapshot = baseline.map(load_project_snapshot).transpose()?;
-            let baseline_structure_override = baseline_structure_path
-                .map(|p| {
-                    let bytes = read_private_input_with_limit(p, MAX_BATCH_BYTES as u64)?;
-                    let batch = StructureBatch::parse(&bytes)?;
-                    if let Some(ref snap) = baseline_snapshot {
-                        batch.validate_build(&snap.build)?;
-                    }
-                    Ok::<_, String>(batch)
-                })
-                .transpose()?;
-            let current_structure_override = structure_path
-                .map(|p| {
-                    let bytes = read_private_input_with_limit(p, MAX_BATCH_BYTES as u64)?;
-                    StructureBatch::parse(&bytes)
-                })
-                .transpose()?;
-            let mut result = match sledgehammer_discover::project::run_until(
-                root,
-                out,
-                &options,
-                seen.contains("--resume"),
-                false,
-                seen.contains("--local-model"),
-                stopped,
-            ) {
-                Ok(result) => result,
+            let Outcome {
+                run: result,
+                report,
+                recordings: imported,
+                disk_partial,
+                struct_diff,
+            } = match offline::run(&request, stopped, |_| {}) {
+                Ok(done) => done,
                 Err(e) => return interrupted(e),
             };
-            // Recordings are imported after the disk revision is active, so a bad
-            // recording can never block or alter the disk result.
-            let start = std::time::Instant::now();
-            let imported = recordings
-                .map(|dir| sledgehammer_discover::recordings::analyze(Some(out), dir, None));
-            let import_ms = start.elapsed().as_millis();
-            if stopped() {
-                return interrupted("recording import stopped".into());
-            }
-            let main_exe_bytes = if (selection.is_some() && review.is_some())
-                || baseline_snapshot.is_some()
-                || current_structure_override.is_some()
-            {
-                Some(read_project_main_exe(root, out)?)
-            } else {
-                None
-            };
-            if let (Some(batch), Some(exe_bytes)) = (&current_structure_override, &main_exe_bytes) {
-                let img = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
-                batch.validate_against_image(exe_bytes, &img)?;
-            }
-            let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
-                let bytes = main_exe_bytes.as_deref().ok_or("main executable missing")?;
-                Some(sledgehammer_discover::export::export_review(
-                    out,
-                    bytes,
-                    &read_private_input(entries)?,
-                    &read_private_input(decisions)?,
-                    names.map(read_private_input).transpose()?.as_deref(),
-                )?)
-            } else {
-                None
-            };
-            let struct_diff = if let Some(ref base_snap) = baseline_snapshot {
-                let cur_snap = load_project_snapshot(out)?;
-                let base_inputs =
-                    base_snap.as_inputs(baseline_structure_override.as_ref(), None, None);
-                let cur_inputs = cur_snap.as_inputs(
-                    current_structure_override.as_ref(),
-                    main_exe_bytes.as_deref(),
-                    reviewed.as_ref(),
-                );
-                Some(diff_builds(
-                    &base_inputs,
-                    &cur_inputs,
-                    &DiffOptions::default(),
-                )?)
-            } else {
-                None
-            };
-            let partial = result.partial
-                || match &imported {
-                    Some(Ok((found, _))) => {
-                        !found.skipped.is_empty()
-                            || (found.verified().next().is_none() && found.harvests.is_empty())
-                    }
-                    Some(Err(_)) => true,
-                    None => false,
-                }
-                || reviewed
-                    .as_ref()
-                    .is_some_and(|v| v["rejected"].as_array().is_some_and(|a| !a.is_empty()));
-            let disk_partial = result.partial;
-            result.partial = partial;
-            let report = match publish_with_diff(
-                out,
-                Inputs {
-                    run: &result,
-                    recordings: imported.as_ref().map(Result::as_ref),
-                    pilot_results: pilot_results.as_deref(),
-                    comparison: comparison.as_deref(),
-                    differential: differential.as_deref(),
-                    investigator: investigator.as_ref(),
-                    import_ms,
-                    reviewed: reviewed.as_ref(),
-                    reserve: options.reserve_bytes,
-                },
-                struct_diff.as_ref(),
-                stopped,
-            ) {
-                Ok(report) => report,
-                Err(e) => return interrupted(e),
-            };
-            let partial = partial || report.investigation_remaining > 0;
-            result.partial = partial;
+            let partial = result.partial;
             if json {
                 let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
                 if let Some(fields) = value.as_object_mut() {
@@ -1772,7 +1645,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                         );
                     }
                     match &imported {
-                        Some(Ok((_, summary))) => {
+                        Some(Ok(summary)) => {
                             fields.insert(
                                 "recordings".into(),
                                 serde_json::to_value(summary).map_err(|e| e.to_string())?,
@@ -1797,7 +1670,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 for capability in &result.deferred {
                     println!("deferred {capability}");
                 }
-                if let Some(Ok((_, summary))) = &imported {
+                if let Some(Ok(summary)) = &imported {
                     print_recordings(summary);
                 }
                 if let Some(ref diff) = struct_diff {
@@ -2228,23 +2101,6 @@ fn run_decompile(args: &[String]) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::SUCCESS)
-}
-
-fn read_project_main_exe(root: &Path, project_dir: &Path) -> Result<Vec<u8>, String> {
-    let project = sledgehammer_discover::project::Project::open(project_dir)?;
-    let main = project
-        .sources
-        .iter()
-        .find(|s| {
-            s.sha256.as_ref() == Some(&project.main_sha256)
-                && s.kind == sledgehammer_discover::inventory::Kind::Exe
-        })
-        .ok_or("main executable missing")?;
-    let mut file = sledgehammer_discover::inventory::open_file(root, Path::new(&main.locator))
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
 }
 
 enum DiffSideSource {
@@ -3730,6 +3586,7 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
                 | "--out-db"
                 | "--out-report"
                 | "--runtime-out"
+                | "--domain"
                 | "--out-calibration"
                 | "--folds"
                 | "--gate-ppm"
@@ -3753,6 +3610,10 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
     let out_db_path = flags.get("--out-db").copied();
     let out_report_path = flags.get("--out-report").copied();
     let runtime_out_path = flags.get("--runtime-out").copied();
+    let domain = flags.get("--domain").copied();
+    if domain.is_some() && runtime_out_path.is_none() {
+        return Err("--domain requires --runtime-out <rt.json>".into());
+    }
     let carry_path = flags.get("--carry-registries").copied();
     if carry_path.is_some() && old_exe_path.is_none() {
         return Err("--carry-registries needs --old-exe <old.exe>".into());
@@ -3859,7 +3720,7 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
             write_pretty_json_atomic(out_db, new_db)?;
         }
         if let Some(rt_out) = runtime_out_path {
-            let rt = export_runtime_table(new_db, None)?;
+            let rt = export_runtime_table(new_db, domain)?;
             write_pretty_json_atomic(rt_out, &rt)?;
         }
     }

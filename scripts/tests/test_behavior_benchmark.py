@@ -103,7 +103,8 @@ class Benchmark(unittest.TestCase):
             bench.score(self.root, self.path)
 
     def test_tampering_detected(self):
-        for path in (self.blind / "evidence.json", self.private / "v2/test/test.shtrace"):
+        for path in (self.blind / "evidence.json", self.private / "v2/test/test.shtrace",
+                     self.private / "oracle.json", self.private / "v1/tokens.json"):
             data = path.read_bytes()
             try:
                 path.write_bytes(data + b" ")
@@ -121,6 +122,91 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(result["result"]["correct"], 8)
         self.assertEqual(len(result["comparisons"]), 8)
         self.assertEqual(set(result["comparisons"].values()), {"supported"})
+        if os.name == "nt":
+            cross = result["cross_build"]
+            self.assertEqual(cross["after"]["correct"], len(bench.DELTAS))
+            self.assertEqual(cross["bindings"]["wrong"], 0)
+            queue = bench.load(self.root / "review-queue.json")
+            for row in queue["rows"]:
+                if row["reason"] == "ambiguous":
+                    self.assertEqual(row["disposition"], "held")
+                    self.assertIsNone(row["migrated"])
+                    self.assertNotEqual(row["old"]["id"], row["proposed"]["id"])
+                    self.assertTrue(row["needed_review"])
+                for evidence in row["evidence"].values():
+                    self.assertTrue(evidence["candidate"]["positive"])
+                    self.assertTrue(evidence["rival"]["controls"])
+            with self.assertRaisesRegex(ValueError, "changed review"):
+                bench.score_queue(self.root, "0" * 64)
+        with self.assertRaises(FileExistsError):
+            bench.pipeline(self.root, Path("unused"))
+
+
+class Migration(unittest.TestCase):
+    def setUp(self):
+        self.old = dict(build="a", functions=[])
+        self.new = dict(build="b", functions=[])
+        self.report = dict(old_build="a", new_build="b", matches=[])
+        self.comparisons = {}
+        self.truth = {}
+        for i, action in enumerate(bench.DELTAS, 1):
+            held = action in ("reserve", "release")
+            self.old["functions"].append(dict(id=i, rva=i, quarantined=False))
+            self.new["functions"].append(dict(id=i, rva=0 if held else i+10, quarantined=held))
+            match = dict(old_id=i, old_rva=i, reason="ambiguous" if held else "exact_fingerprint")
+            if held:
+                self.new["functions"].append(dict(id=i+10, rva=i+10, quarantined=False))
+            else:
+                match["new_rva"] = i+10
+            self.report["matches"].append(match)
+            for v, build, rva in (("v1", "a", i), ("v2", "b", i+10)):
+                self.truth[f"{v}.{action}"] = rva
+                self.comparisons[f"{v}.{action}"] = dict(build=build, verdict="supported",
+                                                          candidate=dict(rva=rva))
+
+    def queue(self):
+        records = bench.join_records(self.old, self.new, self.report, "a", "b")
+        return bench.review_queue(records, self.comparisons)
+
+    def test_ambiguous_stays_held(self):
+        queue = self.queue()
+        counts = bench.measure(queue, self.truth)
+        self.assertEqual(counts["before"], dict(correct=2, held=2, wrong=0, unscored=0))
+        self.assertEqual(counts["after"]["correct"], 4)
+        self.assertEqual(counts["bindings"], counts["before"])
+        held = [row for row in queue["rows"] if row["disposition"] == "held"]
+        self.assertEqual([r["action"] for r in held], ["release", "reserve"])
+        held[0]["disposition"] = "retained"
+        with self.assertRaisesRegex(ValueError, "false release"):
+            bench.measure(queue, self.truth)
+
+    def test_disagreement_and_wrong_acceptance(self):
+        self.new["functions"][0]["rva"] = self.report["matches"][0]["new_rva"] = 99
+        self.new["functions"].append(dict(id=99, rva=11, quarantined=False))
+        counts = bench.measure(self.queue(), self.truth)
+        self.assertEqual(counts["before"]["wrong"], 1)
+        self.assertEqual(counts["bindings"]["held"], 3)
+        self.comparisons["v2.deposit"]["candidate"]["rva"] = 99
+        with self.assertRaisesRegex(ValueError, "wrong"):
+            bench.measure(self.queue(), self.truth)
+
+    def test_contrary_result_and_missing_key(self):
+        self.comparisons["v1.withdraw"]["verdict"] = "contradicted"
+        counts = bench.measure(self.queue(), self.truth)
+        self.assertEqual(counts["bindings"]["held"], 3)
+        self.assertEqual(counts["after"]["held"], 1)
+        del self.truth["v2.reserve"]
+        for stage in bench.measure(self.queue(), self.truth).values():
+            self.assertEqual(stage["unscored"], 1)
+
+    def test_inconsistent_or_duplicate_migration(self):
+        self.new["functions"][2]["quarantined"] = False
+        self.new["functions"][2]["rva"] = 99
+        with self.assertRaisesRegex(ValueError, "false release"):
+            self.queue()
+        self.report["matches"].append(self.report["matches"][0])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.queue()
 
 
 if __name__ == "__main__":
