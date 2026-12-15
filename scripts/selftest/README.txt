@@ -166,6 +166,18 @@ AI sessions (the AI plays and looks at the screen)
   With the game's run directions (the usual way). Add the directions to the command of
   step 3, and the engine pack they name:
     --directions "<directions.json>" --pack "<pack.json>"
+  A game's directions live with the framework that wants the game explored, next to its
+  engine pack:
+    Cyberpunk 2077          run-directions\cyberpunk2077.json and packs\redengine4.json
+                            in this folder
+    Red Dead Redemption 2   run-directions\rdr2-story.json and engine-packs\rage.json in
+    (Story Mode)            the backlot repository
+    Fable                   run-directions\fable.json and engine-packs\forzatech.json in
+                            the fable-ext repository: a wish list with no input until
+                            the game is out
+  There are none for Forza Horizon 6, where no session may run. The keys and the screen
+  descriptions in a file are unconfirmed until a session has run with it: an action
+  counts only when the picture after it shows the screen the file expects.
   The AI then has seven tools and sends nothing of its own making:
     session_brief     the rules, the screens, the actions, the wishes and the plan
     session_look      a picture of the game window, with what each screen looks like

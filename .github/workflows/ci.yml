@@ -520,6 +520,9 @@ jobs:
           # Engine packs the game profiles name (EnginePack); their hazards bind before a run.
           New-Item -ItemType Directory -Force -Path "$b/packs" | Out-Null
           Copy-Item packs/*.json "$b/packs"
+          # Run directions of the rehearsal game, for sledgehammer-mcp --directions.
+          New-Item -ItemType Directory -Force -Path "$b/run-directions" | Out-Null
+          Copy-Item run-directions/*.json "$b/run-directions"
           Copy-Item target/release/sledgehammer_proxy_dll.dll "$b/bin/version.dll"
           Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
           # The discovery pipeline's developer tools, so a run needs no Rust toolchain.
