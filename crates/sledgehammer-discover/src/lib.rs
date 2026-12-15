@@ -78,6 +78,7 @@
 pub mod access;
 pub mod activity;
 pub mod address_db;
+pub mod api_anchors;
 pub mod audit;
 pub mod auto_bind;
 pub mod bindings;

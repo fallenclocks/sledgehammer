@@ -318,6 +318,7 @@ fn run(
                 call_edges: h.graph.calls.len(),
                 globals: h.graph.globals.len(),
                 global_writes: h.graph.global_writes.len(),
+                imports: counts.referenced_imports,
             };
             *merged = Some(h);
             first

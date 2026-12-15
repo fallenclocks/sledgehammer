@@ -29,7 +29,7 @@ const SCHEMA: u32 = 1;
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
 // Version of a module decode job, matching the cache key below.
-const DECODE: &str = "disk-v1-sites1";
+const DECODE: &str = "disk-v1-imports1";
 
 /// Runtime limits for an indexing pass.
 #[derive(Debug, Clone)]
@@ -89,6 +89,8 @@ pub struct IndexSummary {
     pub calls: usize,
     /// Observed writes among the global references.
     pub global_writes: usize,
+    /// Statically imported API symbols referenced by code.
+    pub imports: usize,
     /// Distinct validated observations, zero for a disk-only revision.
     pub observations: usize,
     /// Jobs a previous writer left running, returned to pending this run.
@@ -116,6 +118,7 @@ impl IndexSummary {
             .sum::<usize>();
         self.calls += graph.calls.len();
         self.global_writes += graph.global_writes.len();
+        self.imports += catalog.imports.len();
     }
 }
 

@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_scan::{PeImage, Rva};
+use sledgehammer_scan::PeImage;
 
 use super::build_epoch::Tools;
 use super::pack::{Effect, Facts, Pack, Role};
@@ -23,9 +23,6 @@ pub const IDENTIFY_SCHEMA: &str = "sledgehammer.identify/1";
 /// Byte entropy, in bits per byte, at and above which an executable section counts
 /// as opaque on disk. Ordinary x64 code sits near 6; packed or encrypted code near 8.
 pub const OPAQUE_ENTROPY: f64 = 7.2;
-
-/// Most import descriptors read before giving up on a malformed directory.
-const MAX_IMPORTS: u32 = 4096;
 
 /// Facts about one installation, gathered from the executable's catalog, its import
 /// table and an optional inventory of the installation folder.
@@ -101,61 +98,20 @@ impl Facts for InstallFacts {
     }
 }
 
-fn u32_le(bytes: &[u8]) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
-}
-
 /// Lower-case names of the DLLs an image imports, from its import directory.
 /// Empty when the image has none or the directory is malformed.
 #[must_use]
 pub fn imports(image: &PeImage<'_>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Some(file) = image.file_bytes() else {
-        return out;
-    };
-    let Some(pe) = file.get(0x3C..0x40).and_then(u32_le) else {
-        return out;
-    };
-    // PE32+: data directories start 112 bytes into the optional header, which
-    // follows the 4-byte signature and the 20-byte COFF header. Imports are entry 1.
-    let entry = pe as usize + 24 + 112 + 8;
-    let Some(dir) = file.get(entry..entry + 4).and_then(u32_le) else {
-        return out;
-    };
-    if dir == 0 {
-        return out;
-    }
-    for i in 0..MAX_IMPORTS {
-        let Some(desc) = dir.checked_add(i * 20).and_then(|r| image.read(Rva(r), 20)) else {
-            break;
-        };
-        if desc.iter().all(|b| *b == 0) {
-            break;
-        }
-        let Some(name) = u32_le(&desc[12..16]) else {
-            break;
-        };
-        let mut text = Vec::new();
-        while text.len() < 260 {
-            let Some(byte) = u32::try_from(text.len())
-                .ok()
-                .and_then(|n| name.checked_add(n))
-                .and_then(|r| image.read(Rva(r), 1))
-            else {
-                break;
-            };
-            if byte[0] == 0 {
-                break;
-            }
-            text.push(byte[0]);
-        }
-        if let Ok(text) = String::from_utf8(text) {
-            if !text.is_empty() {
-                out.insert(text.to_ascii_lowercase());
-            }
-        }
-    }
-    out
+    image
+        .imports()
+        .map(|table| {
+            table
+                .imports
+                .into_iter()
+                .map(|entry| entry.dll.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One executable section, measured on disk.
