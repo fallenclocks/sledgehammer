@@ -248,7 +248,7 @@ fn the_held_out_check_compares_runs_with_and_without_the_strongest_evidence() {
     let strings = held
         .rows
         .iter()
-        .find(|r| r.road == MatchReason::ExactUniqueStrings)
+        .find(|r| r.road == MatchReason::UniqueStrings)
         .unwrap();
     // The string pass pairs every function; without it the fingerprints and the call
     // graph pair every one the same way.
