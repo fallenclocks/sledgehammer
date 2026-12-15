@@ -28,7 +28,10 @@ use crate::Session;
 /// Label of the trace `live_trace` loads: the session in progress.
 pub const LIVE_TRACE: &str = "live session";
 /// Longest one tool call waits for a play: under the time most clients give a call.
-const MAX_WAIT_S: u64 = 50;
+pub(crate) const MAX_WAIT_S: u64 = 50;
+/// What the game answers in a recording that is not an AI session.
+pub(crate) const NOT_A_SESSION: &str =
+    "this recording is not an AI session: the developer starts one with Record-<game>.cmd -AiSession";
 /// How long `live_play` waits unless told otherwise.
 const DEFAULT_PLAY_WAIT_S: u64 = 20;
 /// How often a waiting call asks the game.
@@ -40,7 +43,7 @@ const MAX_MARKERS: usize = 60;
 /// How long `live_end` gives the recorder to write its last window.
 const END_GRACE: Duration = Duration::from_millis(400);
 
-fn wait_arg(args: &Value, default_s: u64) -> Result<Duration, String> {
+pub(crate) fn wait_arg(args: &Value, default_s: u64) -> Result<Duration, String> {
     match args.get("wait_s") {
         None | Some(Value::Null) => Ok(Duration::from_secs(default_s)),
         Some(v) => v
@@ -151,6 +154,9 @@ impl Session {
         if !self.free_play {
             return Err("free play is off: this server sends no scripts of the model's own. The developer turns it on by starting sledgehammer-mcp with --free-play".into());
         }
+        if let Some(why) = self.directed_blocks_play() {
+            return Err(why);
+        }
         let script: Script = match args.get("script") {
             None | Some(Value::Null) => return Err("script is required".into()),
             Some(Value::String(text)) => serde_json::from_str(text),
@@ -169,6 +175,8 @@ impl Session {
         }
         let wait = wait_arg(args, DEFAULT_PLAY_WAIT_S)?;
         self.ask(&json!({ "cmd": "play", "script": script }))?;
+        // A directed session no longer knows which state the game is in.
+        self.directed_lost_track();
         self.wait_for_play(wait)
     }
 
@@ -180,25 +188,30 @@ impl Session {
         self.wait_for_play(wait)
     }
 
-    fn wait_for_play(&mut self, wait: Duration) -> Result<Value, String> {
+    /// How the play stands, asked again until it has ended or `wait` has passed.
+    pub(crate) fn play_status_within(&mut self, wait: Duration) -> Result<Value, String> {
         let deadline = Instant::now() + wait;
         loop {
             let status = self.ask(&json!({ "cmd": "play_status" }))?;
             let left = deadline.saturating_duration_since(Instant::now());
             if status.get("playing").and_then(Value::as_bool) != Some(true) || left.is_zero() {
-                return Ok(with_next(status));
+                return Ok(status);
             }
             std::thread::sleep(POLL.min(left));
         }
     }
 
+    fn wait_for_play(&mut self, wait: Duration) -> Result<Value, String> {
+        self.play_status_within(wait).map(with_next)
+    }
+
     /// The trace file of the running AI session, as the game names it.
-    fn live_trace_path(&mut self) -> Result<String, String> {
+    pub(crate) fn live_trace_path(&mut self) -> Result<String, String> {
         let status = self.live_status()?;
         let session = status
             .get("session")
             .filter(|s| s.is_object())
-            .ok_or("this recording is not an AI session: the developer starts one with Record-<game>.cmd -AiSession")?;
+            .ok_or(NOT_A_SESSION)?;
         session
             .get("trace")
             .and_then(Value::as_str)
@@ -207,7 +220,7 @@ impl Session {
             .ok_or_else(|| "the game did not name its trace file".to_owned())
     }
 
-    fn load_live_trace(&mut self, path: &str) -> Result<Value, String> {
+    pub(crate) fn load_live_trace(&mut self, path: &str) -> Result<Value, String> {
         // The recorder keeps the file open for writing and shares it for reading; a
         // record cut off at the end is left out until the next read.
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -227,6 +240,8 @@ impl Session {
         // Before the end, while the game still says where its trace is.
         let path = self.live_trace_path()?;
         self.ask(&json!({ "cmd": "end" }))?;
+        // A directed session closes its journal with it.
+        self.directed_ended();
         // The recorder writes its last window on the game's next frame; then the
         // harness closes the game and moves the file to its run folder.
         std::thread::sleep(END_GRACE);

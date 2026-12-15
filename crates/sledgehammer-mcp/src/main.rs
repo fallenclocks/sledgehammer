@@ -1,6 +1,6 @@
 //! `sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>]
 //! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]
-//! [--free-play]`: an MCP server on stdio.
+//! [--free-play] [--directions <directions.json>]`: an MCP server on stdio.
 //!
 //! `--recordings` (normally the self-test bundle's `local\selftest`) loads every trace
 //! and in-game harvest of this EXE build found under the folder at startup and merges
@@ -25,6 +25,14 @@
 //! (`live_screenshot`), read the growing trace (`live_trace`) and end the session
 //! (`live_end`), and sends no input.
 //!
+//! `--directions <directions.json>` binds the run directions of this game (see
+//! `sledgehammer_discover::run_directions`) and adds the `session_*` tools: in an AI
+//! session the model then sends only the actions the directions list, one at a time,
+//! each from the state it last confirmed on a picture, and every action is written
+//! to a private journal under `.sledgehammer-local\`. Directions that name an engine
+//! pack need that pack with `--pack`; a game whose pack refuses discovery probes
+//! gets no session, and the server does not start.
+//!
 //! `--project` attaches a discovery project of the same build (from
 //! `sledgehammer-discover run`) and adds the paged evidence tools.
 //!
@@ -39,7 +47,7 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--free-play]";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--free-play] [--directions <directions.json>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +71,7 @@ fn main() -> ExitCode {
     let mut title: Option<String> = None;
     let mut install: Option<PathBuf> = None;
     let mut free_play = false;
+    let mut directions: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -79,6 +88,15 @@ fn main() -> ExitCode {
             "--title" => title = it.next().cloned(),
             "--install" => install = it.next().map(PathBuf::from),
             "--free-play" => free_play = true,
+            "--directions" => {
+                // Never a server that quietly has no directions: with --free-play it
+                // would let the model write its own input.
+                let Some(path) = it.next() else {
+                    eprintln!("error: --directions needs the path of a directions file\n{USAGE}");
+                    return ExitCode::from(1);
+                };
+                directions = Some(path.clone());
+            }
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -126,27 +144,27 @@ fn main() -> ExitCode {
     if free_play {
         session.allow_free_play();
     }
-    if !packs.is_empty() {
-        let mut loaded = Vec::new();
-        for p in &packs {
-            match std::fs::read(p)
-                .map_err(|e| e.to_string())
-                .and_then(|b| sledgehammer_discover::engine_pack::Pack::parse(&b))
-            {
-                Ok(pack) => loaded.push(pack),
-                Err(e) => {
-                    eprintln!("error: --pack {p}: {e}");
-                    return ExitCode::from(1);
-                }
+    let mut loaded = Vec::new();
+    for p in &packs {
+        match std::fs::read(p)
+            .map_err(|e| e.to_string())
+            .and_then(|b| sledgehammer_discover::engine_pack::Pack::parse(&b))
+        {
+            Ok(pack) => loaded.push(pack),
+            Err(e) => {
+                eprintln!("error: --pack {p}: {e}");
+                return ExitCode::from(1);
             }
         }
-        let name = std::path::Path::new(&exe)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
+    }
+    let exe_name = std::path::Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if !loaded.is_empty() {
         if let Err(e) =
-            session.apply_pack_hazards(&loaded, &name, title.as_deref(), install.as_deref())
+            session.apply_pack_hazards(&loaded, &exe_name, title.as_deref(), install.as_deref())
         {
             eprintln!("error: --pack: {e}");
             return ExitCode::from(1);
@@ -154,6 +172,24 @@ fn main() -> ExitCode {
         if let Some(why) = session.probes_refused() {
             let why = why.to_owned();
             session.add_note(why);
+        }
+    }
+    // After the packs: their hazards decide whether a session may run at all.
+    if let Some(path) = &directions {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| session.direct(&b, &exe_name, &loaded))
+        {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("sledgehammer-mcp: --directions: {w}");
+                    session.add_note(w);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: --directions {path}: {e}");
+                return ExitCode::from(1);
+            }
         }
     }
     // Harvests: the one given, then every one under --recordings, merged.

@@ -108,7 +108,7 @@ fn addr_value(v: &Value) -> Option<u64> {
     }
 }
 
-const LOCAL_OBS_DIR: &str = ".sledgehammer-local";
+pub(crate) const LOCAL_OBS_DIR: &str = ".sledgehammer-local";
 
 fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || has_reparse_attribute(meta)
@@ -126,7 +126,7 @@ fn has_reparse_attribute(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn resolve_local_observation_path(
+pub(crate) fn resolve_local_observation_path(
     raw: Option<&Value>,
     exe_sha256: &str,
 ) -> Result<PathBuf, String> {

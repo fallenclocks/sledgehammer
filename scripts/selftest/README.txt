@@ -155,20 +155,50 @@ Play scripts (let the AI play, overnight)
 
 AI sessions (the AI plays and looks at the screen)
   A play script runs blind: nobody checks that a key did what it should, so one step
-  that goes wrong shifts every later one. In an AI session the AI sends short scripts
-  while the recording runs, looks at a picture of the game window after each, and
-  reads the trace as it grows. You start the session, and only you can:
+  that goes wrong shifts every later one. In an AI session the AI sends one action at
+  a time while the recording runs, looks at a picture of the game window after each,
+  and reads the trace as it grows. You start the session, and only you can:
     .\Record-Cyberpunk.cmd -AiSession -RecordMinutes 60
   When the window says so, get into the game world and leave the game in front. Then
   ask the AI, in a chat on this PC that has the sledgehammer tools (step 3 of the next
-  section; add --free-play to that command), to run the session. It uses:
-    live_screenshot   a picture of the game window, as the AI sees it and as a file
+  section), to run the session.
+
+  With the game's run directions (the usual way). Add the directions to the command of
+  step 3, and the engine pack they name:
+    --directions "<directions.json>" --pack "<pack.json>"
+  The AI then has seven tools and sends nothing of its own making:
+    session_brief     the rules, the screens, the actions, the wishes and the plan
+    session_look      a picture of the game window, with what each screen looks like
+    session_confirm   the AI says which screen the picture shows, or "unknown"
+    session_next      what the plan wants next, and why
+    session_act       send one listed action; answers with the picture after it
+    session_score     the functions that ran after a wish's action, not its controls
+    session_end       end the session: the recorder stops and the game is closed
+  Only actions the directions list are sent, one at a time, each only from the screen
+  the AI last confirmed on a picture, and never more of them or for longer than the
+  directions allow. An action counts as a trial only when the picture after it shows
+  the screen the directions expect and nothing disturbed it. Five actions in a row
+  that end somewhere else stop the session: put the game back where it should be and
+  tell the AI to look again.
+  Every action is written to a journal, .sledgehammer-local\ai-session-<...>.json in
+  the folder the tools were started from: what was sent, when, what the AI saw and
+  whether it counted. It names picture files and holds no picture. If the chat ends
+  early, a new chat during the same recording goes on from the journal. Afterwards the
+  AI can read the result again with no game running (session_score with the
+  journal's name), since --recordings loads the session's trace.
+  The server does not start with directions for another game, or for a game whose
+  engine pack forbids discovery probes.
+
+  Free play. Add --free-play to the command of step 3 instead. The AI then writes
+  short scripts itself:
     live_play         replay a short script of its own (only with --free-play)
     live_play_status  how the running script is doing, or stop it
+  and keeping to sensible input is up to the AI. In both kinds of session it can use:
+    live_screenshot   a picture of the game window, as the AI sees it and as a file
     live_trace        load the trace written so far, to see which functions ran
     live_end          end the session: the recorder stops and the game is closed
-  Without --free-play the AI can look, read the trace and end the session, and it
-  sends no input. Without -AiSession the game accepts none of this.
+  Without --directions and --free-play the AI can look, read the trace and end the
+  session, and it sends no input. Without -AiSession the game accepts none of this.
   What keeps it in the game:
   - Input goes out only while the game window is in front, and a mouse click only
     while the pointer is over the game. Switch to another window and the script waits.
@@ -176,8 +206,9 @@ AI sessions (the AI plays and looks at the screen)
   - Keys that leave the game are refused in every script: the Windows key, Alt+Tab,
     Alt+Esc, Alt+F4, Ctrl+Esc, Ctrl+Alt+Delete, Shift+Tab, Shift+F3, Print Screen, the
     Sleep key, the browser, media and app keys, and Pause, which stays yours.
-  - One script is at most 10 minutes long. The session ends when the AI ends it, when
-    the recording's time limit passes (-RecordMinutes) or when you quit the game.
+  - One script or action is at most 10 minutes long. The session ends when the AI ends
+    it, when the recording's time limit passes (-RecordMinutes) or when you quit the
+    game.
   Pictures: each one is a JPEG in local\selftest\<run>\record\frames, listed in
   visual.jsonl next to the trace with its time in the trace. They show the game, so
   they stay on this PC like crash reports; nothing uploads them. A picture the AI asks
