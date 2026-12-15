@@ -8,6 +8,8 @@ Sledgehammer knows no game. The format, the checker, the planner and the compile
 | --- | --- | --- |
 | `cyberpunk2077.json` | Cyberpunk 2077, single player | The rehearsal game (engine pack `packs/redengine4.json`) |
 
+The self-test bundle ships this folder's files as `run-directions\`, next to `packs\`. The frameworks keep their own: [backlot](https://github.com/fallenclocks/backlot/tree/main/run-directions) has `rdr2-story.json` for Red Dead Redemption 2 in Story Mode, and [fable-ext](https://github.com/fallenclocks/fable-ext/tree/main/run-directions) has `fable.json` for Fable, a wish list with no input until the game is out.
+
 CI runs a whole directed session against the dummy host with `scripts/selftest/tests/dummy-directions.json`: one state, one key press and its idle control.
 
 ## Why a session does not need a narrator
