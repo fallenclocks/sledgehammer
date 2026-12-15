@@ -206,7 +206,7 @@ fn match_builds_carries_leaves_across_a_relink() {
     let branchy = find(old.leaf_branchy);
     assert!(branchy.leaf);
     assert_eq!(branchy.new_rva, Some(new.leaf_branchy));
-    assert_eq!(branchy.reason, MatchReason::ExactUniqueStrings);
+    assert_eq!(branchy.reason, MatchReason::UniqueStrings);
     let small = find(old.leaf_small);
     assert!(small.leaf);
     assert!(

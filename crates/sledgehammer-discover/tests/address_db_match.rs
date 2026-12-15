@@ -519,8 +519,8 @@ fn match_builds_migrates_shifted_and_modified_functions_with_zero_mismatches() {
         );
     }
     assert_eq!(entry_for("rtti").reason, MatchReason::ExactRttiSlot);
-    assert_eq!(entry_for("str").reason, MatchReason::ExactUniqueStrings);
-    assert_eq!(entry_for("callee").reason, MatchReason::ExactUniqueStrings);
+    assert_eq!(entry_for("str").reason, MatchReason::UniqueStrings);
+    assert_eq!(entry_for("callee").reason, MatchReason::UniqueStrings);
     assert_eq!(entry_for("wave").reason, MatchReason::CallGraphWave);
     assert_eq!(entry_for("exact").reason, MatchReason::ExactFingerprint);
 

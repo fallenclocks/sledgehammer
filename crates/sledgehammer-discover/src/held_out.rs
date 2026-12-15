@@ -24,7 +24,7 @@ pub const HELD_OUT_SCHEMA: &str = "sledgehammer.held-out/1";
 pub const DEFAULT_HELD_OUT: [MatchReason; 3] = [
     MatchReason::ExactRttiSlot,
     MatchReason::ExactRegistry,
-    MatchReason::ExactUniqueStrings,
+    MatchReason::UniqueStrings,
 ];
 
 /// What the blind run said about the pairs one held-out pass made.
@@ -213,11 +213,11 @@ mod tests {
 
     #[test]
     fn same_other_and_none_are_counted_per_held_out_pass() {
-        use MatchReason::{CallGraphWave, ExactFingerprint, ExactRttiSlot, ExactUniqueStrings};
+        use MatchReason::{CallGraphWave, ExactFingerprint, ExactRttiSlot, UniqueStrings};
         let full = vec![
             Some((0, ExactRttiSlot)),
             Some((1, ExactRttiSlot)),
-            Some((2, ExactUniqueStrings)),
+            Some((2, UniqueStrings)),
             Some((3, ExactFingerprint)), // not held out: not counted
             None,
         ];
@@ -231,7 +231,7 @@ mod tests {
         let (rows, dis) = compare(
             &full,
             &blind,
-            &[ExactRttiSlot, ExactUniqueStrings],
+            &[ExactRttiSlot, UniqueStrings],
             |u| 0x1000 + u as u32,
             |v| 0x2000 + v as u32,
         );

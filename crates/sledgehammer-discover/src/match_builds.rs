@@ -35,8 +35,13 @@ pub enum MatchReason {
     ExactRttiSlot,
     /// Matched by a globally unique engine registry entry hash.
     ExactRegistry,
-    /// Matched by a globally unique referenced string-hash set (or unique string with compatible size).
-    ExactUniqueStrings,
+    /// Matched by a globally unique referenced string-hash set (or unique string with
+    /// compatible size). Not an exact grade: a string can move to another function (a
+    /// new helper, or a caller it was inlined into) and nothing in the binary shows the
+    /// move. On Godot 4.4 -> 4.5 about 0.6% of these pairs were wrong after every check.
+    /// Reports written before the grade changed say `exact_unique_strings`.
+    #[serde(alias = "exact_unique_strings")]
+    UniqueStrings,
     /// Matched by a globally unique `(mnemonic_hash, cfg_hash, const_hash)` (`size >= 16`).
     ExactFingerprint,
     /// Matched by iterative bijective call-graph wave propagation.
@@ -84,7 +89,7 @@ pub struct MatchCounts {
     pub matched_rtti_slot: usize,
     /// Matched in Pass 1b via unique registry name hash.
     pub matched_registry: usize,
-    /// Matched in Pass 1c via unique string-ref hash set or unique string.
+    /// Matched in Pass 1c via unique string-ref hash set or unique string (not exact).
     pub matched_strings: usize,
     /// Matched in Pass 1d via unique structural fingerprint (`size >= 16`).
     pub matched_fingerprint: usize,
@@ -410,7 +415,7 @@ impl<'a> MatchState<'a> {
             if old_by_set.get(key).copied().flatten() == Some(u) {
                 if let Some(Some(v)) = new_by_set.get(key).copied() {
                     if compatible_cfg_size(self.old_fns[u].size, self.new_fns[v].size) {
-                        self.commit(u, v, MatchReason::ExactUniqueStrings, 90, 90);
+                        self.commit(u, v, MatchReason::UniqueStrings, 90, 90);
                     } else {
                         self.ambiguous_flag[u] = true;
                     }
@@ -495,7 +500,7 @@ impl<'a> MatchState<'a> {
                 continue;
             };
             if cand_u_for_v.get(&v).copied().flatten() == Some(u) {
-                self.commit(u, v, MatchReason::ExactUniqueStrings, 88, 88);
+                self.commit(u, v, MatchReason::UniqueStrings, 88, 88);
             } else {
                 self.ambiguous_flag[u] = true;
             }
@@ -659,7 +664,7 @@ impl<'a> MatchState<'a> {
                 let has_callers = old_adj.callers[u].iter().any(|&x| x as usize != u);
                 let body_only = matches!(
                     hit.reason,
-                    MatchReason::ExactUniqueStrings | MatchReason::ExactFingerprint
+                    MatchReason::UniqueStrings | MatchReason::ExactFingerprint
                 );
                 let unsupported =
                     final_check && round == 0 && body_only && has_callers && agree_callers == 0;
@@ -930,7 +935,7 @@ impl<'a> MatchState<'a> {
                 match hit.reason {
                     MatchReason::ExactRttiSlot => counts.matched_rtti_slot += 1,
                     MatchReason::ExactRegistry => counts.matched_registry += 1,
-                    MatchReason::ExactUniqueStrings => counts.matched_strings += 1,
+                    MatchReason::UniqueStrings => counts.matched_strings += 1,
                     MatchReason::ExactFingerprint => counts.matched_fingerprint += 1,
                     MatchReason::CallGraphWave => counts.matched_callgraph_wave += 1,
                     MatchReason::Unmatched | MatchReason::Ambiguous => {}
@@ -1165,7 +1170,7 @@ fn run_passes_without<'a>(
 pub(crate) const EXACT_PASSES: [MatchReason; 4] = [
     MatchReason::ExactRttiSlot,
     MatchReason::ExactRegistry,
-    MatchReason::ExactUniqueStrings,
+    MatchReason::UniqueStrings,
     MatchReason::ExactFingerprint,
 ];
 
@@ -1192,7 +1197,7 @@ impl MatchState<'_> {
                 1,
                 MIN_EXACT_FP_BYTES,
             ),
-            MatchReason::ExactUniqueStrings => self.pass_unique_strings(),
+            MatchReason::UniqueStrings => self.pass_unique_strings(),
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
             MatchReason::CallGraphWave | MatchReason::Unmatched | MatchReason::Ambiguous => {}
         }

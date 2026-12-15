@@ -142,7 +142,7 @@ pub struct LibraryMatchCounts {
     pub library_functions: usize,
     /// Of those, ones the matcher paired by an exact pass.
     pub matched_exact: usize,
-    /// Paired only by the call-graph wave: not named.
+    /// Paired only by the call-graph wave or by strings alone (not exact): not named.
     pub matched_wave_only: usize,
     /// Reference RVAs with two different names: not named.
     pub folded: usize,
@@ -176,10 +176,7 @@ pub struct LibraryMatchReport {
 const fn is_exact(reason: MatchReason) -> bool {
     matches!(
         reason,
-        MatchReason::ExactRttiSlot
-            | MatchReason::ExactRegistry
-            | MatchReason::ExactUniqueStrings
-            | MatchReason::ExactFingerprint
+        MatchReason::ExactRttiSlot | MatchReason::ExactRegistry | MatchReason::ExactFingerprint
     )
 }
 
@@ -360,7 +357,7 @@ mod tests {
         }
     }
 
-    use MatchReason::{CallGraphWave as Wave, ExactFingerprint as Fp, ExactUniqueStrings as Str};
+    use MatchReason::{CallGraphWave as Wave, ExactFingerprint as Fp, UniqueStrings as Str};
 
     #[test]
     fn names_the_block_and_drops_strays() {
@@ -378,13 +375,16 @@ mod tests {
             (0x40, Some(0x40_0000), Fp),
         ]);
         let out = subtract(&n, &r, opts(2)).unwrap();
-        assert_eq!(out.counts.named, 3);
+        // The string-only pair is not exact, so it names nothing.
+        assert_eq!(out.counts.named, 2);
+        assert_eq!(out.counts.matched_wave_only, 1);
         assert_eq!(out.counts.outside_block, 1);
         assert_eq!(out.block.unwrap().start, 0x9000);
         assert_eq!(out.names[0].name, "zlib::deflate");
+        assert!(out.names.iter().all(|m| m.name != "zlib::inflate"));
         let recs = records(&out);
         assert!(recs.iter().all(|r| r.evidence == Evidence::ArchiveMatched));
-        assert_eq!(recs[2].rva.0, 0x9300);
+        assert_eq!(recs[1].rva.0, 0x9300);
     }
 
     #[test]

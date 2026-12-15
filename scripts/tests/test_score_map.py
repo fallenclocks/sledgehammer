@@ -110,6 +110,12 @@ class Score(unittest.TestCase):
         self.assertEqual(score_map.failing(rows, None), 1)
         self.assertEqual(score_map.failing(rows, ["call_graph_wave"]), 1)
         self.assertEqual(score_map.failing(rows, ["exact_rtti_slot"]), 0)
+        # Since string-only pairs left the exact grades, the same wrong pair under its
+        # current name does not fail the run by default.
+        r = report({"old_rva": 0x1080, "new_rva": 0x1090, "reason": "unique_strings"})
+        rows = score_map.score(r, self.old, self.new)
+        self.assertEqual(rows["unique_strings"]["wrong"], 1)
+        self.assertEqual(score_map.failing(rows, None), 0)
 
     def test_a_grade_field_wins_over_the_reason(self):
         r = report({"old_rva": 0x1000, "new_rva": 0x1010, "reason": "x", "grade": "anchor"})

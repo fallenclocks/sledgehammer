@@ -175,7 +175,7 @@ const fn match_row(reason: MatchReason) -> Option<Evidence> {
     match reason {
         MatchReason::ExactRttiSlot => Some(Evidence::RttiSlot),
         MatchReason::ExactRegistry => Some(Evidence::EngineKey),
-        MatchReason::ExactUniqueStrings => Some(Evidence::Strings),
+        MatchReason::UniqueStrings => Some(Evidence::Strings),
         MatchReason::ExactFingerprint => Some(Evidence::CodeShape),
         MatchReason::CallGraphWave => Some(Evidence::CallGraph),
         MatchReason::Unmatched | MatchReason::Ambiguous => None,
