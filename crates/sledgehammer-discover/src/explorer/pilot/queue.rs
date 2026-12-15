@@ -92,6 +92,40 @@ fn transfers(
     json!({"caller_callee_source":edges,"truncated":truncated})
 }
 
+// Keep both halves of the frozen comparison with the authenticated investigation.
+// Cohort names, example timestamps and experiment text stay off this page.
+fn paired_counts(evaluation: &Value) -> Value {
+    let mut pair = json!({"candidate_rva":evaluation["candidate_rva"],"rival_rva":evaluation["rival_rva"],
+        "verdict":evaluation["verdict"],"plan_sha256":evaluation["plan_sha256"],
+        "manual":evaluation["label_sources"]["manual"],"independent_marker":evaluation["label_sources"]["independent_marker"]});
+    for split in ["train", "test"] {
+        let result = &evaluation[split];
+        pair[split] = json!({"margin":result["margin"],"margin_is_lower_bound":result["margin_is_lower_bound"]});
+        for name in ["candidate", "rival"] {
+            let row = &result[name];
+            if row.is_null() {
+                continue;
+            }
+            let mut counts = json!({"positive":row["positive"],"positive_trials":row["positive_trials"],"sessions":row["sessions"]});
+            for role in ["matched_negative", "confounder"] {
+                let mut hits = 0;
+                let mut trials = 0;
+                for (key, pair) in row["controls"].as_object().into_iter().flatten() {
+                    if key.split('/').next() == Some(role) {
+                        hits += pair[0].as_u64().unwrap_or_default();
+                        trials += pair[1].as_u64().unwrap_or_default();
+                    }
+                }
+                if trials > 0 {
+                    counts[role] = json!({"hits":hits,"trials":trials});
+                }
+            }
+            pair[split][name] = counts;
+        }
+    }
+    pair
+}
+
 pub(in crate::explorer) fn emit(
     sink: &mut Sink<'_>,
     out: &Path,
@@ -245,6 +279,11 @@ pub(in crate::explorer) fn emit(
             "Missing direct evidence"
         };
         let mut detail = json!(packet);
+        detail["sampling"] = json!({"leaf_hits":s.leaf,"windows":s.leaf_windows,
+            "stack_hits":s.stack,"sampled_sessions":s.sessions});
+        if let Some(v) = evaluation.as_ref().filter(|_| verdict.is_some()) {
+            detail["paired_comparison"] = paired_counts(v);
+        }
         detail["transfers"] = transfers(&index, r, &disk, &harvested);
         detail["next_check"] = json!(next);
         detail["comparison"] = json!(verdict);

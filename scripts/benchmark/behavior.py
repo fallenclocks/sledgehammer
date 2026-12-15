@@ -170,6 +170,7 @@ def prepare(root):
              for p in (root / "private").rglob("*") if p.is_file()}
     save(root / "private" / "oracle.json", dict(evidence_sha256=identity,
                                                 answers=answers, files=files))
+    save(root / "private" / "oracle.sha256.json", digest(root / "private" / "oracle.json"))
 
 
 def tally(answers, key):
@@ -182,7 +183,9 @@ def tally(answers, key):
                 accuracy=correct / total, precision=correct / attempted if attempted else None)
 
 
-def score(root, path):
+def verified_key(root):
+    if digest(root / "private" / "oracle.json") != load(root / "private" / "oracle.sha256.json"):
+        raise ValueError("changed answer key")
     key = load(root / "private" / "oracle.json")
     packet = (root / "blind" / "evidence.json").read_bytes()
     if hashlib.sha256(packet).hexdigest() != key["evidence_sha256"]:
@@ -190,7 +193,11 @@ def score(root, path):
     for name, sha in key["files"].items():
         if digest(root / name) != sha:
             raise ValueError(f"changed run input {name}")
-    options = parse(packet)["builds"]
+    return key, parse(packet)["builds"]
+
+
+def score(root, path):
+    key, options = verified_key(root)
     with path.open("rb") as stream:
         data = stream.read(16385)
     if len(data) > 16384:
@@ -216,9 +223,163 @@ def score(root, path):
                                             if q.startswith(v + ".")}) for v in BUILDS})
 
 
+def migrate(root, tool):
+    old, new = (root / "private" / v / EXE for v in BUILDS)
+    db, migrated, report = (root / name for name in ("old-db.json", "new-db.json", "matches.json"))
+    subprocess.check_output([tool, "address-db", "--exe", old, "--out", db])
+    original = digest(db)
+    subprocess.check_output([tool, "match-builds", "--old-exe", old, "--new-exe", new,
+                             "--old-db", db, "--out-db", migrated, "--out-report", report])
+    if digest(db) != original:
+        raise ValueError("migration changed old database")
+    return join_records(load(db), load(migrated), load(report), digest(old), digest(new))
+
+
+def index_unique(rows, field):
+    result = {}
+    for row in rows:
+        value = row[field]
+        if type(value) is not int or value <= 0 or value in result:
+            raise ValueError(f"duplicate or invalid {field}")
+        result[value] = row
+    return result
+
+
+def join_records(old, new, report, first, second):
+    if (first == second or old["build"] != first or new["build"] != second
+            or report["old_build"] != first or report["new_build"] != second):
+        raise ValueError("migration build mismatch")
+    prior = index_unique(old["functions"], "id")
+    current = index_unique(new["functions"], "id")
+    matches = index_unique(report["matches"], "old_id")
+    if not prior.keys() <= current.keys():
+        raise ValueError("migration lost old IDs")
+    original = index_unique(prior.values(), "rva")
+    active = index_unique([r for r in current.values() if r["quarantined"] is False], "rva")
+    for number, match in matches.items():
+        record = current[number]
+        held = match["reason"] in ("ambiguous", "unmatched")
+        if (match["old_rva"] != prior[number]["rva"] or prior[number]["quarantined"]
+                or record["quarantined"] is not held
+                or (held and (record["rva"] != 0 or match.get("new_rva") is not None))
+                or (not held and record["rva"] != match.get("new_rva"))):
+            raise ValueError("inconsistent migration or false release")
+    return original, active, matches
+
+
+def binding(record):
+    return dict(id=record["id"], rva=record["rva"])
+
+
+def review_queue(records, comparisons):
+    original, active, matches = records
+    rows = []
+    for action in sorted(DELTAS):
+        evidence = {v: comparisons[f"{v}.{action}"] for v in BUILDS}
+        old = binding(original[evidence["v1"]["candidate"]["rva"]])
+        proposed = binding(active[evidence["v2"]["candidate"]["rva"]])
+        match = matches[old["id"]]
+        migrated = binding(active[match["new_rva"]]) if match.get("new_rva") else None
+        supported = all(e["verdict"] == "supported" for e in evidence.values())
+        retain = supported and migrated == proposed
+        rows.append(dict(action=action, old=old, reason=match["reason"], migrated=migrated,
+                         proposed=proposed, evidence=evidence,
+                         disposition="retained" if retain else "held",
+                         needed_review=None if retain else (
+                             "Review identity and contract before rebinding" if supported else
+                             "Collect discriminating trials and compare again")))
+    for field in ("old", "proposed"):
+        index_unique([row[field] for row in rows], "id")
+    first = rows[0]["evidence"]
+    for row in rows:
+        if any(row["evidence"][v]["build"] != first[v]["build"] for v in BUILDS):
+            raise ValueError("mixed comparison builds")
+    return dict(schema="sledgehammer.behavior-review/1", old_build=first["v1"]["build"],
+                new_build=first["v2"]["build"], rows=rows)
+
+
+def comparison_evidence(comparison, experiment, test_id):
+    prediction = experiment["frozen"]["prediction"]
+    test = comparison["test"]
+    if (comparison["experiment"]["commitment"] != experiment["commitment"]
+            or comparison["exe_sha256"] != prediction["training"]["exe_sha256"]
+            or test["trace_sha256s"] != [test_id]):
+        raise ValueError("comparison does not match frozen experiment")
+    evidence = dict(build=comparison["exe_sha256"], commitment=experiment["commitment"],
+                    test_sha256=test_id, verdict=comparison["verdict"],
+                    margin=test["margin"], reasons=comparison["reasons"])
+    for role in ("candidate", "rival"):
+        stats = test[role]
+        if not stats["rva"] == prediction[role + "_rva"] == comparison[role + "_rva"]:
+            raise ValueError("changed comparison pair")
+        evidence[role] = {k: stats[k] for k in ("rva", "positive", "positive_trials",
+                                                 "controls", "score")}
+    return evidence
+
+
+def measure(queue, truth):
+    counts = {stage: dict(correct=0, wrong=0, held=0, unscored=0)
+              for stage in ("before", "after", "bindings")}
+    if sorted(row["action"] for row in queue["rows"]) != sorted(DELTAS):
+        raise ValueError("missing or duplicate action")
+    for row in queue["rows"]:
+        action = row["action"]
+        supported = all(row["evidence"][v]["verdict"] == "supported" for v in BUILDS)
+        retained = row["disposition"] == "retained"
+        if (row["disposition"] not in ("held", "retained")
+                or (retained and (not supported or row["reason"] in ("ambiguous", "unmatched")
+                                  or row["migrated"] != row["proposed"]
+                                  or row["old"]["id"] != row["proposed"]["id"]))):
+            raise ValueError("false release")
+        for stage, choice in (("before", row["migrated"]),
+                              ("after", row["proposed"] if supported else None),
+                              ("bindings", row["migrated"] if retained else None)):
+            first, second = truth.get(f"v1.{action}"), truth.get(f"v2.{action}")
+            if first is None or second is None:
+                result = "unscored"
+            elif choice is None:
+                result = "held"
+            else:
+                result = "correct" if (row["old"]["rva"], choice["rva"]) == (first, second) else "wrong"
+            counts[stage][result] += 1
+    if counts["bindings"]["wrong"]:
+        raise ValueError("wrong or unverifiable binding")
+    return counts
+
+
+def score_queue(root, queue_hash):
+    path = root / "review-queue.json"
+    if digest(path) != queue_hash:
+        raise ValueError("changed review queue")
+    key, builds = verified_key(root)
+    queue = load(path)
+    if (queue["old_build"] != builds["v1"]["exe_sha256"]
+            or queue["new_build"] != builds["v2"]["exe_sha256"]):
+        raise ValueError("wrong review builds")
+    truth = {}
+    for version in BUILDS:
+        tokens = load(root / "private" / version / "tokens.json")
+        reverse = {token: int(rva) for rva, token in tokens.items()}
+        if len(reverse) != len(tokens):
+            raise ValueError("duplicate token")
+        for action in DELTAS:
+            q = f"{version}.{action}"
+            truth[q] = reverse[key["answers"][q]]
+    metrics = measure(queue, truth)
+    if metrics["bindings"]["unscored"]:
+        raise ValueError("unverifiable binding")
+    return dict(metrics, queue_sha256=queue_hash)
+
+
 def pipeline(root, tool):
     """Select on the training directory only. Freeze choices before testing."""
-    predictions = load(root / "blind" / "predictions.json")
+    outputs = ["pipeline.json", "review-queue.json", "old-db.json", "new-db.json", "matches.json"]
+    outputs += [f"{v}.{a}.{kind}.json" for v in BUILDS for a in DELTAS
+                for kind in ("predict", "compare")]
+    if any((root / name).exists() for name in outputs):
+        raise FileExistsError("use a fresh prepared run")
+    records = migrate(root, tool) if os.name == "nt" else None
+    predictions = dict(evidence_sha256=digest(root / "blind" / "evidence.json"), answers={})
     frozen = {}
     for version in BUILDS:
         folder = root / "private" / version
@@ -226,7 +387,7 @@ def pipeline(root, tool):
         for action in DELTAS:
             q = f"{version}.{action}"
             plan = folder / f"{action}.json"
-            ranked = json.loads(subprocess.check_output(
+            ranked = parse(subprocess.check_output(
                 [tool, "differential", "--recordings", folder / "train", "--plan", plan]))
             if ranked["verdict"] != "ranked":
                 raise ValueError(f"no ranked candidates for {q}")
@@ -242,10 +403,11 @@ def pipeline(root, tool):
                 hypothesis=f"The candidate is specific to {action}.",
                 alternative="Both functions participate in every refresh.",
                 falsifier="Reject if specificity falls below 0.5 or margin below 0.2."))
-            frozen[q] = json.loads(subprocess.check_output(
+            frozen[q] = parse(subprocess.check_output(
                 [tool, "freeze", "--recordings", folder / "train", "--plan", prediction]))
     path = root / "pipeline.json"
     save(path, predictions)
+    prediction_hash = digest(path)
     results = {}
     for q, experiment in frozen.items():
         version, action = q.split(".")
@@ -255,10 +417,20 @@ def pipeline(root, tool):
         experiment["labels"] = labels_for(test_id, load(folder / "test.json"), action)
         plan = root / f"{q}.compare.json"
         save(plan, experiment)
-        comparison = json.loads(subprocess.check_output(
+        comparison = parse(subprocess.check_output(
             [tool, "compare", "--recordings", folder, "--plan", plan]))
-        results[q] = comparison["verdict"]
-    return dict(score(root, path), comparisons=results)
+        results[q] = comparison_evidence(comparison, experiment, test_id)
+    if records:
+        queue = root / "review-queue.json"
+        save(queue, review_queue(records, results))
+        queue_hash = digest(queue)
+    summary = score(root, path)
+    if summary["predictions_sha256"] != prediction_hash:
+        raise ValueError("changed predictions")
+    summary["comparisons"] = {q: e["verdict"] for q, e in results.items()}
+    if records:
+        summary["cross_build"] = score_queue(root, queue_hash)
+    return summary
 
 
 def main():
@@ -283,7 +455,7 @@ def main():
         else:
             result = pipeline(root, args.tool.resolve())
         print(json.dumps(result, indent=2))
-    except (ValueError, OSError, RecursionError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
 
 

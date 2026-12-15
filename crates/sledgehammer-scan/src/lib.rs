@@ -39,6 +39,8 @@
 pub mod anchor;
 pub mod detour;
 pub mod error;
+#[cfg(feature = "address-package")]
+pub mod package;
 pub mod pattern;
 pub mod pe;
 pub mod resolver;

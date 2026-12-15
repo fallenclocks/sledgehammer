@@ -68,6 +68,28 @@ pub fn run_until(
     model_requested: bool,
     cancelled: impl FnMut() -> bool,
 ) -> Result<RunSummary, String> {
+    run_locked(
+        root,
+        out,
+        options,
+        resume,
+        recordings_requested,
+        model_requested,
+        cancelled,
+    )
+    .map(|(result, _)| result)
+}
+
+// Keep the same writer through import, review and atomic report publication.
+pub(crate) fn run_locked(
+    root: &Path,
+    out: &Path,
+    options: &IndexOptions,
+    resume: bool,
+    recordings_requested: bool,
+    model_requested: bool,
+    cancelled: impl FnMut() -> bool,
+) -> Result<(RunSummary, Writer), String> {
     let start = Instant::now();
     let mut deferred = Vec::new();
     if recordings_requested {
@@ -76,17 +98,20 @@ pub fn run_until(
     if model_requested {
         deferred.push("local-model".into())
     }
-    let (index, resumed, revision) =
+    let (index, resumed, revision, writer) =
         execute(root, out, options, Some(resume), &deferred, cancelled)?;
-    Ok(RunSummary {
-        revision,
-        partial: index.failed > 0 || !deferred.is_empty() || index.trace_skipped.is_some(),
-        trace_skipped: index.trace_skipped.clone(),
-        index,
-        resumed,
-        deferred,
-        elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    Ok((
+        RunSummary {
+            revision,
+            partial: index.failed > 0 || !deferred.is_empty() || index.trace_skipped.is_some(),
+            trace_skipped: index.trace_skipped.clone(),
+            index,
+            resumed,
+            deferred,
+            elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+        writer,
+    ))
 }
 
 pub(crate) struct Writer(PathBuf);
@@ -132,11 +157,12 @@ pub(super) fn existing(out: &Path) -> Result<bool, String> {
 pub(super) fn verify(
     root: &Path,
     out: &Path,
+    options: &IndexOptions,
     entries: &[Entry],
     sources: &[Source],
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(), String> {
-    if inventory::scan(root, out)? != entries {
+    if super::inventory_for(root, out, options)? != entries {
         return Err("installation inventory changed during run".into());
     }
     for (entry, source) in entries.iter().zip(sources) {

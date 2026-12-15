@@ -955,6 +955,8 @@ fn address_db_and_match_builds_cli_round_trip() {
         report_path.to_str().unwrap(),
         "--runtime-out",
         new_rt_path.to_str().unwrap(),
+        "--domain",
+        "gameplay",
         "--json",
     ]);
     assert!(mig_out.status.success(), "{mig_msg}");
@@ -971,6 +973,9 @@ fn address_db_and_match_builds_cli_round_trip() {
     let new_rt: RuntimeTable =
         serde_json::from_slice(&std::fs::read(&new_rt_path).unwrap()).unwrap();
     let new_img = PeImage::from_file_bytes(&new_bytes).unwrap();
+    for entry in new_rt.entries.values() {
+        assert_eq!(entry.domain.as_deref(), Some("gameplay"));
+    }
     let new_res = new_rt.resolve(&new_sha, &new_img);
     assert!(new_res.failed.is_empty(), "{:?}", new_res.failed);
     assert_eq!(
