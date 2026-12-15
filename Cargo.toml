@@ -41,7 +41,9 @@ publish = false
 # prefix. A player release build must not enable any of them.
 developer-feature-prefix = "dev-"
 # Strings that must not appear in a release .dll or .exe, as ASCII or UTF-16LE.
-# Probe pipes are named \\.\pipe\sledgehammer-<name>.
+# Probe pipes are named \\.\pipe\sledgehammer-<name>. SendInput is how a play script
+# or an AI session presses keys, and BitBlt how a session takes its pictures: both are
+# developer tools (sledgehammer-recorder).
 forbidden-binary-strings = [
   "invoke_sandbox",
   "inspect_object",
@@ -49,6 +51,8 @@ forbidden-binary-strings = [
   "ConnectNamedPipe",
   "\\\\.\\pipe\\sledgehammer",
   "waveInOpen",
+  "SendInput",
+  "BitBlt",
 ]
 
 [workspace.dependencies]

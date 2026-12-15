@@ -1133,11 +1133,27 @@ fn run_passes<'a>(
     old_cg: Option<&CallGraph>,
     new_cg: &CallGraph,
 ) -> MatchState<'a> {
-    let conflicts = ExactConflicts::find(&old_fns, &new_fns);
+    run_passes_without(old_fns, new_fns, old_cg, new_cg, &[])
+}
+
+/// [`run_passes`] with the exact passes in `held_out` left out entirely: they neither
+/// pair functions nor take part in the contradiction check.
+fn run_passes_without<'a>(
+    old_fns: Vec<&'a FunctionRecord>,
+    new_fns: Vec<&'a FunctionRecord>,
+    old_cg: Option<&CallGraph>,
+    new_cg: &CallGraph,
+    held_out: &[MatchReason],
+) -> MatchState<'a> {
+    let passes: Vec<MatchReason> = EXACT_PASSES
+        .into_iter()
+        .filter(|r| !held_out.contains(r))
+        .collect();
+    let conflicts = ExactConflicts::find_among(&old_fns, &new_fns, &passes);
     let mut state = MatchState::new(old_fns, new_fns);
     state.contested_old = conflicts.contested_old;
     state.contested_new = conflicts.contested_new;
-    for reason in EXACT_PASSES {
+    for reason in passes {
         state.run_exact_pass(reason);
     }
     if let Some(old_cg) = old_cg {
@@ -1206,6 +1222,24 @@ pub(crate) fn full_run(
     run_passes(old_fns.to_vec(), new_fns.to_vec(), Some(old_cg), new_cg).hits()
 }
 
+/// [`full_run`] without the exact passes in `held_out` (N8 stage D).
+pub(crate) fn full_run_without(
+    old_fns: &[&FunctionRecord],
+    new_fns: &[&FunctionRecord],
+    old_cg: &CallGraph,
+    new_cg: &CallGraph,
+    held_out: &[MatchReason],
+) -> Vec<Option<(usize, MatchReason)>> {
+    run_passes_without(
+        old_fns.to_vec(),
+        new_fns.to_vec(),
+        Some(old_cg),
+        new_cg,
+        held_out,
+    )
+    .hits()
+}
+
 /// What one exact pass says when it runs alone over every function.
 pub(crate) fn exact_pass_alone(
     reason: MatchReason,
@@ -1237,7 +1271,16 @@ pub(crate) struct ExactConflicts {
 
 impl ExactConflicts {
     pub(crate) fn find(old_fns: &[&FunctionRecord], new_fns: &[&FunctionRecord]) -> Self {
-        let alone: Vec<(MatchReason, Vec<Option<usize>>)> = EXACT_PASSES
+        Self::find_among(old_fns, new_fns, &EXACT_PASSES)
+    }
+
+    /// [`ExactConflicts::find`] over the exact passes in `passes` only.
+    pub(crate) fn find_among(
+        old_fns: &[&FunctionRecord],
+        new_fns: &[&FunctionRecord],
+        passes: &[MatchReason],
+    ) -> Self {
+        let alone: Vec<(MatchReason, Vec<Option<usize>>)> = passes
             .iter()
             .map(|&r| (r, exact_pass_alone(r, old_fns, new_fns)))
             .collect();

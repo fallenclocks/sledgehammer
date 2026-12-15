@@ -49,7 +49,7 @@ fn ai_names_a_function_through_the_tools() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc("tools/list", json!({}));
     let available = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(available.len(), 15);
+    assert_eq!(available.len(), 18);
     assert!(!available.iter().any(|t| t["name"] == "set_signature"));
     let ok = call(
         &mut rpc,
@@ -197,4 +197,58 @@ fn name_books_cannot_be_reused_or_overwritten_by_another_build() {
     assert!(open(&fx.file).is_err());
     assert_eq!(propose(&mut session)["isError"], true);
     assert_eq!(std::fs::read(&path).unwrap(), legacy);
+}
+
+#[test]
+fn free_play_is_a_flag_the_developer_passes() {
+    let fx = call_graph_game();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("game.exe");
+    std::fs::write(&exe, &fx.file).unwrap();
+    let tools_with = |flags: &[&str]| -> Vec<String> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+            .arg(&exe)
+            .args(flags)
+            // No game runs under this name, so nothing here can reach one.
+            .args(["--live-pipe", "sledgehammer-test-no-such-game"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut rpc = |id: u32, method: &str, params: Value| -> Value {
+            let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writeln!(stdin, "{msg}").unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id, "{reply}");
+            reply
+        };
+        let list = rpc(1, "tools/list", json!({}));
+        // With no game there is no session to play in, look at or end; a failed call
+        // answers once and sends nothing else.
+        for (id, tool) in [(2, "live_trace"), (3, "live_screenshot"), (4, "live_end")] {
+            let r = rpc(id, "tools/call", json!({ "name": tool, "arguments": {} }));
+            assert_eq!(r["result"]["isError"], true, "{r}");
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let plain = tools_with(&[]);
+    assert!(plain.iter().any(|n| n == "live_screenshot"), "{plain:?}");
+    assert!(!plain.iter().any(|n| n == "live_play"), "{plain:?}");
+    let free = tools_with(&["--free-play"]);
+    for tool in ["live_play", "live_play_status", "trace_around"] {
+        assert!(free.iter().any(|n| n == tool), "{tool}: {free:?}");
+    }
+    assert_eq!(free.len(), plain.len() + 2 + 7, "{free:?}");
 }

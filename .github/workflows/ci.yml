@@ -362,10 +362,11 @@ jobs:
           $game = Join-Path $env:RUNNER_TEMP "dummy-game"
           $out = Join-Path $env:RUNNER_TEMP "selftest-record"
           # Markers and waits only: a hosted runner's window may not have focus, and
-          # input steps wait for it.
+          # input steps wait for it. The wait at the end is part of the script (the
+          # recording goes on through it) and ends about 3 s before the host does.
           $play = Join-Path $env:RUNNER_TEMP "play.json"
-          '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":8000}]}' | Set-Content $play
-          # Harvest 1 s after the first frame; the script's last wait leaves time for it.
+          '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":2000}]}' | Set-Content $play
+          # Harvest 1 s after the first frame; the script starts 3 s after it.
           # The host saves, loads and writes a decoy log (tests/dummy-saves.psd1, passed by
           # path): the operating-system labels must find its save and load functions.
           ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-saves.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -NoOpen
@@ -392,6 +393,124 @@ jobs:
           if ($h.format -ne 1 -or $h.graph.calls.Count -lt 1) { throw "the harvest file has no call edges" }
           Write-Host "harvest: $($harvest.Name), $($harvest.Length) bytes, $($h.graph.calls.Count) call edges"
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
+      - name: AI session in the dummy host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $game = Join-Path $env:RUNNER_TEMP "dummy-game"
+          $out = Join-Path $env:RUNNER_TEMP "selftest-ai-session"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          # The AI's side, in the background: an MCP client that waits for the session,
+          # looks, plays, reads the growing trace and ends the session, and checks every
+          # answer (scripts/selftest/tests/ai_session_smoke.py).
+          $report = Join-Path $out "smoke.json"
+          $driver = Start-Process python -NoNewWindow -PassThru `
+            -RedirectStandardOutput (Join-Path $out "smoke.log") -RedirectStandardError (Join-Path $out "smoke.err.log") `
+            -ArgumentList @("-u", "scripts/selftest/tests/ai_session_smoke.py", "target/release/sledgehammer-mcp.exe", (Join-Path $game "dummy-dx12-host.exe"), "--wait-s", "120", "--report", $report)
+          $null = $driver.Handle
+          # The developer's side: a recording started as an AI session. It lasts until the
+          # AI ends the session, or 2 minutes; then the harness closes the game. The host
+          # shows its window like a game (tests/dummy-ai-session.psd1, passed by path).
+          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-ai-session.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -AiSession -RecordMinutes 2 -HarvestSeconds 0 -NoOpen
+          $code = $LASTEXITCODE
+          $driverDone = $driver.WaitForExit(120000)
+          if (-not $driverDone) { $driver.Kill() }
+          $run = Get-ChildItem $out -Directory | Select-Object -Last 1
+          $files = @(Get-ChildItem $out -File -Filter "smoke*.log")
+          if ($run) { $files += @(Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl, stdout.txt, stderr.txt, visual.jsonl) }
+          foreach ($f in $files) {
+            Write-Host "::group::$($f.Directory.Name)/$($f.Name)"
+            Get-Content $f.FullName | Write-Host
+            Write-Host "::endgroup::"
+          }
+          if (-not $run) { throw "the harness wrote no run folder (exit code $code)" }
+          if (-not $driverDone) { throw "the session driver was still running 2 minutes after the harness ended" }
+          if ($driver.ExitCode -ne 0) { throw "the session driver failed (exit code $($driver.ExitCode)): see smoke.err.log above" }
+          if ($code -ne 0) { throw "the AI session failed in the dummy host (exit code $code)" }
+          $seen = Get-Content $report -Raw | ConvertFrom-Json
+          $rows = @(Get-Content (Join-Path $run.FullName "results.jsonl") | ConvertFrom-Json)
+          $session = @($rows | Where-Object { $_.id -eq "record.session" })
+          if (-not ($session | Where-Object { $_.status -eq "PASS" -and $_.detail -like "the AI ended it after $($seen.plays) plays and *" })) { throw "record.session is not a PASS that the AI ended after $($seen.plays) plays: $($session | ConvertTo-Json -Compress)" }
+          # Every picture the AI was given is in the run folder, and nowhere else.
+          $pictures = @(Get-ChildItem (Join-Path $run.FullName "record/frames") -Filter *.jpg -ErrorAction SilentlyContinue)
+          if ($pictures.Count -lt $seen.pictures) { throw "the AI took $($seen.pictures) pictures, the run folder has $($pictures.Count)" }
+          if ($pictures.Count -gt 0 -and -not ($rows | Where-Object { $_.id -eq "record.pictures" -and $_.status -eq "PASS" })) { throw "the run has pictures but no record.pictures row" }
+          # The key the AI pressed reached the game's window (the host prints its keys).
+          $hostOut = Get-Content (Join-Path $run.FullName "record/stdout.txt") -Raw
+          if ($seen.input_sent -and $hostOut -notmatch "key down 0x20") { throw "the AI's key press went out but the host did not see it" }
+          if ($hostOut -notmatch "asked to close") { Write-Host "::warning::the host was not closed through its window" }
+          $trace = Get-ChildItem $run.FullName -Recurse -Filter *.shtrace | Select-Object -First 1
+          if (-not $trace -or $trace.Length -lt 64) { throw "no trace was written" }
+          # A hosted runner may or may not put the host's window in front; say which half ran.
+          Write-Host "AI session: window in front: $($seen.in_front); key press sent: $($seen.input_sent); pictures: $($seen.pictures); plays: $($seen.plays)"
+          if (-not $seen.in_front) { Write-Host "::notice::the dummy host's window was not in front on this runner: pictures and key presses were checked only as refused and waiting" }
+          if (Test-Path (Join-Path $game "version.dll")) { throw "the harness left version.dll in the game folder" }
+          if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
+      - name: Directed AI session in the dummy host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $game = Join-Path $env:RUNNER_TEMP "dummy-game"
+          $exe = Join-Path $game "dummy-dx12-host.exe"
+          $out = Join-Path $env:RUNNER_TEMP "selftest-directed-session"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          # The host's run directions, checked the way a framework's CI checks its own.
+          $directions = "scripts/selftest/tests/dummy-directions.json"
+          & target/release/sledgehammer-discover.exe directions check $directions
+          if ($LASTEXITCODE -ne 0) { throw "the dummy host's run directions do not pass the check" }
+          # The AI's side, in the background: an MCP client of a server started with the
+          # directions. It reads the brief, looks, and does what the session tools say
+          # comes next, one listed action at a time with its picture and its verdict;
+          # then it reads the score, ends the session and checks the journal
+          # (scripts/selftest/tests/ai_session_smoke.py --directions).
+          $report = Join-Path $out "smoke.json"
+          $driver = Start-Process python -NoNewWindow -PassThru `
+            -RedirectStandardOutput (Join-Path $out "smoke.log") -RedirectStandardError (Join-Path $out "smoke.err.log") `
+            -ArgumentList @("-u", "scripts/selftest/tests/ai_session_smoke.py", "target/release/sledgehammer-mcp.exe", $exe, "--directions", $directions, "--wait-s", "120", "--report", $report)
+          $null = $driver.Handle
+          # The developer's side: a second recording started as an AI session.
+          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-ai-session.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -AiSession -RecordMinutes 2 -HarvestSeconds 0 -NoOpen
+          $code = $LASTEXITCODE
+          $driverDone = $driver.WaitForExit(120000)
+          if (-not $driverDone) { $driver.Kill() }
+          $run = Get-ChildItem $out -Directory | Select-Object -Last 1
+          $files = @(Get-ChildItem $out -File -Filter "smoke*.log")
+          if ($run) { $files += @(Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl, stdout.txt, stderr.txt, visual.jsonl) }
+          # The journal names actions, times and picture files of the dummy host: no game.
+          $files += @(Get-ChildItem ".sledgehammer-local" -File -Filter "ai-session-dummy-host-*.json" -ErrorAction SilentlyContinue)
+          foreach ($f in $files) {
+            Write-Host "::group::$($f.Directory.Name)/$($f.Name)"
+            Get-Content $f.FullName | Write-Host
+            Write-Host "::endgroup::"
+          }
+          if (-not $run) { throw "the harness wrote no run folder (exit code $code)" }
+          if (-not $driverDone) { throw "the session driver was still running 2 minutes after the harness ended" }
+          if ($driver.ExitCode -ne 0) { throw "the session driver failed (exit code $($driver.ExitCode)): see smoke.err.log above" }
+          if ($code -ne 0) { throw "the directed session failed in the dummy host (exit code $code)" }
+          $seen = Get-Content $report -Raw | ConvertFrom-Json
+          $rows = @(Get-Content (Join-Path $run.FullName "results.jsonl") | ConvertFrom-Json)
+          # Every listed action was one play, and the game counted the same number.
+          $session = @($rows | Where-Object { $_.id -eq "record.session" })
+          if (-not ($session | Where-Object { $_.status -eq "PASS" -and $_.detail -like "the AI ended it after $($seen.plays) plays and *" })) { throw "record.session is not a PASS that the AI ended after $($seen.plays) plays: $($session | ConvertTo-Json -Compress)" }
+          $pictures = @(Get-ChildItem (Join-Path $run.FullName "record/frames") -Filter *.jpg -ErrorAction SilentlyContinue)
+          if ($pictures.Count -lt $seen.pictures) { throw "the AI was given $($seen.pictures) pictures, the run folder has $($pictures.Count)" }
+          # Each action that presses a key pressed it once in the game, and nothing else
+          # did (the host prints its keys).
+          $hostOut = "$(Get-Content (Join-Path $run.FullName "record/stdout.txt") -Raw)"
+          $keys = [regex]::Matches($hostOut, "key down 0x20").Count
+          $otherKeys = [regex]::Matches($hostOut, "key down 0x(?!20)").Count
+          if (-not $seen.lost_front -and $keys -ne $seen.keys) { throw "the session's actions pressed SPACE $($seen.keys) times, the host saw $keys" }
+          if ($otherKeys -ne 0) { throw "the host saw $otherKeys key presses that no action of the directions sends" }
+          # The same session read back from its journal and the finished trace, with no game.
+          python -u scripts/selftest/tests/ai_session_smoke.py target/release/sledgehammer-mcp.exe $exe --directions $directions --review $report --recordings $run.FullName
+          if ($LASTEXITCODE -ne 0) { throw "the directed session could not be read back from its journal" }
+          # A hosted runner may or may not put the host's window in front; say which half ran.
+          Write-Host "directed session: window in front: $($seen.in_front); actions: $($seen.plays); counted: $($seen.counted); key presses seen by the host: $keys; score: $($seen.score | ConvertTo-Json -Compress)"
+          if (-not $seen.in_front) { Write-Host "::notice::the dummy host's window was not in front on this runner: the directed session was checked only as sending nothing" }
+          elseif ($seen.lost_front) { Write-Host "::notice::the dummy host's window went behind another during the directed session: it was stopped without a score" }
+          elseif ($seen.counted -ne $seen.plays -or $seen.score.dropped -ne 0) { Write-Host "::notice::not every action of the directed session became a scored trial: $($seen.counted) of $($seen.plays) counted, $($seen.score.dropped) left out by the scorer" }
+          if (Test-Path (Join-Path $game "version.dll")) { throw "the harness left version.dll in the game folder" }
+          if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
       - name: Assemble the self-test bundle
         shell: pwsh
         run: |
@@ -401,6 +520,9 @@ jobs:
           # Engine packs the game profiles name (EnginePack); their hazards bind before a run.
           New-Item -ItemType Directory -Force -Path "$b/packs" | Out-Null
           Copy-Item packs/*.json "$b/packs"
+          # Run directions of the rehearsal game, for sledgehammer-mcp --directions.
+          New-Item -ItemType Directory -Force -Path "$b/run-directions" | Out-Null
+          Copy-Item run-directions/*.json "$b/run-directions"
           Copy-Item target/release/sledgehammer_proxy_dll.dll "$b/bin/version.dll"
           Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
           # The discovery pipeline's developer tools, so a run needs no Rust toolchain.

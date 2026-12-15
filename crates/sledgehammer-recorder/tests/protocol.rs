@@ -1,7 +1,7 @@
 //! Live-link messages and the debug-register encoding.
 
 use sledgehammer_recorder::memscan::{Filter, ValueType};
-use sledgehammer_recorder::protocol::{dr7, Request, WatchKind, WatchSpec};
+use sledgehammer_recorder::protocol::{dr7, Request, WatchKind, WatchSpec, MAX_LIVE_PLAY_MS};
 
 #[test]
 fn dr7_encodes_enable_kind_and_length() {
@@ -94,4 +94,57 @@ fn a_walk_request_carries_the_recipe_steps_and_invariants() {
         "invariants": []
     }))
     .is_err());
+}
+
+#[test]
+fn the_requests_of_an_ai_session_read_as_json_lines() {
+    let r: Request = serde_json::from_str(
+        r#"{"cmd":"play","script":{"name":"open the map","steps":[{"marker":"open_map"},{"press":"M"},{"wait_ms":1500},{"screenshot":"map"}]}}"#,
+    )
+    .unwrap();
+    let Request::Play { script } = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(script.steps.len(), 4);
+    let t = sledgehammer_recorder::script::expand(script).unwrap();
+    assert_eq!((t.markers, t.screenshots), (1, 1));
+    assert!(t.duration_ms < MAX_LIVE_PLAY_MS);
+
+    for (line, want) in [
+        (r#"{"cmd":"play_status"}"#, Request::PlayStatus),
+        (r#"{"cmd":"play_stop"}"#, Request::PlayStop),
+        (r#"{"cmd":"end"}"#, Request::End),
+        (
+            r#"{"cmd":"screenshot"}"#,
+            Request::Screenshot {
+                label: None,
+                max_side: None,
+                quality: None,
+                inline: false,
+            },
+        ),
+        (
+            r#"{"cmd":"screenshot","label":"after-jump","max_side":960,"quality":70,"inline":true}"#,
+            Request::Screenshot {
+                label: Some("after-jump".into()),
+                max_side: Some(960),
+                quality: Some(70),
+                inline: true,
+            },
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Request>(line).unwrap(),
+            want,
+            "{line}"
+        );
+    }
+    // A play carries a script, and a script's steps are checked like a file's.
+    for bad in [
+        r#"{"cmd":"play"}"#,
+        r#"{"cmd":"play","script":{"steps":[{"press":"M","typo":1}]}}"#,
+        r#"{"cmd":"screenshot","max_side":"big"}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+    }
 }

@@ -86,14 +86,34 @@
 .PARAMETER PlayStartNow
   Start the play script as soon as the game is up instead of waiting for Pause.
 
+.PARAMETER AiSession
+  Record scenario: let an AI run the session. While the recording runs, an AI on this
+  PC (through sledgehammer-mcp and the live link) may replay short play scripts into
+  the game and take pictures of the game window. Input reaches the game only while its
+  window is in front and a click only while the pointer is over it; Pause in the game
+  holds the AI's input, and Pause again releases it. The game closes when the AI ends
+  the session or after -RecordMinutes. Pictures go to the frames folder of the run
+  folder and, like crash reports, stay on this PC. Not with -PlayScript.
+
 .PARAMETER RecordAudio
   Record scenario: capture synchronized 16 kHz mono PCM16 microphone narration beside
   the trace (<nonce>.wav and <nonce>.audio.json). Skips cleanly when no input device
   is available.
 
+.PARAMETER NoTranscribe
+  Keep recorded audio without transcribing or aligning it.
+
+.PARAMETER WhisperModel
+  Local faster-whisper model name (default small.en).
+
 .PARAMETER RecordStructure
   Record scenario: also emit a metadata-only sledgehammer.structure/2 batch during
   in-process harvest passes (<nonce>.structure.json).
+
+.PARAMETER RecordAddressDb
+  Record scenario: also build the address database from memory during in-process
+  harvest passes (<nonce>.address-db.json, no code bytes, and its report
+  <nonce>.address-db.report.json), for games whose code is scrambled on disk.
 
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
@@ -119,15 +139,19 @@ param(
     [int]$RecordMinutes = 20,
     [string]$PlayScript = '',
     [switch]$PlayStartNow,
+    [switch]$AiSession,
     [ValidateRange(0, 3600)]
     [int]$HarvestSeconds = 120,
     [ValidateRange(0, 240)]
     [int]$HarvestEvery = 0,
     [switch]$RecordAudio,
     [switch]$RecordStructure,
+    [switch]$RecordAddressDb,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$NoTranscribe,
+    [string]$WhisperModel = 'small.en'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -137,12 +161,13 @@ $script:OrigNewPlan = (Get-Command -Name 'New-Plan' -CommandType Function).Scrip
 $script:OrigUninstallScratch = (Get-Command -Name 'Uninstall-Scratch' -CommandType Function).ScriptBlock
 $script:RecordAudioEnabled = [bool]$RecordAudio
 $script:RecordStructureEnabled = [bool]$RecordStructure
+$script:RecordAddressDbEnabled = [bool]$RecordAddressDb
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
-    $plan = & $script:OrigNewPlan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0, [bool]$aiSession = $false) {
+    $plan = & $script:OrigNewPlan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds $aiSession
     if ($scenario -eq 'record') {
         if ($script:RecordStructureEnabled) {
             $plan.record_structure = $true
@@ -150,6 +175,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         }
         if ($script:RecordAudioEnabled) {
             $plan.record_audio = $true
+        }
+        if ($script:RecordAddressDbEnabled) {
+            $plan.record_address_db = $true
         }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')
@@ -161,8 +189,10 @@ function Uninstall-Scratch($paths) {
         New-Item -ItemType Directory -Force -Path $script:ActiveRecordLaunchDir | Out-Null
         $harvestDir = Join-Path $paths.Root '_runtime\harvest'
         if (Test-Path -LiteralPath $harvestDir) {
-            foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue)) {
-                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json')) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
+                }
             }
         }
         $traceDir = Join-Path $paths.Root '_runtime\traces'
@@ -201,11 +231,21 @@ if ($PlayScript) {
     if (-not (Test-Path -LiteralPath $PlayScript)) { Stop-WithMessage "Play script not found: $PlayScript" }
     $PlayScript = (Resolve-Path -LiteralPath $PlayScript).Path
 }
+if ($AiSession) {
+    if (-not ($Scenario -contains 'record')) { Stop-WithMessage '-AiSession goes with -Scenario record.' }
+    if ($PlayScript) { Stop-WithMessage '-AiSession and -PlayScript do not go together: in an AI session the AI sends its own input.' }
+}
 if ($RecordAudio -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-RecordAudio goes with -Scenario record.'
 }
 if ($RecordStructure -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-RecordStructure goes with -Scenario record.'
+}
+if ($RecordAddressDb -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordAddressDb goes with -Scenario record.'
+}
+if ($RecordAddressDb -and $HarvestSeconds -eq 0) {
+    Write-Warn2 '-RecordAddressDb has no effect when -HarvestSeconds is 0.'
 }
 if ($RecordStructure -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordStructure has no effect when -HarvestSeconds is 0.'
@@ -270,7 +310,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery; AiSession = [bool]$AiSession }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {
@@ -302,6 +342,13 @@ try {
             }
         }
         $rows += $launchRows
+        if ($sc -eq 'record' -and $RecordAudio) {
+            $detail = if ($audioCase) { $audioCase.detail } else { '' }
+            $result = Invoke-RecordTranscription $launch.Dir $launch.Nonce $BinDir $detail $WhisperModel -NoTranscribe:$NoTranscribe
+            $rows += $result
+            if ($result.status -eq 'PASS') { Write-Ok "record.transcribe: $($result.detail)" }
+            else { Write-Warn2 "record.transcribe [$($result.status)]: $($result.detail)" }
+        }
     }
 } finally {
     Uninstall-Scratch $paths

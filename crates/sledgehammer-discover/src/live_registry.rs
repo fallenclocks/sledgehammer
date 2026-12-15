@@ -359,7 +359,20 @@ fn read_group(
     addresses: &[u64],
     options: &RegistryOptions,
 ) -> Result<GroupReading, &'static str> {
-    let words = options.words.max(2);
+    // Objects of one class never overlap, so none is longer than the smallest gap
+    // between two of them. Words past that belong to the heap or a neighbour (often
+    // another object of the group, whose varied fields would leave a second reading).
+    let mut sorted = addresses.to_vec();
+    sorted.sort_unstable();
+    let shortest_gap = sorted
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|gap| *gap > 0)
+        .min()
+        .map_or(usize::MAX, |gap| {
+            usize::try_from(gap / 8).unwrap_or(usize::MAX)
+        });
+    let words = options.words.min(shortest_gap).max(2);
     let mut rows: Vec<(u64, Vec<u8>)> = Vec::with_capacity(addresses.len());
     let mut bytes = vec![0u8; words * 8];
     for &object in addresses {

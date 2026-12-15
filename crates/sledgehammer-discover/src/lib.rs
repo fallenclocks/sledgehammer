@@ -57,6 +57,10 @@
 //!   and indexed batch provider.
 //! * [`engine_pack`] loads and checks engine packs (`sledgehammer.engine-pack/1`),
 //!   runs their bounded recipes and identifies which pack applies to a game.
+//! * [`run_directions`] loads and checks run directions
+//!   (`sledgehammer.run-directions/1`): a game's screens, the input that moves between
+//!   them and the actions a framework wants named, as data an AI session follows; it
+//!   plans sessions and compiles them to play scripts.
 //! * [`struct_diff`] compares two builds cleanly without mutating either single-build
 //!   project, classifying correspondences across the five strict epistemic buckets.
 //!
@@ -93,6 +97,7 @@ pub mod explorer;
 pub mod export;
 pub mod flow;
 pub mod ghidra;
+pub mod held_out;
 pub mod initializers;
 pub mod inventory;
 pub mod leaf;
@@ -103,9 +108,11 @@ pub mod live_registry;
 mod locator_review;
 pub mod locator_synth;
 pub mod match_builds;
+pub mod memory_db;
 pub mod module_index;
 pub mod naming;
 pub mod narration_report;
+pub mod narration_trials;
 pub mod next_session;
 pub mod object_graph;
 pub mod observations;
@@ -120,6 +127,7 @@ pub mod regen;
 pub mod registry_carry;
 pub mod repair;
 pub mod roads;
+pub mod run_directions;
 pub mod shrt_writer;
 pub mod struct_diff;
 pub mod structure;

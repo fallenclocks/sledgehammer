@@ -28,15 +28,31 @@
 //! While the developer plays with the recorder running, the `live_*` tools talk to the
 //! game over the recorder's live link. Observed hits remain leads for review.
 //!
+//! In an AI-run session (the developer starts the recording with `-AiSession`) the
+//! model also sees and plays the game itself: `live_screenshot` returns a picture of
+//! the game window, `live_trace` loads the trace while it grows, `live_end` ends the
+//! session, and with `--free-play` `live_play` replays a short script of the model's
+//! own (see the `ai_session` module for the limits the game keeps).
+//!
+//! With the game's run directions (`--directions`) the model runs such a session
+//! through the `session_*` tools instead: it looks, says which state of the
+//! directions the picture shows, and sends listed actions one at a time, each
+//! recorded with its verdict in a private journal and scored per wish (see the
+//! `directed` module for what those tools keep).
+//!
 //! Every answer is compact JSON meant for a model, not a person.
 //!
 //! The server reads files and runs no game code; the live tools ask the recorder inside
 //! the game, and `live_write` changes the running game's memory on request (single
 //! player, developer only). Its answers hold the game's strings and names: run it on the developer's own machine, with a model the developer chose.
 
+mod ai_session;
+mod directed;
 mod evidence;
 mod live;
 pub mod research;
+pub use ai_session::LIVE_TRACE;
+pub use directed::{Journal, TrialRecord, Verdict, JOURNAL_SCHEMA, LEAD_MS, MAX_MISSES, MAX_TRIES};
 pub use live::{pipe_link, LiveLink};
 
 use std::path::PathBuf;
@@ -56,6 +72,9 @@ use sledgehammer_trace::{
 
 /// MCP protocol version this server implements when the client asks for none it knows.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Added to the server's instructions when run directions are bound.
+const DIRECTED_INSTRUCTIONS: &str = "This server has run directions for the game (the session_* tools): start with session_brief and follow its loop. Look, say which state the picture shows, take the action session_next names, and judge the picture each action answers with before the next one. Answer unknown rather than guess, and stop and tell the developer when the tools say so.";
 
 /// Default and largest page sizes for list tools.
 const DEFAULT_LIMIT: usize = 20;
@@ -86,6 +105,12 @@ pub struct Session {
     probes_refused: Option<String>,
     /// Engine packs that recognise this EXE, for `live_pack_run`.
     packs: Vec<sledgehammer_discover::engine_pack::Pack>,
+    /// The model may send play scripts of its own in an AI session (`--free-play`).
+    free_play: bool,
+    /// The run directions of a directed session (`--directions`), and how it stands.
+    directed: Option<directed::Directed>,
+    /// Messages for the client that answer no request, sent after the next reply.
+    notifications: Vec<Value>,
 }
 
 /// What [`scan_recordings`] found in a folder of self-test runs.
@@ -191,6 +216,9 @@ impl Session {
             probes_refused: None,
             packs: Vec::new(),
             project: None,
+            free_play: false,
+            directed: None,
+            notifications: Vec::new(),
         })
     }
 
@@ -229,6 +257,45 @@ impl Session {
         let eps = episodes(&trace);
         self.traces.push((label.to_owned(), trace, eps));
         Ok(())
+    }
+
+    /// Loads the trace of the AI session in progress, replacing the copy loaded
+    /// before. Returns its index among the loaded traces.
+    fn put_live_trace(&mut self, trace: Trace) -> Result<usize, String> {
+        if !trace.exe_sha256.is_empty() && !trace.exe_sha256.eq_ignore_ascii_case(&self.exe_sha256)
+        {
+            return Err(format!(
+                "the session's trace was recorded on EXE {} but this is {}",
+                trace.exe_sha256, self.exe_sha256
+            ));
+        }
+        let eps = episodes(&trace);
+        let entry = (LIVE_TRACE.to_owned(), trace, eps);
+        if let Some(i) = self.traces.iter().position(|(l, ..)| l == LIVE_TRACE) {
+            self.traces[i] = entry;
+            return Ok(i);
+        }
+        let listed_before = self.lists_trace_tools();
+        self.traces.push(entry);
+        if !listed_before {
+            // The trace tools appear with the first trace: tell the client to ask again.
+            self.notifications
+                .push(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+        }
+        Ok(self.traces.len() - 1)
+    }
+
+    /// The trace tools are listed once a trace is loaded, and from the start when the
+    /// model plays itself, freely or by run directions: it loads the session's trace
+    /// with `live_trace` or `session_score`.
+    fn lists_trace_tools(&self) -> bool {
+        !self.traces.is_empty() || self.free_play || self.directed.is_some()
+    }
+
+    /// Messages for the client that answer no request (the tool list changed), to
+    /// send after the reply to the request that caused them.
+    pub fn take_notifications(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.notifications)
     }
 
     /// Applies the hazards of the engine packs that recognise this EXE. When one
@@ -326,11 +393,18 @@ impl Session {
     }
 
     fn tools(&self) -> Value {
-        let mut tools = tool_list(!self.traces.is_empty(), self.live.can_promote());
+        let mut tools = tool_list(
+            self.lists_trace_tools(),
+            self.live.can_promote(),
+            self.free_play,
+        );
         if let (Some(_), Some(list), Value::Array(more)) =
             (&self.project, tools.as_array_mut(), evidence::tools())
         {
             list.extend(more);
+        }
+        if let (Some(dir), Some(list)) = (&self.directed, tools.as_array_mut()) {
+            list.extend(directed::tools(dir));
         }
         tools
     }
@@ -342,7 +416,16 @@ impl Session {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let id = id?;
         let result = match method {
-            "initialize" => Ok(initialize(&params)),
+            "initialize" => {
+                let mut v = initialize(&params);
+                // `live_trace` can add the trace tools in the middle of a session.
+                v["capabilities"]["tools"]["listChanged"] = json!(true);
+                if self.directed.is_some() {
+                    let text = v["instructions"].as_str().unwrap_or_default().to_owned();
+                    v["instructions"] = json!(format!("{text} {DIRECTED_INSTRUCTIONS}"));
+                }
+                Ok(v)
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => Ok(self.call(&params)),
@@ -376,7 +459,12 @@ impl Session {
             };
         }
         let out = match name {
-            live if live.starts_with("live_") && self.probes_refused.is_some() => {
+            // A session is a probe like any other: the hazard that refuses the live
+            // tools refuses the session tools with them.
+            probe
+                if (probe.starts_with("live_") || probe.starts_with("session_"))
+                    && self.probes_refused.is_some() =>
+            {
                 Err(self.probes_refused.clone().unwrap_or_default())
             }
             "overview" => Ok(self.overview()),
@@ -405,6 +493,18 @@ impl Session {
             "live_hits" => self.live_hits(),
             "live_registries" => self.live_registries(&args),
             "live_pack_run" => self.live_pack_run(&args),
+            "live_screenshot" => self.live_screenshot(&args),
+            "live_play" => self.live_play(&args),
+            "live_play_status" => self.live_play_status(&args),
+            "live_trace" => self.live_trace(),
+            "live_end" => self.live_end(),
+            "session_brief" => self.session_brief(&args),
+            "session_look" => self.session_look(&args),
+            "session_confirm" => self.session_confirm(&args),
+            "session_next" => self.session_next(),
+            "session_act" => self.session_act(&args),
+            "session_score" => self.session_score(&args),
+            "session_end" => self.session_end(),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }
@@ -415,10 +515,16 @@ impl Session {
             other => Err(format!("unknown tool '{other}'")),
         };
         match out {
-            Ok(v) => json!({
-                "content": [{ "type": "text", "text": v.to_string() }],
-                "structuredContent": v,
-            }),
+            Ok(mut v) => {
+                // A picture goes to the model as an image, not as text.
+                let picture = v.as_object_mut().and_then(|o| o.remove("jpeg_base64"));
+                let mut content = vec![json!({ "type": "text", "text": v.to_string() })];
+                if let Some(data) = picture {
+                    content
+                        .push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
+                }
+                json!({ "content": content, "structuredContent": v })
+            }
             Err(e) => json!({
                 "content": [{ "type": "text", "text": e }],
                 "isError": true,
@@ -1008,11 +1114,11 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features.",
+        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features. In an AI session (the developer started the recording with -AiSession) you see the game with live_screenshot, read the growing trace with live_trace and end with live_end; when live_play is listed you also play it yourself: look first, put a marker before each action, look again, then check the trace. The developer can hold your input at any time; when a play reports it is waiting, ask them.",
     })
 }
 
-fn tool_list(traces: bool, include_promote: bool) -> Value {
+fn tool_list(traces: bool, include_promote: bool, free_play: bool) -> Value {
     let rva = json!({ "type": "string", "description": "Function RVA, hex like 0x1A2B30" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT });
     let mut tools = json!([
@@ -1068,6 +1174,7 @@ fn tool_list(traces: bool, include_promote: bool) -> Value {
     }
     if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), live::tools(include_promote)) {
         a.extend(b);
+        a.extend(ai_session::tools(free_play));
     }
     if traces {
         let trace = json!({ "type": "integer", "minimum": 0, "description": "Which loaded trace (default 0)" });

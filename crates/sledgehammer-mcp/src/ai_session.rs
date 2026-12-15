@@ -1,0 +1,363 @@
+//! The tools of an AI-run session: the model looks at the game (`live_screenshot`),
+//! plays it (`live_play` and `live_play_status`, only when the server was started with
+//! `--free-play`), reads the trace while it is still growing (`live_trace`) and ends
+//! the session (`live_end`).
+//!
+//! They work only in a recording the developer started as an AI session
+//! (`Record-<game>.cmd -AiSession`); in any other recording the game refuses them.
+//! The game also keeps the limits: input reaches it only while its window is in
+//! front, a click only while the pointer is over it, keys that leave the game are
+//! refused, and the developer holds all input with Pause. Like every `live_*` tool
+//! these are refused outright when an engine-pack hazard forbids discovery probes in
+//! the game.
+//!
+//! A picture shows the game, so it is private like a crash dump: the file stays in
+//! the run folder on the developer's PC, and the copy in a tool answer goes to the
+//! model the developer chose and nowhere else.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sledgehammer_recorder::protocol::MAX_LIVE_PLAY_MS;
+use sledgehammer_trace::script::{self, Script, MAX_SHOT_LABEL};
+use sledgehammer_trace::Trace;
+
+use crate::Session;
+
+/// Label of the trace `live_trace` loads: the session in progress.
+pub const LIVE_TRACE: &str = "live session";
+/// Longest one tool call waits for a play: under the time most clients give a call.
+pub(crate) const MAX_WAIT_S: u64 = 50;
+/// What the game answers in a recording that is not an AI session.
+pub(crate) const NOT_A_SESSION: &str =
+    "this recording is not an AI session: the developer starts one with Record-<game>.cmd -AiSession";
+/// How long `live_play` waits unless told otherwise.
+const DEFAULT_PLAY_WAIT_S: u64 = 20;
+/// How often a waiting call asks the game.
+const POLL: Duration = Duration::from_millis(200);
+/// Largest picture passed on to the client, as base64 text.
+const MAX_IMAGE_BASE64: usize = 16 << 20;
+/// Most markers listed by `live_trace`.
+const MAX_MARKERS: usize = 60;
+/// How long `live_end` gives the recorder to write its last window.
+const END_GRACE: Duration = Duration::from_millis(400);
+
+pub(crate) fn wait_arg(args: &Value, default_s: u64) -> Result<Duration, String> {
+    match args.get("wait_s") {
+        None | Some(Value::Null) => Ok(Duration::from_secs(default_s)),
+        Some(v) => v
+            .as_u64()
+            .filter(|s| *s <= MAX_WAIT_S)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("wait_s must be 0 to {MAX_WAIT_S}")),
+    }
+}
+
+/// What to do next, by how the play stands.
+fn with_next(mut status: Value) -> Value {
+    let playing = status.get("playing").and_then(Value::as_bool) == Some(true);
+    let waiting = status
+        .get("waiting_for")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let next = match (playing, waiting) {
+        (true, Some(why)) => format!(
+            "the play is waiting: {why}. Only the developer can change that; ask them, then call live_play_status with wait_s"
+        ),
+        (true, None) => "still playing: call live_play_status with wait_s".to_owned(),
+        (false, _) if status.get("completed").and_then(Value::as_bool) == Some(false) => {
+            "the play was stopped before its end; live_screenshot shows where the game is now"
+                .to_owned()
+        }
+        (false, _) => {
+            "live_screenshot shows the result; live_trace, then trace_around with event=script and detail=<marker>, names what ran after each marker".to_owned()
+        }
+    };
+    status["next"] = json!(next);
+    status
+}
+
+/// The trace so far in a few numbers, and its script markers with how often each
+/// was written.
+fn summary(trace: &Trace, index: usize) -> Value {
+    let mut markers: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for e in trace.events.iter().filter(|e| e.kind == "script") {
+        let m = markers.entry(e.detail.as_str()).or_default();
+        m.0 += 1;
+        m.1 = e.t;
+    }
+    let total = markers.len();
+    let listed: Vec<Value> = markers
+        .into_iter()
+        .take(MAX_MARKERS)
+        .map(|(detail, (count, last))| json!({ "detail": detail, "count": count, "last_ms": last }))
+        .collect();
+    let end_ms = trace
+        .windows
+        .last()
+        .map_or(0, |w| w.t + u64::from(trace.window_ms));
+    json!({
+        "trace": index,
+        "label": LIVE_TRACE,
+        "end_ms": end_ms,
+        "windows": trace.windows.len(),
+        "inputs": trace.inputs.len(),
+        "events": trace.events.len(),
+        "script_events": listed,
+        "script_events_total": total,
+    })
+}
+
+impl Session {
+    /// Lets the model send play scripts of its own (`live_play`). Off unless the
+    /// developer starts the server with `--free-play`.
+    pub fn allow_free_play(&mut self) {
+        self.free_play = true;
+    }
+
+    pub(crate) fn live_screenshot(&mut self, args: &Value) -> Result<Value, String> {
+        let mut req = json!({ "cmd": "screenshot", "inline": true });
+        if let Some(label) = args.get("label").filter(|v| !v.is_null()) {
+            let label = label
+                .as_str()
+                .filter(|l| script::shot_label_ok(l))
+                .ok_or_else(|| {
+                    format!("label must be 1 to {MAX_SHOT_LABEL} of a-z A-Z 0-9 . _ -")
+                })?;
+            req["label"] = json!(label);
+        }
+        for (key, lo, hi) in [("max_side", 320, 3840), ("quality", 1, 100)] {
+            if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                let n = v
+                    .as_u64()
+                    .filter(|n| (lo..=hi).contains(n))
+                    .ok_or_else(|| format!("{key} must be {lo} to {hi}"))?;
+                req[key] = json!(n);
+            }
+        }
+        let mut shot = self.ask(&req)?;
+        let has_picture = shot
+            .get("jpeg_base64")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.starts_with("/9j/") && d.len() <= MAX_IMAGE_BASE64);
+        if !has_picture {
+            return Err("the game answered without a picture".into());
+        }
+        if shot.get("blank").and_then(Value::as_bool) == Some(true) {
+            shot["note"] = json!("the picture is one flat colour: a black or loading screen, or the game runs in exclusive full screen, which a picture cannot see (the developer switches it to borderless or windowed)");
+        }
+        Ok(shot)
+    }
+
+    pub(crate) fn live_play(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.free_play {
+            return Err("free play is off: this server sends no scripts of the model's own. The developer turns it on by starting sledgehammer-mcp with --free-play".into());
+        }
+        if let Some(why) = self.directed_blocks_play() {
+            return Err(why);
+        }
+        let script: Script = match args.get("script") {
+            None | Some(Value::Null) => return Err("script is required".into()),
+            Some(Value::String(text)) => serde_json::from_str(text),
+            Some(other) => serde_json::from_value(other.clone()),
+        }
+        .map_err(|e| format!("not a play script: {e}"))?;
+        // Checked here the way the game checks it, so a refused script costs no trip.
+        script::check_ai_input(&script.steps)?;
+        let timeline = script::expand(&script)?;
+        if timeline.duration_ms > MAX_LIVE_PLAY_MS {
+            return Err(format!(
+                "the script runs {} s: one play is at most {} s",
+                timeline.duration_ms / 1000,
+                MAX_LIVE_PLAY_MS / 1000
+            ));
+        }
+        let wait = wait_arg(args, DEFAULT_PLAY_WAIT_S)?;
+        self.ask(&json!({ "cmd": "play", "script": script }))?;
+        // A directed session no longer knows which state the game is in.
+        self.directed_lost_track();
+        self.wait_for_play(wait)
+    }
+
+    pub(crate) fn live_play_status(&mut self, args: &Value) -> Result<Value, String> {
+        if args.get("stop").and_then(Value::as_bool) == Some(true) {
+            return self.ask(&json!({ "cmd": "play_stop" })).map(with_next);
+        }
+        let wait = wait_arg(args, 0)?;
+        self.wait_for_play(wait)
+    }
+
+    /// How the play stands, asked again until it has ended or `wait` has passed.
+    pub(crate) fn play_status_within(&mut self, wait: Duration) -> Result<Value, String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let status = self.ask(&json!({ "cmd": "play_status" }))?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if status.get("playing").and_then(Value::as_bool) != Some(true) || left.is_zero() {
+                return Ok(status);
+            }
+            std::thread::sleep(POLL.min(left));
+        }
+    }
+
+    fn wait_for_play(&mut self, wait: Duration) -> Result<Value, String> {
+        self.play_status_within(wait).map(with_next)
+    }
+
+    /// The trace file of the running AI session, as the game names it.
+    pub(crate) fn live_trace_path(&mut self) -> Result<String, String> {
+        let status = self.live_status()?;
+        let session = status
+            .get("session")
+            .filter(|s| s.is_object())
+            .ok_or(NOT_A_SESSION)?;
+        session
+            .get("trace")
+            .and_then(Value::as_str)
+            .filter(|p| p.to_ascii_lowercase().ends_with(".shtrace"))
+            .map(str::to_owned)
+            .ok_or_else(|| "the game did not name its trace file".to_owned())
+    }
+
+    pub(crate) fn load_live_trace(&mut self, path: &str) -> Result<Value, String> {
+        // The recorder keeps the file open for writing and shares it for reading; a
+        // record cut off at the end is left out until the next read.
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let trace = Trace::read(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        let index = self.put_live_trace(trace)?;
+        Ok(summary(&self.traces[index].1, index))
+    }
+
+    pub(crate) fn live_trace(&mut self) -> Result<Value, String> {
+        let path = self.live_trace_path()?;
+        let mut out = self.load_live_trace(&path)?;
+        out["next"] = json!("the trace_* tools read it as this trace index: trace_around with event=script and detail=<marker> names what ran after each marker. Call live_trace again after more play");
+        Ok(out)
+    }
+
+    pub(crate) fn live_end(&mut self) -> Result<Value, String> {
+        // Before the end, while the game still says where its trace is.
+        let path = self.live_trace_path()?;
+        self.ask(&json!({ "cmd": "end" }))?;
+        // A directed session closes its journal with it.
+        self.directed_ended();
+        // The recorder writes its last window on the game's next frame; then the
+        // harness closes the game and moves the file to its run folder.
+        std::thread::sleep(END_GRACE);
+        let trace = self.load_live_trace(&path).ok();
+        Ok(json!({
+            "ended": true,
+            "trace": trace,
+            "next": "the session is over: the developer's harness closes the game and copies the trace and the pictures to its run folder. The trace_* tools still read what was loaded here",
+        }))
+    }
+}
+
+/// The tool definitions. `free_play` adds the two tools that send the model's own
+/// scripts.
+pub(crate) fn tools(free_play: bool) -> Vec<Value> {
+    let wait = |default: u64| json!({ "type": "integer", "minimum": 0, "maximum": MAX_WAIT_S, "description": format!("Seconds to wait for the play to end (default {default})") });
+    let mut list = vec![
+        json!({
+            "name": "live_screenshot",
+            "description": "AI session (the developer started the recording with -AiSession): a picture of the game window as it is now, returned as an image and saved next to the trace on the developer's PC. Use it to see which screen the game is on before and after an action. changed_bits compares its layout with the picture before: a few of 64 bits is the same screen, about half another screen. blank: true is one flat colour. Taken only while the game window is in front; nothing else on the screen is ever captured.",
+            "inputSchema": { "type": "object", "properties": {
+                "label": { "type": "string", "description": "Part of the file name, 1 to 40 of a-z A-Z 0-9 . _ - (default shot)" },
+                "max_side": { "type": "integer", "minimum": 320, "maximum": 3840, "description": "Longest side in pixels (default 1280)" },
+                "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality (default 85)" }
+            } }
+        }),
+        json!({
+            "name": "live_trace",
+            "description": "AI session: load what the recorder has written so far (the trace is still growing) so the trace_* tools can read it, replacing the copy loaded before. Answers with its trace index, how far it reaches and the script markers in it with their counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "live_end",
+            "description": "AI session: end the session. A play in progress is stopped, the recorder writes its last window, and the developer's harness closes the game and copies the trace and the pictures to its run folder. Loads the final trace first. Cannot be undone: nothing can be played or looked at afterwards.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+    ];
+    if free_play {
+        list.push(json!({
+            "name": "live_play",
+            "description": "AI session, free play: replay a short play script into the game now (steps as in check_play_script, plus screenshot with a label; at most 10 minutes). Put a marker before each thing you want to find in the trace. Keys that leave the game are refused (Windows key, Alt+Tab, Alt+F4, overlay keys). Input reaches the game only while its window is in front, a click only while the pointer is over it, and the developer holds everything with Pause in the game. Waits up to wait_s for the script to end; if it is still playing, live_play_status goes on waiting.",
+            "inputSchema": { "type": "object", "properties": {
+                "script": { "type": "object", "description": "{\"name\":\"open the map\",\"steps\":[{\"marker\":\"map_open\"},{\"press\":\"M\"},{\"wait_ms\":1500},{\"screenshot\":\"map\"}]}" },
+                "wait_s": wait(DEFAULT_PLAY_WAIT_S)
+            }, "required": ["script"] }
+        }));
+        list.push(json!({
+            "name": "live_play_status",
+            "description": "AI session, free play: how the play in progress, or the last one, is going: actions sent, what it is waiting for (the game window is not in front; the developer is holding input) and, once it ended, whether it completed, clicks not sent and pictures taken. stop: true stops it and releases every key.",
+            "inputSchema": { "type": "object", "properties": {
+                "wait_s": wait(0),
+                "stop": { "type": "boolean" }
+            } }
+        }));
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_step_follows_how_the_play_stands() {
+        let next = |v: Value| with_next(v)["next"].as_str().unwrap().to_owned();
+        assert!(next(json!({ "playing": true })).starts_with("still playing"));
+        let waiting =
+            next(json!({ "playing": true, "waiting_for": "the game window is not in front" }));
+        assert!(
+            waiting.contains("the game window is not in front") && waiting.contains("developer"),
+            "{waiting}"
+        );
+        assert!(next(json!({ "playing": false, "completed": false }))
+            .contains("stopped before its end"));
+        assert!(next(json!({ "playing": false, "completed": true })).contains("trace_around"));
+        assert!(next(json!({ "playing": false })).contains("live_trace"));
+    }
+
+    #[test]
+    fn a_wait_is_bounded() {
+        assert_eq!(wait_arg(&json!({}), 20).unwrap(), Duration::from_secs(20));
+        assert_eq!(
+            wait_arg(&json!({ "wait_s": 0 }), 20).unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_arg(&json!({ "wait_s": 50 }), 0).unwrap(),
+            Duration::from_secs(50)
+        );
+        for bad in [
+            json!({ "wait_s": 51 }),
+            json!({ "wait_s": -1 }),
+            json!({ "wait_s": "long" }),
+        ] {
+            assert!(wait_arg(&bad, 0).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn free_play_adds_the_two_tools_that_send_input() {
+        let names = |free| -> Vec<String> {
+            tools(free)
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(names(false), ["live_screenshot", "live_trace", "live_end"]);
+        assert_eq!(
+            names(true),
+            [
+                "live_screenshot",
+                "live_trace",
+                "live_end",
+                "live_play",
+                "live_play_status"
+            ]
+        );
+    }
+}

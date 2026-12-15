@@ -21,6 +21,9 @@
 //! operating-system labels of the self-test's record scenario.
 //! `--frame-ms <n>` waits that long after each frame, so a run lasts like a game's
 //! (the self-test's late-boot probe waits for a window that stays up for 5 seconds).
+//! `--show` shows the window and asks for the foreground, like a game: for the
+//! self-test's AI session, which sends input to the game in front and takes pictures
+//! of its window. A shown window that is asked to close ends the run normally.
 //! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
 //! `--plugin-first` loads it before them, like a proxy loaded at startup.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
@@ -82,6 +85,7 @@ struct Args {
     frame_ms: u64,
     save_every: u64,
     log_every: u64,
+    show: bool,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -93,6 +97,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut frame_ms = 0u64;
     let mut save_every = 0u64;
     let mut log_every = 0u64;
+    let mut show = false;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let (key, inline) = match flag.split_once('=') {
@@ -117,6 +122,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--plugin" => plugin = Some(PathBuf::from(value()?)),
             "--plugin-first" => plugin_first = true,
+            "--show" => show = true,
             "--expect-module" => expect_module = Some(value()?),
             "--frame-ms" => {
                 let v = value()?;
@@ -158,6 +164,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         frame_ms,
         save_every,
         log_every,
+        show,
     })
 }
 
@@ -270,6 +277,10 @@ mod host {
         let load = || args.plugin.as_deref().map(Plugin::load).transpose();
         let early = if args.plugin_first { load()? } else { None };
         let mut dx12 = WarpDx12Harness::create()?;
+        if args.show {
+            let in_front = dx12.show();
+            println!("dummy-dx12-host: window shown, in front: {in_front}");
+        }
         let plugin = if args.plugin_first { early } else { load()? };
 
         match args.mode {
@@ -411,6 +422,12 @@ mod tests {
         let a = parse_args(argv("--mode present --plugin p.dll --plugin-first")).unwrap();
         assert!(a.plugin_first);
         assert!(!parse_args(argv("--mode present")).unwrap().plugin_first);
+    }
+
+    #[test]
+    fn the_window_is_hidden_unless_asked() {
+        assert!(!parse_args(argv("--mode present")).unwrap().show);
+        assert!(parse_args(argv("--mode present --show")).unwrap().show);
     }
 
     #[test]

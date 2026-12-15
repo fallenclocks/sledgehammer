@@ -37,6 +37,58 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn initial_sidecar_is_written_at_start() {
+    use sledgehammer_recorder::{AudioError, AudioRecorder};
+    let temp = TempDir::new("initial");
+    let cfg = AudioConfig::default_for(temp.path().join("start.wav"), "deadbeef", 123);
+    let rec = match AudioRecorder::start(cfg.clone(), None) {
+        Ok(rec) => rec,
+        Err(AudioError::NoInputDevice | AudioError::OpenFailed(_)) => return,
+        Err(err) => panic!("{err}"),
+    };
+    let meta: AudioSyncMetadata =
+        serde_json::from_slice(&fs::read(cfg.sync_path).unwrap()).unwrap();
+    assert_eq!(meta.trace_start_ms, 123);
+    assert_eq!(meta.wav_file, "start.wav");
+    assert_eq!(
+        (meta.pcm_bytes, meta.duration_ms, meta.dropped_buffers),
+        (0, 0, 0)
+    );
+    rec.stop();
+}
+
+#[test]
+fn checkpoint_header_patches_sizes_and_keeps_appending() {
+    let temp = TempDir::new("checkpoint");
+    let path = temp.path().join("test.wav");
+    let mut wav = WavWriter::create_pcm16_mono(&path, 16_000).unwrap();
+    wav.write_pcm_bytes(&[1, 2, 3, 4]).unwrap();
+    wav.checkpoint_header().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[4..8], &40u32.to_le_bytes());
+    assert_eq!(parse_wav_header(&bytes).unwrap().data_bytes, 4);
+    wav.write_pcm_bytes(&[5, 6]).unwrap();
+    assert_eq!(wav.finish().unwrap(), 6);
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[4..8], &42u32.to_le_bytes());
+    assert_eq!(parse_wav_header(&bytes).unwrap().data_bytes, 6);
+    assert_eq!(&bytes[RIFF_HEADER_BYTES..], &[1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_wav_left_after_a_checkpoint_is_readable() {
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut wav = WavWriter::new(&mut file, 16_000, 1, 16).unwrap();
+    wav.write_pcm_bytes(&[1, 2, 3, 4]).unwrap();
+    wav.checkpoint_header().unwrap();
+    std::mem::forget(wav);
+    let bytes = file.into_inner();
+    assert_eq!(parse_wav_header(&bytes).unwrap().data_bytes, 4);
+    assert_eq!(&bytes[RIFF_HEADER_BYTES..], &[1, 2, 3, 4]);
+}
+
 #[test]
 fn wav_writer_produces_valid_riff_pcm16_mono_header_and_duration() {
     let temp = TempDir::new("wav-header");

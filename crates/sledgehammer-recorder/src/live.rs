@@ -2,16 +2,27 @@
 //! talks to while someone plays, for value scans and hardware watchpoints. See
 //! [`crate::protocol`] for the messages and [`crate::memscan`] for the scanner.
 //!
-//! The pipe accepts local clients only, one request per connection.
+//! The pipe accepts local clients only, one request per connection, one client at a
+//! time. A spare instance listens while a request is answered, so a client that asks
+//! again right away finds the pipe and waits its turn.
+//!
+//! An AI-run session adds three things, and only once the developer's harness has
+//! attached a [`SessionLink`]: `play` (a short play script replayed into the game),
+//! `screenshot` (a picture of the game window, saved next to the trace) and `end`.
+//! The developer keeps the last word: input goes to the game only while its window is
+//! in front, a click only while the pointer is over it, and the Pause key holds every
+//! input until it is pressed again.
 
 #![allow(unsafe_code)] // Pipes, page queries and guarded memory access are FFI.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::{
@@ -38,13 +49,220 @@ use sledgehammer_discover::live_registry::{read_registries, ModuleMap, RegistryO
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
 
 use crate::memscan::{Memory, Scanner, ValueType};
-use crate::protocol::Request;
+use crate::player::{PlayOptions, PlayOutcome, Player};
+use crate::protocol::{Request, MAX_LIVE_PLAY_MS};
+use crate::sampler::{game_has_focus, key_down, EventSink};
+use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use crate::watch::Watcher;
 
 /// Longest request line accepted.
 const MAX_REQUEST: u64 = 64 * 1024;
 /// Most candidates listed per request.
 const MAX_LIST: usize = 200;
+/// Pause: the developer's key. In an AI-run session each press holds or releases
+/// every input the session sends.
+const HOLD_KEY: u32 = 0x13;
+/// How long the exit of the game waits for a play to let go of its keys.
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
+/// What a request for an AI session gets in a recording that is not one.
+const NOT_A_SESSION: &str =
+    "this recording is not an AI session: the developer starts one with Record-<game>.cmd -AiSession";
+
+/// What an AI-run session adds to the live link. The developer's harness attaches it
+/// ([`LiveServer::attach_session`]); nothing a client sends can.
+pub struct SessionLink {
+    /// Where events for the trace go (the recorder's sink).
+    pub events: EventSink,
+    /// The trace file the recorder is writing.
+    pub trace: PathBuf,
+    /// Takes and stores the pictures.
+    pub shooter: Arc<Shooter>,
+    /// Whether `play` may send input. Without it the session can only look.
+    pub input: bool,
+}
+
+/// A play started over the link.
+struct LivePlay {
+    player: Option<Player>,
+    name: String,
+    actions: usize,
+    duration_ms: u64,
+    started_ms: u64,
+    outcome: Option<PlayOutcome>,
+}
+
+impl LivePlay {
+    /// Collects the outcome once the replay has ended. `true` while it is running.
+    fn running(&mut self) -> bool {
+        if self.player.as_ref().is_some_and(|p| !p.is_finished()) {
+            return true;
+        }
+        if let Some(p) = self.player.take() {
+            self.outcome = Some(p.stop());
+        }
+        false
+    }
+
+    fn stop(&mut self) {
+        if let Some(p) = self.player.take() {
+            self.outcome = Some(p.stop());
+        }
+    }
+
+    fn status(&mut self) -> Value {
+        let running = self.running();
+        let (sent, waiting) = self.player.as_ref().map_or(
+            (self.outcome.map_or(0, |o| o.actions), None),
+            Player::progress,
+        );
+        let mut v = json!({
+            "name": self.name,
+            "playing": running,
+            "started_ms": self.started_ms,
+            "duration_ms": self.duration_ms,
+            "actions": self.actions,
+            "sent": sent,
+            "waiting_for": waiting,
+        });
+        if let Some(o) = self.outcome {
+            v["completed"] = json!(o.completed);
+            v["paused_ms"] = json!(o.paused_ms);
+            v["refused_clicks"] = json!(o.refused_clicks);
+            v["screenshots"] = json!(o.screenshots);
+        }
+        v
+    }
+}
+
+/// Session state shared by the pipe thread, the hold-key thread and the owner.
+#[derive(Default)]
+struct Shared {
+    link: Mutex<Option<SessionLink>>,
+    play: Mutex<Option<LivePlay>>,
+    /// The developer is holding input.
+    held: Arc<AtomicBool>,
+    /// `end` arrived.
+    ended: AtomicBool,
+    plays: AtomicU64,
+}
+
+impl Shared {
+    fn with_link<T>(&self, f: impl FnOnce(&SessionLink) -> T) -> Result<T, String> {
+        let link = self.link.lock().map_err(|_| "session state is poisoned")?;
+        link.as_ref().map(f).ok_or_else(|| NOT_A_SESSION.to_owned())
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    fn play(&self, script: &sledgehammer_trace::script::Script) -> Result<Value, String> {
+        let (events, shooter, input) =
+            self.with_link(|l| (l.events.clone(), Arc::clone(&l.shooter), l.input))?;
+        if !input {
+            return Err(
+                "this session may look but not play: the developer did not allow input".into(),
+            );
+        }
+        if self.has_ended() {
+            return Err("the session has ended".into());
+        }
+        if self.held.load(Ordering::Acquire) {
+            return Err(
+                "the developer is holding input (Pause): wait until they press Pause again".into(),
+            );
+        }
+        let mut slot = self.play.lock().map_err(|_| "session state is poisoned")?;
+        if slot.as_mut().is_some_and(LivePlay::running) {
+            return Err("a play is still running: ask play_status, or send play_stop".into());
+        }
+        sledgehammer_trace::script::check_ai_input(&script.steps)?;
+        let timeline = sledgehammer_trace::script::expand(script)?;
+        if timeline.duration_ms > MAX_LIVE_PLAY_MS {
+            return Err(format!(
+                "the script runs {} s: one play is at most {} s",
+                timeline.duration_ms / 1000,
+                MAX_LIVE_PLAY_MS / 1000
+            ));
+        }
+        let started_ms = shooter.now_ms();
+        let play = LivePlay {
+            name: timeline.name.clone(),
+            actions: timeline.actions.len(),
+            duration_ms: timeline.duration_ms,
+            started_ms,
+            outcome: None,
+            player: Some(
+                Player::start_with(
+                    timeline,
+                    events,
+                    PlayOptions {
+                        start_key: None,
+                        shooter: Some(shooter),
+                        hold: Some(Arc::clone(&self.held)),
+                        quiet: true,
+                    },
+                )
+                .map_err(|e| format!("the play could not start: {e}"))?,
+            ),
+        };
+        let reply = json!({
+            "started": true,
+            "t_ms": started_ms,
+            "duration_ms": play.duration_ms,
+            "actions": play.actions,
+        });
+        *slot = Some(play);
+        self.plays.fetch_add(1, Ordering::AcqRel);
+        Ok(reply)
+    }
+
+    fn play_status(&self, stop: bool) -> Result<Value, String> {
+        self.with_link(|_| ())?;
+        let mut slot = self.play.lock().map_err(|_| "session state is poisoned")?;
+        Ok(match slot.as_mut() {
+            Some(play) => {
+                if stop {
+                    play.stop();
+                }
+                play.status()
+            }
+            None => json!({ "playing": false }),
+        })
+    }
+
+    /// Stops the play in progress and gives it a moment to release every key, without
+    /// joining its thread.
+    fn release_input(&self) {
+        if let Ok(slot) = self.play.lock() {
+            if let Some(p) = slot.as_ref().and_then(|p| p.player.as_ref()) {
+                let _ = p.stop_within(RELEASE_WAIT);
+            }
+        }
+    }
+
+    fn status(&self) -> Value {
+        let playing = self
+            .play
+            .lock()
+            .ok()
+            .and_then(|mut p| p.as_mut().map(LivePlay::running))
+            .unwrap_or(false);
+        self.with_link(|l| {
+            json!({
+                "input": l.input,
+                "held": self.held.load(Ordering::Acquire),
+                "trace": l.trace.display().to_string(),
+                "t_ms": l.shooter.now_ms(),
+                "plays": self.plays.load(Ordering::Acquire),
+                "screenshots": l.shooter.count(),
+                "playing": playing,
+                "ended": self.has_ended(),
+            })
+        })
+        .unwrap_or(Value::Null)
+    }
+}
 
 /// The writable data of this process: private memory, and the game module's own
 /// writable sections (its globals). Other modules' sections are left out.
@@ -251,6 +469,7 @@ struct State {
     module: (u64, u64),
     scan: Option<Scanner>,
     watcher: Option<Watcher>,
+    shared: Arc<Shared>,
 }
 
 impl State {
@@ -275,6 +494,7 @@ impl State {
                 "module_size": self.module.1,
                 "scan": self.scan.as_ref().map(|s| json!({ "type": s.value_type(), "candidates": s.len() })),
                 "watching": self.watcher.as_ref().is_some_and(Watcher::armed),
+                "session": self.shared.status(),
             })),
             Request::ScanFirst {
                 ty,
@@ -346,6 +566,35 @@ impl State {
                 }
                 Ok(json!({ "armed": 0 }))
             }
+            Request::Play { script } => self.shared.play(&script),
+            Request::PlayStatus => self.shared.play_status(false),
+            Request::PlayStop => self.shared.play_status(true),
+            Request::Screenshot {
+                label,
+                max_side,
+                quality,
+                inline,
+            } => {
+                let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                let shot = shooter.shoot(
+                    label.as_deref().unwrap_or("shot"),
+                    max_side.unwrap_or(DEFAULT_MAX_SIDE),
+                    quality.unwrap_or(DEFAULT_QUALITY).clamp(1, 100),
+                    inline,
+                )?;
+                serde_json::to_value(shot).map_err(|e| e.to_string())
+            }
+            Request::End => {
+                let events = self.shared.with_link(|l| l.events.clone())?;
+                let _ = self.shared.play_status(true);
+                if !self.shared.ended.swap(true, Ordering::AcqRel) {
+                    events.push("session", "ended by the AI");
+                }
+                Ok(json!({ "ended": true }))
+            }
         }
     }
 }
@@ -355,6 +604,31 @@ pub struct LiveServer {
     name: String,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
+    hold_thread: Option<JoinHandle<()>>,
+}
+
+/// Each press of the developer's key in the game holds or releases the session's
+/// input, and says so in the trace.
+fn watch_hold(shared: &Shared, stop: &AtomicBool, events: &EventSink) {
+    let mut was_down = false;
+    while !stop.load(Ordering::Acquire) {
+        let down = game_has_focus() && key_down(HOLD_KEY);
+        if down && !was_down {
+            let held = !shared.held.load(Ordering::Acquire);
+            shared.held.store(held, Ordering::Release);
+            events.push(
+                "session",
+                if held {
+                    "input held by the developer"
+                } else {
+                    "input released by the developer"
+                },
+            );
+        }
+        was_down = down;
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -371,6 +645,8 @@ impl LiveServer {
         let path = format!(r"\\.\pipe\{name}");
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let shared = Arc::new(Shared::default());
+        let for_thread = Arc::clone(&shared);
         let pipe = wide(&path);
         let thread = std::thread::Builder::new()
             .name("sledgehammer-live".into())
@@ -380,10 +656,11 @@ impl LiveServer {
                     module: main_module(),
                     scan: None,
                     watcher: None,
+                    shared: for_thread,
                 };
-                while !flag.load(Ordering::Acquire) {
-                    // SAFETY: A new local, byte-mode pipe instance; owned below.
-                    let h = unsafe {
+                let listen = || {
+                    // SAFETY: A new local, byte-mode pipe instance; owned by the loop below.
+                    unsafe {
                         CreateNamedPipeW(
                             pipe.as_ptr(),
                             PIPE_ACCESS_DUPLEX,
@@ -397,15 +674,24 @@ impl LiveServer {
                             0,
                             std::ptr::null(),
                         )
-                    };
+                    }
+                };
+                let mut spare = listen();
+                while !flag.load(Ordering::Acquire) {
+                    let h = std::mem::replace(&mut spare, INVALID_HANDLE_VALUE);
                     if h == INVALID_HANDLE_VALUE {
                         std::thread::sleep(std::time::Duration::from_millis(500));
+                        spare = listen();
                         continue;
                     }
                     // SAFETY: Waits for a client on our own pipe handle.
                     let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
                         // SAFETY: No preconditions.
                         || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    // The next instance listens before this one answers and closes, so the
+                    // pipe's name is never gone between two clients: a request sent right
+                    // after another connects at once and waits its turn here.
+                    spare = listen();
                     // SAFETY: We own `h`; the file closes it.
                     let file = unsafe { File::from_raw_handle(h) };
                     if ok && !flag.load(Ordering::Acquire) {
@@ -413,15 +699,75 @@ impl LiveServer {
                     }
                     let _ = file.sync_all();
                 }
+                if spare != INVALID_HANDLE_VALUE {
+                    // SAFETY: Our own handle, given to nothing else.
+                    unsafe { CloseHandle(spare) };
+                }
                 if let Some(mut w) = state.watcher.take() {
                     w.disarm();
                 }
+                // Nothing the session held down stays down.
+                let _ = state.shared.play_status(true);
             })?;
         Ok(Self {
             name: path,
             stop,
             thread: Some(thread),
+            shared,
+            hold_thread: None,
         })
+    }
+
+    /// Turns the recording into an AI-run session: from now on the link answers
+    /// `play` (when `link.input` is set), `screenshot` and `end`. Called by the
+    /// developer's harness; a second call replaces the link.
+    ///
+    /// # Errors
+    /// The thread that watches the developer's hold key could not be started.
+    pub fn attach_session(&mut self, link: SessionLink) -> std::io::Result<()> {
+        if link.input && self.hold_thread.is_none() {
+            let (shared, stop, events) = (
+                Arc::clone(&self.shared),
+                Arc::clone(&self.stop),
+                link.events.clone(),
+            );
+            self.hold_thread = Some(
+                std::thread::Builder::new()
+                    .name("sledgehammer-hold".into())
+                    .spawn(move || watch_hold(&shared, &stop, &events))?,
+            );
+        }
+        if let Ok(mut slot) = self.shared.link.lock() {
+            *slot = Some(link);
+        }
+        Ok(())
+    }
+
+    /// `true` once a client has ended the session with `end`.
+    #[must_use]
+    pub fn session_ended(&self) -> bool {
+        self.shared.has_ended()
+    }
+
+    /// Plays started and pictures taken in this session so far.
+    #[must_use]
+    pub fn session_counts(&self) -> (u64, u32) {
+        (
+            self.shared.plays.load(Ordering::Acquire),
+            self.shared
+                .with_link(|l| l.shooter.count())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Ends the session from the game's side (the recording's time limit, or the game
+    /// exiting): later `play` and `screenshot` requests are refused, and the play in
+    /// progress is stopped and given a moment (at most a quarter of a second) to
+    /// release every key it holds. It does not join the play's thread, which could
+    /// hang the exit of the game.
+    pub fn end_session(&self) {
+        self.shared.ended.store(true, Ordering::Release);
+        self.shared.release_input();
     }
 
     /// Stops the server and disarms any watchpoints.
@@ -446,6 +792,9 @@ impl LiveServer {
             unsafe { CloseHandle(h) };
         }
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.hold_thread.take() {
             let _ = t.join();
         }
     }

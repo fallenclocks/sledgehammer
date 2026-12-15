@@ -29,7 +29,6 @@ use windows_sys::Win32::System::Threading::{
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::{rebase, Aggregator, KeyTracker};
 
@@ -136,7 +135,7 @@ impl EventSink {
         }
     }
 
-    fn drain(&self) -> Vec<(String, String)> {
+    pub(crate) fn drain(&self) -> Vec<(String, String)> {
         self.0
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -260,6 +259,11 @@ impl Recorder {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
+    /// Requests the final window without waiting for the worker.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Stops, writes the last window and closes the file.
     ///
     /// # Errors
@@ -371,10 +375,12 @@ impl Sampler<'_> {
             if got != 0 {
                 let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
                 len = end.saturating_sub(rsp).min(self.stack_copy as u64);
-                // SAFETY: [rsp, rsp + len) lies in the committed region that holds rsp (the
-                // thread's stack above its stack pointer), and `copy` has room for
-                // `stack_copy` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, copy, len as usize) };
+                // SAFETY: the preallocated stack has room for stack_copy bytes.
+                let buf = unsafe { std::slice::from_raw_parts_mut(copy, len as usize) };
+                if !crate::live::guarded_read(rsp, buf) {
+                    // Fall through to ResumeThread even on a partial read.
+                    len = 0;
+                }
             }
         }
         // SAFETY: Balances the SuspendThread above.
@@ -524,18 +530,10 @@ impl Drop for Threads {
     }
 }
 
-/// `true` when the foreground window belongs to this process.
+/// `true` when the window in front is the game's: one of this process's, and not its
+/// console.
 pub(crate) fn game_has_focus() -> bool {
-    // SAFETY: Plain queries with no preconditions.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &raw mut pid);
-        pid == GetCurrentProcessId()
-    }
+    crate::capture::game_in_front()
 }
 
 /// `true` while `vk` is down.
@@ -629,6 +627,9 @@ fn run(
             last_refresh = Some(Instant::now());
         }
         for &h in &handles {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(frames) = sampler.sample(h) {
                 counters.samples.fetch_add(1, Ordering::Relaxed);
                 if !frames.is_empty() {
@@ -690,6 +691,30 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_a_live_thread() {
+        use std::os::windows::io::AsRawHandle;
+        let module = Module::current().unwrap();
+        let stack_copy = 32 * 1024;
+        let mut sampler = Sampler {
+            module: &module,
+            max_depth: 16,
+            stack: vec![0; (stack_copy + SLACK).div_ceil(16)],
+            stack_copy,
+            frames: Vec::with_capacity(16),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            std::thread::park();
+        });
+        rx.recv().unwrap();
+        let sampled = sampler.sample(worker.as_raw_handle()).is_some();
+        worker.thread().unpark();
+        worker.join().unwrap();
+        assert!(sampled);
+    }
 
     #[test]
     fn start_signal_wakes_on_set_and_early_drop() {

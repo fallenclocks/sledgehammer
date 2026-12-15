@@ -1,6 +1,6 @@
 //! `sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>]
-//! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]`: an MCP
-//! server on stdio.
+//! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]
+//! [--free-play] [--directions <directions.json>]`: an MCP server on stdio.
 //!
 //! `--recordings` (normally the self-test bundle's `local\selftest`) loads every trace
 //! and in-game harvest of this EXE build found under the folder at startup and merges
@@ -19,6 +19,20 @@
 //! title when the EXE's file name does not; `--install <dir>` adds the game folder's
 //! files to the recognition signals.
 //!
+//! `--free-play` lets the model send play scripts of its own into the game
+//! (`live_play`) during an AI session, which only the developer can start
+//! (`Record-<game>.cmd -AiSession`). Without it the model can look
+//! (`live_screenshot`), read the growing trace (`live_trace`) and end the session
+//! (`live_end`), and sends no input.
+//!
+//! `--directions <directions.json>` binds the run directions of this game (see
+//! `sledgehammer_discover::run_directions`) and adds the `session_*` tools: in an AI
+//! session the model then sends only the actions the directions list, one at a time,
+//! each from the state it last confirmed on a picture, and every action is written
+//! to a private journal under `.sledgehammer-local\`. Directions that name an engine
+//! pack need that pack with `--pack`; a game whose pack refuses discovery probes
+//! gets no session, and the server does not start.
+//!
 //! `--project` attaches a discovery project of the same build (from
 //! `sledgehammer-discover run`) and adds the paged evidence tools.
 //!
@@ -33,13 +47,13 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>]";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--free-play] [--directions <directions.json>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|v| v == "--research-only") {
         return match sledgehammer_mcp::research::Research::open(&args[1..]) {
-            Ok(server) => serve(|m| server.handle(m)),
+            Ok(server) => serve(|m| server.handle(m).into_iter().collect()),
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::from(1)
@@ -56,6 +70,8 @@ fn main() -> ExitCode {
     let mut packs: Vec<String> = Vec::new();
     let mut title: Option<String> = None;
     let mut install: Option<PathBuf> = None;
+    let mut free_play = false;
+    let mut directions: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -71,6 +87,16 @@ fn main() -> ExitCode {
             }
             "--title" => title = it.next().cloned(),
             "--install" => install = it.next().map(PathBuf::from),
+            "--free-play" => free_play = true,
+            "--directions" => {
+                // Never a server that quietly has no directions: with --free-play it
+                // would let the model write its own input.
+                let Some(path) = it.next() else {
+                    eprintln!("error: --directions needs the path of a directions file\n{USAGE}");
+                    return ExitCode::from(1);
+                };
+                directions = Some(path.clone());
+            }
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -115,27 +141,30 @@ fn main() -> ExitCode {
     if let Some(name) = live_pipe {
         session.set_live_link(sledgehammer_mcp::pipe_link(name));
     }
-    if !packs.is_empty() {
-        let mut loaded = Vec::new();
-        for p in &packs {
-            match std::fs::read(p)
-                .map_err(|e| e.to_string())
-                .and_then(|b| sledgehammer_discover::engine_pack::Pack::parse(&b))
-            {
-                Ok(pack) => loaded.push(pack),
-                Err(e) => {
-                    eprintln!("error: --pack {p}: {e}");
-                    return ExitCode::from(1);
-                }
+    if free_play {
+        session.allow_free_play();
+    }
+    let mut loaded = Vec::new();
+    for p in &packs {
+        match std::fs::read(p)
+            .map_err(|e| e.to_string())
+            .and_then(|b| sledgehammer_discover::engine_pack::Pack::parse(&b))
+        {
+            Ok(pack) => loaded.push(pack),
+            Err(e) => {
+                eprintln!("error: --pack {p}: {e}");
+                return ExitCode::from(1);
             }
         }
-        let name = std::path::Path::new(&exe)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
+    }
+    let exe_name = std::path::Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if !loaded.is_empty() {
         if let Err(e) =
-            session.apply_pack_hazards(&loaded, &name, title.as_deref(), install.as_deref())
+            session.apply_pack_hazards(&loaded, &exe_name, title.as_deref(), install.as_deref())
         {
             eprintln!("error: --pack: {e}");
             return ExitCode::from(1);
@@ -143,6 +172,24 @@ fn main() -> ExitCode {
         if let Some(why) = session.probes_refused() {
             let why = why.to_owned();
             session.add_note(why);
+        }
+    }
+    // After the packs: their hazards decide whether a session may run at all.
+    if let Some(path) = &directions {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| session.direct(&b, &exe_name, &loaded))
+        {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("sledgehammer-mcp: --directions: {w}");
+                    session.add_note(w);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: --directions {path}: {e}");
+                return ExitCode::from(1);
+            }
         }
     }
     // Harvests: the one given, then every one under --recordings, merged.
@@ -213,10 +260,16 @@ fn main() -> ExitCode {
         session.names().names.len()
     );
 
-    serve(|m| session.handle(m))
+    serve(|m| {
+        let mut out: Vec<Value> = session.handle(m).into_iter().collect();
+        out.extend(session.take_notifications());
+        out
+    })
 }
 
-fn serve(mut handle: impl FnMut(&Value) -> Option<Value>) -> ExitCode {
+/// Reads one JSON-RPC message per line and writes what `handle` answers: the reply,
+/// if the message was a request, then any notifications it caused.
+fn serve(mut handle: impl FnMut(&Value) -> Vec<Value>) -> ExitCode {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -224,20 +277,20 @@ fn serve(mut handle: impl FnMut(&Value) -> Option<Value>) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
+        let replies = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => handle(&msg),
-            Err(e) => Some(json!({
+            Err(e) => vec![json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": { "code": -32700, "message": format!("parse error: {e}") }
-            })),
+            })],
         };
-        if let Some(reply) = reply {
+        for reply in replies {
             if writeln!(stdout, "{reply}")
                 .and_then(|()| stdout.flush())
                 .is_err()
             {
-                break;
+                return ExitCode::SUCCESS;
             }
         }
     }

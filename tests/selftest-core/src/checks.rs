@@ -59,6 +59,15 @@ pub const RECORD_AUDIO: &str = "record.audio";
 /// is written when the play script ends or the game exits. In the dummy host it must
 /// find the host's save and load functions and not its decoy.
 pub const RECORD_OS_EVENTS: &str = "record.os_events";
+/// Record scenario, AI session: an AI runs the session over the live link. The core
+/// writes `started` when the link accepts its requests, and the result when the AI
+/// ends the session or the recording's time limit passes; the harness then closes the
+/// game. Not in the case list, like [`RECORD_HARVEST`].
+pub const RECORD_SESSION: &str = "record.session";
+/// Record scenario, AI session: one picture of the game window taken as a check, so
+/// the developer sees before the AI plays blind. Not in the case list; skipped when
+/// the game window is not in front.
+pub const RECORD_SCREENSHOT: &str = "record.screenshot";
 /// Crash scenario: with one patch of each mechanism in place, the crash report's
 /// `patched_rvas.json` lists them. The core writes `started` with what it installed
 /// (see [`ledger_expectation`]); the harness judges it from the crash report.
@@ -285,6 +294,49 @@ pub fn record_sampling(samples: u64, game_samples: u64, windows: u64) -> (Status
         "{samples} thread samples, {game_samples} with game functions on the stack, {windows} windows written"
     );
     (Status::from_ok(game_samples > 0 && windows > 0), detail)
+}
+
+/// `record.session`: how an AI session ended. Counts only: what the AI saw and did
+/// stays in the trace and the pictures. `recorder_error` is why the recorder failed,
+/// if it did.
+#[must_use]
+pub fn session_end(
+    ended_by_ai: bool,
+    recorder_error: Option<&str>,
+    plays: u64,
+    screenshots: u32,
+) -> (Status, String) {
+    let did = format!("{plays} plays and {screenshots} pictures");
+    match (recorder_error, ended_by_ai) {
+        (Some(e), _) => (
+            Status::Fail,
+            format!("the recorder failed, which ended the session after {did}: {e}"),
+        ),
+        (None, true) => (Status::Pass, format!("the AI ended it after {did}")),
+        (None, false) => (
+            Status::Pass,
+            format!("the recording's time limit ended it after {did}"),
+        ),
+    }
+}
+
+/// `record.screenshot`: the check picture of an AI session. `shot` is the picture's
+/// width, height, bytes and whether it is one flat colour.
+#[must_use]
+pub fn screenshot(shot: Result<(u32, u32, u64, bool), &str>) -> (Status, String) {
+    match shot {
+        Ok((w, h, bytes, false)) => (
+            Status::Pass,
+            format!("a {w}x{h} picture of the game window ({} KB)", bytes / 1024),
+        ),
+        Ok((w, h, _, true)) => (
+            Status::Pass,
+            format!(
+                "a {w}x{h} picture of the game window, all one colour: if the game shows more than that, it runs in exclusive full screen, which a picture cannot see (switch it to borderless or windowed)"
+            ),
+        ),
+        Err(e) => (Status::Skip, format!("no check picture: {e}")),
+    }
 }
 
 /// Start RVAs of the dummy host's save fixtures (`sh_dummy_lifecycle`).
@@ -555,6 +607,38 @@ mod tests {
             ledger_expectation(&[("inline_prologue", 0x1230), ("rdata_vtable_slot", 0x5008)]),
             "expect inline_prologue@0x1230 rdata_vtable_slot@0x5008"
         );
+    }
+
+    #[test]
+    fn an_ai_session_ends_by_the_ai_the_clock_or_a_failed_recorder() {
+        let (status, detail) = session_end(true, None, 12, 30);
+        assert_eq!(status, Status::Pass);
+        assert_eq!(detail, "the AI ended it after 12 plays and 30 pictures");
+        let (status, detail) = session_end(false, None, 0, 1);
+        assert_eq!(status, Status::Pass);
+        assert!(
+            detail.starts_with("the recording's time limit ended it"),
+            "{detail}"
+        );
+        let (status, detail) = session_end(true, Some("disk full"), 3, 4);
+        assert_eq!(status, Status::Fail);
+        assert!(detail.ends_with("disk full"), "{detail}");
+        // Outside the case list: the harness waits for it only in an AI session.
+        assert!(!cases(Scenario::Record).contains(&RECORD_SESSION));
+        assert!(!cases(Scenario::Record).contains(&RECORD_SCREENSHOT));
+    }
+
+    #[test]
+    fn the_check_picture_passes_warns_of_a_flat_one_and_skips_without_a_window() {
+        let (status, detail) = screenshot(Ok((1280, 720, 204_800, false)));
+        assert_eq!(status, Status::Pass);
+        assert_eq!(detail, "a 1280x720 picture of the game window (200 KB)");
+        let (status, detail) = screenshot(Ok((1280, 720, 9000, true)));
+        assert_eq!(status, Status::Pass);
+        assert!(detail.contains("exclusive full screen"), "{detail}");
+        let (status, detail) = screenshot(Err("the game window is not in front"));
+        assert_eq!(status, Status::Skip);
+        assert!(detail.contains("not in front"), "{detail}");
     }
 
     #[test]
