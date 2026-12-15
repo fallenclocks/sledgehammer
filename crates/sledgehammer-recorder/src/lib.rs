@@ -22,13 +22,18 @@
 //! plays: [`memscan`] value scans ("which address holds the ammo?") and hardware
 //! watchpoints ("which function writes it?"), in [`protocol`] messages.
 //!
+//! In an AI-run session (the developer starts the recording as one) the same pipe
+//! also replays short scripts into the game and takes pictures of the game window:
+//! [`shots`] stores them next to the trace and [`frame`] holds the picture code.
+//!
 //! An [`os_events::OsEventTap`] (Windows) wraps the framework's file policy and notes
 //! saves and loads with the call path of the thread that made them, for
 //! `sledgehammer_discover::lifecycle`.
 //!
 //! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`], [`memscan`],
-//! [`protocol`]) are platform-neutral and tested on any OS; the sampler, the player, the
-//! harvester and the live link are Windows-only.
+//! [`protocol`], [`frame`], the store of [`shots`]) are platform-neutral and tested on
+//! any OS; the sampler, the player, the harvester, the screen capture and the live link
+//! are Windows-only.
 
 #![deny(missing_docs)]
 
@@ -38,9 +43,11 @@ use std::io::{self, Write};
 use sledgehammer_trace::TraceWriter;
 
 pub mod audio;
+pub mod frame;
 pub mod memscan;
 pub mod os_events;
 pub mod protocol;
+pub mod shots;
 pub use sledgehammer_trace::script;
 
 #[cfg(windows)]
@@ -50,6 +57,8 @@ pub use audio::{
     AUDIO_SYNC_SCHEMA,
 };
 
+#[cfg(windows)]
+mod capture;
 #[cfg(windows)]
 mod harvest;
 #[cfg(windows)]
@@ -67,9 +76,9 @@ pub use harvest::{
     HarvestSummary, Harvester,
 };
 #[cfg(windows)]
-pub use live::LiveServer;
+pub use live::{LiveServer, SessionLink};
 #[cfg(windows)]
-pub use player::{PlayOutcome, Player};
+pub use player::{PlayOptions, PlayOutcome, Player};
 #[cfg(windows)]
 pub use sampler::{EventSink, Recorder, RecorderConfig, RecorderStats};
 pub use watch_promote::{

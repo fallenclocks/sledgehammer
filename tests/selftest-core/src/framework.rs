@@ -11,8 +11,10 @@ use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
 use sledgehammer_recorder::os_events::{OsEventTap, SaveFolders};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
+use sledgehammer_recorder::shots::{Shooter, Shot, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use sledgehammer_recorder::{
-    AudioConfig, AudioError, AudioRecorder, Harvester, LiveServer, Player, Recorder, RecorderConfig,
+    AudioConfig, AudioError, AudioRecorder, Harvester, LiveServer, PlayOptions, Player, Recorder,
+    RecorderConfig, SessionLink,
 };
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
@@ -28,6 +30,12 @@ const PAUSE_KEY: u32 = 0x13;
 /// Detail of the primitives cases in a process without the host's fixtures.
 const NO_FIXTURES: &str =
     "no primitives fixtures in this process: only the dummy host exports them";
+
+/// How long the exit of the game waits for a play script to let go of its keys.
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
+
+/// What the developer reads when an AI session starts.
+const SESSION_STARTED: &str = "an AI may play and take pictures over the live link until it ends the session or the recording's time limit passes; press Pause in the game to hold its input, and again to release it";
 
 /// How long the crash watcher may take to start before `crashwatch.watcher` fails.
 const WATCHER_GRACE: Duration = Duration::from_secs(20);
@@ -84,6 +92,13 @@ pub(crate) struct TestCore {
     os_tap: Option<Arc<OsEventTap>>,
     /// The operating-system labels were written (once per launch).
     os_events_done: bool,
+    /// Record scenario: takes the pictures of an AI session and of a play script's
+    /// `screenshot` steps.
+    shooter: Option<Arc<Shooter>>,
+    /// Record scenario: an AI session is attached to the live link and has not ended.
+    ai_session: bool,
+    /// The check picture of an AI session, taken off the frame thread.
+    shot_check: Option<std::thread::JoinHandle<Result<Shot, String>>>,
 }
 
 impl TestCore {
@@ -111,6 +126,9 @@ impl TestCore {
             ledger_set: None,
             os_tap: None,
             os_events_done: false,
+            shooter: None,
+            ai_session: false,
+            shot_check: None,
         }
     }
 
@@ -510,6 +528,18 @@ impl TestCore {
                         },
                     }
                 }
+                let wants_pictures =
+                    self.plan.ai_session || self.script.as_ref().is_some_and(|t| t.screenshots > 0);
+                if wants_pictures {
+                    // Pictures carry the trace's time, so they wait for its clock.
+                    if let Some(started) = r.wait_started(Duration::from_secs(2)) {
+                        self.shooter = Some(Arc::new(Shooter::new(
+                            self.root.join("_runtime/traces"),
+                            &self.plan.nonce,
+                            started,
+                        )));
+                    }
+                }
                 self.recorder = Some(r);
                 let detail = format!(
                     "writing {} ({} ms windows, {}); press Pause to drop a marker",
@@ -527,8 +557,120 @@ impl TestCore {
         }
     }
 
+    /// Record scenario, AI session: lets the live link answer `play`, `screenshot` and
+    /// `end`. It starts once the recording's own checks are settled, so nothing an AI
+    /// does (ending the session at once, for one) can change them. A failure is written
+    /// as the session's result, so the harness closes the game instead of waiting for
+    /// an AI that cannot reach it.
+    fn attach_ai_session(&mut self) {
+        let trace = self
+            .root
+            .join("_runtime/traces")
+            .join(format!("{}.shtrace", self.plan.nonce));
+        let (status, detail) = match (
+            self.recorder.as_ref(),
+            self.shooter.clone(),
+            self.live.as_mut(),
+        ) {
+            (None, _, _) => (Status::Fail, "the recorder did not start".to_string()),
+            (_, None, _) => (
+                Status::Fail,
+                "the recorder's clock did not start within 2 s, so pictures would have no time"
+                    .to_string(),
+            ),
+            (_, _, None) => (Status::Fail, "the live link is not open".to_string()),
+            (Some(r), Some(shooter), Some(live)) => {
+                let link = SessionLink {
+                    events: r.events(),
+                    trace,
+                    shooter,
+                    input: true,
+                };
+                match live.attach_session(link) {
+                    Ok(()) => {
+                        self.ai_session = true;
+                        r.events().push("session", "an AI session started");
+                        (Status::Started, SESSION_STARTED.to_string())
+                    }
+                    Err(e) => (Status::Fail, format!("could not start: {e}")),
+                }
+            }
+        };
+        self.case(RECORD_SESSION, status, &detail);
+    }
+
+    /// Record scenario, AI session: takes one picture as a check, off the frame thread
+    /// (the copy and the JPEG take tens of milliseconds).
+    fn start_shot_check(&mut self) {
+        let Some(shooter) = self.shooter.clone() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("sledgehammer-shot-check".into())
+            .spawn(move || shooter.shoot("selfcheck", DEFAULT_MAX_SIDE, DEFAULT_QUALITY, false));
+        match spawned {
+            Ok(t) => self.shot_check = Some(t),
+            Err(e) => {
+                let (status, detail) = checks::screenshot(Err(&e.to_string()));
+                self.case(RECORD_SCREENSHOT, status, &detail);
+            }
+        }
+    }
+
+    fn poll_shot_check(&mut self) {
+        if !self.shot_check.as_ref().is_some_and(|t| t.is_finished()) {
+            return;
+        }
+        let Some(t) = self.shot_check.take() else {
+            return;
+        };
+        let shot = t
+            .join()
+            .unwrap_or_else(|_| Err("the picture thread panicked".to_string()));
+        let (status, detail) = checks::screenshot(
+            shot.as_ref()
+                .map(|s| (s.width, s.height, s.bytes, s.blank))
+                .map_err(String::as_str),
+        );
+        self.case(RECORD_SCREENSHOT, status, &detail);
+    }
+
+    /// Record scenario, AI session: once the AI has ended the session or the
+    /// recording's time limit has passed, stops the input and the recorder and reports
+    /// it; the harness then closes the game.
+    fn poll_session(&mut self) {
+        if !self.ai_session {
+            return;
+        }
+        let Some(live) = &self.live else { return };
+        let ended_by_ai = live.session_ended();
+        let recording = self.recorder.as_ref().is_some_and(Recorder::is_running);
+        if !ended_by_ai && recording {
+            return;
+        }
+        self.ai_session = false;
+        // No more plays or pictures, and no key stays down.
+        live.end_session();
+        let (plays, screenshots) = live.session_counts();
+        // Not at process exit: join both, so the trace and the audio are complete
+        // before the harness closes the game.
+        if let Some(r) = &self.recorder {
+            r.request_stop();
+        }
+        let _ = self.audio.take().map(AudioRecorder::stop);
+        let failed = match self.recorder.take().map(Recorder::stop) {
+            Some(Err(e)) => Some(e.to_string()),
+            _ => None,
+        };
+        self.finish_os_events();
+        let (status, detail) =
+            checks::session_end(ended_by_ai, failed.as_deref(), plays, screenshots);
+        self.case(RECORD_SESSION, status, &detail);
+    }
+
     /// Record scenario: reports the frames and whether the recorder is sampling, then
     /// writes `done`. The recorder keeps going until its time limit or the game exits.
+    /// A play script and an AI session start here, after the recording's own checks.
     fn finish_record(&mut self) {
         let (status, detail) = checks::present_frames(
             self.ticks,
@@ -546,6 +688,12 @@ impl TestCore {
         self.case(RECORD_SAMPLING, status, &detail);
         self.finish();
         self.start_script();
+        if self.plan.ai_session {
+            self.attach_ai_session();
+        }
+        if self.ai_session {
+            self.start_shot_check();
+        }
     }
 
     /// Record scenario: replays the play script, if the plan has one.
@@ -555,7 +703,11 @@ impl TestCore {
                 self.case(
                     RECORD_SCRIPT,
                     Status::Skip,
-                    "no play script: recording free play",
+                    if self.plan.ai_session {
+                        "no play script: an AI plays over the live link"
+                    } else {
+                        "no play script: recording free play"
+                    },
                 );
             }
             return;
@@ -581,7 +733,12 @@ impl TestCore {
                 "playing now"
             }
         );
-        match Player::start(t, rec.events(), start_key) {
+        let options = PlayOptions {
+            start_key,
+            shooter: self.shooter.clone(),
+            ..PlayOptions::default()
+        };
+        match Player::start_with(t, rec.events(), options) {
             Ok(p) => {
                 self.player = Some(p);
                 self.case(RECORD_SCRIPT, Status::Started, &detail);
@@ -599,9 +756,22 @@ impl TestCore {
         let Some(p) = self.player.take() else { return };
         let out = p.stop();
         let detail = format!(
-            "{} actions sent, {} s paused while the game was not in focus",
+            "{} actions sent, {} s paused while the game was not in focus{}{}",
             out.actions,
-            out.paused_ms / 1000
+            out.paused_ms / 1000,
+            if out.screenshots > 0 {
+                format!(", {} pictures taken", out.screenshots)
+            } else {
+                String::new()
+            },
+            if out.refused_clicks > 0 {
+                format!(
+                    ", {} clicks not sent (the pointer was outside the game window)",
+                    out.refused_clicks
+                )
+            } else {
+                String::new()
+            }
         );
         // Not at process exit: join both, so the trace and the audio are complete
         // before the harness closes the game.
@@ -818,6 +988,8 @@ impl Framework for TestCore {
             Scenario::Record => {
                 self.poll_harvest();
                 self.poll_script();
+                self.poll_shot_check();
+                self.poll_session();
             }
             _ => {}
         }
@@ -830,6 +1002,14 @@ impl Framework for TestCore {
     }
 
     fn shutdown(&mut self) {
+        // Before anything else: no key or button an AI or a script holds stays down
+        // once the game is gone.
+        if let Some(live) = &self.live {
+            live.end_session();
+        }
+        if let Some(p) = &self.player {
+            let _ = p.stop_within(RELEASE_WAIT);
+        }
         self.stop_recording();
         drop(self.player.take());
         drop(self.harvester.take());

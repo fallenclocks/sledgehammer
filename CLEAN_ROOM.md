@@ -38,7 +38,8 @@ CI enforces it with the job "Release guards" (`scripts/release-guard.py`):
 
 - Anything that touches a real game runs on a maintainer's own machine with a legally owned copy. Hosted CI never sees a game. This public repository never gets a self-hosted runner.
 - Real-game runs report results only: pass or fail, IDs, hashes and our own messages.
-- The CI job "Repo content guard" (`scripts/content-guard.sh`) fails a pull request that tracks a file with a game or binary extension, a file with a Windows or Linux executable header (`MZ`, `ELF`) under any name, any file over 1 MiB, or anything under `.sledgehammer-local/`. Run it locally before pushing.
+- An AI-run recording session (`-AiSession`) takes pictures of the game window so the model can see which screen the game is on. They are saved in the run folder on the developer's own machine and shown to the model the developer chose to run the session with, and go nowhere else: not into the repository, a pull request, an issue or CI.
+- The CI job "Repo content guard" (`scripts/content-guard.sh`) fails a pull request that tracks a file with a game or binary extension, a picture (`.jpg`, `.png` and the like), a file with a Windows or Linux executable header (`MZ`, `ELF`) under any name, any file over 1 MiB, or anything under `.sledgehammer-local/`. Run it locally before pushing.
 
 ## If something slips through
 

@@ -20,9 +20,11 @@
 //!
 //! Each step does exactly one thing: `wait_ms`, `press` (a key or `A+B` combo, held
 //! `ms` milliseconds, default 80), `hold` (the same with `ms` required), `mouse_move`
-//! (relative `[dx, dy]`), `click` (`left` or `right`), `marker` (a label), or `repeat`
-//! (`steps` that many times). Key names are those of the trace tools (`W`, `SPACE`,
-//! `SHIFT`, `MOUSE_LEFT`, `F5`, ...).
+//! (relative `[dx, dy]`), `click` (`left` or `right`), `marker` (a label), `screenshot`
+//! (a label; the recorder saves a picture of the game window next to the trace, when
+//! the developer started the recording with screenshots allowed), or `repeat` (`steps`
+//! that many times). Key names are those of the trace tools (`W`, `SPACE`, `SHIFT`,
+//! `MOUSE_LEFT`, `F5`, ...).
 
 use crate::query::key_code;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,30 @@ pub const MAX_ACTIONS: usize = 100_000;
 pub const MAX_DEPTH: usize = 4;
 /// Default press length.
 pub const DEFAULT_PRESS_MS: u64 = 80;
+/// Longest screenshot label: it becomes part of a file name.
+pub const MAX_SHOT_LABEL: usize = 40;
+/// The `script` event the player writes when a script ran to its end.
+pub const EVENT_END: &str = "end";
+/// The `script` event the player writes when a script was stopped early.
+pub const EVENT_STOPPED: &str = "stopped";
+/// The `script` event the player writes when input continues after a pause (the game
+/// was not in front, or the developer held the input).
+pub const EVENT_RESUMED: &str = "resumed";
+/// The player's own one-word `script` events. A marker with one of these names could
+/// not be told from them in the trace.
+pub const PLAYER_EVENTS: [&str; 3] = [EVENT_END, EVENT_STOPPED, EVENT_RESUMED];
+
+/// `true` for a label a screenshot may carry: 1 to [`MAX_SHOT_LABEL`] of
+/// `a-z A-Z 0-9 . _ -`, not starting with a dot. It becomes part of a file name.
+#[must_use]
+pub fn shot_label_ok(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_SHOT_LABEL
+        && !label.starts_with('.')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 /// A play script as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +98,9 @@ pub struct Step {
     /// Write a `script` event with this label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
+    /// Save a picture of the game window, named with this label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
     /// Run `steps` this many times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat: Option<u32>,
@@ -95,6 +124,8 @@ pub enum ActionKind {
     MouseUp(bool),
     /// A `script` event.
     Marker(String),
+    /// A picture of the game window, with this label.
+    Screenshot(String),
 }
 
 /// An action at a time, in ms from the start of the script.
@@ -117,6 +148,8 @@ pub struct Timeline {
     pub duration_ms: u64,
     /// Markers in the script, counting repeats.
     pub markers: usize,
+    /// Screenshot steps in the script, counting repeats.
+    pub screenshots: usize,
 }
 
 /// Parses and expands a script.
@@ -141,6 +174,7 @@ pub fn expand(script: &Script) -> Result<Timeline, String> {
         actions: Vec::new(),
         duration_ms: 0,
         markers: 0,
+        screenshots: 0,
     };
     let mut now = 0u64;
     walk(&script.steps, 0, "steps", &mut now, &mut t)?;
@@ -199,6 +233,7 @@ fn walk(
             s.mouse_move.is_some(),
             s.click.is_some(),
             s.marker.is_some(),
+            s.screenshot.is_some(),
             s.repeat.is_some(),
         ]
         .iter()
@@ -206,7 +241,7 @@ fn walk(
         .count();
         if set != 1 {
             return Err(format!(
-                "{at}: a step needs exactly one of wait_ms, press, hold, mouse_move, click, marker, repeat"
+                "{at}: a step needs exactly one of wait_ms, press, hold, mouse_move, click, marker, screenshot, repeat"
             ));
         }
         if s.ms.is_some() && s.press.is_none() && s.hold.is_none() {
@@ -249,6 +284,14 @@ fn walk(
             }
             t.markers += 1;
             push(t, *now, ActionKind::Marker(label))?;
+        } else if let Some(label) = &s.screenshot {
+            if !shot_label_ok(label) {
+                return Err(format!(
+                    "{at}: a screenshot label is 1 to {MAX_SHOT_LABEL} of a-z A-Z 0-9 . _ -"
+                ));
+            }
+            t.screenshots += 1;
+            push(t, *now, ActionKind::Screenshot(label.clone()))?;
         } else if let (Some(n), Some(inner)) = (s.repeat, &s.steps) {
             for _ in 0..n {
                 walk(inner, depth + 1, &format!("{at}.steps"), now, t)?;
@@ -339,6 +382,8 @@ pub fn describe(step: &Step) -> String {
         format!("click the {b} mouse button")
     } else if let Some(m) = &step.marker {
         format!("marker {m}")
+    } else if let Some(label) = &step.screenshot {
+        format!("take a screenshot ({label})")
     } else if let (Some(n), Some(inner)) = (step.repeat, &step.steps) {
         let inner: Vec<String> = inner.iter().map(describe).collect();
         format!("{n} times: {}", inner.join(", "))

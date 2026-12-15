@@ -148,7 +148,7 @@ fn a_step_reads_as_words() {
     let words: Vec<String> = steps(
         r#"[ { "press": "M" }, { "press": "E", "ms": 400 }, { "hold": "SHIFT+W", "ms": 2000 },
              { "wait_ms": 500 }, { "mouse_move": [200, -10] }, { "click": "right" },
-             { "marker": "jump" },
+             { "marker": "jump" }, { "screenshot": "in-the-air" },
              { "repeat": 3, "steps": [ { "press": "SPACE" }, { "wait_ms": 1500 } ] } ]"#,
     )
     .iter()
@@ -164,7 +164,52 @@ fn a_step_reads_as_words() {
             "move the mouse by 200, -10",
             "click the right mouse button",
             "marker jump",
+            "take a screenshot (in-the-air)",
             "3 times: press SPACE, wait 1500 ms",
         ]
     );
+}
+
+#[test]
+fn a_screenshot_step_is_an_action_with_a_file_safe_label() {
+    let t = parse(
+        r#"{ "steps": [ { "press": "SPACE" }, { "wait_ms": 300 }, { "screenshot": "in-the-air" },
+                        { "repeat": 2, "steps": [ { "screenshot": "after" }, { "wait_ms": 100 } ] } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(t.screenshots, 3);
+    assert_eq!(t.markers, 0);
+    let shots: Vec<(u64, &str)> = t
+        .actions
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActionKind::Screenshot(label) => Some((a.at, label.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shots,
+        [
+            (DEFAULT_PRESS_MS + 300, "in-the-air"),
+            (DEFAULT_PRESS_MS + 300, "after"),
+            (DEFAULT_PRESS_MS + 400, "after")
+        ]
+    );
+
+    for bad in [
+        "",
+        "..",
+        ".hidden",
+        "a/b",
+        "a\\b",
+        "a b",
+        "c:x",
+        &"x".repeat(41),
+    ] {
+        let script = serde_json::json!({ "steps": [ { "screenshot": bad } ] }).to_string();
+        let err = parse(&script).unwrap_err();
+        assert!(err.contains("a screenshot label is"), "{bad:?}: {err}");
+    }
+    // One thing per step.
+    assert!(parse(r#"{ "steps": [ { "screenshot": "a", "marker": "b" } ] }"#).is_err());
 }

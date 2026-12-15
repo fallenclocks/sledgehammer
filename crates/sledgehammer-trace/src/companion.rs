@@ -39,6 +39,9 @@ pub enum Keep {
     Marker,
     /// Around a high-change interval.
     HighChange,
+    /// Asked for: a `screenshot` step of a play script, or a request over the live
+    /// link during an AI-run session.
+    Requested,
 }
 
 /// Why there are no frames for a while.

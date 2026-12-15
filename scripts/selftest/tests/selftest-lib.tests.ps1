@@ -253,6 +253,56 @@ Assert-That ($repeated.record_harvest_every_seconds -eq 600) 'the harvest interv
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @(); Harvests = @(); HarvestSeconds = 120 })
 Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' -and $_.status -eq 'WARN' }).Count -eq 1) 'a missing harvest file warns'
 
+Write-Host 'AI session'
+Assert-That (-not $rec.Contains('ai_session')) 'a recording is not an AI session unless asked'
+$ai = New-Plan $dummy 'record' 'abc' 'x.exe' 600 '' $false 0 0 $true
+Assert-That ($ai.ai_session -eq $true -and $ai.record_seconds -eq 600 -and -not $ai.Contains('play_script')) 'the AI session plan sets ai_session and keeps the time limit'
+Assert-That (-not (New-Plan $dummy 'full' 'abc' 'x.exe' 0 '' $false 0 0 $true).Contains('ai_session')) 'other scenarios never get ai_session'
+Assert-That ((Get-AiSessionNotice 20) -match 'Press Pause' -and (Get-AiSessionNotice 20) -match 'after 20 min') 'the notice names the hold key and the time limit'
+Assert-That (-not (Test-AiSessionOver $null)) 'no session case yet: keep waiting'
+Assert-That (-not (Test-AiSessionOver ([pscustomobject]@{ status = 'started' }))) 'a started session is still running'
+Assert-That (Test-AiSessionOver ([pscustomobject]@{ status = 'PASS' })) 'an ended session ends the launch'
+Assert-That (Test-AiSessionOver ([pscustomobject]@{ status = 'FAIL' })) 'a session that could not start ends the launch'
+function SessionLaunch($cases, $frames = @()) {
+    $lines = @([pscustomobject]@{ type = 'run_start'; cases = @() })
+    foreach ($c in $cases) { $lines += [pscustomobject]@{ type = 'case'; id = $c[0]; status = $c[1]; detail = $c[2] } }
+    return [pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = $lines; CrashCheck = $null; Dir = 'x'; Traces = @(); AiSession = $true; Frames = $frames }
+}
+$rows = Get-LaunchRows (SessionLaunch @(@('record.session', 'started', 'an AI may play'), @('record.screenshot', 'SKIP', 'no check picture: the game window is not in front'), @('record.session', 'PASS', 'the AI ended it after 3 plays and 4 pictures')))
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.session' -and $_.status -eq 'PASS' -and $_.detail -match '3 plays' }).Count -eq 1) 'an ended AI session is a PASS row with its counts'
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.screenshot' -and $_.status -eq 'SKIP' }).Count -eq 1) 'the check picture row keeps its status'
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.pictures' }).Count -eq 0) 'no pictures row without pictures'
+$rows = Get-LaunchRows (SessionLaunch @(, @('record.session', 'started', 'an AI may play')))
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.session' -and $_.status -eq 'WARN' }).Count -eq 1) 'a game closed before the session ended warns'
+$rows = Get-LaunchRows (SessionLaunch @(, @('record.session', 'FAIL', 'the live link is not open')))
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.session' }).Count -eq 1 -and @($rows | Where-Object { $_.id -eq 'record.session' })[0].status -eq 'FAIL') 'a session that could not start is one FAIL row'
+$rows = Get-LaunchRows (SessionLaunch @())
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.session' -and $_.status -eq 'FAIL' -and $_.detail -match 'never started' }).Count -eq 1) 'a core that never mentions the session fails it'
+$plainRows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = ''; Lines = @(); CrashCheck = $null; Dir = 'x'; Traces = @() })
+Assert-That (@($plainRows | Where-Object { $_.id -like 'record.session' -or $_.id -eq 'record.screenshot' -or $_.id -eq 'record.pictures' }).Count -eq 0) 'a recording without -AiSession gets no session rows'
+& {
+    $work = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    try {
+        $traces = Join-Path $work 'traces'; $launchDir = Join-Path $work 'launch'
+        New-Item -ItemType Directory -Force -Path (Join-Path $traces 'frames'), $launchDir | Out-Null
+        $none = Copy-LaunchPictures (Join-Path $work 'nowhere') $launchDir
+        Assert-That ($none.Count -eq 0) 'no pictures folder copies nothing'
+        Set-Content -LiteralPath (Join-Path $traces 'visual.jsonl') -Value '{"type":"frame"}'
+        Set-Content -LiteralPath (Join-Path $traces 'frames/abc-000001-shot.jpg') -Value 'xx'
+        Set-Content -LiteralPath (Join-Path $traces 'frames/abc-000002-map.jpg') -Value 'yyyy'
+        Set-Content -LiteralPath (Join-Path $traces 'frames/notes.txt') -Value 'not a picture'
+        $copied = Copy-LaunchPictures $traces $launchDir
+        Assert-That ($copied.Count -eq 2) 'the pictures are copied, and only pictures'
+        Assert-That ((Test-Path -LiteralPath (Join-Path $launchDir 'visual.jsonl')) -and (Test-Path -LiteralPath (Join-Path $launchDir 'frames/abc-000002-map.jpg'))) 'the list and the frames folder land in the launch folder'
+        $rows = Get-LaunchRows (SessionLaunch @(, @('record.session', 'PASS', 'the AI ended it after 1 plays and 2 pictures')) $copied)
+        Assert-That (@($rows | Where-Object { $_.id -eq 'record.pictures' -and $_.status -eq 'PASS' -and $_.detail -match '^2 pictures' -and $_.detail -match 'stay on this PC' }).Count -eq 1) 'the pictures row counts them and says they stay local'
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
+}
+$html = ConvertTo-ReportHtml ([ordered]@{ run = 'r'; verdict = 'PASS'; scenarios = @('record'); exe_sha256 = 'abcdef0123456789'; core_sha256 = '0123' }) @((New-Row 'record' 'record.session' 'PASS' 'the AI ended it after 3 plays and 4 pictures')) 'dummy'
+Assert-That ($html -match 'AI session \(-AiSession\)') 'the report explains the AI session row'
+
 Write-Host 'firewall'
 $exe = 'C:\Games\FH6\ForzaHorizon6.exe'
 $rule = @{ Enabled = $true; Direction = 'Outbound'; Action = 'Block'; Program = $exe; Profiles = @('Any')

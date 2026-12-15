@@ -1,6 +1,6 @@
 //! `sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>]
-//! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]`: an MCP
-//! server on stdio.
+//! [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>]
+//! [--free-play]`: an MCP server on stdio.
 //!
 //! `--recordings` (normally the self-test bundle's `local\selftest`) loads every trace
 //! and in-game harvest of this EXE build found under the folder at startup and merges
@@ -19,6 +19,12 @@
 //! title when the EXE's file name does not; `--install <dir>` adds the game folder's
 //! files to the recognition signals.
 //!
+//! `--free-play` lets the model send play scripts of its own into the game
+//! (`live_play`) during an AI session, which only the developer can start
+//! (`Record-<game>.cmd -AiSession`). Without it the model can look
+//! (`live_screenshot`), read the growing trace (`live_trace`) and end the session
+//! (`live_end`), and sends no input.
+//!
 //! `--project` attaches a discovery project of the same build (from
 //! `sledgehammer-discover run`) and adds the paged evidence tools.
 //!
@@ -33,13 +39,13 @@ use serde_json::{json, Value};
 use sledgehammer_mcp::Session;
 
 const USAGE: &str =
-    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>]";
+    "usage: sledgehammer-mcp <game.exe> [--names <names.json>] [--recordings <dir>] [--harvest <harvest.json>] [--trace <file.shtrace>]... [--live-pipe <name>] [--project <dir>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--free-play]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|v| v == "--research-only") {
         return match sledgehammer_mcp::research::Research::open(&args[1..]) {
-            Ok(server) => serve(|m| server.handle(m)),
+            Ok(server) => serve(|m| server.handle(m).into_iter().collect()),
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::from(1)
@@ -56,6 +62,7 @@ fn main() -> ExitCode {
     let mut packs: Vec<String> = Vec::new();
     let mut title: Option<String> = None;
     let mut install: Option<PathBuf> = None;
+    let mut free_play = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -71,6 +78,7 @@ fn main() -> ExitCode {
             }
             "--title" => title = it.next().cloned(),
             "--install" => install = it.next().map(PathBuf::from),
+            "--free-play" => free_play = true,
             "--trace" => {
                 if let Some(t) = it.next() {
                     traces.push(t.clone());
@@ -114,6 +122,9 @@ fn main() -> ExitCode {
     }
     if let Some(name) = live_pipe {
         session.set_live_link(sledgehammer_mcp::pipe_link(name));
+    }
+    if free_play {
+        session.allow_free_play();
     }
     if !packs.is_empty() {
         let mut loaded = Vec::new();
@@ -213,10 +224,16 @@ fn main() -> ExitCode {
         session.names().names.len()
     );
 
-    serve(|m| session.handle(m))
+    serve(|m| {
+        let mut out: Vec<Value> = session.handle(m).into_iter().collect();
+        out.extend(session.take_notifications());
+        out
+    })
 }
 
-fn serve(mut handle: impl FnMut(&Value) -> Option<Value>) -> ExitCode {
+/// Reads one JSON-RPC message per line and writes what `handle` answers: the reply,
+/// if the message was a request, then any notifications it caused.
+fn serve(mut handle: impl FnMut(&Value) -> Vec<Value>) -> ExitCode {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -224,20 +241,20 @@ fn serve(mut handle: impl FnMut(&Value) -> Option<Value>) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
+        let replies = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => handle(&msg),
-            Err(e) => Some(json!({
+            Err(e) => vec![json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": { "code": -32700, "message": format!("parse error: {e}") }
-            })),
+            })],
         };
-        if let Some(reply) = reply {
+        for reply in replies {
             if writeln!(stdout, "{reply}")
                 .and_then(|()| stdout.flush())
                 .is_err()
             {
-                break;
+                return ExitCode::SUCCESS;
             }
         }
     }

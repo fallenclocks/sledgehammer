@@ -621,7 +621,7 @@ function Uninstall-Scratch($paths) {
     }
 }
 
-function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
+function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0, [bool]$aiSession = $false) {
     $plan = [ordered]@{
         nonce                   = $nonce
         scenario                = $scenario
@@ -649,13 +649,15 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
             $plan.play_script = 'play.json'
             $plan.play_start_now = $playStartNow
         }
+        # Only this switch lets an AI send input and take pictures over the live link.
+        if ($aiSession) { $plan.ai_session = $true }
         $saveDirs = @($prof.SaveDirsResolved | Where-Object { $_ })
         if ($saveDirs.Count -gt 0) { $plan.record_save_dirs = $saveDirs }
     }
     return $plan
 }
 
-function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0) {
+function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce, [string]$exeName, [int]$recordSeconds = 0, [string]$playScript = '', [bool]$playStartNow = $false, [int]$harvestSeconds = 0, [int]$harvestEverySeconds = 0, [bool]$aiSession = $false) {
     Uninstall-Scratch $paths
     $root = $paths.Root
     New-Item -ItemType Directory -Force -Path (Join-Path $root '_bin'), (Join-Path $root '_selftest') | Out-Null
@@ -671,7 +673,7 @@ function Install-Scratch($paths, $bins, $prof, [string]$scenario, [string]$nonce
     if ($scenario -eq 'record' -and $playScript) {
         Copy-Item -LiteralPath $playScript -Destination (Join-Path $root '_selftest\play.json') -Force
     }
-    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds
+    $plan = New-Plan $prof $scenario $nonce $exeName $recordSeconds $playScript $playStartNow $harvestSeconds $harvestEverySeconds $aiSession
     Write-Utf8 (Join-Path $root '_selftest\plan.json') ($plan | ConvertTo-Json -Depth 4)
 }
 
@@ -796,6 +798,37 @@ function Copy-LaunchCrashReport($scenario, $outcome, $exitCode, $crashDir, $laun
     return $null
 }
 
+# What the developer reads once an AI session is up.
+function Get-AiSessionNotice([int]$recordMinutes) {
+    return "    AI session: get into the game and leave it in front. The AI plays and takes pictures through the live link.`n" +
+        "    Press Pause in the game to hold its input, and Pause again to release it. Input reaches the game only while`n" +
+        "    its window is in front. The game closes when the AI ends the session, or after $recordMinutes min."
+}
+
+# An AI session is over once the core settled record.session: PASS (the AI or the time
+# limit ended it) or FAIL (it could not start, or the recorder failed).
+function Test-AiSessionOver($sessionCase) {
+    return [bool]($sessionCase -and $sessionCase.status -ne 'started')
+}
+
+# Copies visual.jsonl and the frames folder (the pictures of a recording) from the
+# game's scratch folder to the launch folder; returns the copied pictures.
+function Copy-LaunchPictures([string]$traceDir, [string]$launchDir) {
+    $copied = @()
+    $list = Join-Path $traceDir 'visual.jsonl'
+    if (Test-Path -LiteralPath $list) { Copy-Item -LiteralPath $list -Destination $launchDir -Force }
+    $from = Join-Path $traceDir 'frames'
+    if (Test-Path -LiteralPath $from) {
+        $to = Join-Path $launchDir 'frames'
+        New-Item -ItemType Directory -Force -Path $to | Out-Null
+        foreach ($f in @(Get-ChildItem -LiteralPath $from -Filter '*.jpg' -File -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $f.FullName -Destination $to -Force
+            $copied += Get-Item -LiteralPath (Join-Path $to $f.Name)
+        }
+    }
+    return , $copied
+}
+
 function Invoke-Launch($ctx, [string]$scenario) {
     $prof = $ctx.Profile
     $nonce = [guid]::NewGuid().ToString('N')
@@ -820,7 +853,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
     $recordMinutes = if ($ctx.RecordMinutes) { [int]$ctx.RecordMinutes } else { 20 }
     $harvestSeconds = [int](Get-Prop $ctx 'HarvestSeconds' 0)
     $harvestEverySeconds = 60 * [int](Get-Prop $ctx 'HarvestEvery' 0)
-    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow) $harvestSeconds $harvestEverySeconds
+    $aiSession = ($scenario -eq 'record') -and [bool](Get-Prop $ctx 'AiSession' $false)
+    Install-Scratch $ctx.Paths $ctx.Bins $prof $scenario $nonce (Split-Path -Leaf $ctx.ExePath) ($recordMinutes * 60) ([string]$ctx.PlayScript) ([bool]$ctx.PlayStartNow) $harvestSeconds $harvestEverySeconds $aiSession
     $resultsPath = Join-Path $ctx.Paths.Root $ResultsRel
     $crashDir = Join-Path $ctx.Paths.Root $CrashRel
 
@@ -888,14 +922,19 @@ function Invoke-Launch($ctx, [string]$scenario) {
             }
             if ($isDone -and $scenario -eq 'record') {
                 $scriptCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.script' }) | Select-Object -Last 1
+                $sessionCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.session' }) | Select-Object -Last 1
                 if (-not $recordNoticeShown) {
-                    if ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }
+                    if ($aiSession) { Write-Host (Get-AiSessionNotice $recordMinutes) }
+                    elseif ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }
                     elseif ($ctx.PlayScript) { Write-Host "    get into the game world, then press Pause to start the play script. Leave the game in focus; it closes when the script ends." }
                     else { Write-Host "    recording: play normally (press Pause to drop a marker), then quit the game. Stops by itself after $recordMinutes min." }
                     $recordNoticeShown = $true
                 }
                 # A play script that ended (or failed) ends the launch; the trace is complete.
                 if ($ctx.PlayScript -and $scriptCase -and $scriptCase.status -ne 'started') { $outcome = 'done'; break }
+                # So does an AI session the AI or its time limit ended, or one that could
+                # not start: the game is not left open for an AI that cannot reach it.
+                if ($aiSession -and (Test-AiSessionOver $sessionCase)) { $outcome = 'done'; break }
                 continue
             }
             if ($isDone -and $scenario -ne 'crash') {
@@ -948,6 +987,12 @@ function Invoke-Launch($ctx, [string]$scenario) {
             $osEvents += Get-Item -LiteralPath (Join-Path $launchDir $t.Name)
         }
     }
+    # Record scenario: the pictures an AI session or a play script took, and their
+    # list. They show the game, so like a crash report they stay on this PC.
+    $frames = @()
+    if ($scenario -eq 'record' -and (Test-Path -LiteralPath $traceDir)) {
+        $frames = Copy-LaunchPictures $traceDir $launchDir
+    }
     # Record scenario: the in-process harvest (strings, names and call edges; no code).
     $harvests = @()
     $harvestDir = Join-Path $ctx.Paths.Root '_runtime\harvest'
@@ -975,6 +1020,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
         HarvestSeconds = $harvestSeconds
         OsEvents   = $osEvents
         ExpectOsEvents = (@($prof.SaveDirsResolved | Where-Object { $_ }).Count -gt 0)
+        Frames     = $frames
+        AiSession  = $aiSession
     }
 }
 
@@ -1140,11 +1187,36 @@ function Get-LaunchRows($launch) {
                 $rows += New-Row $sc 'record.os_events' ([string]$last['record.os_events'].status) ([string]$last['record.os_events'].detail)
             }
         }
+        $rows += Get-AiSessionRows $sc $last ([bool](Get-Prop $launch 'AiSession' $false)) @(Get-Prop $launch 'Frames' @()) ([string]$launch.Dir)
     }
 
     if ($sc -eq 'full' -or $sc -eq 'late-boot') {
         $shut = @($lines | Where-Object { $_.type -eq 'shutdown' }).Count -gt 0
         $rows += New-Row $sc 'exit.shutdown' $(if ($shut) { 'PASS' } else { 'WARN' }) $(if ($shut) { 'the ExitProcess hook ran the shutdown' } else { "no shutdown line ($($launch.Close)): the game may end without ExitProcess" })
+    }
+    return , $rows
+}
+
+# Rows of an AI session (-AiSession), and of the pictures a recording took. A FAIL the
+# core wrote is already listed with the failures outside its case list.
+function Get-AiSessionRows([string]$sc, $last, [bool]$aiSession, $frames, [string]$dir) {
+    $rows = @()
+    if ($aiSession) {
+        if (-not $last.ContainsKey('record.session')) {
+            $rows += New-Row $sc 'record.session' 'FAIL' 'the core never started the AI session: the game ended before the recording''s own checks were done, or the test core is older than this harness'
+        } elseif ($last['record.session'].status -eq 'started') {
+            $rows += New-Row $sc 'record.session' 'WARN' 'the game closed before the AI ended the session; the trace up to then is kept'
+        } elseif ($last['record.session'].status -ne 'FAIL') {
+            $rows += New-Row $sc 'record.session' ([string]$last['record.session'].status) ([string]$last['record.session'].detail)
+        }
+        if ($last.ContainsKey('record.screenshot') -and $last['record.screenshot'].status -notin @('FAIL', 'started')) {
+            $rows += New-Row $sc 'record.screenshot' ([string]$last['record.screenshot'].status) ([string]$last['record.screenshot'].detail)
+        }
+    }
+    $pictures = @($frames | Where-Object { $_ })
+    if ($pictures.Count -gt 0) {
+        $kb = ($pictures | Measure-Object -Property Length -Sum).Sum / 1KB
+        $rows += New-Row $sc 'record.pictures' 'PASS' ("{0} pictures ({1:N0} KB) in {2}; they show the game, so they stay on this PC" -f $pictures.Count, $kb, (Join-Path $dir 'frames'))
     }
     return , $rows
 }
@@ -1183,6 +1255,9 @@ $CheckTitles = @{
     'record.harvest_file' = 'The harvest file (strings, names, call edges; no code) was copied to the run folder'
     'record.os_events'    = 'Saves and loads seen in the save folders, and the functions they point at (dummy host: the known save and load functions are found and the decoy is not)'
     'record.os_events_file' = 'The operating-system labels (function RVAs at each save, load and other file open) were copied to the run folder'
+    'record.session'      = 'AI session (-AiSession): the AI or the time limit ended it, with how many plays and pictures (WARN if the game closed first)'
+    'record.screenshot'   = 'AI session: one check picture of the game window (SKIP when the game was not in front)'
+    'record.pictures'     = 'The pictures of the recording were copied to the frames folder in the run folder (they show the game: private)'
 }
 
 function ConvertTo-ReportHtml($meta, $rows, [string]$gameName) {

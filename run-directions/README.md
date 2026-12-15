@@ -76,6 +76,24 @@ sledgehammer-discover directions plan run-directions/cyberpunk2077.json --pack p
 
 Nobody looks at the screen while a play script runs, so one trial that goes wrong shifts every later one. Use it where the routes are short and safe.
 
+## A session with the model watching
+
+In an AI session the model looks. The developer starts a recording with `-AiSession` (`.\Record-<game>.cmd -AiSession -RecordMinutes 60`), gets into the state the directions call `start`, and leaves the game in front. `sledgehammer-mcp`, started by the developer with `--free-play`, gives the model the session over the recorder's live link:
+
+| Tool | What the model does with it |
+| --- | --- |
+| `live_screenshot` | Takes a picture of the game window and compares it with the `looks_like` of the states |
+| `live_play` | Replays one short script: a marker with the action's ID, then the action's steps and its settle time |
+| `live_play_status` | Asks how the running script is doing, or stops it |
+| `live_trace` | Loads the trace written so far, so `trace_around` on a marker shows what ran after an action |
+| `live_end` | Ends the session: the recorder stops and the harness closes the game |
+
+The model reads what `directions brief` prints, looks, takes one listed action, and looks again. The picture after the action is the evidence that the action did what the directions say: a trial whose picture shows another state is thrown away and the model takes the route back, so one trial that goes wrong costs one trial.
+
+These tools do not read the directions. They refuse the keys every game refuses (the list under "Rules a check enforces"), send input only while the game window is in front and a click only while the pointer is over it, and stop while the developer holds the input with Pause. Keeping to the listed actions and the `never` rules is up to the model that read the brief. Without `--free-play` the model can look, read the trace and end the session, and sends no input.
+
+Pictures are saved beside the trace (`frames/` and `visual.jsonl`, each with its time on the trace clock). They show the game, so they stay on the developer's PC; a picture the model asks for is also sent to the AI service the developer uses.
+
 ## Rules a check enforces
 
 - Unknown fields are refused, the file is at most 1 MiB, and IDs are unique, at most 64 characters of `a-z 0-9 . _ -`.
