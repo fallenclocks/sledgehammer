@@ -3,16 +3,30 @@
 
 For CI, with the dummy host standing in for a game. The developer's side
 (selftest.ps1 -Scenario record -AiSession) is starting or already running; this
-script starts the MCP server on the game's EXE with --free-play, waits for the
-session, looks, plays, reads the growing trace and ends the session, and checks
-every answer on the way.
+script starts the MCP server on the game's EXE, waits for the session, and checks
+every answer on the way. It runs one of three things:
+
+* Free play (the default): the server is started with --free-play; the script looks,
+  plays scripts of its own, reads the growing trace and ends the session.
+* A directed session (--directions FILE): the server is started with the game's run
+  directions; the script reads the brief, looks, and then does what the session
+  tools say comes next, one listed action at a time with its picture and its
+  verdict, until the plan is done. It reads the score of the wish, ends the session
+  and checks the journal the server wrote. The script cannot see: it answers every
+  picture with the state the directions expect, which is right for the dummy host,
+  whose window never changes.
+* A review (--directions FILE --review REPORT --recordings DIR): no game. The server
+  loads the finished recording, and the script reads the directed session of an
+  earlier report back from its journal.
 
 A hosted runner cannot promise that the game's window is in front. With the window
-in front the script checks the pictures and that a key press goes out; without it,
-it checks that a picture is refused and that input waits and can be stopped. The
-report says which of the two it saw.
+in front the script checks the pictures and that input goes out; without it, it
+checks that a picture is refused and that nothing is sent. The report says which of
+the two it saw.
 
 usage: ai_session_smoke.py <sledgehammer-mcp> <game.exe> [--wait-s N] [--report FILE]
+       ai_session_smoke.py <sledgehammer-mcp> <game.exe> --directions FILE [--wait-s N] [--report FILE]
+       ai_session_smoke.py <sledgehammer-mcp> <game.exe> --directions FILE --review REPORT --recordings DIR
 """
 
 from __future__ import annotations
@@ -22,6 +36,7 @@ import base64
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -57,6 +72,19 @@ REFUSED_KEYS = (
     ("SHIFT+TAB", "SHIFT+TAB is not allowed: Shift+Tab opens the Steam or GOG overlay"),
     ("HYPER", "unknown key 'HYPER'"),
 )
+
+# The tools a server started with run directions adds.
+SESSION_TOOLS = ("session_brief", "session_look", "session_confirm", "session_next", "session_act", "session_score", "session_end")
+ENDED = "the session has ended"
+JOURNAL_SCHEMA = "sledgehammer.ai-session/1"
+# Quiet time the server puts before every action's marker.
+LEAD_MS = 1500
+# The span after a marker that the score reads.
+AFTER_MS = 500
+# Far more actions than the plan of the dummy host's directions holds.
+MAX_DIRECTED_ACTIONS = 60
+# A journal names its pictures and holds none: it stays small.
+MAX_JOURNAL_BYTES = 256 * 1024
 
 ToolCall = Callable[[str, dict[str, Any]], dict[str, Any]]
 
@@ -260,6 +288,256 @@ def run_session(
     return report
 
 
+def planned_trials(plan: dict[str, Any]) -> dict[str, int]:
+    """Trials a plan wants, by action: each wish's own action and its controls."""
+    wanted: dict[str, int] = {}
+    for row in plan.get("progress") or []:
+        wanted[str(row.get("action"))] = int(row.get("wanted", 0))
+        for control, count in (row.get("controls") or {}).items():
+            wanted[str(control)] = int((count or {}).get("wanted", 0))
+    return wanted
+
+
+def labelled_actions(wish: dict[str, Any]) -> list[str]:
+    """The actions whose trials are labels for a wish: its own, its negative, its competing ones."""
+    return [a for a in [wish.get("action"), wish.get("negative"), *wish.get("competing", [])] if a]
+
+
+def follow_plan(call: ToolCall, step: dict[str, Any], by_id: dict[str, Any], report: dict[str, Any], log: Callable[[str], None]) -> None:
+    """Does what the session tools say comes next until the plan is done: one listed
+    action, the picture taken after it, and the verdict on that picture."""
+    while step.get("do") != "session_score":
+        expect(step.get("do") == "session_act", f"the plan asked for {step.get('do')}: {step.get('why')}")
+        action = str(step.get("action"))
+        expect(action in by_id, f"the plan asked for {action}, which the directions do not list")
+        n = report["plays"]
+        expect(n < MAX_DIRECTED_ACTIONS, f"the plan did not end within {MAX_DIRECTED_ACTIONS} actions")
+        result = call("session_act", {"action": action})
+        sent = data_of("session_act", result)
+        report["plays"] += 1
+        expect((sent.get("trial"), sent.get("action")) == (n, action), f"action {n} ({action}) was answered as {sent.get('trial')} ({sent.get('action')})")
+        if sent.get("playing") is True or "picture_error" in sent:
+            # Another window came in front of the game while the session ran: the
+            # input waits or the picture is refused. Give the trial up and stop.
+            log(f"trial {n} ({action}) lost the game window: {sent.get('waiting_for') or sent.get('picture_error')}")
+            call("session_look", {"stop": True, "wait_s": 0})
+            report["lost_front"] = True
+            return
+        picture = check_picture(f"session_act {action}", result, f"t{n:04}-{action}", 1280)
+        report["pictures"] += 1
+        report["last_picture_ms"] = picture.get("t_ms")
+        expected = (picture.get("expected") or {}).get("state")
+        expect(expected == by_id[action]["to"], f"{action} ends in {by_id[action]['to']}, the answer expects {expected}")
+        play = picture.get("play") or {}
+        if n == 0:
+            # One action at a time: the next one waits for this one's verdict.
+            refused("session_act", call("session_act", {"action": action}), "has no verdict yet")
+        verdict = data_of("session_confirm", call("session_confirm", {"state": expected, "note": f"smoke: after {action}"}))
+        expect((verdict.get("trial"), verdict.get("verdict")) == (n, "as_expected"), f"trial {n} ({action}) was judged {verdict}")
+        clean = play.get("completed") is True and play.get("paused_ms") == 0 and play.get("refused_clicks") == 0
+        expect(verdict.get("counted") is clean, f"trial {n} ({action}) counted: {verdict.get('counted')}, its play: {play}")
+        if play.get("completed") is True:
+            report["keys"] += sum(1 for s in by_id[action]["steps"] if "press" in s)
+        if clean:
+            report["counted"] += 1
+            report["counted_by_action"][action] = report["counted_by_action"].get(action, 0) + 1
+        else:
+            log(f"trial {n} ({action}) does not count: {verdict.get('not_counted')}")
+        step = verdict.get("next") or {}
+
+
+def check_score(name: str, score: dict[str, Any], wish: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
+    """One wish's score against what this script saw counted. Returns the wish's row."""
+    rows = score.get("wishes") or []
+    expect(len(rows) == 1 and rows[0].get("wish") == wish["id"], f"{name} did not answer for wish {wish['id']}: {rows}")
+    row = rows[0]
+    expect(
+        (score.get("actions_sent"), score.get("counted")) == (report["plays"], report["counted"]),
+        f"{name} counts {score.get('counted')} of {score.get('actions_sent')} actions, this script saw {report['counted']} of {report['plays']}",
+    )
+    return row
+
+
+def check_tally(name: str, row: dict[str, Any], wish: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
+    """Every counted trial of the wish is in the score: as a valid trial, or left out with a reason."""
+    labelled = sum(report["counted_by_action"].get(a, 0) for a in labelled_actions(wish))
+    trials = row.get("trials") or {}
+    dropped = sum((row.get("dropped") or {}).values())
+    expect(row.get("not_in_trace") == 0, f"{name}: the trace lacks the marker of {row.get('not_in_trace')} counted trials")
+    expect(
+        sum(trials.values()) + dropped == labelled,
+        f"{name}: {labelled} trials counted for the wish, the score has {trials} and {dropped} left out",
+    )
+    expect(isinstance(row.get("functions"), list), f"{name} lists no functions: {row}")
+    positives = trials.get(f"positive/{wish['action']}", 0)
+    controls = sum(count for group, count in trials.items() if not group.startswith("positive/"))
+    if positives >= 2 and controls >= 1:
+        expect(row.get("status") == "scored", f"{name}: {positives} positive trials and {controls} controls, but the status is {row.get('status')}")
+    return {"status": row.get("status"), "trials": trials, "dropped": dropped, "functions": len(row["functions"])}
+
+
+def wait_for_score(
+    call: ToolCall, wish: dict[str, Any], report: dict[str, Any], wait_s: float, sleep: Callable[[float], None], clock: Callable[[], float]
+) -> dict[str, Any]:
+    """Asks for the wish's score until the growing trace reaches past the last trial
+    (the recorder writes once a window)."""
+    deadline = clock() + wait_s
+    reach = int(report.get("last_picture_ms") or 0) + AFTER_MS
+    while True:
+        score = data_of("session_score", call("session_score", {"wish": wish["id"]}))
+        row = check_score("session_score", score, wish, report)
+        if row.get("not_in_trace") == 0 and int(score.get("end_ms") or 0) >= reach:
+            return row
+        expect(
+            clock() < deadline,
+            f"the trace did not reach past the last trial within {wait_s:.0f} s: it ends at {score.get('end_ms')} ms, needed {reach}; {row.get('not_in_trace')} markers missing",
+        )
+        sleep(0.5)
+
+
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as file:
+        return file.read()
+
+
+def check_journal(raw: bytes, directions: dict[str, Any], by_id: dict[str, Any], report: dict[str, Any]) -> None:
+    """The journal the server wrote: every action as sent and as judged, and no picture."""
+    expect(len(raw) <= MAX_JOURNAL_BYTES and b"jpeg_base64" not in raw and b"/9j/" not in raw, "the journal holds a picture")
+    journal = json.loads(raw.decode("utf-8"))
+    expect(journal.get("schema") == JOURNAL_SCHEMA, f"the journal's schema is {journal.get('schema')}")
+    expect(
+        (journal.get("directions"), journal.get("version")) == (directions["id"], directions["version"]),
+        f"the journal is of directions {journal.get('directions')} v{journal.get('version')}",
+    )
+    expect(journal.get("ended") is True, "the journal of an ended session does not say so")
+    expect(journal.get("lead_ms") == LEAD_MS, f"the journal's lead is {journal.get('lead_ms')} ms")
+    expect(str(journal.get("trace", "")).lower().endswith(".shtrace"), f"the journal names no trace: {journal.get('trace')}")
+    trials = journal.get("trials") or []
+    expect(len(trials) == report["plays"], f"the journal has {len(trials)} actions, this script sent {report['plays']}")
+    counted = [t for t in trials if t.get("counted") is True]
+    expect(len(counted) == report["counted"], f"the journal counts {len(counted)} trials, this script saw {report['counted']}")
+    for n, trial in enumerate(trials):
+        expect(trial.get("n") == n and trial.get("action") in by_id, f"journal entry {n} is {trial.get('n')} ({trial.get('action')})")
+    for trial in counted:
+        expect(
+            (trial.get("verdict"), trial.get("saw"), trial.get("completed"), trial.get("paused_ms")) == ("as_expected", by_id[trial["action"]]["to"], True, 0),
+            f"the journal counts a trial that was not clean: {trial}",
+        )
+        expect(str(trial.get("picture", "")).endswith(".jpg"), f"a counted trial has no picture: {trial}")
+
+
+def run_directed(
+    call: ToolCall,
+    directions: dict[str, Any],
+    wait_s: float = 120.0,
+    log: Callable[[str], None] = print,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    read: Callable[[str], bytes] = read_file,
+) -> dict[str, Any]:
+    """One whole directed session. Returns what it saw; raises Failure on the first check that does not hold."""
+    report: dict[str, Any] = {"directed": True, "pictures": 0, "plays": 0, "keys": 0, "counted": 0, "counted_by_action": {}}
+    by_id = {a["id"]: a for a in directions["actions"]}
+    states = [s["id"] for s in directions["states"]]
+    start = directions["start"]
+    wish = next(w for w in directions["wishes"] if w.get("action"))
+
+    session = wait_for_session(call, wait_s, sleep, clock)
+    log(f"session: {json.dumps(session)}")
+    expect(session.get("input") is True, "the session does not allow input")
+    expect(session.get("ended") is False and session.get("playing") is False, "the session is not fresh")
+
+    # The brief: these directions as text, and a plan made from their wishes.
+    brief = data_of("session_brief", call("session_brief", {}))
+    named = brief.get("directions") or {}
+    expect(
+        (named.get("id"), named.get("version")) == (directions["id"], directions["version"]),
+        f"the brief is of directions {named.get('id')} v{named.get('version')}",
+    )
+    text = str(brief.get("brief", ""))
+    for word in [*states, *by_id, wish["id"]]:
+        expect(word in text, f"the brief does not mention {word}")
+    plan = brief.get("plan") or {}
+    wanted = planned_trials(plan)
+    expect(plan.get("trials") == sum(wanted.values()) and wanted, f"the plan has {plan.get('trials')} trials, its wishes want {wanted}")
+    expect(wanted.get(wish["action"]) == wish.get("repeats", 6), f"wish {wish['id']} repeats {wish.get('repeats', 6)} times, the plan wants {wanted}")
+    expect((brief.get("next") or {}).get("do") == "session_look", f"a fresh session should look first: {brief.get('next')}")
+    log(f"plan: {plan.get('trials')} trials: {json.dumps(wanted)}")
+
+    # Nothing is sent before the model has said which state the game shows.
+    refused("session_act", call("session_act", {"action": wish["action"]}), "the state of the game is not known")
+    refused("session_act", call("session_act", {"action": "no.such.action"}), "is not an action of these directions")
+    refused("session_confirm", call("session_confirm", {"state": start}), "there is no new picture to judge")
+
+    look = call("session_look", {})
+    if is_error(look):
+        refused("session_look", look, NOT_IN_FRONT)
+        report["in_front"] = False
+        log("the game window is not in front: no picture, so no state and no action")
+        refused("session_act", call("session_act", {"action": wish["action"]}), "the state of the game is not known")
+    else:
+        first = check_picture("session_look", look, "look", 1280)
+        report["in_front"] = True
+        report["pictures"] += 1
+        listed = [s.get("id") for s in first.get("states") or []]
+        expect(listed == states, f"session_look lists the states {listed}, the directions have {states}")
+        expect((first.get("next") or {}).get("do") == "session_confirm", f"a picture should be judged next: {first.get('next')}")
+        refused("session_confirm", call("session_confirm", {"state": "no.such.state"}), "is not a state of these directions")
+        seen = data_of("session_confirm", call("session_confirm", {"state": start, "note": "smoke: the first look"}))
+        expect(seen.get("state") == start, f"the confirmed state is {seen.get('state')}")
+        follow_plan(call, seen.get("next") or {}, by_id, report, log)
+        log(f"plan followed: {report['plays']} actions, {report['counted']} counted: {json.dumps(report['counted_by_action'])}")
+
+    # The result of the wish, once the trace has caught up with the last trial.
+    scored = report["in_front"] and not report.get("lost_front")
+    if scored:
+        row = wait_for_score(call, wish, report, 30.0, sleep, clock)
+        report["score"] = check_tally("session_score", row, wish, report)
+        log(f"score: {json.dumps(report['score'])}")
+
+    # The end: nothing more is sent or looked at, and the journal is closed.
+    end = data_of("session_end", call("session_end", {}))
+    expect(end.get("ended") is True, f"session_end answered {end}")
+    expect(
+        (end.get("actions_sent"), end.get("counted")) == (report["plays"], report["counted"]),
+        f"session_end counts {end.get('counted')} of {end.get('actions_sent')} actions, this script saw {report['counted']} of {report['plays']}",
+    )
+    log("the session has ended")
+    refused("session_act", call("session_act", {"action": wish["action"]}), ENDED)
+    refused("session_look", call("session_look", {}), ENDED)
+    refused("session_confirm", call("session_confirm", {"state": start}), ENDED)
+    if scored:
+        check_score("session_score after the end", data_of("session_score after the end", call("session_score", {"wish": wish["id"]})), wish, report)
+    path = end.get("journal")
+    expect(isinstance(path, str) and path.endswith(".json"), f"session_end names no journal: {path}")
+    check_journal(read(path), directions, by_id, report)
+    report["journal"] = re.split(r"[\\/]", path)[-1]
+    log(f"journal: {report['journal']}")
+    return report
+
+
+def review_session(call: ToolCall, directions: dict[str, Any], earlier: dict[str, Any], log: Callable[[str], None] = print) -> dict[str, Any]:
+    """Reads an earlier directed session back from its journal and its finished trace, with no game."""
+    wish = next(w for w in directions["wishes"] if w.get("action"))
+    name = earlier.get("journal")
+    expect(isinstance(name, str) and name, f"the earlier report names no journal: {earlier}")
+    brief = data_of("session_brief", call("session_brief", {}))
+    expect(name in (brief.get("journals") or []), f"session_brief does not list the journal {name}: {brief.get('journals')}")
+    refused("session_score", call("session_score", {"journal": "no-such-journal.json"}), "no-such-journal.json")
+    score = data_of("session_score", call("session_score", {"journal": name, "wish": wish["id"]}))
+    row = check_score("session_score of the journal", score, wish, earlier)
+    expect("progress" not in score, "the score of an earlier session reports the progress of this one")
+    tally = check_tally("session_score of the journal", row, wish, earlier)
+    # The finished trace holds at least what the growing one held.
+    for group, count in ((earlier.get("score") or {}).get("trials") or {}).items():
+        expect(tally["trials"].get(group, 0) >= count, f"the finished trace has {tally['trials'].get(group, 0)} trials of {group}, the session had {count}")
+    log(f"score from the journal: {json.dumps(tally)}")
+    # With no game, nothing can be looked at or sent.
+    expect(is_error(call("session_look", {})), "a picture was taken with no game")
+    expect(is_error(call("session_act", {"action": wish["action"]})), "an action was sent with no game")
+    return {"review": True, "journal": name, "score": tally}
+
+
 class StdioClient:
     """JSON-RPC with an MCP server over its stdin and stdout, one message a line."""
 
@@ -342,20 +620,53 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("exe", help="the game EXE the developer's harness is running")
     parser.add_argument("--wait-s", type=float, default=120.0, help="how long to wait for the session to come up")
     parser.add_argument("--report", help="write what was seen to this JSON file")
+    parser.add_argument("--directions", help="run directions of the game: follow them through the session_* tools")
+    parser.add_argument("--review", metavar="REPORT", help="with --directions and --recordings: read the session of this report back from its journal, with no game")
+    parser.add_argument("--recordings", metavar="DIR", help="with --review: the folder that holds the session's run folder")
     args = parser.parse_args(argv)
+    if (args.review or args.recordings) and not (args.directions and args.review and args.recordings):
+        parser.error("--review goes with --directions and --recordings")
 
     # Whole paths: the server is started without a shell, whatever the folder.
     mcp, exe = os.path.abspath(args.mcp), os.path.abspath(args.exe)
-    for path in (mcp, exe):
+    files = [mcp, exe] + [os.path.abspath(p) for p in (args.directions, args.review) if p]
+    for path in files:
         if not os.path.isfile(path):
             print(f"FAILED: no file at {path}", file=sys.stderr)
             return 1
-    client = StdioClient([mcp, exe, "--free-play"])
+    command = [mcp, exe]
+    wanted = ["live_status", "live_screenshot", "live_trace", "live_end", "trace_around"]
+    unwanted: list[str] = []
+    directions: dict[str, Any] = {}
+    earlier: dict[str, Any] = {}
+    if args.directions:
+        with open(args.directions, encoding="utf-8") as file:
+            directions = json.load(file)
+        command += ["--directions", os.path.abspath(args.directions)]
+        # A directed session sends the listed actions and no script of the model's own.
+        wanted += SESSION_TOOLS
+        unwanted += ["live_play", "live_play_status"]
+    else:
+        command.append("--free-play")
+        wanted += ["live_play", "live_play_status"]
+        unwanted += SESSION_TOOLS
+    if args.review:
+        with open(args.review, encoding="utf-8") as file:
+            earlier = json.load(file)
+        command += ["--recordings", os.path.abspath(args.recordings)]
+    client = StdioClient(command)
     try:
         tools = handshake(client)
-        for name in ("live_status", "live_screenshot", "live_trace", "live_end", "live_play", "live_play_status", "trace_around"):
+        for name in wanted:
             expect(name in tools, f"the server does not list {name}: {tools}")
-        report = run_session(client.call, wait_s=args.wait_s)
+        for name in unwanted:
+            expect(name not in tools, f"the server lists {name}: {tools}")
+        if args.review:
+            report = review_session(client.call, directions, earlier)
+        elif args.directions:
+            report = run_directed(client.call, directions, wait_s=args.wait_s)
+        else:
+            report = run_session(client.call, wait_s=args.wait_s)
         report["notifications"] = [str(n.get("method")) for n in client.notifications]
         code = client.close()
         expect(code == 0, f"the server exited with code {code}")

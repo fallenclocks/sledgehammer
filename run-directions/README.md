@@ -8,6 +8,8 @@ Sledgehammer knows no game. The format, the checker, the planner and the compile
 | --- | --- | --- |
 | `cyberpunk2077.json` | Cyberpunk 2077, single player | The rehearsal game (engine pack `packs/redengine4.json`) |
 
+CI runs a whole directed session against the dummy host with `scripts/selftest/tests/dummy-directions.json`: one state, one key press and its idle control.
+
 ## Why a session does not need a narrator
 
 In a narrated session a person plays and says what they do, and the tools recover labels and times from speech. In a directed session every action is one entry of the directions. Its ID goes into the trace as a `script` event at the moment its first key goes down, so each trial has an exact label and an exact time, the same label every time it is repeated. The existing trace queries (`trace_around` on the marker, the occurrence score with matched negatives and competing actions) then work without speech.
@@ -78,19 +80,51 @@ Nobody looks at the screen while a play script runs, so one trial that goes wron
 
 ## A session with the model watching
 
-In an AI session the model looks. The developer starts a recording with `-AiSession` (`.\Record-<game>.cmd -AiSession -RecordMinutes 60`), gets into the state the directions call `start`, and leaves the game in front. `sledgehammer-mcp`, started by the developer with `--free-play`, gives the model the session over the recorder's live link:
+In an AI session the model looks. The developer starts a recording with `-AiSession` (`.\Record-<game>.cmd -AiSession -RecordMinutes 60`), gets into the state the directions call `start`, and leaves the game in front. The developer also starts `sledgehammer-mcp` with the directions:
 
-| Tool | What the model does with it |
+```text
+sledgehammer-mcp <Game.exe> --directions <directions.json> [--pack <pack.json>]... [--recordings <run folder>]
+```
+
+The server applies the checks of `directions check` to the file, for this EXE and with the engine pack the directions name. It does not start with directions for another game, without the pack they name, or for a title in which that pack refuses discovery probes. It then gives the model seven tools, which carry the directions' own state, action and wish IDs as their allowed values:
+
+| Tool | What it does |
 | --- | --- |
-| `live_screenshot` | Takes a picture of the game window and compares it with the `looks_like` of the states |
-| `live_play` | Replays one short script: a marker with the action's ID, then the action's steps and its settle time |
-| `live_play_status` | Asks how the running script is doing, or stops it |
-| `live_trace` | Loads the trace written so far, so `trace_around` on a marker shows what ran after an action |
-| `live_end` | Ends the session: the recorder stops and the harness closes the game |
+| `session_brief` | The rules, states, actions and wishes as text, the plan of trials made from the wishes, where the session stands and what to do next. With `wishes`, `repeats` or `seed` it plans again; trials already counted stay counted |
+| `session_look` | A picture of the game window as it is now, with what each state looks like |
+| `session_confirm` | The model says which state the picture shows, or `unknown`. After an action this is the action's verdict |
+| `session_next` | What the plan wants next and why: the next trial, a step on the way to where it starts, a look, or the end |
+| `session_act` | Sends one listed action and answers with the picture taken once it has settled |
+| `session_score` | Per wish, the functions that ran right after its action in the trials that counted and not after its controls |
+| `session_end` | Ends the session: the recorder stops and the harness closes the game |
 
-The model reads what `directions brief` prints, looks, takes one listed action, and looks again. The picture after the action is the evidence that the action did what the directions say: a trial whose picture shows another state is thrown away and the model takes the route back, so one trial that goes wrong costs one trial.
+The model works in a loop: look, say which state the picture shows, take the action `session_next` names, judge the picture `session_act` answers with, and so on until the plan is done. A trial whose picture shows another state is thrown away and the tools name the route back, so one trial that goes wrong costs one trial.
 
-These tools do not read the directions. They refuse the keys every game refuses (the list under "Rules a check enforces"), send input only while the game window is in front and a click only while the pointer is over it, and stop while the developer holds the input with Pause. Keeping to the listed actions and the `never` rules is up to the model that read the brief. Without `--free-play` the model can look, read the trace and end the session, and sends no input.
+What the tools keep, whatever the model asks for:
+
+- Only an action the directions list is sent, and only when it may start in the state the model last confirmed on a picture (an action with `"from": "*"` may start anywhere). The model writes no input of its own.
+- One action at a time. Nothing more is sent until the model has said what the picture taken after the last action shows. Five actions in a row that end somewhere else stop the session until the developer has put the game back and the model has looked again.
+- `limits` hold for the whole session: `max_actions` counts every action sent, and `max_minutes` runs from the first one.
+- Every action is one play of its own: 1.5 seconds with no input, a `script` event with the action's ID, the action's steps, its settle time. The quiet lead keeps the spans a score reads around two actions apart, however short the actions are.
+- A trial counts as a label only when the picture shows the state the action ends in and the play ran through with no wait (the game left the front, or the developer held the input with Pause) and no refused click. A planned trial that does not count is taken again, three tries in all; then the plan goes on without it.
+
+Which state a picture shows is the model's judgement, and nothing checks it. The journal records each answer as the model's.
+
+### The journal
+
+Every action goes into a journal (`sledgehammer.ai-session/1`) under `.sledgehammer-local\`, written after every step: the action, the state it was sent from, when its play started on the trace clock, whether the play ran through, the file name of the picture taken after it, the state the model saw in it, and whether the trial counted. The file is named after the directions and the recording's trace: `ai-session-<directions id>-<trace name>-<first 8 digits of the directions' SHA-256>.json`. A server started again during the same recording goes on from it, so a chat that ends early does not lose the session. A journal holds no picture. Like everything of one build it stays on the developer's PC, and the content guard refuses one in git.
+
+### The score
+
+`session_score` reads the session's trace as far as the recorder has written it. For each wish it takes the trials that counted, each at the time the trace gives its marker: the wish's action as positives, its `negative` as matched negatives and its `competing` actions as confounders. It lists the functions that ran in the half second after the action more often than after any control (`sledgehammer_trace::occurrence`). A high score is a lead to read with `function_context` and to record with `propose_name` as `ai_proposed`. It is co-occurrence, never proof of a role.
+
+After the session the same result comes from the journal and the finished trace, with no game running: start the server with `--directions` and `--recordings <the session's run folder>`, and call `session_score` with `journal`. `session_brief` lists the journals of these directions.
+
+### Free play
+
+A server started with `--free-play` gives the model tools that read no directions: it replays short scripts of its own (`live_play`, `live_play_status`). With or without that flag it can look (`live_screenshot`), read the growing trace (`live_trace`) and end the session (`live_end`). In free play, keeping to listed actions and to the `never` rules is up to the model that read the brief. When a server has both the directions and `--free-play`, the session tools still own their trials: a free play is refused while an action waits for its verdict, and after one the model has to look and confirm the state again before the next action.
+
+In either kind of session the game keeps its own limits. It refuses the keys every game refuses (the list under "Rules a check enforces"), takes input only while its window is in front and a click only while the pointer is over it, and holds all input while the developer has pressed Pause.
 
 Pictures are saved beside the trace (`frames/` and `visual.jsonl`, each with its time on the trace clock). They show the game, so they stay on the developer's PC; a picture the model asks for is also sent to the AI service the developer uses.
 
@@ -98,7 +132,7 @@ Pictures are saved beside the trace (`frames/` and `visual.jsonl`, each with its
 
 - Unknown fields are refused, the file is at most 1 MiB, and IDs are unique, at most 64 characters of `a-z 0-9 . _ -`.
 - `game.exe` is a bare file name. `mode`, every `never` rule, every `looks_like` and every wish's `note` say something, in at most 600 characters.
-- Every `from`, `to`, `start` and `boot` is a state (or `*` and `?` where allowed). A route leads from `boot` to `start`.
+- Every `from`, `to`, `start` and `boot` is a state (or `*` and `?` where allowed). A route leads from `boot` to `start`. No state has the ID `unknown`: that is the answer for a screen no state describes.
 - An action's steps are plain input: no markers and no repeats. Its input takes at most 60 seconds and `settle_ms` is 100 to 600000.
 - Input that Windows or a store overlay handles before the game does is refused in every game: the Windows keys, Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc, Ctrl+Alt+Delete, Shift+Tab, Shift+F3, Print Screen, the Sleep key, the browser, media and app keys, and Pause, which belongs to the developer. A key your game's launcher uses for its own overlay belongs in no action.
 - A wish's action sends input. Its controls exist, are not listed twice and start in the same state. Every trial starts and ends in a named state, can be reached from `start`, and leads back to it.

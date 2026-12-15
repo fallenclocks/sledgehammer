@@ -34,6 +34,12 @@
 //! session, and with `--free-play` `live_play` replays a short script of the model's
 //! own (see the `ai_session` module for the limits the game keeps).
 //!
+//! With the game's run directions (`--directions`) the model runs such a session
+//! through the `session_*` tools instead: it looks, says which state of the
+//! directions the picture shows, and sends listed actions one at a time, each
+//! recorded with its verdict in a private journal and scored per wish (see the
+//! `directed` module for what those tools keep).
+//!
 //! Every answer is compact JSON meant for a model, not a person.
 //!
 //! The server reads files and runs no game code; the live tools ask the recorder inside
@@ -41,10 +47,12 @@
 //! player, developer only). Its answers hold the game's strings and names: run it on the developer's own machine, with a model the developer chose.
 
 mod ai_session;
+mod directed;
 mod evidence;
 mod live;
 pub mod research;
 pub use ai_session::LIVE_TRACE;
+pub use directed::{Journal, TrialRecord, Verdict, JOURNAL_SCHEMA, LEAD_MS, MAX_MISSES, MAX_TRIES};
 pub use live::{pipe_link, LiveLink};
 
 use std::path::PathBuf;
@@ -64,6 +72,9 @@ use sledgehammer_trace::{
 
 /// MCP protocol version this server implements when the client asks for none it knows.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Added to the server's instructions when run directions are bound.
+const DIRECTED_INSTRUCTIONS: &str = "This server has run directions for the game (the session_* tools): start with session_brief and follow its loop. Look, say which state the picture shows, take the action session_next names, and judge the picture each action answers with before the next one. Answer unknown rather than guess, and stop and tell the developer when the tools say so.";
 
 /// Default and largest page sizes for list tools.
 const DEFAULT_LIMIT: usize = 20;
@@ -96,6 +107,8 @@ pub struct Session {
     packs: Vec<sledgehammer_discover::engine_pack::Pack>,
     /// The model may send play scripts of its own in an AI session (`--free-play`).
     free_play: bool,
+    /// The run directions of a directed session (`--directions`), and how it stands.
+    directed: Option<directed::Directed>,
     /// Messages for the client that answer no request, sent after the next reply.
     notifications: Vec<Value>,
 }
@@ -204,6 +217,7 @@ impl Session {
             packs: Vec::new(),
             project: None,
             free_play: false,
+            directed: None,
             notifications: Vec::new(),
         })
     }
@@ -272,9 +286,10 @@ impl Session {
     }
 
     /// The trace tools are listed once a trace is loaded, and from the start when the
-    /// model plays itself: it loads the session's trace with `live_trace`.
+    /// model plays itself, freely or by run directions: it loads the session's trace
+    /// with `live_trace` or `session_score`.
     fn lists_trace_tools(&self) -> bool {
-        !self.traces.is_empty() || self.free_play
+        !self.traces.is_empty() || self.free_play || self.directed.is_some()
     }
 
     /// Messages for the client that answer no request (the tool list changed), to
@@ -388,6 +403,9 @@ impl Session {
         {
             list.extend(more);
         }
+        if let (Some(dir), Some(list)) = (&self.directed, tools.as_array_mut()) {
+            list.extend(directed::tools(dir));
+        }
         tools
     }
 
@@ -402,6 +420,10 @@ impl Session {
                 let mut v = initialize(&params);
                 // `live_trace` can add the trace tools in the middle of a session.
                 v["capabilities"]["tools"]["listChanged"] = json!(true);
+                if self.directed.is_some() {
+                    let text = v["instructions"].as_str().unwrap_or_default().to_owned();
+                    v["instructions"] = json!(format!("{text} {DIRECTED_INSTRUCTIONS}"));
+                }
                 Ok(v)
             }
             "ping" => Ok(json!({})),
@@ -437,7 +459,12 @@ impl Session {
             };
         }
         let out = match name {
-            live if live.starts_with("live_") && self.probes_refused.is_some() => {
+            // A session is a probe like any other: the hazard that refuses the live
+            // tools refuses the session tools with them.
+            probe
+                if (probe.starts_with("live_") || probe.starts_with("session_"))
+                    && self.probes_refused.is_some() =>
+            {
                 Err(self.probes_refused.clone().unwrap_or_default())
             }
             "overview" => Ok(self.overview()),
@@ -471,6 +498,13 @@ impl Session {
             "live_play_status" => self.live_play_status(&args),
             "live_trace" => self.live_trace(),
             "live_end" => self.live_end(),
+            "session_brief" => self.session_brief(&args),
+            "session_look" => self.session_look(&args),
+            "session_confirm" => self.session_confirm(&args),
+            "session_next" => self.session_next(),
+            "session_act" => self.session_act(&args),
+            "session_score" => self.session_score(&args),
+            "session_end" => self.session_end(),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }
@@ -482,10 +516,8 @@ impl Session {
         };
         match out {
             Ok(mut v) => {
-                // The picture goes to the model as an image, not as text.
-                let picture = (name == "live_screenshot")
-                    .then(|| v.as_object_mut().and_then(|o| o.remove("jpeg_base64")))
-                    .flatten();
+                // A picture goes to the model as an image, not as text.
+                let picture = v.as_object_mut().and_then(|o| o.remove("jpeg_base64"));
                 let mut content = vec![json!({ "type": "text", "text": v.to_string() })];
                 if let Some(data) = picture {
                     content

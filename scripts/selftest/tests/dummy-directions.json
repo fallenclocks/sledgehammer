@@ -1,0 +1,45 @@
+{
+  "schema": "sledgehammer.run-directions/1",
+  "id": "dummy-host",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "game": { "pack": "", "title": "dummy-dx12-host", "exe": "dummy-dx12-host.exe" },
+  "mode": "The dummy host presenting frames in its own window, as CI runs it for an AI session. It has no menus and no modes.",
+  "never": [],
+  "limits": { "max_minutes": 5, "max_actions": 40 },
+  "states": [
+    {
+      "id": "window",
+      "looks_like": "The host's window: one flat colour from edge to edge and nothing else."
+    }
+  ],
+  "start": "window",
+  "actions": [
+    {
+      "id": "tap",
+      "from": "window",
+      "to": "window",
+      "steps": [{ "press": "SPACE" }],
+      "settle_ms": 300,
+      "note": "The host prints every key that reaches its window."
+    },
+    {
+      "id": "idle",
+      "from": "window",
+      "to": "window",
+      "steps": [],
+      "settle_ms": 300,
+      "note": "The matched negative: the same wait with no input."
+    }
+  ],
+  "wishes": [
+    {
+      "id": "host.key",
+      "action": "tap",
+      "repeats": 3,
+      "negative": "idle",
+      "note": "The code the host runs when a key reaches its window."
+    }
+  ],
+  "values": []
+}

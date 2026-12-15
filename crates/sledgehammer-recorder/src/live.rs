@@ -2,7 +2,9 @@
 //! talks to while someone plays, for value scans and hardware watchpoints. See
 //! [`crate::protocol`] for the messages and [`crate::memscan`] for the scanner.
 //!
-//! The pipe accepts local clients only, one request per connection.
+//! The pipe accepts local clients only, one request per connection, one client at a
+//! time. A spare instance listens while a request is answered, so a client that asks
+//! again right away finds the pipe and waits its turn.
 //!
 //! An AI-run session adds three things, and only once the developer's harness has
 //! attached a [`SessionLink`]: `play` (a short play script replayed into the game),
@@ -656,9 +658,9 @@ impl LiveServer {
                     watcher: None,
                     shared: for_thread,
                 };
-                while !flag.load(Ordering::Acquire) {
-                    // SAFETY: A new local, byte-mode pipe instance; owned below.
-                    let h = unsafe {
+                let listen = || {
+                    // SAFETY: A new local, byte-mode pipe instance; owned by the loop below.
+                    unsafe {
                         CreateNamedPipeW(
                             pipe.as_ptr(),
                             PIPE_ACCESS_DUPLEX,
@@ -672,21 +674,34 @@ impl LiveServer {
                             0,
                             std::ptr::null(),
                         )
-                    };
+                    }
+                };
+                let mut spare = listen();
+                while !flag.load(Ordering::Acquire) {
+                    let h = std::mem::replace(&mut spare, INVALID_HANDLE_VALUE);
                     if h == INVALID_HANDLE_VALUE {
                         std::thread::sleep(std::time::Duration::from_millis(500));
+                        spare = listen();
                         continue;
                     }
                     // SAFETY: Waits for a client on our own pipe handle.
                     let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
                         // SAFETY: No preconditions.
                         || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    // The next instance listens before this one answers and closes, so the
+                    // pipe's name is never gone between two clients: a request sent right
+                    // after another connects at once and waits its turn here.
+                    spare = listen();
                     // SAFETY: We own `h`; the file closes it.
                     let file = unsafe { File::from_raw_handle(h) };
                     if ok && !flag.load(Ordering::Acquire) {
                         serve(&file, &mut state);
                     }
                     let _ = file.sync_all();
+                }
+                if spare != INVALID_HANDLE_VALUE {
+                    // SAFETY: Our own handle, given to nothing else.
+                    unsafe { CloseHandle(spare) };
                 }
                 if let Some(mut w) = state.watcher.take() {
                     w.disarm();

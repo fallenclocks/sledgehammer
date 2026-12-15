@@ -49,6 +49,9 @@ pub const ANY_STATE: &str = "*";
 /// As an action's `to`: where the action ends is not known in advance; the screenshot
 /// decides.
 pub const UNKNOWN_STATE: &str = "?";
+/// What an operator answers when a screenshot shows none of the states. No state may
+/// have this ID.
+pub const UNKNOWN_ANSWER: &str = "unknown";
 /// Longest the input of one action may take.
 pub const MAX_ACTION_INPUT_MS: u64 = 60_000;
 /// Longest wait after an action before its screenshot (a loading screen).
@@ -446,6 +449,11 @@ impl Directions {
             return Err("there are no states".into());
         }
         for s in &self.states {
+            if s.id == UNKNOWN_ANSWER {
+                return Err(format!(
+                    "state ID {UNKNOWN_ANSWER:?} is taken: it is the answer for a screen no state describes"
+                ));
+            }
             said(&format!("state {}: looks_like", s.id), &s.looks_like)?;
         }
         if !states.contains(self.start.as_str()) {
@@ -1176,6 +1184,10 @@ mod tests {
             ),
             ("game.exe", Box::new(|v| v["game"]["exe"] = json!("mini"))),
             ("mode is empty", Box::new(|v| v["mode"] = json!(" "))),
+            (
+                "state ID \"unknown\" is taken",
+                Box::new(|v| v["states"][3]["id"] = json!("unknown")),
+            ),
             (
                 "start \"sea\" is not a state",
                 Box::new(|v| v["start"] = json!("sea")),
