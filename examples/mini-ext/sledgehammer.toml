@@ -1,0 +1,10 @@
+schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+directions = "run-directions/mini-rpg.json"
+engine_pack = "engine-packs/mini-engine.json"

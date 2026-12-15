@@ -80,6 +80,37 @@ labels, so its score is a pipeline check and cannot estimate model accuracy.
 Without the executable environment variable the Python suite skips the CLI
 integration test. A separate test solves the blind task using state deltas.
 
+## Inspect a synthetic patch on Windows
+
+The same pipeline runs `address-db` on the first PE and `match-builds`
+against the second. Inspect `old-db.json`, `new-db.json` and `matches.json`
+in the run directory. Use a newly prepared directory each time. The pipeline
+refuses to overwrite prior outputs. Linux skips the PE migration.
+
+`review-queue.json` joins each frozen pair to the old ID, matcher reason,
+migrated binding (null for a hold), proposed active record and review decision.
+Each build includes the experiment commitment, test recording digest,
+candidate and rival positive hits, trial totals, control counts as
+`[hits, trials]`, scores, margin and verdict. Both builds must support the
+pair and the migrated record must agree with the proposal to retain an ID.
+A different proposal stays separate from the quarantined ID. No row grants
+approval and the benchmark never rewrites the migrated database.
+
+After writing the queue the scorer checks the private answer key and token
+maps. Keep the key and its digest protected together. The digest detects
+accidental edits and cannot authenticate a replacement of both files.
+The `cross_build` summary includes the queue digest and three counts by
+outcome (correct, wrong, held or unscored) across the four actions.
+
+* `before` scores the static matcher against the independently known pair.
+* `after` scores proposals supported on both test recordings.
+* `bindings` scores retained IDs only and preserves every hold. A wrong
+  retained pair, unverifiable key or false release fails the run.
+
+For example, one compiler produced two static matches and held reserve and
+release. All four proposals scored correctly and only two IDs were retained.
+The exact IDs, addresses and static match counts depend on the compiler.
+
 ## What the application measures
 
 Each build runs separate training and test processes with different fixed

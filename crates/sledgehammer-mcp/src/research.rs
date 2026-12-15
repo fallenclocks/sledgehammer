@@ -48,10 +48,10 @@ pub struct Research {
 }
 
 fn identity(v: &Value) -> Value {
-    json!([v["build"], v["revision"], v["import_sha256"]])
+    json!({"build":v["build"],"revision":v["revision"],"import_sha256":v["import_sha256"],"report_sha256":v["report_sha256"]})
 }
 
-fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     let absolute = std::path::absolute(path).map_err(|e| format!("{label}: {e}"))?;
     let root = absolute
         .ancestors()
@@ -541,6 +541,21 @@ impl Research {
         })
     }
 
+    /// Scope includes the precise report entry used to bind the session.
+    pub fn activity_scope(&self) -> Option<sledgehammer_discover::activity::Scope> {
+        sledgehammer_discover::activity::Scope::new(
+            &self.project,
+            &self.build,
+            self.identity["revision"].as_str()?,
+            self.identity["report_sha256"].as_str(),
+        )
+    }
+
+    /// Only tools advertised by this operator configuration are eligible.
+    pub fn advertises(&self, name: &str) -> bool {
+        self.tools().iter().any(|tool| tool["name"] == name)
+    }
+
     fn tools(&self) -> Vec<Value> {
         let mut tools = super::evidence::tools()
             .as_array()
@@ -946,7 +961,7 @@ impl Research {
         let params = &msg["params"];
         let result = match msg["method"].as_str() {
             Some("initialize") => {
-                let mut v = super::initialize(params);
+                let mut v = super::initialize(params, "research-only", &json!(self.tools()));
                 v["instructions"]=json!("Investigate sampled locations and review read-only triage/diff/object-graph packets. Keep a competing explanation and test predictions on independent evidence. These tools cannot assign names, apply repairs, prove behavior or modify the game.");
                 v
             }

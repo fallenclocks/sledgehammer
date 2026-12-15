@@ -117,6 +117,7 @@ fn open(out: &Path) -> Result<Context, Error> {
 #[derive(Serialize)]
 enum Query<'a> {
     Explain,
+    LocalText,
     Struct,
     Function,
     Slice {
@@ -227,12 +228,29 @@ fn interleave(support: Vec<Value>, conflict: Vec<Value>) -> Vec<Value> {
 /// # Errors
 /// Unreadable project or a stale or malformed cursor.
 pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
+    explain_inner(out, key, page, false)
+}
+
+/// Local desktop view including private catalog messages after path evidence.
+///
+/// # Errors
+/// Unreadable project or a stale or malformed cursor.
+pub fn explain_with_text(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
+    explain_inner(out, key, page, true)
+}
+
+fn explain_inner(out: &Path, key: &str, page: &Page, local: bool) -> Result<Packet, Error> {
+    let query = if local {
+        Query::LocalText
+    } else {
+        Query::Explain
+    };
     let ctx = open(out)?;
     let Some(set) = &ctx.facts else {
         let limits = vec!["no observations in this revision".into()];
         return paged(
             &ctx,
-            (Query::Explain, key),
+            (query, key),
             Status::Unknown,
             Value::Null,
             Vec::new(),
@@ -262,15 +280,51 @@ pub fn explain(out: &Path, key: &str, page: &Page) -> Result<Packet, Error> {
     } else {
         Vec::new()
     };
-    paged(
+    let mut packet = paged(
         &ctx,
-        (Query::Explain, key),
+        (query, key),
         status,
         data,
         interleave(support, conflict),
         page,
         limits,
-    )
+    )?;
+    if local {
+        let mut text: Vec<_> = set
+            .records()
+            .iter()
+            .filter(|r| r.subject == key && r.predicate == "display_text")
+            .collect();
+        if !text.is_empty() {
+            text.sort_unstable_by_key(|r| (&r.scope, &r.id));
+            if packet.total == 0 && packet.status == Status::Unknown {
+                packet.status = Status::Ok;
+                packet.data["outcome"] = json!("localized_text");
+            }
+            packet.data["localized_records"] = json!(text.len());
+            if packet.total > 0 || packet.status == Status::Limited {
+                packet.limitations.push(
+                "Localized text is observed content. It does not establish routing or execution."
+                    .into(),
+            );
+            }
+            // Append only the requested window of private messages after path records.
+            let start = offset(page, &packet.revision, &Query::LocalText, key)?;
+            let limit = page.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+            let skip = start.saturating_sub(packet.total);
+            packet.total += text.len();
+            packet.items.extend(
+                text.into_iter()
+                    .skip(skip)
+                    .take(limit - packet.items.len())
+                    .map(|r| item(set, r, "localized_text")),
+            );
+            let end = start.saturating_add(limit);
+            packet.next =
+                (end < packet.total).then(|| cursor(&packet.revision, &Query::LocalText, key, end));
+        }
+    }
+    Ok(packet)
 }
 
 pub(crate) fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
@@ -389,7 +443,8 @@ pub(crate) fn function_key(key: &str, build: &str) -> Result<u32, Error> {
 }
 
 /// Observations about one build-scoped function: routes that reach it,
-/// its callers and callees, and the fields it reads or writes.
+/// its callers and callees, and the fields it reads or writes. A self-call
+/// contributes to both direction counts but occupies one fact on one page.
 ///
 /// # Errors
 /// Unreadable project, a subject outside this build, or a bad cursor.
@@ -411,11 +466,16 @@ pub fn function_evidence(out: &Path, function: &str, page: &Page) -> Result<Pack
     };
     let mut routes = Vec::new();
     let mut callers = Vec::new();
+    let mut self_calls = 0;
     let mut callees = Vec::new();
     let mut effects = Vec::new();
     for r in set.records() {
         match r.predicate.as_str() {
             "routes_to" if r.object == canonical => routes.push(item(set, r, "incoming_route")),
+            "calls" if r.object == canonical && r.subject == canonical => {
+                self_calls += 1;
+                callers.push(item(set, r, "self_call"));
+            }
             "calls" if r.object == canonical => callers.push(item(set, r, "caller")),
             "calls" if r.subject == canonical => callees.push(item(set, r, "callee")),
             "writes" | "reads" if r.subject == canonical => effects.push(item(set, r, "effect")),
@@ -424,7 +484,7 @@ pub fn function_evidence(out: &Path, function: &str, page: &Page) -> Result<Pack
     }
     let data = json!({
         "routes": routes.len(), "callers": callers.len(),
-        "callees": callees.len(), "effects": effects.len(),
+        "callees": callees.len() + self_calls, "effects": effects.len(),
     });
     let items: Vec<Value> = routes
         .into_iter()

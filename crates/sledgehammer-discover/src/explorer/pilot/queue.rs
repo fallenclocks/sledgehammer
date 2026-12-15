@@ -37,6 +37,8 @@ fn typed(set: &Observations, build: &str) -> BTreeMap<u32, Vec<(String, String, 
         };
         match row.predicate.as_str() {
             "routes_to" => add(&row.object, "registration route"),
+            // Both endpoints are canonical after observation validation.
+            "calls" if row.subject == row.object => add(&row.subject, "self-call"),
             "calls" => {
                 add(&row.subject, "outgoing call");
                 add(&row.object, "incoming call");
@@ -90,6 +92,40 @@ fn transfers(
         })
         .collect();
     json!({"caller_callee_source":edges,"truncated":truncated})
+}
+
+// Keep both halves of the frozen comparison with the authenticated investigation.
+// Cohort names, example timestamps and experiment text stay off this page.
+fn paired_counts(evaluation: &Value) -> Value {
+    let mut pair = json!({"candidate_rva":evaluation["candidate_rva"],"rival_rva":evaluation["rival_rva"],
+        "verdict":evaluation["verdict"],"plan_sha256":evaluation["plan_sha256"],
+        "manual":evaluation["label_sources"]["manual"],"independent_marker":evaluation["label_sources"]["independent_marker"]});
+    for split in ["train", "test"] {
+        let result = &evaluation[split];
+        pair[split] = json!({"margin":result["margin"],"margin_is_lower_bound":result["margin_is_lower_bound"]});
+        for name in ["candidate", "rival"] {
+            let row = &result[name];
+            if row.is_null() {
+                continue;
+            }
+            let mut counts = json!({"positive":row["positive"],"positive_trials":row["positive_trials"],"sessions":row["sessions"]});
+            for role in ["matched_negative", "confounder"] {
+                let mut hits = 0;
+                let mut trials = 0;
+                for (key, pair) in row["controls"].as_object().into_iter().flatten() {
+                    if key.split('/').next() == Some(role) {
+                        hits += pair[0].as_u64().unwrap_or_default();
+                        trials += pair[1].as_u64().unwrap_or_default();
+                    }
+                }
+                if trials > 0 {
+                    counts[role] = json!({"hits":hits,"trials":trials});
+                }
+            }
+            pair[split][name] = counts;
+        }
+    }
+    pair
 }
 
 pub(in crate::explorer) fn emit(
@@ -245,6 +281,11 @@ pub(in crate::explorer) fn emit(
             "Missing direct evidence"
         };
         let mut detail = json!(packet);
+        detail["sampling"] = json!({"leaf_hits":s.leaf,"windows":s.leaf_windows,
+            "stack_hits":s.stack,"sampled_sessions":s.sessions});
+        if let Some(v) = evaluation.as_ref().filter(|_| verdict.is_some()) {
+            detail["paired_comparison"] = paired_counts(v);
+        }
         detail["transfers"] = transfers(&index, r, &disk, &harvested);
         detail["next_check"] = json!(next);
         detail["comparison"] = json!(verdict);
@@ -302,4 +343,45 @@ pub(in crate::explorer) fn emit(
         "leaf_sessions":leaf_sessions,"comparison":evaluation,"linked":linked,
         "worker":researcher.map(|w|w.totals)}),
     )
+}
+
+#[test]
+fn typed_calls_cite_each_record_once_per_location() {
+    use crate::observations::{Inventory, VerifiedSource};
+    let build = file_sha256(b"synthetic module");
+    let inventory = Inventory::from([(
+        "sample.exe".into(),
+        VerifiedSource {
+            sha256: build.clone(),
+            is_module: true,
+        },
+    )]);
+    for (reader, origin) in [("sample", "supplied"), ("derived.sample", "derived")] {
+        let a = format!("{build}+0xAB");
+        let doc = json!({
+            "schema":"sledgehammer.observations/1","fixture":false,"build":build,
+            "sources":[{"id":"m","kind":"access","locator":"sample.exe","sha256":build,
+                "reader":reader,"version":"1","domain":"sample"}],
+            "records":[
+                {"id":"loop","source":"m","predicate":"calls","scope":build,
+                    "subject":a,"object":format!("{build}+0x000000ab")},
+                {"id":"edge","source":"m","predicate":"calls","scope":build,
+                    "subject":a,"object":format!("{build}+0xCD")}
+            ]
+        });
+        let set = Observations::read(doc.to_string().as_bytes(), &build, &inventory).unwrap();
+        let cues = typed(&set, &build);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[&0xAB].len(), 2);
+        assert_eq!(cues[&0xCD].len(), 1);
+        for record in set.records() {
+            let cue = |kind: &str| (record.id.clone(), format!("{origin} {kind}"), false);
+            if record.subject == record.object {
+                assert!(cues[&0xAB].contains(&cue("self-call")));
+            } else {
+                assert!(cues[&0xAB].contains(&cue("outgoing call")));
+                assert_eq!(cues[&0xCD], [cue("incoming call")]);
+            }
+        }
+    }
 }

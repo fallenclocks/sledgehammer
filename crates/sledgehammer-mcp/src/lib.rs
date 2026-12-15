@@ -47,6 +47,7 @@
 //! player, developer only). Its answers hold the game's strings and names: run it on the developer's own machine, with a model the developer chose.
 
 mod ai_session;
+pub mod assistant;
 mod directed;
 mod evidence;
 mod live;
@@ -417,7 +418,7 @@ impl Session {
         let id = id?;
         let result = match method {
             "initialize" => {
-                let mut v = initialize(&params);
+                let mut v = initialize(&params, "developer", &self.tools());
                 // `live_trace` can add the trace tools in the middle of a session.
                 v["capabilities"]["tools"]["listChanged"] = json!(true);
                 if self.directed.is_some() {
@@ -1104,7 +1105,13 @@ fn check_play_script(args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, mode: &str, tools: &Value) -> Value {
+    let allowed: Vec<_> = tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["name"])
+        .collect();
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = match asked {
         Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
@@ -1113,7 +1120,9 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION"),
+        "mode": mode, "sourceRevision": env!("SH_SOURCE_REVISION"),
+        "schemaDigest": file_sha256(tools.to_string().as_bytes()), "allowedTools": allowed },
         "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features. In an AI session (the developer started the recording with -AiSession) you see the game with live_screenshot, read the growing trace with live_trace and end with live_end; when live_play is listed you also play it yourself: look first, put a marker before each action, look again, then check the trace. The developer can hold your input at any time; when a play reports it is waiting, ask them.",
     })
 }

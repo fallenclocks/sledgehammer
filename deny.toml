@@ -25,6 +25,11 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# Only the offline developer UI embeds these fonts. Bundle their notices with Desktop.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts@0.32.3"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
 [bans]
 multiple-versions = "allow"
 

@@ -1,0 +1,104 @@
+# Connect a framework to Desktop
+
+Put a UTF-8 file named `sledgehammer.toml` at the root of your framework repository. Drop that file or its folder into [Sledgehammer Desktop](DESKTOP.md#open-from-home). Desktop reads the profile and opens setup for review. You can do this before the game is available.
+
+## Start with one executable
+
+```toml
+schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+```
+
+This is enough for an executable-only project. Change the two IDs and display names and supply the filename your users will select. For another game or mode, add another `[[profiles]]` table with its own ID. If two profiles match a dropped executable, Desktop asks you to choose.
+
+To include research metadata, add both paths inside the relevant profile. The [Mini EXT starter](../examples/mini-ext/README.md) includes working fictional files.
+
+```toml
+engine_pack = "engine-packs/mini-engine.json"
+directions = "run-directions/mini-rpg.json"
+```
+
+The pack describes the engine and its titles. Directions identify one title and describe the questions to investigate. Desktop checks that the pack, title and executable agree. The profile ID can differ from the directions ID and the engine's title ID. The framework still owns its anchor table, address library and release policy.
+
+From the Sledgehammer source root, validate both entry points without launching a window or indexing anything.
+
+```powershell
+cargo build --locked --release -p sledgehammer-desktop
+$app = '.\target\release\sledgehammer-desktop.exe'
+& $app --smoke --inspect .\examples\mini-ext
+& $app --smoke --inspect .\examples\mini-ext\sledgehammer.toml
+```
+
+Expect `kind = "framework"` for a single profile or `"choices"` for several. A valid profile can say `ready = false` until you select the executable and destination. Only **Start offline run** writes a project. Choose a private output folder separate from the framework and the game.
+
+## Show profiles on Home
+
+Opening a checkout is sufficient for one setup. For regular development, set `SLEDGEHAMMER_FRAMEWORKS` to framework **directories** in the shell that starts Desktop. Use a semicolon between Windows paths or a colon on Unix. This example uses the starter and the executable built above.
+
+```powershell
+$env:SLEDGEHAMMER_FRAMEWORKS = (Resolve-Path .\examples\mini-ext).Path
+& $app --smoke --profiles
+& $app --smoke --preset mini-rpg
+& $app
+```
+
+Press **F5** on Home after editing a manifest. Restart Desktop if you change the process environment. For a portable installation, use the [packaging instructions](WORKBENCH.md#optional-local-profiles). Each installed framework lives in `profiles/<framework-id>/` next to the Desktop executable. The base build works with an empty catalog.
+
+Keep framework IDs unique across roots and profile IDs unique across the whole catalog. Register each framework once. Duplicate IDs produce errors instead of selecting a winner. The listing includes an `error` entry for invalid roots. Other valid profiles remain usable. If your bundle already includes the framework, open a separate checkout directly to inspect changes.
+
+## Manifest reference
+
+Version 1 accepts the following keys. Unrecognized keys are errors.
+
+| At the root | Meaning |
+| --- | --- |
+| `schema`, `id`, `name` | Required integer `1`, stable framework ID and display name |
+| `notice`, `licenses` | Optional one-line attribution and array of relative paths to UTF-8 license files |
+| `[[profiles]]` | One to 32 profile tables |
+
+| In each profile | Meaning |
+| --- | --- |
+| `id`, `title`, `exe` | Required stable profile ID, display title and plain `.exe` filename |
+| `mode`, `theme` | Optional mode label and Home artwork, either `"canyon"` (default) or `"forest"` |
+| `steam_folder` | Optional direct child name in the default Windows Steam common folder. Users can always browse to the file |
+| `exclude_exes` | Optional array of launcher filenames to distinguish from the game |
+| `provisional` | Optional boolean, default false. Allows a pending pack title with a blank executable. The profile and directions still name the expected file |
+| `engine_pack`, `directions` | Pair of relative JSON paths. Omit both for disk-only setup |
+| `diagnostics = "doctor-v1"` | Read a saved diagnostics report in the supported format |
+| `check = "project-check-v1"` | Request the optional offline checker protocol. Requires both JSON files |
+| `required_checks` | Optional list of additional result keys that must equal `"passed"`. Requires `check` |
+
+IDs use up to 64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Avoid Windows device names. `custom` is reserved. Additional check names start with a lowercase letter, use lowercase letters, digits or underscores, and have at most 48 characters. They cannot replace a standard result field.
+
+Use ordinary files inside the checkout and forward slashes. Absolute paths, parent components, links, junctions and command fields are rejected. Keep the manifest within 64 KiB and each metadata or license file within 1 MiB. Use a conventional license filename such as `LICENSE`, `LICENSE-MIT` or a `.txt` or `.md` file. Pin JSON line endings with `.gitattributes` when sharing a profile. Even a line ending change affects its SHA-256.
+
+## Reopen a saved project
+
+The framework owns `sledgehammer.toml`. Sledgehammer generates `project.json` and the corresponding revisions in the private output folder. Keep those files together. The suggested Windows location is `%LOCALAPPDATA%\Sledgehammer\Projects\<profile-id>`. A different application's `project.json` can stay in the framework repository.
+
+Guided reports record the framework and profile IDs and, when supplied, both metadata digests. For older reports Desktop can recognize a unique match from the indexed executable name and the two exact digests. If a profile is missing or ambiguous, you can still open the saved project. Register the matching version to restore its framework tools. Use a fresh project when switching builds or profiles.
+
+## Optional offline checker
+
+Opening a manifest cannot install or run a program. A trusted bundle builder can separately supply a checker for a framework. On Windows the fixed location is `checkers/<framework-id>.exe` beside Desktop. Selecting **Check** or explicitly using `--framework-check` asks the installed checker to verify a complete offline report. A checkout or environment entry cannot redirect that command.
+
+Desktop passes `check --json --game <selected-path> --project <private-project> --framework <installed-framework-directory>`. On success the checker exits zero and writes one JSON object. All fields below must match. Omit additional fields unless the installed profile requires them.
+
+| Field | Expected value |
+| --- | --- |
+| `schema` | `<framework-id>.project-check/1` |
+| `scope`, `status` | `"offline"`, `"matched"` |
+| `title` | The directions' `game.title` ID |
+| `build`, `revision` | Indexed main executable SHA-256 and active project revision |
+| `report_sha256` | Published report manifest SHA-256 |
+| `engine_pack_sha256`, `directions_sha256` | The two recorded file digests |
+| `indexed_sources` | Indexed source count as an integer |
+| Each `required_checks` key | `"passed"` |
+
+A match describes the offline files only. Keep live compatibility, address approval and release decisions in the framework.
