@@ -37,6 +37,8 @@ fn typed(set: &Observations, build: &str) -> BTreeMap<u32, Vec<(String, String, 
         };
         match row.predicate.as_str() {
             "routes_to" => add(&row.object, "registration route"),
+            // Both endpoints are canonical after observation validation.
+            "calls" if row.subject == row.object => add(&row.subject, "self-call"),
             "calls" => {
                 add(&row.subject, "outgoing call");
                 add(&row.object, "incoming call");
@@ -341,4 +343,45 @@ pub(in crate::explorer) fn emit(
         "leaf_sessions":leaf_sessions,"comparison":evaluation,"linked":linked,
         "worker":researcher.map(|w|w.totals)}),
     )
+}
+
+#[test]
+fn typed_calls_cite_each_record_once_per_location() {
+    use crate::observations::{Inventory, VerifiedSource};
+    let build = file_sha256(b"synthetic module");
+    let inventory = Inventory::from([(
+        "sample.exe".into(),
+        VerifiedSource {
+            sha256: build.clone(),
+            is_module: true,
+        },
+    )]);
+    for (reader, origin) in [("sample", "supplied"), ("derived.sample", "derived")] {
+        let a = format!("{build}+0xAB");
+        let doc = json!({
+            "schema":"sledgehammer.observations/1","fixture":false,"build":build,
+            "sources":[{"id":"m","kind":"access","locator":"sample.exe","sha256":build,
+                "reader":reader,"version":"1","domain":"sample"}],
+            "records":[
+                {"id":"loop","source":"m","predicate":"calls","scope":build,
+                    "subject":a,"object":format!("{build}+0x000000ab")},
+                {"id":"edge","source":"m","predicate":"calls","scope":build,
+                    "subject":a,"object":format!("{build}+0xCD")}
+            ]
+        });
+        let set = Observations::read(doc.to_string().as_bytes(), &build, &inventory).unwrap();
+        let cues = typed(&set, &build);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[&0xAB].len(), 2);
+        assert_eq!(cues[&0xCD].len(), 1);
+        for record in set.records() {
+            let cue = |kind: &str| (record.id.clone(), format!("{origin} {kind}"), false);
+            if record.subject == record.object {
+                assert!(cues[&0xAB].contains(&cue("self-call")));
+            } else {
+                assert!(cues[&0xAB].contains(&cue("outgoing call")));
+                assert_eq!(cues[&0xCD], [cue("incoming call")]);
+            }
+        }
+    }
 }
