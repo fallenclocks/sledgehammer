@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Repo content guard (CLEAN_ROOM.md). Fails when git tracks game or binary files,
-# executables under any name, files over 1 MiB, local recon scratch, or a per-build
-# JSON artifact (one that describes one executable) outside a fixtures folder.
+# pictures (a recording's screenshots show the game), executables under any name, files
+# over 1 MiB, local recon scratch, or a per-build JSON artifact (one that describes one
+# executable) outside a fixtures folder.
 # Usage: scripts/content-guard.sh   (run from the repository root)
 set -euo pipefail
 
-# Small hand-written fixtures that look binary. Each entry needs a note on how it was made.
+# Small hand-written fixtures that look binary, and pictures drawn by hand. Each entry
+# needs a note on how it was made.
 allowed=(
 )
 
@@ -25,6 +27,8 @@ while IFS= read -r -d '' f; do
       echo "::error file=$f::local recon scratch is tracked in git"; bad=1; continue ;;
     *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.tar.gz|*.tgz|*.tar|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk|*.gpr|*.rep|*.rep/*|*.jar|*.class|*.wav|*.shtrace|*.srt|*.vtt|*.shrt|*.map|*.obj|*.lib|*.exp|*.ilk)
       echo "::error file=$f::binary or game-format file is tracked in git"; bad=1 ;;
+    *.jpg|*.jpeg|*.png|*.bmp|*.gif|*.webp|*.tga)
+      echo "::error file=$f::a picture is tracked in git (screenshots of a game stay on the developer's PC)"; bad=1 ;;
   esac
   magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
   if [[ "$magic" == 4d5a* || "$magic" == 7f454c46 ]]; then

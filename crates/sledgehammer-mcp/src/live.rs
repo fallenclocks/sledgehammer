@@ -300,7 +300,7 @@ impl Session {
         self.live.link_configured = true;
     }
 
-    fn ask(&mut self, req: &Value) -> Result<Value, String> {
+    pub(crate) fn ask(&mut self, req: &Value) -> Result<Value, String> {
         if self.live.checked.is_none() {
             let st = (self.live.link)(&json!({ "cmd": "status" }))?;
             let sha = st.get("exe_sha256").and_then(Value::as_str).unwrap_or("");
@@ -1227,11 +1227,11 @@ mod tests {
         };
 
         let mut session = Session::open(&exe, None).unwrap();
-        // Before live link is configured, base tool count is 15 and Session::call blocks promote.
+        // Before live link is configured, base tool count is 18 and Session::call blocks promote.
         let list_idle = session
             .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
-        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list_idle["result"]["tools"].as_array().unwrap().len(), 18);
         let call_offline = session
             .handle(&json!({
                 "jsonrpc": "2.0",

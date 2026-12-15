@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use sledgehammer_discover::engine_pack::recipe::{Invariant, Step};
+use sledgehammer_trace::script::Script;
 
 use crate::memscan::{Filter, ValueType};
 
@@ -14,6 +15,9 @@ pub const PIPE_NAME: &str = "sledgehammer-live";
 pub const WATCH_SLOTS: usize = 4;
 /// Most frames kept per watchpoint hit.
 pub const HIT_FRAMES: usize = 8;
+/// Longest script one `play` request may carry: an action or a short sequence, never
+/// an unattended hour.
+pub const MAX_LIVE_PLAY_MS: u64 = 10 * 60 * 1000;
 
 /// What a watchpoint fires on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -145,6 +149,39 @@ pub enum Request {
         /// The recipe's invariants: one failure rejects the whole output.
         invariants: Vec<Invariant>,
     },
+    /// AI-run session: replays a short play script into the game and returns at once
+    /// (`play_status` says how it is going). Refused unless the developer started the
+    /// recording as an AI session, while they hold input with Pause, while another
+    /// play is running, and for keys that leave the game
+    /// ([`sledgehammer_trace::script::check_ai_input`]). Input is sent only while the
+    /// game window is in front, and a click only while the pointer is over it.
+    Play {
+        /// The script: at most [`MAX_LIVE_PLAY_MS`] long.
+        script: Script,
+    },
+    /// AI-run session: how the play in progress, or the last one, is going.
+    PlayStatus,
+    /// AI-run session: stops the play in progress and releases every key.
+    PlayStop,
+    /// AI-run session: a picture of the game window, saved next to the trace. Taken
+    /// only while the game window is in front.
+    Screenshot {
+        /// Part of the file name (default `shot`).
+        #[serde(default)]
+        label: Option<String>,
+        /// Longest side in pixels (default 1280, 320 to 3840).
+        #[serde(default)]
+        max_side: Option<u32>,
+        /// JPEG quality (default 85).
+        #[serde(default)]
+        quality: Option<u8>,
+        /// Also return the file's bytes as base64.
+        #[serde(default)]
+        inline: bool,
+    },
+    /// AI-run session: the session is over. Any play in progress is stopped, the
+    /// recorder writes its last window and the harness closes the game.
+    End,
 }
 
 /// One distinct place that touched a watched address.

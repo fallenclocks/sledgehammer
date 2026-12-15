@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
 };
 
 use crate::sampler::{game_has_focus, EventSink};
-use crate::script::{ActionKind, Timeline};
+use crate::script::{ActionKind, Timeline, EVENT_END, EVENT_RESUMED, EVENT_STOPPED};
+use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 
 /// How a replay ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,20 +27,53 @@ pub struct PlayOutcome {
     pub completed: bool,
     /// Actions sent.
     pub actions: usize,
-    /// Time spent waiting for the game to get focus back.
+    /// Time spent waiting for the game to get focus back, or for the developer to
+    /// release their hold.
     pub paused_ms: u64,
+    /// Mouse clicks not sent because the pointer was outside the game's window.
+    pub refused_clicks: usize,
+    /// Pictures taken by `screenshot` steps.
+    pub screenshots: usize,
+}
+
+/// What a replay may use besides the keyboard and the mouse.
+#[derive(Clone, Default)]
+pub struct PlayOptions {
+    /// Wait until this key is pressed in the game (so the player can first get into
+    /// the game world), then start on its release.
+    pub start_key: Option<u32>,
+    /// Takes the pictures of `screenshot` steps. Without one those steps are skipped.
+    pub shooter: Option<Arc<Shooter>>,
+    /// While this is set no input is sent: the developer is holding the session.
+    pub hold: Option<Arc<AtomicBool>>,
+    /// Write only the markers and the pauses to the trace, not the start and the end
+    /// of the script: for the many short scripts of a live session.
+    pub quiet: bool,
+}
+
+/// Why a replay is waiting.
+const WAIT_NONE: u8 = 0;
+const WAIT_FOCUS: u8 = 1;
+const WAIT_HOLD: u8 = 2;
+
+#[derive(Default)]
+struct Progress {
+    sent: AtomicUsize,
+    waiting: AtomicU8,
 }
 
 /// A running replay.
 pub struct Player {
     stop: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     thread: Option<JoinHandle<PlayOutcome>>,
 }
 
 impl Player {
     /// Starts replaying `timeline`, writing `script` events to `events`. Input is sent
     /// only while the game has focus; the timeline pauses before an input step while it
-    /// does not.
+    /// does not. The replay lasts as long as the script does: a wait after the last
+    /// action is waited out too.
     ///
     /// # Errors
     /// The thread could not be started.
@@ -51,30 +85,78 @@ impl Player {
         events: EventSink,
         start_key: Option<u32>,
     ) -> io::Result<Self> {
+        Self::start_with(
+            timeline,
+            events,
+            PlayOptions {
+                start_key,
+                ..PlayOptions::default()
+            },
+        )
+    }
+
+    /// [`Player::start`] with screenshots, the developer's hold and quiet events.
+    ///
+    /// # Errors
+    /// The thread could not be started.
+    pub fn start_with(
+        timeline: Timeline,
+        events: EventSink,
+        options: PlayOptions,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let s = Arc::clone(&stop);
+        let progress = Arc::new(Progress::default());
+        let (s, p) = (Arc::clone(&stop), Arc::clone(&progress));
         let thread = std::thread::Builder::new()
             .name("sledgehammer-player".into())
             .spawn(move || {
-                if let Some(k) = start_key {
+                if let Some(k) = options.start_key {
                     events.push("script", "waiting for the start key");
                     if !wait_for_key(k, &s) {
                         events.push("script", "stopped before it started");
                         return PlayOutcome::default();
                     }
                 }
-                play(&timeline, &events, &s)
+                play(&timeline, &events, &s, &options, &p)
             })?;
         Ok(Self {
             stop,
+            progress,
             thread: Some(thread),
         })
+    }
+
+    /// Actions sent so far, and what the replay is waiting for, if anything: the game
+    /// to be in front, or the developer to release their hold.
+    #[must_use]
+    pub fn progress(&self) -> (usize, Option<&'static str>) {
+        let waiting = match self.progress.waiting.load(Ordering::Acquire) {
+            WAIT_FOCUS => Some("the game window is not in front"),
+            WAIT_HOLD => Some("the developer is holding input"),
+            _ => None,
+        };
+        (self.progress.sent.load(Ordering::Acquire), waiting)
     }
 
     /// `true` once the replay ended.
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Asks the replay to stop and waits up to `wait` for it to release every key
+    /// and button it holds (normally a few milliseconds). `true` once it has. For
+    /// the moment the game exits, where a join could hang the exit.
+    pub fn stop_within(&self, wait: Duration) -> bool {
+        self.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + wait;
+        while !self.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 
     /// Stops (releasing every held key) and returns how it went.
@@ -139,32 +221,27 @@ fn mouse(flags: u32, dx: i32, dy: i32) -> INPUT {
     }
 }
 
+/// Mouse buttons as the keys a combo names them by ("MOUSE_RIGHT").
+const LEFT_BUTTON: u32 = 0x01;
+const RIGHT_BUTTON: u32 = 0x02;
+const MIDDLE_BUTTON: u32 = 0x04;
+
+const fn is_button(vk: u32) -> bool {
+    matches!(vk, LEFT_BUTTON | RIGHT_BUTTON | MIDDLE_BUTTON)
+}
+
 fn key(vk: u32, down: bool) -> INPUT {
-    // Mouse buttons arrive as keys from combos like "MOUSE_RIGHT".
-    match vk {
-        0x01 => {
-            return mouse(
-                if down {
-                    MOUSEEVENTF_LEFTDOWN
-                } else {
-                    MOUSEEVENTF_LEFTUP
-                },
-                0,
-                0,
-            )
-        }
-        0x02 => {
-            return mouse(
-                if down {
-                    MOUSEEVENTF_RIGHTDOWN
-                } else {
-                    MOUSEEVENTF_RIGHTUP
-                },
-                0,
-                0,
-            )
-        }
-        _ => {}
+    let button = match (vk, down) {
+        (LEFT_BUTTON, true) => Some(MOUSEEVENTF_LEFTDOWN),
+        (LEFT_BUTTON, false) => Some(MOUSEEVENTF_LEFTUP),
+        (RIGHT_BUTTON, true) => Some(MOUSEEVENTF_RIGHTDOWN),
+        (RIGHT_BUTTON, false) => Some(MOUSEEVENTF_RIGHTUP),
+        (MIDDLE_BUTTON, true) => Some(MOUSEEVENTF_MIDDLEDOWN),
+        (MIDDLE_BUTTON, false) => Some(MOUSEEVENTF_MIDDLEUP),
+        _ => None,
+    };
+    if let Some(flags) = button {
+        return mouse(flags, 0, 0);
     }
     // Scan codes, so games that read DirectInput or raw input see the key too.
     // SAFETY: No preconditions.
@@ -198,35 +275,120 @@ fn release(held: &BTreeSet<u32>) {
     }
 }
 
-fn play(t: &Timeline, events: &EventSink, stop: &AtomicBool) -> PlayOutcome {
-    events.push("script", &format!("start: {}", t.name));
+/// Presses `k`. A mouse button is pressed only while the pointer is over the game's
+/// own window, so a click never lands on another program: `false` when it was not.
+fn press(k: u32) -> bool {
+    if is_button(k) && !crate::capture::pointer_on_game() {
+        return false;
+    }
+    send(&[key(k, true)]);
+    true
+}
+
+/// Why no input may be sent right now, if none may.
+fn blocked(options: &PlayOptions) -> Option<u8> {
+    if options
+        .hold
+        .as_ref()
+        .is_some_and(|h| h.load(Ordering::Acquire))
+    {
+        Some(WAIT_HOLD)
+    } else if game_has_focus() {
+        None
+    } else {
+        Some(WAIT_FOCUS)
+    }
+}
+
+/// The keys and buttons of one replay: what is down, and which presses were refused.
+#[derive(Default)]
+struct Keys {
+    held: BTreeSet<u32>,
+    /// Buttons whose press was refused: their release is not sent either.
+    refused: BTreeSet<u32>,
+    refused_clicks: usize,
+}
+
+impl Keys {
+    fn down(&mut self, k: u32, events: &EventSink) {
+        if press(k) {
+            self.held.insert(k);
+        } else {
+            self.refused.insert(k);
+            self.refused_clicks += 1;
+            events.push(
+                "script",
+                "click refused: the pointer is outside the game window",
+            );
+        }
+    }
+
+    fn up(&mut self, k: u32) {
+        if !self.refused.remove(&k) && self.held.remove(&k) {
+            send(&[key(k, false)]);
+        }
+    }
+
+    /// Lets go of everything, keeping the set for [`Keys::press_again`].
+    fn release(&self) {
+        release(&self.held);
+    }
+
+    /// Presses again what was down before a pause.
+    fn press_again(&mut self, events: &EventSink) {
+        for k in std::mem::take(&mut self.held) {
+            self.down(k, events);
+        }
+    }
+}
+
+fn play(
+    t: &Timeline,
+    events: &EventSink,
+    stop: &AtomicBool,
+    options: &PlayOptions,
+    progress: &Progress,
+) -> PlayOutcome {
+    if !options.quiet {
+        events.push("script", &format!("start: {}", t.name));
+    }
     let start = Instant::now();
     let mut paused = Duration::ZERO;
-    let mut held: BTreeSet<u32> = BTreeSet::new();
+    let mut keys = Keys::default();
     let mut out = PlayOutcome::default();
     'actions: for a in &t.actions {
         loop {
             if stop.load(Ordering::Acquire) {
                 break 'actions;
             }
-            // Input waits for the game to have focus; markers and waits do not.
-            let sends_input = !matches!(a.kind, ActionKind::Marker(_));
-            if sends_input && !game_has_focus() {
-                release(&held);
-                events.push("script", "paused: the game lost focus");
+            // Input waits for the game to have focus and for the developer's hold to
+            // end; markers, waits and screenshots do not.
+            let sends_input = !matches!(a.kind, ActionKind::Marker(_) | ActionKind::Screenshot(_));
+            if let Some(why) = blocked(options).filter(|_| sends_input) {
+                keys.release();
+                progress.waiting.store(why, Ordering::Release);
+                events.push(
+                    "script",
+                    if why == WAIT_HOLD {
+                        "paused: the developer is holding input"
+                    } else {
+                        "paused: the game lost focus"
+                    },
+                );
                 let lost = Instant::now();
-                while !game_has_focus() {
+                while blocked(options).is_some() {
                     if stop.load(Ordering::Acquire) {
+                        // Released above, and not pressed again.
+                        keys.held.clear();
+                        progress.waiting.store(WAIT_NONE, Ordering::Release);
                         break 'actions;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 paused += lost.elapsed();
-                events.push("script", "resumed");
-                let downs: Vec<INPUT> = held.iter().map(|&k| key(k, true)).collect();
-                if !downs.is_empty() {
-                    send(&downs);
-                }
+                progress.waiting.store(WAIT_NONE, Ordering::Release);
+                events.push("script", EVENT_RESUMED);
+                keys.press_again(events);
             }
             let due = Duration::from_millis(a.at) + paused;
             let now = start.elapsed();
@@ -236,40 +398,152 @@ fn play(t: &Timeline, events: &EventSink, stop: &AtomicBool) -> PlayOutcome {
             std::thread::sleep((due - now).min(Duration::from_millis(5)));
         }
         match &a.kind {
-            ActionKind::KeyDown(k) => {
-                held.insert(*k);
-                send(&[key(*k, true)]);
-            }
-            ActionKind::KeyUp(k) => {
-                held.remove(k);
-                send(&[key(*k, false)]);
-            }
+            ActionKind::KeyDown(k) => keys.down(*k, events),
+            ActionKind::KeyUp(k) => keys.up(*k),
             ActionKind::MouseMove(dx, dy) => send(&[mouse(MOUSEEVENTF_MOVE, *dx, *dy)]),
-            ActionKind::MouseDown(right) => send(&[mouse(
-                if *right {
-                    MOUSEEVENTF_RIGHTDOWN
-                } else {
-                    MOUSEEVENTF_LEFTDOWN
-                },
-                0,
-                0,
-            )]),
-            ActionKind::MouseUp(right) => send(&[mouse(
-                if *right {
-                    MOUSEEVENTF_RIGHTUP
-                } else {
-                    MOUSEEVENTF_LEFTUP
-                },
-                0,
-                0,
-            )]),
+            ActionKind::MouseDown(right) => {
+                keys.down(if *right { RIGHT_BUTTON } else { LEFT_BUTTON }, events);
+            }
+            ActionKind::MouseUp(right) => keys.up(if *right { RIGHT_BUTTON } else { LEFT_BUTTON }),
             ActionKind::Marker(label) => events.push("script", label),
+            ActionKind::Screenshot(label) => match &options.shooter {
+                Some(shooter) => {
+                    match shooter.shoot(label, DEFAULT_MAX_SIDE, DEFAULT_QUALITY, false) {
+                        Ok(_) => out.screenshots += 1,
+                        Err(e) => events.push("script", &format!("screenshot {label} failed: {e}")),
+                    }
+                }
+                None => events.push(
+                    "script",
+                    &format!("screenshot {label} skipped: this recording takes no screenshots"),
+                ),
+            },
         }
         out.actions += 1;
+        progress.sent.store(out.actions, Ordering::Release);
     }
-    release(&held);
     out.completed = out.actions == t.actions.len();
+    if out.completed {
+        // A wait after the last action is part of the script: the time the game
+        // needs to settle before whatever comes next, or before the recording ends.
+        let end = Duration::from_millis(t.duration_ms) + paused;
+        while !stop.load(Ordering::Acquire) {
+            let now = start.elapsed();
+            if now >= end {
+                break;
+            }
+            std::thread::sleep((end - now).min(Duration::from_millis(5)));
+        }
+    }
+    keys.release();
+    out.refused_clicks = keys.refused_clicks;
     out.paused_ms = u64::try_from(paused.as_millis()).unwrap_or(u64::MAX);
-    events.push("script", if out.completed { "end" } else { "stopped" });
+    if !options.quiet {
+        events.push(
+            "script",
+            if out.completed {
+                EVENT_END
+            } else {
+                EVENT_STOPPED
+            },
+        );
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::{expand, Script};
+
+    fn timeline(json: &str) -> Timeline {
+        expand(&serde_json::from_str::<Script>(json).unwrap()).unwrap()
+    }
+
+    fn details(events: &EventSink) -> Vec<String> {
+        events
+            .drain()
+            .into_iter()
+            .map(|(kind, detail)| {
+                assert_eq!(kind, "script");
+                detail
+            })
+            .collect()
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // Markers, waits and screenshot steps send no input and need no focus, so these
+    // run on any desktop.
+
+    #[test]
+    fn a_wait_after_the_last_action_is_part_of_the_play() {
+        let t = timeline(
+            r#"{"name":"tail","steps":[{"marker":"a"},{"wait_ms":100},{"marker":"b"},{"wait_ms":400}]}"#,
+        );
+        assert_eq!((t.actions.len(), t.duration_ms), (2, 500));
+        let events = EventSink::default();
+        let started = Instant::now();
+        let player = Player::start(t, events.clone(), None).unwrap();
+        wait_until("the play never ended", || player.is_finished());
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(500), "ended after {took:?}");
+        let out = player.stop();
+        assert_eq!(
+            out,
+            PlayOutcome {
+                completed: true,
+                actions: 2,
+                ..PlayOutcome::default()
+            }
+        );
+        assert_eq!(details(&events), ["start: tail", "a", "b", "end"]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_and_a_quiet_play_writes_only_its_markers() {
+        let t = timeline(r#"{"name":"long","steps":[{"marker":"a"},{"wait_ms":60000}]}"#);
+        let events = EventSink::default();
+        let options = PlayOptions {
+            quiet: true,
+            ..PlayOptions::default()
+        };
+        let player = Player::start_with(t, events.clone(), options).unwrap();
+        wait_until("the marker never went out", || player.progress().0 == 1);
+        assert_eq!(player.progress(), (1, None));
+        assert!(
+            !player.is_finished(),
+            "the wait after the marker is running"
+        );
+        assert!(player.stop_within(Duration::from_secs(10)));
+        let out = player.stop();
+        assert!(out.completed, "every action ran before the stop");
+        assert_eq!(details(&events), ["a"]);
+    }
+
+    #[test]
+    fn a_picture_step_without_a_shooter_is_skipped_and_says_so() {
+        let t = timeline(r#"{"name":"shots","steps":[{"screenshot":"menu"},{"marker":"after"}]}"#);
+        assert_eq!(t.screenshots, 1);
+        let events = EventSink::default();
+        let player = Player::start(t, events.clone(), None).unwrap();
+        wait_until("the play never ended", || player.is_finished());
+        let out = player.stop();
+        assert_eq!((out.completed, out.actions, out.screenshots), (true, 2, 0));
+        assert_eq!(
+            details(&events),
+            [
+                "start: shots",
+                "screenshot menu skipped: this recording takes no screenshots",
+                "after",
+                "end"
+            ]
+        );
+    }
 }

@@ -172,12 +172,22 @@ pub struct Plan {
     /// discovery tools (empty: no operating-system labels).
     #[serde(default)]
     pub record_save_dirs: Vec<String>,
+    /// Record scenario: an AI runs this session over the live link. It may replay
+    /// short play scripts into the game and take pictures of the game window until it
+    /// ends the session or the recording's time limit passes; Pause in the game holds
+    /// its input. Only the developer's harness writes this (`-AiSession`): nothing a
+    /// client of the live link sends can turn it on.
+    #[serde(default)]
+    pub ai_session: bool,
     /// An engine-pack hazard refuses discovery probes in this game: no recorder, live
     /// link or harvest may start. A plan that asks for the record scenario as well is
     /// invalid, so the core falls back to the default plan, which probes nothing.
     #[serde(default)]
     pub refuse_discovery_probes: bool,
 }
+
+/// Longest AI session: the harness's own limit for a recording (240 minutes).
+pub const MAX_AI_SESSION_SECONDS: u64 = 240 * 60;
 
 impl Default for Plan {
     fn default() -> Self {
@@ -203,6 +213,7 @@ impl Default for Plan {
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
+            ai_session: false,
             refuse_discovery_probes: false,
         }
     }
@@ -308,6 +319,23 @@ impl Plan {
             {
                 return Err(PlanError::Invalid(
                     "record_save_dirs must be absolute Windows paths",
+                ));
+            }
+        }
+        if self.ai_session {
+            if self.scenario != Scenario::Record {
+                return Err(PlanError::Invalid(
+                    "ai_session is only for the record scenario",
+                ));
+            }
+            if self.play_script.is_some() {
+                return Err(PlanError::Invalid(
+                    "ai_session and play_script do not go together: the AI sends its own input",
+                ));
+            }
+            if !(1..=MAX_AI_SESSION_SECONDS).contains(&self.record_seconds) {
+                return Err(PlanError::Invalid(
+                    "an AI session needs a time limit: record_seconds must be 1 to 14400",
                 ));
             }
         }
@@ -421,6 +449,11 @@ mod tests {
             r#"{"scenario":"record","record_structure":true,"record_structure_max_functions":0}"#,
             r#"{"scenario":"record","record_audio":true,"record_audio_sample_rate":0}"#,
             r#"{"scenario":"record","refuse_discovery_probes":true}"#,
+            r#"{"scenario":"full","ai_session":true,"record_seconds":600}"#,
+            r#"{"scenario":"record","ai_session":true}"#,
+            r#"{"scenario":"record","ai_session":true,"record_seconds":20000}"#,
+            r#"{"scenario":"record","ai_session":true,"record_seconds":600,"play_script":"play.json"}"#,
+            r#"{"scenario":"record","ai_session":true,"record_seconds":600,"refuse_discovery_probes":true}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
@@ -460,6 +493,15 @@ mod tests {
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn an_ai_session_is_a_recording_with_a_time_limit() {
+        let plan = Plan::parse(r#"{"scenario":"record","ai_session":true,"record_seconds":1200}"#)
+            .unwrap();
+        assert!(plan.ai_session);
+        assert!(!Plan::default().ai_session);
+        assert!(!Plan::parse(r#"{"scenario":"record"}"#).unwrap().ai_session);
     }
 
     #[test]

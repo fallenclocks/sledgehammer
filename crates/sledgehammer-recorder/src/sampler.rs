@@ -29,7 +29,6 @@ use windows_sys::Win32::System::Threading::{
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::{rebase, Aggregator, KeyTracker};
 
@@ -136,7 +135,7 @@ impl EventSink {
         }
     }
 
-    fn drain(&self) -> Vec<(String, String)> {
+    pub(crate) fn drain(&self) -> Vec<(String, String)> {
         self.0
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -531,18 +530,10 @@ impl Drop for Threads {
     }
 }
 
-/// `true` when the foreground window belongs to this process.
+/// `true` when the window in front is the game's: one of this process's, and not its
+/// console.
 pub(crate) fn game_has_focus() -> bool {
-    // SAFETY: Plain queries with no preconditions.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &raw mut pid);
-        pid == GetCurrentProcessId()
-    }
+    crate::capture::game_in_front()
 }
 
 /// `true` while `vk` is down.

@@ -6,9 +6,16 @@
 //! queue and a direct queue, and a flip-model swapchain created on the direct queue.
 //! Every frame submits to both queues and presents, which is what a game does and
 //! what the swapchain hooks need to see.
+//!
+//! With `--show` the window is shown and asks for the foreground, like a game's: for
+//! runs that send input to the host or take pictures of its window. The host then
+//! prints every key that reaches the window, so a test can tell that its input arrived.
 
 #![allow(unsafe_code)]
 #![allow(clippy::undocumented_unsafe_blocks)] // Straight-line D3D12/DXGI COM calls.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -31,9 +38,15 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, UnregisterClassW,
-    WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    PeekMessageW, RegisterClassExW, SetForegroundWindow, ShowWindow, TranslateMessage,
+    UnregisterClassW, MSG, PM_REMOVE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_CLOSE, WM_KEYDOWN,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
+
+/// Set when the shown window was asked to close (the self-test harness closes a game
+/// this way): the host stops presenting and exits normally.
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// The WARP device, queues and swapchain, plus the frames presented so far.
 pub struct WarpDx12Harness {
@@ -52,6 +65,8 @@ pub struct WarpDx12Harness {
     fence_event: HANDLE,
     fence_val: u64,
     frames_presented: u64,
+    /// The window is on screen (`--show`): its messages are pumped every frame.
+    shown: bool,
 }
 
 impl WarpDx12Harness {
@@ -198,7 +213,32 @@ impl WarpDx12Harness {
             fence_event,
             fence_val: 0,
             frames_presented: 0,
+            shown: false,
         })
+    }
+
+    /// Shows the window and asks for the foreground, like a game. From then on every
+    /// frame pumps the window's messages, so it stays responsive and keeps the focus,
+    /// and a request to close it ends the presenting. Returns whether the window is
+    /// in front (the system may refuse: a hosted runner has no user who clicked).
+    pub fn show(&mut self) -> bool {
+        self.shown = true;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.pump();
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    fn pump(&self) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
     }
 
     /// Frames presented so far.
@@ -214,6 +254,16 @@ impl WarpDx12Harness {
         after_present: &mut dyn FnMut(u64) -> Result<(), String>,
     ) -> Result<(), String> {
         for _ in 0..frames {
+            if self.shown {
+                self.pump();
+                if CLOSE_REQUESTED.load(Ordering::Acquire) {
+                    println!(
+                        "dummy-dx12-host: asked to close after {} frames",
+                        self.frames_presented
+                    );
+                    break;
+                }
+            }
             unsafe {
                 self.copy_alloc
                     .Reset()
@@ -314,5 +364,19 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLOSE {
+        // Not destroyed here: the present loop sees the flag and ends the run.
+        CLOSE_REQUESTED.store(true, Ordering::Release);
+        return LRESULT(0);
+    }
+    // Bit 30 of lparam: the key was already down (auto-repeat).
+    if msg == WM_KEYDOWN && lparam.0 & (1 << 30) == 0 {
+        // Only a shown window gets keys. Never a panic in a window procedure.
+        let _ = writeln!(
+            std::io::stdout(),
+            "dummy-dx12-host: key down 0x{:02X}",
+            wparam.0
+        );
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

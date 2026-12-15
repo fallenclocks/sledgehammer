@@ -292,6 +292,15 @@ impl Action {
         .duration_ms)
     }
 
+    /// `true` when a step reaches the game: a key, a button or a mouse move. An action
+    /// of waits only is an idle trial.
+    #[must_use]
+    pub fn sends_input(&self) -> bool {
+        self.steps.iter().any(|s| {
+            s.press.is_some() || s.hold.is_some() || s.mouse_move.is_some() || s.click.is_some()
+        })
+    }
+
     /// The input in words: `press M`, or `nothing (an idle trial)`.
     #[must_use]
     pub fn input_words(&self) -> String {
@@ -451,6 +460,13 @@ impl Directions {
         let actions = unique("action", self.actions.iter().map(|a| a.id.as_str()))?;
         for a in &self.actions {
             let fail = |why: String| format!("action {}: {why}", a.id);
+            // An action's ID is its marker in the trace.
+            if script::PLAYER_EVENTS.contains(&a.id.as_str()) {
+                return Err(fail(format!(
+                    "the ID is taken: the replay writes {} to the trace itself",
+                    script::PLAYER_EVENTS.join(", ")
+                )));
+            }
             if a.from != ANY_STATE && !states.contains(a.from.as_str()) {
                 return Err(fail(format!(
                     "from {:?} is not a state (or {ANY_STATE})",
@@ -463,11 +479,12 @@ impl Directions {
                     a.to
                 )));
             }
-            if let Some(odd) = a
-                .steps
-                .iter()
-                .position(|s| s.marker.is_some() || s.repeat.is_some() || s.steps.is_some())
-            {
+            if let Some(odd) = a.steps.iter().position(|s| {
+                s.marker.is_some()
+                    || s.screenshot.is_some()
+                    || s.repeat.is_some()
+                    || s.steps.is_some()
+            }) {
                 return Err(fail(format!(
                     "steps[{odd}]: an action's steps are wait_ms, press, hold, mouse_move and click"
                 )));
@@ -513,7 +530,7 @@ impl Directions {
             let Some(action) = self.action(id) else {
                 return Err(fail(format!("action {id:?} is not an action")));
             };
-            if action.steps.is_empty() {
+            if !action.sends_input() {
                 return Err(fail(format!("action {id:?} sends no input")));
             }
             let mut seen = BTreeSet::from([id.as_str()]);
@@ -1200,6 +1217,18 @@ mod tests {
                 Box::new(|v| {
                     v["actions"][1]["steps"] = json!([{ "repeat": 2, "steps": [{ "press": "M" }] }])
                 }),
+            ),
+            (
+                "an action's steps are",
+                Box::new(|v| v["actions"][1]["steps"] = json!([{ "screenshot": "map" }])),
+            ),
+            (
+                "the ID is taken: the replay writes end, stopped, resumed to the trace itself",
+                Box::new(|v| v["actions"][4]["id"] = json!("resumed")),
+            ),
+            (
+                "action \"map.open\" sends no input",
+                Box::new(|v| v["actions"][1]["steps"] = json!([{ "wait_ms": 500 }])),
             ),
             (
                 "the input takes",
