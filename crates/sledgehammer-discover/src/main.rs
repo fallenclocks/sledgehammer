@@ -4669,6 +4669,9 @@ fn run_anchor_queue(args: &[String]) -> Result<ExitCode, String> {
                 count
             );
         }
+        for (cat, count) in &c.by_api_category {
+            println!("  api_boundary/{cat}: {count}");
+        }
         if let Some(step) = &report.next_step {
             println!("  next_step: {step}");
         }

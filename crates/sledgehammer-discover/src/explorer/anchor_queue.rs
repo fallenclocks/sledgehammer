@@ -8,7 +8,7 @@
 //! live watchpoints). When no qualifying lead exists, it returns an honest empty list with
 //! clear next-step guidance rather than padding with random unknowns.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -192,6 +192,9 @@ pub struct AnchorQueueCounts {
     pub hidden_unanchored: usize,
     /// Retained items counted per primary [`AnchorSignal`].
     pub by_signal: BTreeMap<AnchorSignal, usize>,
+    /// Retained `api_boundary` items counted per fixed API category (`render`, `input`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_api_category: BTreeMap<String, usize>,
 }
 
 /// Anchor-outward queue report (`sledgehammer.anchor-queue/1`).
@@ -379,7 +382,7 @@ pub(crate) fn build_anchor_queue(
     all_rvas.extend(live_pack_rvas.keys().copied());
     all_rvas.extend(live_reg_rvas.keys().copied());
 
-    let mut candidates: Vec<(u8, u8, u32, AnchorQueueItem)> = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
 
     for rva in all_rvas {
         let origins = index.functions.get(&Rva(rva)).map(|f| &f.origins);
@@ -390,7 +393,10 @@ pub(crate) fn build_anchor_queue(
         let mut reasons = Vec::new();
         let mut best_priority = 99u8;
         let mut hop_tiebreak = 99u8;
+        let api_hit = api_by_rva.get(&rva);
 
+        // Order signals from strongest/rarest to broadest so `signals[0]` is always the
+        // highest-leverage primary signal for this function.
         if let Some((id, offset)) = watchpoint_rvas.get(&rva) {
             signals.push(AnchorSignal::Watchpoint);
             reasons.push(format!("watchpoint hit ({id} +0x{offset:X})"));
@@ -406,12 +412,6 @@ pub(crate) fn build_anchor_queue(
             reasons.push(format!("live descriptor registry ({name})"));
             best_priority = best_priority.min(1);
         }
-        if let Some((hops, cat, api)) = api_by_rva.get(&rva) {
-            signals.push(AnchorSignal::ApiBoundary);
-            reasons.push(format!("{cat} API boundary (hop {hops}: {api})"));
-            best_priority = best_priority.min(2);
-            hop_tiebreak = *hops;
-        }
         if let Some(desc) = disk_pack_rvas.get(&rva) {
             signals.push(AnchorSignal::EnginePack);
             reasons.push(format!("engine pack recipe ({desc})"));
@@ -420,19 +420,25 @@ pub(crate) fn build_anchor_queue(
         if origins.is_some_and(|o| o.contains(&Origin::Registrar)) {
             signals.push(AnchorSignal::Registrar);
             reasons.push("static/initializer registrar".into());
-            best_priority = best_priority.min(3);
+            best_priority = best_priority.min(2);
         }
         if origins.is_some_and(|o| o.contains(&Origin::RegistryTarget)) {
             signals.push(AnchorSignal::RegistryTarget);
             reasons.push("named/hashed registry entry".into());
-            best_priority = best_priority.min(3);
+            best_priority = best_priority.min(2);
         }
         if let Some(&fields) = reflection_by_rva.get(&rva) {
             signals.push(AnchorSignal::ReflectionCluster);
             reasons.push(format!(
                 "static reflection call_site registrar ({fields} fields, unverified)"
             ));
+            best_priority = best_priority.min(3);
+        }
+        if let Some((hops, cat, api)) = api_hit.filter(|(hops, _, _)| *hops <= 1) {
+            signals.push(AnchorSignal::ApiBoundary);
+            reasons.push(format!("{cat} API boundary (hop {hops}: {api})"));
             best_priority = best_priority.min(4);
+            hop_tiebreak = *hops;
         }
         if sole_string_owners.contains(&rva) && writers.contains(&rva) {
             signals.push(AnchorSignal::StringGlobalWrite);
@@ -443,6 +449,12 @@ pub(crate) fn build_anchor_queue(
             signals.push(AnchorSignal::VtableMethod);
             reasons.push("RTTI vtable method".into());
             best_priority = best_priority.min(6);
+        }
+        if let Some((hops, cat, api)) = api_hit.filter(|(hops, _, _)| *hops > 1) {
+            signals.push(AnchorSignal::ApiBoundary);
+            reasons.push(format!("{cat} API boundary (hop {hops}: {api})"));
+            best_priority = best_priority.min(7);
+            hop_tiebreak = *hops;
         }
 
         let has_anchor = !signals.is_empty();
@@ -485,19 +497,27 @@ pub(crate) fn build_anchor_queue(
             .or_else(|| live_reg_rvas.get(&rva).cloned())
             .or_else(|| watchpoint_rvas.get(&rva).map(|(id, _)| id.clone()))
             .or_else(|| lib_label.cloned())
-            .or_else(|| {
-                api_by_rva
-                    .get(&rva)
-                    .map(|(hops, cat, api)| format!("{cat} (hop {hops}: {api})"))
-            })
+            .or_else(|| api_hit.map(|(hops, cat, api)| format!("{cat} (hop {hops}: {api})")))
             .unwrap_or_else(|| "Unnamed".to_owned());
 
+        let primary = if is_middleware {
+            AnchorSignal::Middleware
+        } else {
+            signals.first().copied().unwrap_or(AnchorSignal::Unanchored)
+        };
+        let api_category = (primary == AnchorSignal::ApiBoundary)
+            .then(|| api_hit.map(|(_, cat, _)| cat.clone()))
+            .flatten();
+        let bucket = (primary, api_category.clone().unwrap_or_default());
+
         let summary = reasons.join("; ");
-        candidates.push((
-            best_priority,
+        candidates.push(Candidate {
+            priority: best_priority,
             hop_tiebreak,
             rva,
-            AnchorQueueItem {
+            bucket,
+            api_category,
+            item: AnchorQueueItem {
                 rva: Rva(rva),
                 label,
                 signals,
@@ -506,19 +526,27 @@ pub(crate) fn build_anchor_queue(
                 anchored: has_anchor,
                 summary,
             },
-        ));
+        });
     }
 
-    candidates.sort_by_key(|&(pri, hops, rva, _)| (pri, hops, rva));
-    candidates.truncate(options.max_items);
+    let selected = select_balanced(candidates, options.max_items);
 
-    let items: Vec<AnchorQueueItem> = candidates.into_iter().map(|(_, _, _, item)| item).collect();
-    counts.emitted = items.len();
-    for item in &items {
-        if let Some(&primary) = item.signals.first() {
-            *counts.by_signal.entry(primary).or_default() += 1;
+    let mut items = Vec::with_capacity(selected.len());
+    for cand in selected {
+        if let Some(&primary) = cand.item.signals.first() {
+            let count_key = if cand.item.middleware {
+                AnchorSignal::Middleware
+            } else {
+                primary
+            };
+            *counts.by_signal.entry(count_key).or_default() += 1;
         }
+        if let Some(cat) = cand.api_category {
+            *counts.by_api_category.entry(cat).or_default() += 1;
+        }
+        items.push(cand.item);
     }
+    counts.emitted = items.len();
 
     let next_step = if items.is_empty() {
         if inputs
@@ -556,6 +584,82 @@ pub(crate) fn build_anchor_queue(
         },
         anchored_rvas,
     )
+}
+
+struct Candidate {
+    priority: u8,
+    hop_tiebreak: u8,
+    rva: u32,
+    bucket: (AnchorSignal, String),
+    api_category: Option<String>,
+    item: AnchorQueueItem,
+}
+
+/// Deterministically selects up to `max_items` candidates without letting any single
+/// abundant signal family or API category crowd out rarer structural hubs.
+fn select_balanced(mut candidates: Vec<Candidate>, max_items: usize) -> Vec<Candidate> {
+    candidates.sort_by_key(|c| (c.priority, c.hop_tiebreak, c.rva));
+    if candidates.len() <= max_items || max_items == 0 {
+        candidates.truncate(max_items);
+        return candidates;
+    }
+
+    let mut selected = Vec::with_capacity(max_items);
+    let mut anchored_buckets: BTreeMap<(AnchorSignal, String), VecDeque<Candidate>> =
+        BTreeMap::new();
+    let mut opt_in_buckets: BTreeMap<(AnchorSignal, String), VecDeque<Candidate>> = BTreeMap::new();
+
+    for cand in candidates {
+        if cand.priority == 0 && selected.len() < max_items {
+            selected.push(cand);
+        } else if cand.priority < 90 {
+            anchored_buckets
+                .entry(cand.bucket.clone())
+                .or_default()
+                .push_back(cand);
+        } else {
+            opt_in_buckets
+                .entry(cand.bucket.clone())
+                .or_default()
+                .push_back(cand);
+        }
+    }
+
+    let drain_round_robin = |buckets: BTreeMap<(AnchorSignal, String), VecDeque<Candidate>>,
+                             selected: &mut Vec<Candidate>| {
+        let mut queues: Vec<((u8, AnchorSignal, String), VecDeque<Candidate>)> = buckets
+            .into_iter()
+            .filter_map(|(key, q)| {
+                let min_pri = q.front()?.priority;
+                Some(((min_pri, key.0, key.1), q))
+            })
+            .collect();
+        queues.sort_by(|a, b| a.0.cmp(&b.0));
+
+        while selected.len() < max_items {
+            let mut progressed = false;
+            for (_, q) in &mut queues {
+                if selected.len() >= max_items {
+                    break;
+                }
+                if let Some(cand) = q.pop_front() {
+                    selected.push(cand);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    };
+
+    drain_round_robin(anchored_buckets, &mut selected);
+    if selected.len() < max_items {
+        drain_round_robin(opt_in_buckets, &mut selected);
+    }
+
+    selected.sort_by_key(|c| (c.priority, c.hop_tiebreak, c.rva));
+    selected
 }
 
 /// Read-only query over a published project's active snapshot, supporting live toggling
@@ -680,4 +784,161 @@ pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueRepor
         &options,
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_candidate(
+        rva: u32,
+        priority: u8,
+        hops: u8,
+        signal: AnchorSignal,
+        api_cat: Option<&str>,
+    ) -> Candidate {
+        let api_category = api_cat.map(str::to_owned);
+        Candidate {
+            priority,
+            hop_tiebreak: hops,
+            rva,
+            bucket: (signal, api_category.clone().unwrap_or_default()),
+            api_category,
+            item: AnchorQueueItem {
+                rva: Rva(rva),
+                label: format!("fn_{rva:X}"),
+                signals: vec![signal],
+                priority,
+                middleware: signal == AnchorSignal::Middleware,
+                anchored: !matches!(signal, AnchorSignal::Middleware | AnchorSignal::Unanchored),
+                summary: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn select_balanced_preserves_rare_hubs_and_api_categories_under_heavy_skew() {
+        let mut cands = Vec::new();
+        let mut rva = 0x1000u32;
+        let mut next_rva = || {
+            rva += 0x10;
+            rva
+        };
+
+        // 3 watchpoints (priority 0)
+        for _ in 0..3 {
+            cands.push(fake_candidate(
+                next_rva(),
+                0,
+                99,
+                AnchorSignal::Watchpoint,
+                None,
+            ));
+        }
+        // 4 registrars (priority 2)
+        for _ in 0..4 {
+            cands.push(fake_candidate(
+                next_rva(),
+                2,
+                99,
+                AnchorSignal::Registrar,
+                None,
+            ));
+        }
+        // 5 reflection clusters (priority 3)
+        for _ in 0..5 {
+            cands.push(fake_candidate(
+                next_rva(),
+                3,
+                99,
+                AnchorSignal::ReflectionCluster,
+                None,
+            ));
+        }
+        // 4 render API boundaries (hop 0/1) vs 200 network API boundaries (hop 0..4)
+        for i in 0..4 {
+            cands.push(fake_candidate(
+                next_rva(),
+                4,
+                i % 2,
+                AnchorSignal::ApiBoundary,
+                Some("render"),
+            ));
+        }
+        for i in 0..200u32 {
+            let hops = (i % 5) as u8;
+            let pri = if hops <= 1 { 4 } else { 7 };
+            cands.push(fake_candidate(
+                next_rva(),
+                pri,
+                hops,
+                AnchorSignal::ApiBoundary,
+                Some("network"),
+            ));
+        }
+        // 200 string+global writers (priority 5) and 20 RTTI vtable methods (priority 6)
+        for _ in 0..200 {
+            cands.push(fake_candidate(
+                next_rva(),
+                5,
+                99,
+                AnchorSignal::StringGlobalWrite,
+                None,
+            ));
+        }
+        for _ in 0..20 {
+            cands.push(fake_candidate(
+                next_rva(),
+                6,
+                99,
+                AnchorSignal::VtableMethod,
+                None,
+            ));
+        }
+        // 50 explicitly included unanchored functions (priority 99) must not steal anchored slots
+        for _ in 0..50 {
+            cands.push(fake_candidate(
+                next_rva(),
+                99,
+                99,
+                AnchorSignal::Unanchored,
+                None,
+            ));
+        }
+
+        let selected = select_balanced(cands, 40);
+        assert_eq!(selected.len(), 40);
+
+        let count_sig = |sig: AnchorSignal| {
+            selected
+                .iter()
+                .filter(|c| c.item.signals.first() == Some(&sig))
+                .count()
+        };
+        let count_cat = |cat: &str| {
+            selected
+                .iter()
+                .filter(|c| c.api_category.as_deref() == Some(cat))
+                .count()
+        };
+
+        // Every rare hub and watchpoint survives 100%, with balanced slices of abundant families.
+        assert_eq!(count_sig(AnchorSignal::Watchpoint), 3);
+        assert_eq!(count_sig(AnchorSignal::Registrar), 4);
+        assert_eq!(count_sig(AnchorSignal::ReflectionCluster), 5);
+        assert_eq!(count_cat("render"), 4);
+        assert!(count_cat("network") >= 6 && count_cat("network") <= 12);
+        assert!(count_sig(AnchorSignal::StringGlobalWrite) >= 6);
+        assert!(count_sig(AnchorSignal::VtableMethod) >= 6);
+        assert_eq!(count_sig(AnchorSignal::Unanchored), 0);
+
+        // Selected items remain sorted by (priority, hop_tiebreak, rva) with Watchpoints first.
+        assert_eq!(selected[0].item.signals[0], AnchorSignal::Watchpoint);
+        for pair in selected.windows(2) {
+            assert!(
+                (pair[0].priority, pair[0].hop_tiebreak, pair[0].rva)
+                    <= (pair[1].priority, pair[1].hop_tiebreak, pair[1].rva)
+            );
+        }
+    }
 }
