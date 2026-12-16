@@ -154,8 +154,28 @@ def resolved_release_graph(root: Path, players: list[str]) -> list[tuple[str, se
     return out
 
 
+def check_separate_workspaces(root: Path) -> list[str]:
+    """Out-of-workspace developer crates keep their GUI stack out of the player lockfile."""
+    problems = []
+    manifest = root / "crates" / "sledgehammer-desktop" / "Cargo.toml"
+    if manifest.is_file():
+        text = manifest.read_text(encoding="utf-8")
+        if not re.search(r'(?m)^ships\s*=\s*"developer"', text):
+            problems.append("sledgehammer-desktop must declare ships = \"developer\"")
+        if not re.search(r"(?m)^\[workspace\]", text):
+            problems.append("sledgehammer-desktop must be a workspace of its own")
+        lock = (root / "Cargo.lock").read_text(encoding="utf-8")
+        for gui in ("eframe", "egui", "winit"):
+            if f'name = "{gui}"' in lock:
+                problems.append(f"the player lockfile contains the GUI crate `{gui}`")
+    return problems
+
+
 def check_deps(root: Path) -> int:
     meta = load_metadata(root)
+    for problem in check_separate_workspaces(root):
+        error(problem)
+        return 1
     tiers, problems = classify(meta)
     prefix = dev_prefix(meta)
     for p in problems:

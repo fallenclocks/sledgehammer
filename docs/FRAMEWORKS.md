@@ -29,7 +29,7 @@ The pack describes the engine and its titles. Directions identify one title and 
 From the Sledgehammer source root, validate both entry points without launching a window or indexing anything.
 
 ```powershell
-cargo build --locked --release -p sledgehammer-desktop
+cargo build --locked --release --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target
 $app = '.\target\release\sledgehammer-desktop.exe'
 & $app --smoke --inspect .\examples\mini-ext
 & $app --smoke --inspect .\examples\mini-ext\sledgehammer.toml

@@ -245,8 +245,10 @@ def drill(tmp, target, fable, example):
         test, "--", "--exact", env=env)
     run("cargo", "build", "--locked", "-p", "sledgehammer-scan", "--example", "numeric_client",
         "--features", "address-package")
-    run("cargo", "build", "--locked", "-p", "sledgehammer-desktop", "-p", "sledgehammer-mcp",
-        "-p", "sledgehammer-discover")
+    run("cargo", "build", "--locked", "-p", "sledgehammer-mcp", "-p", "sledgehammer-discover")
+    # The Desktop is a workspace of its own; share this workspace's target directory.
+    run("cargo", "build", "--locked", "--manifest-path", "crates/sledgehammer-desktop/Cargo.toml",
+        "--target-dir", str(target.parent))
     ext = ".exe" if os.name == "nt" else ""
     client = target / "examples" / ("numeric_client" + ext)
     req = tmp / "requirements.json"
