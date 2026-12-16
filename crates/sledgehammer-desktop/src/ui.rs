@@ -3565,6 +3565,9 @@ mode="Second"
         click_sized(&mut h, "Export Portable Bundle");
         settle_guided(&mut h);
         let done_tree = h.sized_frame(vec![], size);
+        find(&done_tree, "Open Export Folder");
+        find(&done_tree, "Open dist/package/");
+        find(&done_tree, "Open dev/");
         find(&done_tree, "DISTRIBUTABLE (SAFE TO SHIP)");
         find(&done_tree, "PRIVATE DEVELOPER FILES (KEEP PRIVATE)");
 

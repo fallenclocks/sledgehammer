@@ -1809,6 +1809,11 @@ impl GuidedState {
                 });
 
             if let Some(ref rep) = self.last_export {
+                let open_root = PathBuf::from(&rep.out_dir);
+                let open_dist = open_root.join("dist").join("package");
+                let open_dev = open_root.join("dev");
+                let mut folder_to_open: Option<PathBuf> = None;
+
                 ui.add_space(8.);
                 Frame::new()
                     .fill(TINT)
@@ -1834,6 +1839,18 @@ impl GuidedState {
                                 if rep.signed { "yes (Ed25519)" } else { "no" },
                             ),
                         );
+                        ui.add_space(6.);
+                        ui.horizontal_wrapped(|ui| {
+                            if primary(ui, "Open Export Folder").clicked() {
+                                folder_to_open = Some(open_root.clone());
+                            }
+                            if ui.button("Open dist/package/").clicked() {
+                                folder_to_open = Some(open_dist.clone());
+                            }
+                            if ui.button("Open dev/").clicked() {
+                                folder_to_open = Some(open_dev.clone());
+                            }
+                        });
                         ui.add_space(4.);
                         eyebrow(ui, "DISTRIBUTABLE (SAFE TO SHIP)");
                         for f in &rep.dist_files {
@@ -1847,6 +1864,12 @@ impl GuidedState {
                             ui.label(format!("  {}", full.display()));
                         }
                     });
+
+                if let Some(dir) = folder_to_open {
+                    if let Err(err) = open_folder_in_file_manager(&dir) {
+                        self.feedback = Some(Err(err));
+                    }
+                }
             }
         }
 
@@ -1865,6 +1888,33 @@ impl GuidedState {
         });
         action
     }
+}
+
+fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!("Folder does not exist: {}", path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open folder {}: {e}", path.display()))
 }
 
 fn err_outcome(msg: String) -> GuidedTaskOutcome {
