@@ -38,14 +38,20 @@ if ((Test-Path -LiteralPath $final) -or (Test-Path -LiteralPath $zip)) {
 Push-Location -LiteralPath $root
 try {
     if (!$SkipBuild) {
-        cargo build --release --locked -p sledgehammer-desktop -p sledgehammer-discover -p sledgehammer-mcp
+        cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp
         if ($LASTEXITCODE) { throw 'Release build failed.' }
+        # The Desktop is a workspace of its own. Share the target directory with the rest.
+        cargo build --release --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir (Join-Path $root 'target')
+        if ($LASTEXITCODE) { throw 'Desktop build failed.' }
     }
     $metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if ($LASTEXITCODE) { throw 'Cargo metadata failed.' }
     $workspace = $metadata | ConvertFrom-Json
+    $desktopMetadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --manifest-path crates/sledgehammer-desktop/Cargo.toml
+    if ($LASTEXITCODE) { throw 'Cargo metadata failed for the Desktop.' }
+    $desktop = $desktopMetadata | ConvertFrom-Json
     if (!$ReleaseDir) { $ReleaseDir = Join-Path $workspace.target_directory 'release' }
-    $font = @($workspace.packages | Where-Object {
+    $font = @($desktop.packages | Where-Object {
         $_.name -eq 'epaint_default_fonts' -and $_.version -eq '0.32.3'
     })
     if ($font.Count -ne 1) { throw 'Review the locked font dependency and its notices.' }
@@ -68,7 +74,7 @@ try {
         $text = $text.Replace('](AGREEMENT.md)', "]($repository/docs/AGREEMENT.md)")
         [IO.File]::WriteAllText((Join-Path $docs.FullName "$guide.md"), $text)
     }
-    python (Join-Path $PSScriptRoot 'desktop-notices.py') --out (Join-Path $dest 'NOTICES.md')
+    python (Join-Path $PSScriptRoot 'desktop-notices.py') --manifest-path crates/sledgehammer-desktop/Cargo.toml --out (Join-Path $dest 'NOTICES.md')
     if ($LASTEXITCODE) { throw 'Could not generate the third-party notices.' }
     $licenses = New-Item -ItemType Directory -Path (Join-Path $dest 'epaint_default_fonts-0.32.3')
     foreach ($notice in $notices) {

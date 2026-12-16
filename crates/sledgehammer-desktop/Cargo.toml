@@ -1,12 +1,12 @@
 [package]
 name = "sledgehammer-desktop"
 description = "Offline workspace for local Sledgehammer projects"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
-publish.workspace = true
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fallenclocks/sledgehammer"
+rust-version = "1.89"
+publish = false
 
 [package.metadata.sledgehammer]
 ships = "developer"
@@ -26,5 +26,20 @@ rfd = { version = "0.15", default-features = false }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 tempfile = "3"
 
-[lints]
-workspace = true
+# A workspace of its own, like fuzz/: the GUI stack and its lockfile stay out of the
+# one the player crates build with. Build it with
+#   cargo <cmd> --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"

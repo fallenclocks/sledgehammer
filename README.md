@@ -27,9 +27,9 @@ Use [Open from Home](docs/DESKTOP.md#open-from-home) for a saved project, instal
 Try [Sledgehammer Desktop](docs/DESKTOP.md) with a generated investigation. The examples work offline without a game or an AI account. The [Windows workbench guide](docs/WORKBENCH.md) covers packaging, checks and rollback.
 
 ```powershell
-cargo run --locked -p sledgehammer-desktop -- --demo ledger
-cargo run --locked -p sledgehammer-desktop -- --demo library --maintainer
-cargo run --locked -p sledgehammer-desktop -- --smoke --inspect examples/mini-ext
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo ledger
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo library --maintainer
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --smoke --inspect examples/mini-ext
 ```
 
 Each framework supplies its own anchors. A Fable-EXT table with 80 IDs contributes 80 entries even if another framework has thousands. A [reviewed address package](docs/ADDRESS-PACKAGES.md) assigns stable names and numbers inside a single library. The framework checks its target build and required features before use. The desktop view, [optional Codex and Claude Code assistants](docs/AI-ASSISTANTS.md) and [development roadmap](docs/ROADMAP.md) cover investigation and handoff.

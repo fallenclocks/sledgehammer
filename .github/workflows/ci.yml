@@ -25,6 +25,56 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
+      - name: Desktop lockfile
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: crates/sledgehammer-desktop/Cargo.toml
+          command: check licenses bans sources
+
+  changes:
+    name: Which parts changed
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          # The Desktop has its own workspace. Build it on main, and on a pull request
+          # that touches it, the crates it links, or what packages it.
+          if [ "$EVENT" != pull_request ]; then echo desktop=true >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "origin/$BASE...HEAD" | grep -Eq \
+            '^(crates/(sledgehammer-desktop|sledgehammer-scan|sledgehammer-discover|sledgehammer-mcp)/|scripts/(package-desktop|check-desktop|desktop-notices|check-workbench|release-guard)|Cargo\.(toml|lock)$|deny\.toml$|rust-toolchain|\.github/workflows/ci\.yml$|docs/(DESKTOP|WORKBENCH)\.md$)'; then
+            echo desktop=true >> "$GITHUB_OUTPUT"
+          else
+            echo desktop=false >> "$GITHUB_OUTPUT"
+          fi
+
+  desktop-checks:
+    name: Desktop (Linux)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/sledgehammer-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - working-directory: crates/sledgehammer-desktop
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
   rust:
     name: Rust (${{ matrix.os }})
@@ -597,7 +647,8 @@ jobs:
 
   desktop:
     name: Developer Desktop (Windows x64)
-    needs: [content-guard, licenses, rust, msrv, release-guard, release-binaries]
+    needs: [changes, content-guard, licenses, rust, msrv, release-guard, release-binaries]
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

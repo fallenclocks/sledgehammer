@@ -7,7 +7,8 @@ Desktop is a developer-only workspace for local discovery projects. Browsing is 
 Use the workspace Rust toolchain and the Visual Studio C++ build tools. Run these commands from the repository root.
 
 ```powershell
-cargo build --locked --release -p sledgehammer-desktop
+# The Desktop is a workspace of its own (its own Cargo.lock), so `-p` does not reach it.
+cargo build --locked --release --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target
 $app = '.\target\release\sledgehammer-desktop.exe'
 & $app
 & $app --demo library --maintainer
@@ -142,7 +143,7 @@ Keep the sample separate from real projects. It contains no original game files 
 The separate sample generator creates two synthetic disk projects under a **new** folder. It writes generated input files and reports there. Use the generated source and project folders to try an explicit resume.
 
 ```powershell
-cargo run --locked -p sledgehammer-desktop --example desktop-sample -- target/desktop-sample
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target --example desktop-sample -- target/desktop-sample
 $base = 'target/desktop-sample/a/project'
 $current = 'target/desktop-sample/b/project'
 & $app --project $current --smoke --baseline $base
@@ -151,7 +152,7 @@ $current = 'target/desktop-sample/b/project'
 & $app --project $current --smoke --search deposit
 & $app --smoke --demo ledger
 & $app --demo library --maintainer --screenshot target/library-preview.png
-cargo test --locked -p sledgehammer-desktop
+cargo test --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target
 ```
 
 `--smoke` renders an example headlessly or returns one private JSON page for a project. It exits unsuccessfully on an invalid report, a failed query or a damaged project. For a recording-backed project use `sledgehammer-desktop --smoke --project DIR --investigate --page N` (first page 1) or `sledgehammer-desktop --smoke --project DIR --investigate --location KEY` for an exact match. `--screenshot` opens a native example, writes a new PNG and exits. It refuses project input and never overwrites a file.

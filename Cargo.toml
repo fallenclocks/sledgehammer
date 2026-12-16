@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/sledgehammer-abi",
-    "crates/sledgehammer-desktop",
     "crates/sledgehammer-discover",
     "crates/sledgehammer-gate",
     "crates/sledgehammer-hook",
@@ -23,8 +22,9 @@ members = [
     "tests/known-answer",
     "tests/selftest-core",
 ]
-# Built with cargo-fuzz on nightly; see fuzz/Cargo.toml.
-exclude = ["fuzz"]
+# fuzz/ is built with cargo-fuzz on nightly. crates/sledgehammer-desktop is a
+# workspace of its own with its own Cargo.lock (see its Cargo.toml).
+exclude = ["fuzz", "crates/sledgehammer-desktop"]
 
 [workspace.package]
 version = "0.0.0"
