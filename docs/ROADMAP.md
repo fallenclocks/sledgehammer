@@ -51,3 +51,13 @@ All 10 PRs of the initial Autopilot & Goal-Driven Desktop blueprint landed on `m
 - [ ] **M4 — Guided Live Watchpoints, Action Traces & File-Backed HITL:** Wrap `memscan`, hardware watchpoints (`FieldInsn` promotion + automatic sibling struct slicing), and differential action traces into `goals watch` / `goals trace`; add a file-backed approval queue (`approvals/requests.jsonl` <-> `decisions.jsonl`) watched live by Desktop; and support first-class Day-1 `field_offset` sync in `package-sync-v1`.
 - [ ] **M5 — Multi-Engine Packs & Two-Build Patch Gate:** Add clean-room engine packs for Unreal Engine 4/5 (`FNamePool` / `GUObjectArray` / `GWorld`) and Unity IL2CPP (`global-metadata.dat` / `GameAssembly.dll`), finalize ForzaTech Day-1 rehearsal fixtures for Fable-EXT, and record a real two-build `Build N -> Build N+1` patch migration benchmark in [BENCHMARK.md](BENCHMARK.md).
 
+### Local multi-engine rehearsal targets (developer-only, counts-only benchmarks)
+
+All binaries, dumps, strings, and project indexes stay strictly local under `.sledgehammer-local/` (CI runs only on generated clean-room fixtures):
+
+- **REDengine 4 (native x64, RTTI-rich):** Cyberpunk 2077 — baseline offline & answer-key zero-wrong gate.
+- **Unreal Engine 5 (single-player, reflection-heavy):** Satisfactory / The Elder Scrolls IV: Oblivion Remastered — `FNamePool` / `GUObjectArray` / `GWorld` pack and RPG watchpoint validation.
+- **Unity IL2CPP (DLL-hosted game code via `GameAssembly.dll` + `global-metadata.dat`):** Probably Stolen - Cyberpunk Shopkeeper Sim — IL2CPP pack, fast watchpoint iteration, and two-build patch migration rehearsal.
+- **ForzaTech (primary framework target):** Fable (`fallenclocks/fable-ext`) — end-to-end `package-sync-v1` release-day readiness.
+
+
