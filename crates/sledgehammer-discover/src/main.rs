@@ -4741,6 +4741,12 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
         Some("export") => {
             "Usage: sledgehammer-discover goals export --project <dir> --out <dir> [--exe <game.exe>] [--library <name>] [--release <n>] [--parent <prev_dist_package_dir>] [--sdk-rs] [--sdk-h] [--sign-key <ed25519_seed_file>] [--json]\n\nWrites stripped distributable package files to `<out>/dist/package/` (manifest.json, table.shrt, optional manifest.sig) and private developer artifacts to `<out>/dev/` (anchors.json, summary.md, optional sdk.rs / sdk.h)."
         }
+        Some("sync-preview") => {
+            "Usage: sledgehammer-discover goals sync-preview --project <dir> --exe <game.exe> --framework <repo-dir> [--checker <bin>] [--profile <id>] [--release <n>] [--parent <prev_dist_package_dir>] [--json]\n\nStage 1 (read-only on the linked framework checkout): stages a verified portable package privately under `<project>/sync-stage/`, invokes the framework checker (`package-sync-v1`), independently verifies baseline/candidate/manifest digests, and saves `<staged_dir>/preview.json`."
+        }
+        Some("sync-apply") => {
+            "Usage: sledgehammer-discover goals sync-apply --project <dir> --preview <preview.json> [--json]\n\nStage 2 (branch-only local commit; never touches main, never runs git push): re-verifies clean git tree, unchanged goals/baseline/candidate digests, creates `<branch_prefix>/r<release>-<manifest8>`, writes ONLY `table_path`, and commits locally."
+        }
         Some("agent-prompt") => {
             "Usage: sledgehammer-discover goals agent-prompt --project <dir> [--exe <game.exe>] [--redact] [--bin <cli_path>] [--json]"
         }
@@ -4751,7 +4757,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
         }
         _ => {
-            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
         }
     }
 }
@@ -4765,7 +4771,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, decompile, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
+            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, decompile, propose, auto-sig, verify, plan, export-preview, export, sync-preview, sync-apply, agent-prompt, approve, hold; run `goals --help`)"
                 .into(),
         );
     };
@@ -4779,6 +4785,12 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     }
     if subcmd == "export" {
         return run_goals_export(rest);
+    }
+    if subcmd == "sync-preview" {
+        return run_goals_sync_preview(rest);
+    }
+    if subcmd == "sync-apply" {
+        return run_goals_sync_apply(rest);
     }
     if matches!(
         subcmd.as_str(),
@@ -5192,6 +5204,196 @@ fn run_goals_export(rest: &[String]) -> Result<ExitCode, String> {
         for f in &report.dev_files {
             println!("    {}/{f}", report.out_dir);
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_goals_sync_preview(rest: &[String]) -> Result<ExitCode, String> {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+    use sledgehammer_discover::sync::{
+        load_framework_sync_profile, preview_sync_with_checker, resolve_cli_checker,
+        save_preview_receipt, SyncPreviewRequest, SYNC_PROTOCOL, SYNC_RECEIPT_SCHEMA,
+    };
+
+    let mut project_dir: Option<PathBuf> = None;
+    let mut exe_path: Option<PathBuf> = None;
+    let mut framework_dir: Option<PathBuf> = None;
+    let mut checker_path: Option<PathBuf> = None;
+    let mut profile_id: Option<String> = None;
+    let mut release: u32 = 1;
+    let mut parent_package_dir: Option<PathBuf> = None;
+    let mut json_flag = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-preview: --project needs a directory path")?,
+                ));
+            }
+            "--exe" => {
+                i += 1;
+                exe_path = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-preview: --exe needs a file path")?,
+                ));
+            }
+            "--framework" => {
+                i += 1;
+                framework_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-preview: --framework needs a git checkout directory")?,
+                ));
+            }
+            "--checker" => {
+                i += 1;
+                checker_path = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-preview: --checker needs an executable path")?,
+                ));
+            }
+            "--profile" => {
+                i += 1;
+                profile_id = Some(
+                    rest.get(i)
+                        .ok_or("goals sync-preview: --profile needs a profile ID")?
+                        .clone(),
+                );
+            }
+            "--release" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals sync-preview: --release needs a positive integer")?;
+                release = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("goals sync-preview: invalid --release '{raw}'"))?;
+            }
+            "--parent" => {
+                i += 1;
+                parent_package_dir = Some(PathBuf::from(rest.get(i).ok_or(
+                    "goals sync-preview: --parent needs a previous dist/package directory",
+                )?));
+            }
+            "--json" => json_flag = true,
+            other => return Err(format!("goals sync-preview: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_root = project_dir.ok_or("goals sync-preview: requires --project <dir>")?;
+    let exe_path = exe_path.ok_or("goals sync-preview: requires --exe <game.exe>")?;
+    let checkout_root =
+        framework_dir.ok_or("goals sync-preview: requires --framework <repo-dir>")?;
+
+    let profile = load_framework_sync_profile(&checkout_root, profile_id.as_deref())?;
+    let checker = resolve_cli_checker(&profile.framework_id, checker_path.as_deref())?;
+    let checker_cwd = checker
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let req = SyncPreviewRequest {
+        project_root,
+        exe_path,
+        checkout_root,
+        profile,
+        release,
+        parent_package_dir,
+    };
+    let preview = preview_sync_with_checker(&req, &checker, &checker_cwd, || Ok(()))?;
+    let preview_path = save_preview_receipt(&preview)?;
+
+    if json_flag {
+        print(&json!({
+            "schema": SYNC_RECEIPT_SCHEMA,
+            "protocol": SYNC_PROTOCOL,
+            "preview_path": preview_path,
+            "preview": preview,
+        }))?;
+    } else {
+        println!(
+            "Sync preview ready for {} ({}, release {})",
+            preview.framework_name, preview.library, preview.release
+        );
+        println!("  branch: {}", preview.branch_name);
+        println!("  table: {}", preview.table_path);
+        println!(
+            "  diff: +{} added, ~{} moved, {} restored, {} held, {} unchanged",
+            preview.diff.added.len(),
+            preview.diff.moved.len(),
+            preview.diff.restored.len(),
+            preview.diff.held.len(),
+            preview.diff.unchanged.len(),
+        );
+        println!("  manifest SHA-256: {}", preview.manifest_sha256);
+        println!("  candidate SHA-256: {}", preview.candidate_sha256);
+        for w in &preview.warnings {
+            println!("  warning: {w}");
+        }
+        println!("  preview receipt: {}", preview_path.display());
+        println!(
+            "  next: sledgehammer-discover goals sync-apply --project \"{}\" --preview \"{}\"",
+            req.project_root.display(),
+            preview_path.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_goals_sync_apply(rest: &[String]) -> Result<ExitCode, String> {
+    use std::path::PathBuf;
+
+    use sledgehammer_discover::sync::{apply_sync, load_preview_receipt};
+
+    let mut project_dir: Option<PathBuf> = None;
+    let mut preview_path: Option<PathBuf> = None;
+    let mut json_flag = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-apply: --project needs a directory path")?,
+                ));
+            }
+            "--preview" => {
+                i += 1;
+                preview_path = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals sync-apply: --preview needs a preview.json receipt path")?,
+                ));
+            }
+            "--json" => json_flag = true,
+            other => return Err(format!("goals sync-apply: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_root = project_dir.ok_or("goals sync-apply: requires --project <dir>")?;
+    let preview_path = preview_path.ok_or("goals sync-apply: requires --preview <preview.json>")?;
+    let preview = load_preview_receipt(&project_root, &preview_path)?;
+    let applied = apply_sync(&project_root, &preview)?;
+
+    if json_flag {
+        print(&applied)?;
+    } else {
+        println!(
+            "Committed verified table to new local branch '{}' (not pushed)",
+            applied.branch
+        );
+        println!("  commit: {}", applied.commit_sha);
+        println!("  table: {}", applied.table_path);
+        println!("  candidate SHA-256: {}", applied.candidate_sha256);
+        println!("  checkout: {}", applied.checkout_root.display());
     }
     Ok(ExitCode::SUCCESS)
 }

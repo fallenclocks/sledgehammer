@@ -2128,3 +2128,364 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
         "expected actionable toolchain message, got: {stderr}"
     );
 }
+
+#[test]
+fn cli_goals_sync_preview_and_apply_commit_branch_only_and_fail_closed() {
+    #[cfg(unix)]
+    fn write_stub_checker(dir: &Path, script_body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("mini-checker");
+        fs::write(&path, format!("#!/usr/bin/env python3\n{script_body}")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_stub_checker(dir: &Path, script_body: &str) -> std::path::PathBuf {
+        let py = dir.join("mini_checker.py");
+        fs::write(&py, script_body).unwrap();
+        let bat = dir.join("mini-checker.cmd");
+        fs::write(&bat, format!("@python \"{}\" %*\r\n", py.display())).unwrap();
+        bat
+    }
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    const STUB_CHECKER: &str = r#"
+import hashlib, json, os, sys
+
+args = sys.argv[1:]
+assert args[0] == "sync-preview" and args[1] == "--json", args
+opts = {}
+i = 2
+while i < len(args):
+    opts[args[i]] = args[i + 1]
+    i += 2
+
+baseline_bytes = open(opts["--baseline"], "rb").read()
+baseline_sha = hashlib.sha256(baseline_bytes).hexdigest()
+manifest_bytes = open(os.path.join(opts["--package"], "manifest.json"), "rb").read()
+payload_bytes = open(os.path.join(opts["--package"], "table.shrt"), "rb").read()
+manifest = json.loads(manifest_bytes)
+manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+assert manifest_sha == opts["--manifest-sha256"]
+
+table = json.loads(baseline_bytes)
+table["table_version"] = table.get("table_version", 1) + 1
+table["builds"][manifest["build"]] = {
+    "offsets": {s["key"]: s["id"] for s in manifest["symbols"] if s["status"] == "available"},
+    "held": [s["key"] for s in manifest["symbols"] if s["status"] != "available"],
+}
+candidate_bytes = (json.dumps(table, indent=2, sort_keys=True) + "\n").encode("utf-8")
+with open(opts["--out-candidate"], "wb") as f:
+    f.write(candidate_bytes)
+candidate_sha = hashlib.sha256(candidate_bytes).hexdigest()
+
+summary = {
+    "schema": "sledgehammer.sync-preview/1",
+    "protocol": "package-sync-v1",
+    "framework": "mini-ext",
+    "library": manifest["library"],
+    "build": manifest["build"],
+    "release": manifest["release"],
+    "manifest_sha256": manifest_sha,
+    "payload_sha256": payload_sha,
+    "baseline_sha256": baseline_sha,
+    "candidate_sha256": candidate_sha,
+    "table_revision": table["table_version"],
+    "min_reader": 1,
+    "diff": {
+        "added": [s["key"] for s in manifest["symbols"] if s["status"] == "available"],
+        "moved": [],
+        "restored": [],
+        "held": [s["key"] for s in manifest["symbols"] if s["status"] != "available"],
+        "unchanged": [],
+    },
+    "warnings": [],
+}
+print(json.dumps(summary))
+"#;
+
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("MiniRpg.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    // Verify help output works for both subcommands.
+    for sub in ["sync-preview", "sync-apply"] {
+        let help = Command::new(bin)
+            .args(["goals", sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+    }
+
+    // Propose with --auto-sig and approve one verified goal.
+    let prop = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--kind",
+            "function",
+            "--rva",
+            &format!("0x{:X}", pe.fn_script),
+            "--exe",
+            exe_s,
+            "--auto-sig",
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_script),
+            "--summary",
+            "Verified script registry function on MiniRpg",
+            "--counterevidence",
+            "Checked sibling fn_asset; it loads archive strings instead of BindScriptFunc_Unique.",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(prop.status.success(), "{prop:?}");
+    let app = Command::new(bin)
+        .args([
+            "goals",
+            "approve",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--reason",
+            "Verified on synthetic MiniRpg build",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(app.status.success(), "{app:?}");
+
+    // Create a clean synthetic framework git repo with sledgehammer.toml + baseline table.
+    let fw_repo = tmp.path().join("mini-ext-repo");
+    fs::create_dir_all(fw_repo.join("data/addrlib")).unwrap();
+    fs::write(
+        fw_repo.join("sledgehammer.toml"),
+        r#"schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+
+[profiles.sync]
+protocol = "package-sync-v1"
+library = "minirpg.core"
+table_path = "data/addrlib/minirpg-ids.json"
+branch_prefix = "sledgehammer"
+"#,
+    )
+    .unwrap();
+    let baseline =
+        json!({"format": 1, "game": "minirpg", "table_version": 1, "ids": {}, "builds": {}})
+            .to_string();
+    fs::write(fw_repo.join("data/addrlib/minirpg-ids.json"), &baseline).unwrap();
+    git(&fw_repo, &["init", "-b", "main"]);
+    git(&fw_repo, &["config", "user.name", "Sledgehammer CLI Test"]);
+    git(&fw_repo, &["config", "user.email", "test@example.invalid"]);
+    git(&fw_repo, &["add", "."]);
+    git(&fw_repo, &["commit", "-m", "initial baseline"]);
+    let main_before = git(&fw_repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_owned();
+
+    let checker_dir = tmp.path().join("bin");
+    fs::create_dir_all(&checker_dir).unwrap();
+    let checker = write_stub_checker(&checker_dir, STUB_CHECKER);
+
+    // 1. UTF-8 BOM baseline fails closed with an actionable PowerShell hint.
+    fs::write(
+        fw_repo.join("data/addrlib/minirpg-ids.json"),
+        format!("\u{FEFF}{baseline}"),
+    )
+    .unwrap();
+    let bom_out = Command::new(bin)
+        .args([
+            "goals",
+            "sync-preview",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--framework",
+            fw_repo.to_str().unwrap(),
+            "--checker",
+            checker.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bom_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bom_out.stderr).contains("UTF-8 BOM"),
+        "{bom_out:?}"
+    );
+    git(
+        &fw_repo,
+        &["checkout", "--", "data/addrlib/minirpg-ids.json"],
+    );
+
+    // 2. Clean Stage 1 preview writes receipt inside <project>/sync-stage/ and keeps checkout clean.
+    let preview_out = Command::new(bin)
+        .args([
+            "goals",
+            "sync-preview",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--framework",
+            fw_repo.to_str().unwrap(),
+            "--checker",
+            checker.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        preview_out.status.success(),
+        "sync-preview failed: {}",
+        String::from_utf8_lossy(&preview_out.stderr)
+    );
+    let preview_json: Value = serde_json::from_slice(&preview_out.stdout).unwrap();
+    assert_eq!(preview_json["schema"], "sledgehammer.sync-receipt/1");
+    assert_eq!(preview_json["protocol"], "package-sync-v1");
+    assert_eq!(
+        preview_json["preview"]["diff"]["added"],
+        json!(["jackpot.script_registry"])
+    );
+    let preview_path = preview_json["preview_path"].as_str().unwrap().to_owned();
+    assert!(Path::new(&preview_path).is_file());
+    assert_eq!(
+        git(
+            &fw_repo,
+            &["status", "--porcelain", "--untracked-files=all"]
+        )
+        .trim(),
+        ""
+    );
+
+    // 3. Receipt copied outside `<project>/sync-stage/` is rejected by `sync-apply`.
+    let external_receipt = tmp.path().join("forged-preview.json");
+    fs::copy(&preview_path, &external_receipt).unwrap();
+    let bad_receipt = Command::new(bin)
+        .args([
+            "goals",
+            "sync-apply",
+            "--project",
+            proj_s,
+            "--preview",
+            external_receipt.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_receipt.status.success());
+
+    // 4. Clean Stage 2 apply commits ONLY `data/addrlib/minirpg-ids.json` on a new branch,
+    //    leaving `main` untouched and the working tree clean.
+    let apply_out = Command::new(bin)
+        .args([
+            "goals",
+            "sync-apply",
+            "--project",
+            proj_s,
+            "--preview",
+            &preview_path,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "sync-apply failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let applied: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    let branch = applied["branch"].as_str().unwrap();
+    assert!(branch.starts_with("sledgehammer/r1-"), "{applied}");
+    assert_eq!(
+        git(&fw_repo, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        branch
+    );
+    assert_eq!(
+        git(&fw_repo, &["rev-parse", "refs/heads/main"]).trim(),
+        main_before
+    );
+    assert_eq!(
+        git(
+            &fw_repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        )
+        .trim(),
+        "data/addrlib/minirpg-ids.json"
+    );
+    assert_eq!(
+        git(
+            &fw_repo,
+            &["status", "--porcelain", "--untracked-files=all"]
+        )
+        .trim(),
+        ""
+    );
+
+    // 5. Re-applying the same receipt fails closed.
+    let second_apply = Command::new(bin)
+        .args([
+            "goals",
+            "sync-apply",
+            "--project",
+            proj_s,
+            "--preview",
+            &preview_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(!second_apply.status.success());
+}
