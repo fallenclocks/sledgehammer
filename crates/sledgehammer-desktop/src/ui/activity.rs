@@ -129,7 +129,7 @@ impl Monitor {
     pub(super) fn simulate_change(&mut self) {
         self.feed = Feed::Changed;
     }
-    fn status(&self) -> &'static str {
+    pub(super) fn status(&self) -> &'static str {
         match &self.feed {
             Feed::Unavailable => "Activity unavailable",
             Feed::Reading => "Refreshing activity",
@@ -146,6 +146,10 @@ impl Monitor {
             Feed::Sessions(_) => "Session ended",
         }
     }
+    pub(super) fn open_preview(&mut self) {
+        self.preview = true;
+        self.focus_close = true;
+    }
     pub(super) fn indicator(&mut self, ui: &mut Ui) {
         if ui
             .add(
@@ -160,8 +164,7 @@ impl Monitor {
             .on_hover_text("View MCP activity without leaving this page")
             .clicked()
         {
-            self.preview = true;
-            self.focus_close = true;
+            self.open_preview();
         }
     }
     fn show(&self, ui: &mut Ui) {
