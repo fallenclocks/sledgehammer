@@ -37,6 +37,10 @@ struct Form {
     baseline: String,
     directions: String,
     pack: String,
+    harvest: String,
+    live_registries: String,
+    disk_code: Option<setup::DiskCodeStatus>,
+    harvest_hazards: setup::HarvestHazardStatus,
     engine_hint: Option<setup::EngineHint>,
     engine_hint_dismissed: bool,
     prior_projects: Vec<setup::PriorProject>,
@@ -121,8 +125,31 @@ impl Form {
             self.framework = None;
             self.counts = (0, 0);
             self.resume = false;
+            self.refresh_exe_inspection(None);
         }
         changed
+    }
+    fn refresh_exe_inspection(&mut self, bytes_opt: Option<&[u8]>) {
+        if let Some(file) = path(&self.exe).filter(|p| p.is_file()) {
+            let owned;
+            let bytes = match bytes_opt {
+                Some(b) => Some(b),
+                None => {
+                    owned = offline::read_private_input_with_limit(
+                        &file,
+                        sledgehammer_discover::project::IndexOptions::default().max_bytes,
+                    )
+                    .ok();
+                    owned.as_deref()
+                }
+            };
+            self.disk_code = bytes.and_then(setup::disk_code_from_bytes);
+            self.harvest_hazards =
+                setup::inspect_harvest_hazards(&file, path(&self.pack).as_deref(), bytes);
+        } else {
+            self.disk_code = None;
+            self.harvest_hazards = setup::HarvestHazardStatus::default();
+        }
     }
     fn missing_pair(&self) -> bool {
         self.profile.as_ref().is_some_and(|p| p.pins.is_some())
@@ -135,6 +162,7 @@ impl Form {
         self.invalid_suggestion = false;
         self.size = size;
         self.resume = false;
+        self.refresh_exe_inspection(None);
     }
     fn destination_changed(&mut self) {
         self.existing = None;
@@ -188,8 +216,10 @@ impl Form {
                 exe,
                 exe_only: self.exe_only,
                 observations: path(&self.observations),
+                harvest: path(&self.harvest),
                 ..Default::default()
             },
+            live_registries: path(&self.live_registries),
             recordings: path(&self.recordings),
             differential: path(&self.differential),
             comparison: path(&self.comparison),
@@ -200,6 +230,15 @@ impl Form {
             engine_pack: path(&self.pack),
             ..Default::default()
         };
+        if (o.index.harvest.is_some() || o.live_registries.is_some())
+            && self.harvest_hazards.refusal.is_some()
+        {
+            return Err(self
+                .harvest_hazards
+                .refusal
+                .clone()
+                .unwrap_or_else(|| "In-memory harvest is blocked by engine-pack hazards.".into()));
+        }
         if o.review.is_some() != o.selection.is_some() {
             return Err("Supply the review and selection together.".into());
         }
@@ -228,6 +267,8 @@ fn execute(
     }
     for (label, file) in [
         ("Observations", &o.index.observations),
+        ("In-memory harvest", &o.index.harvest),
+        ("Live registries", &o.live_registries),
         ("Comparison", &o.comparison),
         ("Differential", &o.differential),
         ("Review", &o.review),
@@ -282,8 +323,13 @@ fn execute(
         }
     }
     let counts = result.run.index;
+    let mode_prefix = if o.index.harvest.is_some() || o.live_registries.is_some() {
+        "Hybrid (disk + harvest)   ·   "
+    } else {
+        ""
+    };
     let mut summary = format!(
-        "{} modules   ·   {} functions   ·   {} skipped   ·   {} failed",
+        "{mode_prefix}{} modules   ·   {} functions   ·   {} skipped   ·   {} failed",
         counts.modules, counts.functions, counts.skipped, counts.failed
     );
     if let Some(warning) = result.report.warning {
@@ -661,20 +707,22 @@ impl Runner {
                         let parent = file.parent();
                         f.engine_hint = setup::detect_engine_hint(&file, parent);
                         f.engine_hint_dismissed = false;
-                        let sha = if size.is_some_and(|n| n <= 512 * 1024 * 1024) {
-                            let (managed, sha) = setup::managed_destination_for_exe(&file);
-                            let default_custom = setup::projects_root()
-                                .map(|r| r.join("custom").display().to_string())
-                                .unwrap_or_default();
-                            if !managed.is_empty()
-                                && (f.out.trim().is_empty() || f.out == default_custom)
-                            {
-                                f.out = managed;
-                            }
-                            sha
+                        let exe_bytes = if size.is_some_and(|n| n <= 512 * 1024 * 1024) {
+                            offline::read_private_input_with_limit(&file, 512 * 1024 * 1024).ok()
                         } else {
                             None
                         };
+                        let (managed, sha) =
+                            setup::managed_destination_for_exe_bytes(&file, exe_bytes.as_deref());
+                        let default_custom = setup::projects_root()
+                            .map(|r| r.join("custom").display().to_string())
+                            .unwrap_or_default();
+                        if !managed.is_empty()
+                            && (f.out.trim().is_empty() || f.out == default_custom)
+                        {
+                            f.out = managed;
+                        }
+                        f.refresh_exe_inspection(exe_bytes.as_deref());
                         if let Some(exe_name) = file.file_name().and_then(|n| n.to_str()) {
                             f.prior_projects = setup::find_prior_projects(exe_name, sha.as_deref());
                         }
@@ -715,6 +763,7 @@ impl Runner {
                                     crate::ui::muted(ui, "Suggested engine pack active.");
                                 } else if ui.button("Use suggested pack").clicked() {
                                     f.pack = pack_path.display().to_string();
+                                    f.refresh_exe_inspection(None);
                                 }
                             }
                             if ui.button("Dismiss suggestion").clicked() {
@@ -793,6 +842,98 @@ impl Runner {
         ui.separator();
         if f.framework_files(ui) {
             self.result = None;
+        }
+        ui.separator();
+        crate::ui::eyebrow(ui, "04    IN-MEMORY HARVEST (OPTIONAL)");
+        const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(148, 62, 12);
+        if let Some(code) = &f.disk_code {
+            if !code.readable_on_disk {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(255, 244, 229))
+                    .stroke(egui::Stroke::new(1_f32, WARN_COLOR))
+                    .corner_radius(7.)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.colored_label(
+                            WARN_COLOR,
+                            egui::RichText::new(format!(
+                                "Disk code looks packed or unreadable ({}% opaque · {} unwind functions)",
+                                code.opaque_percent, code.runtime_functions
+                            ))
+                            .strong(),
+                        );
+                        crate::ui::muted(
+                            ui,
+                            "On-disk scanning may miss most game code until it unpacks in memory. Capture a single-boot harvest first (when engine-pack hazards permit) and attach harvest.json below.",
+                        );
+                    });
+                ui.add_space(4.);
+            }
+        }
+        if let Some(refusal) = f.harvest_hazards.refusal.clone() {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(254, 242, 242))
+                .stroke(egui::Stroke::new(1_f32, WARN_COLOR))
+                .corner_radius(7.)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.colored_label(
+                        WARN_COLOR,
+                        egui::RichText::new("In-memory harvest disabled by engine-pack hazard")
+                            .strong(),
+                    );
+                    ui.label(&refusal);
+                    crate::ui::muted(
+                        ui,
+                        "Single-boot harvest and live-registry imports are refused for this title. Offline disk-only indexing stays available.",
+                    );
+                    if (!f.harvest.trim().is_empty() || !f.live_registries.trim().is_empty())
+                        && ui.button("Clear harvest inputs").clicked()
+                    {
+                        f.harvest.clear();
+                        f.live_registries.clear();
+                        self.result = None;
+                    }
+                });
+        } else {
+            for fw in &f.harvest_hazards.firewall_warnings {
+                ui.colored_label(
+                    WARN_COLOR,
+                    format!("Firewall block required before launching: {fw}"),
+                );
+            }
+            let open_by_default = f.disk_code.as_ref().is_some_and(|d| !d.readable_on_disk)
+                || !f.harvest.trim().is_empty()
+                || !f.live_registries.trim().is_empty();
+            egui::CollapsingHeader::new("In-memory harvest (for packed or live-registry games)")
+                .default_open(open_by_default)
+                .show(ui, |ui| {
+                    crate::ui::muted(
+                        ui,
+                        "Feed a build-verified harvest.json (and optional live-registries.json) straight into offline indexing so unpacked code, live vtables, and runtime registries index cleanly.",
+                    );
+                    if let Some(exe) = path(&f.exe) {
+                        let cmd = setup::single_boot_harvest_command(&exe, path(&f.pack).as_deref());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Copy single-boot harvest command").clicked() {
+                                ui.ctx().copy_text(cmd.clone());
+                            }
+                            crate::ui::muted(
+                                ui,
+                                "Launches once, captures harvest.json + live-registries.json, and exits automatically.",
+                            );
+                        });
+                    }
+                    field(ui, "In-memory harvest (harvest.json)", &mut f.harvest, false);
+                    field(
+                        ui,
+                        "Live registries (live-registries.json)",
+                        &mut f.live_registries,
+                        false,
+                    );
+                });
         }
         ui.collapsing("Advanced inputs", |ui| {
             field(ui, "Observations", &mut f.observations, false);
@@ -1014,5 +1155,155 @@ mod tests {
         form.recordings = "recordings".into();
         let o = form.options().unwrap();
         assert!(o.investigator.is_none() && !o.local_model && !o.resume);
+    }
+
+    #[test]
+    fn hybrid_harvest_preflight_execute_load_and_ui_gating() {
+        let fx = sledgehammer_scan::testing::call_graph_game();
+        let decrypted = sledgehammer_scan::PeImage::from_file_bytes(&fx.file).unwrap();
+        let mut packed = fx.file.clone();
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        for sec in decrypted.sections() {
+            if sec.name == ".text" || sec.name == ".rdata" {
+                let start = sec.raw_offset as usize;
+                let end = start + sec.raw_size as usize;
+                for b in &mut packed[start..end] {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *b = (state & 0xFF) as u8;
+                }
+            }
+        }
+        let packed_sha = sledgehammer_discover::naming::file_sha256(&packed);
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("install");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&install).unwrap();
+        let exe_path = install.join("Packed.exe");
+        std::fs::write(&exe_path, &packed).unwrap();
+
+        let harvest = sledgehammer_discover::live::harvest_image(
+            &decrypted,
+            &packed_sha,
+            "in-process, 1 pass(es), 5 s after first frame",
+        );
+        let harvest_path = tmp.path().join("harvest.json");
+        std::fs::write(&harvest_path, serde_json::to_vec(&harvest).unwrap()).unwrap();
+
+        let wrong_harvest = sledgehammer_discover::live::harvest_image(
+            &decrypted,
+            &sledgehammer_discover::naming::file_sha256(&fx.file),
+            "wrong build",
+        );
+        let wrong_path = tmp.path().join("wrong.json");
+        std::fs::write(&wrong_path, serde_json::to_vec(&wrong_harvest).unwrap()).unwrap();
+
+        let live_reg = sledgehammer_discover::live_registry::LiveRegistriesReport {
+            schema: sledgehammer_discover::live_registry::LIVE_REGISTRIES_SCHEMA.to_owned(),
+            build: packed_sha,
+            scan: sledgehammer_discover::live_registry::RegistryScan {
+                objects: 4,
+                vtables: 1,
+                truncated: false,
+                groups: vec![sledgehammer_discover::live_registry::DescriptorGroup {
+                    vtable: 0x3000,
+                    class: Some("ScriptDescriptor".to_owned()),
+                    objects: 4,
+                    name_field: 8,
+                    value_field: 16,
+                    value_kind: sledgehammer_discover::live_registry::ValueKind::Function,
+                    grade: "registry_name".to_owned(),
+                    entries: vec![sledgehammer_discover::live_registry::RegistryEntry {
+                        name: "RuntimeSpawnActor".to_owned(),
+                        value: u64::from(fx.f[9]),
+                        object: 0x2000_0000,
+                    }],
+                }],
+                rejected: Vec::new(),
+            },
+        };
+        let reg_path = tmp.path().join("live-registries.json");
+        std::fs::write(&reg_path, serde_json::to_vec(&live_reg).unwrap()).unwrap();
+
+        // 1. Mismatched harvest build fails preflight cleanly before creating output.
+        let mut form = Form {
+            exe_only: true,
+            exe: exe_path.display().to_string(),
+            out: project.display().to_string(),
+            harvest: wrong_path.display().to_string(),
+            ..Default::default()
+        };
+        assert!(setup::preflight(&form, &mut form.options().unwrap())
+            .unwrap_err()
+            .contains("does not match this executable build"));
+        assert!(!project.exists());
+
+        // 2. Valid harvest + live registries runs end-to-end and surfaces in Desktop Overview.
+        form.harvest = harvest_path.display().to_string();
+        form.live_registries = reg_path.display().to_string();
+        let mut opts = form.options().unwrap();
+        setup::preflight(&form, &mut opts).unwrap();
+        let stop = AtomicBool::new(false);
+        let done = execute(&opts, &stop, |_| {}).unwrap();
+        assert!(done.summary.contains("Hybrid (disk + harvest)"));
+        let snapshot = crate::data::load(&crate::data::Request::open(project)).unwrap();
+        assert!(snapshot.overview.hybrid_harvest);
+        assert_eq!(snapshot.overview.live_registry_entries, 1);
+        assert!(snapshot.overview.classes > 0);
+        assert!(snapshot.overview.registries >= 8);
+
+        // 3. Engine pack declaring refuse_discovery_probes blocks preflight AND hides copy button in Step 1 UI.
+        std::fs::write(install.join("guard.marker"), b"ok").unwrap();
+        let packs_dir = tmp.path().join("packs");
+        std::fs::create_dir(&packs_dir).unwrap();
+        let pack_path = packs_dir.join("guard-pack.json");
+        std::fs::write(
+            &pack_path,
+            r#"{"schema":"sledgehammer.engine-pack/1","id":"guard","version":1,
+"maintained_in":"test","recognise":[{"signal":"install_file","suffix":"guard.marker","weight":1}],
+"min_recognition":1,"sources":[],"hashes":[],"recipes":[],
+"hazards":[{"id":"no-probe","titles":["packed"],"effect":"refuse_discovery_probes","reason":"policy","origin":"own"}],
+"titles":[{"id":"packed","exe":"Packed.exe","role":"target","note":"x"}],"oracles":[]}"#,
+        )
+        .unwrap();
+        let mut blocked_form = Form {
+            exe_only: true,
+            exe: exe_path.display().to_string(),
+            out: tmp.path().join("blocked-proj").display().to_string(),
+            pack: pack_path.display().to_string(),
+            harvest: harvest_path.display().to_string(),
+            ..Default::default()
+        };
+        let mut blocked_opts = blocked_form.options().unwrap();
+        assert!(setup::preflight(&blocked_form, &mut blocked_opts)
+            .unwrap_err()
+            .contains("no-probe"));
+
+        blocked_form.refresh_exe_inspection(Some(&packed));
+        assert!(blocked_form.harvest_hazards.refusal.is_some());
+        assert!(blocked_form.options().is_err());
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut runner = Runner::default();
+        runner.visible = true;
+        runner.form = blocked_form;
+        let tree = ctx
+            .run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = runner.ui(ui, Path::new(""));
+                });
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert!(tree.nodes.iter().any(|(_, n)| n
+            .value()
+            .is_some_and(|v| v.contains("disabled by engine-pack hazard"))));
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Copy single-boot harvest command")));
     }
 }

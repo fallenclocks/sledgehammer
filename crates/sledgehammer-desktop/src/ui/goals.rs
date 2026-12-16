@@ -410,7 +410,7 @@ impl GuidedState {
         });
         muted(
             ui,
-            "Plain-English snapshot of what Sledgehammer discovered automatically on disk (and any imported recordings).",
+            "Plain-English snapshot of what Sledgehammer discovered automatically from disk, an optional in-memory harvest, and any imported recordings.",
         );
         ui.add_space(6.);
 
@@ -420,7 +420,28 @@ impl GuidedState {
             ResultReport::Current { partial: true, .. } => ("Partial analysis", WARNING),
             ResultReport::Current { .. } => ("Analysis verified", ACCENT),
         };
-        pill(ui, status_label, status_color);
+        ui.horizontal_wrapped(|ui| {
+            pill(ui, status_label, status_color);
+            if ov.hybrid_harvest {
+                pill(ui, "Hybrid (disk + harvest)", TEAL);
+            }
+        });
+        if ov.hybrid_harvest {
+            let mut details = vec!["Indexed from a build-verified in-memory harvest".to_owned()];
+            if let Some(taken) = &ov.hybrid_harvest_taken {
+                details.push(taken.clone());
+            }
+            if ov.live_registry_entries > 0 {
+                details.push(format!(
+                    "{} live registry entries",
+                    count(ov.live_registry_entries)
+                ));
+            }
+            muted(ui, &details.join("  ·  "));
+        }
+        for warn in &ov.hazard_warnings {
+            ui.colored_label(WARNING, format!("Hazard notice: {warn}"));
+        }
         ui.add_space(6.);
 
         metric_row(
@@ -462,8 +483,9 @@ impl GuidedState {
             muted(ui, &format!("API boundary breakdown — {breakdown}"));
         }
 
-        if ov.low_disk_coverage {
+        if ov.low_disk_coverage && !ov.hybrid_harvest {
             ui.add_space(8.);
+            let live_refusal = super::ai_bar::check_live_probe_refusal(snapshot, &self.exe_input);
             Frame::new()
                 .fill(Color32::from_rgb(255, 244, 229))
                 .stroke(egui::Stroke::new(1_f32, WARNING))
@@ -477,9 +499,18 @@ impl GuidedState {
                             .color(WARNING),
                     );
                     let notice = ov.disk_coverage_notice.as_deref().unwrap_or(
-                        "Very little readable code was decoded from disk; this game may unpack code in memory. Run an opt-in in-memory harvest (`scripts/live-session.ps1` with `-RecordAddressDb`) to inspect the loaded image, subject to engine-pack hazards.",
+                        "Very little readable code was decoded from disk; this game may unpack code in memory. Run a single-boot in-memory harvest (scripts/live-session.ps1 -HarvestOnly) and attach harvest.json in Step 1, subject to engine-pack hazards.",
                     );
                     ui.label(notice);
+                    if let Some(refusal) = live_refusal {
+                        ui.add_space(4.);
+                        ui.colored_label(WARNING, refusal);
+                    } else if !synthetic {
+                        ui.add_space(4.);
+                        if ui.button("Attach in-memory harvest in Step 1").clicked() {
+                            action = Some(GuidedAction::OpenSetup);
+                        }
+                    }
                 });
         }
 
