@@ -333,6 +333,8 @@ pub(crate) struct StaticEnrichment {
     pub(crate) pack_run: Option<crate::engine_pack::apply::PackRun>,
     pub(crate) library_matches: Option<crate::library_match::LibrarySubtractionReport>,
     pub(crate) disk_coverage: Option<anchor_queue::DiskCoverage>,
+    pub(crate) live_registries: Option<(String, crate::live_registry::LiveRegistriesReport)>,
+    pub(crate) hazard_warnings: Vec<String>,
 }
 
 /// Generate a standalone snapshot under the writer lock. The disk revision
@@ -444,10 +446,16 @@ pub(crate) fn publish_locked(
         .and_then(|e| e.library_matches.as_ref())
         .map(crate::library_match::LibrarySubtractionReport::names_by_rva)
         .unwrap_or_default();
-    let (live_pack_runs, live_registries, live_watchpoints) =
+    let (live_pack_runs, mut live_registries, live_watchpoints) =
         anchor_queue::collect_live_slices(import);
+    let direct_live_registries = enrichment.and_then(|e| e.live_registries.as_ref());
+    if let Some((_, rep)) = direct_live_registries {
+        live_registries.push(rep);
+    }
     let mut main_api_anchors = None;
     let mut main_anchor_queue = None;
+    let mut main_hybrid_harvest_counts: Option<Value> = None;
+    let mut main_hybrid_harvest_manifest: Option<Value> = None;
     let mut modules = BTreeMap::new();
     let mut reasons = BTreeMap::new();
     let mut coverage = Value::Null;
@@ -495,6 +503,30 @@ pub(crate) fn publish_locked(
         modules.insert(digest, &source.locator);
         let mut main_anchored_rvas = None;
         let activity = if digest == main {
+            if active.has_harvest() || index.is_live_harvest() {
+                let c = index.harvest.catalog.counts();
+                let counts_val = json!({
+                    "enabled": true,
+                    "functions": index.functions.len(),
+                    "classes": c.classes,
+                    "strings": c.referenced_strings,
+                    "registries": c.registries,
+                    "call_edges": index.harvest.graph.calls.len(),
+                    "imports": c.referenced_imports,
+                });
+                main_hybrid_harvest_manifest = Some(json!({
+                    "enabled": true,
+                    "harvest_sha256": active.harvest_digest,
+                    "taken": index.harvest.taken,
+                    "functions": index.functions.len(),
+                    "classes": c.classes,
+                    "strings": c.referenced_strings,
+                    "registries": c.registries,
+                    "call_edges": index.harvest.graph.calls.len(),
+                    "imports": c.referenced_imports,
+                }));
+                main_hybrid_harvest_counts = Some(counts_val);
+            }
             let graph = index.harvest.call_graph();
             let api_anchors = crate::api_anchors::build_api_anchors(
                 &index.harvest.catalog,
@@ -645,12 +677,6 @@ pub(crate) fn publish_locked(
             catalog::harvest(&mut sink, main, &source.sha256, h)?;
             sink.finish_module()?;
         }
-        if !found.artifacts.is_empty() {
-            let (summary, counts) = emit_live_artifacts(&mut sink, main, found)?;
-            live_artifacts_summary = summary;
-            live_artifacts_counts = Some(counts);
-            sink.finish_module()?;
-        }
         for (n, skipped) in found.skipped.iter().enumerate() {
             let reason = word(&json!(skipped.reason));
             *reasons.entry(reason.clone()).or_default() += 1;
@@ -667,6 +693,13 @@ pub(crate) fn publish_locked(
             )?;
         }
     }
+    if import.is_some_and(|f| !f.artifacts.is_empty()) || direct_live_registries.is_some() {
+        let (summary, counts) =
+            emit_live_artifacts(&mut sink, main, import, direct_live_registries)?;
+        live_artifacts_summary = summary;
+        live_artifacts_counts = Some(counts);
+        sink.finish_module()?;
+    }
     review::emit(&mut sink, &absolute, &active, inputs.reviewed)?;
     sink.finish_module()?;
     let struct_diff_summary = if let Some(diff) = struct_diff {
@@ -676,10 +709,15 @@ pub(crate) fn publish_locked(
     };
     sink.finish_module()?;
     let total = sink.kinds.values().sum::<usize>();
-    let mode = if import.is_some_and(Import::has_verified_material) {
-        "Disk + recordings"
-    } else {
-        "Disk only"
+    let has_hybrid_harvest = active.has_harvest();
+    let mode = match (
+        has_hybrid_harvest,
+        import.is_some_and(Import::has_verified_material),
+    ) {
+        (true, true) => "Hybrid (disk + harvest + recordings)",
+        (true, false) => "Hybrid (disk + harvest)",
+        (false, true) => "Disk + recordings",
+        (false, false) => "Disk only",
     };
     let remaining = research
         .pointer("/worker/remaining")
@@ -705,6 +743,9 @@ pub(crate) fn publish_locked(
         if let Some(cov) = enrichment.and_then(|e| e.disk_coverage.as_ref()) {
             obj.insert("disk_coverage".into(), cov.counts_json());
         }
+        if let Some(hybrid) = main_hybrid_harvest_counts {
+            obj.insert("hybrid_harvest".into(), hybrid);
+        }
         if let Some(refl) = enrichment.and_then(|e| e.reflection.as_ref()) {
             obj.insert("reflection".into(), json!(refl.counts));
         }
@@ -724,12 +765,18 @@ pub(crate) fn publish_locked(
     let disk_coverage_summary = enrichment
         .and_then(|e| e.disk_coverage.as_ref())
         .map_or(Value::Null, |cov| json!(cov));
+    let hybrid_harvest_summary = main_hybrid_harvest_manifest.unwrap_or(Value::Null);
+    let hazard_warnings = enrichment
+        .map(|e| e.hazard_warnings.as_slice())
+        .unwrap_or(&[]);
     let mut manifest = json!({
         "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
         "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
         "api_anchors":api_anchors_summary,
         "anchor_queue":anchor_queue_summary,
         "disk_coverage":disk_coverage_summary,
+        "hybrid_harvest":hybrid_harvest_summary,
+        "hazard_warnings":hazard_warnings,
         "reflection":reflection_summary,
         "engine_pack":pack_run_summary,
         "library_subtraction":library_summary,
@@ -1277,11 +1324,12 @@ fn emit_anchor_queue(
 fn emit_live_artifacts(
     sink: &mut Sink<'_>,
     main: &str,
-    found: &Import,
+    found: Option<&Import>,
+    direct_live_registries: Option<&(String, crate::live_registry::LiveRegistriesReport)>,
 ) -> Result<(Value, Value), String> {
     use crate::engine_pack::recipe::Cell;
     use crate::live_registry::ValueKind;
-    use crate::recordings::LiveArtifactPayload;
+    use crate::recordings::{LiveArtifactKind, LiveArtifactPayload, LiveArtifactSource};
 
     const MAX_LIVE_ROWS_PER_GROUP: usize = 4096;
 
@@ -1300,8 +1348,69 @@ fn emit_live_artifacts(
     let mut live_pack_idx = 0usize;
     let mut live_reg_idx = 0usize;
     let mut watch_idx = 0usize;
+    let mut sources_out: Vec<LiveArtifactSource> = Vec::new();
 
-    for (src, payload) in found.artifacts.iter().zip(&found.artifact_data) {
+    if let Some((digest, rep)) = direct_live_registries {
+        let items: usize = rep.scan.groups.iter().map(|g| g.entries.len()).sum();
+        let src = LiveArtifactSource {
+            sha256: digest.clone(),
+            locator: "--live-registries".to_owned(),
+            run: "direct".to_owned(),
+            kind: LiveArtifactKind::LiveRegistries,
+            items,
+            copies: Vec::new(),
+        };
+        let artifact_key = format!("live-artifact:{digest}");
+        sink.row(
+            "live-artifact",
+            main,
+            &artifact_key,
+            &src.locator,
+            "live-registry",
+            "live live_registries",
+            "",
+            json!(&src),
+            vec![],
+        )?;
+        sources_out.push(src);
+        registries.push(rep);
+        for group in &rep.scan.groups {
+            registry_entries += group.entries.len();
+            for entry in group.entries.iter().take(MAX_LIVE_ROWS_PER_GROUP) {
+                let mut links = vec![artifact_key.clone()];
+                if group.value_kind == ValueKind::Function {
+                    if let Ok(rva) = u32::try_from(entry.value) {
+                        links.push(function_key(rva));
+                    }
+                }
+                sink.row(
+                    "live-registry",
+                    main,
+                    &format!("live-registry:{live_reg_idx}"),
+                    &entry.name,
+                    "live-registry",
+                    &format!("live {} {}", group.grade, word(&json!(group.value_kind))),
+                    "",
+                    json!({
+                        "vtable": group.vtable,
+                        "class": group.class,
+                        "value_kind": group.value_kind,
+                        "value": entry.value,
+                        "grade": group.grade,
+                    }),
+                    links,
+                )?;
+                live_reg_idx += 1;
+            }
+        }
+    }
+
+    let import_artifacts = found.map(|f| (f.artifacts.as_slice(), f.artifact_data.as_slice()));
+    for (src, payload) in import_artifacts
+        .into_iter()
+        .flat_map(|(a, d)| a.iter().zip(d.iter()))
+    {
+        sources_out.push(src.clone());
         let artifact_key = format!("live-artifact:{}", src.sha256);
         let kind_word = word(&json!(src.kind));
         sink.row(
@@ -1486,7 +1595,7 @@ fn emit_live_artifacts(
     }
 
     let counts = json!({
-        "files": found.artifacts.len(),
+        "files": sources_out.len(),
         "address_dbs": address_dbs.len(),
         "address_db_functions": address_db_functions,
         "memory_reports": memory_reports.len(),
@@ -1502,7 +1611,7 @@ fn emit_live_artifacts(
     let summary = json!({
         "counts": counts,
         "files": sidecar_files,
-        "sources": found.artifacts,
+        "sources": sources_out,
     });
     Ok((summary, counts))
 }
