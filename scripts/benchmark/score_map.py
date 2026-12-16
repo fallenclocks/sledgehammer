@@ -29,11 +29,14 @@ Outcomes per old function, counted per match reason:
   padding, a thunk the linker does not name).
 
 Usage:
-  score_map.py REPORT.json OLD.map NEW.map [--json] [--fail-on REASON ...] [--examples N]
+  score_map.py REPORT.json OLD.map NEW.map [--json] [--fail-on REASON ...]
+              [--allow-ppm REASON=PPM ...] [--examples N]
   score_map.py --describe MAP...   (counts of publics with and without the function flag)
 
 Exits 1 when any match with a reason named by --fail-on (default: every `exact_*`
-reason) is wrong.
+reason) is wrong. `--allow-ppm REASON=PPM` sets a known limit for one reason: its
+wrong matches fail the run only when they are more than PPM per million of its
+scored pairs (correct plus wrong).
 """
 
 from __future__ import annotations
@@ -242,13 +245,35 @@ def render(rows: dict[str, collections.Counter]) -> str:
     return "\n".join(lines)
 
 
-def failing(rows: dict[str, collections.Counter], fail_on: list[str] | None) -> int:
-    """Wrong matches among the reasons that must never be wrong."""
-    return sum(
-        c["wrong"]
-        for reason, c in rows.items()
-        if (reason in fail_on if fail_on else reason.startswith("exact"))
-    )
+def failing(
+    rows: dict[str, collections.Counter],
+    fail_on: list[str] | None,
+    allow_ppm: dict[str, float] | None = None,
+) -> int:
+    """Wrong matches among the reasons that must never be wrong. A reason with an
+    allowance counts only when its wrong rate is above that many per million."""
+    allow_ppm = allow_ppm or {}
+    bad = 0
+    for reason, c in rows.items():
+        if not (reason in fail_on if fail_on else reason.startswith("exact")):
+            continue
+        if reason in allow_ppm:
+            scored = c["correct"] + c["wrong"]
+            if scored and c["wrong"] * 1_000_000 <= allow_ppm[reason] * scored:
+                continue
+        bad += c["wrong"]
+    return bad
+
+
+def parse_allowances(items: list[str]) -> dict[str, float]:
+    """`REASON=PPM` pairs from the command line."""
+    out: dict[str, float] = {}
+    for item in items:
+        reason, sep, ppm = item.partition("=")
+        if not sep or not reason:
+            raise ValueError(f"--allow-ppm wants REASON=PPM, got {item!r}")
+        out[reason] = float(ppm)
+    return out
 
 
 ANY_PUBLIC = re.compile(
@@ -292,6 +317,13 @@ def main(argv: list[str] | None = None) -> int:
         help="reasons whose wrong matches fail the run (default: every exact_* reason)",
     )
     parser.add_argument(
+        "--allow-ppm",
+        nargs="*",
+        default=[],
+        metavar="REASON=PPM",
+        help="a known limit: wrong matches of REASON fail only above PPM per million scored",
+    )
+    parser.add_argument(
         "--examples",
         type=int,
         default=0,
@@ -302,7 +334,11 @@ def main(argv: list[str] | None = None) -> int:
     old_map = load_map_file(args.old_map)
     new_map = load_map_file(args.new_map)
     rows = score(report, old_map, new_map)
-    bad = failing(rows, args.fail_on)
+    try:
+        allow = parse_allowances(args.allow_ppm)
+    except ValueError as err:
+        parser.error(str(err))
+    bad = failing(rows, args.fail_on, allow)
     if args.json:
         print(
             json.dumps(

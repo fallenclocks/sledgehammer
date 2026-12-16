@@ -117,6 +117,22 @@ class Score(unittest.TestCase):
         self.assertEqual(rows["unique_strings"]["wrong"], 1)
         self.assertEqual(score_map.failing(rows, None), 0)
 
+    def test_an_allowance_passes_a_known_limit_and_fails_above_it(self):
+        import collections
+
+        rows = {
+            "exact_fingerprint": collections.Counter(correct=7809, wrong=4),
+            "exact_rtti_slot": collections.Counter(correct=10, wrong=1),
+        }
+        # 4 of 7,813 is 512 per million: inside 1,000, outside 500.
+        self.assertEqual(score_map.failing(rows, None, {"exact_fingerprint": 1000}), 1)
+        self.assertEqual(score_map.failing(rows, None, {"exact_fingerprint": 500}), 5)
+        # An allowance never covers another reason.
+        self.assertEqual(score_map.failing(rows, ["exact_fingerprint"], {"exact_fingerprint": 1000}), 0)
+        self.assertEqual(score_map.parse_allowances(["exact_fingerprint=1000"]), {"exact_fingerprint": 1000.0})
+        with self.assertRaises(ValueError):
+            score_map.parse_allowances(["exact_fingerprint"])
+
     def test_a_grade_field_wins_over_the_reason(self):
         r = report({"old_rva": 0x1000, "new_rva": 0x1010, "reason": "x", "grade": "anchor"})
         self.assertEqual(score_map.score(r, self.old, self.new)["anchor"]["correct"], 1)
