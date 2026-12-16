@@ -1,5 +1,5 @@
 //! Strict, bounded parsing of the data-only framework contract.
-use super::{Profile, MANIFEST};
+use super::{Profile, SyncConfig, MANIFEST};
 use sledgehammer_discover::{
     engine_pack::Pack, naming::file_sha256, offline::read_private_input_with_limit as read,
     run_directions::Directions,
@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
-use toml_edit::{Document, Item, Table};
+use toml_edit::{Document, InlineTable, Item, Table};
 
 const MAX_FILE: u64 = 1 << 20;
 const ROOT_KEYS: &[&str] = &["schema", "id", "name", "notice", "licenses", "profiles"];
@@ -26,6 +26,14 @@ const PROFILE_KEYS: &[&str] = &[
     "diagnostics",
     "check",
     "required_checks",
+    "sync",
+];
+const SYNC_KEYS: &[&str] = &[
+    "protocol",
+    "library",
+    "table_path",
+    "requirements",
+    "branch_prefix",
 ];
 const CORE: &[&str] = &[
     "schema",
@@ -157,6 +165,87 @@ fn relative(root: &Path, name: &str, license: bool) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn relative_json_str(name: &str) -> Result<String, String> {
+    let parts = name.split('/').collect::<Vec<_>>();
+    let file = parts.last().unwrap().to_ascii_lowercase();
+    if !file.ends_with(".json") || parts.len() > 12 || !parts.iter().all(|s| basename(s)) {
+        return Err(format!("Invalid relative framework JSON path {name:?}."));
+    }
+    Ok(name.to_owned())
+}
+
+fn library_id(s: &str) -> bool {
+    line(s)
+        && s.len() <= 128
+        && s.split('.').all(|part| {
+            !part.is_empty()
+                && part.as_bytes()[0].is_ascii_alphanumeric()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+fn valid_branch_prefix(s: &str) -> bool {
+    if !line(s)
+        || s.len() > 64
+        || s.contains("..")
+        || s.contains("@{")
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "main" | "master" | "head" | "origin"
+        )
+    {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        !seg.is_empty()
+            && seg.as_bytes()[0].is_ascii_alphanumeric()
+            && !seg.ends_with('.')
+            && !seg.to_ascii_lowercase().ends_with(".lock")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+fn parse_sync(item: &Item) -> Result<SyncConfig, String> {
+    let table = item
+        .as_table()
+        .cloned()
+        .or_else(|| item.as_inline_table().cloned().map(InlineTable::into_table))
+        .ok_or("Expected [profiles.sync] to be a table.")?;
+    fields(&table, SYNC_KEYS)?;
+    let protocol = text(&table, "protocol")?;
+    if protocol != "package-sync-v1" {
+        return Err("Unsupported sync protocol. Expected \"package-sync-v1\".".into());
+    }
+    let library = text(&table, "library")?;
+    if !library_id(&library) {
+        return Err(format!("Invalid sync library identifier {library:?}."));
+    }
+    let table_path = relative_json_str(&text(&table, "table_path")?)?;
+    let requirements = optional(&table, "requirements")?
+        .map(|r| relative_json_str(&r))
+        .transpose()?;
+    let branch_prefix =
+        optional(&table, "branch_prefix")?.unwrap_or_else(|| "sledgehammer".to_owned());
+    if !valid_branch_prefix(&branch_prefix) {
+        return Err(format!("Invalid sync branch_prefix {branch_prefix:?}."));
+    }
+    Ok(SyncConfig {
+        protocol,
+        library,
+        table_path,
+        requirements,
+        branch_prefix,
+    })
+}
+
 fn capability(t: &Table, key: &str, version: &str) -> Result<bool, String> {
     match optional(t, key)? {
         None => Ok(false),
@@ -205,6 +294,7 @@ fn profile(base: &Profile, t: &Table) -> Result<Profile, String> {
     {
         return Err("Invalid or reserved required_checks key, or missing check protocol.".into());
     }
+    p.sync = t.get("sync").map(parse_sync).transpose()?;
     match (optional(t, "directions")?, optional(t, "engine_pack")?) {
         (None, None) if !p.check => {}
         (Some(d), Some(pack)) => {

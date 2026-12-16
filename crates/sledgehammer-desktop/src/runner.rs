@@ -495,10 +495,19 @@ impl Runner {
                         },
                         &done.summary,
                     );
-                    ui.label(done.out.display().to_string());
-                    if ui.button("Open published project").clicked() {
-                        open = Some(done.out.clone());
-                    }
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::ui::primary(ui, "Open published project").clicked() {
+                            open = Some(done.out.clone());
+                        }
+                        crate::ui::muted(
+                            ui,
+                            &format!(
+                                "Ready at {} — open to inspect leads and approve goals.",
+                                done.out.display()
+                            ),
+                        );
+                    });
                     if done.partial {
                         ui.label("Review skipped and failed inputs in Run details. Correct them, select Resume and start again.");
                     }
@@ -796,10 +805,17 @@ impl Runner {
         });
         ui.separator();
         let options = f.options();
+        let has_published = self.result.as_ref().is_some_and(Result::is_ok);
         let start = ui
             .horizontal_wrapped(|ui| {
                 let start = ui
-                    .add_enabled_ui(options.is_ok(), |ui| crate::ui::primary(ui, "Analyze Game"))
+                    .add_enabled_ui(options.is_ok(), |ui| {
+                        if has_published {
+                            ui.button("Analyze Game")
+                        } else {
+                            crate::ui::primary(ui, "Analyze Game")
+                        }
+                    })
                     .inner
                     .clicked();
                 if let Err(reason) = &options {

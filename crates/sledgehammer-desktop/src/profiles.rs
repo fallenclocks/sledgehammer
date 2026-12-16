@@ -13,6 +13,15 @@ use std::{
 pub(crate) const MANIFEST: &str = "sledgehammer.toml";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SyncConfig {
+    pub(crate) protocol: String,
+    pub(crate) library: String,
+    pub(crate) table_path: String,
+    pub(crate) requirements: Option<String>,
+    pub(crate) branch_prefix: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Profile {
     pub(crate) framework_id: String,
     pub(crate) framework_name: String,
@@ -29,6 +38,7 @@ pub(crate) struct Profile {
     pub(crate) provisional: bool,
     pub(crate) check: bool,
     pub(crate) diagnostics: bool,
+    pub(crate) sync: Option<SyncConfig>,
     pub(crate) installed: bool,
     pub(crate) required_checks: Vec<String>,
     pub(crate) steam_folder: Option<String>,
@@ -62,6 +72,16 @@ impl Profile {
             && self.pins == other.pins
     }
 
+    pub(crate) fn same_sync_checker(&self, other: &Self) -> bool {
+        other.installed
+            && other.sync.is_some()
+            && self.sync == other.sync
+            && self.framework_id == other.framework_id
+            && self.slug == other.slug
+            && self.exe.eq_ignore_ascii_case(&other.exe)
+            && self.pins == other.pins
+    }
+
     pub(crate) fn companion_available(&self) -> bool {
         if !self.check {
             return false;
@@ -71,6 +91,25 @@ impl Profile {
                 .into_iter()
                 .flatten()
                 .any(|entry| self.same_checker(&entry) && entry.companion_available());
+        }
+        let Ok(exe) = env::current_exe() else {
+            return false;
+        };
+        let relative =
+            Path::new("checkers").join(format!("{}{}", self.framework_id, env::consts::EXE_SUFFIX));
+        exe.parent()
+            .is_some_and(|dir| inventory::open_file(dir, &relative).is_ok())
+    }
+
+    pub(crate) fn sync_companion_available(&self) -> bool {
+        if self.sync.is_none() {
+            return false;
+        }
+        if !self.installed {
+            return installed()
+                .into_iter()
+                .flatten()
+                .any(|entry| self.same_sync_checker(&entry) && entry.sync_companion_available());
         }
         let Ok(exe) = env::current_exe() else {
             return false;

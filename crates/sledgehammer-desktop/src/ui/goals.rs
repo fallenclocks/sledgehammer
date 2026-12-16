@@ -27,7 +27,10 @@ use super::{
     eyebrow, muted, primary, project::count, project_input, semibold, ACCENT, CANVAS, DIM, INK,
     LINE, TEAL, TINT, WARNING,
 };
-use crate::data::{ResultReport, Snapshot, View};
+use crate::{
+    data::{ResultReport, Snapshot, View},
+    sync::{self, SyncApplied, SyncPreview, SyncPreviewRequest},
+};
 
 struct PendingGuidedTask {
     generation: u64,
@@ -38,6 +41,9 @@ struct PendingGuidedTask {
 struct GuidedTaskOutcome {
     catalog: Option<GoalCatalog>,
     export: Option<ExportReport>,
+    sync_preview: Option<SyncPreview>,
+    sync_applied: Option<SyncApplied>,
+    clear_sync_preview: bool,
     clear_approve_draft: bool,
     clear_batch_approve_draft: bool,
     feedback: Result<String, String>,
@@ -126,6 +132,13 @@ pub struct GuidedState {
     pub export_sdk_h: bool,
     pub export_sign_key: String,
     pub last_export: Option<ExportReport>,
+    pub sync_checkout_dir: String,
+    pub sync_release: String,
+    pub sync_parent_dir: String,
+    pub(crate) last_sync_preview: Option<SyncPreview>,
+    pub(crate) last_sync_applied: Option<SyncApplied>,
+    #[cfg(test)]
+    pub(crate) test_sync_checker: Option<PathBuf>,
     pub feedback: Option<Result<String, String>>,
     pub ai: super::ai_bar::AiAssistantBar,
     task_generation: u64,
@@ -178,13 +191,7 @@ impl GuidedState {
                 work(&set_status)
             })) {
                 Ok(out) => out,
-                Err(_) => GuidedTaskOutcome {
-                    catalog: None,
-                    export: None,
-                    clear_approve_draft: false,
-                    clear_batch_approve_draft: false,
-                    feedback: Err("Background task stopped unexpectedly.".into()),
-                },
+                Err(_) => err_outcome("Background task stopped unexpectedly.".into()),
             };
             let _ = tx.send(outcome);
             repaint.request_repaint();
@@ -202,9 +209,22 @@ impl GuidedState {
                 if matches_gen {
                     if let Some(cat) = outcome.catalog {
                         snapshot.goals = Some(cat);
+                        // Any catalog mutation invalidates a previous sync preview.
+                        self.last_sync_preview = None;
                     }
                     if let Some(rep) = outcome.export {
                         self.last_export = Some(rep);
+                    }
+                    if outcome.clear_sync_preview {
+                        self.last_sync_preview = None;
+                    }
+                    if let Some(prev) = outcome.sync_preview {
+                        self.last_sync_preview = Some(prev);
+                        self.last_sync_applied = None;
+                    }
+                    if let Some(applied) = outcome.sync_applied {
+                        self.last_sync_applied = Some(applied);
+                        self.last_sync_preview = None;
                     }
                     if outcome.clear_approve_draft {
                         self.approve_reason.clear();
@@ -275,6 +295,11 @@ impl GuidedState {
             self.export_sdk_h = false;
             self.export_sign_key.clear();
             self.last_export = None;
+            self.sync_checkout_dir.clear();
+            self.sync_release = "1".into();
+            self.sync_parent_dir.clear();
+            self.last_sync_preview = None;
+            self.last_sync_applied = None;
             self.feedback = None;
             self.ai.reset_for_project();
         } else {
@@ -296,6 +321,9 @@ impl GuidedState {
                 .or(snapshot.suggested_exe.as_ref())
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+        }
+        if self.sync_release.trim().is_empty() {
+            self.sync_release = "1".into();
         }
     }
 
@@ -620,6 +648,7 @@ impl GuidedState {
                 let rep = catalog.add_starter_pack(pack);
                 match save_to_project(root, catalog) {
                     Ok(()) => {
+                        self.last_sync_preview = None;
                         self.feedback = Some(Ok(format!(
                             "Added {} goal(s) from starter pack {}.",
                             rep.added,
@@ -696,6 +725,7 @@ impl GuidedState {
                                                 self.custom_title.clear();
                                                 self.custom_desc.clear();
                                                 self.show_add_custom = false;
+                                                self.last_sync_preview = None;
                                                 self.feedback = Some(Ok(format!(
                                                     "Added custom goal '{new_id}'."
                                                 )));
@@ -1196,24 +1226,18 @@ impl GuidedState {
                         } else if res.ok {
                             GuidedTaskOutcome {
                                 catalog: Some(catalog),
-                                export: None,
-                                clear_approve_draft: false,
-                                clear_batch_approve_draft: false,
-                                feedback: Ok(format!(
+                                ..ok_outcome(format!(
                                     "Verified '{goal_id}' uniquely on build {}.",
                                     &build[..8]
-                                )),
+                                ))
                             }
                         } else {
                             GuidedTaskOutcome {
                                 catalog: Some(catalog),
-                                export: None,
-                                clear_approve_draft: false,
-                                clear_batch_approve_draft: false,
-                                feedback: Err(format!(
+                                ..err_outcome(format!(
                                     "Verification failed for '{goal_id}': {}",
                                     res.errors.join("; ")
-                                )),
+                                ))
                             }
                         }
                     }
@@ -1258,10 +1282,8 @@ impl GuidedState {
                     Ok(_) => match save_to_project(&root, &catalog) {
                         Ok(()) => GuidedTaskOutcome {
                             catalog: Some(catalog),
-                            export: None,
                             clear_approve_draft: true,
-                            clear_batch_approve_draft: false,
-                            feedback: Ok(format!("Approved '{goal_id}'.")),
+                            ..ok_outcome(format!("Approved '{goal_id}'."))
                         },
                         Err(e) => err_outcome(e),
                     },
@@ -1278,6 +1300,7 @@ impl GuidedState {
                     Ok(()) => {
                         self.hold_reason.clear();
                         self.acknowledge_hold = false;
+                        self.last_sync_preview = None;
                         self.feedback = Some(Ok(format!("Marked '{goal_id}' as Held.")));
                     }
                     Err(e) => self.feedback = Some(Err(e)),
@@ -1347,12 +1370,10 @@ impl GuidedState {
                     match save_to_project(&root, &catalog) {
                         Ok(()) => GuidedTaskOutcome {
                             catalog: Some(catalog),
-                            export: None,
-                            clear_approve_draft: false,
                             clear_batch_approve_draft: true,
-                            feedback: Ok(format!(
+                            ..ok_outcome(format!(
                                 "Approved {approved} verified goal(s) ({skipped} skipped)."
-                            )),
+                            ))
                         },
                         Err(e) => err_outcome(e),
                     }
@@ -1440,24 +1461,18 @@ impl GuidedState {
                                 } else if res.ok {
                                     GuidedTaskOutcome {
                                         catalog: Some(catalog),
-                                        export: None,
-                                        clear_approve_draft: false,
-                                        clear_batch_approve_draft: false,
-                                        feedback: Ok(format!(
+                                        ..ok_outcome(format!(
                                             "Synthesized {count} signature(s) and verified '{goal_id}' on build {}.",
                                             &build[..8]
-                                        )),
+                                        ))
                                     }
                                 } else {
                                     GuidedTaskOutcome {
                                         catalog: Some(catalog),
-                                        export: None,
-                                        clear_approve_draft: false,
-                                        clear_batch_approve_draft: false,
-                                        feedback: Err(format!(
+                                        ..err_outcome(format!(
                                             "Synthesized {count} signature(s) but verification failed for '{goal_id}': {}",
                                             res.errors.join("; ")
-                                        )),
+                                        ))
                                     }
                                 }
                             }
@@ -1555,22 +1570,16 @@ impl GuidedState {
                 match save_to_project(&root, &catalog) {
                     Ok(()) if verified > 0 => GuidedTaskOutcome {
                         catalog: Some(catalog),
-                        export: None,
-                        clear_approve_draft: false,
-                        clear_batch_approve_draft: false,
-                        feedback: Ok(format!(
+                        ..ok_outcome(format!(
                             "Auto-generated signatures and verified {verified} lead(s) ({failed} failed) on build {}.",
                             &build[..8]
-                        )),
+                        ))
                     },
                     Ok(()) => GuidedTaskOutcome {
                         catalog: Some(catalog),
-                        export: None,
-                        clear_approve_draft: false,
-                        clear_batch_approve_draft: false,
-                        feedback: Err(format!(
+                        ..err_outcome(format!(
                             "Could not auto-verify any leads ({failed} failed)."
-                        )),
+                        ))
                     },
                     Err(e) => err_outcome(e),
                 }
@@ -1610,18 +1619,130 @@ impl GuidedState {
         self.spawn_task(ctx, label, move |_set_status| {
             match export_goal_bundle(&opts) {
                 Ok(report) => GuidedTaskOutcome {
-                    catalog: None,
                     export: Some(report.clone()),
-                    clear_approve_draft: false,
-                    clear_batch_approve_draft: false,
-                    feedback: Ok(format!(
+                    ..ok_outcome(format!(
                         "Exported '{}' ({} approved, {} held) to {}.",
                         report.library, report.approved_count, report.held_count, report.out_dir
-                    )),
+                    ))
                 },
                 Err(e) => err_outcome(format!("Export failed: {e}")),
             }
         });
+    }
+
+    fn run_sync_preview(&mut self, ctx: &egui::Context, root: &Path, snapshot: &Snapshot) {
+        let Some(profile) = snapshot.profile.clone() else {
+            self.feedback = Some(Err(
+                "Open a framework profile to preview framework sync.".into()
+            ));
+            return;
+        };
+        let checkout_trimmed = self.sync_checkout_dir.trim().trim_matches('"');
+        if checkout_trimmed.is_empty() {
+            self.feedback = Some(Err(
+                "Select the linked framework git checkout folder first.".into(),
+            ));
+            return;
+        }
+        let exe_trimmed = self.exe_input.trim().trim_matches('"');
+        if exe_trimmed.is_empty() {
+            self.feedback = Some(Err(
+                "Select the game executable matching this build first.".into()
+            ));
+            return;
+        }
+        let release: u32 = match self.sync_release.trim().parse::<u32>() {
+            Ok(n) if n >= 1 => n,
+            _ => {
+                self.feedback = Some(Err(
+                    "Release number must be a positive integer (>= 1).".into()
+                ));
+                return;
+            }
+        };
+        let parent_trimmed = self.sync_parent_dir.trim().trim_matches('"');
+        let parent_package_dir =
+            (!parent_trimmed.is_empty()).then(|| PathBuf::from(parent_trimmed));
+
+        let req = SyncPreviewRequest {
+            project_root: root.to_path_buf(),
+            exe_path: PathBuf::from(exe_trimmed),
+            checkout_root: PathBuf::from(checkout_trimmed),
+            profile: profile.clone(),
+            release,
+            parent_package_dir,
+        };
+        let fw_name = profile.framework_name.clone();
+        #[cfg(test)]
+        let test_checker = self.test_sync_checker.clone();
+
+        self.spawn_task(
+            ctx,
+            format!("Staging verified package & running {fw_name} read-only sync preview..."),
+            move |set_status| {
+                set_status(format!(
+                    "Running {fw_name} sync-preview and verifying candidate SHA-256..."
+                ));
+                #[cfg(test)]
+                let result = if let Some(checker) = test_checker {
+                    let cwd = checker.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    sync::preview_sync_with_checker(&req, &checker, &cwd, || Ok(()))
+                } else {
+                    sync::preview_sync(&req)
+                };
+                #[cfg(not(test))]
+                let result = sync::preview_sync(&req);
+
+                match result {
+                    Ok(preview) => {
+                        let summary = format!(
+                            "Verified read-only sync preview for {} r{}: {} added, {} moved, {} restored, {} held. Ready to commit to {}.",
+                            preview.library,
+                            preview.release,
+                            preview.diff.added.len(),
+                            preview.diff.moved.len(),
+                            preview.diff.restored.len(),
+                            preview.diff.held.len(),
+                            preview.branch_name,
+                        );
+                        GuidedTaskOutcome {
+                            sync_preview: Some(preview),
+                            ..ok_outcome(summary)
+                        }
+                    }
+                    Err(e) => GuidedTaskOutcome {
+                        clear_sync_preview: true,
+                        ..err_outcome(format!("Sync preview failed: {e}"))
+                    },
+                }
+            },
+        );
+    }
+
+    fn run_sync_apply(&mut self, ctx: &egui::Context, root: &Path) {
+        let Some(preview) = self.last_sync_preview.clone() else {
+            self.feedback = Some(Err("Run Preview Framework Sync first.".into()));
+            return;
+        };
+        let root = root.to_path_buf();
+        let branch = preview.branch_name.clone();
+        self.spawn_task(
+            ctx,
+            format!("Creating branch '{branch}' and committing verified table..."),
+            move |_set_status| match sync::apply_sync(&root, &preview) {
+                Ok(applied) => {
+                    let short_sha = &applied.commit_sha[..applied.commit_sha.len().min(10)];
+                    GuidedTaskOutcome {
+                        sync_applied: Some(applied.clone()),
+                        ..ok_outcome(format!(
+                            "Committed {} to new local branch '{}' ({short_sha}). Main branch was not modified.",
+                            applied.table_path, applied.branch
+                        ))
+                    }
+                }
+                Err(e) => err_outcome(format!("Framework sync commit failed: {e}")),
+            },
+        );
     }
 
     fn show_export(
@@ -1871,6 +1992,15 @@ impl GuidedState {
                     }
                 }
             }
+
+            ui.add_space(10.);
+            self.show_framework_sync(
+                ui,
+                root,
+                snapshot,
+                counts.exportable_approved + counts.exportable_held > 0,
+                busy,
+            );
         }
 
         ui.add_space(10.);
@@ -1887,6 +2017,370 @@ impl GuidedState {
             }
         });
         action
+    }
+
+    fn show_framework_sync(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &Snapshot,
+        has_exportable: bool,
+        busy: bool,
+    ) {
+        let Some(profile) = snapshot.profile.as_ref() else {
+            show_optional_sync_note(ui);
+            return;
+        };
+        let Some(sync_cfg) = profile.sync.as_ref() else {
+            show_optional_sync_note(ui);
+            return;
+        };
+
+        if self.sync_release.trim().is_empty() {
+            self.sync_release = "1".into();
+        }
+        if self.sync_checkout_dir.trim().is_empty() && profile.root.join(".git").exists() {
+            self.sync_checkout_dir = profile.root.display().to_string();
+        }
+
+        #[cfg(test)]
+        let checker_ready = self.test_sync_checker.is_some() || profile.sync_companion_available();
+        #[cfg(not(test))]
+        let checker_ready = profile.sync_companion_available();
+
+        let prev_checkout = self.sync_checkout_dir.clone();
+        let prev_release = self.sync_release.clone();
+        let prev_parent = self.sync_parent_dir.clone();
+        let prev_exe = self.exe_input.clone();
+
+        let mut want_preview = false;
+        let mut want_apply = false;
+        let mut want_discard = false;
+        let mut folder_to_open: Option<PathBuf> = None;
+        let mut copy_push_cmd: Option<String> = None;
+
+        Frame::new()
+            .fill(Color32::from_rgb(247, 250, 253))
+            .stroke(egui::Stroke::new(1_f32, LINE))
+            .corner_radius(8.)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    eyebrow(ui, "LINKED FRAMEWORK SYNC");
+                    if checker_ready {
+                        pill(ui, "Trusted checker ready", ACCENT);
+                    } else {
+                        pill(ui, "Checker not installed", WARNING);
+                    }
+                });
+                muted(
+                    ui,
+                    &format!(
+                        "{} ({}) · Target table: {} · Branch format: {}/r<release>-<manifest8> (never main)",
+                        profile.framework_name,
+                        sync_cfg.library,
+                        sync_cfg.table_path,
+                        sync_cfg.branch_prefix,
+                    ),
+                );
+                if !checker_ready {
+                    ui.add_space(4.);
+                    ui.colored_label(
+                        WARNING,
+                        format!(
+                            "Install profiles/{}/ and checkers/{}{} beside Desktop to run read-only sync preview.",
+                            profile.framework_id,
+                            profile.framework_id,
+                            std::env::consts::EXE_SUFFIX,
+                        ),
+                    );
+                }
+
+                ui.add_space(6.);
+                crate::ui::path_input(
+                    ui,
+                    "Linked framework git checkout folder (must have a clean working tree)",
+                    &mut self.sync_checkout_dir,
+                    true,
+                    "Path to your local framework repository root (e.g. C:\\dev\\fable-ext)",
+                    4096,
+                );
+                crate::ui::path_input(
+                    ui,
+                    "Game executable (verified against build before staging)",
+                    &mut self.exe_input,
+                    false,
+                    "Path to the exact game .exe matching this build",
+                    4096,
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let rel_lbl = ui.label("Release #");
+                    ui.add(
+                        project_input(&mut self.sync_release)
+                            .desired_width(64.)
+                            .hint_text("1"),
+                    )
+                    .labelled_by(rel_lbl.id);
+                    muted(
+                        ui,
+                        "Use 1 for first release, or increment for follow-up/same-build releases (r2+).",
+                    );
+                });
+                let parsed_release = self.sync_release.trim().parse::<u32>().ok().filter(|&n| n >= 1);
+                if parsed_release.is_some_and(|n| n > 1) {
+                    crate::ui::path_input(
+                        ui,
+                        "Previous dist/package/ folder (required for release 2+)",
+                        &mut self.sync_parent_dir,
+                        true,
+                        "Folder containing the previous release's manifest.json and table.shrt",
+                        4096,
+                    );
+                }
+
+                ui.add_space(6.);
+                let has_checkout = !self.sync_checkout_dir.trim().is_empty();
+                let has_exe = !self.exe_input.trim().is_empty();
+                let parent_ok = parsed_release.is_some_and(|n| {
+                    n == 1 || !self.sync_parent_dir.trim().is_empty()
+                });
+                let can_preview = !busy
+                    && checker_ready
+                    && has_exportable
+                    && has_checkout
+                    && has_exe
+                    && parent_ok;
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled_ui(can_preview, |ui| primary(ui, "Preview Framework Sync"))
+                        .inner
+                        .clicked()
+                    {
+                        want_preview = true;
+                    }
+                    if !can_preview {
+                        let why = if busy {
+                            "Working in background..."
+                        } else if !checker_ready {
+                            "Install the trusted framework checker beside Desktop first."
+                        } else if !has_exportable {
+                            "Approve or hold at least one verified goal in Step 3 first."
+                        } else if !has_checkout {
+                            "Select the linked framework git checkout folder above."
+                        } else if !has_exe {
+                            "Select the game .exe above to re-verify bindings."
+                        } else {
+                            "Enter a valid release number (and previous dist/package/ for release 2+)."
+                        };
+                        muted(ui, why);
+                    }
+                });
+            });
+
+        // Invalidate any stale preview immediately if any input field changed.
+        if self.sync_checkout_dir != prev_checkout
+            || self.sync_release != prev_release
+            || self.sync_parent_dir != prev_parent
+            || self.exe_input != prev_exe
+        {
+            self.last_sync_preview = None;
+        }
+
+        if let Some(ref preview) = self.last_sync_preview {
+            ui.add_space(8.);
+            Frame::new()
+                .fill(Color32::from_rgb(242, 248, 255))
+                .stroke(egui::Stroke::new(1_f32, ACCENT))
+                .corner_radius(7.)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "Verified Read-Only Sync Preview — {} (release {})",
+                            preview.library, preview.release
+                        ))
+                        .font(semibold(ui, 15.))
+                        .color(ACCENT),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        pill(ui, &format!("Added: {}", preview.diff.added.len()), ACCENT);
+                        pill(ui, &format!("Moved: {}", preview.diff.moved.len()), TEAL);
+                        pill(
+                            ui,
+                            &format!("Restored: {}", preview.diff.restored.len()),
+                            ACCENT,
+                        );
+                        pill(
+                            ui,
+                            &format!("Held: {}", preview.diff.held.len()),
+                            if preview.diff.held.is_empty() {
+                                DIM
+                            } else {
+                                WARNING
+                            },
+                        );
+                        pill(
+                            ui,
+                            &format!("Unchanged: {}", preview.diff.unchanged.len()),
+                            DIM,
+                        );
+                    });
+                    ui.add_space(4.);
+                    let mut meta_parts = vec![
+                        format!("Baseline SHA-256: {}", &preview.baseline_sha256[..16]),
+                        format!("Candidate SHA-256: {}", &preview.candidate_sha256[..16]),
+                        format!("Manifest: {}", &preview.manifest_sha256[..16]),
+                    ];
+                    if let Some(rev) = preview.table_revision {
+                        meta_parts.push(format!("Table rev: {rev}"));
+                    }
+                    if let Some(mr) = preview.min_reader {
+                        meta_parts.push(format!("Min reader: {mr}"));
+                    }
+                    muted(ui, &meta_parts.join(" · "));
+                    ui.label(
+                        RichText::new(format!(
+                            "Target branch (never main): {}  ->  {}",
+                            preview.branch_name, preview.table_path
+                        ))
+                        .font(semibold(ui, 13.)),
+                    );
+
+                    render_diff_bucket(ui, "ADDED", "+", &preview.diff.added, ACCENT);
+                    render_diff_bucket(ui, "MOVED", "~", &preview.diff.moved, TEAL);
+                    render_diff_bucket(ui, "RESTORED", "^", &preview.diff.restored, ACCENT);
+                    render_diff_bucket(ui, "HELD", "!", &preview.diff.held, WARNING);
+                    if preview.diff.changed_count() == 0 {
+                        muted(ui, "No per-symbol changes listed (table metadata updated).");
+                    }
+                    for warn in &preview.warnings {
+                        ui.colored_label(WARNING, format!("Warning: {warn}"));
+                    }
+
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(!busy, |ui| primary(ui, "Approve & Commit to New Branch"))
+                            .inner
+                            .clicked()
+                        {
+                            want_apply = true;
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| ui.button("Discard Preview"))
+                            .inner
+                            .clicked()
+                        {
+                            want_discard = true;
+                        }
+                    });
+                    muted(
+                        ui,
+                        &format!(
+                            "Creates branch '{}', writes ONLY {}, and commits locally. Never commits to main and never pushes.",
+                            preview.branch_name, preview.table_path
+                        ),
+                    );
+                });
+        }
+
+        if let Some(ref applied) = self.last_sync_applied {
+            let short_sha = &applied.commit_sha[..applied.commit_sha.len().min(10)];
+            ui.add_space(8.);
+            Frame::new()
+                .fill(TINT)
+                .stroke(egui::Stroke::new(1_f32, ACCENT))
+                .corner_radius(7.)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "Committed to new local branch: {}",
+                            applied.branch
+                        ))
+                        .font(semibold(ui, 15.))
+                        .color(ACCENT),
+                    );
+                    muted(
+                        ui,
+                        &format!(
+                            "Commit: {short_sha} · Updated file: {} · Candidate SHA-256: {}",
+                            applied.table_path,
+                            &applied.candidate_sha256[..16],
+                        ),
+                    );
+                    muted(
+                        ui,
+                        &format!(
+                            "Main branch was untouched. Review your diff in the checkout, then run: git push -u origin {}",
+                            applied.branch
+                        ),
+                    );
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        if primary(ui, "Open Framework Checkout").clicked() {
+                            folder_to_open = Some(applied.checkout_root.clone());
+                        }
+                        if ui.button("Copy git push command").clicked() {
+                            copy_push_cmd =
+                                Some(format!("git push -u origin {}", applied.branch));
+                        }
+                    });
+                });
+        }
+
+        if want_discard {
+            self.last_sync_preview = None;
+            self.feedback = Some(Ok("Discarded sync preview.".into()));
+        } else if want_preview {
+            self.run_sync_preview(ui.ctx(), root, snapshot);
+        } else if want_apply {
+            self.run_sync_apply(ui.ctx(), root);
+        }
+        if let Some(dir) = folder_to_open {
+            if let Err(err) = open_folder_in_file_manager(&dir) {
+                self.feedback = Some(Err(err));
+            }
+        }
+        if let Some(cmd) = copy_push_cmd {
+            ui.ctx().copy_text(cmd.clone());
+            self.feedback = Some(Ok(format!("Copied '{cmd}' to clipboard.")));
+        }
+    }
+}
+
+fn show_optional_sync_note(ui: &mut Ui) {
+    Frame::new()
+        .fill(CANVAS)
+        .stroke(egui::Stroke::new(1_f32, LINE))
+        .corner_radius(8.)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            eyebrow(ui, "LINKED FRAMEWORK SYNC (OPTIONAL)");
+            muted(
+                ui,
+                "Standalone projects use the Portable Export Bundle above. To preview and commit table updates directly to a new git branch in a framework repo (like Fable-EXT), open a framework profile declaring [profiles.sync] in sledgehammer.toml.",
+            );
+        });
+}
+
+fn render_diff_bucket(ui: &mut Ui, heading: &str, prefix: &str, keys: &[String], color: Color32) {
+    if keys.is_empty() {
+        return;
+    }
+    ui.add_space(4.);
+    eyebrow(ui, heading);
+    const MAX_SHOWN: usize = 12;
+    for key in keys.iter().take(MAX_SHOWN) {
+        ui.colored_label(color, format!("  {prefix} {key}"));
+    }
+    if keys.len() > MAX_SHOWN {
+        muted(ui, &format!("  ... and {} more", keys.len() - MAX_SHOWN));
     }
 }
 
@@ -1917,10 +2411,26 @@ fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Could not open folder {}: {e}", path.display()))
 }
 
+fn ok_outcome(msg: String) -> GuidedTaskOutcome {
+    GuidedTaskOutcome {
+        catalog: None,
+        export: None,
+        sync_preview: None,
+        sync_applied: None,
+        clear_sync_preview: false,
+        clear_approve_draft: false,
+        clear_batch_approve_draft: false,
+        feedback: Ok(msg),
+    }
+}
+
 fn err_outcome(msg: String) -> GuidedTaskOutcome {
     GuidedTaskOutcome {
         catalog: None,
         export: None,
+        sync_preview: None,
+        sync_applied: None,
+        clear_sync_preview: false,
         clear_approve_draft: false,
         clear_batch_approve_draft: false,
         feedback: Err(msg),

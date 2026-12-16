@@ -7,6 +7,7 @@ mod imports;
 mod patch;
 mod profiles;
 mod runner;
+mod sync;
 mod ui;
 
 use eframe::egui;

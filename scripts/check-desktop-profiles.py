@@ -97,7 +97,9 @@ def framework(source):
     files = {MANIFEST: raw}
     names = {MANIFEST.casefold(): MANIFEST}
     keys = {"id", "title", "mode", "theme", "exe", "provisional", "steam_folder",
-            "directions", "engine_pack", "diagnostics", "check", "required_checks", "exclude_exes"}
+            "directions", "engine_pack", "diagnostics", "check", "required_checks", "exclude_exes",
+            "sync"}
+    sync_keys = {"protocol", "library", "table_path", "requirements", "branch_prefix"}
 
     def include(name, license_file=False):
         relative(name, license_file)
@@ -132,6 +134,28 @@ def framework(source):
         if "check" in profile:
             require(profile["check"] == "project-check-v1" and "directions" in profile,
                     "Unsupported project checker")
+        if "sync" in profile:
+            sync = profile["sync"]
+            require(isinstance(sync, dict) and not set(sync) - sync_keys,
+                    "Unexpected sync setting")
+            require(sync.get("protocol") == "package-sync-v1", "Unsupported sync protocol")
+            lib = sync.get("library")
+            require(isinstance(lib, str) and 0 < len(lib) <= 128
+                    and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", seg) for seg in lib.split(".")),
+                    "Invalid sync library identifier")
+            relative(sync.get("table_path"))
+            if "requirements" in sync:
+                relative(sync["requirements"])
+            if "branch_prefix" in sync:
+                prefix = sync["branch_prefix"]
+                require(isinstance(prefix, str) and 0 < len(prefix) <= 64
+                        and ".." not in prefix and "@{" not in prefix
+                        and prefix.lower() not in {"main", "master", "head", "origin"}
+                        and 1 <= len(prefix.split("/")) <= 4
+                        and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", seg)
+                                and not seg.endswith(".") and not seg.lower().endswith(".lock")
+                                for seg in prefix.split("/")),
+                        "Invalid sync branch_prefix")
         if "directions" in profile:
             include(profile["directions"])
             include(profile["engine_pack"])
@@ -139,7 +163,7 @@ def framework(source):
 
 
 def checkers(entries, docs):
-    allowed = {doc["id"] for doc in docs if any("check" in p for p in doc["profiles"])}
+    allowed = {doc["id"] for doc in docs if any("check" in p or "sync" in p for p in doc["profiles"])}
     mapped = {}
     for entry in entries:
         key, _, value = entry.partition("=")
@@ -168,7 +192,7 @@ def verify_layout(root, payloads, trusted):
     checkers_allowed = set()
     for doc, files in payloads:
         key = doc["id"]
-        if any("check" in p for p in doc["profiles"]):
+        if any("check" in p or "sync" in p for p in doc["profiles"]):
             checkers_allowed.add(f"{key}.exe")
         if "notice" in doc:
             notices.append(f'{key}: {doc["notice"]}')
