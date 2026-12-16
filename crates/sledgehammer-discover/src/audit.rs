@@ -220,7 +220,12 @@ pub fn audit(out: &Path, exe: Option<&[u8]>, proposal: &Proposal) -> Result<Audi
     audit_snapshot(&project, facts.as_ref(), exe, proposal)
 }
 
-pub(crate) fn audit_snapshot(
+/// Internal cross-crate helper: audit a proposal against an already-opened project snapshot.
+///
+/// # Errors
+/// Returns an error when provided executable bytes do not match the build.
+#[doc(hidden)]
+pub fn audit_snapshot(
     project: &Project,
     facts: Option<&Observations>,
     exe: Option<&[u8]>,
@@ -383,7 +388,10 @@ fn check_shape(p: &Proposal, issues: &mut Vec<Issue>) {
     }
 }
 
-pub(crate) fn model_source(s: &crate::observations::Source) -> bool {
+/// Internal cross-crate helper: true when an observation source represents a model proposal.
+#[doc(hidden)]
+#[must_use]
+pub fn model_source(s: &crate::observations::Source) -> bool {
     s.reader
         .trim()
         .split('.')
@@ -394,8 +402,9 @@ pub(crate) fn model_source(s: &crate::observations::Source) -> bool {
 
 /// Keep the native evidence and its one-hop content context separate.
 /// An arbitrary predicate containing the address is not a native observation.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct Citations<'a> {
+pub struct Citations<'a> {
     known: BTreeMap<&'a str, Result<&'a Record, Kind>>,
     domains: BTreeMap<&'a str, &'a str>,
     direct: BTreeSet<&'a str>,
@@ -403,7 +412,9 @@ pub(crate) struct Citations<'a> {
 }
 
 impl<'a> Citations<'a> {
-    pub(crate) fn new(set: &'a Observations, subject: &str) -> Self {
+    /// Build a citation index for `subject` from `set`.
+    #[must_use]
+    pub fn new(set: &'a Observations, subject: &str) -> Self {
         let sources: BTreeMap<_, _> = set.sources().iter().map(|s| (s.id.as_str(), s)).collect();
         let mut index = Self::default();
         let mut routes = BTreeSet::new();
@@ -449,7 +460,11 @@ impl<'a> Citations<'a> {
         index
     }
 
-    pub(crate) fn check(&self, id: &str) -> Result<(), Kind> {
+    /// Check whether `id` is a valid direct or one-hop context citation.
+    ///
+    /// # Errors
+    /// Returns the citation failure [`Kind`] if `id` is unknown, model-sourced, or unrelated.
+    pub fn check(&self, id: &str) -> Result<(), Kind> {
         match self.known.get(id) {
             None => Err(Kind::UnknownEvidence),
             Some(Err(kind)) => Err(*kind),
@@ -860,7 +875,9 @@ pub fn review(out: &Path, audit: Audit, critiques: Vec<Critique>) -> Result<Revi
         rejected,
     })
 }
-pub(crate) const DECLARATIONS_ONLY: &str =
+/// Internal cross-crate note stating contract checks cover declarations only.
+#[doc(hidden)]
+pub const DECLARATIONS_ONLY: &str =
     "contract comparison checks declarations only, not runtime behavior";
 const NO_CONTRACT: &str = "lifetimes, return transport and state effects are not checked";
 

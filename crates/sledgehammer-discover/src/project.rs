@@ -23,7 +23,8 @@ mod ledger;
 mod run;
 pub use ledger::{id as ledger_id, Job, Ledger, State};
 pub use run::{run, run_until, RunSummary};
-pub(crate) use run::{run_locked, Writer};
+#[doc(hidden)]
+pub use run::{run_locked, Writer};
 const SCHEMA: u32 = 1;
 // Keep existing project manifests readable. Change the decode cache key when
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
@@ -157,7 +158,9 @@ pub struct Source {
     /// Result of processing this occurrence.
     pub status: Status,
     reason: Option<Issue>,
-    pub(crate) object: Option<String>,
+    /// Internal cross-crate cached module object hash.
+    #[doc(hidden)]
+    pub object: Option<String>,
 }
 
 /// The active project snapshot. Its source list does not change mid-query.
@@ -169,8 +172,12 @@ pub struct Project {
     pub revision: String,
     /// Source occurrences in path order.
     pub sources: Vec<Source>,
-    pub(crate) observation_digest: Option<String>,
-    pub(crate) trace_digest: Option<String>,
+    /// Internal cross-crate digest of the active observation exchange.
+    #[doc(hidden)]
+    pub observation_digest: Option<String>,
+    /// Internal cross-crate digest of the active trace file.
+    #[doc(hidden)]
+    pub trace_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,9 +197,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Only read regular files inside the project. Tiny marker and cache files
-// have a fixed size, so malformed inputs cannot cause an unbounded read.
-pub(crate) fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
+/// Internal cross-crate helper: read a bounded regular file inside a project directory.
+///
+/// # Errors
+/// Returns an I/O error if the path is unsafe, unreadable, or exceeds `limit`.
+#[doc(hidden)]
+pub fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = inventory::open_file(out, relative)?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
@@ -288,7 +298,10 @@ fn fingerprint_named(
     Ok(())
 }
 
-pub(crate) fn verified_sources(sources: &[Source]) -> Inventory {
+/// Internal cross-crate helper: build an observation [`Inventory`] from verified project sources.
+#[doc(hidden)]
+#[must_use]
+pub fn verified_sources(sources: &[Source]) -> Inventory {
     sources
         .iter()
         .filter(|s| matches!(s.status, Status::Indexed | Status::Metadata))
@@ -442,7 +455,12 @@ pub fn with_writer<T>(
     with_ledger(out, &writer, f)
 }
 
-pub(crate) fn with_ledger<T>(
+/// Internal cross-crate helper: run a closure with the project job ledger under an active writer lock.
+///
+/// # Errors
+/// Returns an error if loading, running `f`, or saving the ledger fails.
+#[doc(hidden)]
+pub fn with_ledger<T>(
     out: &Path,
     _writer: &Writer,
     f: impl FnOnce(&mut Ledger) -> Result<T, String>,
@@ -595,7 +613,12 @@ fn prepare(root: &Path, out: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn directory(path: &Path) -> Result<(), String> {
+/// Internal cross-crate helper: ensure `path` exists as a canonical directory.
+///
+/// # Errors
+/// Returns an error if creation fails or `path` is not a real directory.
+#[doc(hidden)]
+pub fn directory(path: &Path) -> Result<(), String> {
     if !path.try_exists().map_err(io_error)? {
         fs::create_dir(path).map_err(io_error)?;
     }
@@ -605,7 +628,12 @@ pub(crate) fn directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Internal cross-crate helper: write `data` atomically and verify its SHA-256 digest.
+///
+/// # Errors
+/// Returns an error on I/O failure or verification mismatch.
+#[doc(hidden)]
+pub fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut temp = NamedTempFile::new_in(path.parent().ok_or("missing output directory")?)
         .map_err(io_error)?;
     temp.write_all(data).map_err(io_error)?;
@@ -642,7 +670,12 @@ fn verified_object(out: &Path, input: &str, object: &str) -> Result<fs::File, St
     Ok(file)
 }
 
-pub(crate) fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
+/// Internal cross-crate helper: verify and deserialize a content-addressed [`ModuleIndex`] object.
+///
+/// # Errors
+/// Returns an error if the digest is invalid, verification fails, or deserialization fails.
+#[doc(hidden)]
+pub fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex, String> {
     let mut file = verified_object(out, input, object)?;
     file.rewind().map_err(io_error)?;
     let module: ModuleIndex = serde_json::from_reader(BufReader::new(file)).map_err(io_error)?;

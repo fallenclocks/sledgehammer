@@ -80,8 +80,12 @@ pub fn run_until(
     .map(|(result, _)| result)
 }
 
-// Keep the same writer through import, review and atomic report publication.
-pub(crate) fn run_locked(
+/// Internal cross-crate helper: run indexing while keeping the project writer lock active.
+///
+/// # Errors
+/// Returns an error if locking, inventory, or indexing fails.
+#[doc(hidden)]
+pub fn run_locked(
     root: &Path,
     out: &Path,
     options: &IndexOptions,
@@ -114,9 +118,15 @@ pub(crate) fn run_locked(
     ))
 }
 
-pub(crate) struct Writer(PathBuf);
+/// Internal cross-crate project writer lock guard.
+#[doc(hidden)]
+pub struct Writer(PathBuf);
 impl Writer {
-    pub(crate) fn acquire(out: &Path) -> Result<Self, String> {
+    /// Acquire the exclusive `.writer.lock` inside `out`.
+    ///
+    /// # Errors
+    /// Returns an error if another writer holds the lock or the lock file cannot be created.
+    pub fn acquire(out: &Path) -> Result<Self, String> {
         let path = out.join(".writer.lock");
         let mut file = fs::File::create_new(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {

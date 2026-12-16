@@ -2,7 +2,7 @@
 //! Only the final atomic replacement of report.html makes a snapshot current.
 
 mod activity;
-pub mod anchor_queue;
+pub use crate::anchor_queue;
 mod catalog;
 pub mod investigation;
 pub mod pilot;

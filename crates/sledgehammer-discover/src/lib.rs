@@ -80,6 +80,7 @@
 pub mod access;
 pub mod activity;
 pub mod address_db;
+pub mod anchor_queue;
 pub mod api_anchors;
 pub mod audit;
 pub mod auto_bind;
@@ -124,6 +125,7 @@ pub mod next_session;
 pub mod object_graph;
 pub mod observations;
 pub mod offline;
+pub mod pack_verify;
 pub mod package;
 pub mod patch;
 pub mod project;

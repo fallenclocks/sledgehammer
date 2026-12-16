@@ -158,7 +158,9 @@ impl CallGraph {
         g
     }
 
-    pub(crate) fn extend_edges(&mut self, edges: &GraphEdges) {
+    /// Internal cross-crate helper: merge a [`GraphEdges`] set into this call graph.
+    #[doc(hidden)]
+    pub fn extend_edges(&mut self, edges: &GraphEdges) {
         let g = self;
         for &(from, to) in &edges.calls {
             g.callees.entry(from).or_default().insert(to);
@@ -174,7 +176,8 @@ impl CallGraph {
     }
 
     /// Sample direct transfers in both directions without copying an entire hub.
-    pub(crate) fn adjacent(&self, rva: u32, incoming: bool) -> impl Iterator<Item = u32> + '_ {
+    #[doc(hidden)]
+    pub fn adjacent(&self, rva: u32, incoming: bool) -> impl Iterator<Item = u32> + '_ {
         let map = if incoming {
             &self.callers
         } else {
