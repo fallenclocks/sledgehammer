@@ -132,6 +132,44 @@ fn a_memory_database_matches_its_file_database_on_an_unprotected_host() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn single_boot_harvest_can_emit_build_bound_live_registries() {
+    use sledgehammer_discover::live_registry::{LiveRegistriesReport, LIVE_REGISTRIES_SCHEMA};
+    use sledgehammer_recorder::HarvestOptions;
+
+    let dir = std::env::temp_dir().join(format!("sh-harvest-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.join("harvest.json");
+    let reg_out = dir.join("live-registries.json");
+    let exe = std::env::current_exe().unwrap();
+
+    let h = Harvester::start_with_options(
+        out.clone(),
+        HarvestOptions {
+            live_registries_out: Some(reg_out.clone()),
+            ..HarvestOptions::default()
+        },
+        exe,
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut results = h.join();
+    assert_eq!(results.len(), 1);
+    let summary = results.remove(0).unwrap();
+    let reg_summary = summary
+        .live_registries
+        .expect("live_registries summary present");
+    let harvest: Harvest = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let report: LiveRegistriesReport =
+        serde_json::from_slice(&std::fs::read(&reg_out).unwrap()).unwrap();
+    assert_eq!(report.schema, LIVE_REGISTRIES_SCHEMA);
+    report.validate_for(&harvest.exe_sha256).unwrap();
+    assert_eq!(report.scan.groups.len(), reg_summary.groups);
+    assert_eq!(report.scan.rejected.len(), reg_summary.rejected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Functions of `image` the memory harvest would not keep, described for a failure
 /// message: RVA, size, what the unwind codes said, the first bytes and the last
 /// instruction.

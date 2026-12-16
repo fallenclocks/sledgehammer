@@ -921,15 +921,20 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 break
             }
             if ($isDone -and $scenario -eq 'record') {
+                $harvestOnly = [bool](Get-Prop $ctx 'HarvestOnly' $false)
                 $scriptCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.script' }) | Select-Object -Last 1
                 $sessionCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.session' }) | Select-Object -Last 1
+                $harvestCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.harvest' }) | Select-Object -Last 1
                 if (-not $recordNoticeShown) {
-                    if ($aiSession) { Write-Host (Get-AiSessionNotice $recordMinutes) }
+                    if ($harvestOnly) { Write-Host "    single-boot harvest: waiting for record.harvest to finish; the game closes automatically afterwards." }
+                    elseif ($aiSession) { Write-Host (Get-AiSessionNotice $recordMinutes) }
                     elseif ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }
                     elseif ($ctx.PlayScript) { Write-Host "    get into the game world, then press Pause to start the play script. Leave the game in focus; it closes when the script ends." }
                     else { Write-Host "    recording: play normally (press Pause to drop a marker), then quit the game. Stops by itself after $recordMinutes min." }
                     $recordNoticeShown = $true
                 }
+                # Single-boot dump-first harvest: close cleanly once record.harvest settles.
+                if ($harvestOnly -and $harvestCase -and $harvestCase.status -ne 'started') { $outcome = 'done'; break }
                 # A play script that ended (or failed) ends the launch; the trace is complete.
                 if ($ctx.PlayScript -and $scriptCase -and $scriptCase.status -ne 'started') { $outcome = 'done'; break }
                 # So does an AI session the AI or its time limit ended, or one that could

@@ -161,6 +161,10 @@ pub struct Plan {
     /// `<nonce>.address-db.report.json`), for builds scrambled on disk.
     #[serde(default)]
     pub record_address_db: bool,
+    /// Record scenario: also scan live heap/data descriptor registries during harvest
+    /// passes (`<nonce>.live-registries.json`, `sledgehammer.live-registries/1`).
+    #[serde(default)]
+    pub record_live_registries: bool,
     /// Record scenario: capture synchronized microphone narration audio beside the trace.
     #[serde(default)]
     pub record_audio: bool,
@@ -210,6 +214,7 @@ impl Default for Plan {
             record_structure: false,
             record_structure_max_functions: default_record_structure_max_functions(),
             record_address_db: false,
+            record_live_registries: false,
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
@@ -405,6 +410,7 @@ mod tests {
         assert!(plan.expect_game_opens);
         assert!(!plan.record_structure);
         assert!(!plan.record_address_db);
+        assert!(!plan.record_live_registries);
         assert_eq!(plan.record_structure_max_functions, 5000);
         assert!(!plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 16_000);
@@ -489,6 +495,11 @@ mod tests {
             Plan::parse(r#"{"scenario":"record","record_address_db":true}"#)
                 .unwrap()
                 .record_address_db
+        );
+        assert!(
+            Plan::parse(r#"{"scenario":"record","record_live_registries":true}"#)
+                .unwrap()
+                .record_live_registries
         );
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);

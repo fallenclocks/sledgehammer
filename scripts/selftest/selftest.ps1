@@ -115,6 +115,15 @@
   harvest passes (<nonce>.address-db.json, no code bytes, and its report
   <nonce>.address-db.report.json), for games whose code is scrambled on disk.
 
+.PARAMETER RecordLiveRegistries
+  Record scenario: also scan runtime-populated heap descriptor registries during
+  in-process harvest passes (<nonce>.live-registries.json, zero code bytes).
+
+.PARAMETER HarvestOnly
+  Record scenario: single-boot dump-first harvest mode. Exits cleanly as soon as the
+  first in-process harvest pass (record.harvest) finishes instead of waiting for a full
+  recording session.
+
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
   (default 5000).
@@ -147,6 +156,8 @@ param(
     [switch]$RecordAudio,
     [switch]$RecordStructure,
     [switch]$RecordAddressDb,
+    [switch]$RecordLiveRegistries,
+    [switch]$HarvestOnly,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$NoOpen,
@@ -162,6 +173,7 @@ $script:OrigUninstallScratch = (Get-Command -Name 'Uninstall-Scratch' -CommandTy
 $script:RecordAudioEnabled = [bool]$RecordAudio
 $script:RecordStructureEnabled = [bool]$RecordStructure
 $script:RecordAddressDbEnabled = [bool]$RecordAddressDb
+$script:RecordLiveRegistriesEnabled = [bool]$RecordLiveRegistries
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
@@ -179,6 +191,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         if ($script:RecordAddressDbEnabled) {
             $plan.record_address_db = $true
         }
+        if ($script:RecordLiveRegistriesEnabled) {
+            $plan.record_live_registries = $true
+        }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')
     return $plan
@@ -189,7 +204,7 @@ function Uninstall-Scratch($paths) {
         New-Item -ItemType Directory -Force -Path $script:ActiveRecordLaunchDir | Out-Null
         $harvestDir = Join-Path $paths.Root '_runtime\harvest'
         if (Test-Path -LiteralPath $harvestDir) {
-            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json')) {
+            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json', '*.live-registries.json')) {
                 foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
                     Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
                 }
@@ -244,8 +259,20 @@ if ($RecordStructure -and -not ($Scenario -contains 'record')) {
 if ($RecordAddressDb -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-RecordAddressDb goes with -Scenario record.'
 }
+if ($RecordLiveRegistries -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordLiveRegistries goes with -Scenario record.'
+}
+if ($HarvestOnly -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-HarvestOnly goes with -Scenario record.'
+}
+if ($HarvestOnly -and $HarvestSeconds -eq 0) {
+    Stop-WithMessage '-HarvestOnly requires -HarvestSeconds > 0.'
+}
 if ($RecordAddressDb -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordAddressDb has no effect when -HarvestSeconds is 0.'
+}
+if ($RecordLiveRegistries -and $HarvestSeconds -eq 0) {
+    Write-Warn2 '-RecordLiveRegistries has no effect when -HarvestSeconds is 0.'
 }
 if ($RecordStructure -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordStructure has no effect when -HarvestSeconds is 0.'
@@ -310,7 +337,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery; AiSession = [bool]$AiSession }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery; AiSession = [bool]$AiSession; HarvestOnly = [bool]$HarvestOnly }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {
