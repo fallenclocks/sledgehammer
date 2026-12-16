@@ -635,6 +635,21 @@ fn package_drill(
         assert_eq!(rows[3]["enabled"], release == 2);
         assert_eq!(rows[3]["prior"]["status"], "available");
         assert!(rows.iter().all(|r| r.get("location").is_none()));
+        // Rows carry contract commitments; this client pins none.
+        let get = pkg
+            .manifest()
+            .symbols
+            .iter()
+            .find(|s| s.key == "health.get")
+            .unwrap();
+        assert!(get.contract_sha256.is_some());
+        assert!(rows
+            .iter()
+            .all(|r| r["expected"]["contract_sha256"].is_null()));
+        assert_eq!(
+            rows[1]["current"]["contract_sha256"],
+            json!(get.contract_sha256)
+        );
         let broken = root.join(format!("{release}-broken"));
         fs::create_dir(&broken).unwrap();
         fs::copy(parent.join("manifest.json"), broken.join("manifest.json")).unwrap();

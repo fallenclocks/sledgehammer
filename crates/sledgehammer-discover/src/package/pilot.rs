@@ -75,6 +75,7 @@ pub(super) fn score(
                         kind: symbol.kind,
                         domain: symbol.domain.clone(),
                         contract_revision: symbol.contract_revision,
+                        contract_sha256: None,
                         optional: false,
                     },
                 )?;
