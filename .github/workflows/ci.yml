@@ -53,6 +53,9 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --no-fail-fast 2>&1 | tee test-output.txt
+      - name: Synthetic workbench acceptance
+        if: runner.os == 'Windows'
+        run: python scripts/check-workbench.py
       - name: Keep the test output of a failed run
         if: failure()
         uses: actions/upload-artifact@v7
@@ -591,3 +594,27 @@ jobs:
           gh release create "$TAG" "$ASSET" "$ASSET.sha256" \
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Self-test bundle (developer build, $short)" --notes-file notes.md
+
+  desktop:
+    name: Developer Desktop (Windows x64)
+    needs: [content-guard, licenses, rust, msrv, release-guard, release-binaries]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Build and smoke-test the portable workbench
+        shell: pwsh
+        run: |
+          ./scripts/package-desktop.ps1 -IncludeExample -Name sledgehammer-desktop-win64
+          Copy-Item .sledgehammer-local/sledgehammer-desktop-win64.zip .
+          python scripts/check-desktop-zip.py sledgehammer-desktop-win64.zip
+      - name: Upload developer tools
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-win64
+          path: |
+            sledgehammer-desktop-win64.zip
+            sledgehammer-desktop-win64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7

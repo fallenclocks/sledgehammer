@@ -32,6 +32,8 @@ pub enum Origin {
     VtableSlot,
     /// Owner of a reference to a catalogued string.
     StringOwner,
+    /// Owner of a call or load targeting a statically imported API slot.
+    ImportCaller,
 }
 
 /// Evidence for a candidate start. Its detailed references are in the harvest.
@@ -73,7 +75,7 @@ pub struct ModuleIndex {
     pub harvest: Harvest,
     /// All candidate starts, including those with no name or graph edges.
     pub functions: BTreeMap<Rva, Function>,
-    names: BTreeMap<String, BTreeSet<Rva>>,
+    pub(crate) names: BTreeMap<String, BTreeSet<Rva>>,
 }
 
 impl ModuleIndex {
@@ -123,6 +125,11 @@ impl ModuleIndex {
         for string in &harvest.catalog.strings {
             for owner in string.uses.iter().filter_map(|u| u.function) {
                 record(owner, Origin::StringOwner);
+            }
+        }
+        for imp in &harvest.catalog.imports {
+            for owner in imp.uses.iter().filter_map(|u| u.function) {
+                record(owner, Origin::ImportCaller);
             }
         }
         for class in &harvest.catalog.classes {

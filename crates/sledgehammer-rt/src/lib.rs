@@ -33,7 +33,7 @@ pub use build_id::{
 pub use exe_filter::{ExeFilter, ExeRefusal, BUILTIN_DENIED_EXES};
 pub use pe_imports::{
     parse_pe64_imports_from_file_bytes, parse_pe64_imports_from_mapped_image, read_exe_imports,
-    PeImportEntry, PeImportTable,
+    PeImportEntry, PeImportSlot, PeImportTable,
 };
 #[cfg(windows)]
 pub use session::PATCH_LEDGER_SNAPSHOT_SLOT;

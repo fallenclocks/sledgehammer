@@ -1,0 +1,18 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "mini-engine",
+  "version": 1,
+  "maintained_in": "example/mini-ext",
+  "recognise": [
+    { "signal": "image_string", "text": "MiniEngine Runtime", "weight": 1 }
+  ],
+  "min_recognition": 1,
+  "sources": [],
+  "hashes": [],
+  "recipes": [],
+  "hazards": [],
+  "titles": [
+    { "id": "mini-rpg", "exe": "MiniRpg.exe", "role": "target", "note": "Fictional single-player example." }
+  ],
+  "oracles": []
+}

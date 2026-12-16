@@ -50,6 +50,11 @@ fn ai_names_a_function_through_the_tools() {
     let tools = rpc("tools/list", json!({}));
     let available = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(available.len(), 18);
+    assert_eq!(init["result"]["serverInfo"]["mode"], "developer");
+    assert_eq!(
+        init["result"]["serverInfo"]["allowedTools"],
+        json!(available.iter().map(|t| &t["name"]).collect::<Vec<_>>())
+    );
     assert!(!available.iter().any(|t| t["name"] == "set_signature"));
     let ok = call(
         &mut rpc,

@@ -916,7 +916,20 @@ pub fn analyze(
     // The whole import runs as the project's only writer, as a ledger job that
     // depends on the active revision: a new revision resets it, and a crash leaves
     // it running so the next writer requeues it.
-    crate::project::with_writer(out, |jobs| {
+    let writer = crate::project::Writer::acquire(out)?;
+    analyze_locked(out, dir, exe_sha256, &writer)
+}
+
+pub(crate) fn analyze_locked(
+    out: &Path,
+    dir: &Path,
+    exe_sha256: Option<&str>,
+    writer: &crate::project::Writer,
+) -> Result<(Import, Summary), String> {
+    if !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{}: not a folder", dir.display()));
+    }
+    crate::project::with_ledger(out, writer, |jobs| {
         use crate::project::{ledger_id, State};
 
         let active = crate::project::Project::open(out)?;
@@ -946,6 +959,81 @@ pub fn analyze(
         }
         Ok((found, summary))
     })
+}
+
+// Offline publication spans several independently atomic files. Keep a private
+// undo copy on the same volume until report.html commits the new snapshot.
+// The writer is held throughout. Standalone analyze() still commits immediately.
+pub(crate) struct ImportBackup {
+    files: Vec<(&'static str, Option<tempfile::NamedTempFile>)>,
+    ledger: crate::project::Ledger,
+}
+
+impl ImportBackup {
+    pub(crate) fn capture(out: &Path, _writer: &crate::project::Writer) -> Result<Self, String> {
+        let mut files = Vec::new();
+        for name in [
+            "recordings/sessions.jsonl",
+            "recordings/harvest.json",
+            "recordings/summary.json",
+        ] {
+            let backup = match crate::inventory::open_file(out, Path::new(name)) {
+                Ok(mut old) => {
+                    let mut temp =
+                        tempfile::NamedTempFile::new_in(out).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut old, &mut temp).map_err(|e| e.to_string())?;
+                    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+                    Some(temp)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "cannot preserve the previous recording import: {e}"
+                    ))
+                }
+            };
+            files.push((name, backup));
+        }
+        Ok(Self {
+            files,
+            ledger: crate::project::Ledger::load(out)?,
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        out: &Path,
+        _writer: &crate::project::Writer,
+    ) -> Result<(), String> {
+        let dir = out.join("recordings");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !crate::inventory::linked(&meta) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && self.files.iter().all(|(_, f)| f.is_none()) =>
+            {
+                return self.ledger.save(out)
+            }
+            _ => return Err("cannot restore a replaced recording directory".into()),
+        }
+        for (name, backup) in self.files {
+            let dest = out.join(name);
+            match backup {
+                Some(temp) => {
+                    temp.persist(dest)
+                        .map_err(|e| format!("cannot restore previous recording import: {e}"))?;
+                }
+                None => match fs::remove_file(dest) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("cannot roll back incomplete recording import: {e}"))
+                    }
+                },
+            }
+        }
+        self.ledger.save(out)
+    }
 }
 
 /// Rules version of the `recordings` ledger job.

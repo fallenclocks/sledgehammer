@@ -209,6 +209,16 @@ impl<'a> PeImage<'a> {
         self.layout
     }
 
+    /// Parses the static PE import table (DLLs, symbols, and IAT slot RVAs) from this
+    /// image, working identically for on-disk file bytes and loader-mapped copies.
+    #[must_use]
+    pub fn imports(&self) -> Option<crate::pe_imports::PeImportTable> {
+        match self.layout {
+            PeLayout::File => crate::pe_imports::parse_pe64_imports_from_file_bytes(self.data),
+            PeLayout::Mapped => crate::pe_imports::parse_pe64_imports_from_mapped_image(self.data),
+        }
+    }
+
     /// Returns the base that absolute pointers inside the image are relative to.
     #[must_use]
     pub const fn image_base(&self) -> u64 {

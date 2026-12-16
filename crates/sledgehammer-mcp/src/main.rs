@@ -39,6 +39,8 @@
 //! Point an MCP client (Claude Code, Claude Desktop, any MCP host) at this command. The
 //! name book is loaded from and saved to `--names` after every accepted proposal.
 
+mod activity;
+
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -52,11 +54,21 @@ const USAGE: &str =
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|v| v == "--research-only") {
-        return match sledgehammer_mcp::research::Research::open(&args[1..]) {
-            Ok(server) => serve(|m| server.handle(m).into_iter().collect()),
+        return match activity::research(&args[1..]) {
+            Ok(code) => code,
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::from(1)
+            }
+        };
+    }
+    if args.first().is_some_and(|v| v == "--assistant-project") {
+        return match sledgehammer_mcp::assistant::launch(&args[1..]) {
+            Ok(Some(server)) => activity::assistant(server),
+            Ok(None) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
             }
         };
     }
@@ -104,7 +116,8 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
-                eprintln!("       sledgehammer-mcp --research-only --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");
+                eprintln!("       sledgehammer-mcp --assistant-project <dir> [--pin <digest> [--desktop-activity codex|claude|antigravity|local-check]] [--describe | --client-config codex|claude|antigravity]");
+                eprintln!("       sledgehammer-mcp --research-only [--desktop-activity codex|claude|antigravity] --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");
                 return ExitCode::SUCCESS;
             }
             _ if exe.is_none() && !a.starts_with("--") => exe = Some(a.clone()),

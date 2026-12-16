@@ -39,8 +39,11 @@
 pub mod anchor;
 pub mod detour;
 pub mod error;
+#[cfg(feature = "address-package")]
+pub mod package;
 pub mod pattern;
 pub mod pe;
+pub mod pe_imports;
 pub mod resolver;
 pub mod rtti;
 pub mod runtime_table;
@@ -62,6 +65,10 @@ pub use detour::{decode_jump, JumpKind, PrologueJump};
 pub use error::{Error, SigError};
 pub use pattern::{BytePattern, PatternError, ScanError};
 pub use pe::{PeImage, PeLayout, PeSection, RuntimeFunction};
+pub use pe_imports::{
+    parse_pe64_imports_from_file_bytes, parse_pe64_imports_from_mapped_image, PeImportEntry,
+    PeImportSlot, PeImportTable,
+};
 pub use resolver::{
     missing_ids, resolve, resolve_with_holds, resolve_with_policy, scan_anchor, scan_id, CacheFile,
     DomainLookupError, DomainQuarantine, Resolution, ResolutionHolds, ResolveFailure,

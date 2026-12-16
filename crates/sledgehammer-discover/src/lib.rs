@@ -76,7 +76,9 @@
 #![deny(missing_docs)]
 
 pub mod access;
+pub mod activity;
 pub mod address_db;
+pub mod api_anchors;
 pub mod audit;
 pub mod auto_bind;
 pub mod bindings;
@@ -116,6 +118,8 @@ pub mod narration_trials;
 pub mod next_session;
 pub mod object_graph;
 pub mod observations;
+pub mod offline;
+pub mod package;
 pub mod patch;
 pub mod project;
 pub mod readers;

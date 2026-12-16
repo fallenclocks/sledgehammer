@@ -1,0 +1,16 @@
+{
+  "schema": "sledgehammer.run-directions/1",
+  "id": "mini-rpg",
+  "version": 1,
+  "maintained_in": "example/mini-ext",
+  "game": { "pack": "mini-engine", "title": "mini-rpg", "exe": "MiniRpg.exe" },
+  "mode": "Single player. Offline profile validation only.",
+  "states": [
+    { "id": "journal", "looks_like": "A journal page lists quests under the active chapter." }
+  ],
+  "start": "journal",
+  "actions": [],
+  "wishes": [
+    { "id": "journal.chapter", "note": "Identify the active chapter shown in the journal." }
+  ]
+}

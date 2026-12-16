@@ -223,3 +223,13 @@ footer { padding: 20px 0 28px; }
   .bar, .filters, .view { padding: 12px; }
   .paging { gap: 5px; flex-wrap: wrap; }
 }
+
+.package-impact { margin: 1rem 0; overflow-wrap: anywhere; }
+.package-impact label { display: inline-block; margin: .4rem .6rem .4rem 0; max-width: 100%; }
+.package-impact input { max-width: 100%; }
+.package-impact table { min-width: 56rem; }
+.package-impact td button { display: block; margin-top: .4rem; }
+.package-impact tr > :nth-last-child(-n+2) { min-width: 7.5rem; overflow-wrap: normal; word-break: normal; }
+.package-impact .impact-blocked td { background: #fff6ed; }
+.package-impact .impact-blocked td:first-child { color: #843711; font-weight: 600; }
+.package-impact .impact-held td:nth-last-child(-n+2) { background: #ffebce; color: #70320c; font-weight: 600; }

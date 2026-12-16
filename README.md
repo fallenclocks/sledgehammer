@@ -10,7 +10,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 | Ships inside frameworks | Developer-only, never in a player download |
 | --- | --- |
-| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-discover`, `sledgehammer-mcp`, `sledgehammer-trace`, `sledgehammer-recorder`; optional managed Ghidra P-Code toolchain; live-probe tooling (behind `dev-` features) |
+| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-desktop`, `sledgehammer-discover`, `sledgehammer-mcp`, `sledgehammer-trace`, `sledgehammer-recorder`, optional managed Ghidra P-Code toolchain and live-probe tooling (behind `dev-` features) |
 
 - **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
@@ -21,6 +21,18 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 `sledgehammer-proxy` stands in for `version.dll`, `winhttp.dll` or `dinput8.dll`, forwards every export to the real DLL, and loads the framework's core DLL once the Windows loader lock is released. Each framework builds a thin `cdylib` with its own `ProxyConfig` (core DLL path, bootstrap export, environment variable names); `sledgehammer-proxy-dll` is the one for Sledgehammer's own layout.
 
 ## Finding things in a game
+
+Use [Open from Home](docs/DESKTOP.md#open-from-home) for a saved project, installed executable or framework checkout. Framework authors can add a [`sledgehammer.toml`](docs/FRAMEWORKS.md) at the root of their own repository. Desktop reads the file to build setup cards, match executables and find optional metadata. Try the [fictional Mini EXT starter](examples/mini-ext/README.md) without installing a game.
+
+Try [Sledgehammer Desktop](docs/DESKTOP.md) with a generated investigation. The examples work offline without a game or an AI account. The [Windows workbench guide](docs/WORKBENCH.md) covers packaging, checks and rollback.
+
+```powershell
+cargo run --locked -p sledgehammer-desktop -- --demo ledger
+cargo run --locked -p sledgehammer-desktop -- --demo library --maintainer
+cargo run --locked -p sledgehammer-desktop -- --smoke --inspect examples/mini-ext
+```
+
+Each framework supplies its own anchors. A Fable-EXT table with 80 IDs contributes 80 entries even if another framework has thousands. A [reviewed address package](docs/ADDRESS-PACKAGES.md) assigns stable names and numbers inside a single library. The framework checks its target build and required features before use. The desktop view, [optional Codex and Claude Code assistants](docs/AI-ASSISTANTS.md) and [development roadmap](docs/ROADMAP.md) cover investigation and handoff.
 
 `sledgehammer-scan` finds functions, globals, vtables and struct fields on any build of a game from signatures (unique byte patterns, the code that references a unique string, RTTI vtable slots, `field_disp` and `field_insn` — pure-Rust x64 instruction-decoded field locators that survive `disp8 <-> disp32` shifts), caches results per build, supports stripped O(1) per-build runtime lookup tables (`sledgehammer.runtime-table/1`) with bounded prologue checks and zero `.text` sweeps, and supports atomic capability-domain quarantine (`DomainQuarantine` / `ShStatus::DomainQuarantined`) so a failed anchor isolates its entire domain. `sledgehammer-discover` is the developer side: it proposes signatures, regenerates a table for a new build, repairs what a patch broke, and compiles stripped runtime tables. Try it on any game you own:
 
