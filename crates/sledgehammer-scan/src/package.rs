@@ -104,6 +104,10 @@ pub struct Dependency {
     /// Exact reviewed revision.
     pub contract_revision: u32,
     #[serde(default)]
+    /// Exact reviewed contract commitment, copied from the manifest the client was
+    /// built against. Absent accepts any commitment at `contract_revision`.
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
     /// Whether failure leaves the feature enabled.
     pub optional: bool,
 }
@@ -330,7 +334,11 @@ impl Package {
         if d.domain != symbol.domain {
             return Err("wrong_domain");
         }
-        if d.contract_revision != symbol.contract_revision {
+        if d.contract_revision != symbol.contract_revision
+            || d.contract_sha256
+                .as_ref()
+                .is_some_and(|c| symbol.contract_sha256.as_ref() != Some(c))
+        {
             return Err("wrong_contract");
         }
         match symbol.status {
@@ -357,6 +365,9 @@ impl Package {
                     || d.id == Some(0)
                     || d.contract_revision == 0
                     || !identifier(&d.domain)
+                    || d.contract_sha256
+                        .as_ref()
+                        .is_some_and(|c| !is_valid_sha256(c))
                 {
                     return Err("invalid dependency".into());
                 }

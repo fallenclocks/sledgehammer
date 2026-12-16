@@ -274,7 +274,8 @@
     const text = s => typeof s === "string" && s.trim() && s.length <= 256;
     const kinds = ["function", "vtable", "data", "field_offset"];
     const typed = s => s && kinds.includes(s.kind) && text(s.domain)
-      && Number.isSafeInteger(s.contract_revision) && s.contract_revision > 0;
+      && Number.isSafeInteger(s.contract_revision) && s.contract_revision > 0
+      && (s.contract_sha256 == null || digest(s.contract_sha256));
     const state = s => s === null || (typed(s) && ["available", "held", "retired"].includes(s.status));
     const changes = ["added", "moved", "unchanged", "restored", "contract_changed", "held", "retired", "missing"];
     if (data.schema !== "sledgehammer.package-impact/1" || data.build !== build || trust.build !== build
@@ -292,7 +293,9 @@
           || (!r.id && !r.key) || (r.current && (!r.id || !r.key))) throw Error();
       const s = r.current, want = r.expected;
       const reason = !s ? "missing" : s.kind !== want.kind ? "wrong_kind" : s.domain !== want.domain ? "wrong_domain"
-        : s.contract_revision !== want.contract_revision ? "wrong_contract" : s.status !== "available" ? s.status : null;
+        : s.contract_revision !== want.contract_revision
+          || (want.contract_sha256 != null && want.contract_sha256 !== s.contract_sha256) ? "wrong_contract"
+        : s.status !== "available" ? s.status : null;
       if (r.reason !== reason || (s?.status !== "available" && r.change !== (s?.status || "missing"))
           || (s?.status === "available" && ["held", "retired", "missing"].includes(r.change))) throw Error();
       counts[r.optional ? "optional" : "required"]++;

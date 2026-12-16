@@ -40,6 +40,7 @@ fn value(pkg: &Package, s: &Symbol) -> String {
         kind: s.kind,
         domain: s.domain.clone(),
         contract_revision: s.contract_revision,
+        contract_sha256: None,
         optional: false,
     };
     match pkg.lookup(&pkg.manifest().library, &d) {

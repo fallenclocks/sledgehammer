@@ -8,7 +8,7 @@ use sledgehammer_scan::{
 use std::{collections::BTreeMap, path::Path};
 
 fn metadata(symbol: Option<&Symbol>) -> Value {
-    symbol.map_or(Value::Null,|s|json!({"kind":s.kind,"domain":s.domain,"contract_revision":s.contract_revision,"status":s.status}))
+    symbol.map_or(Value::Null,|s|json!({"kind":s.kind,"domain":s.domain,"contract_revision":s.contract_revision,"contract_sha256":s.contract_sha256,"status":s.status}))
 }
 
 fn location(package: &Package, s: &Symbol) -> Option<u32> {
@@ -21,6 +21,7 @@ fn location(package: &Package, s: &Symbol) -> Option<u32> {
                 kind: s.kind,
                 domain: s.domain.clone(),
                 contract_revision: s.contract_revision,
+                contract_sha256: None,
                 optional: false,
             },
         )
@@ -87,7 +88,7 @@ pub(super) fn compare(
             missing += usize::from(change == "missing");
             rows.push(json!({"feature":feature.name,"enabled":decision.enabled,"optional":d.optional,
                 "key":now.map(|s|s.key.as_str()).or(d.key.as_deref()),"id":now.map(|s|s.id).or(d.id).map(|n|n.to_string()),
-                "expected":{"kind":d.kind,"domain":d.domain,"contract_revision":d.contract_revision},
+                "expected":{"kind":d.kind,"domain":d.domain,"contract_revision":d.contract_revision,"contract_sha256":d.contract_sha256},
                 "prior":metadata(before),"current":metadata(now),"reason":outcome.reason,"change":change,"address_reused":reused}));
         }
     }

@@ -84,7 +84,7 @@ Example client.json
 ]}
 ```
 
-Specify exactly one key or id. The JSON report lists each feature and dependency in request order. Exit 0 means all required dependencies match, 2 means a required input failed, and 1 means invalid input or package. A missing optional dependency is reported and leaves its feature enabled.
+Specify exactly one key or id. A dependency may also carry `contract_sha256`, a lowercase SHA-256 that pins the exact reviewed contract. A framework copies it from the symbol in the manifest of the release it was built against. A symbol whose contract_sha256 differs or is null then fails with wrong_contract, even at the same contract_revision. Omit it to match on contract_revision alone. The JSON report lists each feature and dependency in request order. Exit 0 means all required dependencies match, 2 means a required input failed, and 1 means invalid input or package. A missing optional dependency is reported and leaves its feature enabled.
 
 ## Validate an immediate parent
 
@@ -137,7 +137,7 @@ sledgehammer-discover check-package --package package --exe sample.exe --require
 
 Use a UTF-8 output file. Exit 2 still produces the comparison when required dependencies fail. The current package must match the measured executable. Its parent digest must match the previous manifest bytes exactly. The compiler's library, consecutive release and identity constraints apply. The parent payload is checked against the previous manifest and its declared build. Only the current executable is measured. In signed mode the authenticated current manifest pins the parent. An invalid parent aborts the comparison.
 
-The impact object uses schema sledgehammer.package-impact/1. Each requested dependency gets a row, including optional and missing requests. Repeated requests count separately. IDs are decimal strings to preserve all 64 bits. Rows include feature state, expected and actual contracts, availability, reason, and change. Address reuse means a different public identity occupied the current RVA in the prior release. Field offsets never trigger address reuse. No locations, private evidence or reviewer notes are exported in the comparison.
+The impact object uses schema sledgehammer.package-impact/1. Each requested dependency gets a row, including optional and missing requests. Repeated requests count separately. IDs are decimal strings to preserve all 64 bits. Rows include feature state, expected and actual contracts with their contract_sha256 (null when absent), availability, reason, and change. Address reuse means a different public identity occupied the current RVA in the prior release. Field offsets never trigger address reuse. No locations, private evidence or reviewer notes are exported in the comparison.
 
 Totals count required requests and the compatible subset (available), optional requests and their compatible subset (optional_available), plus held and missing requests across both groups. Unscored counts all requests because comparing packages does not independently establish correctness. Keep feature names public if sharing summaries. Compatibility and correctness are separate measures.
 
