@@ -281,6 +281,7 @@ fn anchor_outward_walks_callers_records_paths_and_suppresses_hubs() {
         &AnchorOptions {
             max_hops: 4,
             max_api_callers: 2,
+            max_hop_fanin: 32,
             max_nodes: 256,
             include_other: false,
         },
@@ -290,6 +291,7 @@ fn anchor_outward_walks_callers_records_paths_and_suppresses_hubs() {
     assert_eq!(report.counts.referenced_imports, 5);
     assert_eq!(report.counts.boundary_imports, 4);
     assert_eq!(report.counts.suppressed_hubs, 1); // QueryPerformanceCounter (3 callers > 2)
+    assert_eq!(report.counts.suppressed_hop_hubs, 0);
     assert_eq!(report.counts.direct_callers, 4); // render_leaf, file_loader, input_poll, input_load
     assert_eq!(report.counts.anchored_functions, 7);
 
@@ -341,6 +343,7 @@ fn anchor_outward_walks_callers_records_paths_and_suppresses_hubs() {
         &AnchorOptions {
             max_hops: 1,
             max_api_callers: 2,
+            max_hop_fanin: 32,
             max_nodes: 256,
             include_other: true,
         },
@@ -432,6 +435,7 @@ fn module_index_offline_run_and_cli_surface_imports_and_api_anchors() {
     let stdout_counts: serde_json::Value = serde_json::from_slice(&exe_out.stdout).unwrap();
     assert_eq!(stdout_counts["referenced_imports"], 5);
     assert_eq!(stdout_counts["suppressed_hubs"], 1);
+    assert_eq!(stdout_counts["suppressed_hop_hubs"], 0);
     assert_eq!(stdout_counts["anchored_functions"], 7);
     assert!(stdout_counts.get("anchors").is_none()); // stdout is counts-only
 
@@ -467,4 +471,233 @@ fn module_index_offline_run_and_cli_surface_imports_and_api_anchors() {
     );
     let harv_counts: serde_json::Value = serde_json::from_slice(&harv_out.stdout).unwrap();
     assert_eq!(harv_counts, stdout_counts);
+}
+
+#[test]
+fn delay_load_render_imports_and_hop_hub_fanin_cap() {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let pdata_rva = section_rva(2);
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    // Static import: kernel32.dll!WriteFile at DataDirectory[1] (offset 0, 2 descriptors = 40 bytes).
+    let mut cursor = 2 * 20;
+    cursor = (cursor + 7) & !7;
+    let ilt_k32 = cursor;
+    cursor += 16;
+    let iat_k32 = cursor;
+    cursor += 16;
+    let hint_write = cursor;
+    rdata.put(cursor, &[0, 0]);
+    cursor += 2;
+    rdata.put(cursor, b"WriteFile\0");
+    cursor += 10;
+    let dll_k32 = cursor;
+    rdata.put(cursor, b"KERNEL32.dll\0");
+    cursor += 13;
+
+    rdata.put_u64(ilt_k32, u64::from(rdata_rva + hint_write as u32));
+    rdata.put_u64(iat_k32, u64::from(rdata_rva + hint_write as u32));
+    rdata.put_u32(0, rdata_rva + ilt_k32 as u32);
+    rdata.put_u32(12, rdata_rva + dll_k32 as u32);
+    rdata.put_u32(16, rdata_rva + iat_k32 as u32);
+    let iat_write_file = rdata_rva + iat_k32 as u32;
+
+    // Delay-load imports (`DataDirectory[13]`): dxgi.dll!CreateDXGIFactory2 and sl.interposer.dll!slInit.
+    cursor = (cursor + 7) & !7;
+    let delay_dir_off = cursor;
+    let delay_specs: &[(&str, &str)] = &[
+        ("dxgi.dll", "CreateDXGIFactory2"),
+        ("sl.interposer.dll", "slInit"),
+    ];
+    let delay_dir_size = ((delay_specs.len() + 1) * 32) as u32;
+    cursor += delay_dir_size as usize;
+
+    let mut delay_iats = Vec::new();
+    for (idx, &(dll, sym)) in delay_specs.iter().enumerate() {
+        cursor = (cursor + 7) & !7;
+        let int_off = cursor;
+        cursor += 16;
+        let iat_off = cursor;
+        cursor += 16;
+
+        cursor = (cursor + 1) & !1;
+        let hint_off = cursor;
+        rdata.put(cursor, &[0, 0]);
+        cursor += 2;
+        rdata.put(cursor, sym.as_bytes());
+        cursor += sym.len() + 1;
+
+        let dll_off = cursor;
+        rdata.put(cursor, dll.as_bytes());
+        cursor += dll.len() + 1;
+
+        rdata.put_u64(int_off, u64::from(rdata_rva + hint_off as u32));
+        // Delay IAT starts pointing at a linker `__imp_load_*` stub, never a Hint/Name RVA.
+        rdata.put_u64(iat_off, 0x1_4000_9000 + (idx as u64) * 0x20);
+
+        let base = delay_dir_off + idx * 32;
+        rdata.put_u32(base, 1); // dlattrRva
+        rdata.put_u32(base + 4, rdata_rva + dll_off as u32);
+        rdata.put_u32(base + 12, rdata_rva + iat_off as u32);
+        rdata.put_u32(base + 16, rdata_rva + int_off as u32);
+        delay_iats.push(rdata_rva + iat_off as u32);
+    }
+    let iat_dxgi = delay_iats[0];
+    let iat_sl = delay_iats[1];
+
+    let mut code = Blob::code(text_rva, 0x1000);
+    let mut pdata = Blob::data(pdata_rva, 0x400);
+    let unwind_rva = pdata.put(0x300, &[1, 0, 0, 0]);
+    let mut pdata_entries: Vec<(u32, u32)> = Vec::new();
+    let mut add_fn = |start_off: usize, end_off: usize| -> u32 {
+        let begin = text_rva + start_off as u32;
+        let end = text_rva + end_off as u32;
+        pdata_entries.push((begin, end));
+        begin
+    };
+
+    // Un-unwound delay-load thunk for sl.interposer!slInit.
+    let sl_thunk_rva = text_rva + 0x40;
+    put_rel32_insn(&mut code, 0x40, &[0xFF, 0x25], iat_sl);
+
+    // 1. dxgi_init -> delay-load call [rip + iat_dxgi]
+    let mut p = put_rel32_insn(&mut code, 0x100, &[0xFF, 0x15], iat_dxgi);
+    code.put(p, &[0xC3]);
+    let dxgi_init = add_fn(0x100, p + 1);
+
+    // 2. render_loop (hop 1) -> call dxgi_init
+    p = put_rel32_insn(&mut code, 0x140, &[0xE8], dxgi_init);
+    code.put(p, &[0xC3]);
+    let render_loop = add_fn(0x140, p + 1);
+
+    // 3. sl_boot (hop 0 via delay-load thunk) -> call sl_thunk_rva
+    p = put_rel32_insn(&mut code, 0x180, &[0xE8], sl_thunk_rva);
+    code.put(p, &[0xC3]);
+    let sl_boot = add_fn(0x180, p + 1);
+
+    // 4. log_wrapper (hop 0) -> calls WriteFile directly; will have 4 callers (> max_hop_fanin=2).
+    p = put_rel32_insn(&mut code, 0x200, &[0xFF, 0x15], iat_write_file);
+    code.put(p, &[0xC3]);
+    let log_wrapper = add_fn(0x200, p + 1);
+
+    let mut log_callers = [0u32; 4];
+    for (idx, slot) in log_callers.iter_mut().enumerate() {
+        let off = 0x300 + idx * 0x40;
+        p = put_rel32_insn(&mut code, off, &[0xE8], log_wrapper);
+        code.put(p, &[0xC3]);
+        *slot = add_fn(off, p + 1);
+    }
+
+    // Grandparent calling log_callers[0] (hop 2 if uncapped, excluded when log_wrapper is capped).
+    p = put_rel32_insn(&mut code, 0x500, &[0xE8], log_callers[0]);
+    code.put(p, &[0xC3]);
+    let log_grandparent = add_fn(0x500, p + 1);
+
+    pdata_entries.sort_by_key(|&(begin, _)| begin);
+    for (idx, &(begin, end)) in pdata_entries.iter().enumerate() {
+        pdata.put_u32(idx * 12, begin);
+        pdata.put_u32(idx * 12 + 4, end);
+        pdata.put_u32(idx * 12 + 8, unwind_rva);
+    }
+
+    let builder = PeBuilder::new()
+        .section(".text", SCN_CODE, code.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(1, rdata_rva, 40)
+        .data_directory(3, pdata_rva, (pdata_entries.len() * 12) as u32)
+        .data_directory(13, rdata_rva + delay_dir_off as u32, delay_dir_size);
+
+    let file = builder.build_file();
+    let mapped = builder.build_mapped();
+
+    for img in [
+        PeImage::from_file_bytes(&file).unwrap(),
+        PeImage::from_mapped(&mapped, 0x1_4000_0000).unwrap(),
+    ] {
+        let cat = harvest(&img);
+        let graph = CallGraph::build(&img);
+        assert_eq!(cat.imports.len(), 3);
+
+        // With max_hop_fanin = 2, log_wrapper (4 callers) is kept as a hub_capped anchor
+        // without expanding into log_callers/log_grandparent, while render_loop still expands.
+        let capped = build_api_anchors(
+            &cat,
+            &graph,
+            &AnchorOptions {
+                max_hops: 4,
+                max_api_callers: 64,
+                max_hop_fanin: 2,
+                max_nodes: 256,
+                include_other: false,
+            },
+        );
+        assert_eq!(capped.counts.referenced_imports, 3);
+        assert_eq!(capped.counts.boundary_imports, 3);
+        assert_eq!(capped.counts.suppressed_hubs, 0);
+        assert_eq!(capped.counts.suppressed_hop_hubs, 1);
+        assert_eq!(capped.counts.anchored_functions, 4); // dxgi_init, sl_boot, log_wrapper, render_loop
+        assert_eq!(
+            capped.counts.by_category.get(&ApiCategory::Render),
+            Some(&3)
+        );
+        assert_eq!(
+            capped.counts.by_category.get(&ApiCategory::FileIo),
+            Some(&1)
+        );
+
+        let by_rva: BTreeMap<u32, _> = capped.anchors.iter().map(|h| (h.rva.0, h)).collect();
+        assert!(by_rva[&log_wrapper].hub_capped);
+        assert!(!by_rva[&dxgi_init].hub_capped);
+        assert_eq!(by_rva[&render_loop].category, ApiCategory::Render);
+        assert_eq!(by_rva[&sl_boot].category, ApiCategory::Render);
+        for lc in log_callers {
+            assert!(!by_rva.contains_key(&lc));
+        }
+        assert!(!by_rva.contains_key(&log_grandparent));
+
+        // Disabling max_hop_fanin (0) lets log_wrapper expand into all 5 callers/grandparent.
+        let uncapped = build_api_anchors(
+            &cat,
+            &graph,
+            &AnchorOptions {
+                max_hops: 4,
+                max_api_callers: 64,
+                max_hop_fanin: 0,
+                max_nodes: 256,
+                include_other: false,
+            },
+        );
+        assert_eq!(uncapped.counts.suppressed_hop_hubs, 0);
+        assert_eq!(uncapped.counts.anchored_functions, 9);
+    }
+
+    // Exercise `--max-hop-fanin` via the CLI.
+    let temp = tempfile::tempdir().unwrap();
+    let exe_path = temp.path().join("DelayGame.exe");
+    std::fs::write(&exe_path, &file).unwrap();
+    let cli = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let out = Command::new(cli)
+        .args([
+            "api-anchors",
+            "--exe",
+            exe_path.to_str().unwrap(),
+            "--hops",
+            "4",
+            "--max-hop-fanin",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "api-anchors --max-hop-fanin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let counts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(counts["suppressed_hop_hubs"], 1);
+    assert_eq!(counts["anchored_functions"], 4);
+    assert_eq!(counts["by_category"]["render"], 3);
 }

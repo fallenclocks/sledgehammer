@@ -22,6 +22,7 @@ const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010B;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_ORDINAL_FLAG32: u32 = 0x8000_0000;
 const IMAGE_ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
+const DELAY_IMPORT_RVA_ATTR: u32 = 1;
 
 const MAX_PE_HEADER_OFFSET: usize = 0x0100_0000;
 const MAX_SECTIONS: usize = 1024;
@@ -29,7 +30,8 @@ const MAX_IMPORT_DESCRIPTORS: usize = 2048;
 const MAX_THUNKS_PER_DLL: usize = 16_384;
 const MAX_SYMBOL_NAME_LEN: usize = 1024;
 
-/// Single imported DLL entry extracted from a PE/PE32+ Import Directory (`DataDirectory[1]`).
+/// Single imported DLL entry extracted from a PE/PE32+ Import Directory (`DataDirectory[1]`)
+/// or Delay-Load Import Directory (`DataDirectory[13]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeImportEntry {
     /// Imported module filename (e.g., `"dstorage.dll"`, `"version.dll"`).
@@ -38,7 +40,8 @@ pub struct PeImportEntry {
     pub functions: Vec<String>,
 }
 
-/// One resolved Import Address Table (IAT) pointer slot (`FirstThunk + index * slot_size`).
+/// One resolved Import Address Table (IAT) or Delay-Load IAT pointer slot
+/// (`FirstThunk + index * slot_size`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PeImportSlot {
     /// RVA of the IAT slot referenced by `call [rip+disp]` / `jmp [rip+disp]`.
@@ -49,16 +52,16 @@ pub struct PeImportSlot {
     pub symbol: String,
 }
 
-/// Parsed PE/PE32+ import table metadata.
+/// Parsed PE/PE32+ import table metadata (static imports plus delay-load imports).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeImportTable {
     /// `true` when Optional Header magic is PE32+ (`0x20B`); `false` for PE32 (`0x10B`).
     pub is_pe64: bool,
     /// COFF `Machine` identifier (e.g., `0x8664` for AMD64 / x86-64).
     pub machine: u16,
-    /// Imported DLL entries in descriptor order.
+    /// Imported DLL entries in descriptor order (static followed by delay-load).
     pub imports: Vec<PeImportEntry>,
-    /// Resolved IAT pointer slots, sorted by [`PeImportSlot::iat_rva`].
+    /// Resolved static and delay-load IAT pointer slots, sorted by [`PeImportSlot::iat_rva`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<PeImportSlot>,
 }
@@ -182,8 +185,8 @@ impl<'a> PeView<'a> {
     }
 }
 
-/// Parses PE/PE32+ static imports from raw on-disk executable/DLL bytes by mapping RVAs
-/// through PE section headers (`[VirtualAddress, PointerToRawData, SizeOfRawData]`).
+/// Parses PE/PE32+ static and delay-load imports from raw on-disk executable/DLL bytes by
+/// mapping RVAs through PE section headers (`[VirtualAddress, PointerToRawData, SizeOfRawData]`).
 ///
 /// Returns `None` on truncated, malformed, or non-PE inputs without panicking.
 #[must_use]
@@ -191,8 +194,8 @@ pub fn parse_pe64_imports_from_file_bytes(bytes: &[u8]) -> Option<PeImportTable>
     parse_pe_imports_inner(bytes, false)
 }
 
-/// Parses PE/PE32+ static imports from an in-memory mapped PE image slice where RVAs map
-/// directly as offsets from the image base.
+/// Parses PE/PE32+ static and delay-load imports from an in-memory mapped PE image slice
+/// where RVAs map directly as offsets from the image base.
 ///
 /// Returns `None` on truncated, malformed, or non-PE inputs without panicking.
 #[must_use]
@@ -203,8 +206,11 @@ pub fn parse_pe64_imports_from_mapped_image(image: &[u8]) -> Option<PeImportTabl
 struct ParsedHeaders {
     is_pe64: bool,
     machine: u16,
+    image_base: u64,
     num_sections: usize,
     import_rva: u32,
+    delay_import_rva: u32,
+    delay_import_size: u32,
     sec_table_off: usize,
 }
 
@@ -247,35 +253,70 @@ fn parse_headers(data: &[u8], mapped: bool) -> Option<ParsedHeaders> {
     }
 
     let magic = read_u16(data, opt_off)?;
-    let (is_pe64, import_rva, size_of_image) = match magic {
-        IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
-            if opt_size < 112 {
-                return None;
+    let (is_pe64, image_base, import_rva, delay_import_rva, delay_import_size, size_of_image) =
+        match magic {
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
+                if opt_size < 112 {
+                    return None;
+                }
+                let image_base = read_u64(data, opt_off + 24)?;
+                let size_of_image = read_u32(data, opt_off + 56)? as usize;
+                let num_dirs = read_u32(data, opt_off + 108)? as usize;
+                let import_rva = if opt_size >= 128 && (num_dirs == 0 || num_dirs >= 2) {
+                    read_u32(data, opt_off + 120)?
+                } else {
+                    0
+                };
+                let (delay_rva, delay_size) =
+                    if opt_size >= 224 && (num_dirs == 0 || num_dirs >= 14) {
+                        (
+                            read_u32(data, opt_off + 216)?,
+                            read_u32(data, opt_off + 220)?,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                (
+                    true,
+                    image_base,
+                    import_rva,
+                    delay_rva,
+                    delay_size,
+                    size_of_image,
+                )
             }
-            let size_of_image = read_u32(data, opt_off + 56)? as usize;
-            let num_dirs = read_u32(data, opt_off + 108)? as usize;
-            let import_rva = if opt_size >= 128 && (num_dirs == 0 || num_dirs >= 2) {
-                read_u32(data, opt_off + 120)?
-            } else {
-                0
-            };
-            (true, import_rva, size_of_image)
-        }
-        IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
-            if opt_size < 96 {
-                return None;
+            IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
+                if opt_size < 96 {
+                    return None;
+                }
+                let image_base = u64::from(read_u32(data, opt_off + 28)?);
+                let size_of_image = read_u32(data, opt_off + 56)? as usize;
+                let num_dirs = read_u32(data, opt_off + 92)? as usize;
+                let import_rva = if opt_size >= 112 && (num_dirs == 0 || num_dirs >= 2) {
+                    read_u32(data, opt_off + 104)?
+                } else {
+                    0
+                };
+                let (delay_rva, delay_size) =
+                    if opt_size >= 208 && (num_dirs == 0 || num_dirs >= 14) {
+                        (
+                            read_u32(data, opt_off + 200)?,
+                            read_u32(data, opt_off + 204)?,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                (
+                    false,
+                    image_base,
+                    import_rva,
+                    delay_rva,
+                    delay_size,
+                    size_of_image,
+                )
             }
-            let size_of_image = read_u32(data, opt_off + 56)? as usize;
-            let num_dirs = read_u32(data, opt_off + 92)? as usize;
-            let import_rva = if opt_size >= 112 && (num_dirs == 0 || num_dirs >= 2) {
-                read_u32(data, opt_off + 104)?
-            } else {
-                0
-            };
-            (false, import_rva, size_of_image)
-        }
-        _ => return None,
-    };
+            _ => return None,
+        };
 
     if mapped && size_of_image != 0 && size_of_image < sec_table_off {
         return None;
@@ -284,16 +325,189 @@ fn parse_headers(data: &[u8], mapped: bool) -> Option<ParsedHeaders> {
     Some(ParsedHeaders {
         is_pe64,
         machine,
+        image_base,
         num_sections,
         import_rva,
+        delay_import_rva,
+        delay_import_size,
         sec_table_off,
     })
+}
+
+fn delay_field_to_rva(raw: u32, is_rva: bool, image_base: u64) -> Option<u32> {
+    if raw == 0 {
+        return Some(0);
+    }
+    if is_rva {
+        Some(raw)
+    } else {
+        u32::try_from(u64::from(raw).checked_sub(image_base)?).ok()
+    }
+}
+
+fn push_import_entry(imports: &mut Vec<PeImportEntry>, dll: String, functions: Vec<String>) {
+    if let Some(existing) = imports
+        .iter_mut()
+        .find(|entry| entry.dll.eq_ignore_ascii_case(&dll))
+    {
+        for func in functions {
+            if !existing.functions.iter().any(|f| f == &func) {
+                existing.functions.push(func);
+            }
+        }
+    } else {
+        imports.push(PeImportEntry { dll, functions });
+    }
+}
+
+fn parse_delay_imports(
+    view: &PeView<'_>,
+    hdr: &ParsedHeaders,
+    imports: &mut Vec<PeImportEntry>,
+    slots: &mut Vec<PeImportSlot>,
+) {
+    if hdr.delay_import_rva == 0 {
+        return;
+    }
+
+    // Best-effort over DataDirectory[13] (`ImgDelayDescr`, 32 bytes each) so quirky delay-load
+    // metadata on real binaries never discards valid static imports.
+    for desc_idx in 0..MAX_IMPORT_DESCRIPTORS {
+        let Some(desc_offset) = desc_idx.checked_mul(32).and_then(|v| u32::try_from(v).ok()) else {
+            break;
+        };
+        if hdr.delay_import_size >= 32
+            && desc_offset
+                .checked_add(32)
+                .is_none_or(|end| end > hdr.delay_import_size)
+        {
+            break;
+        }
+        let Some(desc_rva) = hdr.delay_import_rva.checked_add(desc_offset) else {
+            break;
+        };
+        let Some(desc) = view.rva_to_slice(desc_rva, 32) else {
+            break;
+        };
+
+        let Some(attrs) = read_u32(desc, 0) else {
+            break;
+        };
+        let Some(dll_name_raw) = read_u32(desc, 4) else {
+            break;
+        };
+        let Some(iat_raw) = read_u32(desc, 12) else {
+            break;
+        };
+        let Some(int_raw) = read_u32(desc, 16) else {
+            break;
+        };
+
+        if dll_name_raw == 0 && iat_raw == 0 && int_raw == 0 {
+            break;
+        }
+
+        let is_rva = (attrs & DELAY_IMPORT_RVA_ATTR) != 0;
+        let Some(dll_name_rva) = delay_field_to_rva(dll_name_raw, is_rva, hdr.image_base) else {
+            break;
+        };
+        if dll_name_rva == 0 {
+            break;
+        }
+        let Some(dll) = view.read_cstr_at_rva(dll_name_rva, MAX_SYMBOL_NAME_LEN) else {
+            break;
+        };
+        if dll.is_empty() {
+            break;
+        }
+        let iat_rva = delay_field_to_rva(iat_raw, is_rva, hdr.image_base).unwrap_or(0);
+        let int_rva = delay_field_to_rva(int_raw, is_rva, hdr.image_base).unwrap_or(0);
+
+        let mut functions = Vec::new();
+        // Unlike static imports, a Delay IAT holds pointers to `__imp_load_*` stubs rather
+        // than Hint/Name RVAs, so symbol names must come from the Delay INT (`rvaINT`).
+        if int_rva != 0 {
+            for thunk_idx in 0..MAX_THUNKS_PER_DLL {
+                let Some((entry_off, symbol)) = (if hdr.is_pe64 {
+                    let entry_off = thunk_idx.checked_mul(8).and_then(|v| u32::try_from(v).ok());
+                    let Some(entry_off) = entry_off else {
+                        break;
+                    };
+                    let Some(entry_rva) = int_rva.checked_add(entry_off) else {
+                        break;
+                    };
+                    let Some(thunk) = view.read_u64_at_rva(entry_rva) else {
+                        break;
+                    };
+                    if thunk == 0 {
+                        break;
+                    }
+                    let sym = if (thunk & IMAGE_ORDINAL_FLAG64) != 0 {
+                        Some(format!("#{}", thunk & 0xFFFF))
+                    } else {
+                        let hint_rva = if is_rva {
+                            u32::try_from(thunk).ok().map(|v| v & 0x7FFF_FFFF)
+                        } else {
+                            thunk
+                                .checked_sub(hdr.image_base)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .map(|v| v & 0x7FFF_FFFF)
+                        };
+                        hint_rva
+                            .and_then(|h| h.checked_add(2))
+                            .and_then(|n| view.read_cstr_at_rva(n, MAX_SYMBOL_NAME_LEN))
+                            .filter(|s| !s.is_empty())
+                    };
+                    sym.map(|s| (entry_off, s))
+                } else {
+                    let entry_off = thunk_idx.checked_mul(4).and_then(|v| u32::try_from(v).ok());
+                    let Some(entry_off) = entry_off else {
+                        break;
+                    };
+                    let Some(entry_rva) = int_rva.checked_add(entry_off) else {
+                        break;
+                    };
+                    let Some(thunk) = view.read_u32_at_rva(entry_rva) else {
+                        break;
+                    };
+                    if thunk == 0 {
+                        break;
+                    }
+                    let sym = if (thunk & IMAGE_ORDINAL_FLAG32) != 0 {
+                        Some(format!("#{}", thunk & 0xFFFF))
+                    } else {
+                        delay_field_to_rva(thunk, is_rva, hdr.image_base)
+                            .map(|v| v & 0x7FFF_FFFF)
+                            .and_then(|h| h.checked_add(2))
+                            .and_then(|n| view.read_cstr_at_rva(n, MAX_SYMBOL_NAME_LEN))
+                            .filter(|s| !s.is_empty())
+                    };
+                    sym.map(|s| (entry_off, s))
+                }) else {
+                    break;
+                };
+
+                if iat_rva != 0 {
+                    if let Some(slot_rva) = iat_rva.checked_add(entry_off) {
+                        slots.push(PeImportSlot {
+                            iat_rva: slot_rva,
+                            dll: dll.clone(),
+                            symbol: symbol.clone(),
+                        });
+                    }
+                }
+                functions.push(symbol);
+            }
+        }
+
+        push_import_entry(imports, dll, functions);
+    }
 }
 
 fn parse_pe_imports_inner(data: &[u8], mapped: bool) -> Option<PeImportTable> {
     let hdr = parse_headers(data, mapped)?;
 
-    if hdr.import_rva == 0 {
+    if hdr.import_rva == 0 && hdr.delay_import_rva == 0 {
         return Some(PeImportTable {
             is_pe64: hdr.is_pe64,
             machine: hdr.machine,
@@ -327,98 +541,102 @@ fn parse_pe_imports_inner(data: &[u8], mapped: bool) -> Option<PeImportTable> {
 
     let mut imports = Vec::new();
     let mut slots = Vec::new();
-    for desc_idx in 0..MAX_IMPORT_DESCRIPTORS {
-        let desc_offset = u32::try_from(desc_idx.checked_mul(20)?).ok()?;
-        let desc_rva = hdr.import_rva.checked_add(desc_offset)?;
-        let desc = view.rva_to_slice(desc_rva, 20)?;
+    if hdr.import_rva != 0 {
+        for desc_idx in 0..MAX_IMPORT_DESCRIPTORS {
+            let desc_offset = u32::try_from(desc_idx.checked_mul(20)?).ok()?;
+            let desc_rva = hdr.import_rva.checked_add(desc_offset)?;
+            let desc = view.rva_to_slice(desc_rva, 20)?;
 
-        let orig_first_thunk = read_u32(desc, 0)?;
-        let name_rva = read_u32(desc, 12)?;
-        let first_thunk = read_u32(desc, 16)?;
+            let orig_first_thunk = read_u32(desc, 0)?;
+            let name_rva = read_u32(desc, 12)?;
+            let first_thunk = read_u32(desc, 16)?;
 
-        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
-            break;
-        }
-        if name_rva == 0 {
-            return None;
-        }
-
-        let dll = view.read_cstr_at_rva(name_rva, MAX_SYMBOL_NAME_LEN)?;
-        if dll.is_empty() {
-            return None;
-        }
-
-        let using_ilt = orig_first_thunk != 0;
-        let thunk_base_rva = if using_ilt {
-            orig_first_thunk
-        } else {
-            first_thunk
-        };
-
-        let mut functions = Vec::new();
-        if thunk_base_rva != 0 {
-            for thunk_idx in 0..MAX_THUNKS_PER_DLL {
-                let (entry_off, symbol) = if hdr.is_pe64 {
-                    let entry_off = u32::try_from(thunk_idx.checked_mul(8)?).ok()?;
-                    let entry_rva = thunk_base_rva.checked_add(entry_off)?;
-                    let thunk = view.read_u64_at_rva(entry_rva)?;
-                    if thunk == 0 {
-                        break;
-                    }
-                    let sym = if (thunk & IMAGE_ORDINAL_FLAG64) != 0 {
-                        format!("#{}", thunk & 0xFFFF)
-                    } else {
-                        if thunk > u64::from(u32::MAX) {
-                            if !using_ilt && view.is_mapped() {
-                                break;
-                            }
-                            return None;
-                        }
-                        let hint_name_rva = (thunk as u32) & 0x7FFF_FFFF;
-                        let name_ptr_rva = hint_name_rva.checked_add(2)?;
-                        match view.read_cstr_at_rva(name_ptr_rva, MAX_SYMBOL_NAME_LEN) {
-                            Some(sym) if !sym.is_empty() => sym,
-                            _ if !using_ilt && view.is_mapped() => break,
-                            _ => return None,
-                        }
-                    };
-                    (entry_off, sym)
-                } else {
-                    let entry_off = u32::try_from(thunk_idx.checked_mul(4)?).ok()?;
-                    let entry_rva = thunk_base_rva.checked_add(entry_off)?;
-                    let thunk = view.read_u32_at_rva(entry_rva)?;
-                    if thunk == 0 {
-                        break;
-                    }
-                    let sym = if (thunk & IMAGE_ORDINAL_FLAG32) != 0 {
-                        format!("#{}", thunk & 0xFFFF)
-                    } else {
-                        let hint_name_rva = thunk & 0x7FFF_FFFF;
-                        let name_ptr_rva = hint_name_rva.checked_add(2)?;
-                        match view.read_cstr_at_rva(name_ptr_rva, MAX_SYMBOL_NAME_LEN) {
-                            Some(sym) if !sym.is_empty() => sym,
-                            _ if !using_ilt && view.is_mapped() => break,
-                            _ => return None,
-                        }
-                    };
-                    (entry_off, sym)
-                };
-
-                if first_thunk != 0 {
-                    if let Some(iat_rva) = first_thunk.checked_add(entry_off) {
-                        slots.push(PeImportSlot {
-                            iat_rva,
-                            dll: dll.clone(),
-                            symbol: symbol.clone(),
-                        });
-                    }
-                }
-                functions.push(symbol);
+            if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                break;
             }
-        }
+            if name_rva == 0 {
+                return None;
+            }
 
-        imports.push(PeImportEntry { dll, functions });
+            let dll = view.read_cstr_at_rva(name_rva, MAX_SYMBOL_NAME_LEN)?;
+            if dll.is_empty() {
+                return None;
+            }
+
+            let using_ilt = orig_first_thunk != 0;
+            let thunk_base_rva = if using_ilt {
+                orig_first_thunk
+            } else {
+                first_thunk
+            };
+
+            let mut functions = Vec::new();
+            if thunk_base_rva != 0 {
+                for thunk_idx in 0..MAX_THUNKS_PER_DLL {
+                    let (entry_off, symbol) = if hdr.is_pe64 {
+                        let entry_off = u32::try_from(thunk_idx.checked_mul(8)?).ok()?;
+                        let entry_rva = thunk_base_rva.checked_add(entry_off)?;
+                        let thunk = view.read_u64_at_rva(entry_rva)?;
+                        if thunk == 0 {
+                            break;
+                        }
+                        let sym = if (thunk & IMAGE_ORDINAL_FLAG64) != 0 {
+                            format!("#{}", thunk & 0xFFFF)
+                        } else {
+                            if thunk > u64::from(u32::MAX) {
+                                if !using_ilt && view.is_mapped() {
+                                    break;
+                                }
+                                return None;
+                            }
+                            let hint_name_rva = (thunk as u32) & 0x7FFF_FFFF;
+                            let name_ptr_rva = hint_name_rva.checked_add(2)?;
+                            match view.read_cstr_at_rva(name_ptr_rva, MAX_SYMBOL_NAME_LEN) {
+                                Some(sym) if !sym.is_empty() => sym,
+                                _ if !using_ilt && view.is_mapped() => break,
+                                _ => return None,
+                            }
+                        };
+                        (entry_off, sym)
+                    } else {
+                        let entry_off = u32::try_from(thunk_idx.checked_mul(4)?).ok()?;
+                        let entry_rva = thunk_base_rva.checked_add(entry_off)?;
+                        let thunk = view.read_u32_at_rva(entry_rva)?;
+                        if thunk == 0 {
+                            break;
+                        }
+                        let sym = if (thunk & IMAGE_ORDINAL_FLAG32) != 0 {
+                            format!("#{}", thunk & 0xFFFF)
+                        } else {
+                            let hint_name_rva = thunk & 0x7FFF_FFFF;
+                            let name_ptr_rva = hint_name_rva.checked_add(2)?;
+                            match view.read_cstr_at_rva(name_ptr_rva, MAX_SYMBOL_NAME_LEN) {
+                                Some(sym) if !sym.is_empty() => sym,
+                                _ if !using_ilt && view.is_mapped() => break,
+                                _ => return None,
+                            }
+                        };
+                        (entry_off, sym)
+                    };
+
+                    if first_thunk != 0 {
+                        if let Some(iat_rva) = first_thunk.checked_add(entry_off) {
+                            slots.push(PeImportSlot {
+                                iat_rva,
+                                dll: dll.clone(),
+                                symbol: symbol.clone(),
+                            });
+                        }
+                    }
+                    functions.push(symbol);
+                }
+            }
+
+            push_import_entry(&mut imports, dll, functions);
+        }
     }
+
+    parse_delay_imports(&view, &hdr, &mut imports, &mut slots);
 
     slots.sort_by_key(|slot| slot.iat_rva);
     slots.dedup_by_key(|slot| slot.iat_rva);
@@ -703,5 +921,236 @@ mod tests {
         let mut bad_sections = valid;
         write_u16(&mut bad_sections, 0x80 + 4 + 2, u16::MAX);
         assert!(parse_pe64_imports_from_file_bytes(&bad_sections).is_none());
+    }
+
+    fn build_synthetic_pe64_with_delay_load(
+        static_specs: &[(&str, &[&str])],
+        delay_specs: &[(&str, &[&str])],
+        layout: SynthLayout,
+    ) -> (Vec<u8>, Vec<(u32, String, String)>) {
+        const RDATA_RVA: u32 = 0x2000;
+        let rdata_file_off: usize = match layout {
+            SynthLayout::FileWithRdata => 0x200,
+            SynthLayout::MappedImage => RDATA_RVA as usize,
+        };
+
+        let mut rdata = Vec::<u8>::new();
+        let mut expected_slots = Vec::new();
+
+        let import_dir_rva = if static_specs.is_empty() {
+            0
+        } else {
+            RDATA_RVA
+        };
+        let import_dir_size = if static_specs.is_empty() {
+            0
+        } else {
+            (static_specs.len() + 1) * 20
+        };
+        rdata.resize(import_dir_size, 0);
+
+        for (desc_i, (dll, funcs)) in static_specs.iter().enumerate() {
+            while !rdata.len().is_multiple_of(8) {
+                rdata.push(0);
+            }
+            let ilt_rel = u32::try_from(rdata.len()).unwrap();
+            let table_bytes = (funcs.len() + 1) * 8;
+            rdata.resize(rdata.len() + table_bytes, 0);
+
+            let iat_rel = u32::try_from(rdata.len()).unwrap();
+            rdata.resize(rdata.len() + table_bytes, 0);
+
+            for (j, func) in funcs.iter().enumerate() {
+                let thunk_val = if let Some(ord_str) = func.strip_prefix('#') {
+                    let ord: u64 = ord_str.parse().unwrap();
+                    IMAGE_ORDINAL_FLAG64 | ord
+                } else {
+                    while !rdata.len().is_multiple_of(2) {
+                        rdata.push(0);
+                    }
+                    let hint_rel = u32::try_from(rdata.len()).unwrap();
+                    rdata.extend_from_slice(&0u16.to_le_bytes());
+                    rdata.extend_from_slice(func.as_bytes());
+                    rdata.push(0);
+                    u64::from(RDATA_RVA + hint_rel)
+                };
+                write_u64(&mut rdata, ilt_rel as usize + j * 8, thunk_val);
+                write_u64(&mut rdata, iat_rel as usize + j * 8, thunk_val);
+                expected_slots.push((
+                    RDATA_RVA + iat_rel + (j * 8) as u32,
+                    (*dll).to_owned(),
+                    (*func).to_owned(),
+                ));
+            }
+
+            let dll_rel = u32::try_from(rdata.len()).unwrap();
+            rdata.extend_from_slice(dll.as_bytes());
+            rdata.push(0);
+
+            let base = desc_i * 20;
+            write_u32(&mut rdata, base, RDATA_RVA + ilt_rel);
+            write_u32(&mut rdata, base + 12, RDATA_RVA + dll_rel);
+            write_u32(&mut rdata, base + 16, RDATA_RVA + iat_rel);
+        }
+
+        // Delay-Load Import Directory (`DataDirectory[13]`, 32 bytes per `ImgDelayDescr`).
+        while !rdata.len().is_multiple_of(8) {
+            rdata.push(0);
+        }
+        let delay_dir_rel = u32::try_from(rdata.len()).unwrap();
+        let delay_dir_size = if delay_specs.is_empty() {
+            0
+        } else {
+            (delay_specs.len() + 1) * 32
+        };
+        rdata.resize(rdata.len() + delay_dir_size, 0);
+
+        for (desc_i, (dll, funcs)) in delay_specs.iter().enumerate() {
+            while !rdata.len().is_multiple_of(8) {
+                rdata.push(0);
+            }
+            let int_rel = u32::try_from(rdata.len()).unwrap();
+            let table_bytes = (funcs.len() + 1) * 8;
+            rdata.resize(rdata.len() + table_bytes, 0);
+
+            let iat_rel = u32::try_from(rdata.len()).unwrap();
+            rdata.resize(rdata.len() + table_bytes, 0);
+
+            for (j, func) in funcs.iter().enumerate() {
+                let thunk_val = if let Some(ord_str) = func.strip_prefix('#') {
+                    let ord: u64 = ord_str.parse().unwrap();
+                    IMAGE_ORDINAL_FLAG64 | ord
+                } else {
+                    while !rdata.len().is_multiple_of(2) {
+                        rdata.push(0);
+                    }
+                    let hint_rel = u32::try_from(rdata.len()).unwrap();
+                    rdata.extend_from_slice(&0u16.to_le_bytes());
+                    rdata.extend_from_slice(func.as_bytes());
+                    rdata.push(0);
+                    u64::from(RDATA_RVA + hint_rel)
+                };
+                write_u64(&mut rdata, int_rel as usize + j * 8, thunk_val);
+                // Delay IAT slots initially point to `__imp_load_*` stubs, not Hint/Name RVAs.
+                let stub_va = 0x1_4000_9000u64 + (j as u64) * 0x10;
+                write_u64(&mut rdata, iat_rel as usize + j * 8, stub_va);
+                expected_slots.push((
+                    RDATA_RVA + iat_rel + (j * 8) as u32,
+                    (*dll).to_owned(),
+                    (*func).to_owned(),
+                ));
+            }
+
+            let dll_rel = u32::try_from(rdata.len()).unwrap();
+            rdata.extend_from_slice(dll.as_bytes());
+            rdata.push(0);
+
+            let base = delay_dir_rel as usize + desc_i * 32;
+            write_u32(&mut rdata, base, DELAY_IMPORT_RVA_ATTR); // grAttrs = RVA-based
+            write_u32(&mut rdata, base + 4, RDATA_RVA + dll_rel); // rvaDLLName
+            write_u32(&mut rdata, base + 12, RDATA_RVA + iat_rel); // rvaIAT
+            write_u32(&mut rdata, base + 16, RDATA_RVA + int_rel); // rvaINT
+        }
+
+        let rdata_size = u32::try_from(rdata.len()).unwrap();
+        let total_len = rdata_file_off + rdata.len();
+        let mut buf = vec![0u8; total_len];
+
+        write_u16(&mut buf, 0, IMAGE_DOS_SIGNATURE);
+        let lfanew: usize = 0x80;
+        write_u32(&mut buf, 0x3C, u32::try_from(lfanew).unwrap());
+
+        write_u32(&mut buf, lfanew, IMAGE_NT_SIGNATURE);
+        let coff = lfanew + 4;
+        write_u16(&mut buf, coff, 0x8664);
+        write_u16(&mut buf, coff + 2, 1);
+        write_u16(&mut buf, coff + 16, 240);
+
+        let opt = coff + 20;
+        write_u16(&mut buf, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u64(&mut buf, opt + 24, 0x1_4000_0000);
+        write_u32(&mut buf, opt + 56, RDATA_RVA + rdata_size);
+        write_u32(&mut buf, opt + 60, 0x200);
+        write_u32(&mut buf, opt + 108, 16);
+        write_u32(&mut buf, opt + 120, import_dir_rva);
+        write_u32(&mut buf, opt + 124, u32::try_from(import_dir_size).unwrap());
+        if !delay_specs.is_empty() {
+            write_u32(&mut buf, opt + 216, RDATA_RVA + delay_dir_rel);
+            write_u32(&mut buf, opt + 220, u32::try_from(delay_dir_size).unwrap());
+        }
+
+        let sec = opt + 240;
+        buf[sec..sec + 6].copy_from_slice(b".rdata");
+        write_u32(&mut buf, sec + 8, rdata_size);
+        write_u32(&mut buf, sec + 12, RDATA_RVA);
+        write_u32(&mut buf, sec + 16, rdata_size);
+        write_u32(&mut buf, sec + 20, u32::try_from(rdata_file_off).unwrap());
+
+        buf[rdata_file_off..rdata_file_off + rdata.len()].copy_from_slice(&rdata);
+        (buf, expected_slots)
+    }
+
+    #[test]
+    fn parses_pe64_delay_load_imports_with_and_without_static_imports() {
+        let static_specs: &[(&str, &[&str])] = &[("kernel32.dll", &["CreateFileW"])];
+        let delay_specs: &[(&str, &[&str])] = &[
+            ("dxgi.dll", &["CreateDXGIFactory2"]),
+            ("d3d12.dll", &["D3D12CreateDevice", "#101"]),
+            ("KERNEL32.dll", &["ReadFile"]),
+        ];
+
+        for layout in [SynthLayout::FileWithRdata, SynthLayout::MappedImage] {
+            let is_mapped = matches!(layout, SynthLayout::MappedImage);
+            let (bytes, expected_slots) =
+                build_synthetic_pe64_with_delay_load(static_specs, delay_specs, layout);
+            let table = if is_mapped {
+                parse_pe64_imports_from_mapped_image(&bytes).expect("valid mapped PE64")
+            } else {
+                parse_pe64_imports_from_file_bytes(&bytes).expect("valid file PE64")
+            };
+
+            assert!(table.has_dll("dxgi.dll"));
+            assert!(table.has_dll("d3d12.dll"));
+            assert!(table.has_dll("kernel32.dll"));
+            // Duplicate DLL across static + delay-load merges into one PeImportEntry.
+            assert_eq!(table.imports.len(), 3);
+            assert_eq!(
+                table.functions_for_dll("kernel32.dll").unwrap(),
+                &["CreateFileW".to_string(), "ReadFile".to_string()]
+            );
+            assert_eq!(
+                table.functions_for_dll("d3d12.dll").unwrap(),
+                &["D3D12CreateDevice".to_string(), "#101".to_string()]
+            );
+            assert_eq!(table.slots.len(), expected_slots.len());
+            for (rva, dll, sym) in expected_slots {
+                let slot = table.slot_at(rva).expect("delay/static IAT slot");
+                assert_eq!(slot.dll, dll);
+                assert_eq!(slot.symbol, sym);
+            }
+        }
+
+        // Delay-load-only PE (DataDirectory[1] == 0) still parses cleanly.
+        let (delay_only, delay_slots) = build_synthetic_pe64_with_delay_load(
+            &[],
+            &[("dxgi.dll", &["CreateDXGIFactory2"])],
+            SynthLayout::FileWithRdata,
+        );
+        let table = parse_pe64_imports_from_file_bytes(&delay_only).expect("delay-only PE64");
+        assert!(table.has_dll("dxgi.dll"));
+        assert_eq!(table.slots.len(), delay_slots.len());
+
+        // Corrupt DataDirectory[13] must not discard valid static imports.
+        let (mut corrupt_delay, _) = build_synthetic_pe64_with_delay_load(
+            static_specs,
+            delay_specs,
+            SynthLayout::FileWithRdata,
+        );
+        let opt = 0x80 + 4 + 20;
+        write_u32(&mut corrupt_delay, opt + 216, 0xDEAD_BEEF);
+        let table =
+            parse_pe64_imports_from_file_bytes(&corrupt_delay).expect("static imports preserved");
+        assert!(table.has_dll("kernel32.dll"));
+        assert!(!table.has_dll("dxgi.dll"));
     }
 }

@@ -29,11 +29,24 @@ pub const DEFAULT_MAX_HOPS: u8 = 4;
 /// and skipped as a multi-hop BFS seed.
 pub const DEFAULT_MAX_API_CALLERS: usize = 64;
 
+/// Default caller fan-in cap for internal functions reached during the upward BFS walk.
+///
+/// An internal function with more than this many callers (for example an engine logger wrapping
+/// `WriteFile` or a shared telemetry helper) is retained as an anchor itself with
+/// [`ApiAnchorHit::hub_capped`] set, while callers above it are not expanded so one utility
+/// wrapper cannot flood the entire call graph. Set to `0` to disable.
+pub const DEFAULT_MAX_HOP_FANIN: usize = 32;
+
 /// Default cap on anchored functions emitted into one [`ApiAnchorReport`].
 pub const DEFAULT_MAX_NODES: usize = 2048;
 
 /// Maximum distinct API labels retained per anchored function.
 const MAX_APIS_PER_NODE: usize = 8;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// High-signal Windows/engine boundary category for an imported API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -87,7 +100,18 @@ pub fn classify_import(dll: &str, symbol: &str) -> ApiCategory {
     let base = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
     let sym = symbol;
 
-    if matches!(base, "dxgi" | "d3d12" | "d3d11" | "d3d9" | "vulkan-1") {
+    if matches!(
+        base,
+        "dxgi"
+            | "d3d12"
+            | "d3d11"
+            | "d3d9"
+            | "vulkan-1"
+            | "sl.interposer"
+            | "amd_ags_x64"
+            | "libxess"
+            | "nvapi64"
+    ) {
         return ApiCategory::Render;
     }
     if base == "opengl32"
@@ -133,7 +157,7 @@ pub fn classify_import(dll: &str, symbol: &str) -> ApiCategory {
         return ApiCategory::FileIo;
     }
 
-    if base.starts_with("xinput") || base == "dinput8" || base == "dinput" {
+    if base.starts_with("xinput") || matches!(base, "dinput8" | "dinput" | "gameinput") {
         return ApiCategory::Input;
     }
     if base == "user32" {
@@ -187,7 +211,16 @@ pub fn classify_import(dll: &str, symbol: &str) -> ApiCategory {
         return ApiCategory::Audio;
     }
 
-    if matches!(base, "ws2_32" | "winhttp" | "wininet") {
+    if base == "ws2_32" {
+        if matches!(
+            sym,
+            "WSAGetLastError" | "WSASetLastError" | "htons" | "htonl" | "ntohs" | "ntohl"
+        ) {
+            return ApiCategory::Other;
+        }
+        return ApiCategory::Network;
+    }
+    if matches!(base, "winhttp" | "wininet") {
         return ApiCategory::Network;
     }
 
@@ -218,6 +251,9 @@ pub struct AnchorOptions {
     /// Boundary APIs called directly by more than this many functions are skipped as
     /// multi-hop BFS seeds so ubiquitous helpers do not drown subsystem anchors.
     pub max_api_callers: usize,
+    /// Internal functions reached during BFS with more than this many callers are retained
+    /// as hub anchors (`hub_capped = true`) without expanding callers above them (`0` = no cap).
+    pub max_hop_fanin: usize,
     /// Maximum anchored functions returned in [`ApiAnchorReport::anchors`].
     pub max_nodes: usize,
     /// Include [`ApiCategory::Other`] imports as seeds too (default `false`).
@@ -229,6 +265,7 @@ impl Default for AnchorOptions {
         Self {
             max_hops: DEFAULT_MAX_HOPS,
             max_api_callers: DEFAULT_MAX_API_CALLERS,
+            max_hop_fanin: DEFAULT_MAX_HOP_FANIN,
             max_nodes: DEFAULT_MAX_NODES,
             include_other: false,
         }
@@ -250,6 +287,10 @@ pub struct ApiAnchorHit {
     /// (empty when `min_hops == 0`, otherwise ends at the hop-0 caller).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_to_api: Vec<Rva>,
+    /// `true` when upward BFS stopped at this function because its caller count exceeded
+    /// [`AnchorOptions::max_hop_fanin`] (shared engine wrapper / hub).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hub_capped: bool,
 }
 
 /// Shareable aggregate counts for [`ApiAnchorReport`] (zero game strings or RVAs).
@@ -262,6 +303,10 @@ pub struct ApiAnchorCounts {
     /// Boundary imports skipped from BFS seeding because their direct caller count
     /// exceeded [`AnchorOptions::max_api_callers`].
     pub suppressed_hubs: usize,
+    /// Internal anchored functions retained in the report whose upward caller expansion
+    /// was stopped because their caller count exceeded [`AnchorOptions::max_hop_fanin`].
+    #[serde(default)]
+    pub suppressed_hop_hubs: usize,
     /// Distinct functions directly calling a seeded boundary import (`hop == 0`).
     pub direct_callers: usize,
     /// Total distinct functions reached within `0..=max_hops` (before truncation).
@@ -290,6 +335,7 @@ struct NodeState {
     category: ApiCategory,
     apis: BTreeSet<String>,
     next_hop: Option<u32>,
+    hub_capped: bool,
 }
 
 /// Builds an anchor-outward map walking `0..=options.max_hops` caller hops upward from
@@ -350,6 +396,7 @@ pub fn build_api_anchors(
                 category,
                 apis,
                 next_hop: None,
+                hub_capped: false,
             },
         );
         queue.push_back(rva);
@@ -363,8 +410,16 @@ pub fn build_api_anchors(
             }
             (state.min_hops, state.category, state.apis.clone())
         };
+        let callers = graph.callers(Rva(callee));
+        if options.max_hop_fanin > 0 && callers.len() > options.max_hop_fanin {
+            if let Some(state) = nodes.get_mut(&callee) {
+                state.hub_capped = true;
+            }
+            counts.suppressed_hop_hubs += 1;
+            continue;
+        }
         let next_hops = callee_hops + 1;
-        for caller in graph.callers(Rva(callee)) {
+        for caller in callers {
             let c = caller.0;
             match nodes.get_mut(&c) {
                 None => {
@@ -375,6 +430,7 @@ pub fn build_api_anchors(
                             category: callee_cat,
                             apis: callee_apis.clone(),
                             next_hop: Some(callee),
+                            hub_capped: false,
                         },
                     );
                     queue.push_back(c);
@@ -418,6 +474,7 @@ pub fn build_api_anchors(
                 min_hops: state.min_hops,
                 apis: state.apis.iter().take(MAX_APIS_PER_NODE).cloned().collect(),
                 path_to_api,
+                hub_capped: state.hub_capped,
             }
         })
         .collect();
@@ -458,6 +515,14 @@ mod tests {
             ApiCategory::Render
         );
         assert_eq!(
+            classify_import("sl.interposer.dll", "slInit"),
+            ApiCategory::Render
+        );
+        assert_eq!(
+            classify_import("amd_ags_x64.dll", "agsInitialize"),
+            ApiCategory::Render
+        );
+        assert_eq!(
             classify_import("KERNEL32.dll", "CreateFileW"),
             ApiCategory::FileIo
         );
@@ -467,6 +532,10 @@ mod tests {
         );
         assert_eq!(
             classify_import("XINPUT1_4.DLL", "XInputGetState"),
+            ApiCategory::Input
+        );
+        assert_eq!(
+            classify_import("GameInput.dll", "GameInputCreate"),
             ApiCategory::Input
         );
         assert_eq!(
@@ -481,6 +550,11 @@ mod tests {
             classify_import("WS2_32.dll", "WSASend"),
             ApiCategory::Network
         );
+        assert_eq!(
+            classify_import("WS2_32.dll", "WSAGetLastError"),
+            ApiCategory::Other
+        );
+        assert_eq!(classify_import("WS2_32.dll", "htons"), ApiCategory::Other);
         assert_eq!(
             classify_import("kernel32.dll", "GetCurrentThreadId"),
             ApiCategory::Other

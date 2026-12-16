@@ -170,7 +170,8 @@ Private offline projects (share only the report's counts.json):
                                         counts, plus a discovery self-check (exit 2
                                         if it fails)
   api-anchors (--exe <game.exe> | --harvest <harvest.json>) [--hops N]
-        [--max-callers N] [--max-nodes N] [--include-other] [--out <file.json>] [--json]
+        [--max-callers N] [--max-hop-fanin N] [--max-nodes N] [--include-other]
+        [--out <file.json>] [--json]
                                         anchor-outward map walking caller hops from imported
                                         OS/graphics API boundaries; prints counts only and
                                         writes private RVAs/paths to --out when given
@@ -4498,6 +4499,15 @@ fn run_api_anchors(args: &[String]) -> Result<ExitCode, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("api-anchors: invalid --max-callers '{raw}'"))?;
             }
+            "--max-hop-fanin" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("api-anchors: --max-hop-fanin needs a number")?;
+                options.max_hop_fanin = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("api-anchors: invalid --max-hop-fanin '{raw}'"))?;
+            }
             "--max-nodes" => {
                 i += 1;
                 let raw = args
@@ -4554,13 +4564,15 @@ fn run_api_anchors(args: &[String]) -> Result<ExitCode, String> {
     } else {
         let c = &report.counts;
         println!(
-            "api-anchors (max_hops={}): {} referenced imports, {} boundary ({} hubs suppressed), {} direct callers -> {} anchored functions",
+            "api-anchors (max_hops={}): {} referenced imports, {} boundary ({} API hubs, {} hop hubs suppressed), {} direct callers -> {}/{} anchored functions",
             report.max_hops,
             c.referenced_imports,
             c.boundary_imports,
             c.suppressed_hubs,
+            c.suppressed_hop_hubs,
             c.direct_callers,
             c.anchored_functions,
+            c.total_reached,
         );
         for (cat, count) in &c.by_category {
             println!("  {}: {}", cat.as_str(), count);
