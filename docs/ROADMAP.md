@@ -40,3 +40,14 @@ Checked items refer to local development and generated fixtures. They do not imp
 For every supported build report wrong public bindings, required IDs available out of those requested, held and unscored counts, time spent reviewing each restored capability and time to a usable package. Fail the fixture on a wrong public binding or an automatic promotion from ambiguous evidence. Treat unmeasured results as unknown.
 
 The first framework is Fable-EXT. Use the workspace's existing project ledger, offline report, calibration, review and domain quarantine. Keep analysis local and independent of the choice of model or client.
+
+## Phase 2 milestones (Autopilot v2 -> end-to-end gameplay & multi-engine)
+
+All 10 PRs of the initial Autopilot & Goal-Driven Desktop blueprint landed on `main` (through `#139`, verified offline on Cyberpunk 2077 with `0` wrong public bindings and wired to `fallenclocks/fable-ext` via `package-sync-v1`). The next five milestones execute in this order:
+
+- [ ] **M1 — Split `sledgehammer-discover` into focused crates:** Separate indexing (`sledgehammer-index`), build diff/repair (`sledgehammer-diff`), and goal catalog/sync (`sledgehammer-goals`) behind a thin `sledgehammer-discover` CLI/facade to cut incremental compile times while preserving downstream library compatibility.
+- [ ] **M2 — 1-Prompt Offline Autopilot:** Ship a bundled progressive-disclosure Agent Skill (`skills/sledgehammer/SKILL.md` + `reference.md` + `examples.md`) with `sledgehammer-discover skill install`, expose shared `package-sync-v1` preview/apply CLI subcommands, add a Goal dependency DAG (`depends_on`) and mandatory non-trivial `--counterevidence` on proposals, and add cached on-demand `goals decompile` (`structure/2`) evidence receipts.
+- [ ] **M3 — Dump-First Hybrid Offline Mode:** Feed `sledgehammer-recorder`'s single-boot `harvest_image` directly into `sledgehammer-discover run --harvest` and Desktop Step 1 (strictly gated by engine-pack hazards) so packed binaries, live vtables, and runtime-populated registries index cleanly, and add a second real-game benchmark in [BENCHMARK.md](BENCHMARK.md).
+- [ ] **M4 — Guided Live Watchpoints, Action Traces & File-Backed HITL:** Wrap `memscan`, hardware watchpoints (`FieldInsn` promotion + automatic sibling struct slicing), and differential action traces into `goals watch` / `goals trace`; add a file-backed approval queue (`approvals/requests.jsonl` <-> `decisions.jsonl`) watched live by Desktop; and support first-class Day-1 `field_offset` sync in `package-sync-v1`.
+- [ ] **M5 — Multi-Engine Packs & Two-Build Patch Gate:** Add clean-room engine packs for Unreal Engine 4/5 (`FNamePool` / `GUObjectArray` / `GWorld`) and Unity IL2CPP (`global-metadata.dat` / `GameAssembly.dll`), finalize ForzaTech Day-1 rehearsal fixtures for Fable-EXT, and record a real two-build `Build N -> Build N+1` patch migration benchmark in [BENCHMARK.md](BENCHMARK.md).
+
