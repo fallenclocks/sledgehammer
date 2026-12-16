@@ -75,6 +75,36 @@ impl Algorithm {
     pub const fn is_32(self) -> bool {
         !matches!(self, Self::Fnv1a64 | Self::Fnv1a64Lower)
     }
+
+    /// Maps an engine pack's declared [`crate::engine_pack::pack::HashAlgorithm`] onto a built-in
+    /// dehasher algorithm, returning `None` for custom or unsupported bit-widths.
+    #[must_use]
+    pub fn from_pack_hash(h: &crate::engine_pack::pack::HashAlgorithm) -> Option<Self> {
+        match (h.family.as_str(), h.bits, h.lowercase) {
+            ("joaat", 32, true) => Some(Self::Joaat),
+            ("fnv1a", 32, false) => Some(Self::Fnv1a32),
+            ("fnv1a", 32, true) => Some(Self::Fnv1a32Lower),
+            ("fnv1a", 64, false) => Some(Self::Fnv1a64),
+            ("fnv1a", 64, true) => Some(Self::Fnv1a64Lower),
+            ("crc32", 32, false) => Some(Self::Crc32),
+            ("crc32", 32, true) => Some(Self::Crc32Lower),
+            _ => None,
+        }
+    }
+}
+
+/// Deduplicated built-in dehasher algorithms declared by an engine pack (empty if none match).
+#[must_use]
+pub fn pack_algorithms(pack: &crate::engine_pack::Pack) -> Vec<Algorithm> {
+    let mut out = Vec::new();
+    for hash in &pack.hashes {
+        if let Some(alg) = Algorithm::from_pack_hash(hash) {
+            if !out.contains(&alg) {
+                out.push(alg);
+            }
+        }
+    }
+    out
 }
 
 /// Jenkins one-at-a-time, lowercased, as RAGE hashes names.
@@ -287,6 +317,20 @@ impl Algorithm {
 /// different registries never supplies extra support within either one.
 #[must_use]
 pub fn hash_candidates(catalog: &Catalog) -> Vec<HashCandidates> {
+    hash_candidates_with_algorithms(catalog, &Algorithm::ALL)
+}
+
+/// Like [`hash_candidates`], restricted to `algorithms` (falls back to [`Algorithm::ALL`] if empty).
+#[must_use]
+pub fn hash_candidates_with_algorithms(
+    catalog: &Catalog,
+    algorithms: &[Algorithm],
+) -> Vec<HashCandidates> {
+    let active = if algorithms.is_empty() {
+        &Algorithm::ALL[..]
+    } else {
+        algorithms
+    };
     let mut wanted = HashMap::<u64, BTreeSet<usize>>::new();
     for (index, registry) in catalog.registries.iter().enumerate() {
         for entry in registry.unambiguous_entries() {
@@ -301,7 +345,7 @@ pub fn hash_candidates(catalog: &Catalog) -> Vec<HashCandidates> {
     let (vocab, observed) = build_vocabulary(catalog);
     let mut found = BTreeMap::<(Algorithm, u64), BTreeMap<String, Spelling>>::new();
     for (index, word) in vocab.into_iter().enumerate() {
-        for algorithm in Algorithm::ALL {
+        for &algorithm in active {
             let hash = algorithm.hash(&word);
             if !wanted.contains_key(&hash) {
                 continue;
@@ -353,7 +397,13 @@ pub fn hash_candidates(catalog: &Catalog) -> Vec<HashCandidates> {
 /// after their own normalization. Collisions never count toward support.
 #[must_use]
 pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
-    let candidates = hash_candidates(catalog);
+    dehash_with_algorithms(catalog, &Algorithm::ALL)
+}
+
+/// Like [`dehash`], restricted to `algorithms` (for example from [`pack_algorithms`]).
+#[must_use]
+pub fn dehash_with_algorithms(catalog: &Catalog, algorithms: &[Algorithm]) -> Vec<Dehashed> {
+    let candidates = hash_candidates_with_algorithms(catalog, algorithms);
     let mut groups = BTreeMap::<(usize, u64), Vec<&HashCandidates>>::new();
     for candidate in &candidates {
         if candidate.support >= MIN_CONFIRMING {
@@ -390,4 +440,27 @@ pub fn dehash(catalog: &Catalog) -> Vec<Dehashed> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod pack_hash_tests {
+    use super::*;
+    use crate::engine_pack::Pack;
+
+    #[test]
+    fn redengine4_pack_maps_to_expected_dehash_algorithms() {
+        let pack = Pack::parse(include_bytes!("../../../packs/redengine4.json")).unwrap();
+        let algs = pack_algorithms(&pack);
+        assert_eq!(
+            algs,
+            vec![
+                Algorithm::Fnv1a64,
+                Algorithm::Fnv1a64Lower,
+                Algorithm::Crc32
+            ]
+        );
+        // Verify standard FNV-1a 64-bit vectors match REDengine CName FNV-1a.
+        assert_eq!(Algorithm::Fnv1a64.hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(Algorithm::Fnv1a64.hash("a"), 0xaf63_dc4c_8601_ec8c);
+    }
 }

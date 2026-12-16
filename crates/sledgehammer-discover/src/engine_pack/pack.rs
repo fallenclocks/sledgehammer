@@ -364,6 +364,12 @@ impl Pack {
         }
         let hashes = unique("hash", self.hashes.iter().map(|h| h.id.as_str()))?;
         for hash in &self.hashes {
+            if !matches!(hash.family.as_str(), "joaat" | "fnv1a" | "crc32" | "custom") {
+                return Err(format!(
+                    "hash {}: family must be joaat, fnv1a, crc32 or custom, found {:?}",
+                    hash.id, hash.family
+                ));
+            }
             if !matches!(hash.bits, 32 | 64) {
                 return Err(format!("hash {}: bits must be 32 or 64", hash.id));
             }
@@ -735,5 +741,23 @@ mod tests {
                 Effect::RefuseDiscoveryProbes
             ])
         );
+    }
+
+    #[test]
+    fn hash_family_validation_and_redengine4_recipes() {
+        let pack = Pack::parse(REDENGINE4.as_bytes()).unwrap();
+        assert_eq!(pack.version, 2);
+        assert_eq!(pack.hashes.len(), 3);
+        assert_eq!(pack.recipes.len(), 1);
+        assert!(pack.hashes.iter().any(|h| h.id == "red4.cname_fnv1a64"));
+        assert!(pack
+            .recipes
+            .iter()
+            .any(|r| r.id == "red4.static_string_registry"));
+
+        let bad_family = edited(REDENGINE4, |v| {
+            v["hashes"][0]["family"] = json!("sha256_unknown");
+        });
+        assert!(bad_family.is_err());
     }
 }

@@ -360,6 +360,251 @@ def match(old_key: Path, old_exe: Path, new_key: Path, new_exe: Path, report_pat
     return out
 
 
+SHRT_MAGIC = b"\x89SHRT\r\n\x1a"
+SHRT_HEADER_LEN = 88
+SHRT_DIR_ENTRY_LEN = 24
+SHRT_KINDS = ("function", "data", "vtable", "field_offset")
+
+
+def _fnv64_skip(data: bytes, skip_lo: int, skip_hi: int) -> int:
+    h = 0xCBF2_9CE4_8422_2325
+    prime = 0x0000_0100_0000_01B3
+    mask = 0xFFFF_FFFF_FFFF_FFFF
+    for idx, byte in enumerate(data):
+        b = 0 if skip_lo <= idx < skip_hi else byte
+        h = ((h ^ b) * prime) & mask
+    return h
+
+
+def parse_shrt_slots(raw: bytes) -> dict:
+    """Minimal read-only parser for `.shrt` format 1 (magic, checksum, build, RVA/META)."""
+    if len(raw) < SHRT_HEADER_LEN or raw[:8] != SHRT_MAGIC:
+        raise KeyShapeError("invalid SHRT magic or truncated header")
+    major = struct.unpack_from("<H", raw, 8)[0]
+    if major != 1:
+        raise KeyShapeError(f"unsupported SHRT major version {major}")
+    header_len, file_len, checksum, table_version, section_count = struct.unpack_from("<IQQII", raw, 12)
+    if header_len < SHRT_HEADER_LEN or (header_len & 7) != 0 or file_len != len(raw):
+        raise KeyShapeError("malformed SHRT header or file length")
+    if checksum != _fnv64_skip(raw, 24, 32):
+        raise KeyShapeError("SHRT FNV-64 checksum mismatch")
+    build_hex = raw[40:72].hex()
+    id_base, id_count = struct.unpack_from("<QI", raw, 72)
+    dir_end = header_len + section_count * SHRT_DIR_ENTRY_LEN
+    if dir_end > len(raw):
+        raise KeyShapeError("truncated SHRT section directory")
+
+    rva_off = None
+    meta_off = None
+    for i in range(section_count):
+        base = header_len + i * SHRT_DIR_ENTRY_LEN
+        tag = raw[base : base + 4]
+        _flags, off, length = struct.unpack_from("<IQQ", raw, base + 4)
+        if off + length > len(raw):
+            raise KeyShapeError("SHRT section out of bounds")
+        if tag == b"RVA " and length == id_count * 4:
+            rva_off = off
+        elif tag == b"META" and length == id_count * 4:
+            meta_off = off
+    if rva_off is None or meta_off is None:
+        raise KeyShapeError("SHRT missing required RVA or META section")
+
+    slots = {}
+    for idx in range(id_count):
+        value = struct.unpack_from("<I", raw, rva_off + idx * 4)[0]
+        meta = struct.unpack_from("<I", raw, meta_off + idx * 4)[0]
+        if meta & (1 << 7):  # META_PRESENT
+            slots[id_base + idx] = {
+                "value": value,
+                "kind": SHRT_KINDS[meta & 0b11],
+                "quarantined": bool(meta & (1 << 2)),
+            }
+    return {
+        "build": build_hex,
+        "table_version": table_version,
+        "id_base": id_base,
+        "id_count": id_count,
+        "slots": slots,
+    }
+
+
+def section_kind_of(rva: int, sections: list[tuple[int, int, int]]) -> str:
+    for va, size, chars in sections:
+        if va <= rva < va + size:
+            return "code" if (chars & SCN_MEM_EXECUTE) else "data"
+    return "unmapped"
+
+
+def key_rvas_by_kind(entries: list[Entry], sections) -> tuple[set[int], set[int]]:
+    """All code RVAs and data RVAs listed in the answer key (values never printed)."""
+    code_rvas: set[int] = set()
+    data_rvas: set[int] = set()
+    for _, off in entries:
+        r = rva_of(off, sections)
+        if r is None:
+            continue
+        if r[1]:
+            code_rvas.add(r[0])
+        else:
+            data_rvas.add(r[0])
+    return code_rvas, data_rvas
+
+
+def _summarize_goals(goals_path: Path) -> dict:
+    doc = json.loads(goals_path.read_text(encoding="utf-8"))
+    goals = doc.get("goals", [])
+    by_status = collections.Counter(g.get("status", "unknown") for g in goals)
+    conflicts = sum(
+        1
+        for g in goals
+        if any(e.get("stance") == "contradictory" for e in g.get("evidence", []))
+    )
+    stale = sum(
+        1 for g in goals if any(e.get("stale") for e in g.get("evidence", []))
+    )
+    total = len(goals)
+    approved = by_status.get("approved", 0)
+    return {
+        "total": total,
+        "approved": approved,
+        "held": by_status.get("held", 0),
+        "observed_live": by_status.get("observed_live", 0),
+        "lead": by_status.get("lead", 0),
+        "pending": by_status.get("pending", 0),
+        "conflicts": conflicts,
+        "stale": stale,
+        "approval_coverage_bps": (approved * 10_000) // total if total else 0,
+    }
+
+
+def bundle(
+    key: Path,
+    exe: Path,
+    bundle_dir: Path,
+    goals_path: Path | None = None,
+    review_seconds: int | None = None,
+) -> dict:
+    """Scores a portable export bundle (`dist/package/` or package dir) against the shipped
+    answer key and PE layout. Prints counts only; exits non-zero on any wrong public binding."""
+    import hashlib
+
+    refuse_inside_repo(key)
+    exe_bytes = exe.read_bytes()
+    exe_sha = hashlib.sha256(exe_bytes).hexdigest()
+    sections = pe_sections(exe_bytes)
+    layout_secs, exception = pe_layout(exe_bytes)
+    rf = runtime_functions(exe_bytes, layout_secs, exception)
+    pdata_starts = {b for b, _, _ in rf}
+    code_key, data_key = key_rvas_by_kind(load_key(key), sections)
+
+    pkg_dir = bundle_dir / "dist" / "package"
+    if not (pkg_dir / "manifest.json").is_file():
+        pkg_dir = bundle_dir
+    manifest_bytes = (pkg_dir / "manifest.json").read_bytes()
+    shrt_bytes = (pkg_dir / "table.shrt").read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    shrt = parse_shrt_slots(shrt_bytes)
+
+    if manifest.get("schema") != "sledgehammer.address-package/1":
+        raise KeyShapeError("unexpected package manifest schema")
+    if hashlib.sha256(shrt_bytes).hexdigest() != manifest.get("payload_sha256"):
+        raise KeyShapeError("manifest payload_sha256 does not match table.shrt")
+    if manifest.get("build") != exe_sha or shrt["build"] != exe_sha:
+        raise KeyShapeError("bundle build SHA-256 does not match the selected executable")
+
+    approved_total = 0
+    held_total = 0
+    retired_total = 0
+    in_answer_key = 0
+    valid_outside_key = 0
+    wrong_public_bindings = 0
+    by_kind: dict[str, dict[str, int]] = {}
+
+    for sym in manifest.get("symbols", []):
+        status = sym.get("status")
+        kind = sym.get("kind", "unknown")
+        sym_id = sym.get("id")
+        slot = shrt["slots"].get(sym_id)
+        if slot is None or slot["kind"] != kind:
+            raise KeyShapeError("manifest symbol does not match table.shrt slot")
+        if status == "held":
+            if not slot["quarantined"]:
+                raise KeyShapeError("held symbol is not quarantined in table.shrt")
+            held_total += 1
+            continue
+        if status == "retired":
+            if not slot["quarantined"]:
+                raise KeyShapeError("retired symbol is not quarantined in table.shrt")
+            retired_total += 1
+            continue
+        if status != "available" or slot["quarantined"]:
+            raise KeyShapeError("inconsistent available symbol state in table.shrt")
+
+        approved_total += 1
+        val = slot["value"]
+        bucket = by_kind.setdefault(kind, {"in_answer_key": 0, "valid_outside_key": 0, "wrong": 0})
+        if kind == "function":
+            sec = section_kind_of(val, sections)
+            if val in code_key:
+                in_answer_key += 1
+                bucket["in_answer_key"] += 1
+            elif sec == "code" and (not pdata_starts or val in pdata_starts):
+                valid_outside_key += 1
+                bucket["valid_outside_key"] += 1
+            else:
+                wrong_public_bindings += 1
+                bucket["wrong"] += 1
+        elif kind == "data":
+            sec = section_kind_of(val, sections)
+            if val in data_key:
+                in_answer_key += 1
+                bucket["in_answer_key"] += 1
+            elif sec == "data":
+                valid_outside_key += 1
+                bucket["valid_outside_key"] += 1
+            else:
+                wrong_public_bindings += 1
+                bucket["wrong"] += 1
+        elif kind == "vtable":
+            sec = section_kind_of(val, sections)
+            if val in data_key:
+                in_answer_key += 1
+                bucket["in_answer_key"] += 1
+            elif sec == "data":
+                valid_outside_key += 1
+                bucket["valid_outside_key"] += 1
+            else:
+                wrong_public_bindings += 1
+                bucket["wrong"] += 1
+        elif kind == "field_offset":
+            if val < 0x1000_0000:
+                valid_outside_key += 1
+                bucket["valid_outside_key"] += 1
+            else:
+                wrong_public_bindings += 1
+                bucket["wrong"] += 1
+        else:
+            wrong_public_bindings += 1
+            bucket["wrong"] += 1
+
+    out: dict = {
+        "release": manifest.get("release"),
+        "approved_total": approved_total,
+        "held_total": held_total,
+        "retired_total": retired_total,
+        "in_answer_key": in_answer_key,
+        "valid_outside_key": valid_outside_key,
+        "wrong_public_bindings": wrong_public_bindings,
+        "clears_zero_wrong_gate": approved_total > 0 and wrong_public_bindings == 0,
+        "failing_wrong": wrong_public_bindings,
+        "by_kind": dict(sorted(by_kind.items())),
+        "active_review_seconds": review_seconds,
+    }
+    if goals_path is not None:
+        out["goals"] = _summarize_goals(goals_path)
+    return out
+
+
 def render(title: str, data: dict) -> str:
     lines = [title]
     for k, v in data.items():
@@ -387,7 +632,13 @@ def main(argv: list[str] | None = None) -> int:
         m.add_argument(name, type=Path)
     m.add_argument("--calibration", type=Path)
     m.add_argument("--gate-ppm", type=float, default=100.0)
-    for p in (i, x, m):
+    b = sub.add_parser("bundle")
+    b.add_argument("key", type=Path)
+    b.add_argument("exe", type=Path)
+    b.add_argument("bundle", type=Path)
+    b.add_argument("--goals", type=Path)
+    b.add_argument("--review-seconds", type=int)
+    for p in (i, x, m, b):
         p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -395,6 +646,9 @@ def main(argv: list[str] | None = None) -> int:
         result, schema = inspect(args.key, args.exe), "sledgehammer.answer-key-inspect/1"
     elif args.command == "index":
         result, schema = index(args.key, args.exe, args.db), "sledgehammer.answer-key-index/1"
+    elif args.command == "bundle":
+        result = bundle(args.key, args.exe, args.bundle, args.goals, args.review_seconds)
+        schema = "sledgehammer.answer-key-bundle/1"
     else:
         result = match(args.old_key, args.old_exe, args.new_key, args.new_exe, args.report,
                        args.calibration, args.gate_ppm)

@@ -1,7 +1,7 @@
 {
   "schema": "sledgehammer.engine-pack/1",
   "id": "redengine4",
-  "version": 1,
+  "version": 2,
   "maintained_in": "fallenclocks/sledgehammer",
   "recognise": [
     { "signal": "install_file", "suffix": "bin/x64/cyberpunk2077_addresses.json", "weight": 3 },
@@ -37,8 +37,49 @@
       "note": "Prints a calibration for its tiers on every build. The idea is adopted for match-builds."
     }
   ],
-  "hashes": [],
-  "recipes": [],
+  "hashes": [
+    {
+      "id": "red4.cname_fnv1a64",
+      "family": "fnv1a",
+      "bits": 64,
+      "lowercase": false,
+      "origin": "own"
+    },
+    {
+      "id": "red4.fnv1a64_lower",
+      "family": "fnv1a",
+      "bits": 64,
+      "lowercase": true,
+      "origin": "own"
+    },
+    {
+      "id": "red4.crc32",
+      "family": "crc32",
+      "bits": 32,
+      "lowercase": false,
+      "origin": "own"
+    }
+  ],
+  "recipes": [
+    {
+      "id": "red4.static_string_registry",
+      "role": "engine_registrar",
+      "domain": "cap.core",
+      "origin": ["own"],
+      "grade": "registry_name",
+      "body": {
+        "kind": "label",
+        "select": {
+          "hashed": false,
+          "key_bits": 0,
+          "min_entries": 4,
+          "max_entries": 256,
+          "call_sites": null
+        }
+      },
+      "note": "Labels the non-hashed static string registry harvested on disk when a unique match exists (fails closed if zero or multiple registries fit)."
+    }
+  ],
   "hazards": [
     {
       "id": "other-mod-loaders",
