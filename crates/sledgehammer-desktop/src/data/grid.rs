@@ -487,6 +487,26 @@ fn browse(q: &Request, p: &Project) -> Result<Results, String> {
     Ok(page)
 }
 
+/// A locator the grid may show: relative, with no drive, no leading separator
+/// and no `..` part. Anything else can name a private path.
+fn safe_locator(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(':')
+        && !s.starts_with(['/', '\\'])
+        && !s.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// The original detail panel and its Copy button must not show what the grid hides.
+fn hide_private_locator(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(locator) = v.pointer_mut("/source/locator") {
+        if !locator.as_str().is_some_and(safe_locator) {
+            *locator = Value::String("[hidden]".into());
+        }
+    }
+    v
+}
+
 fn evidence_row(v: &Value) -> GridRow {
     let role = match v["role"].as_str() {
         Some("self_call") => "Self-call".into(),
@@ -500,12 +520,7 @@ fn evidence_row(v: &Value) -> GridRow {
     let source = &v["source"];
     let locator = source["locator"]
         .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && !s.contains(':')
-                && !s.starts_with(['/', '\\'])
-                && !s.split(['/', '\\']).any(|part| part == "..")
-        })
+        .filter(|s| safe_locator(s))
         .map(clipped);
     let mut result = row(
         [
@@ -665,7 +680,7 @@ pub(super) fn evidence_page(q: &Request, p: &Project) -> Result<Results, String>
                         clipped(v["predicate"].as_str().unwrap_or("Relationship")),
                         clipped(v["id"].as_str().unwrap_or_default())
                     ),
-                    detail(v),
+                    detail(&hide_private_locator(v)),
                 )
             })
             .collect(),
@@ -789,6 +804,20 @@ fn focused_cues_resolve_only_explicit_packet_citations() {
     assert!(direct.contains(&"T3 · supplied field access · observation:fact-a"));
     assert!(direct.iter().any(|s| s.contains("No unique matching")));
     assert_eq!(facts("Further records").len(), 2);
+}
+
+#[test]
+fn the_detail_copy_hides_the_locator_the_grid_hides() {
+    let item = |locator: &str| serde_json::json!({"id":"a1","source":{"locator":locator,"domain":"inventory"}});
+    for private in ["C:/private/data", "/home/x/data", "..\\up", "a/../b"] {
+        let shown = detail(&hide_private_locator(&item(private)));
+        assert!(
+            !shown.contains(private.trim_start_matches(['/', '.', '\\'])),
+            "{shown}"
+        );
+        assert!(shown.contains("[hidden]"));
+    }
+    assert!(detail(&hide_private_locator(&item("data/a.bin"))).contains("data/a.bin"));
 }
 
 #[test]
