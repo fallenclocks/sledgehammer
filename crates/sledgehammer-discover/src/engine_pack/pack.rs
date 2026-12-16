@@ -748,16 +748,12 @@ mod tests {
         let pack = Pack::parse(REDENGINE4.as_bytes()).unwrap();
         assert_eq!(pack.version, 2);
         assert_eq!(pack.hashes.len(), 3);
-        assert_eq!(pack.recipes.len(), 2);
+        assert_eq!(pack.recipes.len(), 1);
         assert!(pack.hashes.iter().any(|h| h.id == "red4.cname_fnv1a64"));
         assert!(pack
             .recipes
             .iter()
             .any(|r| r.id == "red4.static_string_registry"));
-        assert!(pack
-            .recipes
-            .iter()
-            .any(|r| r.id == "red4.hashed_native_registry"));
 
         let bad_family = edited(REDENGINE4, |v| {
             v["hashes"][0]["family"] = json!("sha256_unknown");

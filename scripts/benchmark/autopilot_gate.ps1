@@ -32,12 +32,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Invoke-JsonCommand {
-    param([string]$File, [string[]]$Arguments)
+    param(
+        [string]$File,
+        [string[]]$Arguments,
+        [int[]]$AllowExitCodes = @(0)
+    )
     $raw = & $File @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "Command failed (exit $LASTEXITCODE): $File $($Arguments -join ' ')"
+    $code = $LASTEXITCODE
+    if ($AllowExitCodes -notcontains $code) {
+        throw "Command failed (exit $code): $File $($Arguments -join ' ')"
     }
-    return ($raw -join "`n") | ConvertFrom-Json
+    return [pscustomobject]@{
+        ExitCode = $code
+        Data     = (($raw -join "`n") | ConvertFrom-Json)
+    }
 }
 
 $exe = Join-Path $GameRoot $ExeRelative
@@ -62,38 +70,38 @@ $anchorsOut = Join-Path $OutDir "api-anchors.json"
 # 1. Verify REDengine 4 pack & directions contracts (data-only).
 & $ToolPath pack check $PackPath | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "pack check failed for $PackPath" }
-$dirCheck = Invoke-JsonCommand $ToolPath @("directions", "check", $DirectionsPath, "--pack", $PackPath, "--json")
+$dirCheck = (Invoke-JsonCommand $ToolPath @("directions", "check", $DirectionsPath, "--pack", $PackPath, "--json")).Data
 
 # 2. Identify installation + survey + API boundary anchors.
-$identify = Invoke-JsonCommand $ToolPath @("identify", $exe, "--pack", $PackPath, "--install", $GameRoot, "--json")
-$survey = Invoke-JsonCommand $ToolPath @("survey", $exe, "--json")
-$apiAnchors = Invoke-JsonCommand $ToolPath @("api-anchors", "--exe", $exe, "--hops", "4", "--out", $anchorsOut, "--json")
+$identify = (Invoke-JsonCommand $ToolPath @("identify", $exe, "--pack", $PackPath, "--install", $GameRoot, "--json")).Data
+$survey = (Invoke-JsonCommand $ToolPath @("survey", $exe, "--json")).Data
+$apiAnchors = (Invoke-JsonCommand $ToolPath @("api-anchors", "--exe", $exe, "--hops", "4", "--out", $anchorsOut, "--json")).Data
 
 # 3. Run unified offline pipeline with REDengine 4 engine pack + check anchor-outward queue.
 if (Test-Path -LiteralPath $projDir) {
     Remove-Item -Recurse -Force -LiteralPath $projDir
 }
-$offlineRun = Invoke-JsonCommand $ToolPath @(
+$offlineRun = (Invoke-JsonCommand $ToolPath @(
     "run", $GameRoot,
     "--out", $projDir,
     "--exe", $exe,
     "--exe-only",
     "--engine-pack", $PackPath,
     "--json"
-)
-$anchorQueue = Invoke-JsonCommand $ToolPath @("anchor-queue", "--project", $projDir, "--json")
-$packRun = Invoke-JsonCommand $ToolPath @("pack", "run", "--pack", $PackPath, "--exe", $exe, "--out", $packOut, "--json")
+)).Data
+$anchorQueue = (Invoke-JsonCommand $ToolPath @("anchor-queue", "--project", $projDir, "--json")).Data
+$packRunRes = Invoke-JsonCommand $ToolPath @("pack", "run", "--pack", $PackPath, "--exe", $exe, "--out", $packOut, "--json") -AllowExitCodes @(0, 2)
 
 # 4. Score address-db coverage against the local shipped answer key (counts only).
-$addrDb = Invoke-JsonCommand $ToolPath @("address-db", "--exe", $exe, "--out", $dbPath, "--json")
-$indexScore = Invoke-JsonCommand "python" @("scripts\benchmark\answer_key.py", "index", $key, $exe, $dbPath, "--json")
+$addrDb = (Invoke-JsonCommand $ToolPath @("address-db", "--exe", $exe, "--out", $dbPath, "--json")).Data
+$indexScore = (Invoke-JsonCommand "python" @("scripts\benchmark\answer_key.py", "index", $key, $exe, $dbPath, "--json")).Data
 
 $summary = [ordered]@{
-    schema          = "sledgehammer.autopilot-gate/1"
-    pack            = $PackPath
-    directions_ok   = $dirCheck
-    identify        = $identify
-    survey          = [ordered]@{
+    schema             = "sledgehammer.autopilot-gate/1"
+    pack               = $PackPath
+    directions_ok      = $dirCheck
+    identify           = $identify
+    survey             = [ordered]@{
         runtime_functions           = $survey.runtime_functions
         rtti_classes                = $survey.rtti_classes
         virtual_methods             = $survey.virtual_methods
@@ -102,16 +110,17 @@ $summary = [ordered]@{
         registry_entries            = $survey.registry_entries
         self_check_passed           = $survey.self_check_passed
     }
-    api_anchors     = $apiAnchors
-    offline_run     = [ordered]@{
+    api_anchors        = $apiAnchors
+    offline_run        = [ordered]@{
         elapsed_ms = $offlineRun.elapsed_ms
         partial    = $offlineRun.partial
         index      = $offlineRun.index
     }
-    anchor_queue    = $anchorQueue
-    pack_run        = $packRun
-    address_db      = $addrDb.counts
-    index_score     = $indexScore
+    anchor_queue       = $anchorQueue
+    pack_run           = $packRunRes.Data
+    pack_run_exit_code = $packRunRes.ExitCode
+    address_db         = $addrDb.counts
+    index_score        = $indexScore
 }
 
 # 5. Optional: Score an exported portable bundle against the zero-wrong-public-bindings gate.
@@ -123,7 +132,7 @@ if (-not [string]::IsNullOrWhiteSpace($BundleDir)) {
     if ($ReviewSeconds -ge 0) {
         $bArgs += @("--review-seconds", "$ReviewSeconds")
     }
-    $bundleScore = Invoke-JsonCommand "python" $bArgs
+    $bundleScore = (Invoke-JsonCommand "python" $bArgs).Data
     $summary["bundle_score"] = $bundleScore
 }
 
@@ -142,12 +151,12 @@ if (-not [string]::IsNullOrWhiteSpace($OldExe) -and -not [string]::IsNullOrWhite
         "--out-calibration", $calReport,
         "--json"
     )
-    $matchScore = Invoke-JsonCommand "python" @(
+    $matchScore = (Invoke-JsonCommand "python" @(
         "scripts\benchmark\answer_key.py", "match",
         $OldKey, $OldExe, $key, $exe, $matchReport,
         "--calibration", $calReport,
         "--json"
-    )
+    )).Data
     $summary["match_score"] = $matchScore
 }
 

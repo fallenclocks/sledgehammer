@@ -78,25 +78,6 @@
         }
       },
       "note": "Labels the non-hashed static string registry harvested on disk when a unique match exists (fails closed if zero or multiple registries fit)."
-    },
-    {
-      "id": "red4.hashed_native_registry",
-      "role": "script_natives",
-      "domain": "cap.script",
-      "origin": ["own"],
-      "grade": "registry_hash",
-      "hash": "red4.cname_fnv1a64",
-      "body": {
-        "kind": "label",
-        "select": {
-          "hashed": true,
-          "key_bits": 64,
-          "min_entries": 16,
-          "max_entries": 500000,
-          "call_sites": true
-        }
-      },
-      "note": "Labels a 64-bit FNV-1a hashed call-site native registrar when harvested (disk or live harvest), binding it to red4.cname_fnv1a64."
     }
   ],
   "hazards": [
