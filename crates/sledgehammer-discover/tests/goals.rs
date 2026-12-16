@@ -300,6 +300,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         hook_mechanism: Some(HookPreference::InlinePrologue),
         verified_build: None,
         verification_errors: vec![],
+        counterevidence: None,
     };
     assert!(catalog
         .propose_lead("core.frame_tick", map_cand.clone(), vec![])
@@ -317,6 +318,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         hook_mechanism: None,
         verified_build: None,
         verification_errors: vec![],
+        counterevidence: None,
     };
     catalog
         .propose_lead(
@@ -465,6 +467,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         hook_mechanism: None,
         verified_build: None,
         verification_errors: vec![],
+        counterevidence: None,
     };
     catalog
         .propose_lead(
@@ -512,6 +515,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         hook_mechanism: None,
         verified_build: None,
         verification_errors: vec![],
+        counterevidence: None,
     };
     catalog
         .record_live_observation(
@@ -564,6 +568,7 @@ fn build_and_revision_reconciliation_marks_stale_and_auto_holds_approved_goals()
         hook_mechanism: None,
         verified_build: None,
         verification_errors: vec![],
+        counterevidence: None,
     };
     catalog
         .propose_lead(
@@ -705,6 +710,7 @@ fn project_persistence_and_cli_goals_commands_stay_clean_room() {
                 hook_mechanism: None,
                 verified_build: None,
                 verification_errors: vec![],
+                counterevidence: None,
             },
             vec![ev(
                 "ev-cli",
@@ -891,7 +897,55 @@ fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and
         .unwrap();
     assert!(!bad_owner.status.success());
 
-    // 5. goals propose (ergonomic flat flags) -> Lead only, then verify -> passes!
+    // 5. goals propose (ergonomic flat flags) -> requires non-trivial --counterevidence, moves to Lead only, then verify -> passes!
+    let missing_ce = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--kind",
+            "function",
+            "--rva",
+            &rva_map,
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_open_map),
+            "--summary",
+            "Unique function prologue matched in test PE",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_ce.status.success());
+
+    let trivial_ce = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--kind",
+            "function",
+            "--rva",
+            &rva_map,
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_open_map),
+            "--summary",
+            "Unique function prologue matched in test PE",
+            "--counterevidence",
+            "none found nothing checked ok",
+        ])
+        .output()
+        .unwrap();
+    assert!(!trivial_ce.status.success());
+
     let prop = run_cli(&[
         "goals",
         "propose",
@@ -911,6 +965,8 @@ fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and
         &format!("fn:0x{:08X}", pe.fn_open_map),
         "--summary",
         "Unique function prologue matched in test PE",
+        "--counterevidence",
+        "Checked rival function fn_open_inv at 0x1140; it returns a different constant and has distinct bytes.",
         "--json",
     ]);
     assert_eq!(prop["status"], "lead", "{prop}");
@@ -932,6 +988,8 @@ fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and
             "watchpoint:fake",
             "--summary",
             "forged",
+            "--counterevidence",
+            "Checked rival function 0x1140; different prologue bytes and return value.",
         ])
         .output()
         .unwrap();
@@ -1007,6 +1065,7 @@ fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and
     assert!(prompt_text.contains("goals brief"));
     assert!(prompt_text.contains("goals propose"));
     assert!(prompt_text.contains("--auto-sig"));
+    assert!(prompt_text.contains("--counterevidence"));
     assert!(prompt_text.contains("--redact"));
 }
 
@@ -1189,6 +1248,8 @@ fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_fla
         &format!("fn:0x{:08X}", pe.fn_script),
         "--summary",
         "Sole-owner script binding string",
+        "--counterevidence",
+        "Checked sibling fn_asset; it loads LoadGameArchive_Unique instead of BindScriptFunc_Unique.",
         "--json",
     ]);
     assert_eq!(prop_script["status"], "lead");
@@ -1230,6 +1291,8 @@ fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_fla
         &format!("fn:0x{:08X}", pe.fn_console),
         "--summary",
         "Stringless console registrar",
+        "--counterevidence",
+        "Checked rival functions fn_script and fn_asset; both carry unrelated string anchors.",
         "--json",
     ]);
     let _ = run_cli(&[
@@ -1252,6 +1315,8 @@ fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_fla
             "Global reflection singleton written by fn:0x{:08X}",
             pe.fn_init_rtti
         ),
+        "--counterevidence",
+        "Checked remaining globals in .data; no other function writes this singleton slot.",
         "--json",
     ]);
 
@@ -1292,6 +1357,8 @@ fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_fla
         &format!("fn:0x{:08X}", pe.fn_asset),
         "--summary",
         "Core archive loader referencing LoadGameArchive_Unique",
+        "--counterevidence",
+        "Checked rival function fn_script; it references BindScriptFunc_Unique rather than archive loading.",
         "--json",
     ]);
     assert_eq!(one_shot["auto_synthesized"], true, "{one_shot}");
@@ -1331,6 +1398,8 @@ fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_fla
         &format!("fn:0x{:08X}", pe.fn_asset),
         "--summary",
         "Loaded signature via --sig-file",
+        "--counterevidence",
+        "Checked rival function fn_console; it has no archive string references at all.",
         "--json",
     ]);
     assert_eq!(via_file["signatures_attached"], 1, "{via_file}");
@@ -1429,6 +1498,8 @@ fn cli_goals_export_emits_verified_portable_bundle_signed_and_clean_separation()
             &format!("fn:0x{src_ref:08X}"),
             "--summary",
             "PRIVATE_EVIDENCE_SUMMARY_DO_NOT_LEAK",
+            "--counterevidence",
+            "Checked sibling fixture functions; excluded because none share this anchor or data write.",
             "--json",
         ]);
         let _ = run_cli(&[
@@ -1478,6 +1549,8 @@ fn cli_goals_export_emits_verified_portable_bundle_signed_and_clean_separation()
         &format!("fn:0x{:08X}", pe.fn_console),
         "--summary",
         "PRIVATE_LEAD_NOTE_DO_NOT_LEAK",
+        "--counterevidence",
+        "Checked sibling fixture functions; excluded because their prologues and string refs differ.",
         "--json",
     ]);
 
@@ -1639,4 +1712,169 @@ fn cli_goals_export_emits_verified_portable_bundle_signed_and_clean_separation()
     ]);
     assert_eq!(rep2["release"], 2);
     assert_eq!(rep2["parent_sha256"], rep1["manifest_sha256"]);
+}
+
+#[test]
+fn cli_goals_depend_and_ready_only_enforce_dag() {
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    // Add a custom goal depending on `jackpot.reflection_table`.
+    let add = Command::new(bin)
+        .args([
+            "goals",
+            "add-custom",
+            "--project",
+            proj_s,
+            "--goal",
+            "custom.player_health",
+            "--title",
+            "Player health offset",
+            "--kind",
+            "field_offset",
+            "--depends-on",
+            "jackpot.reflection_table",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    let counts: Value = serde_json::from_slice(&add.stdout).unwrap();
+    assert_eq!(counts["blocked"], 1, "{counts}");
+
+    // Creating a cycle via `goals depend` must fail closed.
+    let cycle = Command::new(bin)
+        .args([
+            "goals",
+            "depend",
+            "--project",
+            proj_s,
+            "--goal",
+            "jackpot.reflection_table",
+            "--depends-on",
+            "custom.player_health",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cycle.status.success());
+
+    // Plain-text `goals list` reports `blocked=1` and `[blocked: jackpot.reflection_table]`,
+    // while `--ready-only` hides the blocked goal.
+    let list_all = Command::new(bin)
+        .args(["goals", "list", "--project", proj_s])
+        .output()
+        .unwrap();
+    assert!(list_all.status.success());
+    let list_all_out = String::from_utf8_lossy(&list_all.stdout);
+    assert!(list_all_out.contains("blocked=1"), "{list_all_out}");
+    assert!(
+        list_all_out.contains("[blocked: jackpot.reflection_table]"),
+        "{list_all_out}"
+    );
+
+    let list_ready = Command::new(bin)
+        .args(["goals", "list", "--project", proj_s, "--ready-only"])
+        .output()
+        .unwrap();
+    assert!(list_ready.status.success());
+    let list_ready_out = String::from_utf8_lossy(&list_ready.stdout);
+    assert!(
+        !list_ready_out.contains("custom.player_health"),
+        "blocked goal must be omitted with --ready-only: {list_ready_out}"
+    );
+
+    // Proposing a verified lead on `jackpot.reflection_table` unblocks `custom.player_health`
+    // and populates `prerequisites[0].candidate_rva` in `goals brief`.
+    let prop = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "jackpot.reflection_table",
+            "--kind",
+            "data",
+            "--rva",
+            &format!("0x{:X}", pe.global_rtti),
+            "--exe",
+            exe_s,
+            "--auto-sig",
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_init_rtti),
+            "--summary",
+            "Singleton global written by fn_init_rtti",
+            "--counterevidence",
+            "Checked remaining data section globals; no other function writes this singleton address.",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(prop.status.success(), "{prop:?}");
+
+    let brief = Command::new(bin)
+        .args([
+            "goals",
+            "brief",
+            "--project",
+            proj_s,
+            "--goal",
+            "custom.player_health",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(brief.status.success(), "{brief:?}");
+    let brief_json: Value = serde_json::from_slice(&brief.stdout).unwrap();
+    assert_eq!(brief_json["blocked_by"], json!([]), "{brief_json}");
+    assert_eq!(
+        brief_json["prerequisites"][0]["id"],
+        "jackpot.reflection_table"
+    );
+    assert_eq!(
+        brief_json["prerequisites"][0]["candidate_rva"],
+        format!("0x{:X}", pe.global_rtti)
+    );
+
+    // Clearing dependencies via `goals depend --clear` succeeds.
+    let cleared = Command::new(bin)
+        .args([
+            "goals",
+            "depend",
+            "--project",
+            proj_s,
+            "--goal",
+            "custom.player_health",
+            "--clear",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success(), "{cleared:?}");
+    let cat = load_from_project(&project).unwrap().unwrap();
+    assert!(cat
+        .get("custom.player_health")
+        .unwrap()
+        .depends_on
+        .is_empty());
 }

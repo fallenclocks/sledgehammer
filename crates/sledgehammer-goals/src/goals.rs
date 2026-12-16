@@ -59,6 +59,141 @@ pub const MAX_EVIDENCE_PER_GOAL: usize = 256;
 /// Maximum fallback signatures attached to one goal candidate.
 pub const MAX_SIGNATURES_PER_GOAL: usize = 32;
 
+/// Maximum prerequisite dependencies declared on a single goal.
+pub const MAX_DEPENDENCIES_PER_GOAL: usize = 32;
+
+/// Minimum character length for a non-trivial proposal counterevidence statement.
+pub const MIN_COUNTEREVIDENCE_CHARS: usize = 24;
+
+/// Maximum character length for a proposal counterevidence statement.
+pub const MAX_COUNTEREVIDENCE_CHARS: usize = 600;
+
+/// Minimum distinct alphanumeric words required in a proposal counterevidence statement.
+pub const MIN_COUNTEREVIDENCE_WORDS: usize = 4;
+
+/// Validates that a proposal's `--counterevidence` statement is non-trivial:
+/// names a concrete rival candidate, limitation, or falsification check rather than
+/// an empty or boilerplate dismissal (`"none"`, `"n/a"`, `"looks good"`, `"no conflicts"`, etc.).
+///
+/// # Errors
+/// Returns an actionable plain-English error when `raw` is empty, too short, contains
+/// control/bidi characters, repeats trivial filler words, or lacks substantive detail.
+pub fn validate_counterevidence(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "propose_candidate requires non-trivial --counterevidence (naming a rival candidate, limitation, or falsification check)".into(),
+        );
+    }
+    if trimmed.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err(
+            "counterevidence must not contain control or bidirectional override characters".into(),
+        );
+    }
+    let normalized: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_len = normalized.chars().count();
+    if char_len < MIN_COUNTEREVIDENCE_CHARS {
+        return Err(format!(
+            "counterevidence is too short ({char_len} chars, minimum {MIN_COUNTEREVIDENCE_CHARS}): name a rival candidate, limitation, or falsification check"
+        ));
+    }
+    if char_len > MAX_COUNTEREVIDENCE_CHARS {
+        return Err(format!(
+            "counterevidence is too long ({char_len} chars, maximum {MAX_COUNTEREVIDENCE_CHARS})"
+        ));
+    }
+
+    let tokens: Vec<String> = normalized
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let distinct: BTreeSet<&str> = tokens.iter().map(String::as_str).collect();
+    if distinct.len() < MIN_COUNTEREVIDENCE_WORDS {
+        return Err(format!(
+            "counterevidence needs at least {MIN_COUNTEREVIDENCE_WORDS} distinct words (got {}): name a rival candidate, limitation, or falsification check",
+            distinct.len()
+        ));
+    }
+
+    const DISMISSAL_FILLER: &[&str] = &[
+        "a",
+        "all",
+        "alternative",
+        "alternatives",
+        "an",
+        "and",
+        "any",
+        "applicable",
+        "are",
+        "at",
+        "be",
+        "candidate",
+        "candidates",
+        "checked",
+        "conflict",
+        "conflicts",
+        "counter",
+        "counterevidence",
+        "evidence",
+        "fine",
+        "found",
+        "good",
+        "here",
+        "hypotheses",
+        "hypothesis",
+        "is",
+        "issue",
+        "issues",
+        "it",
+        "lgtm",
+        "looks",
+        "me",
+        "na",
+        "nil",
+        "no",
+        "none",
+        "not",
+        "nothing",
+        "null",
+        "observed",
+        "ok",
+        "okay",
+        "or",
+        "other",
+        "pass",
+        "placeholder",
+        "rival",
+        "rivals",
+        "seen",
+        "skip",
+        "tbd",
+        "the",
+        "there",
+        "this",
+        "to",
+        "todo",
+        "unknown",
+        "yes",
+        "yet",
+    ];
+    let substantive: BTreeSet<&str> = distinct
+        .iter()
+        .copied()
+        .filter(|w| !DISMISSAL_FILLER.contains(w))
+        .collect();
+    if substantive.len() < 2 {
+        return Err(
+            "counterevidence looks like a placeholder dismissal; describe a concrete rival candidate, limitation, or falsification check".into(),
+        );
+    }
+
+    Ok(normalized)
+}
+
 /// Built-in Starter Goal Packs for standalone games or layering on top of framework wishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -402,6 +537,9 @@ pub struct GoalCandidate {
     /// Exact resolution, ambiguity, or conflict errors from the last verification pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification_errors: Vec<String>,
+    /// Non-trivial rival-hypothesis or falsification check recorded when proposing this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterevidence: Option<String>,
 }
 
 /// Explicit maintainer sign-off record stored on an [`GoalStatus::Approved`] goal.
@@ -437,6 +575,9 @@ pub struct Goal {
     pub playbook: Playbook,
     /// Current unambiguous lifecycle state.
     pub status: GoalStatus,
+    /// Prerequisite goal IDs in the goal dependency DAG that should be resolved first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     /// Attached candidate locator, once proposed or observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<GoalCandidate>,
@@ -471,6 +612,12 @@ pub struct GoalAssessment {
     pub locator_verified_on_build: bool,
     /// `true` if `approve_goal` can succeed right now (assuming hold acknowledgement if held).
     pub ready_to_approve: bool,
+    /// Prerequisite goal IDs from `depends_on` that are still `Pending` or `Held`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Downstream goal IDs whose `depends_on` references this goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unblocks: Vec<String>,
 }
 
 /// Shareable clean-room aggregate counts for a [`GoalCatalog`] (zero game strings or RVAs).
@@ -488,6 +635,9 @@ pub struct GoalCatalogCounts {
     pub with_conflicts: usize,
     /// Goals carrying stale evidence from an older build or project revision.
     pub stale: usize,
+    /// Goals blocked on at least one `Pending` or `Held` prerequisite in `depends_on`.
+    #[serde(default)]
+    pub blocked: usize,
     /// Goals eligible for export as active bindings (`Approved`).
     pub exportable_approved: usize,
     /// Goals exported as held tombstones (`Held`).
@@ -686,6 +836,7 @@ pub fn starter_pack_goals(pack: StarterPackId) -> Vec<Goal> {
         source: GoalSource::StarterPack { pack },
         playbook,
         status: GoalStatus::Pending,
+        depends_on: Vec::new(),
         candidate: None,
         evidence: Vec::new(),
         hold_reason: None,
@@ -970,6 +1121,10 @@ impl GoalCatalog {
                         ));
                     }
                 }
+                if let Some(ref counter) = cand.counterevidence {
+                    validate_counterevidence(counter)
+                        .map_err(|e| format!("goal '{}' counterevidence: {e}", goal.id))?;
+                }
             }
 
             match goal.status {
@@ -1060,7 +1215,218 @@ impl GoalCatalog {
                 }
             }
         }
+        self.validate_dag()?;
         Ok(())
+    }
+
+    /// Validates that every `depends_on` edge references an existing goal without
+    /// self-dependencies, duplicates, overflow, or cycles.
+    ///
+    /// # Errors
+    /// Returns a plain-English error naming the invalid reference or cycle path.
+    pub fn validate_dag(&self) -> Result<(), String> {
+        let by_id: BTreeMap<&str, &[String]> = self
+            .goals
+            .iter()
+            .map(|g| (g.id.as_str(), g.depends_on.as_slice()))
+            .collect();
+
+        for goal in &self.goals {
+            if goal.depends_on.len() > MAX_DEPENDENCIES_PER_GOAL {
+                return Err(format!(
+                    "goal '{}' exceeds {MAX_DEPENDENCIES_PER_GOAL} dependencies",
+                    goal.id
+                ));
+            }
+            let mut seen_deps = BTreeSet::new();
+            for dep in &goal.depends_on {
+                validate_id(dep)
+                    .map_err(|e| format!("goal '{}' dependency '{}': {e}", goal.id, dep))?;
+                if dep == &goal.id {
+                    return Err(format!("goal '{}' cannot depend on itself", goal.id));
+                }
+                if !seen_deps.insert(dep.as_str()) {
+                    return Err(format!(
+                        "goal '{}' lists duplicate dependency '{dep}'",
+                        goal.id
+                    ));
+                }
+                if !by_id.contains_key(dep.as_str()) {
+                    return Err(format!(
+                        "goal '{}' depends on unknown goal '{dep}'",
+                        goal.id
+                    ));
+                }
+            }
+        }
+
+        // 3-color DFS cycle detection: 0 = unvisited, 1 = visiting, 2 = visited.
+        let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+        let mut stack: Vec<&str> = Vec::new();
+        fn dfs<'a>(
+            node: &'a str,
+            by_id: &BTreeMap<&'a str, &'a [String]>,
+            color: &mut BTreeMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+        ) -> Result<(), String> {
+            color.insert(node, 1);
+            stack.push(node);
+            if let Some(deps) = by_id.get(node) {
+                for dep in *deps {
+                    let dep_str = dep.as_str();
+                    match color.get(dep_str).copied().unwrap_or(0) {
+                        0 => dfs(dep_str, by_id, color, stack)?,
+                        1 => {
+                            let start = stack.iter().position(|&n| n == dep_str).unwrap_or(0);
+                            let mut cycle: Vec<&str> = stack[start..].to_vec();
+                            cycle.push(dep_str);
+                            return Err(format!(
+                                "goal dependency cycle detected: {}",
+                                cycle.join(" -> ")
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(node, 2);
+            Ok(())
+        }
+
+        for goal in &self.goals {
+            if color.get(goal.id.as_str()).copied().unwrap_or(0) == 0 {
+                dfs(goal.id.as_str(), &by_id, &mut color, &mut stack)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns prerequisite goal IDs from `goal.depends_on` that are still `Pending` or `Held`
+    /// (i.e., do not yet have an active `Lead`, `ObservedLive`, or `Approved` candidate).
+    #[must_use]
+    pub fn blocked_by(&self, goal: &Goal) -> Vec<String> {
+        goal.depends_on
+            .iter()
+            .filter(|dep_id| {
+                self.get(dep_id)
+                    .is_none_or(|dep| matches!(dep.status, GoalStatus::Pending | GoalStatus::Held))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all goal IDs whose `depends_on` directly references `goal_id`.
+    #[must_use]
+    pub fn dependents_of(&self, goal_id: &str) -> Vec<String> {
+        self.goals
+            .iter()
+            .filter(|g| g.depends_on.iter().any(|d| d == goal_id))
+            .map(|g| g.id.clone())
+            .collect()
+    }
+
+    /// Returns all goal IDs in a deterministic prerequisite-first topological order
+    /// (prerequisites always precede dependents; ties prefer higher source priority,
+    /// goals that unblock more dependents, then catalog insertion order).
+    ///
+    /// # Errors
+    /// Returns an error if the goal dependency graph is invalid or contains a cycle.
+    pub fn topological_order(&self) -> Result<Vec<String>, String> {
+        self.validate_dag()?;
+        let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut rank: BTreeMap<&str, (u8, usize)> = BTreeMap::new();
+        for (idx, g) in self.goals.iter().enumerate() {
+            indegree.insert(g.id.as_str(), g.depends_on.len());
+            rank.insert(g.id.as_str(), (g.source.sort_rank(), idx));
+            for dep in &g.depends_on {
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(g.id.as_str());
+            }
+        }
+        let mut ready: Vec<&str> = indegree
+            .iter()
+            .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+            .collect();
+        let sort_key = |id: &str| {
+            let (source_rank, pos) = rank.get(id).copied().unwrap_or((u8::MAX, usize::MAX));
+            let unblocks = dependents.get(id).map_or(0, Vec::len);
+            (source_rank, std::cmp::Reverse(unblocks), pos)
+        };
+        ready.sort_by_key(|&id| sort_key(id));
+
+        let mut order = Vec::with_capacity(self.goals.len());
+        while !ready.is_empty() {
+            let next = ready.remove(0);
+            order.push(next.to_owned());
+            if let Some(children) = dependents.get(next) {
+                for &child in children {
+                    if let Some(deg) = indegree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(child);
+                        }
+                    }
+                }
+                ready.sort_by_key(|&id| sort_key(id));
+            }
+        }
+        Ok(order)
+    }
+
+    /// Replaces `goal_id`'s `depends_on` list after verifying all prerequisites exist and
+    /// introduce no self-dependency, duplicates, or cycles. Rolls back on error.
+    ///
+    /// # Errors
+    /// Returns an error if `goal_id` or any prerequisite is unknown, duplicated, or creates a cycle.
+    pub fn set_dependencies(
+        &mut self,
+        goal_id: &str,
+        depends_on: Vec<String>,
+    ) -> Result<&Goal, String> {
+        let mut cleaned = Vec::with_capacity(depends_on.len());
+        let mut seen = BTreeSet::new();
+        for raw in depends_on {
+            let dep = raw.trim();
+            if dep.is_empty() {
+                continue;
+            }
+            validate_id(dep)?;
+            if dep == goal_id {
+                return Err(format!("goal '{goal_id}' cannot depend on itself"));
+            }
+            if !seen.insert(dep.to_owned()) {
+                return Err(format!(
+                    "goal '{goal_id}' lists duplicate dependency '{dep}'"
+                ));
+            }
+            if self.get(dep).is_none() {
+                return Err(format!("goal '{goal_id}' depends on unknown goal '{dep}'"));
+            }
+            cleaned.push(dep.to_owned());
+        }
+        if cleaned.len() > MAX_DEPENDENCIES_PER_GOAL {
+            return Err(format!(
+                "goal '{goal_id}' exceeds {MAX_DEPENDENCIES_PER_GOAL} dependencies"
+            ));
+        }
+
+        let prev = {
+            let goal = self
+                .get_mut(goal_id)
+                .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+            std::mem::replace(&mut goal.depends_on, cleaned)
+        };
+        if let Err(err) = self.validate_dag() {
+            if let Some(goal) = self.get_mut(goal_id) {
+                goal.depends_on = prev;
+            }
+            return Err(err);
+        }
+        Ok(self.get(goal_id).expect("goal exists"))
     }
 
     /// Finds a goal by stable ID.
@@ -1115,6 +1481,7 @@ impl GoalCatalog {
                     source,
                     playbook: Playbook::ActionTrace,
                     status: GoalStatus::Pending,
+                    depends_on: Vec::new(),
                     candidate: None,
                     evidence: Vec::new(),
                     hold_reason: None,
@@ -1153,6 +1520,7 @@ impl GoalCatalog {
                     source,
                     playbook: Playbook::ValueWatchpoint,
                     status: GoalStatus::Pending,
+                    depends_on: Vec::new(),
                     candidate: None,
                     evidence: Vec::new(),
                     hold_reason: None,
@@ -1259,6 +1627,7 @@ impl GoalCatalog {
             .or_else(|| self.framework_id.clone())
             .unwrap_or_else(|| "framework".to_owned());
 
+        let mut pending_deps: Vec<(String, Vec<String>)> = Vec::new();
         for (key, meta) in ids_obj {
             if validate_id(key).is_err() {
                 continue;
@@ -1295,6 +1664,23 @@ impl GoalCatalog {
                 },
                 &mut report,
             );
+            if let Some(arr) = meta.get("depends_on").and_then(Value::as_array) {
+                let mut deps = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!(
+                            "framework table key '{key}' has non-string entry in depends_on"
+                        ));
+                    };
+                    deps.push(s.to_owned());
+                }
+                pending_deps.push((key.clone(), deps));
+            }
+        }
+        for (key, deps) in pending_deps {
+            if self.get(&key).is_some() {
+                self.set_dependencies(&key, deps)?;
+            }
         }
         self.sort_goals_by_source_priority();
         Ok(report)
@@ -1335,6 +1721,7 @@ impl GoalCatalog {
                 source,
                 playbook,
                 status: GoalStatus::Pending,
+                depends_on: Vec::new(),
                 candidate: None,
                 evidence: Vec::new(),
                 hold_reason: None,
@@ -1378,6 +1765,31 @@ impl GoalCatalog {
         domain: Option<&str>,
         kind_hint: Option<TargetKind>,
     ) -> Result<&Goal, String> {
+        self.add_custom_goal_with_dependencies(
+            id,
+            title,
+            description,
+            domain,
+            kind_hint,
+            Vec::new(),
+        )
+    }
+
+    /// Adds a private plain-English custom goal with optional prerequisite goal IDs
+    /// (`depends_on`) validated against the catalog's dependency DAG.
+    ///
+    /// # Errors
+    /// Rejects empty titles, invalid IDs/domains, duplicate IDs, catalog overflow, or
+    /// invalid/unknown/cyclic prerequisite IDs (rolling back the insertion on failure).
+    pub fn add_custom_goal_with_dependencies(
+        &mut self,
+        id: Option<&str>,
+        title: &str,
+        description: &str,
+        domain: Option<&str>,
+        kind_hint: Option<TargetKind>,
+        depends_on: Vec<String>,
+    ) -> Result<&Goal, String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("custom goal requires a non-empty title".into());
@@ -1417,12 +1829,19 @@ impl GoalCatalog {
             source: GoalSource::Custom,
             playbook,
             status: GoalStatus::Pending,
+            depends_on: Vec::new(),
             candidate: None,
             evidence: Vec::new(),
             hold_reason: None,
             held_from_build: None,
             approval: None,
         });
+        if !depends_on.is_empty() {
+            if let Err(err) = self.set_dependencies(&goal_id, depends_on) {
+                self.goals.retain(|g| g.id != goal_id);
+                return Err(err);
+            }
+        }
         self.sort_goals_by_source_priority();
         Ok(self.get(&goal_id).expect("just inserted"))
     }
@@ -2019,7 +2438,10 @@ impl GoalCatalog {
                 .push("Live runtime confirmation recommended for this gameplay goal.".to_owned());
         }
 
-        let next_check = match goal.status {
+        let blocked_by = self.blocked_by(goal);
+        let unblocks = self.dependents_of(&goal.id);
+
+        let mut next_check = match goal.status {
             GoalStatus::Held => {
                 let why = goal.hold_reason.as_deref().unwrap_or("held pending review");
                 format!(
@@ -2053,6 +2475,12 @@ impl GoalCatalog {
             }
             GoalStatus::Pending => recommend_pending_step(goal),
         };
+        if !blocked_by.is_empty() && goal.status == GoalStatus::Pending {
+            next_check = format!(
+                "Blocked on prerequisite goal(s): {} — resolve prerequisites first. {next_check}",
+                blocked_by.join(", ")
+            );
+        }
 
         let ready_to_approve =
             locator_verified_on_build && has_supporting && !has_active_contradiction;
@@ -2065,6 +2493,8 @@ impl GoalCatalog {
             has_stale_evidence,
             locator_verified_on_build,
             ready_to_approve,
+            blocked_by,
+            unblocks,
         }
     }
 
@@ -2088,6 +2518,9 @@ impl GoalCatalog {
             }
             if assessment.has_stale_evidence {
                 counts.stale += 1;
+            }
+            if !assessment.blocked_by.is_empty() {
+                counts.blocked += 1;
             }
             if goal.status.is_exportable_binding() {
                 counts.exportable_approved += 1;
@@ -2189,6 +2622,10 @@ fn validate_candidate_shape(goal_id: &str, cand: &GoalCandidate) -> Result<(), S
                 "goal '{goal_id}': icf_shared target cannot use inline_prologue"
             ));
         }
+    }
+    if let Some(note) = &cand.counterevidence {
+        validate_counterevidence(note)
+            .map_err(|e| format!("goal '{goal_id}' counterevidence: {e}"))?;
     }
     Ok(())
 }
@@ -2334,5 +2771,203 @@ fn humanize_id(id: &str) -> String {
         id.to_owned()
     } else {
         parts.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_build() -> String {
+        "a".repeat(64)
+    }
+
+    fn sample_evidence(build: &str, id: &str) -> EvidenceItem {
+        EvidenceItem {
+            id: id.to_owned(),
+            kind: EvidenceKind::StaticAnchor,
+            stance: EvidenceStance::Supporting,
+            summary: "Direct xref from debug assertion string in synthetic test binary".to_owned(),
+            source_ref: "anchor:0x1000".to_owned(),
+            build: build.to_owned(),
+            project_revision: Some("rev-1".to_owned()),
+            target_value: Some(0x1000),
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn counterevidence_rejects_empty_short_repetitive_and_filler_dismissals() {
+        let bad_cases = [
+            "",
+            "   ",
+            "none",
+            "no rival candidate found",
+            "none found nothing checked ok",
+            "n/a no other candidates here",
+            "looks good to me yes",
+            "test test test test test test test",
+            "short note here ok",
+            "line one\x1bline two with control char",
+            "contains bidi \u{202E} override text inside note",
+        ];
+        for bad in bad_cases {
+            assert!(
+                validate_counterevidence(bad).is_err(),
+                "expected rejection for counterevidence: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn counterevidence_accepts_concrete_rival_or_falsification_checks() {
+        let good = "Checked sibling 0x2400 (UI tooltip formatter); excluded because it only reads the value and never writes the stamina field.";
+        let cleaned = validate_counterevidence(good).expect("concrete counterevidence should pass");
+        assert_eq!(cleaned, good);
+
+        let too_long = "word ".repeat(200);
+        assert!(validate_counterevidence(&too_long).is_err());
+    }
+
+    #[test]
+    fn goal_dag_blocks_until_prerequisite_reaches_lead_and_rejects_cycles() {
+        let build = test_build();
+        let mut cat = GoalCatalog::new_empty(&build, Some("rev-1".to_owned())).unwrap();
+        cat.add_custom_goal(
+            Some("engine.world"),
+            "Locate world singleton",
+            "Find global world pointer",
+            Some("cap.engine"),
+            Some(TargetKind::Data),
+        )
+        .unwrap();
+        cat.add_custom_goal_with_dependencies(
+            Some("player.entity"),
+            "Locate local player entity",
+            "Walk from engine.world to active player",
+            Some("cap.player"),
+            Some(TargetKind::Function),
+            vec!["engine.world".to_owned()],
+        )
+        .unwrap();
+        cat.add_custom_goal_with_dependencies(
+            Some("player.health"),
+            "Locate player health offset",
+            "Find health float offset inside player struct",
+            Some("cap.player"),
+            Some(TargetKind::FieldOffset),
+            vec!["player.entity".to_owned()],
+        )
+        .unwrap();
+
+        // Unknown dependency fails and rolls back insertion cleanly.
+        assert!(cat
+            .add_custom_goal_with_dependencies(
+                Some("orphan.goal"),
+                "Orphan goal",
+                "Depends on missing goal",
+                Some("cap.custom"),
+                None,
+                vec!["does.not.exist".to_owned()],
+            )
+            .is_err());
+        assert!(cat.get("orphan.goal").is_none());
+
+        // Self-dependency and 2-node / 3-node cycles are rejected with rollback.
+        assert!(cat
+            .set_dependencies("engine.world", vec!["engine.world".to_owned()])
+            .is_err());
+        assert!(cat
+            .set_dependencies("engine.world", vec!["player.entity".to_owned()])
+            .is_err());
+        assert!(cat
+            .set_dependencies("engine.world", vec!["player.health".to_owned()])
+            .is_err());
+        assert!(cat.get("engine.world").unwrap().depends_on.is_empty());
+
+        // Topological order puts prerequisites before dependents.
+        let topo = cat.topological_order().unwrap();
+        assert_eq!(
+            topo,
+            vec![
+                "engine.world".to_owned(),
+                "player.entity".to_owned(),
+                "player.health".to_owned()
+            ]
+        );
+
+        // Initially both downstream goals are blocked.
+        let counts = cat.counts();
+        assert_eq!(counts.blocked, 2);
+        let world_assess = cat.assess(cat.get("engine.world").unwrap());
+        assert!(world_assess.blocked_by.is_empty());
+        assert_eq!(world_assess.unblocks, vec!["player.entity".to_owned()]);
+        let entity_assess = cat.assess(cat.get("player.entity").unwrap());
+        assert_eq!(entity_assess.blocked_by, vec!["engine.world".to_owned()]);
+        assert!(entity_assess.next_check.contains("Blocked on prerequisite"));
+
+        // Moving `engine.world` to Lead unblocks `player.entity` (while `player.health` stays blocked).
+        cat.propose_lead(
+            "engine.world",
+            GoalCandidate {
+                kind: TargetKind::Data,
+                rva: Some(0x1000),
+                fn_rva: None,
+                signatures: Vec::new(),
+                contract: None,
+                hook_mechanism: None,
+                icf_shared: false,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked rival global 0x1080; it is only referenced by the audio subsystem."
+                        .to_owned(),
+                ),
+            },
+            vec![sample_evidence(&build, "ev-world")],
+        )
+        .unwrap();
+
+        assert_eq!(cat.counts().blocked, 1);
+        assert!(cat.blocked_by(cat.get("player.entity").unwrap()).is_empty());
+        assert_eq!(
+            cat.blocked_by(cat.get("player.health").unwrap()),
+            vec!["player.entity".to_owned()]
+        );
+    }
+
+    #[test]
+    fn framework_table_imports_optional_depends_on_edges() {
+        let build = test_build();
+        let mut cat = GoalCatalog::new_empty(&build, Some("rev-1".to_owned())).unwrap();
+        let table = serde_json::json!({
+            "format": 1,
+            "library": "mini.ext",
+            "ids": {
+                "player.health": {
+                    "kind": "field_offset",
+                    "domain": "cap.player",
+                    "description": "Health field on player",
+                    "depends_on": ["engine.world"]
+                },
+                "engine.world": {
+                    "kind": "data",
+                    "domain": "cap.engine",
+                    "description": "Global world root"
+                }
+            }
+        });
+        let report = cat
+            .import_framework_table_bytes(table.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(report.added, 2);
+        assert_eq!(
+            cat.get("player.health").unwrap().depends_on,
+            vec!["engine.world".to_owned()]
+        );
+        assert_eq!(
+            cat.blocked_by(cat.get("player.health").unwrap()),
+            vec!["engine.world"]
+        );
     }
 }

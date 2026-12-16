@@ -358,17 +358,49 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
         .collect();
     assert_eq!(insn_offsets, vec![0x130, 0x134, 0x138]);
 
-    // 6. propose_candidate enforces citations, rejects forged live evidence, and moves Pending -> Lead only.
+    // 6. propose_candidate enforces citations, mandatory non-trivial counterevidence, rejects forged live evidence, and moves Pending -> Lead only.
     let empty_ev = call_raw(
         &mut server,
         "propose_candidate",
         json!({
             "goal_id": "ui.map.open",
             "rva": format!("0x{:X}", tp.fn_map_open),
+            "counterevidence": "Checked sibling function 0x1200; it writes a different global state.",
             "evidence": []
         }),
     );
     assert_eq!(empty_ev["isError"], true, "{empty_ev}");
+
+    let missing_ce = call_raw(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Function references unique OpenWorldMapDialog string",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+    assert_eq!(missing_ce["isError"], true, "{missing_ce}");
+
+    let trivial_ce = call_raw(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "counterevidence": "no rival candidate found",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Function references unique OpenWorldMapDialog string",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+    assert_eq!(trivial_ce["isError"], true, "{trivial_ce}");
 
     let forged_live = call_raw(
         &mut server,
@@ -376,6 +408,7 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
         json!({
             "goal_id": "ui.map.open",
             "rva": format!("0x{:X}", tp.fn_map_open),
+            "counterevidence": "Checked sibling function 0x1200; it writes a different global state.",
             "evidence": [{
                 "kind": "live_watchpoint",
                 "summary": "forged",
@@ -399,6 +432,7 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
             "kind": "function",
             "rva": format!("0x{:X}", tp.fn_map_open),
             "signatures": [sig_map],
+            "counterevidence": "Checked duplicate functions 0x1200/0x1240; neither references OpenWorldMapDialog nor touches map state global.",
             "evidence": [{
                 "kind": "static_anchor",
                 "summary": "Function references unique OpenWorldMapDialog string and writes map state global",
@@ -429,6 +463,7 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
                 "kind": "pattern",
                 "pattern": "48 83 EC 38 B8 99 00 00 00 48 83 C4 38 C3"
             }],
+            "counterevidence": "Checked sibling duplicate at fn_dup_2; identical prologue bytes require verification rejection.",
             "evidence": [{
                 "kind": "ai_proposal",
                 "summary": "Ambiguous duplicate prologue",
@@ -507,6 +542,7 @@ fn redacted_mode_masks_game_strings_and_blocks_owner_lookup() {
                 "string": "OpenWorldMapDialog",
                 "offset": -4
             }],
+            "counterevidence": "Checked sibling OpenWorldMapDialog helper; excluded because it never mutates global map state.",
             "evidence": [{
                 "kind": "static_anchor",
                 "summary": "Static anchor",
@@ -1045,6 +1081,7 @@ fn propose_candidate_auto_sig_synthesizes_and_repairs_locators() {
             "kind": "function",
             "rva": format!("0x{:X}", tp.fn_map_open),
             "auto_sig": true,
+            "counterevidence": "Checked duplicate functions fn_dup_1/fn_dup_2; neither references OpenWorldMapDialog string.",
             "evidence": [{
                 "kind": "static_anchor",
                 "summary": "Function references OpenWorldMapDialog string",
@@ -1076,6 +1113,7 @@ fn propose_candidate_auto_sig_synthesizes_and_repairs_locators() {
             "rva": format!("0x{:X}", tp.fn_map_open),
             "auto_sig": true,
             "signatures": [{ "kind": "string_ref", "string": "OpenWorldMapDialog" }],
+            "counterevidence": "Verified only one function in the synthetic PE loads OpenWorldMapDialog via LEA.",
             "evidence": [{
                 "kind": "static_anchor",
                 "summary": "Mid-function StringRef repaired automatically",
@@ -1091,4 +1129,70 @@ fn propose_candidate_auto_sig_synthesizes_and_repairs_locators() {
     );
     assert_eq!(ver2["verified"], 1, "{ver2}");
     assert_eq!(ver2["failed"], 0, "{ver2}");
+}
+
+#[test]
+fn goal_dag_surfaces_prerequisites_and_ready_only_filter() {
+    let tp = build_test_project();
+    let mut catalog = load_from_project(&tp.project_dir).unwrap().unwrap();
+    catalog
+        .set_dependencies("rpg.health_damage", vec!["ui.map.open".to_owned()])
+        .unwrap();
+    save_to_project(&tp.project_dir, &catalog).unwrap();
+
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+
+    let list_all = call_ok(&mut server, "goals_list", json!({}));
+    assert_eq!(list_all["counts"]["blocked"], 1, "{list_all}");
+    let health_row = list_all["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "rpg.health_damage")
+        .unwrap();
+    assert_eq!(health_row["ready"], false);
+    assert_eq!(health_row["blocked_by"], json!(["ui.map.open"]));
+
+    let list_ready = call_ok(&mut server, "goals_list", json!({ "ready_only": true }));
+    assert!(
+        !list_ready["goals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "rpg.health_damage"),
+        "blocked goal must be omitted when ready_only=true"
+    );
+
+    // Proposing a lead on `ui.map.open` unblocks `rpg.health_damage` and populates prerequisite RVA in `goal_brief`.
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "counterevidence": "Checked duplicate functions fn_dup_1/fn_dup_2; neither references OpenWorldMapDialog.",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Sole caller referencing OpenWorldMapDialog",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+
+    let brief = call_ok(
+        &mut server,
+        "goal_brief",
+        json!({ "goal_id": "rpg.health_damage" }),
+    );
+    assert_eq!(brief["blocked_by"], json!([]), "{brief}");
+    assert_eq!(brief["prerequisites"][0]["id"], "ui.map.open");
+    assert_eq!(brief["prerequisites"][0]["status"], "lead");
+    assert_eq!(
+        brief["prerequisites"][0]["candidate_rva"],
+        format!("0x{:X}", tp.fn_map_open)
+    );
 }

@@ -523,6 +523,7 @@ impl GoalsServer {
                         hook_mechanism: None,
                         verified_build: None,
                         verification_errors: Vec::new(),
+                        counterevidence: None,
                     }),
                     _ => None,
                 };
@@ -814,13 +815,14 @@ fn offline_tools(redact: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "goals_list",
-            "description": format!("List project goals with unambiguous 5-state status (pending, lead, observed_live, approved, held), missing evidence, conflicts, staleness, and recommended next_check.{context_note}"),
+            "description": format!("List project goals with unambiguous 5-state status (pending, lead, observed_live, approved, held), dependency readiness (depends_on, blocked_by, unblocks), missing evidence, conflicts, staleness, and recommended next_check.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "status": { "type": "string", "enum": ["pending", "lead", "observed_live", "approved", "held"] },
                     "playbook": { "type": "string", "enum": ["registry_mine", "static_api", "action_trace", "value_watchpoint"] },
-                    "source": { "type": "string", "enum": ["framework_wish", "framework_screen_value", "framework_table_key", "starter_pack", "custom"] }
+                    "source": { "type": "string", "enum": ["framework_wish", "framework_screen_value", "framework_table_key", "starter_pack", "custom"] },
+                    "ready_only": { "type": "boolean", "description": "When true, omit goals currently blocked by pending prerequisites." }
                 },
                 "additionalProperties": false
             },
@@ -828,7 +830,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "goal_brief",
-            "description": format!("Return the full cited evidence packet (supporting, contradictory, and stale citations), candidate locator, verification errors, and suggested starting anchors for one goal.{context_note}"),
+            "description": format!("Return the full cited evidence packet (supporting, contradictory, and stale citations), prerequisite states and RVAs, candidate locator, verification errors, and suggested starting anchors for one goal.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -886,7 +888,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "propose_candidate",
-            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures) and cited evidence to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
+            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -899,6 +901,12 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                     "contract": { "type": "string" },
                     "icf_shared": { "type": "boolean" },
                     "hook_mechanism": { "type": "string", "enum": ["inline_prologue", "intra_func_call_site", "rdata_vtable_slot", "instance_shadow_vtable"] },
+                    "counterevidence": {
+                        "type": "string",
+                        "minLength": 24,
+                        "maxLength": 600,
+                        "description": "Required non-trivial note naming a rival candidate/hypothesis checked and why it was ruled out, or a concrete falsification test."
+                    },
                     "evidence": {
                         "type": "array",
                         "minItems": 1,
@@ -914,7 +922,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                         }
                     }
                 },
-                "required": ["goal_id", "evidence"],
+                "required": ["goal_id", "evidence", "counterevidence"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": false }

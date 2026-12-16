@@ -3098,6 +3098,7 @@ mode="Second"
                     hook_mechanism: None,
                     verified_build: None,
                     verification_errors: Vec::new(),
+                    counterevidence: None,
                 },
                 vec![EvidenceItem {
                     id: "ev-1".into(),
@@ -3336,6 +3337,7 @@ mode="Second"
                     hook_mechanism: None,
                     verified_build: None,
                     verification_errors: Vec::new(),
+                    counterevidence: None,
                 },
                 vec![EvidenceItem {
                     id: "ev-batch".into(),
@@ -3488,6 +3490,7 @@ mode="Second"
                         hook_mechanism: None,
                         verified_build: None,
                         verification_errors: Vec::new(),
+                        counterevidence: None,
                     },
                     vec![EvidenceItem {
                         id: format!("ev-{gid}"),
@@ -3640,6 +3643,7 @@ mode="Second"
                 hook_mechanism: None,
                 verified_build: None,
                 verification_errors: Vec::new(),
+                counterevidence: None,
             },
             vec![EvidenceItem {
                 id: "ev-ui-sync".into(),
