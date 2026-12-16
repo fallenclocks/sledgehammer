@@ -48,6 +48,8 @@
 //!   extraction.
 //! * [`ghidra`] runs bounded Ghidra headless P-Code extraction (`-noanalysis` by
 //!   default, zero C output) and caches validated results per project build.
+//! * [`goals`] manages private per-project Goal Catalogs (`sledgehammer.goals/1`),
+//!   framework wish/table imports, built-in Starter Goal Packs, and the 5-state lifecycle.
 //! * [`live_registry`] reads registries as the game built them: descriptor objects in
 //!   the running process, grouped by vtable, read as name and function or offset.
 //! * [`shrt_writer`] writes the binary runtime table (`.shrt`) that
@@ -99,6 +101,7 @@ pub mod explorer;
 pub mod export;
 pub mod flow;
 pub mod ghidra;
+pub mod goals;
 pub mod held_out;
 pub mod initializers;
 pub mod inventory;

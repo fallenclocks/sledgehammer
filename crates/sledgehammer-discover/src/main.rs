@@ -182,6 +182,11 @@ Private offline projects (share only the report's counts.json):
                                         (hides library::* middleware and unanchored starts
                                         by default); prints counts only and writes private
                                         items to --out when given
+  goals (init | add-pack | add-custom | list | verify | approve | hold)
+        --project <dir> [...] [--json]  manage a project's private Goal Catalog
+                                        (sledgehammer.goals/1): import framework wishes or
+                                        table keys, add Starter Goal Packs or custom goals,
+                                        verify locators, and approve or hold goals
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -426,6 +431,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "anchor-queue" {
         return run_anchor_queue(rest);
+    }
+    if command == "goals" {
+        return run_goals(rest);
     }
     if command == "analyze" {
         return analyze(rest);
@@ -4674,6 +4682,259 @@ fn run_anchor_queue(args: &[String]) -> Result<ExitCode, String> {
         }
         if let Some(step) = &report.next_step {
             println!("  next_step: {step}");
+        }
+        if let Some(out) = out_path {
+            println!("  out: {out}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_goals(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::goals::{open_or_init_project, save_to_project, StarterPackId};
+    use sledgehammer_discover::naming::file_sha256;
+    use sledgehammer_discover::offline::read_private_input;
+    use sledgehammer_discover::run_directions::Directions;
+    use sledgehammer_scan::{PeImage, TargetKind};
+
+    let Some((subcmd, rest)) = args.split_first() else {
+        return Err(
+            "goals: expected subcommand (init, add-pack, add-custom, list, verify, approve, hold)"
+                .into(),
+        );
+    };
+
+    let mut project_dir: Option<&str> = None;
+    let mut exe_path: Option<&str> = None;
+    let mut directions_path: Option<&str> = None;
+    let mut table_path: Option<&str> = None;
+    let mut framework_id: Option<&str> = None;
+    let mut packs: Vec<StarterPackId> = Vec::new();
+    let mut goal_id: Option<&str> = None;
+    let mut title: Option<&str> = None;
+    let mut description: Option<&str> = None;
+    let mut domain: Option<&str> = None;
+    let mut kind_hint: Option<TargetKind> = None;
+    let mut reason: Option<&str> = None;
+    let mut acknowledge_hold = false;
+    let mut out_path: Option<&str> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(
+                    rest.get(i)
+                        .ok_or("goals: --project needs a directory path")?
+                        .as_str(),
+                );
+            }
+            "--exe" => {
+                i += 1;
+                exe_path = Some(rest.get(i).ok_or("goals: --exe needs a path")?.as_str());
+            }
+            "--directions" => {
+                i += 1;
+                directions_path = Some(
+                    rest.get(i)
+                        .ok_or("goals: --directions needs a file path")?
+                        .as_str(),
+                );
+            }
+            "--table" => {
+                i += 1;
+                table_path = Some(
+                    rest.get(i)
+                        .ok_or("goals: --table needs a file path")?
+                        .as_str(),
+                );
+            }
+            "--framework" => {
+                i += 1;
+                framework_id = Some(
+                    rest.get(i)
+                        .ok_or("goals: --framework needs an ID")?
+                        .as_str(),
+                );
+            }
+            "--pack" => {
+                i += 1;
+                let raw = rest.get(i).ok_or("goals: --pack needs a pack ID")?;
+                let pack = StarterPackId::parse_id(raw).ok_or_else(|| {
+                    format!(
+                        "goals: unknown starter pack '{raw}' (expected jackpot, core_framework, or rpg_starter)"
+                    )
+                })?;
+                packs.push(pack);
+            }
+            "--goal" | "--id" => {
+                i += 1;
+                goal_id = Some(rest.get(i).ok_or("goals: --goal needs an ID")?.as_str());
+            }
+            "--title" => {
+                i += 1;
+                title = Some(rest.get(i).ok_or("goals: --title needs text")?.as_str());
+            }
+            "--description" => {
+                i += 1;
+                description = Some(
+                    rest.get(i)
+                        .ok_or("goals: --description needs text")?
+                        .as_str(),
+                );
+            }
+            "--domain" => {
+                i += 1;
+                domain = Some(
+                    rest.get(i)
+                        .ok_or("goals: --domain needs a domain")?
+                        .as_str(),
+                );
+            }
+            "--kind" => {
+                i += 1;
+                let raw = rest.get(i).ok_or("goals: --kind needs a target kind")?;
+                kind_hint = Some(match raw.to_ascii_lowercase().as_str() {
+                    "function" | "fn" => TargetKind::Function,
+                    "data" | "global" => TargetKind::Data,
+                    "vtable" => TargetKind::Vtable,
+                    "field_offset" | "field" => TargetKind::FieldOffset,
+                    _ => {
+                        return Err(format!(
+                            "goals: unknown --kind '{raw}' (expected function, data, vtable, or field_offset)"
+                        ))
+                    }
+                });
+            }
+            "--reason" => {
+                i += 1;
+                reason = Some(rest.get(i).ok_or("goals: --reason needs text")?.as_str());
+            }
+            "--acknowledge-hold" => acknowledge_hold = true,
+            "--out" => {
+                i += 1;
+                out_path = Some(rest.get(i).ok_or("goals: --out needs a path")?.as_str());
+            }
+            "--json" => json = true,
+            other => return Err(format!("goals {subcmd}: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_dir = Path::new(project_dir.ok_or("goals: requires --project <dir>")?);
+    let (mut catalog, _reconciled) = open_or_init_project(project_dir)?;
+
+    match subcmd.as_str() {
+        "init" => {
+            if let Some(fw) = framework_id {
+                catalog.framework_id = Some(fw.to_owned());
+            }
+            if let Some(path) = directions_path {
+                let bytes = read_private_input(Path::new(path))?;
+                let dirs = Directions::parse(&bytes)?;
+                catalog.import_run_directions(&dirs);
+            }
+            if let Some(path) = table_path {
+                let bytes = read_private_input(Path::new(path))?;
+                catalog.import_framework_table_bytes(&bytes)?;
+            }
+            for pack in packs {
+                catalog.add_starter_pack(pack);
+            }
+            save_to_project(project_dir, &catalog)?;
+        }
+        "add-pack" => {
+            if packs.is_empty() {
+                return Err("goals add-pack: requires at least one --pack <id>".into());
+            }
+            for pack in packs {
+                catalog.add_starter_pack(pack);
+            }
+            save_to_project(project_dir, &catalog)?;
+        }
+        "add-custom" => {
+            let title = title.ok_or("goals add-custom: requires --title <text>")?;
+            catalog.add_custom_goal(
+                goal_id,
+                title,
+                description.unwrap_or(""),
+                domain,
+                kind_hint,
+            )?;
+            save_to_project(project_dir, &catalog)?;
+        }
+        "list" => {}
+        "verify" => {
+            let exe = exe_path.ok_or("goals verify: requires --exe <game.exe>")?;
+            let bytes = std::fs::read(exe).map_err(|e| format!("{exe}: {e}"))?;
+            let build = file_sha256(&bytes);
+            let img = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+            if let Some(id) = goal_id {
+                let res = catalog.verify_goal(id, &img, &build)?;
+                save_to_project(project_dir, &catalog)?;
+                if !res.ok {
+                    return Err(format!(
+                        "goals verify: '{}' failed ({})",
+                        res.goal_id,
+                        res.errors.join("; ")
+                    ));
+                }
+            } else {
+                catalog.verify_all(&img, &build)?;
+                save_to_project(project_dir, &catalog)?;
+            }
+        }
+        "approve" => {
+            let exe = exe_path.ok_or("goals approve: requires --exe <game.exe>")?;
+            let id = goal_id.ok_or("goals approve: requires --goal <id>")?;
+            let why = reason.ok_or("goals approve: requires --reason <text>")?;
+            let bytes = std::fs::read(exe).map_err(|e| format!("{exe}: {e}"))?;
+            let build = file_sha256(&bytes);
+            let img = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+            catalog.approve_goal(id, why, acknowledge_hold, &img, &build)?;
+            save_to_project(project_dir, &catalog)?;
+        }
+        "hold" => {
+            let id = goal_id.ok_or("goals hold: requires --goal <id>")?;
+            let why = reason.ok_or("goals hold: requires --reason <text>")?;
+            catalog.hold_goal(id, why)?;
+            save_to_project(project_dir, &catalog)?;
+        }
+        other => {
+            return Err(format!(
+                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, verify, approve, or hold)"
+            ))
+        }
+    }
+
+    if let Some(out) = out_path {
+        write_pretty_json_atomic(out, &catalog)?;
+    }
+
+    let counts = catalog.counts();
+    if json {
+        print(&counts)?;
+    } else {
+        println!(
+            "goals: {} total (approved={}, held={}, conflicts={}, stale={})",
+            counts.total,
+            counts.exportable_approved,
+            counts.exportable_held,
+            counts.with_conflicts,
+            counts.stale,
+        );
+        for goal in &catalog.goals {
+            let assess = catalog.assess(goal);
+            println!(
+                "  [{:<13}] {:<28} ({}, {}) — {}",
+                goal.status.as_str(),
+                goal.id,
+                goal.playbook.as_str(),
+                goal.source.kind_name(),
+                assess.next_check,
+            );
         }
         if let Some(out) = out_path {
             println!("  out: {out}");
