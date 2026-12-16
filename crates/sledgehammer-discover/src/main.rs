@@ -9,6 +9,7 @@ mod directions_cli;
 mod guide_stream;
 mod pack_cli;
 mod trials_cli;
+mod watch_cli;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -191,7 +192,7 @@ Private offline projects (share only the report's counts.json):
                                         depend, list, brief, search, inspect, struct-slice,
                                         decompile, propose, auto-sig, verify, judge,
                                         replication-log, approval-request, approvals,
-                                        approval-decide, plan, export-preview, export,
+                                        approval-decide, watch, plan, export-preview, export,
                                         sync-preview, sync-apply, agent-prompt, approve,
                                         hold (use `goals --help`)
   skill <install|status|print> [--target claude|codex|antigravity|agents] [--dir <path>]
@@ -4767,6 +4768,9 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
         Some("approval-decide") => {
             "Usage: sledgehammer-discover goals approval-decide --project <dir> (--request-id <id> --decision approve|hold|reject|needs_live_check | --all-clear) --reason <text> [--exe <game.exe>] [--acknowledge-hold] [--json]\n\nMaintainer command to decide one approval request (or batch-approve all Clear & Ready requests). Approving always re-verifies every signature against `--exe` before writing `goals.json` and `decisions.jsonl`."
         }
+        Some("watch") => {
+            "Usage: sledgehammer-discover goals watch <status|scan|candidates|write|arm|hits|stop|promote> --project <dir> [--exe <game.exe>] [--pipe <name>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--redact] [--json]\n\nGuided live memscan, DR0-DR3 hardware watchpoints, disk-verified FieldInsn promotion (with automatic sibling struct_slice fan-out and ObservedLive update), strictly gated by engine-pack hazards. Run `goals watch --help` for full action flags."
+        }
         Some("plan") => {
             "Usage: sledgehammer-discover goals plan --project <dir> --goal <id> [--exe <game.exe>] [--pack <engine_pack.json>]... [--title <id>] [--install <dir>] [--json]"
         }
@@ -4792,7 +4796,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
         }
         _ => {
-            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  watch           Guided live memscan, hardware watchpoints, FieldInsn promotion & struct slicing\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
         }
     }
 }
@@ -4841,6 +4845,9 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     }
     if subcmd == "approval-decide" {
         return approvals_cli::run_goals_approval_decide(rest);
+    }
+    if subcmd == "watch" {
+        return watch_cli::run_goals_watch(rest);
     }
     if matches!(
         subcmd.as_str(),

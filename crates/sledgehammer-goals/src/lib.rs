@@ -11,5 +11,6 @@ pub mod approvals;
 pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;
+pub mod live_watch;
 pub mod skill;
 pub mod sync;

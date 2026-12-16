@@ -575,6 +575,36 @@ impl GoalsServer {
                     Ok(updated) => {
                         let status_str = updated.status.as_str().to_owned();
                         self.workspace.save_goals()?;
+                        let _ = sledgehammer_discover::approvals::record_replication_attempt(
+                            self.workspace.project_dir(),
+                            sledgehammer_discover::approvals::NewReplicationAttempt {
+                                goal_id: goal_id.clone(),
+                                strategy: sledgehammer_discover::approvals::ReplicationStrategy::LiveWatchpoint,
+                                hypothesis: format!(
+                                    "Hardware watchpoint should trap field access at 0x{:X} (+0x{:X}).",
+                                    insn_rva.unwrap_or(0),
+                                    offset_bytes.unwrap_or(0)
+                                ),
+                                command: format!(
+                                    "live_promote_watchpoint goal_id={goal_id} insn_rva=0x{:X}",
+                                    insn_rva.unwrap_or(0)
+                                ),
+                                outcome: sledgehammer_discover::approvals::ReplicationOutcome::Confirmed,
+                                summary: format!(
+                                    "Promoted FieldInsn at 0x{:X} (fn 0x{:X}, +0x{:X}, {hit_count} hits).",
+                                    insn_rva.unwrap_or(0),
+                                    fn_rva.unwrap_or(0),
+                                    offset_bytes.unwrap_or(0)
+                                ),
+                                evidence_refs: vec![format!(
+                                    "watchpoint:fn:0x{:08X}@0x{:X}",
+                                    fn_rva.unwrap_or(0),
+                                    insn_rva.unwrap_or(0)
+                                )],
+                                suggested_human_test: None,
+                                recorded_by: "auto:mcp_watch_promote".into(),
+                            },
+                        );
                         Some(json!({
                             "goal_id": goal_id,
                             "status": status_str,
