@@ -1236,6 +1236,7 @@ mod tests {
                 hook_mechanism: None,
                 verified_build: None,
                 verification_errors: Vec::new(),
+                counterevidence: None,
             },
             vec![EvidenceItem {
                 id: "ev-sync-1".into(),

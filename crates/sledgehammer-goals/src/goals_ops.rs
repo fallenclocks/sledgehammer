@@ -17,8 +17,9 @@ use sledgehammer_scan::{
 };
 
 use crate::goals::{
-    open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance, Goal,
-    GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook, GOALS_FILENAME,
+    open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
+    EvidenceStance, Goal, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
+    GOALS_FILENAME,
 };
 use sledgehammer_index::{
     anchor_queue::{
@@ -458,7 +459,8 @@ impl GoalWorkspace {
         disk.map(|s| self.redact_text(s))
     }
 
-    /// Lists project goals with unambiguous 5-state status, missing evidence, conflicts, and next check.
+    /// Lists project goals with unambiguous 5-state status, dependency readiness, missing
+    /// evidence, conflicts, and next check.
     ///
     /// # Errors
     /// Returns an error if `<project>/goals.json` cannot be reloaded.
@@ -467,16 +469,53 @@ impl GoalWorkspace {
         let status_filter = args.get("status").and_then(Value::as_str);
         let playbook_filter = args.get("playbook").and_then(Value::as_str);
         let source_filter = args.get("source").and_then(Value::as_str);
+        let ready_only = args
+            .get("ready_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        let goals: Vec<Value> = self
+        let topo_rank: BTreeMap<String, usize> = self
+            .catalog
+            .topological_order()
+            .unwrap_or_else(|_| self.catalog.goals.iter().map(|g| g.id.clone()).collect())
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+
+        let mut matching: Vec<(&Goal, crate::goals::GoalAssessment, usize)> = self
             .catalog
             .goals
             .iter()
-            .filter(|g| status_filter.is_none_or(|s| g.status.as_str() == s))
-            .filter(|g| playbook_filter.is_none_or(|p| g.playbook.as_str() == p))
-            .filter(|g| source_filter.is_none_or(|s| g.source.kind_name() == s))
-            .map(|g| {
+            .enumerate()
+            .filter(|(_, g)| status_filter.is_none_or(|s| g.status.as_str() == s))
+            .filter(|(_, g)| playbook_filter.is_none_or(|p| g.playbook.as_str() == p))
+            .filter(|(_, g)| source_filter.is_none_or(|s| g.source.kind_name() == s))
+            .filter_map(|(idx, g)| {
                 let assess = self.catalog.assess(g);
+                if ready_only && !assess.blocked_by.is_empty() {
+                    return None;
+                }
+                let rank = topo_rank.get(&g.id).copied().unwrap_or(idx);
+                Some((g, assess, rank))
+            })
+            .collect();
+
+        // Keep unblocked goals ahead of blocked ones while preserving topological & source priority.
+        matching.sort_by_key(|(_, assess, rank)| (!assess.blocked_by.is_empty(), *rank));
+
+        let goals: Vec<Value> = matching
+            .into_iter()
+            .map(|(g, assess, _)| {
+                let counterevidence = g.candidate.as_ref().and_then(|c| {
+                    c.counterevidence.as_deref().map(|note| {
+                        if self.redact {
+                            "[redacted]".to_owned()
+                        } else {
+                            note.to_owned()
+                        }
+                    })
+                });
                 json!({
                     "id": g.id,
                     "title": g.title,
@@ -486,8 +525,13 @@ impl GoalWorkspace {
                     "source": g.source.kind_name(),
                     "playbook": g.playbook.as_str(),
                     "status": g.status.as_str(),
+                    "depends_on": g.depends_on,
+                    "blocked_by": assess.blocked_by,
+                    "unblocks": assess.unblocks,
+                    "ready": assess.blocked_by.is_empty(),
                     "candidate_rva": g.candidate.as_ref().and_then(|c| c.rva).map(|v| format!("0x{v:X}")),
                     "signatures": g.candidate.as_ref().map_or(0, |c| c.signatures.len()),
+                    "counterevidence": counterevidence,
                     "evidence_count": g.evidence.len(),
                     "hold_reason": g.hold_reason,
                     "missing_evidence": assess.missing_evidence,
@@ -512,7 +556,8 @@ impl GoalWorkspace {
         }))
     }
 
-    /// Returns the full cited evidence packet and playbook-matched anchor suggestions for one goal.
+    /// Returns the full cited evidence packet, prerequisite states, and playbook-matched anchor
+    /// suggestions for one goal.
     ///
     /// # Errors
     /// Returns an error if `goal_id` is missing or unknown.
@@ -525,6 +570,21 @@ impl GoalWorkspace {
             .ok_or_else(|| format!("unknown goal '{goal_id}'"))?
             .clone();
         let assess = self.catalog.assess(&goal);
+        let prerequisites: Vec<Value> = goal
+            .depends_on
+            .iter()
+            .filter_map(|dep_id| {
+                let dep = self.catalog.get(dep_id)?;
+                let dep_assess = self.catalog.assess(dep);
+                Some(json!({
+                    "id": dep.id,
+                    "status": dep.status.as_str(),
+                    "kind": dep.kind.as_str(),
+                    "candidate_rva": dep.candidate.as_ref().and_then(|c| c.rva).map(|v| format!("0x{v:X}")),
+                    "verified": dep_assess.locator_verified_on_build,
+                }))
+            })
+            .collect();
         let suggested_anchors = self.suggested_anchors_for_goal(&goal, 8);
         if self.redact {
             redact_goal_for_output(&mut goal);
@@ -546,6 +606,10 @@ impl GoalWorkspace {
             "revision": self.revision,
             "redacted": self.redact,
             "goal": goal,
+            "depends_on": goal.depends_on,
+            "blocked_by": assess.blocked_by,
+            "unblocks": assess.unblocks,
+            "prerequisites": prerequisites,
             "assessment": assess,
             "supporting_evidence": supporting,
             "contradictory_evidence": contradictory,
@@ -1456,6 +1520,12 @@ impl GoalWorkspace {
             ),
         };
 
+        let raw_counterevidence = args.get("counterevidence").and_then(Value::as_str).ok_or(
+            "counterevidence (non-trivial rival candidate check or falsification note) is required",
+        )?;
+        let counterevidence = validate_counterevidence(raw_counterevidence)
+            .map_err(|e| format!("propose_candidate counterevidence rejected: {e}"))?;
+
         let raw_ev = args
             .get("evidence")
             .and_then(Value::as_array)
@@ -1565,6 +1635,7 @@ impl GoalWorkspace {
             hook_mechanism,
             verified_build: None,
             verification_errors: Vec::new(),
+            counterevidence: Some(counterevidence),
         };
 
         let updated = self
@@ -1574,11 +1645,21 @@ impl GoalWorkspace {
         self.save_goals()?;
         let assess = self.catalog.assess(&updated);
         let sig_count = updated.candidate.as_ref().map_or(0, |c| c.signatures.len());
+        let counterevidence_out = updated.candidate.as_ref().and_then(|c| {
+            c.counterevidence.as_deref().map(|note| {
+                if self.redact {
+                    "[redacted]".to_owned()
+                } else {
+                    note.to_owned()
+                }
+            })
+        });
         Ok(json!({
             "goal_id": updated.id,
             "status": updated.status.as_str(),
             "signatures_attached": sig_count,
             "auto_synthesized": auto_synthesized,
+            "counterevidence": counterevidence_out,
             "hold_reason": updated.hold_reason,
             "assessment": assess,
             "note": "Saved to goals.json. AI proposals only reach Lead (or Held on conflict); run verify_candidates and let the maintainer explicitly Approve.",
@@ -1979,13 +2060,13 @@ pub fn render_agent_prompt(
     };
     let auto_sig_hint = if exe_path.is_some() {
         format!(
-            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA>{exe_flag} --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --json`\n\
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA>{exe_flag} --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --json`\n\
                `{bin} goals verify --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
                (Tip: `--auto-sig` deterministically synthesizes verified patterns, repaired `string_ref` offsets, vtable slots, and RIP-relative `data` locators without exposing raw EXE bytes; for PowerShell, prefer `--auto-sig` or `--sig-string \"<exact>\"` over nested JSON quotes. You can also run `{bin} goals auto-sig --project \"{proj}\"{exe_flag} --all-leads --json`.)"
         )
     } else {
         format!(
-            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig-string \"<unique_string>\" --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --json`\n\
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig-string \"<unique_string>\" --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --json`\n\
                (Tip: avoid nested JSON quotes in PowerShell by using `--sig-string` or `--sig-file`; the maintainer will run `goals auto-sig --all-leads` or Desktop's Auto-generate signature to synthesize exact offsets, patterns, and RIP-relative `data` locators.)"
         )
     };
@@ -1999,12 +2080,13 @@ Project: `{proj}`\n\
 Hard rules:\n\
 - NEVER inspect raw game EXE bytes, run disassembly/strings tools directly on the EXE, or open benchmark answer keys (`*_addresses.json`, `oracle.json`).\n\
 - Only use the `sledgehammer-discover goals` commands below (append `--help` to any subcommand for its exact flags).\n\
-- Every candidate proposal must cite verifiable evidence (`--source-ref` and `--summary`). Proposals only move a goal to `Lead` (or `Held` on conflict); only the maintainer can run `goals approve`.\n\
+- Every candidate proposal must cite verifiable evidence (`--source-ref` and `--summary`) AND a non-trivial `--counterevidence` check (naming a rival candidate you ruled out or a concrete falsification test). Proposals only move a goal to `Lead` (or `Held` on conflict); only the maintainer can run `goals approve`.\n\
+- Work in prerequisite order: solve unblocked goals (`blocked_by: []`) first so their verified RVAs unblock dependent goals.\n\
 \n\
 Workflow commands:\n\
-1. List open goals:\n\
+1. List open goals (unblocked goals appear first; use `--ready-only` to hide blocked goals):\n\
    `{bin} goals list --project \"{proj}\"`\n\
-2. Read one goal's evidence packet & suggested anchors:\n\
+2. Read one goal's evidence packet, prerequisite RVAs, and suggested anchors:\n\
    `{bin} goals brief --project \"{proj}\" --goal <goal_id>{redact_flag} --json`\n\
 3. Search balanced anchors (API boundaries, RTTI, strings, registries, reflection):\n\
    `{bin} goals search --project \"{proj}\" --query <term_or_rva>{redact_flag} --json`\n\
@@ -2018,7 +2100,7 @@ Workflow commands:\n\
    `{bin} goals plan --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
    `{bin} goals export-preview --project \"{proj}\" --json`\n\
 \n\
-Start by listing the goals, pick the highest-priority `pending` goal with strong static anchors, investigate it, and report verified `Lead` candidates ready for maintainer review."
+Start by listing the goals, pick the highest-priority unblocked `pending` goal with strong static anchors, investigate it, and report verified `Lead` candidates ready for maintainer review."
     )
 }
 
@@ -2887,6 +2969,9 @@ pub fn redact_goal_for_output(goal: &mut Goal) {
                 }
                 Signature::Pattern { .. } => {}
             }
+        }
+        if cand.counterevidence.is_some() {
+            cand.counterevidence = Some("[redacted]".to_owned());
         }
     }
     for ev in &mut goal.evidence {

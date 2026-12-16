@@ -4700,9 +4700,14 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals add-pack --project <dir> --pack jackpot|core_framework|rpg_starter [--pack ...] [--json]"
         }
         Some("add-custom") => {
-            "Usage: sledgehammer-discover goals add-custom --project <dir> --title <text> [--goal <id>] [--description <text>] [--domain <cap.domain>] [--kind function|data|vtable|field_offset] [--json]"
+            "Usage: sledgehammer-discover goals add-custom --project <dir> --title <text> [--goal <id>] [--description <text>] [--domain <cap.domain>] [--kind function|data|vtable|field_offset] [--depends-on <goal_id>]... [--json]"
         }
-        Some("list") => "Usage: sledgehammer-discover goals list --project <dir> [--json]",
+        Some("depend") => {
+            "Usage: sledgehammer-discover goals depend --project <dir> --goal <id> (--depends-on <goal_id>... | --clear) [--json]\n\nSets or clears prerequisite goal IDs on a goal after validating the dependency DAG has no cycles."
+        }
+        Some("list") => {
+            "Usage: sledgehammer-discover goals list --project <dir> [--ready-only] [--json]"
+        }
         Some("brief") => {
             "Usage: sledgehammer-discover goals brief --project <dir> --goal <id> [--exe <game.exe>] [--redact] [--json]"
         }
@@ -4716,7 +4721,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals struct-slice --project <dir> [--rva <0x...>] [--owner <class>] [--base-reg 0..15] [--insn-rva <0x...>] [--exe <game.exe>] [--limit N] [--redact] [--json]"
         }
         Some("propose") => {
-            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
+            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
         }
         Some("auto-sig") => {
             "Usage: sledgehammer-discover goals auto-sig --project <dir> --exe <game.exe> (--goal <id> | --all-leads) [--json]\n\nDeterministically synthesizes or repairs verified fallback signatures (repaired StringRef offsets, unique function patterns, RTTI vtable slots, RIP-relative data/vtable patterns, and unambiguous FieldInsn locators) and runs verification immediately."
@@ -4743,7 +4748,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
         }
         _ => {
-            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal\n  list            List goals and their lifecycle state\n  brief           Show one goal's evidence packet and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  propose         Attach a Lead candidate + cited evidence (supports --auto-sig, --sig-string, --sig-file)\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
         }
     }
 }
@@ -4757,7 +4762,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
+            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
                 .into(),
         );
     };
@@ -4798,6 +4803,9 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     let mut description: Option<&str> = None;
     let mut domain: Option<&str> = None;
     let mut kind_hint: Option<TargetKind> = None;
+    let mut depends_on: Vec<String> = Vec::new();
+    let mut clear_deps = false;
+    let mut ready_only = false;
     let mut reason: Option<&str> = None;
     let mut acknowledge_hold = false;
     let mut out_path: Option<&str> = None;
@@ -4891,6 +4899,15 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
                     }
                 });
             }
+            "--depends-on" => {
+                i += 1;
+                let dep = rest
+                    .get(i)
+                    .ok_or("goals: --depends-on needs a prerequisite goal ID")?;
+                depends_on.push(dep.clone());
+            }
+            "--clear" => clear_deps = true,
+            "--ready-only" => ready_only = true,
             "--reason" => {
                 i += 1;
                 reason = Some(rest.get(i).ok_or("goals: --reason needs text")?.as_str());
@@ -4939,13 +4956,25 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         }
         "add-custom" => {
             let title = title.ok_or("goals add-custom: requires --title <text>")?;
-            catalog.add_custom_goal(
+            catalog.add_custom_goal_with_dependencies(
                 goal_id,
                 title,
                 description.unwrap_or(""),
                 domain,
                 kind_hint,
+                depends_on,
             )?;
+            save_to_project(project_dir, &catalog)?;
+        }
+        "depend" => {
+            let id = goal_id.ok_or("goals depend: requires --goal <id>")?;
+            if clear_deps && !depends_on.is_empty() {
+                return Err("goals depend: pass either --depends-on <id> or --clear, not both".into());
+            }
+            if !clear_deps && depends_on.is_empty() {
+                return Err("goals depend: requires --depends-on <id> (repeatable) or --clear".into());
+            }
+            catalog.set_dependencies(id, if clear_deps { Vec::new() } else { depends_on })?;
             save_to_project(project_dir, &catalog)?;
         }
         "list" => {}
@@ -4987,7 +5016,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         }
         other => {
             return Err(format!(
-                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, or hold)"
+                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, or hold)"
             ))
         }
     }
@@ -5001,21 +5030,37 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         print(&counts)?;
     } else {
         println!(
-            "goals: {} total (approved={}, held={}, conflicts={}, stale={})",
+            "goals: {} total (approved={}, held={}, blocked={}, conflicts={}, stale={})",
             counts.total,
             counts.exportable_approved,
             counts.exportable_held,
+            counts.blocked,
             counts.with_conflicts,
             counts.stale,
         );
-        for goal in &catalog.goals {
-            let assess = catalog.assess(goal);
+        let topo_order = catalog
+            .topological_order()
+            .unwrap_or_else(|_| catalog.goals.iter().map(|g| g.id.clone()).collect());
+        let mut ordered: Vec<_> = topo_order
+            .iter()
+            .filter_map(|id| catalog.get(id))
+            .map(|g| (g, catalog.assess(g)))
+            .filter(|(_, assess)| !ready_only || assess.blocked_by.is_empty())
+            .collect();
+        ordered.sort_by_key(|(_, assess)| !assess.blocked_by.is_empty());
+        for (goal, assess) in ordered {
+            let blocked_tag = if assess.blocked_by.is_empty() {
+                String::new()
+            } else {
+                format!(" [blocked: {}]", assess.blocked_by.join(", "))
+            };
             println!(
-                "  [{:<13}] {:<28} ({}, {}) — {}",
+                "  [{:<13}] {:<28} ({}, {}){} — {}",
                 goal.status.as_str(),
                 goal.id,
                 goal.playbook.as_str(),
                 goal.source.kind_name(),
+                blocked_tag,
                 assess.next_check,
             );
         }
@@ -5184,6 +5229,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut evidence_kind: Option<String> = None;
     let mut source_ref: Option<String> = None;
     let mut summary: Option<String> = None;
+    let mut counterevidence: Option<String> = None;
     let mut cli_bin: Option<String> = None;
     let mut json_flag = false;
 
@@ -5394,6 +5440,14 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 i += 1;
                 summary = Some(rest.get(i).ok_or("goals: --summary needs text")?.clone());
             }
+            "--counterevidence" => {
+                i += 1;
+                counterevidence = Some(
+                    rest.get(i)
+                        .ok_or("goals propose: --counterevidence needs a rival candidate check or falsification note")?
+                        .clone(),
+                );
+            }
             "--bin" => {
                 i += 1;
                 cli_bin = Some(
@@ -5481,6 +5535,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 "contract": contract,
                 "icf_shared": icf_shared,
                 "hook_mechanism": hook_mechanism,
+                "counterevidence": counterevidence,
                 "evidence": evidence,
             });
             if auto_sig {
