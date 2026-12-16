@@ -34,6 +34,8 @@ pub enum Origin {
     StringOwner,
     /// Owner of a call or load targeting a statically imported API slot.
     ImportCaller,
+    /// Candidate recovered from a build-verified in-memory harvest of the running image.
+    LiveHarvest,
 }
 
 /// Evidence for a candidate start. Its detailed references are in the harvest.
@@ -78,6 +80,22 @@ pub struct ModuleIndex {
     pub(crate) names: BTreeMap<String, BTreeSet<Rva>>,
 }
 
+fn parse_checked(bytes: &[u8]) -> Result<PeImage<'_>, String> {
+    let image = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+    // Reject impossible sizes before the harvester enumerates the exception
+    // directory or adds a byte offset to a section's RVA.
+    if image.runtime_function_count() > bytes.len() / 12
+        || image.sections().iter().any(|s| {
+            s.virtual_address
+                .checked_add(s.virtual_size.max(s.raw_size))
+                .is_none()
+        })
+    {
+        return Err("invalid module section or exception directory size".into());
+    }
+    Ok(image)
+}
+
 impl ModuleIndex {
     /// Index a PE file without loading or executing it.
     ///
@@ -87,34 +105,88 @@ impl ModuleIndex {
         Self::decode_hashed(bytes, &file_sha256(bytes))
     }
 
+    /// Index a PE file using a build-verified in-memory [`Harvest`] (for example from
+    /// `sledgehammer-recorder`'s single-boot `harvest_image`), so packed code sections,
+    /// live vtables, and runtime-populated module registries become first-class indexed
+    /// facts while retaining the on-disk file's SHA-256 build identity.
+    ///
+    /// # Errors
+    /// Returns an error for malformed images or a harvest that fails consistency or
+    /// build-digest checks.
+    pub fn decode_with_harvest(bytes: &[u8], harvest: Harvest) -> Result<Self, String> {
+        Self::decode_hashed_with_harvest(bytes, &file_sha256(bytes), harvest)
+    }
+
+    /// `true` when this index was built from an in-memory harvest rather than disk bytes alone.
+    #[must_use]
+    pub fn is_live_harvest(&self) -> bool {
+        self.harvest.taken != "disk"
+            || self
+                .functions
+                .values()
+                .any(|f| f.origins.contains(&Origin::LiveHarvest))
+    }
+
     /// The project reader already hashed these exact bytes for cache lookup.
     pub(crate) fn decode_hashed(bytes: &[u8], sha256: &str) -> Result<Self, String> {
-        let image = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
-        // Reject impossible sizes before the harvester enumerates the exception
-        // directory or adds a byte offset to a section's RVA.
-        if image.runtime_function_count() > bytes.len() / 12
-            || image.sections().iter().any(|s| {
-                s.virtual_address
-                    .checked_add(s.virtual_size.max(s.raw_size))
-                    .is_none()
-            })
-        {
-            return Err("invalid module section or exception directory size".into());
-        }
+        let image = parse_checked(bytes)?;
         let harvest = harvest_image(&image, sha256, "disk");
+        Self::build_from_harvest(&image, sha256, harvest, false)
+    }
+
+    /// Index an already-hashed PE file using a build-verified in-memory [`Harvest`].
+    pub(crate) fn decode_hashed_with_harvest(
+        bytes: &[u8],
+        sha256: &str,
+        harvest: Harvest,
+    ) -> Result<Self, String> {
+        let image = parse_checked(bytes)?;
+        harvest.check(sha256)?;
+        Self::build_from_harvest(&image, sha256, harvest, true)
+    }
+
+    fn build_from_harvest(
+        image: &PeImage<'_>,
+        sha256: &str,
+        harvest: Harvest,
+        from_live_harvest: bool,
+    ) -> Result<Self, String> {
         let mut functions = BTreeMap::<Rva, Function>::new();
-        let mut record = |rva: Rva, origin| {
-            if image.is_code(u64::from(rva.0)) && image.read(rva, 1).is_some() {
+        let size_of_image = u64::from(image.size_of_image());
+        let mut record_disk = |rva: Rva, origin| {
+            let ok = if from_live_harvest {
+                image.is_code(u64::from(rva.0))
+            } else {
+                image.is_code(u64::from(rva.0)) && image.read(rva, 1).is_some()
+            };
+            if ok {
                 functions.entry(rva).or_default().origins.insert(origin);
             }
         };
         for range in (0..image.runtime_function_count()).filter_map(|i| image.runtime_function(i)) {
             // Chained fragments belong to the primary function.
             match image.function_start(range.begin) {
-                Some(start) => record(start, Origin::Unwind),
-                None => record(Rva(range.begin), Origin::UnresolvedRange),
+                Some(start) => record_disk(start, Origin::Unwind),
+                None => record_disk(Rva(range.begin), Origin::UnresolvedRange),
             }
         }
+        // Harvest-sourced RVAs on packed images can reside in sections whose raw bytes
+        // are absent on disk or whose execute flags are granted only at runtime; accept
+        // any non-zero RVA inside the mapped image when `from_live_harvest` is active.
+        let mut record = |rva: Rva, origin| {
+            let ok = if from_live_harvest {
+                rva.0 != 0 && u64::from(rva.0) < size_of_image
+            } else {
+                image.is_code(u64::from(rva.0)) && image.read(rva, 1).is_some()
+            };
+            if ok {
+                let entry = functions.entry(rva).or_default();
+                entry.origins.insert(origin);
+                if from_live_harvest {
+                    entry.origins.insert(Origin::LiveHarvest);
+                }
+            }
+        };
         for &(caller, target) in &harvest.graph.calls {
             record(Rva(caller), Origin::Caller);
             record(Rva(target), Origin::DirectTarget);
