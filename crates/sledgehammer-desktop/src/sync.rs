@@ -301,6 +301,12 @@ fn read_json_object_and_hash(
     label: &str,
 ) -> Result<(Vec<u8>, String), String> {
     let bytes = read_bounded_plain(root, rel, limit, label)?;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(format!(
+            "{label} ({}) starts with a UTF-8 BOM (EF BB BF). Re-save it as UTF-8 without BOM (avoid Windows PowerShell 5.1 Set-Content -Encoding UTF8).",
+            rel.display()
+        ));
+    }
     let parsed: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{label} ({}) is not valid JSON: {e}", rel.display()))?;
     if !parsed.is_object() {
@@ -1576,5 +1582,20 @@ print(json.dumps(summary))
                 .trim(),
             "main"
         );
+    }
+
+    #[test]
+    fn utf8_bom_json_gives_actionable_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bom_json = b"\xEF\xBB\xBF{\"format\":1}";
+        fs::write(tmp.path().join("bom.json"), bom_json).unwrap();
+        let err = read_json_object_and_hash(
+            tmp.path(),
+            Path::new("bom.json"),
+            MAX_TABLE_BYTES,
+            "baseline table",
+        )
+        .unwrap_err();
+        assert!(err.contains("UTF-8 BOM"), "{err}");
     }
 }
