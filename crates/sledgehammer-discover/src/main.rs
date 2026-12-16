@@ -182,11 +182,12 @@ Private offline projects (share only the report's counts.json):
                                         (hides library::* middleware and unanchored starts
                                         by default); prints counts only and writes private
                                         items to --out when given
-  goals (init | add-pack | add-custom | list | verify | approve | hold)
-        --project <dir> [...] [--json]  manage a project's private Goal Catalog
-                                        (sledgehammer.goals/1): import framework wishes or
-                                        table keys, add Starter Goal Packs or custom goals,
-                                        verify locators, and approve or hold goals
+  goals <subcommand> --project <dir> [...] [--json]
+                                        manage a project's private Goal Catalog
+                                        (sledgehammer.goals/1): init, add-pack, add-custom,
+                                        list, brief, search, inspect, struct-slice, propose,
+                                        auto-sig, verify, plan, export-preview, export,
+                                        agent-prompt, approve, hold (use `goals --help`)
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -4690,6 +4691,63 @@ fn run_anchor_queue(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn goals_help_text(subcmd: Option<&str>) -> &'static str {
+    match subcmd {
+        Some("init") => {
+            "Usage: sledgehammer-discover goals init --project <dir> [--framework <id>] [--directions <file>] [--table <file>] [--pack jackpot|core_framework|rpg_starter]... [--out <file>] [--json]"
+        }
+        Some("add-pack") => {
+            "Usage: sledgehammer-discover goals add-pack --project <dir> --pack jackpot|core_framework|rpg_starter [--pack ...] [--json]"
+        }
+        Some("add-custom") => {
+            "Usage: sledgehammer-discover goals add-custom --project <dir> --title <text> [--goal <id>] [--description <text>] [--domain <cap.domain>] [--kind function|data|vtable|field_offset] [--json]"
+        }
+        Some("list") => "Usage: sledgehammer-discover goals list --project <dir> [--json]",
+        Some("brief") => {
+            "Usage: sledgehammer-discover goals brief --project <dir> --goal <id> [--exe <game.exe>] [--redact] [--json]"
+        }
+        Some("search") => {
+            "Usage: sledgehammer-discover goals search --project <dir> [--query <term_or_rva>] [--signal <name>] [--api-category render|file_io|input|audio|network|window_lifecycle|other] [--include-middleware] [--limit N] [--redact] [--json]"
+        }
+        Some("inspect") => {
+            "Usage: sledgehammer-discover goals inspect --project <dir> --rva <0x...> [--exe <game.exe>] [--redact] [--json]"
+        }
+        Some("struct-slice") => {
+            "Usage: sledgehammer-discover goals struct-slice --project <dir> [--rva <0x...>] [--owner <class>] [--base-reg 0..15] [--insn-rva <0x...>] [--exe <game.exe>] [--limit N] [--redact] [--json]"
+        }
+        Some("propose") => {
+            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
+        }
+        Some("auto-sig") => {
+            "Usage: sledgehammer-discover goals auto-sig --project <dir> --exe <game.exe> (--goal <id> | --all-leads) [--json]\n\nDeterministically synthesizes or repairs verified fallback signatures (repaired StringRef offsets, unique function patterns, RTTI vtable slots, RIP-relative data/vtable patterns, and unambiguous FieldInsn locators) and runs verification immediately."
+        }
+        Some("verify") => {
+            "Usage: sledgehammer-discover goals verify --project <dir> --exe <game.exe> [--goal <id>] [--json]"
+        }
+        Some("plan") => {
+            "Usage: sledgehammer-discover goals plan --project <dir> --goal <id> [--exe <game.exe>] [--pack <engine_pack.json>]... [--title <id>] [--install <dir>] [--json]"
+        }
+        Some("export-preview") => {
+            "Usage: sledgehammer-discover goals export-preview --project <dir> [--json]"
+        }
+        Some("export") => {
+            "Usage: sledgehammer-discover goals export --project <dir> --out <dir> [--exe <game.exe>] [--library <name>] [--release <n>] [--parent <prev_dist_package_dir>] [--sdk-rs] [--sdk-h] [--sign-key <ed25519_seed_file>] [--json]\n\nWrites stripped distributable package files to `<out>/dist/package/` (manifest.json, table.shrt, optional manifest.sig) and private developer artifacts to `<out>/dev/` (anchors.json, summary.md, optional sdk.rs / sdk.h)."
+        }
+        Some("agent-prompt") => {
+            "Usage: sledgehammer-discover goals agent-prompt --project <dir> [--exe <game.exe>] [--redact] [--bin <cli_path>] [--json]"
+        }
+        Some("approve") => {
+            "Usage: sledgehammer-discover goals approve --project <dir> --exe <game.exe> --goal <id> --reason <text> [--acknowledge-hold] [--json]"
+        }
+        Some("hold") => {
+            "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
+        }
+        _ => {
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal\n  list            List goals and their lifecycle state\n  brief           Show one goal's evidence packet and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  propose         Attach a Lead candidate + cited evidence (supports --auto-sig, --sig-string, --sig-file)\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+        }
+    }
+}
+
 fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::goals::{open_or_init_project, save_to_project, StarterPackId};
     use sledgehammer_discover::naming::file_sha256;
@@ -4699,10 +4757,21 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, verify, plan, export-preview, agent-prompt, approve, hold)"
+            "goals: expected subcommand (init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
                 .into(),
         );
     };
+    if matches!(subcmd.as_str(), "-h" | "--help" | "help") {
+        println!("{}", goals_help_text(rest.first().map(String::as_str)));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{}", goals_help_text(Some(subcmd.as_str())));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if subcmd == "export" {
+        return run_goals_export(rest);
+    }
     if matches!(
         subcmd.as_str(),
         "brief"
@@ -4710,6 +4779,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
             | "inspect"
             | "struct-slice"
             | "propose"
+            | "auto-sig"
             | "plan"
             | "export-preview"
             | "agent-prompt"
@@ -4917,7 +4987,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         }
         other => {
             return Err(format!(
-                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, verify, plan, export-preview, agent-prompt, approve, or hold)"
+                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, or hold)"
             ))
         }
     }
@@ -4956,6 +5026,127 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_goals_export(rest: &[String]) -> Result<ExitCode, String> {
+    use std::path::PathBuf;
+
+    use sledgehammer_discover::export_bundle::{export_goal_bundle, ExportOptions};
+
+    let mut project_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut exe_path: Option<PathBuf> = None;
+    let mut library: Option<String> = None;
+    let mut release: u32 = 1;
+    let mut parent_package_dir: Option<PathBuf> = None;
+    let mut include_sdk_rs = false;
+    let mut include_sdk_h = false;
+    let mut sign_key_path: Option<PathBuf> = None;
+    let mut json_flag = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals export: --project needs a directory path")?,
+                ));
+            }
+            "--out" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals export: --out needs a directory path")?,
+                ));
+            }
+            "--exe" => {
+                i += 1;
+                exe_path = Some(PathBuf::from(
+                    rest.get(i).ok_or("goals export: --exe needs a file path")?,
+                ));
+            }
+            "--library" => {
+                i += 1;
+                library = Some(
+                    rest.get(i)
+                        .ok_or("goals export: --library needs a namespace")?
+                        .clone(),
+                );
+            }
+            "--release" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals export: --release needs a positive integer")?;
+                release = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("goals export: invalid --release '{raw}'"))?;
+            }
+            "--parent" => {
+                i += 1;
+                parent_package_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals export: --parent needs a previous dist/package directory")?,
+                ));
+            }
+            "--sdk-rs" => include_sdk_rs = true,
+            "--sdk-h" => include_sdk_h = true,
+            "--sign-key" => {
+                i += 1;
+                sign_key_path = Some(PathBuf::from(rest.get(i).ok_or(
+                    "goals export: --sign-key needs a 32-byte or 64-hex Ed25519 seed file",
+                )?));
+            }
+            "--json" => json_flag = true,
+            other => return Err(format!("goals export: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_dir = project_dir.ok_or("goals export: requires --project <dir>")?;
+    let out_dir = out_dir.ok_or("goals export: requires --out <dir>")?;
+
+    let report = export_goal_bundle(&ExportOptions {
+        project_dir,
+        out_dir,
+        exe_path,
+        library,
+        release,
+        parent_package_dir,
+        include_sdk_rs,
+        include_sdk_h,
+        sign_key_path,
+    })?;
+
+    if json_flag {
+        print(&report)?;
+    } else {
+        println!(
+            "Exported portable bundle '{}' (release {}, build {})",
+            report.library,
+            report.release,
+            &report.build[..12],
+        );
+        println!(
+            "  bindings: {} approved, {} held ({} in-progress excluded)",
+            report.approved_count, report.held_count, report.excluded_in_progress
+        );
+        println!("  manifest SHA-256: {}", report.manifest_sha256);
+        if let Some(ref pk) = report.publisher_public_key_hex {
+            println!("  signed (Ed25519 public key): {pk}");
+        }
+        println!("  Distributable (safe to ship):");
+        for f in &report.dist_files {
+            println!("    {}/{f}", report.out_dir);
+        }
+        println!("  Private developer artifacts (keep private):");
+        for f in &report.dev_files {
+            println!("    {}/{f}", report.out_dir);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     use std::path::PathBuf;
 
@@ -4971,6 +5162,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut title: Option<String> = None;
     let mut install: Option<PathBuf> = None;
     let mut goal_id: Option<String> = None;
+    let mut all_leads = false;
     let mut query: Option<String> = None;
     let mut signal: Option<String> = None;
     let mut api_category: Option<String> = None;
@@ -4983,6 +5175,8 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut base_reg: Option<u64> = None;
     let mut kind: Option<String> = None;
     let mut signatures: Vec<Value> = Vec::new();
+    let mut auto_sig = false;
+    let mut repair_string_refs = false;
     let mut contract: Option<String> = None;
     let mut icf_shared = false;
     let mut hook_mechanism: Option<String> = None;
@@ -5031,6 +5225,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 i += 1;
                 goal_id = Some(rest.get(i).ok_or("goals: --goal needs an ID")?.clone());
             }
+            "--all-leads" => all_leads = true,
             "--query" => {
                 i += 1;
                 query = Some(rest.get(i).ok_or("goals: --query needs text")?.clone());
@@ -5109,6 +5304,35 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                         .ok_or("goals: --kind needs a target kind")?
                         .clone(),
                 );
+            }
+            "--auto-sig" => auto_sig = true,
+            "--sig-string" => {
+                i += 1;
+                let text = rest
+                    .get(i)
+                    .ok_or("goals propose: --sig-string needs an exact string")?;
+                signatures.push(json!({ "kind": "string_ref", "string": text }));
+                repair_string_refs = true;
+            }
+            "--sig-file" => {
+                i += 1;
+                let path = rest
+                    .get(i)
+                    .ok_or("goals propose: --sig-file needs a JSON file path")?;
+                let raw = std::fs::read_to_string(path)
+                    .map_err(|e| format!("goals propose: --sig-file {path}: {e}"))?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    format!("goals propose: invalid JSON in --sig-file {path}: {e}")
+                })?;
+                match parsed {
+                    Value::Array(arr) => signatures.extend(arr),
+                    Value::Object(_) => signatures.push(parsed),
+                    _ => {
+                        return Err(format!(
+                        "goals propose: --sig-file {path} must contain a Signature object or array"
+                    ))
+                    }
+                }
             }
             "--sig" => {
                 i += 1;
@@ -5248,7 +5472,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                     "summary": sum,
                 }])
             };
-            ws.propose_candidate(&json!({
+            let mut payload = json!({
                 "goal_id": id,
                 "kind": kind,
                 "rva": rva,
@@ -5258,7 +5482,23 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 "icf_shared": icf_shared,
                 "hook_mechanism": hook_mechanism,
                 "evidence": evidence,
-            }))?
+            });
+            if auto_sig {
+                payload["auto_sig"] = json!(true);
+            }
+            if repair_string_refs {
+                payload["repair_string_refs"] = json!(true);
+            }
+            ws.propose_candidate(&payload)?
+        }
+        "auto-sig" => {
+            if all_leads {
+                ws.auto_sig_all_leads()?
+            } else if let Some(id) = goal_id {
+                ws.auto_sig_goal(&id)?
+            } else {
+                return Err("goals auto-sig: requires --goal <id> or --all-leads".into());
+            }
         }
         "plan" => {
             let id = goal_id.ok_or("goals plan: requires --goal <id>")?;

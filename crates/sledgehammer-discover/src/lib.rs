@@ -99,6 +99,7 @@ pub mod evidence;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
+pub mod export_bundle;
 pub mod flow;
 pub mod ghidra;
 pub mod goals;
