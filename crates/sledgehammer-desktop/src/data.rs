@@ -150,17 +150,28 @@ pub struct Overview {
     pub has_profile: bool,
     pub functions: usize,
     pub scoped: bool,
+    pub classes: usize,
+    pub registries: usize,
+    pub api_anchors: usize,
+    pub api_by_category: std::collections::BTreeMap<String, usize>,
+    pub reflection_clusters: usize,
+    pub reflection_fields: usize,
+    pub middleware_hidden: usize,
+    pub unanchored_hidden: usize,
+    pub anchored_leads: usize,
+    pub low_disk_coverage: bool,
+    pub disk_coverage_notice: Option<String>,
 }
 
 impl Overview {
-    fn from_manifest(m: &Value) -> Self {
+    fn from_manifest(root: &Path, p: &Project, m: &Value) -> Self {
         let run = &m["offline_run"];
         let count = |v: &Value| {
             v.as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or_default()
         };
-        Self {
+        let mut out = Self {
             sessions: count(&m["import"]["sessions"]["verified"]),
             locations: m["investigation"]["rvas"].as_array().map_or(0, Vec::len),
             has_profile: ["engine_pack", "directions"].iter().all(|key| {
@@ -170,7 +181,51 @@ impl Overview {
             }),
             functions: count(&m["run"]["index"]["functions"]),
             scoped: run["policy"]["exe_only"] == true,
+            classes: count(&m["run"]["index"]["classes"]),
+            registries: count(&m["run"]["index"]["registrations"]),
+            low_disk_coverage: m["disk_coverage"]["low_disk_coverage"] == true,
+            disk_coverage_notice: m["disk_coverage"]["notice"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(clipped),
+            ..Default::default()
+        };
+        // Read optional snapshot sidecars read-only (best-effort; older snapshots simply leave zeros).
+        if let Ok(Some(snap)) =
+            sledgehammer_discover::explorer::anchor_queue::active_snapshot(root, p)
+        {
+            if let Ok(Some(bytes)) = snap.read_sidecar(root, "api-anchors.json") {
+                if let Ok(report) = serde_json::from_slice::<
+                    sledgehammer_discover::api_anchors::ApiAnchorReport,
+                >(&bytes)
+                {
+                    out.api_anchors = report.counts.anchored_functions;
+                    for (cat, n) in report.counts.by_category {
+                        out.api_by_category.insert(cat.as_str().to_owned(), n);
+                    }
+                }
+            }
+            if let Ok(Some(bytes)) = snap.read_sidecar(root, "reflection-scan.json") {
+                if let Ok(refl) = serde_json::from_slice::<
+                    sledgehammer_discover::reflection_scan::ReflectionScanReport,
+                >(&bytes)
+                {
+                    out.reflection_clusters = refl.clusters.len();
+                    out.reflection_fields = refl.counts.total_fields;
+                }
+            }
+            if let Ok(Some(bytes)) = snap.read_sidecar(root, "anchor-queue.json") {
+                if let Ok(q) = serde_json::from_slice::<
+                    sledgehammer_discover::explorer::anchor_queue::AnchorQueueReport,
+                >(&bytes)
+                {
+                    out.anchored_leads = q.counts.anchored_candidates;
+                    out.middleware_hidden = q.counts.hidden_middleware;
+                    out.unanchored_hidden = q.counts.hidden_unanchored;
+                }
+            }
         }
+        out
     }
 }
 
@@ -180,8 +235,10 @@ pub struct Snapshot {
     pub recorded_framework: Option<(String, String)>,
     pub profile: Option<crate::profiles::Profile>,
     pub suggested_exe: Option<PathBuf>,
+    pub exe_locator: Option<PathBuf>,
     pub activity: Option<Scope>,
     pub overview: Overview,
+    pub goals: Option<sledgehammer_discover::goals::GoalCatalog>,
     pub exe: String,
     pub build: String,
     pub revision: String,
@@ -377,7 +434,7 @@ fn report(root: &Path, p: &Project) -> Result<Publication, String> {
             warning: clipped(m["warning"].as_str().unwrap_or_default()),
             records: m["total"].as_u64().ok_or("Missing report count")?,
         },
-        overview: Overview::from_manifest(&m),
+        overview: Overview::from_manifest(root, p, &m),
         activity: Scope::new(root, &p.main_sha256, &p.revision, Some(&entry)),
         binding: crate::imports::checker::Binding::read(run)?,
     })
@@ -533,13 +590,27 @@ pub fn load_cancellable(
         activity: None,
         binding: None,
     });
+    let main_source = p
+        .sources
+        .iter()
+        .find(|s| s.kind == inventory::Kind::Exe && s.sha256.as_ref() == Some(&p.main_sha256));
+    let exe_locator = main_source.and_then(|s| {
+        let candidate = PathBuf::from(&s.locator);
+        (candidate.is_absolute() && candidate.is_file()).then_some(candidate)
+    });
+    let goals = sledgehammer_discover::goals::load_from_project(&q.root)
+        .ok()
+        .flatten()
+        .map(|mut catalog| {
+            catalog.reconcile_project(&p.main_sha256, Some(&p.revision));
+            catalog
+        });
     let mut result = Snapshot {
         activity: publication.activity,
         overview: publication.overview,
-        exe: p
-            .sources
-            .iter()
-            .find(|s| s.kind == inventory::Kind::Exe && s.sha256.as_ref() == Some(&p.main_sha256))
+        exe_locator,
+        goals,
+        exe: main_source
             .map(|s| {
                 s.locator
                     .rsplit(['/', '\\'])

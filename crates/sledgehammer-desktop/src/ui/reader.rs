@@ -211,7 +211,9 @@ impl Desktop {
         self.request = Request::open(root);
     }
     fn reset_project(&mut self, root: PathBuf, s: Snapshot) {
+        let same_root = !root.as_os_str().is_empty() && self.request.root == root;
         self.clear_project(root);
+        self.guided.reset_for_project(same_root, &s);
         self.loaded(s);
     }
     pub(super) fn collect(&mut self) {

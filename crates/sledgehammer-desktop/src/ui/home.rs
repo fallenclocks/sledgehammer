@@ -223,7 +223,7 @@ impl Desktop {
     }
     pub(super) fn home(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Start a project").size(28.).strong());
+            ui.label(RichText::new("Guided workspace").size(24.).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Open existing…").clicked() {
                     self.dialog();
@@ -232,9 +232,32 @@ impl Desktop {
         });
         muted(
             ui,
-            "Choose a game to review its local files and project location before indexing.",
+            "Point Sledgehammer at a game to analyze it, track modding goals, or check a game update.",
         );
-        ui.add_space(12.);
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "Start a project")
+                .on_hover_text("Point Sledgehammer at any game .exe or install folder to begin.")
+                .clicked()
+            {
+                self.queue(Work::Preset("custom".into()));
+            }
+            if ui
+                .button("Continue a question")
+                .on_hover_text("Reopen a saved project to continue investigating modding goals.")
+                .clicked()
+            {
+                self.dialog();
+            }
+            if ui
+                .button("Check a game update")
+                .on_hover_text("Open a saved project or new game build to compare Build N -> N+1.")
+                .clicked()
+            {
+                self.dialog();
+            }
+        });
+        ui.add_space(8.);
         if let Some(cards) = self.cards.take() {
             if cards.is_empty() {
                 muted(ui,"No framework profiles found. Open sledgehammer.toml or its folder, or start a Custom project.");

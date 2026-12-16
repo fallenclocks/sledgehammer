@@ -2,6 +2,7 @@ mod activity;
 mod art;
 mod browse;
 mod check;
+mod goals;
 mod home;
 mod project;
 mod reader;
@@ -306,6 +307,8 @@ pub struct Desktop {
     screenshot: Option<PathBuf>,
     frames: usize,
     monitor: activity::Monitor,
+    guided: goals::GuidedState,
+    advanced_inspector: bool,
 }
 
 impl Desktop {
@@ -320,6 +323,7 @@ impl Desktop {
         let generation = reader::Generation::default();
         let (send, receive) = reader::start(ctx, generation.clone());
         let synthetic = screenshot.is_some() || smoke || matches!(launch, Launch::Overview);
+        let advanced_inspector = matches!(launch, Launch::Overview);
         let mut app = Self {
             demo: Demo::default(),
             patch: if !synthetic {
@@ -355,6 +359,8 @@ impl Desktop {
             screenshot,
             frames: 0,
             monitor: activity::Monitor::new(ctx),
+            guided: goals::GuidedState::default(),
+            advanced_inspector,
         };
         match launch {
             Launch::Home => app.show_home(),
@@ -382,11 +388,16 @@ impl Desktop {
         }
     }
     fn switch(&mut self, view: View) {
-        let returning = !self.local || self.home || self.runner.visible || self.patch_active();
+        let returning = !self.local
+            || self.home
+            || self.runner.visible
+            || self.patch_active()
+            || !self.advanced_inspector;
         self.hide_patch();
         self.runner.visible = false;
         self.home = false;
         self.local = true;
+        self.advanced_inspector = true;
         if self.request.view != view || returning {
             self.change_tab(view);
         }
@@ -415,6 +426,38 @@ impl Desktop {
             self.examples(ui, workspace);
         }
         if !self.request.root.as_os_str().is_empty() {
+            if !self.advanced_inspector {
+                section(ui, "GUIDED FLOW");
+                for (step, label) in goals::GuidedStep::ALL {
+                    let selected = workspace && self.local && self.guided.step == step;
+                    if nav(ui, selected, label) {
+                        self.cancel();
+                        self.hide_patch();
+                        if step == goals::GuidedStep::PickGame {
+                            if !self.synthetic {
+                                self.runner.show(&self.request.root);
+                            }
+                        } else {
+                            self.runner.visible = false;
+                            self.home = false;
+                            self.local = true;
+                            self.guided.step = step;
+                            if self.snapshot.is_none() {
+                                self.open(self.request.root.clone());
+                            }
+                        }
+                    }
+                }
+                section(ui, "INSPECTOR");
+                if nav(ui, false, "Advanced Inspector") {
+                    self.hide_patch();
+                    self.runner.visible = false;
+                    self.home = false;
+                    self.local = true;
+                    self.advanced_inspector = true;
+                }
+                return;
+            }
             let profile = self.snapshot.as_ref().and_then(|s| s.profile.as_ref());
             let check = self.snapshot.as_ref().and_then(check_profile).is_some();
             let diagnostics = profile.is_none_or(|p| p.diagnostics);
@@ -537,8 +580,16 @@ impl Desktop {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                let space =
-                    (ui.available_width() - if revision.is_some() { 226. } else { 125. }).max(175.);
+                let toggle_label = if self.advanced_inspector {
+                    "Guided Mode"
+                } else {
+                    "Advanced Inspector"
+                };
+                let toggle_reserve = if self.advanced_inspector { 116. } else { 154. };
+                let space = (ui.available_width()
+                    - toggle_reserve
+                    - if revision.is_some() { 226. } else { 125. })
+                .max(96.);
                 let (symbol, _) =
                     ui.allocate_exact_size(egui::vec2(19., 19.), egui::Sense::hover());
                 art::icon(ui, symbol.center(), "Open…", DIM);
@@ -549,7 +600,7 @@ impl Desktop {
                         .size()
                         .x
                         .ceil()
-                        .min((space * 0.40).min(265.));
+                        .min((space * 0.35).min(220.));
                     let folder_text = RichText::new(folder).size(15.).color(DIM);
                     ui.add_sized(
                         egui::vec2(width, 30.),
@@ -558,8 +609,10 @@ impl Desktop {
                     .on_hover_text(self.request.root.display().to_string());
                     ui.label(RichText::new("/").size(16.).color(DIM));
                 }
-                let width =
-                    (ui.available_width() - if revision.is_some() { 210. } else { 112. }).max(64.);
+                let width = (ui.available_width()
+                    - toggle_reserve
+                    - if revision.is_some() { 210. } else { 112. })
+                .max(64.);
                 ui.allocate_ui(egui::vec2(width, 32.), |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(title).font(semibold(ui, 17.)).color(INK))
@@ -568,6 +621,19 @@ impl Desktop {
                     .on_hover_text(data::clipped(title));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_btn = egui::Button::new(
+                        RichText::new(toggle_label)
+                            .font(semibold(ui, 12.))
+                            .color(if self.advanced_inspector { ACCENT } else { INK }),
+                    )
+                    .corner_radius(6.)
+                    .min_size(egui::vec2(0., 26.));
+                    if ui.add(toggle_btn).clicked() {
+                        self.advanced_inspector = !self.advanced_inspector;
+                        if !self.advanced_inspector {
+                            self.guided.return_goal = None;
+                        }
+                    }
                     Frame::new()
                         .inner_margin(Margin::symmetric(9, 4))
                         .corner_radius(6.)
@@ -610,6 +676,85 @@ impl Desktop {
         fallback.into()
     }
     fn project(&mut self, ui: &mut Ui) {
+        if !self.advanced_inspector {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 126.).max(100.);
+                ui.allocate_ui(egui::vec2(width, CONTROL_HEIGHT), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Guided Workspace")
+                                .font(semibold(ui, 23.))
+                                .color(INK),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reload   F5").clicked() {
+                        self.open(self.request.root.clone());
+                    }
+                });
+            });
+            if self.synthetic {
+                eyebrow(ui, "ILLUSTRATION   /   SYNTHETIC PROJECT");
+            }
+            let Some(snapshot) = self.snapshot.as_mut() else {
+                muted(
+                    ui,
+                    "Reload this project to check for changes after the offline run.",
+                );
+                return;
+            };
+            let action = self
+                .guided
+                .show(ui, &self.request.root, snapshot, self.synthetic);
+            if let Some(action) = action {
+                match action {
+                    goals::GuidedAction::OpenSetup => {
+                        if !self.synthetic {
+                            self.cancel();
+                            self.hide_patch();
+                            self.runner.show(&self.request.root);
+                        }
+                    }
+                    goals::GuidedAction::InspectFunction { rva, from_goal } => {
+                        self.guided.return_goal = Some(from_goal);
+                        self.advanced_inspector = true;
+                        self.show_evidence(rva, data::EvidenceMode::Function);
+                    }
+                    goals::GuidedAction::OpenAdvanced(view) => {
+                        self.switch(view);
+                    }
+                    goals::GuidedAction::ReloadProject => {
+                        self.open(self.request.root.clone());
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(goal_id) = self.guided.return_goal.clone() {
+            Frame::new()
+                .fill(TINT)
+                .stroke(egui::Stroke::new(1_f32, ACCENT))
+                .corner_radius(6.)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("<- Back to goal {goal_id}")).clicked() {
+                            self.guided.selected_goal = Some(goal_id.clone());
+                            self.guided.step = goals::GuidedStep::Goals;
+                            self.guided.return_goal = None;
+                            self.advanced_inspector = false;
+                        }
+                        muted(
+                            ui,
+                            "Inspecting evidence in Advanced Inspector. Click to return to your goal.",
+                        );
+                    });
+                });
+            ui.add_space(6.);
+        }
         let title = self.view_label(
             self.request.view,
             View::ALL
@@ -683,7 +828,8 @@ impl eframe::App for Desktop {
             self.dialog();
         }
         if !preview && !self.open_dialog && !self.runner.busy() {
-            if self.local && !self.runner.visible && !self.patch_active() {
+            if self.local && self.advanced_inspector && !self.runner.visible && !self.patch_active()
+            {
                 self.browse_keys(ctx);
             }
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -814,6 +960,8 @@ impl eframe::App for Desktop {
                 let mut scroll = egui::ScrollArea::vertical().id_salt((
                     home,
                     self.local,
+                    self.advanced_inspector,
+                    self.guided.step as u8,
                     self.demo.library,
                     self.runner.visible,
                     self.runner.busy(),
@@ -825,6 +973,8 @@ impl eframe::App for Desktop {
                 let page = egui::Id::new((
                     &self.request.root,
                     &self.request.revision,
+                    self.advanced_inspector,
+                    self.guided.step as u8,
                     self.request.view as u8,
                     self.request.offset,
                     self.serial,
@@ -1721,6 +1871,8 @@ mode="Second"
         ctx.enable_accesskit();
         let mut app = Desktop::new(&ctx, Launch::Path(root), false, None, false);
         settle(&mut app);
+        // Exercise the Advanced Inspector Overview -> Investigate queue flow.
+        app.advanced_inspector = true;
         // Intercept requests after loading a synthetic fixture. No real project or helper.
         let (send, jobs) = mpsc::channel();
         let (replies, receive) = mpsc::channel();
@@ -2776,5 +2928,248 @@ mode="Second"
                     .any(|text| matches!(text, "Copy configuration" | "Old success"))));
             }
         }
+    }
+
+    #[test]
+    fn home_three_guided_entry_points_fit_small_windows() {
+        for scale in [1., 2.] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let app = Desktop::new(&ctx, Launch::Home, false, None, true);
+            let mut h = Harness { ctx, app, scale };
+            h.app.cards = Some(vec![fixture_card("Example", serde_json::json!({}))]);
+            h.frame(vec![]);
+            let tree = h.frame(vec![]);
+            for label in [
+                "Start a project",
+                "Continue a question",
+                "Check a game update",
+            ] {
+                let r = find(&tree, label).bounds().unwrap();
+                assert!(
+                    r.x0 >= 225. && r.x1 <= 840. && r.y0 >= 0. && r.y1 <= 540.,
+                    "{label} clipped {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guided_mode_steps_goals_board_evidence_roundtrip_and_approval_invariants() {
+        use sledgehammer_discover::goals::{
+            EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate, GoalStatus,
+        };
+        use sledgehammer_scan::TargetKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, _) = crate::fixture::fixture(tmp.path(), 0);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::new(&ctx, Launch::Path(root.clone()), false, None, false);
+        settle(&mut app);
+
+        // Projects default to Guided Mode (Step 2 Analyze when no goals.json yet).
+        assert!(!app.advanced_inspector);
+        assert_eq!(app.guided.step, goals::GuidedStep::Analyze);
+        assert!(app.snapshot.as_ref().unwrap().goals.is_none());
+
+        // Intercept subsequent reader jobs so clicking Inspect in Evidence stays deterministic.
+        let (send, jobs) = mpsc::channel();
+        let (replies, receive) = mpsc::channel();
+        app.send = send;
+        app.receive = receive;
+
+        // Verify honest low-disk-coverage notice surfaces on Step 2 Analyze.
+        {
+            let ov = &mut app.snapshot.as_mut().unwrap().overview;
+            ov.low_disk_coverage = true;
+            ov.disk_coverage_notice =
+                Some("Minimal code decoded on disk; consider an opt-in in-memory harvest.".into());
+        }
+        let mut h = Harness {
+            ctx,
+            app,
+            scale: 1.,
+        };
+        let size = egui::vec2(1200., 1450.);
+        let click_sized = |h: &mut Harness, label: &str| {
+            let tree = h.sized_frame(vec![], size);
+            let r = find(&tree, label).bounds().unwrap();
+            assert!(
+                r.x0 >= 0. && r.x1 <= size.x as f64 && r.y0 >= 0. && r.y1 <= size.y as f64,
+                "{label} outside viewport {r:?}"
+            );
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.);
+            for pressed in [true, false] {
+                h.sized_frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+        };
+
+        // Compact 840x540 check: Guided rail & top-right Advanced Inspector toggle fit cleanly.
+        h.frame(vec![]);
+        let compact = h.frame(vec![]);
+        for label in [
+            "1. Pick Game",
+            "2. Analyze",
+            "3. Goals Board",
+            "4. Export & Sync",
+            "Advanced Inspector",
+        ] {
+            let r = find(&compact, label).bounds().unwrap();
+            assert!(
+                r.x0 >= 0. && r.x1 <= 840. && r.y0 >= 0. && r.y1 <= 540.,
+                "{label} clipped {r:?}"
+            );
+        }
+
+        h.sized_frame(vec![], size);
+        let analyze = h.sized_frame(vec![], size);
+        find(&analyze, "Low readable code coverage on disk");
+
+        // Advance to Step 3 Goals Board -> initializes private goals.json on disk.
+        click_sized(&mut h, "Continue to Goals Board ->");
+        assert_eq!(h.app.guided.step, goals::GuidedStep::Goals);
+        assert!(root.join("goals.json").is_file());
+        h.sized_frame(vec![], size);
+        let board = h.sized_frame(vec![], size);
+        find(&board, "+ Core Framework");
+        find(&board, "+ Add Custom Goal");
+
+        // Add Starter Pack (+ Core Framework) and verify it persists.
+        click_sized(&mut h, "+ Core Framework");
+        h.sized_frame(vec![], size);
+        let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
+        assert!(cat.get("core.frame_tick").is_some());
+
+        // Add a custom plain-English goal through the form.
+        click_sized(&mut h, "+ Add Custom Goal");
+        h.app.guided.custom_title = "Add 5000 gold".into();
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Save custom goal");
+        h.sized_frame(vec![], size);
+        assert!(h
+            .app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .goals
+            .as_ref()
+            .unwrap()
+            .goals
+            .iter()
+            .any(|g| g.title == "Add 5000 gold"));
+
+        // Attach a candidate + canonical function citation to core.frame_tick, then click Inspect in Evidence.
+        {
+            let snap = h.app.snapshot.as_mut().unwrap();
+            snap.observations = true;
+            let build = snap.build.clone();
+            let cat = snap.goals.as_mut().unwrap();
+            cat.propose_lead(
+                "core.frame_tick",
+                GoalCandidate {
+                    kind: TargetKind::Function,
+                    rva: Some(0x1040),
+                    fn_rva: None,
+                    signatures: Vec::new(),
+                    contract: None,
+                    icf_shared: false,
+                    hook_mechanism: None,
+                    verified_build: None,
+                    verification_errors: Vec::new(),
+                },
+                vec![EvidenceItem {
+                    id: "ev-1".into(),
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Supporting,
+                    summary: "Direct render caller".into(),
+                    source_ref: "fn:0x00001040".into(),
+                    build,
+                    project_revision: None,
+                    target_value: Some(0x1040),
+                    stale: false,
+                }],
+            )
+            .unwrap();
+        }
+        h.app.guided.selected_goal = Some("core.frame_tick".into());
+        h.sized_frame(vec![], size);
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Inspect 0x1040 in Evidence");
+        assert!(h.app.advanced_inspector);
+        assert_eq!(h.app.request.view, View::Evidence);
+        assert_eq!(h.app.guided.return_goal.as_deref(), Some("core.frame_tick"));
+        let (id, Work::Read(q)) = jobs.try_recv().expect("evidence function query") else {
+            panic!()
+        };
+        assert_eq!(q.evidence_mode, data::EvidenceMode::Function);
+        assert_eq!(q.input, "0x1040");
+        let snap = h.app.snapshot.take().unwrap();
+        replies
+            .send((id, Ok(reader::Loaded::Page(q, Box::new(snap)))))
+            .unwrap();
+        h.app.collect();
+        h.sized_frame(vec![], size);
+        let ev = h.sized_frame(vec![], size);
+        find(&ev, "<- Back to goal core.frame_tick");
+        find(&ev, "Guided Mode");
+
+        // Return straight back to the same goal in Guided Mode.
+        click_sized(&mut h, "<- Back to goal core.frame_tick");
+        assert!(!h.app.advanced_inspector);
+        assert_eq!(h.app.guided.step, goals::GuidedStep::Goals);
+        assert_eq!(
+            h.app.guided.selected_goal.as_deref(),
+            Some("core.frame_tick")
+        );
+        assert!(h.app.guided.return_goal.is_none());
+
+        // Hold the goal and verify Approve stays disabled until explicit hold acknowledgement.
+        h.app.guided.hold_reason = "Waiting for live frame check".into();
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Hold goal");
+        assert_eq!(
+            h.app
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .goals
+                .as_ref()
+                .unwrap()
+                .get("core.frame_tick")
+                .unwrap()
+                .status,
+            GoalStatus::Held
+        );
+        h.app.guided.exe_input = tmp.path().join("source/sample.exe").display().to_string();
+        h.app.guided.approve_reason = "Reviewed manually".into();
+        h.app.guided.acknowledge_hold = false;
+        h.sized_frame(vec![], size);
+        let held_tree = h.sized_frame(vec![], size);
+        assert!(find(&held_tree, "Approve goal").is_disabled());
+
+        // Step 4 Export & Sync shows Held tombstones in read-only preview.
+        click_sized(&mut h, "Next: Export & Sync ->");
+        assert_eq!(h.app.guided.step, goals::GuidedStep::Export);
+        let export_tree = h.sized_frame(vec![], size);
+        find(&export_tree, "HELD TOMBSTONES");
+        find(&export_tree, "Approved bindings");
+
+        // Toggle Advanced Inspector -> Guided Mode via the top-right header control.
+        click_sized(&mut h, "Advanced Inspector");
+        assert!(h.app.advanced_inspector);
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Guided Mode");
+        assert!(!h.app.advanced_inspector);
     }
 }
