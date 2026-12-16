@@ -16,6 +16,7 @@ name = "sledgehammer-discover"
 path = "src/main.rs"
 
 [dependencies]
+sledgehammer-index = { path = "../sledgehammer-index" }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["package-signing"] }
 sledgehammer-trace = { path = "../sledgehammer-trace" }
 serde = { version = "1", features = ["derive"] }

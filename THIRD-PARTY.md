@@ -47,7 +47,7 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `scripts/selftest/selftest-lib.ps1` | `scripts/selftest/selftest.ps1` | `430dff0` |
 | `scripts/selftest/games/cyberpunk.psd1` | `scripts/selftest/games/cyberpunk.psd1` | `430dff0` |
 | `scripts/selftest/games/rdr2.psd1` | `scripts/selftest/games/rdr2.psd1` | `430dff0` |
-| `crates/sledgehammer-discover/src/discover.rs` | `crates/fablex-addrlib/src/discover.rs` | `f52db8f` |
+| `crates/sledgehammer-index/src/discover.rs` | `crates/fablex-addrlib/src/discover.rs` | `f52db8f` |
 | `crates/sledgehammer-discover/src/patch.rs` | `crates/fablex-addrlib/src/patch.rs` | `f52db8f` |
 | `crates/sledgehammer-discover/src/regen.rs` | `crates/fablex-addrlib/src/regen.rs` | `f52db8f` |
 | `crates/sledgehammer-discover/src/repair.rs` | `crates/fablex-addrlib/src/repair.rs` | `f52db8f` |

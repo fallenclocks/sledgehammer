@@ -17,8 +17,8 @@
 //! * [`identify`]: which pack applies to an installation, whether its code is
 //!   readable on disk, and which hazards bind.
 //!
-//! * [`verify`]: `pack verify`, whether a recipe is knowledge: invariants, controls,
-//!   repeat, backtest and agreement with `match-builds`.
+//! * Cross-build recipe verification (`pack verify`) lives in `pack_verify` and is
+//!   re-exported as `sledgehammer_discover::engine_pack::verify`.
 //!
 //! The format and the runner live here. Packs live with the framework that earns the
 //! knowledge; this repository keeps the known-answer and REDengine 4 packs as test
@@ -30,6 +30,5 @@ pub mod identify;
 pub mod pack;
 pub mod recipe;
 pub mod source;
-pub use crate::pack_verify as verify;
 
 pub use pack::{Effect, Pack, PACK_SCHEMA};
