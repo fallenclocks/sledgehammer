@@ -4,7 +4,8 @@ use sledgehammer_scan::{Anchor, PeImage, Rva, Signature, TargetKind};
 
 /// Require every reviewed locator to work. Runtime fallback allows individual
 /// locators to go missing or become ambiguous on later builds.
-pub(crate) fn check_locators(
+#[doc(hidden)]
+pub fn check_locators(
     image: &PeImage<'_>,
     kind: TargetKind,
     expected: Rva,

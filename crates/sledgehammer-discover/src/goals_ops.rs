@@ -17,6 +17,10 @@ use sledgehammer_scan::{
 };
 
 use crate::{
+    anchor_queue::{
+        self, active_snapshot, parse_library_labels, AnchorQueueOptions, AnchorQueueReport,
+        AnchorSignal,
+    },
     api_anchors::{
         build_api_anchors, classify_import, AnchorOptions, ApiAnchorReport, ApiCategory,
     },
@@ -28,15 +32,11 @@ use crate::{
         recipe::Cell,
         Effect, Pack,
     },
-    explorer::anchor_queue::{
-        self, active_snapshot, AnchorQueueOptions, AnchorQueueReport, AnchorSignal,
-    },
     flow::{self, Limits},
     goals::{
         open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance, Goal,
         GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook, GOALS_FILENAME,
     },
-    library_match::LibrarySubtractionReport,
     live_registry::{LiveRegistriesReport, ValueKind},
     module_index::ModuleIndex,
     naming::{file_sha256, is_placeholder_name},
@@ -175,13 +175,9 @@ impl GoalWorkspace {
         let disk_pack: Option<PackRun> = load_sidecar("pack-run.json")?
             .map(|b| serde_json::from_slice(&b).map_err(|e| format!("pack-run: {e}")))
             .transpose()?;
-        let library_matches: Option<LibrarySubtractionReport> =
-            load_sidecar("library-matches.json")?
-                .map(|b| serde_json::from_slice(&b).map_err(|e| format!("library-matches: {e}")))
-                .transpose()?;
-        let library_labels = library_matches
-            .as_ref()
-            .map(LibrarySubtractionReport::names_by_rva)
+        let library_labels = load_sidecar("library-matches.json")?
+            .map(|b| parse_library_labels(&b))
+            .transpose()?
             .unwrap_or_default();
         let live_packs: Vec<PackRun> = load_sidecar("live-pack-runs.json")?
             .map(|b| serde_json::from_slice(&b).map_err(|e| format!("live-pack-runs: {e}")))

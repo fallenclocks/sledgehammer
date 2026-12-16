@@ -182,9 +182,13 @@ pub struct AddressDb {
     pub counts: AddressDbCounts,
 }
 
-pub(crate) struct HarvestedImage {
-    pub(crate) db: AddressDb,
-    pub(crate) call_graph: CallGraph,
+/// Internal cross-crate harvested address DB and call graph pair.
+#[doc(hidden)]
+pub struct HarvestedImage {
+    /// Harvested address database.
+    pub db: AddressDb,
+    /// Harvested call graph.
+    pub call_graph: CallGraph,
 }
 
 #[inline]
@@ -231,11 +235,9 @@ fn fnv1a_mix_u64(hash: u64, v: u64) -> u64 {
 }
 
 /// Computes shareable [`AddressDbCounts`] from the current function and vtable slices.
+#[doc(hidden)]
 #[must_use]
-pub(crate) fn compute_counts(
-    functions: &[FunctionRecord],
-    vtables: &[VtableRecord],
-) -> AddressDbCounts {
+pub fn compute_counts(functions: &[FunctionRecord], vtables: &[VtableRecord]) -> AddressDbCounts {
     let mut counts = AddressDbCounts {
         total_functions: functions.len(),
         vtables: vtables.len(),
@@ -954,7 +956,12 @@ fn mix_insn_body(mut hash: u64, insn: &Instruction, image: &PeImage<'_>) -> u64 
     hash
 }
 
-pub(crate) fn harvest_image_for_db(
+/// Internal cross-crate helper: harvest an address database and call graph for `image`.
+///
+/// # Errors
+/// Returns an error if `exe_sha256` is not a valid 64-hex SHA-256 digest.
+#[doc(hidden)]
+pub fn harvest_image_for_db(
     image: &PeImage<'_>,
     exe_sha256: &str,
 ) -> Result<HarvestedImage, String> {

@@ -18,7 +18,6 @@ use sledgehammer_scan::{PeImage, Rva};
 use crate::api_anchors::ApiAnchorReport;
 use crate::engine_pack::apply::PackRun;
 use crate::engine_pack::recipe::Cell;
-use crate::library_match::LibrarySubtractionReport;
 use crate::live_registry::{LiveRegistriesReport, ValueKind};
 use crate::module_index::{ModuleIndex, Origin};
 use crate::naming::{file_sha256, is_placeholder_name};
@@ -26,6 +25,9 @@ use crate::project::{self, Project, Status};
 use crate::recordings::{Import, LiveArtifactPayload};
 use crate::reflection_scan::ReflectionScanReport;
 use crate::watch_observation::WatchpointObservationBatch;
+
+/// Expected schema identifier for `library-matches.json` sidecar files.
+const LIBRARY_MATCHES_SCHEMA: &str = "sledgehammer.library-matches/1";
 
 /// Schema identifier for serialized [`AnchorQueueReport`] documents.
 pub const ANCHOR_QUEUE_SCHEMA: &str = "sledgehammer.anchor-queue/1";
@@ -217,21 +219,82 @@ pub struct AnchorQueueReport {
     pub items: Vec<AnchorQueueItem>,
 }
 
+#[derive(Deserialize)]
+struct LibraryMatchEntryView {
+    game_rva: u32,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LibraryMatchReportView {
+    names: Vec<LibraryMatchEntryView>,
+}
+
+#[derive(Deserialize)]
+struct LibrarySubtractionView {
+    schema: String,
+    reports: Vec<LibraryMatchReportView>,
+}
+
+/// Parses a `library-matches.json` (`sledgehammer.library-matches/1`) sidecar into
+/// unambiguous `game_rva -> library::name` labels, withholding RVAs claimed by conflicting names.
+///
+/// # Errors
+/// Returns an error when the JSON is malformed or does not carry the expected schema identifier.
+pub fn parse_library_labels(bytes: &[u8]) -> Result<BTreeMap<u32, String>, String> {
+    let parsed: LibrarySubtractionView =
+        serde_json::from_slice(bytes).map_err(|e| format!("library-matches: {e}"))?;
+    if parsed.schema != LIBRARY_MATCHES_SCHEMA {
+        return Err(format!(
+            "unsupported library-matches schema '{}', expected '{LIBRARY_MATCHES_SCHEMA}'",
+            parsed.schema
+        ));
+    }
+    let mut by_rva: BTreeMap<u32, Option<String>> = BTreeMap::new();
+    for report in parsed.reports {
+        for hit in report.names {
+            by_rva
+                .entry(hit.game_rva)
+                .and_modify(|slot| {
+                    if slot.as_deref() != Some(hit.name.as_str()) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(hit.name));
+        }
+    }
+    Ok(by_rva
+        .into_iter()
+        .filter_map(|(rva, label)| label.map(|l| (rva, l)))
+        .collect())
+}
+
 /// Inputs gathered from static and optional live sources for building an anchor queue.
-pub(crate) struct AnchorQueueInputs<'a> {
-    pub(crate) index: &'a ModuleIndex,
-    pub(crate) api_anchors: &'a ApiAnchorReport,
-    pub(crate) reflection: Option<&'a ReflectionScanReport>,
-    pub(crate) disk_pack: Option<&'a PackRun>,
-    pub(crate) live_pack_runs: &'a [&'a PackRun],
-    pub(crate) live_registries: &'a [&'a LiveRegistriesReport],
-    pub(crate) watchpoints: &'a [&'a WatchpointObservationBatch],
-    pub(crate) library_labels: &'a BTreeMap<u32, String>,
-    pub(crate) disk_coverage: Option<&'a DiskCoverage>,
+#[doc(hidden)]
+pub struct AnchorQueueInputs<'a> {
+    /// Indexed main module snapshot.
+    pub index: &'a ModuleIndex,
+    /// Import API boundary anchor hits.
+    pub api_anchors: &'a ApiAnchorReport,
+    /// Optional reflection scan report.
+    pub reflection: Option<&'a ReflectionScanReport>,
+    /// Optional disk engine-pack run report.
+    pub disk_pack: Option<&'a PackRun>,
+    /// Live engine-pack run reports.
+    pub live_pack_runs: &'a [&'a PackRun],
+    /// Live descriptor registry reports.
+    pub live_registries: &'a [&'a LiveRegistriesReport],
+    /// Watchpoint observation batches.
+    pub watchpoints: &'a [&'a WatchpointObservationBatch],
+    /// Unambiguous middleware `library::name` labels by RVA.
+    pub library_labels: &'a BTreeMap<u32, String>,
+    /// Optional honest disk-coverage assessment.
+    pub disk_coverage: Option<&'a DiskCoverage>,
 }
 
 /// Collects live pack runs, live registries, and watchpoints from an [`Import`].
-pub(crate) fn collect_live_slices(
+#[doc(hidden)]
+pub fn collect_live_slices(
     import: Option<&Import>,
 ) -> (
     Vec<&PackRun>,
@@ -258,7 +321,8 @@ pub(crate) fn collect_live_slices(
 
 /// Builds the deterministic anchor-outward queue and returns both the report and the set
 /// of anchored (non-middleware) RVAs so function rows share the exact same classification.
-pub(crate) fn build_anchor_queue(
+#[doc(hidden)]
+pub fn build_anchor_queue(
     inputs: &AnchorQueueInputs<'_>,
     options: &AnchorQueueOptions,
 ) -> (AnchorQueueReport, BTreeSet<u32>) {
@@ -802,9 +866,10 @@ pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueRepor
     let disk_pack: Option<PackRun> = load_opt("pack-run.json")?
         .map(|b| serde_json::from_slice(&b).map_err(|e| format!("report: {e}")))
         .transpose()?;
-    let library_matches: Option<LibrarySubtractionReport> = load_opt("library-matches.json")?
-        .map(|b| serde_json::from_slice(&b).map_err(|e| format!("report: {e}")))
-        .transpose()?;
+    let library_labels = load_opt("library-matches.json")?
+        .map(|b| parse_library_labels(&b).map_err(|e| format!("report: {e}")))
+        .transpose()?
+        .unwrap_or_default();
     let live_packs: Vec<PackRun> = load_opt("live-pack-runs.json")?
         .map(|b| serde_json::from_slice(&b).map_err(|e| format!("report: {e}")))
         .transpose()?
@@ -823,10 +888,6 @@ pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueRepor
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| format!("report: {e}")))
         .transpose()?;
 
-    let library_labels = library_matches
-        .as_ref()
-        .map(LibrarySubtractionReport::names_by_rva)
-        .unwrap_or_default();
     let live_pack_refs: Vec<&PackRun> = live_packs.iter().collect();
     let live_reg_refs: Vec<&LiveRegistriesReport> = live_regs.iter().collect();
     let live_watch_refs: Vec<&WatchpointObservationBatch> = live_watches.iter().collect();

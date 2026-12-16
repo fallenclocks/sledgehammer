@@ -727,4 +727,66 @@ mod tests {
         bad.schema = LIBRARY_NAMES_SCHEMA.into();
         assert!(LibraryNames::from_slice(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
+
+    #[test]
+    fn parse_library_labels_matches_report_names_by_rva() {
+        let rep_a = LibraryMatchReport {
+            schema: LIBRARY_MATCH_SCHEMA.into(),
+            library: "zlib".into(),
+            version: "1.3".into(),
+            ref_build: REF.into(),
+            game_build: GAME.into(),
+            block: None,
+            counts: LibraryMatchCounts::default(),
+            names: vec![
+                LibraryMatch {
+                    game_rva: 0x1000,
+                    ref_rva: 0x10,
+                    name: "zlib::inflate".into(),
+                    reason: Fp,
+                },
+                LibraryMatch {
+                    game_rva: 0x2000,
+                    ref_rva: 0x20,
+                    name: "zlib::conflict".into(),
+                    reason: Fp,
+                },
+            ],
+        };
+        let rep_b = LibraryMatchReport {
+            schema: LIBRARY_MATCH_SCHEMA.into(),
+            library: "other".into(),
+            version: "1.0".into(),
+            ref_build: REF.into(),
+            game_build: GAME.into(),
+            block: None,
+            counts: LibraryMatchCounts::default(),
+            names: vec![LibraryMatch {
+                game_rva: 0x2000,
+                ref_rva: 0x30,
+                name: "other::conflict".into(),
+                reason: Fp,
+            }],
+        };
+        let combined = LibrarySubtractionReport {
+            schema: LIBRARY_MATCHES_SCHEMA.into(),
+            game_build: GAME.into(),
+            inputs_sha256: REF.into(),
+            counts: LibrarySubtractionCounts::default(),
+            reports: vec![rep_a, rep_b],
+        };
+        let bytes = serde_json::to_vec(&combined).unwrap();
+        let parsed = crate::anchor_queue::parse_library_labels(&bytes).unwrap();
+        assert_eq!(parsed, combined.names_by_rva());
+        assert_eq!(
+            parsed.get(&0x1000).map(String::as_str),
+            Some("zlib::inflate")
+        );
+        assert!(!parsed.contains_key(&0x2000));
+
+        let mut wrong_schema = combined;
+        wrong_schema.schema = "sledgehammer.wrong/1".into();
+        let bad_bytes = serde_json::to_vec(&wrong_schema).unwrap();
+        assert!(crate::anchor_queue::parse_library_labels(&bad_bytes).is_err());
+    }
 }

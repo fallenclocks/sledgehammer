@@ -26,10 +26,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::PeImage;
 
-use super::apply::{needs, run_recipe, Needs, PackRun};
-use super::pack::{Pack, Recipe};
-use super::recipe::{Cell, Rows};
 use crate::catalog::Catalog;
+use crate::engine_pack::apply::{needs, run_recipe, Needs, PackRun};
+use crate::engine_pack::pack::{Pack, Recipe};
+use crate::engine_pack::recipe::{Cell, Rows};
 use crate::match_builds::MatchReport;
 
 /// Schema identifier of a `pack verify` report.
@@ -323,15 +323,126 @@ pub fn verify_pack(
 
 #[cfg(test)]
 mod tests {
-    use sledgehammer_scan::testing::{call_graph_game, sample_game};
+    use sledgehammer_scan::testing::{
+        call_graph_game, sample_game, section_rva, Blob, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE,
+        SCN_DATA, SCN_RDATA,
+    };
 
-    use super::super::apply::tests::{command_build, named_build, COMMAND_PACK};
     use super::*;
     use crate::catalog::harvest;
     use crate::match_builds::{MatchCounts, MatchEntry, MatchReason};
     use crate::naming::file_sha256;
 
     const HASHES: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+    fn command_build(shift: usize, hashes: &[u32]) -> (Vec<u8>, Vec<u32>) {
+        named_build(shift, hashes, "register console commands")
+    }
+
+    fn named_build(shift: usize, hashes: &[u32], text_name: &str) -> (Vec<u8>, Vec<u32>) {
+        let text_rva = section_rva(0);
+        let rdata_rva = section_rva(1);
+        let pdata_rva = section_rva(3);
+        let mut text = Blob::code(text_rva, 0x4000);
+        let mut rdata = Blob::data(rdata_rva, 0x2000);
+        let mut data = Blob::data(section_rva(2), 0x1000);
+        rdata.put(0x1F00, &[0x01, 0x04, 0x00, 0x00]);
+        let mut pdata = Vec::new();
+        let registrar = text.put(0x100 + shift, &[0x48, 0x8D, 0x15, 0, 0, 0, 0]);
+        let name = rdata.put_cstr(0x10, text_name);
+        let disp = i64::from(name) - (i64::from(registrar) + 7);
+        text.put(0x103 + shift, &(disp as i32).to_le_bytes());
+        let table = data.rva + 0x100;
+        text.put_lea_rcx(0x107 + shift, table);
+        text.put(0x10E + shift, &[0xC3]);
+        pdata.push((registrar, registrar + 0x0F));
+        let mut handlers = Vec::new();
+        for (i, hash) in hashes.iter().enumerate() {
+            let at = 0x400 + shift + i * 0x40;
+            let f = text.put(
+                at,
+                &[0x48, 0x83, 0xEC, 0x28, 0x90, 0x48, 0x83, 0xC4, 0x28, 0xC3],
+            );
+            pdata.push((f, f + 10));
+            handlers.push(f);
+            data.put_u32(0x100 + i * 16, *hash);
+            data.put_u64(0x108 + i * 16, DEFAULT_IMAGE_BASE + u64::from(f));
+        }
+        let mut pd = Blob::data(pdata_rva, pdata.len() * 12);
+        for (i, (b, e)) in pdata.iter().enumerate() {
+            pd.put_u32(i * 12, *b);
+            pd.put_u32(i * 12 + 4, *e);
+            pd.put_u32(i * 12 + 8, rdata_rva + 0x1F00);
+        }
+        let file = PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .section(".data", SCN_DATA, data.bytes)
+            .section(".pdata", SCN_RDATA, pd.bytes)
+            .data_directory(3, pdata_rva, (pdata.len() * 12) as u32)
+            .build_file();
+        (file, handlers)
+    }
+
+    const COMMAND_PACK: &str = r#"{
+      "schema": "sledgehammer.engine-pack/1",
+      "id": "fixture",
+      "version": 1,
+      "maintained_in": "fallenclocks/sledgehammer",
+      "recognise": [{ "signal": "image_string", "text": "register console commands", "weight": 1 }],
+      "min_recognition": 1,
+      "sources": [],
+      "hashes": [],
+      "recipes": [
+        {
+          "id": "fixture.commands", "role": "console_commands", "domain": "console",
+          "origin": ["own"], "grade": "registry_hash", "contract": "fn(ptr)",
+          "body": { "kind": "walk", "read_from": "disk_image", "steps": [
+            { "step": "string_ref", "text": "register console commands" },
+            { "step": "offset", "by": 7 },
+            { "step": "rip", "disp_at": 3, "len": 7 },
+            { "step": "table", "stride": 16, "count": { "by": "until_zero", "at": 8, "width": 8 }, "max_rows": 256 },
+            { "step": "column", "name": "hash", "at": 0, "kind": "u32" },
+            { "step": "column", "name": "handler", "at": 8, "kind": "ptr" }
+          ], "invariants": [
+            { "check": "min_rows", "rows": 3 },
+            { "check": "fn_starts", "column": "handler" },
+            { "check": "unique", "column": "hash" },
+            { "check": "non_zero", "column": "hash" }
+          ] },
+          "note": "Fixture."
+        },
+        {
+          "id": "fixture.loose", "role": "anything", "domain": "console",
+          "origin": ["own"], "grade": "registry_hash",
+          "body": { "kind": "walk", "read_from": "disk_image", "steps": [
+            { "step": "pattern", "ida": "48 83 EC 28" },
+            { "step": "table", "stride": 4, "count": { "by": "fixed", "rows": 1 }, "max_rows": 4 },
+            { "step": "column", "name": "word", "at": 0, "kind": "u32" }
+          ], "invariants": [{ "check": "min_rows", "rows": 1 }] },
+          "note": "Deliberately loose: every handler starts with this pattern."
+        },
+        {
+          "id": "fixture.any-registrar", "role": "console_commands", "domain": "console",
+          "origin": ["own"], "grade": "registry_hash",
+          "body": { "kind": "walk", "read_from": "disk_image", "steps": [
+            { "step": "pattern", "ida": "48 8D 15 ?? ?? ?? ?? 48 8D 0D" },
+            { "step": "offset", "by": 7 },
+            { "step": "rip", "disp_at": 3, "len": 7 },
+            { "step": "table", "stride": 16, "count": { "by": "until_zero", "at": 8, "width": 8 }, "max_rows": 256 },
+            { "step": "column", "name": "hash", "at": 0, "kind": "u32" },
+            { "step": "column", "name": "handler", "at": 8, "kind": "ptr" }
+          ], "invariants": [
+            { "check": "min_rows", "rows": 1 },
+            { "check": "fn_starts", "column": "handler" }
+          ] },
+          "note": "Too loose: any program with the same registrar shape passes it."
+        }
+      ],
+      "hazards": [],
+      "titles": [],
+      "oracles": []
+    }"#;
 
     struct Owned {
         file: Vec<u8>,

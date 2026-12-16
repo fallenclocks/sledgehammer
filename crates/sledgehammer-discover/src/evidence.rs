@@ -327,7 +327,10 @@ fn explain_inner(out: &Path, key: &str, page: &Page, local: bool) -> Result<Pack
     Ok(packet)
 }
 
-pub(crate) fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
+/// Internal cross-crate helper: parse `<owner>+0x<offset>:<width>` into `(owner, offset, bytes)`.
+#[doc(hidden)]
+#[must_use]
+pub fn parse_field(key: &str) -> Option<(&str, u64, u64)> {
     let (owner, rest) = key.split_once('+')?;
     let (offset, width) = rest.split_once(':')?;
     let offset = u32::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;
@@ -430,7 +433,11 @@ pub fn inspect_struct(out: &Path, owner: &str, page: &Page) -> Result<Packet, Er
 }
 
 /// Parse a build-scoped function `sha256+0xRVA` against the project's build.
-pub(crate) fn function_key(key: &str, build: &str) -> Result<u32, Error> {
+///
+/// # Errors
+/// Returns an error when `key` is malformed or references a different build.
+#[doc(hidden)]
+pub fn function_key(key: &str, build: &str) -> Result<u32, Error> {
     let (module, rva) = key
         .split_once('+')
         .ok_or_else(|| Error::BadSubject("expected <module sha256>+0x<rva>".into()))?;

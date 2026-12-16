@@ -1110,7 +1110,10 @@ pub fn summarize(import: &Import, comparison: Comparison, revision: Option<&str>
     }
 }
 
-pub(crate) fn records(import: &Import) -> Vec<u8> {
+/// Internal cross-crate helper: serialize a recording import's JSONL records.
+#[doc(hidden)]
+#[must_use]
+pub fn records(import: &Import) -> Vec<u8> {
     let mut bytes = Vec::new();
     for s in &import.sessions {
         serde_json::to_writer(&mut bytes, s).expect("serializable");
@@ -1204,7 +1207,12 @@ pub fn analyze(
     analyze_locked(out, dir, exe_sha256, &writer)
 }
 
-pub(crate) fn analyze_locked(
+/// Internal cross-crate helper: analyze and persist recordings under an active project writer lock.
+///
+/// # Errors
+/// Returns an error if the folder is invalid or writing fails.
+#[doc(hidden)]
+pub fn analyze_locked(
     out: &Path,
     dir: &Path,
     exe_sha256: Option<&str>,
@@ -1245,16 +1253,19 @@ pub(crate) fn analyze_locked(
     })
 }
 
-// Offline publication spans several independently atomic files. Keep a private
-// undo copy on the same volume until report.html commits the new snapshot.
-// The writer is held throughout. Standalone analyze() still commits immediately.
-pub(crate) struct ImportBackup {
+/// Internal cross-crate undo backup for recordings during offline publication.
+#[doc(hidden)]
+pub struct ImportBackup {
     files: Vec<(&'static str, Option<tempfile::NamedTempFile>)>,
     ledger: crate::project::Ledger,
 }
 
 impl ImportBackup {
-    pub(crate) fn capture(out: &Path, _writer: &crate::project::Writer) -> Result<Self, String> {
+    /// Capture current recordings files and ledger under an active project writer lock.
+    ///
+    /// # Errors
+    /// Returns an error if any existing recording file cannot be backed up.
+    pub fn capture(out: &Path, _writer: &crate::project::Writer) -> Result<Self, String> {
         let mut files = Vec::new();
         for name in [
             "recordings/sessions.jsonl",
@@ -1284,11 +1295,11 @@ impl ImportBackup {
         })
     }
 
-    pub(crate) fn restore(
-        self,
-        out: &Path,
-        _writer: &crate::project::Writer,
-    ) -> Result<(), String> {
+    /// Restore previously captured recordings files and ledger.
+    ///
+    /// # Errors
+    /// Returns an error if restoration fails.
+    pub fn restore(self, out: &Path, _writer: &crate::project::Writer) -> Result<(), String> {
         let dir = out.join("recordings");
         match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() && !crate::inventory::linked(&meta) => {}

@@ -30,6 +30,6 @@ pub mod identify;
 pub mod pack;
 pub mod recipe;
 pub mod source;
-pub mod verify;
+pub use crate::pack_verify as verify;
 
 pub use pack::{Effect, Pack, PACK_SCHEMA};
