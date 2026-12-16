@@ -102,6 +102,7 @@ pub mod export;
 pub mod flow;
 pub mod ghidra;
 pub mod goals;
+pub mod goals_ops;
 pub mod held_out;
 pub mod initializers;
 pub mod inventory;
