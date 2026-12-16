@@ -199,6 +199,129 @@ class AnswerKeyTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             ak.load_key(inside)
 
+    def _write_bundle(self, name: str, exe_bytes: bytes, entries: list[tuple[int, str, str, int]]) -> Path:
+        """Writes a minimal valid dist/package/{manifest.json,table.shrt} for testing."""
+        import hashlib
+
+        build_bytes = hashlib.sha256(exe_bytes).digest()
+        build_hex = build_bytes.hex()
+        id_base = 1
+        id_count = len(entries)
+        kind_bits = {"function": 0, "data": 1, "vtable": 2, "field_offset": 3}
+
+        rva_sec = bytearray()
+        meta_sec = bytearray()
+        symbols = []
+        for idx, (sym_id, sym_key, kind, val_or_held) in enumerate(entries):
+            is_held = val_or_held < 0
+            rva_val = 0 if is_held else val_or_held
+            meta = (kind_bits[kind] & 0b11) | (1 << 7) | ((1 << 2) if is_held else 0)
+            rva_sec += struct.pack("<I", rva_val)
+            meta_sec += struct.pack("<I", meta)
+            symbols.append({
+                "key": sym_key,
+                "id": sym_id,
+                "kind": kind,
+                "domain": "cap.core",
+                "contract_revision": 1,
+                "status": "held" if is_held else "available",
+            })
+
+        def pad8(buf: bytearray) -> bytes:
+            rem = len(buf) & 7
+            return bytes(buf) + (b"\0" * (8 - rem) if rem else b"")
+
+        rva_raw = pad8(rva_sec)
+        meta_raw = pad8(meta_sec)
+        header_len = 88
+        dir_len = 2 * 24
+        rva_off = header_len + dir_len
+        meta_off = rva_off + len(rva_raw)
+        total_len = meta_off + len(meta_raw)
+
+        buf = bytearray(total_len)
+        buf[0:8] = ak.SHRT_MAGIC
+        struct.pack_into("<HHIQQII", buf, 8, 1, 0, header_len, total_len, 0, 1, 2)
+        buf[40:72] = build_bytes
+        struct.pack_into("<QI", buf, 72, id_base, id_count)
+        struct.pack_into("<4sIQQ", buf, header_len, b"RVA ", 1, rva_off, len(rva_sec))
+        struct.pack_into("<4sIQQ", buf, header_len + 24, b"META", 1, meta_off, len(meta_sec))
+        buf[rva_off : rva_off + len(rva_raw)] = rva_raw
+        buf[meta_off : meta_off + len(meta_raw)] = meta_raw
+        checksum = ak._fnv64_skip(bytes(buf), 24, 32)
+        struct.pack_into("<Q", buf, 24, checksum)
+
+        shrt_bytes = bytes(buf)
+        manifest = {
+            "schema": "sledgehammer.address-package/1",
+            "library": "test.game",
+            "release": 1,
+            "build": build_hex,
+            "target": "x86_64-pc-windows-msvc",
+            "database_sha256": "0" * 64,
+            "payload_sha256": hashlib.sha256(shrt_bytes).hexdigest(),
+            "symbols": symbols,
+        }
+        out = self.dir / name
+        pkg = out / "dist" / "package"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (pkg / "table.shrt").write_bytes(shrt_bytes)
+        return out
+
+    def test_bundle_scores_zero_wrong_gate_goals_and_never_leaks_symbols(self):
+        exe_bytes = self.exe.read_bytes()
+        k = self.write("k.json", key([("a1", "0001:00000100"), ("b2", "0002:00000040")]))
+        good = self._write_bundle("good-bundle", exe_bytes, [
+            (1, "core.asset_loader", "function", TEXT_VA + 0x100),
+            (2, "jackpot.reflection_table", "data", DATA_VA + 0x40),
+            (3, "rpg.quest_state", "function", -1),  # Held tombstone
+        ])
+        goals = self.write("goals.json", {
+            "goals": [
+                {"id": "core.asset_loader", "status": "approved", "evidence": []},
+                {"id": "jackpot.reflection_table", "status": "approved", "evidence": []},
+                {"id": "rpg.quest_state", "status": "held", "evidence": [{"stance": "contradictory"}]},
+                {"id": "core.frame_tick", "status": "pending", "evidence": []},
+            ]
+        })
+        code, text = self.run_main(
+            "bundle", k, self.exe, good, "--goals", goals, "--review-seconds", "180", "--json"
+        )
+        self.assertEqual(code, 0)
+        doc = json.loads(text)
+        self.assertEqual(doc["schema"], "sledgehammer.answer-key-bundle/1")
+        self.assertEqual(doc["approved_total"], 2)
+        self.assertEqual(doc["held_total"], 1)
+        self.assertEqual(doc["in_answer_key"], 2)
+        self.assertEqual(doc["wrong_public_bindings"], 0)
+        self.assertTrue(doc["clears_zero_wrong_gate"])
+        self.assertEqual(doc["active_review_seconds"], 180)
+        self.assertEqual(doc["goals"]["total"], 4)
+        self.assertEqual(doc["goals"]["approved"], 2)
+        self.assertEqual(doc["goals"]["conflicts"], 1)
+        self.assertEqual(doc["goals"]["approval_coverage_bps"], 5000)
+        for secret in ("SecretName", "core.asset_loader", "a1", "b2", "0x"):
+            self.assertNotIn(secret, text)
+
+        # Wrong public binding (function pointing into .data) must fail the gate with exit 1.
+        bad = self._write_bundle("bad-bundle", exe_bytes, [
+            (1, "core.wrong_fn", "function", DATA_VA + 0x40),
+        ])
+        bad_code, bad_text = self.run_main("bundle", k, self.exe, bad, "--json")
+        self.assertEqual(bad_code, 1)
+        bad_doc = json.loads(bad_text)
+        self.assertEqual(bad_doc["wrong_public_bindings"], 1)
+        self.assertFalse(bad_doc["clears_zero_wrong_gate"])
+
+        # Tampered SHRT checksum is rejected.
+        shrt_path = good / "dist" / "package" / "table.shrt"
+        tampered = bytearray(shrt_path.read_bytes())
+        tampered[-1] ^= 0xFF
+        shrt_path.write_bytes(bytes(tampered))
+        with self.assertRaises(ak.KeyShapeError):
+            ak.bundle(k, self.exe, good)
+
 
 if __name__ == "__main__":
     unittest.main()

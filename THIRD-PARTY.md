@@ -84,7 +84,7 @@ Every outside source an engine pack in `packs/` names, with the lane it was file
 
 No outside sources: every recipe, hash and hazard is our own.
 
-### `redengine4` (version 1, maintained in fallenclocks/sledgehammer)
+### `redengine4` (version 2, maintained in fallenclocks/sledgehammer)
 
 | Source | Lane | Licence | Read | Allowed use |
 | --- | --- | --- | --- | --- |
