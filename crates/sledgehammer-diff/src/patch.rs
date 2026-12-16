@@ -22,14 +22,14 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{self, Catalog};
-use crate::discover;
-use crate::locator_review::check_locators;
-use crate::naming::file_sha256;
 use crate::regen::{regenerate_from, DiffStatus, NewBuild};
 use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
 use crate::roads::{self, IdRoads, RoadCount, RoadInputs, RoadVerdict};
 use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
+use sledgehammer_index::catalog::{self, Catalog};
+use sledgehammer_index::discover;
+use sledgehammer_index::locator_review::check_locators;
+use sledgehammer_index::naming::file_sha256;
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
@@ -1374,8 +1374,8 @@ pub fn drill(old: &PeImage<'_>, new: &PeImage<'_>, samples: usize) -> DrillRepor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::naming::file_sha256 as sha;
     use crate::regen::regenerate;
+    use sledgehammer_index::naming::file_sha256 as sha;
     use sledgehammer_scan::resolver::scan_id;
     use sledgehammer_scan::testing::patch_pair;
 

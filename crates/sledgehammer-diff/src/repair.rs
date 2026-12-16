@@ -30,17 +30,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pattern::BytePattern;
 
-use crate::catalog::{self, Catalog};
-use crate::cfg::FunctionIndex;
-use crate::discover::{self, CodeRef, StringHit, MAX_STRING_LEN, MIN_STRING_LEN};
-use crate::locator_synth::{
-    synthesize_field_locators_indexed, synthesize_function_locators_indexed, FieldAccessSite,
-    SynthesisIndex,
-};
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
 };
-use crate::structure_v2::AccessKind;
+use sledgehammer_index::catalog::{self, Catalog};
+use sledgehammer_index::cfg::FunctionIndex;
+use sledgehammer_index::discover::{self, CodeRef, StringHit, MAX_STRING_LEN, MIN_STRING_LEN};
+use sledgehammer_index::locator_synth::{
+    synthesize_field_locators_indexed, synthesize_function_locators_indexed, FieldAccessSite,
+    SynthesisIndex,
+};
+use sledgehammer_index::structure_v2::AccessKind;
 use sledgehammer_scan::anchor::{Anchor, AnchorTable, TargetKind};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;

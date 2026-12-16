@@ -613,6 +613,17 @@ name = "sledgehammer-abi"
 version = "0.0.0"
 
 [[package]]
+name = "sledgehammer-diff"
+version = "0.0.0"
+dependencies = [
+ "iced-x86",
+ "serde",
+ "serde_json",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+]
+
+[[package]]
 name = "sledgehammer-discover"
 version = "0.0.0"
 dependencies = [
@@ -625,6 +636,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sledgehammer-abi",
+ "sledgehammer-diff",
  "sledgehammer-index",
  "sledgehammer-rt",
  "sledgehammer-scan",

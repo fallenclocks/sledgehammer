@@ -79,6 +79,10 @@
 
 use sledgehammer_index::locator_review;
 
+pub use sledgehammer_diff::{
+    calibration, held_out, library_match, match_builds, pack_verify, patch, regen, registry_carry,
+    repair, roads, struct_diff,
+};
 pub use sledgehammer_index::{
     access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
     contract, decode, dehash, discover, evidence, flow, ghidra, initializers, inventory, leaf,
@@ -89,13 +93,12 @@ pub use sledgehammer_index::{
 
 /// Engine packs (`sledgehammer.engine-pack/1`) plus cross-build verification (`verify`).
 pub mod engine_pack {
-    pub use crate::pack_verify as verify;
+    pub use sledgehammer_diff::pack_verify as verify;
     pub use sledgehammer_index::engine_pack::*;
 }
 
 pub mod activity;
 pub mod auto_bind;
-pub mod calibration;
 pub mod comparison;
 pub mod differential;
 pub mod experiment;
@@ -104,29 +107,18 @@ pub mod export;
 pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;
-pub mod held_out;
-pub mod library_match;
 pub mod lifecycle;
-pub mod match_builds;
 pub mod narration_report;
 pub mod narration_trials;
 pub mod next_session;
 pub mod offline;
-pub mod pack_verify;
 pub mod package;
-pub mod patch;
 pub mod readers;
-pub mod regen;
-pub mod registry_carry;
-pub mod repair;
-pub mod roads;
-pub mod struct_diff;
 pub mod worker;
 
-pub use patch::{
-    drill, drill_table, patch, patch_with_structure_diff, triage_packets, Accept, ApplyPolicy,
-    DrillReport, DrillScore, PatchEntry, PatchOptions, PatchReport, PatchStatus, TriageCandidate,
-    TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
+pub use sledgehammer_diff::{
+    drill, drill_table, patch_with_structure_diff, regenerate, triage_packets, Accept, ApplyPolicy,
+    Candidate, Confidence, DiffEntry, DiffReport, DiffStatus, DrillReport, DrillScore, NewBuild,
+    PatchEntry, PatchOptions, PatchReport, PatchStatus, Repair, RepairContext, RepairOptions,
+    Source, TriageCandidate, TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
 };
-pub use regen::{regenerate, DiffEntry, DiffReport, DiffStatus, NewBuild};
-pub use repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
