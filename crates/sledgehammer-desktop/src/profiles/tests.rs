@@ -198,3 +198,70 @@ fn installed_catalog_never_returns_a_partial_directory() {
     }
     assert!(scan(dir).unwrap_err().contains("entries"));
 }
+
+#[test]
+fn sync_section_is_strict_data_only_and_validates_paths_and_prefixes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    // Valid standard [profiles.sync] with default branch_prefix and optional requirements omitted.
+    let minimal = format!(
+        "{SIMPLE}\n[profiles.sync]\nprotocol=\"package-sync-v1\"\nlibrary=\"fablex.core\"\ntable_path=\"data/addrlib/fablex-ids.json\"\n"
+    );
+    write(root, &minimal);
+    let loaded = load(root).unwrap();
+    let sync = loaded[0].sync.as_ref().unwrap();
+    assert_eq!(sync.protocol, "package-sync-v1");
+    assert_eq!(sync.library, "fablex.core");
+    assert_eq!(sync.table_path, "data/addrlib/fablex-ids.json");
+    assert_eq!(sync.requirements, None);
+    assert_eq!(sync.branch_prefix, "sledgehammer");
+
+    // Valid [profiles.sync] with explicit requirements and custom nested branch_prefix.
+    let full = format!(
+        "{minimal}requirements=\"data/addrlib/requirements.json\"\nbranch_prefix=\"addrlib/sledgehammer\"\n"
+    );
+    write(root, &full);
+    let loaded = load(root).unwrap();
+    let sync = loaded[0].sync.as_ref().unwrap();
+    assert_eq!(
+        sync.requirements.as_deref(),
+        Some("data/addrlib/requirements.json")
+    );
+    assert_eq!(sync.branch_prefix, "addrlib/sledgehammer");
+
+    // Valid inline table form.
+    let inline = format!(
+        "{SIMPLE}sync={{ protocol=\"package-sync-v1\", library=\"mini.core\", table_path=\"ids.json\" }}\n"
+    );
+    write(root, &inline);
+    assert_eq!(
+        load(root).unwrap()[0].sync.as_ref().unwrap().library,
+        "mini.core"
+    );
+
+    // Reject unknown keys (especially executable commands), invalid protocols, bad paths, and unsafe branch prefixes.
+    for invalid in [
+        format!("{SIMPLE}sync=\"cmd.exe\"\n"),
+        format!("{minimal}command=\"powershell.exe\"\n"),
+        minimal.replace("package-sync-v1", "shell-v1"),
+        minimal.replace("fablex.core", "../evil"),
+        minimal.replace("fablex.core", "-leading"),
+        minimal.replace("fablex.core", "a..b"),
+        minimal.replace("data/addrlib/fablex-ids.json", "../escape.json"),
+        minimal.replace("data/addrlib/fablex-ids.json", "/abs/ids.json"),
+        minimal.replace("data/addrlib/fablex-ids.json", "data/addrlib/ids.txt"),
+        minimal.replace("data/addrlib/fablex-ids.json", "data/con.json"),
+        format!("{minimal}requirements=\"../outside.json\"\n"),
+        format!("{minimal}branch_prefix=\"main\"\n"),
+        format!("{minimal}branch_prefix=\"master\"\n"),
+        format!("{minimal}branch_prefix=\"HEAD\"\n"),
+        format!("{minimal}branch_prefix=\"a..b\"\n"),
+        format!("{minimal}branch_prefix=\"bad.lock\"\n"),
+        format!("{minimal}branch_prefix=\"-dash\"\n"),
+        format!("{minimal}branch_prefix=\"a/b/c/d/e\"\n"),
+    ] {
+        write(root, &invalid);
+        assert!(load(root).is_err(), "expected error for:\n{invalid}");
+    }
+}

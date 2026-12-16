@@ -3584,4 +3584,255 @@ mode="Second"
         assert!(export_out.join("dev/sdk.rs").is_file());
         assert!(export_out.join("dev/sdk.h").is_file());
     }
+
+    #[test]
+    fn guided_step4_framework_sync_previews_and_commits_to_new_branch() {
+        use serde_json::json;
+        use sledgehammer_discover::{
+            goals::{
+                open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance,
+                GoalCandidate,
+            },
+            goals_ops::synthesize_candidate_signatures,
+            naming::file_sha256,
+        };
+        use sledgehammer_scan::{PeImage, TargetKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, _) = crate::fixture::fixture(tmp.path(), 0);
+        let exe_path = tmp.path().join("source/sample.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let build = file_sha256(&exe_bytes);
+        let img = PeImage::from_file_bytes(&exe_bytes).unwrap();
+        let sample = sledgehammer_scan::testing::sample_game(0, false, false);
+        let fn_rva = sample.expected[0].1;
+        let sigs = synthesize_candidate_signatures(
+            &img,
+            None,
+            TargetKind::Function,
+            fn_rva,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let (mut cat, _) = open_or_init_project(&root).unwrap();
+        let g = cat
+            .add_custom_goal(
+                Some("core.ui_sync_fn"),
+                "UI Sync Function",
+                "Verified function for Step 4 sync UI test",
+                Some("cap.core"),
+                Some(TargetKind::Function),
+            )
+            .unwrap();
+        let gid = g.id.clone();
+        cat.propose_lead(
+            &gid,
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(fn_rva),
+                fn_rva: None,
+                signatures: sigs,
+                contract: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+            },
+            vec![EvidenceItem {
+                id: "ev-ui-sync".into(),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: "UI sync test anchor".into(),
+                source_ref: format!("fn:0x{fn_rva:08X}"),
+                build: build.clone(),
+                project_revision: None,
+                target_value: Some(fn_rva),
+                stale: false,
+            }],
+        )
+        .unwrap();
+        cat.verify_goal(&gid, &img, &build).unwrap();
+        cat.approve_goal(&gid, "Verified for UI sync", false, &img, &build)
+            .unwrap();
+        save_to_project(&root, &cat).unwrap();
+
+        // Prepare a clean linked git repository with baseline table.
+        let checkout = tmp.path().join("ui-linked-repo");
+        std::fs::create_dir_all(checkout.join("data/addrlib")).unwrap();
+        let baseline =
+            json!({"format": 1, "game": "sample", "table_version": 1, "ids": {}, "builds": {}})
+                .to_string();
+        std::fs::write(checkout.join("data/addrlib/sample-ids.json"), &baseline).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Sledgehammer UI Test"]);
+        git(&["config", "user.email", "ui-test@example.invalid"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial baseline"]);
+        let main_before = git(&["rev-parse", "refs/heads/main"]).trim().to_owned();
+
+        // Prepare stub package-sync-v1 checker script.
+        let script = r#"
+import hashlib, json, os, sys
+args = sys.argv[1:]
+opts = {args[i]: args[i+1] for i in range(2, len(args), 2)}
+b_bytes = open(opts["--baseline"], "rb").read()
+m_bytes = open(os.path.join(opts["--package"], "manifest.json"), "rb").read()
+p_bytes = open(os.path.join(opts["--package"], "table.shrt"), "rb").read()
+m = json.loads(m_bytes)
+t = json.loads(b_bytes)
+t["table_version"] = 2
+t["builds"][m["build"]] = {"offsets": {s["key"]: s["id"] for s in m["symbols"]}, "held": []}
+c_bytes = (json.dumps(t, indent=2) + "\n").encode("utf-8")
+open(opts["--out-candidate"], "wb").write(c_bytes)
+print(json.dumps({
+    "schema": "sledgehammer.sync-preview/1",
+    "protocol": "package-sync-v1",
+    "framework": "ui-ext",
+    "library": m["library"],
+    "build": m["build"],
+    "release": m["release"],
+    "manifest_sha256": hashlib.sha256(m_bytes).hexdigest(),
+    "payload_sha256": hashlib.sha256(p_bytes).hexdigest(),
+    "baseline_sha256": hashlib.sha256(b_bytes).hexdigest(),
+    "candidate_sha256": hashlib.sha256(c_bytes).hexdigest(),
+    "table_revision": 2,
+    "min_reader": 1,
+    "diff": {"added": [s["key"] for s in m["symbols"]], "moved": [], "restored": [], "held": [], "unchanged": []},
+    "warnings": [],
+}))
+"#;
+        #[cfg(unix)]
+        let checker = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("ui-sync-checker");
+            std::fs::write(&p, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        #[cfg(windows)]
+        let checker = {
+            let py = tmp.path().join("ui_sync_checker.py");
+            std::fs::write(&py, script).unwrap();
+            let bat = tmp.path().join("ui-sync-checker.cmd");
+            std::fs::write(&bat, format!("@python \"{}\" %*\r\n", py.display())).unwrap();
+            bat
+        };
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::new(&ctx, Launch::Path(root.clone()), false, None, false);
+        settle(&mut app);
+        let mut h = Harness {
+            ctx,
+            app,
+            scale: 1.,
+        };
+        let size = egui::vec2(1280., 2600.);
+        let settle_guided = |h: &mut Harness| {
+            for _ in 0..500 {
+                h.sized_frame(vec![], size);
+                if !h.app.guided.is_busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("guided sync task did not finish");
+        };
+        let click_sized = |h: &mut Harness, label: &str| {
+            let tree = h.sized_frame(vec![], size);
+            let r = find(&tree, label).bounds().unwrap();
+            assert!(
+                r.x0 >= 0. && r.x1 <= size.x as f64 && r.y0 >= 0. && r.y1 <= size.y as f64,
+                "{label} outside viewport {r:?}"
+            );
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.);
+            for pressed in [true, false] {
+                h.sized_frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+        };
+
+        h.sized_frame(vec![], size);
+        // Attach a profile with [profiles.sync] and point Step 4 at our temp checkout & test checker.
+        h.app.snapshot.as_mut().unwrap().profile = Some(crate::profiles::Profile {
+            framework_id: "ui-ext".into(),
+            framework_name: "UI EXT".into(),
+            slug: "ui-game".into(),
+            title: "UI Game".into(),
+            exe: "sample.exe".into(),
+            installed: true,
+            sync: Some(crate::profiles::SyncConfig {
+                protocol: "package-sync-v1".into(),
+                library: "uix.core".into(),
+                table_path: "data/addrlib/sample-ids.json".into(),
+                requirements: None,
+                branch_prefix: "sledgehammer".into(),
+            }),
+            ..Default::default()
+        });
+        h.app.guided.step = goals::GuidedStep::Export;
+        h.app.guided.exe_input = exe_path.display().to_string();
+        h.app.guided.sync_checkout_dir = checkout.display().to_string();
+        h.app.guided.test_sync_checker = Some(checker);
+
+        let before_tree = h.sized_frame(vec![], size);
+        find(&before_tree, "LINKED FRAMEWORK SYNC");
+        find(&before_tree, "Trusted checker ready");
+
+        // Stage 1: Preview Framework Sync (read-only on linked checkout).
+        click_sized(&mut h, "Preview Framework Sync");
+        settle_guided(&mut h);
+        let preview_tree = h.sized_frame(vec![], size);
+        find(&preview_tree, "Added: 1");
+        find(&preview_tree, "Approve & Commit to New Branch");
+        assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]).trim(), "main");
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("data/addrlib/sample-ids.json")).unwrap(),
+            baseline
+        );
+
+        // Stage 2: Approve & Commit to New Branch (never main).
+        click_sized(&mut h, "Approve & Commit to New Branch");
+        settle_guided(&mut h);
+        let applied_tree = h.sized_frame(vec![], size);
+        find(&applied_tree, "Open Framework Checkout");
+        find(&applied_tree, "Copy git push command");
+
+        let new_branch = git(&["symbolic-ref", "--short", "HEAD"]).trim().to_owned();
+        assert!(new_branch.starts_with("sledgehammer/r1-"), "{new_branch}");
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]).trim(), main_before);
+        assert_eq!(
+            git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).trim(),
+            "data/addrlib/sample-ids.json"
+        );
+    }
 }

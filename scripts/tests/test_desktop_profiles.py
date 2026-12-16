@@ -180,3 +180,35 @@ class Staging(unittest.TestCase):
             self.skipTest("Cannot create symbolic links on this host")
         with self.assertRaises(ValueError):
             profiles.prepare(self.bundle, [self.root], [])
+
+    def test_sync_section_allows_checker_and_rejects_unsafe_fields(self):
+        sync_toml = (
+            '[profiles.sync]\n'
+            'protocol="package-sync-v1"\n'
+            'library="demo.core"\n'
+            'table_path="data/addrlib/demo-ids.json"\n'
+            'branch_prefix="sledgehammer"\n'
+        )
+        self.manifest.write_text(BASIC + sync_toml, encoding="utf-8")
+        mapping = f"demo={self.helper}"
+        profiles.prepare(self.bundle, [self.root], [mapping])
+        self.assertEqual(
+            (self.bundle / "checkers/demo.exe").read_bytes(),
+            self.helper.read_bytes(),
+        )
+        # Validate existing bundle with sync-enabled profile and checker.
+        profiles.prepare(self.bundle, [], [mapping])
+
+        for bad in [
+            sync_toml + 'command="cmd.exe"\n',
+            sync_toml.replace("package-sync-v1", "shell-v1"),
+            sync_toml.replace("data/addrlib/demo-ids.json", "../escape.json"),
+            sync_toml.replace("sledgehammer", "main"),
+            sync_toml.replace("demo.core", "-bad"),
+        ]:
+            fresh = self.bundle.parent / "bad-bundle"
+            fresh.mkdir(exist_ok=True)
+            self.manifest.write_text(BASIC + bad, encoding="utf-8")
+            with self.assertRaises(ValueError, msg=bad):
+                profiles.prepare(fresh, [self.root], [])
+

@@ -814,6 +814,13 @@ fn describe_setup(s: &Setup) -> Value {
         "installed": profile.is_some_and(|p|p.installed),
         "check": profile.is_some_and(|p|p.check),
         "diagnostics": profile.is_some_and(|p|p.diagnostics),
+        "sync": profile.and_then(|p| p.sync.as_ref()).map(|sync| json!({
+            "protocol": sync.protocol,
+            "library": sync.library,
+            "table_path": sync.table_path,
+            "requirements": sync.requirements,
+            "branch_prefix": sync.branch_prefix,
+        })),
         "scope": if f.exe_only { "exe-only" } else { "folder" },
         "ready": !f.interrupted && f.options().is_ok(),
         "next": next,

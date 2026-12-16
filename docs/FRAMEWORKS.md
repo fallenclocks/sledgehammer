@@ -73,6 +73,15 @@ Version 1 accepts the following keys. Unrecognized keys are errors.
 | `diagnostics = "doctor-v1"` | Read a saved diagnostics report in the supported format |
 | `check = "project-check-v1"` | Request the optional offline checker protocol. Requires both JSON files |
 | `required_checks` | Optional list of additional result keys that must equal `"passed"`. Requires `check` |
+| `[profiles.sync]` | Optional data-only table enabling two-stage read-only sync preview and branch-only table commits (`package-sync-v1`) |
+
+| In `[profiles.sync]` | Meaning |
+| --- | --- |
+| `protocol` | Required `"package-sync-v1"` |
+| `library` | Required dot-separated package library identifier (e.g. `"fablex.core"`) |
+| `table_path` | Required relative JSON path inside the linked framework git checkout (e.g. `"data/addrlib/fablex-ids.json"`) |
+| `requirements` | Optional relative JSON path to a requirements contract inside the linked checkout |
+| `branch_prefix` | Optional git branch prefix (default `"sledgehammer"`; creates `<branch_prefix>/r<release>-<manifest8>`, never `main`) |
 
 IDs use up to 64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Avoid Windows device names. `custom` is reserved. Additional check names start with a lowercase letter, use lowercase letters, digits or underscores, and have at most 48 characters. They cannot replace a standard result field.
 
@@ -102,3 +111,10 @@ Desktop passes `check --json --game <selected-path> --project <private-project> 
 | Each `required_checks` key | `"passed"` |
 
 A match describes the offline files only. Keep live compatibility, address approval and release decisions in the framework.
+
+## Optional framework table sync (`package-sync-v1`)
+
+When an installed profile declares `[profiles.sync]` and its matching trusted binary exists at `checkers/<framework-id>.exe` beside Desktop, Step 4 (**Export & Sync**) offers a two-stage fail-closed sync flow:
+
+1. **Preview Framework Sync (Read-Only):** Desktop stages a verified portable package (`dist/package/`) strictly inside Sledgehammer's private project directory (`<project>/sync-stage/`), hashes `<checkout>/<table_path>`, and runs `checkers/<framework-id>.exe sync-preview --json --exe <exe> --baseline <checkout/table_path> --package <staged/dist/package> --library <library> --manifest-sha256 <hex> --out-candidate <staged/candidate.json>` (plus optional `--parent-manifest` and `--requirements`). The checker must leave `<checkout>` untouched, write the candidate JSON to `--out-candidate`, and emit a `sledgehammer.sync-preview/1` JSON summary on stdout. Desktop independently re-hashes both `<checkout>/<table_path>` and `<staged/candidate.json>` and rejects any mismatch.
+2. **Approve & Commit to New Branch (Local Only):** After you review the `added / moved / restored / held` diff, Desktop re-verifies clean git status, unchanged baseline/candidate/goals digests, and branch non-existence, creates `<branch_prefix>/r<release>-<manifest8>` (never `main`), writes only `<table_path>`, and commits locally (never pushes). See `crates/sledgehammer-desktop/examples/mini_sync_checker.rs` for a clean-room reference implementation.
