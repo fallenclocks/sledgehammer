@@ -77,75 +77,50 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod access;
+use sledgehammer_index::locator_review;
+
+pub use sledgehammer_index::{
+    access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
+    contract, decode, dehash, discover, evidence, flow, ghidra, initializers, inventory, leaf,
+    live, live_registry, locator_synth, memory_db, module_index, naming, object_graph,
+    observations, project, recordings, reflection, reflection_live, reflection_scan,
+    run_directions, shrt_writer, structure, structure_v2, toolchain, trace, watch_observation,
+};
+
+/// Engine packs (`sledgehammer.engine-pack/1`) plus cross-build verification (`verify`).
+pub mod engine_pack {
+    pub use crate::pack_verify as verify;
+    pub use sledgehammer_index::engine_pack::*;
+}
+
 pub mod activity;
-pub mod address_db;
-pub mod anchor_queue;
-pub mod api_anchors;
-pub mod audit;
 pub mod auto_bind;
-pub mod bindings;
 pub mod calibration;
-pub mod callgraph;
-pub mod catalog;
-pub mod cfg;
 pub mod comparison;
-pub mod contract;
-pub mod decode;
-pub mod dehash;
 pub mod differential;
-pub mod discover;
-pub mod engine_pack;
-pub mod evidence;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
 pub mod export_bundle;
-pub mod flow;
-pub mod ghidra;
 pub mod goals;
 pub mod goals_ops;
 pub mod held_out;
-pub mod initializers;
-pub mod inventory;
-pub mod leaf;
 pub mod library_match;
 pub mod lifecycle;
-pub mod live;
-pub mod live_registry;
-mod locator_review;
-pub mod locator_synth;
 pub mod match_builds;
-pub mod memory_db;
-pub mod module_index;
-pub mod naming;
 pub mod narration_report;
 pub mod narration_trials;
 pub mod next_session;
-pub mod object_graph;
-pub mod observations;
 pub mod offline;
 pub mod pack_verify;
 pub mod package;
 pub mod patch;
-pub mod project;
 pub mod readers;
-pub mod recordings;
-pub mod reflection;
-pub mod reflection_live;
-pub mod reflection_scan;
 pub mod regen;
 pub mod registry_carry;
 pub mod repair;
 pub mod roads;
-pub mod run_directions;
-pub mod shrt_writer;
 pub mod struct_diff;
-pub mod structure;
-pub mod structure_v2;
-pub mod toolchain;
-pub mod trace;
-pub mod watch_observation;
 pub mod worker;
 
 pub use patch::{

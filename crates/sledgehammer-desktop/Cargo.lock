@@ -2653,6 +2653,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+ "sledgehammer-trace",
+ "tempfile",
+]
+
+[[package]]
+name = "sledgehammer-index"
+version = "0.0.0"
+dependencies = [
+ "fs4",
+ "iced-x86",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",
