@@ -138,16 +138,17 @@ Private offline projects (share only the report's counts.json):
   compare [--project <project>] --recordings <folder> --plan <json>
   run <root> --out <project> [--exe <path>] [--exe-only] [--workers N] [--max-bytes N]
         [--reserve-bytes N] [--observations <verified-input.json>] [--resume] [--json]
+        [--harvest <harvest.json>] [--live-registries <live-registries.json>]
         [--recordings <path> [--pilot-results <json>] [--differential <plan.json>] [--comparison <plan.json>]
          [--investigator <loopback-config.json>]] [--local-model <path>]
         [--selection <entries.json> --review <review.json> [--names <book>]]
         [--baseline <baseline_project> [--baseline-structure <baseline_v2.json>]]
         [--structure <current_v2.json>]
-        [--engine-pack <pack.json>] [--directions <directions.json>]
-        [--library-refs <dir>]          run disk pack recipes (directions validated/fingerprinted
-                                        only), optional upfront middleware subtraction,
-                                        verify disk inputs, import recordings and
-                                        publish report.html (partial or pending,
+        [--engine-pack <pack.json> [--title <id>]] [--directions <directions.json>]
+        [--library-refs <dir>]          run disk or dump-first hybrid harvest indexing
+                                        (strictly gated by engine-pack hazards), optional
+                                        disk pack recipes, middleware subtraction, recordings
+                                        import, and publish report.html (partial or pending,
                                         exit 2; Ctrl-C keeps checkpoints, exit 3)
   analyze [--project <project>] --recordings <path> [--exe <game.exe>] [--json]
                                         import existing traces and harvests without
@@ -164,8 +165,9 @@ Private offline projects (share only the report's counts.json):
                                         with --groups, repeated moments grouped
                                         across all sessions of the build
   index <root> --out <project> [--exe <path>] [--exe-only] [--workers N] [--max-bytes N]
-        [--reserve-bytes N] [--observations <verified-input.json>]
-                                        index modules on disk, reusing cached results
+        [--reserve-bytes N] [--observations <verified-input.json>] [--harvest <harvest.json>]
+                                        index modules on disk (or main EXE from a verified
+                                        in-memory harvest), reusing cached results
                                         (select --exe if multiple EXEs are present)
   survey <game.exe>                     image, function, string, import, RTTI and registry
                                         counts, plus a discovery self-check (exit 2
@@ -1554,7 +1556,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut names = None;
     let mut baseline = None;
     let mut engine_pack = None;
+    let mut title = None;
     let mut directions = None;
+    let mut live_registries = None;
     let mut library_refs = None;
     let mut baseline_structure_path = None;
     let mut structure_path = None;
@@ -1572,7 +1576,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
         match (command, arg) {
             (_, "--json") | ("run", "--resume") => {}
             ("run", "--engine-pack") => engine_pack = Some(value()?.into()),
+            ("run", "--title") => title = Some(value()?.to_owned()),
             ("run", "--directions") => directions = Some(value()?.into()),
+            ("run", "--live-registries") => live_registries = Some(value()?.into()),
             ("run", "--library-refs") => library_refs = Some(value()?.into()),
             ("run", "--recordings") => recordings = Some(Path::new(value()?)),
             ("run", "--pilot-results") => pilot_results = Some(Path::new(value()?)),
@@ -1598,6 +1604,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             }
             ("search" | "explain", "--query") => query = Some(value()?),
             ("index" | "run", "--observations") => options.observations = Some(value()?.into()),
+            ("index" | "run", "--harvest") => options.harvest = Some(value()?.into()),
             ("index" | "run", "--exe-only") => options.exe_only = true,
             ("index" | "run", "--exe") => options.exe = Some(value()?.into()),
             ("index" | "run", "--workers") => {
@@ -1673,7 +1680,9 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 baseline_structure: baseline_structure_path.map(Path::to_owned),
                 structure: structure_path.map(Path::to_owned),
                 engine_pack,
+                title,
                 directions,
+                live_registries,
                 library_refs,
             };
             let Outcome {

@@ -70,8 +70,13 @@ pub struct Options {
     pub local_model: bool,
     /// Optional engine pack to validate, fingerprint, and execute disk recipes from.
     pub engine_pack: Option<PathBuf>,
+    /// Optional engine-pack title ID override for hazard checks (defaults to EXE filename match).
+    pub title: Option<String>,
     /// Optional recording directions to validate and fingerprint without executing.
     pub directions: Option<PathBuf>,
+    /// Optional build-verified live descriptor registries (`sledgehammer.live-registries/1`)
+    /// captured during a single-boot harvest (subject to engine-pack hazard gating).
+    pub live_registries: Option<PathBuf>,
     /// Optional local directory of open-source middleware reference pairs
     /// (`*.names.json` + matching reference `.dll`/`.exe`) for upfront library subtraction.
     pub library_refs: Option<PathBuf>,
@@ -195,6 +200,9 @@ pub fn run(
         .as_deref()
         .map(|path| crate::engine_pack::Pack::parse(&input(&mut pins, "engine_pack", path, CAP)?))
         .transpose()?;
+    if request.title.is_some() && pack.is_none() {
+        return Err("--title requires --engine-pack <pack.json>".into());
+    }
     let directions = request
         .directions
         .as_deref()
@@ -267,6 +275,87 @@ pub fn run(
             StructureBatch::parse(&bytes)
         })
         .transpose()?;
+    let parsed_harvest = options
+        .harvest
+        .as_deref()
+        .map(|p| {
+            let bytes = input(&mut pins, "harvest", p, crate::project::MAX_HARVEST_BYTES)?;
+            let h: crate::live::Harvest = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid --harvest JSON: {e}"))?;
+            h.check(&h.exe_sha256)?;
+            Ok::<_, String>(h)
+        })
+        .transpose()?;
+    let parsed_live_registries = request
+        .live_registries
+        .as_deref()
+        .map(|p| {
+            let bytes = input(&mut pins, "live_registries", p, 64 << 20)?;
+            let digest = file_sha256(&bytes);
+            let report: crate::live_registry::LiveRegistriesReport = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid --live-registries JSON: {e}"))?;
+            if report.schema != crate::live_registry::LIVE_REGISTRIES_SCHEMA {
+                return Err(format!(
+                    "unsupported --live-registries schema '{}' (expected '{}')",
+                    report.schema,
+                    crate::live_registry::LIVE_REGISTRIES_SCHEMA
+                ));
+            }
+            Ok::<_, String>((digest, report))
+        })
+        .transpose()?;
+    let mut hazard_warnings = Vec::new();
+    if pack.is_some() || parsed_harvest.is_some() || parsed_live_registries.is_some() {
+        let (exe_name, exe_bytes) = read_selected_exe(root, out, options)?;
+        let exe_sha = file_sha256(&exe_bytes);
+        if let Some(ref h) = parsed_harvest {
+            h.check(&exe_sha)
+                .map_err(|e| format!("--harvest build mismatch: {e}"))?;
+        }
+        if let Some((_, ref reg)) = parsed_live_registries {
+            reg.validate_for(&exe_sha)
+                .map_err(|e| format!("--live-registries build mismatch: {e}"))?;
+        }
+        if let Some(ref active_pack) = pack {
+            let img = PeImage::from_file_bytes(&exe_bytes).map_err(|e| e.to_string())?;
+            let needs_disk_catalog = active_pack.recognise.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::engine_pack::pack::Signal::RttiContains { .. }
+                        | crate::engine_pack::pack::Signal::ImageString { .. }
+                )
+            });
+            let disk_catalog = if needs_disk_catalog {
+                crate::catalog::harvest(&img)
+            } else {
+                crate::catalog::Catalog {
+                    format: crate::catalog::CATALOG_FORMAT,
+                    image: crate::catalog::ImageSummary::default(),
+                    classes: Vec::new(),
+                    strings: Vec::new(),
+                    registries: Vec::new(),
+                    registration_sites: None,
+                    imports: Vec::new(),
+                }
+            };
+            let (_, verdict) = crate::engine_pack::identify::evaluate_hazards(
+                &exe_bytes,
+                &img,
+                &disk_catalog,
+                parsed_harvest.as_ref().map(|h| &h.catalog),
+                Some(root),
+                std::slice::from_ref(active_pack),
+                &exe_name,
+                request.title.as_deref(),
+            )?;
+            verdict.check_offline()?;
+            if parsed_harvest.is_some() || parsed_live_registries.is_some() {
+                verdict.check_live_or_harvest()?;
+            }
+            hazard_warnings.extend(verdict.firewall_warnings);
+            hazard_warnings.extend(verdict.warnings);
+        }
+    }
     progress(Stage::Indexing);
     if stopped() {
         return Err("index cancelled".into());
@@ -366,6 +455,8 @@ pub fn run(
             pack_run,
             library_matches,
             disk_coverage,
+            live_registries: parsed_live_registries,
+            hazard_warnings,
         };
         let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
             Some(crate::export::export_review(
@@ -414,9 +505,11 @@ pub fn run(
         }
         let mut descriptor = json!({"schema":"sledgehammer.offline-run/1","tool_version":env!("CARGO_PKG_VERSION"),
                 "inputs_sha256":pins,"baseline_build":baseline_snapshot.as_ref().map(|b|&b.build),
-                "policy":{"exe_only":options.exe_only,"max_bytes":options.max_bytes,"reserve_bytes":options.reserve_bytes,"workers":options.workers,
+                "policy":{"exe_only":options.exe_only,"harvest":options.harvest.is_some(),"live_registries":request.live_registries.is_some(),
+                    "max_bytes":options.max_bytes,"reserve_bytes":options.reserve_bytes,"workers":options.workers,
                     "resume":request.resume,"local_model_deferred":request.local_model},
-                "stages":{"index":true,"reflection":enrichment.reflection.is_some(),"engine_pack":enrichment.pack_run.is_some(),
+                "stages":{"index":true,"harvest":options.harvest.is_some(),"live_registries":request.live_registries.is_some(),
+                    "reflection":enrichment.reflection.is_some(),"engine_pack":enrichment.pack_run.is_some(),
                     "library_subtraction":enrichment.library_matches.is_some(),"anchor_queue":true,
                     "import":recordings.is_some(),"comparison":comparison.is_some(),
                     "differential":differential.is_some(),"review":reviewed.is_some(),"baseline":baseline_snapshot.is_some(),
@@ -491,6 +584,51 @@ pub fn read_private_input_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>,
         return Err(format!("input exceeds {} MiB", limit / (1024 * 1024)));
     }
     Ok(bytes)
+}
+
+fn read_selected_exe(
+    root: &Path,
+    out: &Path,
+    options: &IndexOptions,
+) -> Result<(String, Vec<u8>), String> {
+    let rel = if options.exe_only {
+        let exe = options.exe.as_deref().ok_or("--exe-only requires --exe")?;
+        let rel = if exe.is_absolute() {
+            let abs_root =
+                std::path::absolute(root).map_err(|e| format!("installation root: {e}"))?;
+            exe.strip_prefix(abs_root)
+                .map_err(|_| "--exe must be inside the installation")?
+                .to_path_buf()
+        } else {
+            exe.to_path_buf()
+        };
+        if rel.to_str().is_none_or(|s| s.contains(':'))
+            || !rel
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err("--exe-only requires a regular .exe under the installation".into());
+        }
+        rel
+    } else {
+        let entries = crate::inventory::scan(root, out)?;
+        crate::inventory::select_exe(root, &entries, options.exe.as_deref())?
+    };
+    let name = rel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    use std::io::Read;
+    let file = crate::inventory::open_file(root, &rel).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(options.max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > options.max_bytes {
+        return Err("--exe exceeds --max-bytes".into());
+    }
+    Ok((name, bytes))
 }
 
 fn read_project_main_exe(
