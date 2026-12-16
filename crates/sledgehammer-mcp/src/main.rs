@@ -72,6 +72,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().is_some_and(|v| v == "--goals-project") {
+        return match sledgehammer_mcp::goals_server::launch(&args[1..]) {
+            Ok(Some(server)) => activity::goals(server),
+            Ok(None) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut exe = None;
     let mut names = None;
     let mut traces = Vec::new();
@@ -116,6 +126,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
+                eprintln!("       sledgehammer-mcp --goals-project <dir> [--exe <game.exe>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --assistant-project <dir> [--pin <digest> [--desktop-activity codex|claude|antigravity|local-check]] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --research-only [--desktop-activity codex|claude|antigravity] --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");
                 return ExitCode::SUCCESS;

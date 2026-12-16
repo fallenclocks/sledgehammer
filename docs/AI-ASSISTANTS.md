@@ -57,3 +57,24 @@ Try asking “Which citations support the first candidate, which come from the s
 This process uses local files and stdio. It has no provider login, network client, shell tool, approval, publication, live control or write tool. The answers contain digests, locations, aggregate counts, evidence categories and fixed guidance. They omit paths, raw strings, private notes, binaries and recordings. Even derived facts may be sensitive. Your chosen client may send them to its provider or retain conversation history. Review client permissions, other connected tools and workspace access separately. Never give a client access to private files solely to use these tools.
 
 Keep the separate `--research-only` interface and the developer executable-image mode out of this configuration. Their data and tool permissions differ. Each reports its own initial tool list during initialization. Developer tools may change during a session, so refresh the list on a change notification.
+
+## Goal-driven MCP (`--goals-project`)
+
+For goal-driven discovery against a private project and its `<project>/goals.json` catalog, use `--goals-project`:
+
+```powershell
+$mcp = ".\target\release\sledgehammer-mcp.exe"
+$project = ".\.sledgehammer-local\my-game\project"
+$exe = "C:\Games\MyGame\MyGame.exe"
+& $mcp --goals-project $project --exe $exe --describe
+& $mcp --goals-project $project --exe $exe --client-config claude
+& $mcp --goals-project $project --exe $exe --redact --client-config codex
+```
+
+`--goals-project` runs in two modes:
+
+- **Offline Discovery Mode (default):** Exposes 9 narrow, hypothesis-driven tools (`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`). Proposals attach cited evidence and move goals to `Lead` (or `Held` on conflict); only explicit maintainer approval can mark a goal `Approved`.
+- **Live Guided Session Mode (`--live`):** Explicit opt-in that adds safe runtime tools (`live_status`, `live_pack_run`, `live_registries`, `live_scan`, `live_candidates`, `live_watch`, `live_hits`, `live_promote_watchpoint`, plus `session_*` when `--directions` is attached). Automatically refused whenever an attached engine pack declares `refuse_discovery_probes` (or does not list the recognized title), leaving all 9 offline tools available. Promoting a hardware watchpoint records `Observed Live` evidence on the matching goal and automatically runs static `struct_slice` fan-out to surface sibling struct fields.
+
+**Context & privacy contract:** Local RTTI class names, referenced strings, and registry names are enabled by default for local dev sessions with an explicit notice in `initialize.result.serverInfo.privacy_notice`. Pass `--redact` to mask game strings, RTTI names, registry entries, and field labels (counts, RVAs, and citations only). Raw executable bytes, disassembly dumps, and benchmark answer keys (`*_addresses.json`, `oracle.json`) are always excluded regardless of `--redact`.
+

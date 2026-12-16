@@ -1,7 +1,7 @@
 //! Optional stdio observation. The client label is operator-supplied, not an identity.
 use serde_json::Value;
 use sledgehammer_discover::activity::{Client, Outcome, Publisher, Scope, Tool};
-use sledgehammer_mcp::{assistant::Assistant, research::Research};
+use sledgehammer_mcp::{assistant::Assistant, goals_server::GoalsServer, research::Research};
 use std::process::ExitCode;
 
 pub(super) fn research(args: &[String]) -> Result<ExitCode, String> {
@@ -34,10 +34,32 @@ pub(super) fn assistant(server: Assistant) -> ExitCode {
     )
 }
 
+pub(super) fn goals(mut server: GoalsServer) -> ExitCode {
+    let scope = server.desktop_activity();
+    let advertised: std::collections::BTreeSet<String> = server
+        .tools()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    observe(
+        scope,
+        |name| {
+            advertised.contains(name).then_some(match name {
+                "plan_live_check" => Tool::NextExperiment,
+                "goal_brief" | "function_inspect" | "struct_slice" => Tool::ExplainEvidence,
+                _ => Tool::Research,
+            })
+        },
+        |msg| server.handle(msg),
+    )
+}
+
 fn observe(
     mut pending: Option<(Scope, Client)>,
     classify: impl Fn(&str) -> Option<Tool>,
-    handle: impl Fn(&Value) -> Option<Value>,
+    mut handle: impl FnMut(&Value) -> Option<Value>,
 ) -> ExitCode {
     let mut publisher = None;
     super::serve(|msg| {
