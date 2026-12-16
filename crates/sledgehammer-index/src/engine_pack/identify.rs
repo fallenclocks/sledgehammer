@@ -51,6 +51,23 @@ impl InstallFacts {
         }
     }
 
+    /// Merges RTTI class names and strings from an additional catalog (for example an
+    /// in-memory harvest of a packed executable) so recognition signals cannot be
+    /// evaded when the on-disk code section is opaque.
+    pub fn merge_catalog(&mut self, catalog: &Catalog) {
+        let mut seen_rtti: HashSet<&str> = self.rtti.iter().map(String::as_str).collect();
+        let extra_rtti: Vec<String> = catalog
+            .classes
+            .iter()
+            .filter(|c| seen_rtti.insert(c.decorated.as_str()))
+            .map(|c| c.decorated.clone())
+            .collect();
+        self.rtti.extend(extra_rtti);
+        for s in &catalog.strings {
+            self.strings.insert(s.text.clone());
+        }
+    }
+
     /// Adds the files of an installation folder. Paths are kept lower case with
     /// forward slashes, relative to `root`.
     ///
@@ -337,6 +354,197 @@ pub fn identify(
     })
 }
 
+/// Consolidated hazard verdict across all recognizing engine packs for one executable.
+///
+/// Offline file reading is refused only when a recognizing pack declares
+/// [`Effect::RefuseAll`]. Live discovery probes and in-memory harvests are refused on
+/// [`Effect::RefuseAll`] or [`Effect::RefuseDiscoveryProbes`] (which recognizing packs
+/// automatically apply to unlisted titles).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HazardVerdict {
+    /// IDs of engine packs that applied to this installation.
+    pub packs_applied: Vec<String>,
+    /// Present when any recognizing pack declares [`Effect::RefuseAll`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse_all: Option<String>,
+    /// Present when any recognizing pack declares [`Effect::RefuseAll`] or
+    /// [`Effect::RefuseDiscoveryProbes`] (including unlisted titles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse_discovery_probes: Option<String>,
+    /// Warnings from packs declaring [`Effect::RequireFirewallBlock`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub firewall_warnings: Vec<String>,
+    /// Informational warnings from packs declaring [`Effect::Warn`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl HazardVerdict {
+    /// Derives a consolidated [`HazardVerdict`] from an [`IdentifyReport`] and its source
+    /// packs so error messages carry the pack's own hazard IDs and reasons.
+    #[must_use]
+    pub fn from_report(report: &IdentifyReport, packs: &[Pack]) -> Self {
+        let mut out = Self {
+            packs_applied: report.applies.clone(),
+            ..Self::default()
+        };
+        for m in report.packs.iter().filter(|m| m.applies) {
+            let pack = packs.iter().find(|p| p.id == m.pack);
+            let title_label = m.title.as_deref().map_or_else(
+                || "an unlisted title".to_owned(),
+                |t| format!("title '{t}'"),
+            );
+            let matching_hazards = |effect: Effect| -> Vec<String> {
+                pack.map(|p| {
+                    p.hazards
+                        .iter()
+                        .filter(|h| {
+                            h.effect == effect
+                                && h.titles
+                                    .iter()
+                                    .any(|t| t == "*" || m.title.as_deref() == Some(t.as_str()))
+                        })
+                        .map(|h| format!("{} ({}): {}", p.id, h.id, h.reason))
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
+
+            if m.effects.contains(&Effect::RefuseAll) {
+                let details = matching_hazards(Effect::RefuseAll);
+                let msg = if details.is_empty() {
+                    format!(
+                        "engine pack '{}' refuses all operations for {title_label}",
+                        m.pack
+                    )
+                } else {
+                    format!(
+                        "engine pack '{}' refuses all operations for {title_label}: {}",
+                        m.pack,
+                        details.join("; ")
+                    )
+                };
+                if out.refuse_all.is_none() {
+                    out.refuse_all = Some(msg.clone());
+                }
+                if out.refuse_discovery_probes.is_none() {
+                    out.refuse_discovery_probes = Some(msg);
+                }
+            }
+            if m.effects.contains(&Effect::RefuseDiscoveryProbes)
+                && out.refuse_discovery_probes.is_none()
+            {
+                let details = matching_hazards(Effect::RefuseDiscoveryProbes);
+                let msg = if !details.is_empty() {
+                    format!(
+                        "engine pack '{}' forbids live discovery probes and in-memory harvests for {title_label}: {}",
+                        m.pack,
+                        details.join("; ")
+                    )
+                } else if m.title.is_none() {
+                    format!(
+                        "engine pack '{}' recognises this game but does not list its title; live discovery probes and in-memory harvests are refused by default",
+                        m.pack
+                    )
+                } else {
+                    format!(
+                        "engine pack '{}' forbids live discovery probes and in-memory harvests for {title_label}",
+                        m.pack
+                    )
+                };
+                out.refuse_discovery_probes = Some(msg);
+            }
+            if m.effects.contains(&Effect::RequireFirewallBlock) {
+                let details = matching_hazards(Effect::RequireFirewallBlock);
+                if details.is_empty() {
+                    out.firewall_warnings.push(format!(
+                        "engine pack '{}' requires an outbound firewall block for {title_label}",
+                        m.pack
+                    ));
+                } else {
+                    out.firewall_warnings.extend(details);
+                }
+            }
+            if m.effects.contains(&Effect::Warn) {
+                let details = matching_hazards(Effect::Warn);
+                if details.is_empty() {
+                    out.warnings.push(format!(
+                        "engine pack '{}' carries a warning hazard for {title_label}",
+                        m.pack
+                    ));
+                } else {
+                    out.warnings.extend(details);
+                }
+            }
+        }
+        out
+    }
+
+    /// Fails closed when any recognizing pack declares [`Effect::RefuseAll`].
+    ///
+    /// # Errors
+    /// Returns the pack's refusal explanation.
+    pub fn check_offline(&self) -> Result<(), String> {
+        if let Some(reason) = &self.refuse_all {
+            return Err(reason.clone());
+        }
+        Ok(())
+    }
+
+    /// Fails closed when any recognizing pack declares [`Effect::RefuseAll`] or
+    /// [`Effect::RefuseDiscoveryProbes`] (including unlisted titles).
+    ///
+    /// # Errors
+    /// Returns the pack's refusal explanation.
+    pub fn check_live_or_harvest(&self) -> Result<(), String> {
+        if let Some(reason) = self
+            .refuse_all
+            .as_ref()
+            .or(self.refuse_discovery_probes.as_ref())
+        {
+            return Err(reason.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates engine-pack recognition and hazards across disk facts, optional in-memory
+/// harvest catalog facts, and an optional installation directory.
+///
+/// # Errors
+/// Fails when the installation directory cannot be read or when an explicit `title` is
+/// not listed by an applying pack.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_hazards(
+    file: &[u8],
+    image: &PeImage<'_>,
+    disk_catalog: &Catalog,
+    harvest_catalog: Option<&Catalog>,
+    install_root: Option<&Path>,
+    packs: &[Pack],
+    exe_name: &str,
+    title: Option<&str>,
+) -> Result<(IdentifyReport, HazardVerdict), String> {
+    let mut facts = InstallFacts::from_image(image, disk_catalog);
+    if let Some(hc) = harvest_catalog {
+        facts.merge_catalog(hc);
+    }
+    if let Some(root) = install_root {
+        facts.add_install(root)?;
+    }
+    let report = identify(
+        file,
+        image,
+        &facts,
+        install_root.is_some(),
+        packs,
+        exe_name,
+        title,
+    )?;
+    let verdict = HazardVerdict::from_report(&report, packs);
+    Ok((report, verdict))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +675,134 @@ mod tests {
         .unwrap();
         assert!(elsewhere.applies.is_empty());
         assert!(elsewhere.packs[0].effects.is_empty());
+    }
+
+    #[test]
+    fn evaluate_hazards_enforces_refusals_and_uses_harvest_catalog_facts() {
+        use crate::catalog::{Catalog, CatalogString, ImageSummary, CATALOG_FORMAT};
+        use serde_json::json;
+        use sledgehammer_scan::Rva;
+
+        let empty_catalog = || Catalog {
+            format: CATALOG_FORMAT,
+            image: ImageSummary::default(),
+            classes: Vec::new(),
+            strings: Vec::new(),
+            registries: Vec::new(),
+            registration_sites: None,
+            imports: Vec::new(),
+        };
+
+        let make_pack = |effect: &str, titles: &[&str]| {
+            let v = json!({
+                "schema": "sledgehammer.engine-pack/1",
+                "id": "guarded",
+                "version": 1,
+                "maintained_in": "fallenclocks/sledgehammer",
+                "recognise": [{ "signal": "image_string", "text": "PACKED_SENTINEL", "weight": 3 }],
+                "min_recognition": 3,
+                "sources": [],
+                "hashes": [],
+                "recipes": [],
+                "hazards": [{
+                    "id": "policy-gate",
+                    "titles": titles,
+                    "effect": effect,
+                    "reason": "Strict test hazard.",
+                    "origin": "own"
+                }],
+                "titles": [
+                    { "id": "known-title", "exe": "Known.exe", "role": "rehearsal", "note": "Test." }
+                ],
+                "oracles": []
+            });
+            Pack::parse(v.to_string().as_bytes()).unwrap()
+        };
+
+        let image_bytes = sledgehammer_scan::testing::sample_game(0, false, false)
+            .builder
+            .build_file();
+        let image = PeImage::from_file_bytes(&image_bytes).unwrap();
+        let empty_disk = empty_catalog();
+        let mut harvest_cat = empty_catalog();
+        harvest_cat.strings.push(CatalogString {
+            rva: Rva(0x2000),
+            text: "PACKED_SENTINEL".into(),
+            wide: false,
+            uses: Vec::new(),
+        });
+
+        // 1. RefuseDiscoveryProbes: offline passes, live/harvest fails (even when only
+        //    the harvest catalog reveals the recognizing string on a packed image).
+        let probe_pack = make_pack("refuse_discovery_probes", &["known-title"]);
+        let (_, verdict) = evaluate_hazards(
+            &image_bytes,
+            &image,
+            &empty_disk,
+            Some(&harvest_cat),
+            None,
+            &[probe_pack],
+            "Known.exe",
+            None,
+        )
+        .unwrap();
+        assert!(verdict.check_offline().is_ok());
+        let err = verdict.check_live_or_harvest().unwrap_err();
+        assert!(
+            err.contains("policy-gate") && err.contains("Strict test hazard"),
+            "{err}"
+        );
+
+        // 2. RefuseAll: both offline and live/harvest fail.
+        let all_pack = make_pack("refuse_all", &["*"]);
+        let (_, verdict) = evaluate_hazards(
+            &image_bytes,
+            &image,
+            &empty_disk,
+            Some(&harvest_cat),
+            None,
+            &[all_pack],
+            "Known.exe",
+            None,
+        )
+        .unwrap();
+        assert!(verdict.check_offline().is_err());
+        assert!(verdict.check_live_or_harvest().is_err());
+
+        // 3. Unlisted title of a recognizing pack: offline passes, live/harvest fails.
+        let warn_pack = make_pack("warn", &["known-title"]);
+        let (_, unlisted) = evaluate_hazards(
+            &image_bytes,
+            &image,
+            &empty_disk,
+            Some(&harvest_cat),
+            None,
+            std::slice::from_ref(&warn_pack),
+            "Unlisted.exe",
+            None,
+        )
+        .unwrap();
+        assert!(unlisted.check_offline().is_ok());
+        assert!(unlisted
+            .check_live_or_harvest()
+            .unwrap_err()
+            .contains("does not list its title"));
+
+        // 4. RequireFirewallBlock: surfaces warning without refusing offline or harvest.
+        let fw_pack = make_pack("require_firewall_block", &["known-title"]);
+        let (_, fw_verdict) = evaluate_hazards(
+            &image_bytes,
+            &image,
+            &empty_disk,
+            Some(&harvest_cat),
+            None,
+            &[fw_pack],
+            "Known.exe",
+            None,
+        )
+        .unwrap();
+        assert!(fw_verdict.check_offline().is_ok());
+        assert!(fw_verdict.check_live_or_harvest().is_ok());
+        assert_eq!(fw_verdict.firewall_warnings.len(), 1);
     }
 }

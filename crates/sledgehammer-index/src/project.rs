@@ -14,6 +14,7 @@ use sledgehammer_scan::is_valid_sha256;
 use tempfile::NamedTempFile;
 
 use crate::inventory::{self, Entry, Kind, Reason};
+use crate::live::Harvest;
 use crate::module_index::{ModuleIndex, SearchHit};
 use crate::naming::file_sha256;
 use crate::observations::{Inventory, Limits, Observations, VerifiedSource};
@@ -32,6 +33,9 @@ const READER: &str = "disk-v1";
 // Version of a module decode job, matching the cache key below.
 const DECODE: &str = "disk-v1-static2";
 
+/// Largest in-memory [`Harvest`] JSON accepted for hybrid indexing (512 MiB).
+pub const MAX_HARVEST_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Runtime limits for an indexing pass.
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -45,6 +49,9 @@ pub struct IndexOptions {
     pub max_bytes: u64,
     /// Optional exchange to validate against the current inventory.
     pub observations: Option<PathBuf>,
+    /// Optional build-verified in-memory [`Harvest`] JSON (`sledgehammer-recorder` /
+    /// `harvest_image`) used to index the selected main executable in place of on-disk code.
+    pub harvest: Option<PathBuf>,
     /// Free bytes that must remain in the output volume beyond the input of
     /// the next batch. Checked before each batch. Defaults to 64 MiB.
     pub reserve_bytes: u64,
@@ -56,6 +63,7 @@ impl Default for IndexOptions {
             exe: None,
             exe_only: false,
             observations: None,
+            harvest: None,
             workers: 2,
             max_bytes: 512 * 1024 * 1024,
             reserve_bytes: 64 * 1024 * 1024,
@@ -178,6 +186,9 @@ pub struct Project {
     /// Internal cross-crate digest of the active trace file.
     #[doc(hidden)]
     pub trace_digest: Option<String>,
+    /// Internal cross-crate digest of the in-memory harvest used for the main executable.
+    #[doc(hidden)]
+    pub harvest_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +202,8 @@ struct Manifest {
     observation_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harvest_digest: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -215,7 +228,13 @@ pub fn read_private(out: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u
     Ok(bytes)
 }
 
-fn revision(main: &str, sources: &[u8], observations: Option<&str>, trace: Option<&str>) -> String {
+fn revision(
+    main: &str,
+    sources: &[u8],
+    observations: Option<&str>,
+    trace: Option<&str>,
+    harvest: Option<&str>,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(SCHEMA.to_le_bytes());
     hash.update(READER.as_bytes());
@@ -228,6 +247,11 @@ fn revision(main: &str, sources: &[u8], observations: Option<&str>, trace: Optio
     // Derived links depend on the trace rules, so their digest is identity.
     if let Some(digest) = trace {
         hash.update(b"trace/1\0");
+        hash.update(digest.as_bytes());
+    }
+    // Hybrid harvest revisions depend on the verified in-memory harvest bytes.
+    if let Some(digest) = harvest {
+        hash.update(b"harvest/1\0");
         hash.update(digest.as_bytes());
     }
     hash.update(sources);
@@ -324,6 +348,12 @@ impl Project {
         self.observation_digest.is_some()
     }
 
+    /// True when this revision indexed the main executable from an in-memory harvest.
+    #[must_use]
+    pub const fn has_harvest(&self) -> bool {
+        self.harvest_digest.is_some()
+    }
+
     /// Load this revision's private observations without accessing the installation.
     ///
     /// # Errors
@@ -406,6 +436,10 @@ impl Project {
                 .trace_digest
                 .as_deref()
                 .is_some_and(|s| !is_valid_sha256(s) || manifest.observation_digest.is_none())
+            || manifest
+                .harvest_digest
+                .as_deref()
+                .is_some_and(|s| !is_valid_sha256(s))
         {
             return Err("invalid or unsupported project manifest".into());
         }
@@ -416,6 +450,7 @@ impl Project {
             &bytes,
             manifest.observation_digest.as_deref(),
             manifest.trace_digest.as_deref(),
+            manifest.harvest_digest.as_deref(),
         ) != manifest.revision
         {
             return Err("project source digest mismatch".into());
@@ -436,6 +471,7 @@ impl Project {
             revision: manifest.revision,
             observation_digest: manifest.observation_digest,
             trace_digest: manifest.trace_digest,
+            harvest_digest: manifest.harvest_digest,
             sources,
         })
     }
@@ -686,11 +722,49 @@ pub fn read_object(out: &Path, input: &str, object: &str) -> Result<ModuleIndex,
     Ok(module)
 }
 
-fn cache_key(input: &str) -> PathBuf {
-    Path::new("cache").join(format!("{SCHEMA}-{READER}-sites1-{input}"))
+fn cache_key_for(input: &str, harvest_digest: Option<&str>) -> PathBuf {
+    match harvest_digest {
+        Some(h) => Path::new("cache").join(format!("{SCHEMA}-{READER}-sites1-{input}-harvest-{h}")),
+        None => Path::new("cache").join(format!("{SCHEMA}-{READER}-sites1-{input}")),
+    }
 }
 
-fn save_object(out: &Path, module: &ModuleIndex) -> Result<String, String> {
+fn decode_job_id(input: &str, harvest_digest: Option<&str>) -> String {
+    match harvest_digest {
+        Some(h) => ledger::id("decode", &format!("{input}:{h}")),
+        None => ledger::id("decode", input),
+    }
+}
+
+fn read_harvest_file(path: &Path) -> Result<(String, Harvest), String> {
+    let meta = fs::symlink_metadata(path).map_err(io_error)?;
+    if !meta.is_file() || inventory::linked(&meta) {
+        return Err("expected a regular harvest file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(io_error)?
+        .take(MAX_HARVEST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_HARVEST_BYTES {
+        return Err(format!(
+            "harvest file exceeds {} MiB",
+            MAX_HARVEST_BYTES / (1024 * 1024)
+        ));
+    }
+    let digest = file_sha256(&bytes);
+    let harvest: Harvest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid harvest JSON: {e}"))?;
+    harvest.check(&harvest.exe_sha256)?;
+    Ok((digest, harvest))
+}
+
+fn save_object(
+    out: &Path,
+    module: &ModuleIndex,
+    harvest_digest: Option<&str>,
+) -> Result<String, String> {
     let dir = out.join("objects");
     let mut temp = NamedTempFile::new_in(&dir).map_err(io_error)?;
     {
@@ -701,7 +775,10 @@ fn save_object(out: &Path, module: &ModuleIndex) -> Result<String, String> {
     temp.as_file().sync_all().map_err(io_error)?;
     let object = stream_hash(temp.reopen().map_err(io_error)?).map_err(io_error)?;
     temp.persist(dir.join(&object)).map_err(io_error)?;
-    atomic(&out.join(cache_key(&module.sha256)), object.as_bytes())?;
+    atomic(
+        &out.join(cache_key_for(&module.sha256, harvest_digest)),
+        object.as_bytes(),
+    )?;
     Ok(object)
 }
 
@@ -717,6 +794,8 @@ struct Evidence<'a> {
     trace: Option<&'a [u8]>,
     /// Trace counts, or why the trace stage was skipped, for the report.
     trace_report: Option<&'a serde_json::Value>,
+    /// SHA-256 of the verified in-memory harvest used for the main executable.
+    harvest_digest: Option<&'a str>,
 }
 
 fn publish(
@@ -732,6 +811,7 @@ fn publish(
         facts,
         trace,
         trace_report,
+        harvest_digest,
     } = evidence;
     if sources.len() != summary.examined || summary.modules != summary.decoded + summary.reused {
         return Err("inconsistent project counts".into());
@@ -748,6 +828,7 @@ fn publish(
         &bytes,
         observation_digest.as_deref(),
         trace_digest.as_deref(),
+        harvest_digest,
     );
     let dir = out.join("revisions").join(&revision);
     directory(&dir)?;
@@ -780,6 +861,7 @@ fn publish(
         revision: revision.clone(),
         observation_digest,
         trace_digest,
+        harvest_digest: harvest_digest.map(str::to_owned),
     };
     atomic(
         &out.join("project.json"),
@@ -875,13 +957,20 @@ impl Batch {
         summary: &mut IndexSummary,
         reserve: u64,
         jobs: &mut Ledger,
+        harvest: Option<(&str, &Harvest)>,
     ) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
         }
         preflight(out, self.bytes.saturating_add(reserve))?;
+        let harvest_target = harvest.map(|(_, h)| h.exe_sha256.to_ascii_lowercase());
+        let harvest_for = |hash: &str| {
+            harvest
+                .filter(|_| harvest_target.as_deref() == Some(hash))
+                .map(|(digest, _)| digest)
+        };
         for hash in self.pending.keys() {
-            let job = ledger::id("decode", hash);
+            let job = decode_job_id(hash, harvest_for(hash));
             jobs.declare(&job, DECODE, BTreeSet::new());
             if jobs.state(&job) != Some(State::Done) {
                 jobs.set(&job, State::Running);
@@ -894,9 +983,13 @@ impl Batch {
             let mut workers = Vec::new();
             for (input, bytes) in work {
                 let hash = input.clone();
+                let item_harvest = harvest
+                    .filter(|_| harvest_target.as_deref() == Some(hash.as_str()))
+                    .map(|(d, h)| (d.to_owned(), h.clone()));
                 let worker = std::thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        if let Some(key) = read_private(out, &cache_key(&hash), 64)
+                        let h_digest = item_harvest.as_ref().map(|(d, _)| d.as_str());
+                        if let Some(key) = read_private(out, &cache_key_for(&hash, h_digest), 64)
                             .ok()
                             .and_then(|v| String::from_utf8(v).ok())
                         {
@@ -906,12 +999,24 @@ impl Batch {
                         }
                         // A failed parse of one optional DLL should not discard
                         // other modules. Storage failures still abort publication.
-                        let Ok(Ok(module)) =
-                            std::panic::catch_unwind(|| ModuleIndex::decode_hashed(&bytes, &hash))
-                        else {
+                        let decoded = match item_harvest {
+                            Some((ref d, h)) => {
+                                let res = std::panic::catch_unwind(|| {
+                                    ModuleIndex::decode_hashed_with_harvest(&bytes, &hash, h)
+                                });
+                                (res, Some(d.clone()))
+                            }
+                            None => (
+                                std::panic::catch_unwind(|| {
+                                    ModuleIndex::decode_hashed(&bytes, &hash)
+                                }),
+                                None,
+                            ),
+                        };
+                        let (Ok(Ok(module)), save_digest) = decoded else {
                             return Ok(None);
                         };
-                        let key = save_object(out, &module)?;
+                        let key = save_object(out, &module, save_digest.as_deref())?;
                         Ok::<_, String>(Some((module, key, false)))
                     })
                     .map_err(io_error)?;
@@ -928,7 +1033,7 @@ impl Batch {
                 } else {
                     State::Failed
                 };
-                jobs.set(&ledger::id("decode", &input), state);
+                jobs.set(&decode_job_id(&input, harvest_for(&input)), state);
                 self.completed.insert(input, key);
             }
             Ok::<_, String>(())
@@ -1004,6 +1109,12 @@ fn execute(
         jobs.set(&job, State::Deferred);
     }
     jobs.save(&out)?;
+    let harvest_input = options
+        .harvest
+        .as_deref()
+        .map(read_harvest_file)
+        .transpose()?;
+    let harvest_ref = harvest_input.as_ref().map(|(d, h)| (d.as_str(), h));
     let mut sources = Vec::with_capacity(entries.len());
     let mut batch = Batch {
         pending: BTreeMap::new(),
@@ -1016,17 +1127,36 @@ fn execute(
             && (batch.pending.len() >= options.workers
                 || (entry.kind.is_module() && entry.size > options.max_bytes - batch.bytes))
         {
-            batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
+            batch.flush(
+                &out,
+                &mut summary,
+                options.reserve_bytes,
+                &mut jobs,
+                harvest_ref,
+            )?;
             if cancelled() {
                 return Err("index cancelled".into());
             }
         }
-        if entry.path == selected {
+        let is_main = entry.path == selected;
+        if is_main {
             main = Some(sources.len());
         }
-        sources.push(batch.read(root, entry, options.max_bytes));
+        let source = batch.read(root, entry, options.max_bytes);
+        if is_main {
+            if let (Some((_, h)), Some(sha)) = (&harvest_input, source.sha256.as_deref()) {
+                h.check(sha)?;
+            }
+        }
+        sources.push(source);
     }
-    batch.flush(&out, &mut summary, options.reserve_bytes, &mut jobs)?;
+    batch.flush(
+        &out,
+        &mut summary,
+        options.reserve_bytes,
+        &mut jobs,
+        harvest_ref,
+    )?;
     if cancelled() {
         return Err("index cancelled".into());
     }
@@ -1060,6 +1190,12 @@ fn execute(
         .sha256
         .clone()
         .ok_or("missing selected executable digest")?;
+    let harvest_digest = if let Some((digest, h)) = &harvest_input {
+        h.check(&main_sha256)?;
+        Some(digest.as_str())
+    } else {
+        None
+    };
     let mut observations = None;
     if let Some(path) = &options.observations {
         let meta = fs::symlink_metadata(path).map_err(io_error)?;
@@ -1110,7 +1246,7 @@ fn execute(
         }
         let digest = file_sha256(bytes);
         let upstream = BTreeSet::from([
-            ledger::id("decode", &main_sha256),
+            decode_job_id(&main_sha256, harvest_digest),
             ledger::id("observations", &digest),
         ]);
         let attempt = derived::build(&module, &exe, &main.locator, set, &digest).and_then(
@@ -1153,6 +1289,13 @@ fn execute(
                 return Err("observation input changed during run".into());
             }
         }
+        if let Some(path) = &options.harvest {
+            let (current_digest, _) =
+                read_harvest_file(path).map_err(|_| "harvest input changed during run")?;
+            if Some(current_digest.as_str()) != harvest_digest {
+                return Err("harvest input changed during run".into());
+            }
+        }
         if cancelled() {
             return Err("run cancelled".into());
         }
@@ -1162,11 +1305,11 @@ fn execute(
         .iter()
         .filter(|s| s.status == Status::Indexed)
         .filter_map(|s| s.sha256.as_deref())
-        .map(|h| ledger::id("decode", h))
+        .map(|h| decode_job_id(h, (h == main_sha256).then_some(harvest_digest).flatten()))
         .collect();
     if let Some(bytes) = &canonical {
         let job = ledger::id("observations", &file_sha256(bytes));
-        let build = BTreeSet::from([ledger::id("decode", &main_sha256)]);
+        let build = BTreeSet::from([decode_job_id(&main_sha256, harvest_digest)]);
         jobs.declare(&job, "observations/1", build);
         jobs.set(&job, State::Done);
         upstream.insert(job);
@@ -1187,6 +1330,7 @@ fn execute(
             facts,
             trace: trace.as_ref().map(|t| &t.0[..]),
             trace_report: trace.as_ref().map(|t| &t.2).or(trace_skipped.as_ref()),
+            harvest_digest,
         },
     )?;
     let job = ledger::id("revision", &revision);
