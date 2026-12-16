@@ -327,6 +327,34 @@ pub fn evaluate_initializer(image: &PeImage<'_>, rva: u32) -> Vec<InitCall> {
                 }
                 continue;
             }
+            FlowControl::UnconditionalBranch => {
+                // MSVC `/O2` commonly compiles `.CRT$XCU` dynamic initializers as tail-call
+                // `jmp registrar` rather than `call registrar; ret`. Record inter-function
+                // tail jumps with the same calling convention, then stop evaluating.
+                if let Some(callee) = u32::try_from(insn.near_branch_target())
+                    .ok()
+                    .filter(|&c| image.is_code(u64::from(c)))
+                {
+                    let same_fn = image.function_start(rva).is_some()
+                        && image.function_start(callee) == image.function_start(rva);
+                    if !same_fn {
+                        let index = calls.len();
+                        let args = ARG_REGS.map(|r| {
+                            gpr(r).map_or(ArgValue::Unknown, |i| classify(image, regs[i], index))
+                        });
+                        let chained = gpr(Register::RCX)
+                            .is_some_and(|i| index > 0 && regs[i] == Val::Result(index - 1));
+                        calls.push(InitCall {
+                            from: rva,
+                            at: insn.ip() as u32,
+                            callee,
+                            args,
+                            chained,
+                        });
+                    }
+                }
+                break;
+            }
             FlowControl::IndirectCall => {
                 // A result nobody can name: it starts no chain.
                 after_call(&mut regs, None);
@@ -605,4 +633,68 @@ pub fn builder_chains(image: &PeImage<'_>, calls: &[InitCall]) -> Vec<BuilderCha
         }
     }
     chains
+}
+
+/// Runs the initializer pipeline (`find_initializer_tables` → `initializer_calls` →
+/// `registrars` + `builder_chains`) and converts discovered name-to-function pairs into
+/// [`crate::catalog::Registry`] records suitable for [`crate::catalog::harvest`],
+/// [`crate::naming::rule_names`], and [`crate::dehash::dehash`].
+#[must_use]
+pub fn discover_registries(
+    image: &PeImage<'_>,
+    min_callers: usize,
+) -> Vec<crate::catalog::Registry> {
+    use crate::catalog::{EntryName, Registry, RegistryEntry, RegistryShape};
+
+    let tables = find_initializer_tables(image);
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let calls = initializer_calls(image, &tables);
+    if calls.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_registrar: BTreeMap<u32, BTreeSet<(EntryName, Rva)>> = BTreeMap::new();
+
+    let regs = registrars(&calls, min_callers);
+    for func in registered_functions(image, &calls, &regs) {
+        let name = if let Some(text) = func.name {
+            EntryName::Text(text)
+        } else if let Some(hash) = func.name_hash {
+            EntryName::Hash(hash)
+        } else {
+            continue;
+        };
+        by_registrar
+            .entry(func.registrar)
+            .or_default()
+            .insert((name, Rva(func.target)));
+    }
+
+    for chain in builder_chains(image, &calls) {
+        for member in chain.members {
+            if let ArgValue::Code(target) = member.value {
+                let qualified = format!("{}::{}", chain.owner, member.name);
+                by_registrar
+                    .entry(member.callee)
+                    .or_default()
+                    .insert((EntryName::Text(qualified), Rva(target)));
+            }
+        }
+    }
+
+    by_registrar
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(registrar, entries)| Registry {
+            shape: RegistryShape::CallSites {
+                function: Rva(registrar),
+            },
+            entries: entries
+                .into_iter()
+                .map(|(name, target)| RegistryEntry { name, target })
+                .collect(),
+        })
+        .collect()
 }

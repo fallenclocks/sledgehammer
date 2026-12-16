@@ -374,3 +374,101 @@ fn the_registries_command_reports_the_same_pairs() {
     assert_eq!(named, want);
     assert!(!report["builder_chains"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn tail_call_initializers_and_builder_chains_flow_into_catalog_and_module_index() {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let image_base = sledgehammer_scan::testing::DEFAULT_IMAGE_BASE;
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let mut names = Vec::new();
+    let mut at = 0;
+    for i in 0..10 {
+        let name = format!("TailCmd{i}");
+        names.push((name.clone(), rdata.put_cstr(at, &name)));
+        at += 32;
+    }
+
+    let mut asm = Asm::new(Blob::code(text_rva, 0x4000));
+    let leaf = |asm: &mut Asm| {
+        let f = asm.function();
+        asm.bytes(&[0xC3]);
+        f
+    };
+    let initterm = leaf(&mut asm);
+    let registrar = leaf(&mut asm);
+    let targets: Vec<u32> = (0..names.len()).map(|_| leaf(&mut asm)).collect();
+
+    // Emit MSVC `/O2` tail-call initializers (`lea rcx, name; lea rdx, target; jmp registrar`).
+    let mut initializers = Vec::new();
+    for ((_, name_rva), target) in names.iter().zip(&targets) {
+        let f = asm.function();
+        asm.lea(1, *name_rva);
+        asm.lea(2, *target);
+        let next = i64::from(asm.here()) + 5;
+        let disp = (i64::from(registrar) - next) as i32;
+        asm.bytes(&[0xE9]);
+        asm.bytes(&disp.to_le_bytes());
+        initializers.push(f);
+    }
+
+    let mut data = Blob::data(data_rva, 0x1000);
+    data.put_u64(0, 0);
+    for (i, f) in initializers.iter().enumerate() {
+        data.put_u64(8 + 8 * i, image_base + u64::from(*f));
+    }
+    let first = data_rva;
+    let last = data_rva + 8 * (initializers.len() as u32 + 1);
+
+    let _startup = asm.function();
+    asm.enter();
+    asm.lea(2, last);
+    asm.lea(1, first);
+    asm.call(initterm);
+    asm.leave();
+
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, asm.blob.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .build_file();
+
+    let image = PeImage::from_file_bytes(&file).expect("tail-call fixture parses");
+    let calls = initializer_calls(&image, &find_initializer_tables(&image));
+    assert_eq!(calls.len(), names.len());
+    let regs = registrars(&calls, 8);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].callee, registrar);
+
+    // `catalog::harvest` and `ModuleIndex::decode` pick up the tail-call registrations
+    // automatically, and `fixture()`'s builder-chain method `Player::heal` is also surfaced.
+    let cat = sledgehammer_discover::catalog::harvest(&image);
+    assert!(cat.counts().functions_named_by_registries >= names.len());
+    let index = sledgehammer_discover::module_index::ModuleIndex::decode(&file).unwrap();
+    for ((name, _), target) in names.iter().zip(&targets) {
+        let hits = index.search(name);
+        assert!(
+            hits.iter().any(|h| h.rva.0 == *target),
+            "missing tail-call registration {name} -> 0x{target:X}"
+        );
+    }
+
+    let fx = fixture();
+    let fx_index = sledgehammer_discover::module_index::ModuleIndex::decode(&fx.file).unwrap();
+    assert!(
+        fx_index
+            .search("Player::heal")
+            .iter()
+            .any(|h| h.rva.0 == fx.heal),
+        "builder chain method Player::heal should flow into ModuleIndex"
+    );
+    assert!(
+        fx_index
+            .search("Console.Command0")
+            .iter()
+            .any(|h| h.rva.0 == fx.named[0].1),
+        "initializer registrar function should flow into ModuleIndex"
+    );
+}

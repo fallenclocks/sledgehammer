@@ -144,7 +144,8 @@ Private offline projects (share only the report's counts.json):
         [--baseline <baseline_project> [--baseline-structure <baseline_v2.json>]]
         [--structure <current_v2.json>]
         [--engine-pack <pack.json>] [--directions <directions.json>]
-                                        validate and fingerprint only, no execution
+        [--library-refs <dir>]          run disk pack recipes (directions validated/fingerprinted
+                                        only), optional upfront middleware subtraction,
                                         verify disk inputs, import recordings and
                                         publish report.html (partial or pending,
                                         exit 2; Ctrl-C keeps checkpoints, exit 3)
@@ -1528,6 +1529,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
     let mut baseline = None;
     let mut engine_pack = None;
     let mut directions = None;
+    let mut library_refs = None;
     let mut baseline_structure_path = None;
     let mut structure_path = None;
     let mut seen = std::collections::BTreeSet::new();
@@ -1545,6 +1547,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
             (_, "--json") | ("run", "--resume") => {}
             ("run", "--engine-pack") => engine_pack = Some(value()?.into()),
             ("run", "--directions") => directions = Some(value()?.into()),
+            ("run", "--library-refs") => library_refs = Some(value()?.into()),
             ("run", "--recordings") => recordings = Some(Path::new(value()?)),
             ("run", "--pilot-results") => pilot_results = Some(Path::new(value()?)),
             ("run", "--differential") if differential.is_none() => {
@@ -1645,6 +1648,7 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 structure: structure_path.map(Path::to_owned),
                 engine_pack,
                 directions,
+                library_refs,
             };
             let Outcome {
                 run: result,

@@ -1384,18 +1384,30 @@ impl HarvestedPair {
     }
 
     pub(crate) fn report(&self) -> MatchReport {
-        let (old_fns, new_fns) = self.sorted();
-        run_matcher(
-            old_fns,
-            new_fns,
-            Some(&self.old.call_graph),
-            &self.new.call_graph,
-            self.old.db.build.clone(),
-            self.new.db.build.clone(),
-            false,
-        )
-        .0
+        match_harvested(&self.old, &self.new)
     }
+}
+
+/// Runs the whole-binary matcher over two already-harvested images so callers matching
+/// multiple reference libraries against one game avoid re-harvesting the game image.
+pub(crate) fn match_harvested(
+    old: &crate::address_db::HarvestedImage,
+    new: &crate::address_db::HarvestedImage,
+) -> MatchReport {
+    let mut old_fns: Vec<&FunctionRecord> = old.db.functions.iter().collect();
+    old_fns.sort_unstable_by_key(|f| f.rva);
+    let mut new_fns: Vec<&FunctionRecord> = new.db.functions.iter().collect();
+    new_fns.sort_unstable_by_key(|f| f.rva);
+    run_matcher(
+        old_fns,
+        new_fns,
+        Some(&old.call_graph),
+        &new.call_graph,
+        old.db.build.clone(),
+        new.db.build.clone(),
+        false,
+    )
+    .0
 }
 
 fn run_matcher<'a>(

@@ -389,6 +389,10 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
     let mut registries = tables::confirmed_tables(image, &by_rva, &consumers, &bases);
     registries.extend(pointer_tables(image, &by_rva, &registries));
     registries.extend(calls);
+    merge_initializer_registries(
+        &mut registries,
+        crate::initializers::discover_registries(image, MIN_REGISTRY_ENTRIES),
+    );
     registries.sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
 
     Catalog {
@@ -404,6 +408,25 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         registries,
         registration_sites: Some(sites),
         imports: catalog_imports,
+    }
+}
+
+fn merge_initializer_registries(existing: &mut Vec<Registry>, discovered: Vec<Registry>) {
+    for incoming in discovered {
+        if let Some(target_reg) = existing.iter_mut().find(|r| r.shape == incoming.shape) {
+            let mut seen: BTreeSet<(EntryName, Rva)> = target_reg
+                .entries
+                .iter()
+                .map(|e| (e.name.clone(), e.target))
+                .collect();
+            for entry in incoming.entries {
+                if seen.insert((entry.name.clone(), entry.target)) {
+                    target_reg.entries.push(entry);
+                }
+            }
+        } else {
+            existing.push(incoming);
+        }
     }
 }
 
