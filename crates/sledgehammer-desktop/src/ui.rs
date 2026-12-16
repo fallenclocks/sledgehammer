@@ -3373,4 +3373,185 @@ mode="Second"
             GoalStatus::Pending
         );
     }
+
+    #[test]
+    fn guided_auto_sig_repair_and_step4_portable_export_bundle() {
+        use sledgehammer_discover::{
+            goals::{EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate, GoalStatus},
+            naming::file_sha256,
+        };
+        use sledgehammer_scan::{package::Package, AnchorTable, TargetKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, _) = crate::fixture::fixture(tmp.path(), 0);
+        let exe_path = tmp.path().join("source/sample.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let build = file_sha256(&exe_bytes);
+        let sample = sledgehammer_scan::testing::sample_game(0, false, false);
+        let fn_rva_1 = sample.expected[0].1;
+        let fn_rva_2 = sample.expected[1].1;
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::new(&ctx, Launch::Path(root.clone()), false, None, false);
+        settle(&mut app);
+
+        let mut h = Harness {
+            ctx,
+            app,
+            scale: 1.,
+        };
+        let size = egui::vec2(1200., 1800.);
+        let click_sized = |h: &mut Harness, label: &str| {
+            let tree = h.sized_frame(vec![], size);
+            let r = find(&tree, label).bounds().unwrap();
+            assert!(
+                r.x0 >= 0. && r.x1 <= size.x as f64 && r.y0 >= 0. && r.y1 <= size.y as f64,
+                "{label} outside viewport {r:?}"
+            );
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.);
+            for pressed in [true, false] {
+                h.sized_frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+        };
+
+        // Enter Step 3 Goals Board and confirm ASCII `(on)` pill (no missing-font checkmark).
+        click_sized(&mut h, "Continue to Goals Board ->");
+        let board_tree = h.sized_frame(vec![], size);
+        find(&board_tree, "Jackpot Scan (on)");
+        assert!(
+            !board_tree.nodes.iter().any(|(_, n)| n
+                .label()
+                .is_some_and(|l| l.contains('✓') || l.contains('⏸'))),
+            "Desktop UI must use ASCII glyphs instead of missing-font ✓/⏸"
+        );
+
+        // Attach two unverified 0-signature Function Leads + hold the 3rd goal.
+        let (fn_id_1, fn_id_2, held_id) = {
+            let snap = h.app.snapshot.as_mut().unwrap();
+            let cat = snap.goals.as_mut().unwrap();
+            let fn_ids: Vec<String> = cat
+                .goals
+                .iter()
+                .filter(|g| g.kind == TargetKind::Function)
+                .map(|g| g.id.clone())
+                .collect();
+            let other_id = cat
+                .goals
+                .iter()
+                .find(|g| !fn_ids.contains(&g.id))
+                .expect("data goal")
+                .id
+                .clone();
+            for (gid, rva) in [(&fn_ids[0], fn_rva_1), (&fn_ids[1], fn_rva_2)] {
+                cat.propose_lead(
+                    gid,
+                    GoalCandidate {
+                        kind: TargetKind::Function,
+                        rva: Some(rva),
+                        fn_rva: None,
+                        signatures: Vec::new(),
+                        contract: None,
+                        icf_shared: false,
+                        hook_mechanism: None,
+                        verified_build: None,
+                        verification_errors: Vec::new(),
+                    },
+                    vec![EvidenceItem {
+                        id: format!("ev-{gid}"),
+                        kind: EvidenceKind::StaticAnchor,
+                        stance: EvidenceStance::Supporting,
+                        summary: "Offline agent lead without signatures yet".into(),
+                        source_ref: format!("fn:0x{rva:08X}"),
+                        build: build.clone(),
+                        project_revision: None,
+                        target_value: Some(rva),
+                        stale: false,
+                    }],
+                )
+                .unwrap();
+            }
+            cat.hold_goal(&other_id, "Waiting on live check").unwrap();
+            sledgehammer_discover::goals::save_to_project(&root, cat).unwrap();
+            (fn_ids[0].clone(), fn_ids[1].clone(), other_id)
+        };
+
+        h.app.guided.select_goal(fn_id_1.clone());
+        h.app.guided.exe_input = exe_path.display().to_string();
+        h.sized_frame(vec![], size);
+
+        // 1. Single-goal `Auto-generate & verify signature` repairs fn_id_1 immediately.
+        click_sized(&mut h, "Auto-generate & verify signature");
+        {
+            let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
+            let g1 = cat.get(&fn_id_1).unwrap();
+            assert!(!g1.candidate.as_ref().unwrap().signatures.is_empty());
+            assert!(cat.assess(g1).locator_verified_on_build);
+        }
+
+        // 2. Batch `Auto-sig & verify 1 Lead(s)` repairs remaining unverified lead fn_id_2!
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Auto-sig & verify 1 Lead(s)");
+        {
+            let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
+            assert!(
+                cat.assess(cat.get(&fn_id_2).unwrap())
+                    .locator_verified_on_build
+            );
+        }
+
+        // 3. Batch approve both verified goals, then advance to Step 4 Export & Sync.
+        h.app.guided.batch_approve_reason = "Verified via auto-sig".into();
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Approve 2 Verified");
+        {
+            let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
+            assert_eq!(cat.get(&fn_id_1).unwrap().status, GoalStatus::Approved);
+            assert_eq!(cat.get(&fn_id_2).unwrap().status, GoalStatus::Approved);
+            assert_eq!(cat.get(&held_id).unwrap().status, GoalStatus::Held);
+        }
+
+        click_sized(&mut h, "Next: Export & Sync ->");
+        let export_out = tmp.path().join("desktop-bundle");
+        h.app.guided.export_out_dir = export_out.display().to_string();
+        h.app.guided.export_library = "desktop.sample".into();
+        h.app.guided.export_sdk_rs = true;
+        h.app.guided.export_sdk_h = true;
+        let step4_tree = h.sized_frame(vec![], size);
+        assert!(
+            !step4_tree.nodes.iter().any(|(_, n)| n
+                .label()
+                .is_some_and(|l| l.contains('✓') || l.contains('⏸'))),
+            "Step 4 must not emit missing-font ✓/⏸ glyphs"
+        );
+
+        click_sized(&mut h, "Export Portable Bundle");
+        let done_tree = h.sized_frame(vec![], size);
+        find(&done_tree, "DISTRIBUTABLE (SAFE TO SHIP)");
+        find(&done_tree, "PRIVATE DEVELOPER FILES (KEEP PRIVATE)");
+
+        // Verify emitted package opens cleanly via `sledgehammer-scan::package::Package::open`.
+        let manifest_bytes = std::fs::read(export_out.join("dist/package/manifest.json")).unwrap();
+        let table_bytes = std::fs::read(export_out.join("dist/package/table.shrt")).unwrap();
+        let pkg = Package::open(&manifest_bytes, &table_bytes, "desktop.sample", &build).unwrap();
+        assert_eq!(pkg.manifest().symbols.len(), 3);
+        let anchors: AnchorTable =
+            serde_json::from_slice(&std::fs::read(export_out.join("dev/anchors.json")).unwrap())
+                .unwrap();
+        anchors.validate().unwrap();
+        assert!(export_out.join("dev/summary.md").is_file());
+        assert!(export_out.join("dev/sdk.rs").is_file());
+        assert!(export_out.join("dev/sdk.h").is_file());
+    }
 }

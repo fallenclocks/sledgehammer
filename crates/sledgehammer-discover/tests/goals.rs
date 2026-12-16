@@ -1006,5 +1006,637 @@ fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and
     assert!(prompt_text.contains("goals list"));
     assert!(prompt_text.contains("goals brief"));
     assert!(prompt_text.contains("goals propose"));
+    assert!(prompt_text.contains("--auto-sig"));
     assert!(prompt_text.contains("--redact"));
+}
+
+struct RichTestPe {
+    bytes: Vec<u8>,
+    build: String,
+    fn_script: u32,
+    fn_console: u32,
+    fn_init_rtti: u32,
+    fn_asset: u32,
+    global_rtti: u32,
+}
+
+fn build_rich_autosig_pe() -> RichTestPe {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let pdata_rva = section_rva(3);
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind_rva = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
+    let str_script_rva = rdata.put(0x200, b"BindScriptFunc_Unique\0");
+    let str_asset_rva = rdata.put(0x260, b"LoadGameArchive_Unique\0");
+
+    let mut data = Blob::data(data_rva, 0x1000);
+    let global_rtti = data.put(0x100, &[0u8; 16]);
+
+    let mut text = Blob::code(text_rva, 0x2000);
+
+    // 1. fn_script: mid-function `lea rcx, [rip + disp32]` at +10 into the function!
+    //    sub rsp, 0x28; mov eax, 0x10203040; nop; lea rcx, [rip+disp32]; xor eax, eax; add rsp, 0x28; ret
+    let fn_script = text_rva + 0x100;
+    let lea_script_rva = fn_script + 10;
+    let disp_script = (i64::from(str_script_rva) - i64::from(lea_script_rva + 7)) as i32;
+    let mut body_script = vec![
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28 (4)
+        0xB8, 0x40, 0x30, 0x20, 0x10, // mov eax, 0x10203040 (5)
+        0x90, // nop (1) -> offset 10
+        0x48, 0x8D, 0x0D, // lea rcx, [rip + disp32] (7)
+    ];
+    body_script.extend_from_slice(&disp_script.to_le_bytes());
+    body_script.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    text.put(0x100, &body_script);
+
+    // 2. fn_console: stringless function with unique bytes.
+    let fn_console = text_rva + 0x180;
+    let body_console = [
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x20, 0xB8, 0x77, 0x66, 0x55, 0x44, 0x48,
+        0x83, 0xC4, 0x20, 0xC3,
+    ];
+    text.put(0x180, &body_console);
+
+    // 3. fn_init_rtti: writes global_rtti via RIP-relative `mov [rip+disp32], rcx` and loads via `lea rax, [rip+disp32]`.
+    let fn_init_rtti = text_rva + 0x200;
+    let mov_rtti_rva = fn_init_rtti + 9;
+    let disp_rtti = (i64::from(global_rtti) - i64::from(mov_rtti_rva + 7)) as i32;
+    let mut body_rtti = vec![
+        0x48, 0x83, 0xEC, 0x30, // sub rsp, 0x30 (4)
+        0xB8, 0xAA, 0xBB, 0xCC, 0xDD, // mov eax, 0xDDCCBBAA (5) -> offset 9
+        0x48, 0x89, 0x0D, // mov [rip + disp32], rcx (7)
+    ];
+    body_rtti.extend_from_slice(&disp_rtti.to_le_bytes());
+    body_rtti.extend_from_slice(&[0x48, 0x83, 0xC4, 0x30, 0xC3]);
+    text.put(0x200, &body_rtti);
+
+    // 4. fn_asset: references LoadGameArchive_Unique mid-function at +4.
+    let fn_asset = text_rva + 0x280;
+    let lea_asset_rva = fn_asset + 4;
+    let disp_asset = (i64::from(str_asset_rva) - i64::from(lea_asset_rva + 7)) as i32;
+    let mut body_asset = vec![
+        0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40 (4)
+        0x48, 0x8D, 0x15, // lea rdx, [rip + disp32] (7)
+    ];
+    body_asset.extend_from_slice(&disp_asset.to_le_bytes());
+    body_asset.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x40, 0xC3]);
+    text.put(0x280, &body_asset);
+
+    let entries = [
+        (fn_script, fn_script + body_script.len() as u32),
+        (fn_console, fn_console + body_console.len() as u32),
+        (fn_init_rtti, fn_init_rtti + body_rtti.len() as u32),
+        (fn_asset, fn_asset + body_asset.len() as u32),
+    ];
+    let mut pdata = Blob::data(pdata_rva, 0x1000);
+    for (i, &(b, e)) in entries.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, e);
+        pdata.put_u32(i * 12 + 8, unwind_rva);
+    }
+
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (entries.len() * 12) as u32)
+        .build_file();
+    let build = file_sha256(&bytes);
+    RichTestPe {
+        bytes,
+        build,
+        fn_script,
+        fn_console,
+        fn_init_rtti,
+        fn_asset,
+        global_rtti,
+    }
+}
+
+#[test]
+fn cli_auto_sig_repairs_string_refs_synthesizes_patterns_and_rip_data_and_ps_flags() {
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    save_to_project(&project, &catalog).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    // 1. `--help` works on `goals` and every subcommand (regression fix for PowerShell agents).
+    for help_args in [
+        &["goals", "--help"][..],
+        &["goals", "propose", "--help"][..],
+        &["goals", "auto-sig", "--help"][..],
+        &["goals", "export", "--help"][..],
+    ] {
+        let out = Command::new(bin).args(help_args).output().unwrap();
+        assert!(out.status.success(), "{help_args:?} failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "{help_args:?}: {stdout}");
+    }
+
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 2. PowerShell-safe `--sig-string` WITHOUT `--exe` records offset=0 (like an offline agent),
+    //    which fails naive verify because `lea` is at +10 into `fn_script`.
+    let prop_script = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_script),
+        "--sig-string",
+        "BindScriptFunc_Unique",
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_script),
+        "--summary",
+        "Sole-owner script binding string",
+        "--json",
+    ]);
+    assert_eq!(prop_script["status"], "lead");
+    let naive_verify = Command::new(bin)
+        .args([
+            "goals",
+            "verify",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !naive_verify.status.success(),
+        "offset=0 mid-function StringRef must fail before auto-sig repair"
+    );
+
+    // 3. Propose stringless function `jackpot.console_registrar` and `data` singleton `jackpot.reflection_table`
+    //    with 0 signatures (matching real offline agent output on Cyberpunk 2077!).
+    let _ = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.console_registrar",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_console),
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_console),
+        "--summary",
+        "Stringless console registrar",
+        "--json",
+    ]);
+    let _ = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.reflection_table",
+        "--kind",
+        "data",
+        "--rva",
+        &format!("0x{:X}", pe.global_rtti),
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_init_rtti),
+        "--summary",
+        &format!(
+            "Global reflection singleton written by fn:0x{:08X}",
+            pe.fn_init_rtti
+        ),
+        "--json",
+    ]);
+
+    // 4. ONE command `goals auto-sig --all-leads --exe ...` repairs the StringRef offset (+ adds Pattern),
+    //    synthesizes a Pattern for the stringless function, AND synthesizes a RIP-relative Pattern for the data singleton!
+    let auto = run_cli(&[
+        "goals",
+        "auto-sig",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--all-leads",
+        "--json",
+    ]);
+    assert_eq!(auto["processed"], 3, "{auto}");
+    assert_eq!(auto["verified"], 3, "{auto}");
+    assert_eq!(auto["failed"], 0, "{auto}");
+
+    // 5. One-shot `goals propose --exe ... --auto-sig` immediately attaches dual-witness signatures on `core.asset_loader`.
+    let one_shot = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.asset_loader",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_asset),
+        "--exe",
+        exe_s,
+        "--auto-sig",
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_asset),
+        "--summary",
+        "Core archive loader referencing LoadGameArchive_Unique",
+        "--json",
+    ]);
+    assert_eq!(one_shot["auto_synthesized"], true, "{one_shot}");
+    assert!(
+        one_shot["signatures_attached"].as_u64().unwrap() >= 2,
+        "expected StringRef + Pattern dual-witness: {one_shot}"
+    );
+
+    // 6. PowerShell-safe `--sig-file` also loads a JSON signature cleanly from disk.
+    let sig_file = tmp.path().join("sig.json");
+    fs::write(
+        &sig_file,
+        serde_json::to_vec(&json!({
+            "kind": "string_ref",
+            "string": "LoadGameArchive_Unique",
+            "offset": -4
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let via_file = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.save_load",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_asset),
+        "--sig-file",
+        sig_file.to_str().unwrap(),
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_asset),
+        "--summary",
+        "Loaded signature via --sig-file",
+        "--json",
+    ]);
+    assert_eq!(via_file["signatures_attached"], 1, "{via_file}");
+}
+
+#[test]
+fn cli_goals_export_emits_verified_portable_bundle_signed_and_clean_separation() {
+    use ed25519_dalek::SigningKey;
+    use sledgehammer_scan::package::{Package, PublisherPolicy, Status};
+    use sledgehammer_scan::AnchorTable;
+
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    save_to_project(&project, &catalog).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Exporting with 0 Approved and 0 Held goals must fail closed.
+    let empty_export = Command::new(bin)
+        .args([
+            "goals",
+            "export",
+            "--project",
+            proj_s,
+            "--out",
+            tmp.path().join("empty-out").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!empty_export.status.success());
+
+    // Propose with `--auto-sig`, approve 3 goals (1 data + 2 functions), hold 1 goal with private reason,
+    // and leave 1 goal as unapproved `Lead` with a private summary.
+    for (goal_id, kind, rva, src_ref) in [
+        (
+            "jackpot.reflection_table",
+            "data",
+            pe.global_rtti,
+            pe.fn_init_rtti,
+        ),
+        (
+            "jackpot.script_registry",
+            "function",
+            pe.fn_script,
+            pe.fn_script,
+        ),
+        ("core.asset_loader", "function", pe.fn_asset, pe.fn_asset),
+    ] {
+        let _ = run_cli(&[
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            goal_id,
+            "--kind",
+            kind,
+            "--rva",
+            &format!("0x{rva:X}"),
+            "--exe",
+            exe_s,
+            "--auto-sig",
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{src_ref:08X}"),
+            "--summary",
+            "PRIVATE_EVIDENCE_SUMMARY_DO_NOT_LEAK",
+            "--json",
+        ]);
+        let _ = run_cli(&[
+            "goals",
+            "approve",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--goal",
+            goal_id,
+            "--reason",
+            "PRIVATE_APPROVAL_REASON_DO_NOT_LEAK",
+            "--json",
+        ]);
+    }
+
+    let _ = run_cli(&[
+        "goals",
+        "hold",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.save_load",
+        "--reason",
+        "PRIVATE_HOLD_REASON_DO_NOT_LEAK",
+        "--json",
+    ]);
+
+    let _ = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_console),
+        "--exe",
+        exe_s,
+        "--auto-sig",
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_console),
+        "--summary",
+        "PRIVATE_LEAD_NOTE_DO_NOT_LEAK",
+        "--json",
+    ]);
+
+    // Write a deterministic 64-hex Ed25519 seed file for signed export.
+    let seed = [0x42u8; 32];
+    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    let key_path = tmp.path().join("publisher.key");
+    fs::write(&key_path, &seed_hex).unwrap();
+    let expected_pub = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+
+    let out_r1 = tmp.path().join("export-r1");
+    let rep1 = run_cli(&[
+        "goals",
+        "export",
+        "--project",
+        proj_s,
+        "--out",
+        out_r1.to_str().unwrap(),
+        "--exe",
+        exe_s,
+        "--library",
+        "demo.rich",
+        "--sdk-rs",
+        "--sdk-h",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rep1["library"], "demo.rich");
+    assert_eq!(rep1["release"], 1);
+    assert_eq!(rep1["signed"], true);
+    assert_eq!(rep1["verified_on_exe"], true);
+    assert_eq!(rep1["approved_count"], 3);
+    assert_eq!(rep1["held_count"], 1);
+    assert!(rep1["excluded_in_progress"].as_u64().unwrap() >= 1);
+
+    // 1. Strict separation: `dist/package/` contains ONLY manifest.json, table.shrt, manifest.sig.
+    let dist_dir = out_r1.join("dist/package");
+    let mut dist_entries: Vec<String> = fs::read_dir(&dist_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    dist_entries.sort();
+    assert_eq!(
+        dist_entries,
+        vec!["manifest.json", "manifest.sig", "table.shrt"]
+    );
+
+    // 2. Stripped package verifies via `Package::open` AND `Package::open_verified`.
+    let manifest_bytes = fs::read(dist_dir.join("manifest.json")).unwrap();
+    let table_bytes = fs::read(dist_dir.join("table.shrt")).unwrap();
+    let sig_bytes = fs::read(dist_dir.join("manifest.sig")).unwrap();
+    let policy = PublisherPolicy {
+        public_key: expected_pub,
+        minimum_release: Some(1),
+        expected_parent: None,
+    };
+    let pkg = Package::open_verified(
+        &manifest_bytes,
+        &table_bytes,
+        "demo.rich",
+        &pe.build,
+        &policy,
+        &sig_bytes,
+    )
+    .expect("dist/package must pass Package::open_verified");
+    assert_eq!(pkg.manifest().symbols.len(), 4);
+    assert!(pkg
+        .manifest()
+        .symbols
+        .iter()
+        .any(|s| s.key == "jackpot.reflection_table" && s.status == Status::Available));
+    assert!(pkg
+        .manifest()
+        .symbols
+        .iter()
+        .any(|s| s.key == "core.save_load" && s.status == Status::Held));
+    assert!(
+        !pkg.manifest()
+            .symbols
+            .iter()
+            .any(|s| s.key == "core.frame_tick"),
+        "Lead goal must never leak into dist/package"
+    );
+
+    // 3. Zero private strings, reasons, notes, or local paths in `dist/package/`.
+    let manifest_text = String::from_utf8(manifest_bytes).unwrap();
+    for forbidden in [
+        "PRIVATE_EVIDENCE_SUMMARY_DO_NOT_LEAK",
+        "PRIVATE_APPROVAL_REASON_DO_NOT_LEAK",
+        "PRIVATE_HOLD_REASON_DO_NOT_LEAK",
+        "PRIVATE_LEAD_NOTE_DO_NOT_LEAK",
+        "BindScriptFunc_Unique",
+        "LoadGameArchive_Unique",
+        proj_s,
+    ] {
+        assert!(
+            !manifest_text.contains(forbidden),
+            "manifest.json leaked private token '{forbidden}'"
+        );
+        assert!(
+            !table_bytes
+                .windows(forbidden.len())
+                .any(|w| w == forbidden.as_bytes()),
+            "table.shrt leaked private token '{forbidden}'"
+        );
+    }
+
+    // 4. `dev/anchors.json` validates as a clean `AnchorTable` ready for next-patch migration.
+    let dev_dir = out_r1.join("dev");
+    let anchors: AnchorTable =
+        serde_json::from_slice(&fs::read(dev_dir.join("anchors.json")).unwrap()).unwrap();
+    anchors.validate().expect("dev/anchors.json must validate");
+    assert_eq!(anchors.anchors.len(), 3);
+    assert_eq!(
+        anchors.builds[&pe.build].offsets["jackpot.reflection_table"].0,
+        pe.global_rtti
+    );
+    assert_eq!(
+        anchors.builds[&pe.build].offsets["jackpot.script_registry"].0,
+        pe.fn_script
+    );
+
+    // 5. `dev/summary.md`, `dev/sdk.rs`, `dev/sdk.h` contain expected constants and exclude Lead goals.
+    let summary = fs::read_to_string(dev_dir.join("summary.md")).unwrap();
+    assert!(summary.contains(&pe.build));
+    assert!(summary.contains("jackpot.reflection_table"));
+    assert!(summary.contains("core.save_load"));
+
+    let sdk_rs = fs::read_to_string(dev_dir.join("sdk.rs")).unwrap();
+    assert!(sdk_rs.contains("pub const LIBRARY: &str = \"demo.rich\";"));
+    assert!(sdk_rs.contains("pub const JACKPOT_REFLECTION_TABLE: u32 ="));
+    assert!(!sdk_rs.contains("CORE_FRAME_TICK"));
+
+    let sdk_h = fs::read_to_string(dev_dir.join("sdk.h")).unwrap();
+    assert!(sdk_h.contains("#define SH_LIBRARY \"demo.rich\""));
+    assert!(sdk_h.contains("#define SH_ID_JACKPOT_SCRIPT_REGISTRY"));
+    assert!(sdk_h.contains("#define SH_RVA_CORE_ASSET_LOADER"));
+    assert!(!sdk_h.contains("CORE_FRAME_TICK"));
+
+    // 6. Release 2 chaining with `--parent` passes `Package::open_parent`.
+    let out_r2 = tmp.path().join("export-r2");
+    let rep2 = run_cli(&[
+        "goals",
+        "export",
+        "--project",
+        proj_s,
+        "--out",
+        out_r2.to_str().unwrap(),
+        "--exe",
+        exe_s,
+        "--library",
+        "demo.rich",
+        "--release",
+        "2",
+        "--parent",
+        dist_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rep2["release"], 2);
+    assert_eq!(rep2["parent_sha256"], rep1["manifest_sha256"]);
 }

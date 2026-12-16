@@ -6,11 +6,15 @@
 //! in one module ensures zero-config CLI agents (Claude Code, Codex, Antigravity) and MCP
 //! clients share identical behavior, privacy controls, and hard exclusions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
 use serde_json::{json, Value};
-use sledgehammer_scan::{sig::Signature, HookPreference, PeImage, Rva, TargetKind};
+use sledgehammer_scan::{
+    sig::{RipOperand, Signature},
+    BytePattern, HookPreference, PeImage, Rva, TargetKind,
+};
 
 use crate::{
     api_anchors::{
@@ -1429,7 +1433,12 @@ impl GoalWorkspace {
         };
         let rva = args.get("rva").and_then(parse_rva_value);
         let fn_rva = args.get("fn_rva").and_then(parse_rva_value);
-        let signatures: Vec<Signature> = match args.get("signatures") {
+        let auto_sig_opt = args.get("auto_sig").and_then(Value::as_bool);
+        let repair_string_refs = args
+            .get("repair_string_refs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut signatures: Vec<Signature> = match args.get("signatures") {
             None | Some(Value::Null) => Vec::new(),
             Some(v) => {
                 serde_json::from_value(v.clone()).map_err(|e| format!("invalid signatures: {e}"))?
@@ -1500,6 +1509,56 @@ impl GoalWorkspace {
             });
         }
 
+        let mut auto_synthesized = false;
+        if auto_sig_opt == Some(true) {
+            let Some(bytes) = self.exe_bytes.as_deref() else {
+                return Err("auto_sig requires --exe <game.exe> matching the project build".into());
+            };
+            let Some(target_rva) = rva else {
+                return Err("auto_sig requires rva (hex RVA or field offset)".into());
+            };
+            let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+            signatures = synthesize_candidate_signatures(
+                &img,
+                Some(&self.index),
+                kind,
+                target_rva,
+                fn_rva,
+                &evidence_items,
+                &signatures,
+            )?;
+            auto_synthesized = true;
+        } else if repair_string_refs && !signatures.is_empty() {
+            if let (Some(bytes), Some(target_rva)) = (self.exe_bytes.as_deref(), rva) {
+                if let Ok(img) = PeImage::from_file_bytes(bytes) {
+                    signatures = repair_function_string_refs(
+                        &img,
+                        Some(&self.index),
+                        kind,
+                        target_rva,
+                        &signatures,
+                    );
+                }
+            }
+        } else if auto_sig_opt.is_none() && signatures.is_empty() {
+            if let (Some(bytes), Some(target_rva)) = (self.exe_bytes.as_deref(), rva) {
+                if let Ok(img) = PeImage::from_file_bytes(bytes) {
+                    if let Ok(synthesized) = synthesize_candidate_signatures(
+                        &img,
+                        Some(&self.index),
+                        kind,
+                        target_rva,
+                        fn_rva,
+                        &evidence_items,
+                        &signatures,
+                    ) {
+                        signatures = synthesized;
+                        auto_synthesized = true;
+                    }
+                }
+            }
+        }
+
         let candidate = GoalCandidate {
             kind,
             rva,
@@ -1518,12 +1577,181 @@ impl GoalWorkspace {
             .clone();
         self.save_goals()?;
         let assess = self.catalog.assess(&updated);
+        let sig_count = updated.candidate.as_ref().map_or(0, |c| c.signatures.len());
         Ok(json!({
             "goal_id": updated.id,
             "status": updated.status.as_str(),
+            "signatures_attached": sig_count,
+            "auto_synthesized": auto_synthesized,
             "hold_reason": updated.hold_reason,
             "assessment": assess,
             "note": "Saved to goals.json. AI proposals only reach Lead (or Held on conflict); run verify_candidates and let the maintainer explicitly Approve.",
+        }))
+    }
+
+    /// Deterministically synthesizes (or repairs) verified fallback signatures for one goal
+    /// against `--exe`, verifies the goal immediately, and persists `<project>/goals.json`.
+    ///
+    /// # Errors
+    /// Returns an error if `--exe` was not provided, the goal or its candidate RVA is missing,
+    /// or no unique signature could be verified against the PE image.
+    pub fn auto_sig_goal(&mut self, goal_id: &str) -> Result<Value, String> {
+        self.reload_goals()?;
+        let Some(ref bytes) = self.exe_bytes else {
+            return Err("auto-sig requires --exe <game.exe> matching the project build".into());
+        };
+        let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+        let goal_snapshot = self
+            .catalog
+            .get(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?
+            .clone();
+        let cand_snapshot = goal_snapshot
+            .candidate
+            .as_ref()
+            .ok_or_else(|| format!("goal '{goal_id}' has no candidate attached yet"))?;
+        let target_rva = cand_snapshot
+            .rva
+            .ok_or_else(|| format!("goal '{goal_id}' candidate has no RVA/offset yet"))?;
+        let before = cand_snapshot.signatures.len();
+
+        let synthesized = synthesize_candidate_signatures(
+            &img,
+            Some(&self.index),
+            cand_snapshot.kind,
+            target_rva,
+            cand_snapshot.fn_rva,
+            &goal_snapshot.evidence,
+            &cand_snapshot.signatures,
+        )?;
+        let sig_kinds: Vec<&'static str> = synthesized.iter().map(signature_kind_name).collect();
+        let after = synthesized.len();
+
+        if let Some(goal_mut) = self.catalog.get_mut(goal_id) {
+            if let Some(cand_mut) = goal_mut.candidate.as_mut() {
+                cand_mut.signatures = synthesized;
+            }
+        }
+        let verify = self.catalog.verify_goal(goal_id, &img, &self.build)?;
+        self.save_goals()?;
+
+        let updated = self
+            .catalog
+            .get(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        let assess = self.catalog.assess(updated);
+
+        Ok(json!({
+            "build": self.build,
+            "goal_id": goal_id,
+            "kind": updated.kind.as_str(),
+            "rva": format!("0x{target_rva:X}"),
+            "signatures_before": before,
+            "signatures_after": after,
+            "signature_kinds": sig_kinds,
+            "verified": verify.ok,
+            "errors": verify.errors,
+            "assessment": assess,
+        }))
+    }
+
+    /// Deterministically synthesizes (or repairs) and verifies signatures for every unverified
+    /// `Lead` or `ObservedLive` goal that has a candidate RVA attached.
+    ///
+    /// Never modifies `Pending`, `Approved`, or `Held` goals.
+    ///
+    /// # Errors
+    /// Returns an error if `--exe` was not provided or the PE image fails to parse.
+    pub fn auto_sig_all_leads(&mut self) -> Result<Value, String> {
+        self.reload_goals()?;
+        let Some(ref bytes) = self.exe_bytes else {
+            return Err("auto-sig requires --exe <game.exe> matching the project build".into());
+        };
+        let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+
+        let target_ids: Vec<String> = self
+            .catalog
+            .goals
+            .iter()
+            .filter(|g| {
+                matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                    && g.candidate.as_ref().and_then(|c| c.rva).is_some()
+                    && !self.catalog.assess(g).locator_verified_on_build
+            })
+            .map(|g| g.id.clone())
+            .collect();
+
+        let mut results = Vec::with_capacity(target_ids.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for id in target_ids {
+            let goal_snapshot = match self.catalog.get(&id) {
+                Some(g) => g.clone(),
+                None => continue,
+            };
+            let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
+                continue;
+            };
+            let Some(target_rva) = cand_snapshot.rva else {
+                continue;
+            };
+            let before = cand_snapshot.signatures.len();
+            match synthesize_candidate_signatures(
+                &img,
+                Some(&self.index),
+                cand_snapshot.kind,
+                target_rva,
+                cand_snapshot.fn_rva,
+                &goal_snapshot.evidence,
+                &cand_snapshot.signatures,
+            ) {
+                Ok(synthesized) => {
+                    let sig_kinds: Vec<&'static str> =
+                        synthesized.iter().map(signature_kind_name).collect();
+                    let after = synthesized.len();
+                    if let Some(goal_mut) = self.catalog.get_mut(&id) {
+                        if let Some(cand_mut) = goal_mut.candidate.as_mut() {
+                            cand_mut.signatures = synthesized;
+                        }
+                    }
+                    let verify = self.catalog.verify_goal(&id, &img, &self.build)?;
+                    if verify.ok {
+                        succeeded += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    results.push(json!({
+                        "goal_id": id,
+                        "rva": format!("0x{target_rva:X}"),
+                        "signatures_before": before,
+                        "signatures_after": after,
+                        "signature_kinds": sig_kinds,
+                        "verified": verify.ok,
+                        "errors": verify.errors,
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    results.push(json!({
+                        "goal_id": id,
+                        "rva": format!("0x{target_rva:X}"),
+                        "signatures_before": before,
+                        "signatures_after": before,
+                        "verified": false,
+                        "errors": [err],
+                    }));
+                }
+            }
+        }
+        self.save_goals()?;
+
+        Ok(json!({
+            "build": self.build,
+            "processed": results.len(),
+            "verified": succeeded,
+            "failed": failed,
+            "results": results,
+            "counts": self.catalog.counts(),
         }))
     }
 
@@ -1660,7 +1888,7 @@ impl GoalWorkspace {
                 "kind": "static_api_verification_plan",
                 "steps": [
                     "1. Use anchor_search / `goals search` (api_category: render/file_io/input/audio) and function_inspect / `goals inspect` to locate the caller above the OS/GPU boundary.",
-                    "2. Attach a unique Pattern or StringRef locator with propose_candidate / `goals propose` and run verify_candidates / `goals verify`.",
+                    "2. Attach a verified locator with propose_candidate (`auto_sig: true`) or `goals propose --auto-sig` and run verify_candidates / `goals verify`.",
                     "3. Optionally confirm in a short live recording that the function executes on every frame or asset load."
                 ],
             }),
@@ -1753,6 +1981,18 @@ pub fn render_agent_prompt(
     } else {
         "Local dev context is ON: game strings, RTTI names, and registry names from this project may appear in CLI output (add `--redact` to mask them)."
     };
+    let auto_sig_hint = if exe_path.is_some() {
+        format!(
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA>{exe_flag} --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --json`\n\
+               `{bin} goals verify --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
+               (Tip: `--auto-sig` deterministically synthesizes verified patterns, repaired `string_ref` offsets, vtable slots, and RIP-relative `data` locators without exposing raw EXE bytes; for PowerShell, prefer `--auto-sig` or `--sig-string \"<exact>\"` over nested JSON quotes. You can also run `{bin} goals auto-sig --project \"{proj}\"{exe_flag} --all-leads --json`.)"
+        )
+    } else {
+        format!(
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig-string \"<unique_string>\" --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --json`\n\
+               (Tip: avoid nested JSON quotes in PowerShell by using `--sig-string` or `--sig-file`; the maintainer will run `goals auto-sig --all-leads` or Desktop's Auto-generate signature to synthesize exact offsets, patterns, and RIP-relative `data` locators.)"
+        )
+    };
 
     format!(
         "You are helping discover and verify modding goals for a Sledgehammer project using the local CLI (zero MCP setup required).\n\
@@ -1762,7 +2002,7 @@ Project: `{proj}`\n\
 \n\
 Hard rules:\n\
 - NEVER inspect raw game EXE bytes, run disassembly/strings tools directly on the EXE, or open benchmark answer keys (`*_addresses.json`, `oracle.json`).\n\
-- Only use the `sledgehammer-discover goals` commands below.\n\
+- Only use the `sledgehammer-discover goals` commands below (append `--help` to any subcommand for its exact flags).\n\
 - Every candidate proposal must cite verifiable evidence (`--source-ref` and `--summary`). Proposals only move a goal to `Lead` (or `Held` on conflict); only the maintainer can run `goals approve`.\n\
 \n\
 Workflow commands:\n\
@@ -1777,14 +2017,807 @@ Workflow commands:\n\
 5. Slice sibling struct fields on a function or RTTI class:\n\
    `{bin} goals struct-slice --project \"{proj}\" --rva <0xRVA> --base-reg 1{exe_flag}{redact_flag} --json`\n\
 6. Propose a candidate locator (`Pending` -> `Lead` only) and verify it deterministically:\n\
-   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig '<signature_json>' --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --json`\n\
-   `{bin} goals verify --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
+{auto_sig_hint}\n\
 7. If a goal needs live gameplay confirmation, print its live check plan (or preview ready exports):\n\
    `{bin} goals plan --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
    `{bin} goals export-preview --project \"{proj}\" --json`\n\
 \n\
 Start by listing the goals, pick the highest-priority `pending` goal with strong static anchors, investigate it, and report verified `Lead` candidates ready for maintainer review."
     )
+}
+
+/// Synthesizes (and/or repairs) deterministic, verified [`Signature`] locators for a candidate
+/// target on `image` without exposing raw executable bytes to external models.
+///
+/// * For [`TargetKind::Function`]: repairs mid-function `StringRef` offsets (e.g. `offset: 0`
+///   supplied by an offline agent), mines sole-owner ASCII strings and primary RTTI vtable slots
+///   from `index` when available, and adds a unique masked byte [`Signature::Pattern`] fallback.
+/// * For [`TargetKind::Data`] and [`TargetKind::Vtable`]: finds RIP-relative x64 instructions
+///   referencing `target_rva` (prioritizing `fn_hint`, cited `fn:0x...` evidence, and indexed
+///   global writers/readers before scanning code sections) and emits unique masked
+///   [`Signature::Pattern`] locators with [`RipOperand`].
+/// * For [`TargetKind::FieldOffset`]: preserves verified field locators or synthesizes a unique
+///   [`Signature::FieldInsn`] from `fn_hint` / cited functions when unambiguous.
+///
+/// Every returned signature is verified to satisfy `sig.resolve(image) == Ok(Rva(target_rva))`
+/// and `kind.check(image, Rva(target_rva)).is_ok()`.
+///
+/// # Errors
+/// Returns an error if `target_rva` fails `kind.check(image, Rva(target_rva))` or if no unique
+/// verified signature could be synthesized for the target.
+pub fn synthesize_candidate_signatures(
+    image: &PeImage<'_>,
+    index: Option<&ModuleIndex>,
+    kind: TargetKind,
+    target_rva: u32,
+    fn_hint: Option<u32>,
+    evidence: &[EvidenceItem],
+    existing: &[Signature],
+) -> Result<Vec<Signature>, String> {
+    let target = Rva(target_rva);
+    kind.check(image, target).map_err(|e| {
+        format!(
+            "candidate {} 0x{target_rva:X} is invalid on this image: {e}",
+            kind.as_str()
+        )
+    })?;
+
+    let mut out: Vec<Signature> = Vec::new();
+    let push_verified = |out: &mut Vec<Signature>, sig: Signature| -> bool {
+        if sig.resolve(image) == Ok(target) && !out.contains(&sig) {
+            out.push(sig);
+            true
+        } else {
+            false
+        }
+    };
+
+    // 1. Keep any existing signatures that already resolve cleanly to `target`, and repair
+    //    mis-aligned `StringRef` offsets for Function targets.
+    for sig in existing {
+        if push_verified(&mut out, sig.clone()) {
+            continue;
+        }
+        if kind == TargetKind::Function {
+            if let Some(repaired) = repair_one_function_string_ref(image, index, target_rva, sig) {
+                push_verified(&mut out, repaired);
+            }
+        }
+    }
+
+    match kind {
+        TargetKind::Function => {
+            // 2. Mine a sole-owner ASCII StringRef from the indexed catalog if none attached yet.
+            let has_string_ref = out.iter().any(|s| matches!(s, Signature::StringRef { .. }));
+            if !has_string_ref {
+                if let Some(idx) = index {
+                    let mut string_cands: Vec<&crate::catalog::CatalogString> = idx
+                        .harvest
+                        .catalog
+                        .strings
+                        .iter()
+                        .filter(|s| {
+                            !s.wide
+                                && s.text.len() >= 4
+                                && s.uses.len() == 1
+                                && s.uses[0].function == Some(target)
+                        })
+                        .collect();
+                    string_cands
+                        .sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.text.cmp(&b.text)));
+                    for s in string_cands.into_iter().take(6) {
+                        let lea_rva = s.uses[0].insn.0;
+                        let Ok(offset) = i32::try_from(i64::from(target_rva) - i64::from(lea_rva))
+                        else {
+                            continue;
+                        };
+                        let sig = Signature::StringRef {
+                            string: s.text.clone(),
+                            offset,
+                            rip: None,
+                        };
+                        if push_verified(&mut out, sig) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Mine a primary RTTI VtableSlot if this function sits in a known RTTI vtable.
+            let has_vtable = out
+                .iter()
+                .any(|s| matches!(s, Signature::VtableSlot { .. }));
+            if !has_vtable {
+                if let Some(idx) = index {
+                    'rtti: for class in &idx.harvest.catalog.classes {
+                        for vt in &class.vtables {
+                            if vt.offset != 0 {
+                                continue;
+                            }
+                            for (slot, &slot_target) in vt.slots.iter().enumerate() {
+                                if slot_target == target {
+                                    let Ok(slot_u32) = u32::try_from(slot) else {
+                                        continue;
+                                    };
+                                    let sig = Signature::VtableSlot {
+                                        type_name: class.decorated.clone(),
+                                        slot: slot_u32,
+                                    };
+                                    if push_verified(&mut out, sig) {
+                                        break 'rtti;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Synthesize a unique masked byte pattern (prologue or interior window).
+            let has_pattern = out.iter().any(|s| matches!(s, Signature::Pattern { .. }));
+            if !has_pattern {
+                if let Ok((sig, _, _)) = crate::discover::unique_pattern_in(image, target) {
+                    push_verified(&mut out, sig);
+                }
+            }
+        }
+        TargetKind::Data | TargetKind::Vtable => {
+            if out.len() < 2 {
+                let synthesized = synthesize_rip_data_patterns(
+                    image,
+                    index,
+                    target_rva,
+                    fn_hint,
+                    evidence,
+                    2usize.saturating_sub(out.len()),
+                );
+                for sig in synthesized {
+                    push_verified(&mut out, sig);
+                }
+            }
+        }
+        TargetKind::FieldOffset => {
+            if out.is_empty() {
+                if let Some(sig) =
+                    synthesize_field_insn_signature(image, target_rva, fn_hint, evidence)
+                {
+                    push_verified(&mut out, sig);
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(format!(
+            "could not synthesize a unique verified signature for {} 0x{target_rva:X}",
+            kind.as_str()
+        ));
+    }
+
+    Ok(out)
+}
+
+fn signature_kind_name(sig: &Signature) -> &'static str {
+    match sig {
+        Signature::Pattern { rip: Some(_), .. } => "pattern_rip",
+        Signature::Pattern { rip: None, .. } => "pattern",
+        Signature::StringRef { .. } => "string_ref",
+        Signature::VtableSlot { .. } => "vtable_slot",
+        Signature::FieldDisp { .. } => "field_disp",
+        Signature::FieldInsn { .. } => "field_insn",
+    }
+}
+
+fn repair_function_string_refs(
+    image: &PeImage<'_>,
+    index: Option<&ModuleIndex>,
+    kind: TargetKind,
+    target_rva: u32,
+    signatures: &[Signature],
+) -> Vec<Signature> {
+    if kind != TargetKind::Function {
+        return signatures.to_vec();
+    }
+    signatures
+        .iter()
+        .map(|sig| {
+            if sig.resolve(image) == Ok(Rva(target_rva)) {
+                sig.clone()
+            } else {
+                repair_one_function_string_ref(image, index, target_rva, sig)
+                    .unwrap_or_else(|| sig.clone())
+            }
+        })
+        .collect()
+}
+
+fn repair_one_function_string_ref(
+    image: &PeImage<'_>,
+    index: Option<&ModuleIndex>,
+    target_rva: u32,
+    sig: &Signature,
+) -> Option<Signature> {
+    let Signature::StringRef {
+        string, rip: None, ..
+    } = sig
+    else {
+        return None;
+    };
+    let lea_rva = sig.anchor(image)?.ok()?;
+    let target = Rva(target_rva);
+    let in_function = image.function_start(lea_rva.0) == Some(target)
+        || index.is_some_and(|idx| {
+            idx.harvest.catalog.strings.iter().any(|s| {
+                !s.wide
+                    && s.text == *string
+                    && s.uses
+                        .iter()
+                        .any(|u| u.function == Some(target) || u.insn == lea_rva)
+            })
+        })
+        || (lea_rva.0 >= target_rva && lea_rva.0.saturating_sub(target_rva) <= 0x20_000);
+    if !in_function {
+        return None;
+    }
+    let offset = i32::try_from(i64::from(target_rva) - i64::from(lea_rva.0)).ok()?;
+    let repaired = Signature::StringRef {
+        string: string.clone(),
+        offset,
+        rip: None,
+    };
+    (repaired.resolve(image) == Ok(target)).then_some(repaired)
+}
+
+fn collect_hint_functions(
+    index: Option<&ModuleIndex>,
+    target_rva: u32,
+    fn_hint: Option<u32>,
+    evidence: &[EvidenceItem],
+) -> Vec<u32> {
+    let mut hints: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut push = |rva: u32| -> usize {
+        if rva > 0 && seen.insert(rva) {
+            hints.push(rva);
+        }
+        hints.len()
+    };
+
+    if let Some(f) = fn_hint {
+        push(f);
+    }
+    for ev in evidence {
+        for r in extract_fn_rvas_from_text(&ev.source_ref) {
+            push(r);
+        }
+        for r in extract_fn_rvas_from_text(&ev.summary) {
+            push(r);
+        }
+    }
+    if let Some(idx) = index {
+        // Writers first (singleton initializers/constructors tend to be unique and stable).
+        for &(fn_rva, global_rva) in &idx.harvest.graph.global_writes {
+            if global_rva == target_rva && push(fn_rva) >= 64 {
+                return hints;
+            }
+        }
+        for &(fn_rva, global_rva) in &idx.harvest.graph.globals {
+            if global_rva == target_rva && push(fn_rva) >= 64 {
+                return hints;
+            }
+        }
+    }
+    hints
+}
+
+fn extract_fn_rvas_from_text(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos + 5 < bytes.len() {
+        let matched = bytes[pos..].starts_with(b"fn:0x") || bytes[pos..].starts_with(b"fn:0X");
+        if matched {
+            let start = pos + 5;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(rva) = u32::from_str_radix(&text[start..end], 16) {
+                    out.push(rva);
+                }
+            }
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct RipSite {
+    insn_rva: u32,
+    fn_start: Option<u32>,
+    fn_end: Option<u32>,
+    prev_boundaries: [Option<u32>; 4],
+    disp_at: u8,
+    insn_len: u8,
+}
+
+fn find_rip_sites_in_function(image: &PeImage<'_>, fn_start: u32, target_rva: u32) -> Vec<RipSite> {
+    if !image.is_code(u64::from(fn_start)) {
+        return Vec::new();
+    }
+    let rf_end = image
+        .runtime_function_for(fn_start)
+        .filter(|rf| rf.begin == fn_start && rf.end > fn_start)
+        .map(|rf| rf.end);
+    let max_len = rf_end.map_or(4096usize, |e| {
+        (e.saturating_sub(fn_start) as usize).min(65_536)
+    });
+    let Some(bytes) = code_slice_up_to(image, fn_start, max_len) else {
+        return Vec::new();
+    };
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(fn_start), DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut recent: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+
+    while decoder.can_decode() {
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            break;
+        }
+        let Ok(ip) = u32::try_from(insn.ip()) else {
+            break;
+        };
+        let off = (ip.saturating_sub(fn_start)) as usize;
+        if rf_end.is_none() && bytes.get(off) == Some(&0xCC) {
+            break;
+        }
+        if insn.is_ip_rel_memory_operand() && insn.ip_rel_memory_address() == u64::from(target_rva)
+        {
+            let co = decoder.get_constant_offsets(&insn);
+            if co.has_displacement() && co.displacement_size() == 4 {
+                if let (Ok(disp_at), Ok(insn_len)) = (
+                    u8::try_from(co.displacement_offset()),
+                    u8::try_from(insn.len()),
+                ) {
+                    let mut prev = [None; 4];
+                    for (slot, &b) in prev.iter_mut().zip(recent.iter().rev().take(4)) {
+                        *slot = Some(b);
+                    }
+                    out.push(RipSite {
+                        insn_rva: ip,
+                        fn_start: Some(fn_start),
+                        fn_end: rf_end,
+                        prev_boundaries: prev,
+                        disp_at,
+                        insn_len,
+                    });
+                }
+            }
+        }
+        recent.push(ip);
+    }
+    out
+}
+
+fn scan_code_for_rip_sites(image: &PeImage<'_>, target_rva: u32, cap: usize) -> Vec<RipSite> {
+    let mut candidate_insns: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+
+    // 1. Reuse fast LEA scanner first.
+    let targets = HashSet::from([target_rva]);
+    if let Some(leas) = crate::discover::lea_refs_to(image, &targets).remove(&target_rva) {
+        for r in leas {
+            if seen.insert(r) {
+                candidate_insns.push(r);
+                if candidate_insns.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Also scan common RIP-relative MOV/CMP/ADD/TEST forms (`[REX] op ModRM(rip) disp32`).
+    if candidate_insns.len() < cap {
+        'sections: for (section, bytes) in image.code_sections() {
+            if bytes.len() < 6 {
+                continue;
+            }
+            for i in 0..=(bytes.len() - 6) {
+                let b = bytes[i];
+                let (has_rex, at) = if (0x40..=0x4F).contains(&b) {
+                    (true, i + 1)
+                } else {
+                    (false, i)
+                };
+                if at + 6 > bytes.len() {
+                    continue;
+                }
+                let op = bytes[at];
+                let modrm = bytes[at + 1];
+                if !matches!(op, 0x8B | 0x89 | 0x8D | 0x3B | 0x39 | 0x85 | 0x03 | 0x2B)
+                    || (modrm & 0xC7) != 0x05
+                {
+                    continue;
+                }
+                let disp = i32::from_le_bytes([
+                    bytes[at + 2],
+                    bytes[at + 3],
+                    bytes[at + 4],
+                    bytes[at + 5],
+                ]);
+                let insn_len = if has_rex { 7i64 } else { 6i64 };
+                let insn_rva = i64::from(section.virtual_address) + i as i64;
+                if insn_rva + insn_len + i64::from(disp) == i64::from(target_rva) {
+                    if let Ok(r) = u32::try_from(insn_rva) {
+                        if seen.insert(r) {
+                            candidate_insns.push(r);
+                            if candidate_insns.len() >= cap {
+                                break 'sections;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sites = Vec::new();
+    let mut visited_fns: HashSet<u32> = HashSet::new();
+    for insn_rva in candidate_insns {
+        if let Some(owner) = image.function_start(insn_rva) {
+            if visited_fns.insert(owner.0) {
+                sites.extend(find_rip_sites_in_function(image, owner.0, target_rva));
+            }
+        } else if let Some(bytes) = code_slice_up_to(image, insn_rva, 16) {
+            let mut decoder =
+                Decoder::with_ip(64, bytes, u64::from(insn_rva), DecoderOptions::NONE);
+            let insn = decoder.decode();
+            if !insn.is_invalid()
+                && insn.is_ip_rel_memory_operand()
+                && insn.ip_rel_memory_address() == u64::from(target_rva)
+            {
+                let co = decoder.get_constant_offsets(&insn);
+                if co.has_displacement() && co.displacement_size() == 4 {
+                    if let (Ok(disp_at), Ok(insn_len)) = (
+                        u8::try_from(co.displacement_offset()),
+                        u8::try_from(insn.len()),
+                    ) {
+                        sites.push(RipSite {
+                            insn_rva,
+                            fn_start: None,
+                            fn_end: None,
+                            prev_boundaries: [None; 4],
+                            disp_at,
+                            insn_len,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    sites
+}
+
+fn synthesize_rip_data_patterns(
+    image: &PeImage<'_>,
+    index: Option<&ModuleIndex>,
+    target_rva: u32,
+    fn_hint: Option<u32>,
+    evidence: &[EvidenceItem],
+    want: usize,
+) -> Vec<Signature> {
+    if want == 0 {
+        return Vec::new();
+    }
+    let mut found: Vec<Signature> = Vec::new();
+    let mut used_fns: HashSet<u32> = HashSet::new();
+
+    let mut try_sites = |sites: &[RipSite], found: &mut Vec<Signature>| {
+        for site in sites {
+            if found.len() >= want {
+                break;
+            }
+            if let Some(f) = site.fn_start {
+                if used_fns.contains(&f) {
+                    continue;
+                }
+            }
+            if let Some(sig) = build_unique_rip_pattern(image, *site, target_rva) {
+                if !found.contains(&sig) {
+                    if let Some(f) = site.fn_start {
+                        used_fns.insert(f);
+                    }
+                    found.push(sig);
+                }
+            }
+        }
+    };
+
+    // Fast path: decode prioritized hint functions (fn_hint, cited evidence, indexed globals).
+    for hint_fn in collect_hint_functions(index, target_rva, fn_hint, evidence) {
+        if found.len() >= want {
+            break;
+        }
+        let sites = find_rip_sites_in_function(image, hint_fn, target_rva);
+        try_sites(&sites, &mut found);
+    }
+
+    // Fallback: scan code sections for RIP-relative LEA/MOV references if still needed.
+    if found.len() < want {
+        let sites = scan_code_for_rip_sites(image, target_rva, 64);
+        try_sites(&sites, &mut found);
+    }
+
+    found
+}
+
+fn build_unique_rip_pattern(
+    image: &PeImage<'_>,
+    site: RipSite,
+    target_rva: u32,
+) -> Option<Signature> {
+    let mut starts: Vec<u32> = vec![site.insn_rva];
+    for b in site.prev_boundaries.into_iter().flatten() {
+        if b < site.insn_rva && site.insn_rva.saturating_sub(b) <= 48 && !starts.contains(&b) {
+            starts.push(b);
+        }
+    }
+    if let Some(f) = site.fn_start {
+        if f < site.insn_rva && site.insn_rva.saturating_sub(f) <= 48 && !starts.contains(&f) {
+            starts.push(f);
+        }
+    }
+
+    let target = Rva(target_rva);
+    let rip = Some(RipOperand {
+        disp_at: site.disp_at,
+        insn_len: site.insn_len,
+    });
+
+    for win_start in starts {
+        let rel_insn = site.insn_rva.saturating_sub(win_start) as usize;
+        let min_needed = rel_insn + usize::from(site.insn_len);
+        let max_avail = site.fn_end.map_or(128usize, |e| {
+            (e.saturating_sub(win_start) as usize).min(128)
+        });
+        if max_avail < min_needed {
+            continue;
+        }
+        let Ok(offset) = i32::try_from(rel_insn) else {
+            continue;
+        };
+        let disp_range =
+            (rel_insn + usize::from(site.disp_at))..(rel_insn + usize::from(site.disp_at) + 4);
+
+        let mut lengths: Vec<usize> = [12, 16, 24, 32, 48, 64, 96, 128]
+            .into_iter()
+            .filter(|&l| l >= min_needed && l <= max_avail)
+            .collect();
+        if max_avail >= min_needed && max_avail > *lengths.last().unwrap_or(&0) {
+            lengths.push(max_avail);
+        }
+
+        for len in lengths {
+            let Some(code) = code_slice_up_to(image, win_start, len) else {
+                break;
+            };
+            if code.len() < min_needed {
+                continue;
+            }
+            let Some(pat_str) = iced_wildcard_pattern(code, win_start, disp_range.clone()) else {
+                continue;
+            };
+            let Ok(pattern) = BytePattern::parse(&pat_str) else {
+                continue;
+            };
+            let sig = Signature::Pattern {
+                pattern,
+                offset,
+                rip,
+            };
+            if sig.resolve(image) == Ok(target) {
+                return Some(sig);
+            }
+        }
+    }
+    None
+}
+
+fn iced_wildcard_pattern(
+    code: &[u8],
+    start_rva: u32,
+    force_wild: std::ops::Range<usize>,
+) -> Option<String> {
+    let force_end = force_wild.end;
+    let mut wild = vec![false; code.len()];
+    for b in wild.get_mut(force_wild)? {
+        *b = true;
+    }
+
+    let mut decoder = Decoder::with_ip(64, code, u64::from(start_rva), DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut decoded_end = 0usize;
+
+    while decoder.can_decode() {
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            break;
+        }
+        let off = (insn.ip().saturating_sub(u64::from(start_rva))) as usize;
+        let ilen = insn.len();
+        if off + ilen > code.len() {
+            break;
+        }
+        // Stop before inter-function `int 3` padding once past the forced RIP displacement.
+        if code[off..off + ilen] == [0xCC] && off >= force_end {
+            break;
+        }
+        let offsets = decoder.get_constant_offsets(&insn);
+        if insn.is_ip_rel_memory_operand() && offsets.has_displacement() {
+            let s = off + offsets.displacement_offset();
+            let e = (s + offsets.displacement_size()).min(off + ilen);
+            if let Some(span) = wild.get_mut(s..e) {
+                span.fill(true);
+            }
+        }
+        if matches!(
+            insn.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            let mut masked = false;
+            if offsets.has_displacement() {
+                let s = off + offsets.displacement_offset();
+                let e = (s + offsets.displacement_size()).min(off + ilen);
+                if let Some(span) = wild.get_mut(s..e) {
+                    span.fill(true);
+                    masked = true;
+                }
+            }
+            if offsets.has_immediate() {
+                let s = off + offsets.immediate_offset();
+                let e = (s + offsets.immediate_size()).min(off + ilen);
+                if let Some(span) = wild.get_mut(s..e) {
+                    span.fill(true);
+                    masked = true;
+                }
+            }
+            if !masked && ilen > 1 {
+                let op_len = if code[off] == 0x0F && ilen > 2 { 2 } else { 1 };
+                if let Some(span) = wild.get_mut(off + op_len..off + ilen) {
+                    span.fill(true);
+                }
+            }
+        }
+        decoded_end = off + ilen;
+    }
+
+    let used = decoded_end.max(force_end).min(code.len());
+    let mut parts: Vec<String> = (0..used)
+        .map(|i| {
+            if wild[i] {
+                "??".to_owned()
+            } else {
+                format!("{:02X}", code[i])
+            }
+        })
+        .collect();
+    while parts.last().is_some_and(|p| p == "??") {
+        parts.pop();
+    }
+    let concrete = parts.iter().filter(|p| p.as_str() != "??").count();
+    if concrete < 6 {
+        return None;
+    }
+    Some(parts.join(" "))
+}
+
+fn synthesize_field_insn_signature(
+    image: &PeImage<'_>,
+    field_offset: u32,
+    fn_hint: Option<u32>,
+    evidence: &[EvidenceItem],
+) -> Option<Signature> {
+    let hints = collect_hint_functions(None, 0, fn_hint, evidence);
+    let target = Rva(field_offset);
+    for fn_start in hints {
+        let Ok((
+            Signature::Pattern {
+                pattern,
+                offset: 0,
+                rip: None,
+            },
+            _,
+        )) = crate::discover::unique_pattern_at(image, Rva(fn_start))
+        else {
+            continue;
+        };
+        let rf_end = image
+            .runtime_function_for(fn_start)
+            .filter(|rf| rf.begin == fn_start && rf.end > fn_start)
+            .map(|rf| rf.end);
+        let max_len = rf_end.map_or(2048usize, |e| (e - fn_start) as usize);
+        let Some(bytes) = code_slice_up_to(image, fn_start, max_len.min(8192)) else {
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, u64::from(fn_start), DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        let mut matches: Vec<(u16, u8)> = Vec::new();
+        let mut idx = 0u16;
+        while decoder.can_decode() && idx <= sledgehammer_scan::sig::MAX_FIELD_INSN_INDEX {
+            decoder.decode_out(&mut insn);
+            if insn.is_invalid() {
+                break;
+            }
+            let base = insn.memory_base();
+            if !insn.is_ip_rel_memory_operand()
+                && base != Register::None
+                && base != Register::RSP
+                && insn.memory_displacement64() == u64::from(field_offset)
+            {
+                if let Some(reg_id) = iced_reg_to_x64_index(base) {
+                    matches.push((idx, reg_id));
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+        if let [(insn_index, base_reg)] = matches.as_slice() {
+            let sig = Signature::FieldInsn {
+                pattern: Some(pattern),
+                string: None,
+                type_name: None,
+                slot: None,
+                offset: 0,
+                insn_index: *insn_index,
+                base_reg: Some(*base_reg),
+            };
+            if sig.resolve(image) == Ok(target) {
+                return Some(sig);
+            }
+        }
+    }
+    None
+}
+
+fn code_slice_up_to<'a>(image: &'a PeImage<'a>, rva: u32, max_len: usize) -> Option<&'a [u8]> {
+    for (section, bytes) in image.code_sections() {
+        let start = section.virtual_address;
+        let end = start.saturating_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+        if rva >= start && rva < end {
+            let off = (rva - start) as usize;
+            let take = max_len.min(bytes.len().saturating_sub(off));
+            if take > 0 {
+                return Some(&bytes[off..off + take]);
+            }
+        }
+    }
+    None
+}
+
+const fn iced_reg_to_x64_index(reg: Register) -> Option<u8> {
+    match reg {
+        Register::RAX => Some(0),
+        Register::RCX => Some(1),
+        Register::RDX => Some(2),
+        Register::RBX => Some(3),
+        Register::RSP => Some(4),
+        Register::RBP => Some(5),
+        Register::RSI => Some(6),
+        Register::RDI => Some(7),
+        Register::R8 => Some(8),
+        Register::R9 => Some(9),
+        Register::R10 => Some(10),
+        Register::R11 => Some(11),
+        Register::R12 => Some(12),
+        Register::R13 => Some(13),
+        Register::R14 => Some(14),
+        Register::R15 => Some(15),
+        _ => None,
+    }
 }
 
 /// Redacts class and entry names inside a `live_registries` JSON payload.

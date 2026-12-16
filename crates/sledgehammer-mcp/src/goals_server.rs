@@ -886,15 +886,16 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "propose_candidate",
-            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures) and cited evidence to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held).",
+            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures) and cited evidence to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "goal_id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["function", "data", "vtable", "field_offset"] },
                     "rva": { "description": "Proposed RVA or field offset (hex string or integer)." },
-                    "fn_rva": { "description": "Containing function RVA for field_offset locators." },
+                    "fn_rva": { "description": "Containing function RVA for field_offset or data accessor hints." },
                     "signatures": { "type": "array", "items": { "type": "object" }, "description": "sledgehammer-scan Signature objects." },
+                    "auto_sig": { "type": "boolean", "description": "When true (requires --exe), deterministically synthesize/repair verified fallback signatures for this target without exposing raw EXE bytes." },
                     "contract": { "type": "string" },
                     "icf_shared": { "type": "boolean" },
                     "hook_mechanism": { "type": "string", "enum": ["inline_prologue", "intra_func_call_site", "rdata_vtable_slot", "instance_shadow_vtable"] },

@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
 use sledgehammer_discover::{
+    export_bundle::{export_goal_bundle, sanitize_library_name, ExportOptions, ExportReport},
     goals::{
         classify_custom_goal, open_or_init_project, save_to_project, EvidenceStance, Goal,
         GoalCatalog, GoalSource, GoalStatus, StarterPackId,
     },
+    goals_ops::synthesize_candidate_signatures,
     naming::file_sha256,
+    project::Project,
 };
 use sledgehammer_scan::PeImage;
 
@@ -99,6 +102,12 @@ pub struct GuidedState {
     pub batch_approve_reason: String,
     pub acknowledge_hold: bool,
     pub hold_reason: String,
+    pub export_out_dir: String,
+    pub export_library: String,
+    pub export_sdk_rs: bool,
+    pub export_sdk_h: bool,
+    pub export_sign_key: String,
+    pub last_export: Option<ExportReport>,
     pub feedback: Option<Result<String, String>>,
     pub ai: super::ai_bar::AiAssistantBar,
 }
@@ -124,6 +133,12 @@ impl GuidedState {
             self.batch_approve_reason.clear();
             self.acknowledge_hold = false;
             self.hold_reason.clear();
+            self.export_out_dir.clear();
+            self.export_library.clear();
+            self.export_sdk_rs = false;
+            self.export_sdk_h = false;
+            self.export_sign_key.clear();
+            self.last_export = None;
             self.feedback = None;
             self.ai.reset_for_project();
         } else {
@@ -207,7 +222,7 @@ impl GuidedState {
             GuidedStep::PickGame => Some(GuidedAction::OpenSetup),
             GuidedStep::Analyze => self.show_analyze(ui, root, snapshot, synthetic),
             GuidedStep::Goals => self.show_goals(ui, root, snapshot, activity_status, synthetic),
-            GuidedStep::Export => self.show_export(ui, snapshot),
+            GuidedStep::Export => self.show_export(ui, root, snapshot, synthetic),
         }
     }
 
@@ -441,7 +456,7 @@ impl GuidedState {
                 ] {
                     let enabled = catalog.enabled_packs.contains(&pack);
                     if enabled {
-                        pill(ui, &format!("{label} ✓"), ACCENT);
+                        pill(ui, &format!("{label} (on)"), ACCENT);
                     } else if !synthetic && ui.button(format!("+ {label}")).clicked() {
                         pack_to_add = Some(pack);
                     }
@@ -569,6 +584,56 @@ impl GuidedState {
             }
         });
         ui.separator();
+
+        // 1-click deterministic signature synthesis for unverified Leads with candidate RVAs.
+        let unverified_lead_ids: Vec<String> = snapshot
+            .goals
+            .as_ref()
+            .map(|c| {
+                c.goals
+                    .iter()
+                    .filter(|g| {
+                        matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                            && g.candidate.as_ref().and_then(|cand| cand.rva).is_some()
+                            && !c.assess(g).locator_verified_on_build
+                    })
+                    .map(|g| g.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !unverified_lead_ids.is_empty() && !synthetic {
+            Frame::new()
+                .fill(Color32::from_rgb(245, 249, 255))
+                .stroke(egui::Stroke::new(1_f32, LINE))
+                .corner_radius(7.)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let n = unverified_lead_ids.len();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{n} unverified lead(s) can auto-generate signatures on EXE"
+                            ))
+                            .font(semibold(ui, 14.)),
+                        );
+                        let exe_ready = !self.exe_input.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(exe_ready, |ui| {
+                                ui.button(format!("Auto-sig & verify {n} Lead(s)"))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.run_batch_auto_sig(root, snapshot, &unverified_lead_ids);
+                        }
+                        if !exe_ready {
+                            muted(ui, "Select the game .exe in Goal Detail below first.");
+                        }
+                    });
+                });
+            ui.add_space(6.);
+        }
 
         // Safe batch approval bar: ONLY appears for already-verified, non-Held, conflict-free goals.
         let ready_verified_ids: Vec<String> = snapshot
@@ -843,7 +908,17 @@ impl GuidedState {
                     );
                     ui.horizontal_wrapped(|ui| {
                         let has_cand = goal.candidate.is_some();
+                        let has_rva = goal.candidate.as_ref().and_then(|c| c.rva).is_some();
                         let exe_ready = !self.exe_input.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(has_rva && exe_ready, |ui| {
+                                ui.button("Auto-generate & verify signature")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.run_auto_sig(root, snapshot, &goal.id);
+                        }
                         if ui
                             .add_enabled_ui(has_cand && exe_ready, |ui| {
                                 ui.button("Verify candidate on EXE")
@@ -1076,25 +1151,262 @@ impl GuidedState {
         }
     }
 
-    fn show_export(&mut self, ui: &mut Ui, snapshot: &Snapshot) -> Option<GuidedAction> {
+    fn run_auto_sig(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let bytes = match std::fs::read(&exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
+                return;
+            }
+        };
+        let build = file_sha256(&bytes);
+        let img = match PeImage::from_file_bytes(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
+                return;
+            }
+        };
+        let index = Project::open(root)
+            .ok()
+            .and_then(|p| p.main_index(root).ok());
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            if build != catalog.build {
+                self.feedback = Some(Err(format!(
+                    "EXE build {} does not match project build {}.",
+                    &build[..8],
+                    &catalog.build[..8]
+                )));
+                return;
+            }
+            let Some(goal_snapshot) = catalog.get(goal_id).cloned() else {
+                self.feedback = Some(Err(format!("Unknown goal '{goal_id}'.")));
+                return;
+            };
+            let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
+                self.feedback = Some(Err(format!("Goal '{goal_id}' has no candidate attached.")));
+                return;
+            };
+            let Some(target_rva) = cand_snapshot.rva else {
+                self.feedback = Some(Err(format!("Goal '{goal_id}' has no RVA/offset yet.")));
+                return;
+            };
+            match synthesize_candidate_signatures(
+                &img,
+                index.as_ref(),
+                cand_snapshot.kind,
+                target_rva,
+                cand_snapshot.fn_rva,
+                &goal_snapshot.evidence,
+                &cand_snapshot.signatures,
+            ) {
+                Ok(synthesized) => {
+                    let count = synthesized.len();
+                    if let Some(goal_mut) = catalog.get_mut(goal_id) {
+                        if let Some(cand_mut) = goal_mut.candidate.as_mut() {
+                            cand_mut.signatures = synthesized;
+                        }
+                    }
+                    match catalog.verify_goal(goal_id, &img, &build) {
+                        Ok(res) => {
+                            if let Err(e) = save_to_project(root, catalog) {
+                                self.feedback = Some(Err(e));
+                            } else if res.ok {
+                                self.feedback = Some(Ok(format!(
+                                    "Synthesized {count} signature(s) and verified '{goal_id}' on build {}.",
+                                    &build[..8]
+                                )));
+                            } else {
+                                self.feedback = Some(Err(format!(
+                                    "Synthesized {count} signature(s) but verification failed for '{goal_id}': {}",
+                                    res.errors.join("; ")
+                                )));
+                            }
+                        }
+                        Err(e) => self.feedback = Some(Err(e)),
+                    }
+                }
+                Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn run_batch_auto_sig(&mut self, root: &Path, snapshot: &mut Snapshot, goal_ids: &[String]) {
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let bytes = match std::fs::read(&exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
+                return;
+            }
+        };
+        let build = file_sha256(&bytes);
+        let img = match PeImage::from_file_bytes(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
+                return;
+            }
+        };
+        let index = Project::open(root)
+            .ok()
+            .and_then(|p| p.main_index(root).ok());
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            if build != catalog.build {
+                self.feedback = Some(Err(format!(
+                    "EXE build {} does not match project build {}.",
+                    &build[..8],
+                    &catalog.build[..8]
+                )));
+                return;
+            }
+            let mut verified = 0usize;
+            let mut failed = 0usize;
+            for id in goal_ids {
+                let Some(goal_snapshot) = catalog.get(id).cloned() else {
+                    continue;
+                };
+                let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
+                    continue;
+                };
+                let Some(target_rva) = cand_snapshot.rva else {
+                    continue;
+                };
+                match synthesize_candidate_signatures(
+                    &img,
+                    index.as_ref(),
+                    cand_snapshot.kind,
+                    target_rva,
+                    cand_snapshot.fn_rva,
+                    &goal_snapshot.evidence,
+                    &cand_snapshot.signatures,
+                ) {
+                    Ok(synthesized) => {
+                        if let Some(goal_mut) = catalog.get_mut(id) {
+                            if let Some(cand_mut) = goal_mut.candidate.as_mut() {
+                                cand_mut.signatures = synthesized;
+                            }
+                        }
+                        if catalog
+                            .verify_goal(id, &img, &build)
+                            .is_ok_and(|res| res.ok)
+                        {
+                            verified += 1;
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            match save_to_project(root, catalog) {
+                Ok(()) if verified > 0 => {
+                    self.feedback = Some(Ok(format!(
+                        "Auto-generated signatures and verified {verified} lead(s) ({failed} failed) on build {}.",
+                        &build[..8]
+                    )));
+                }
+                Ok(()) => {
+                    self.feedback = Some(Err(format!(
+                        "Could not auto-verify any leads ({failed} failed)."
+                    )));
+                }
+                Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn run_export_bundle(&mut self, root: &Path) {
+        let out_trimmed = self.export_out_dir.trim().trim_matches('"');
+        if out_trimmed.is_empty() {
+            self.feedback = Some(Err("Choose an export output folder first.".into()));
+            return;
+        }
+        let exe_trimmed = self.exe_input.trim().trim_matches('"');
+        let exe_path = (!exe_trimmed.is_empty()).then(|| PathBuf::from(exe_trimmed));
+        let lib_trimmed = self.export_library.trim();
+        let library = (!lib_trimmed.is_empty()).then(|| lib_trimmed.to_owned());
+        let key_trimmed = self.export_sign_key.trim().trim_matches('"');
+        let sign_key_path = (!key_trimmed.is_empty()).then(|| PathBuf::from(key_trimmed));
+
+        let opts = ExportOptions {
+            project_dir: root.to_path_buf(),
+            out_dir: PathBuf::from(out_trimmed),
+            exe_path,
+            library,
+            release: 1,
+            parent_package_dir: None,
+            include_sdk_rs: self.export_sdk_rs,
+            include_sdk_h: self.export_sdk_h,
+            sign_key_path,
+        };
+        match export_goal_bundle(&opts) {
+            Ok(report) => {
+                self.feedback = Some(Ok(format!(
+                    "Exported '{}' ({} approved, {} held) to {}.",
+                    report.library, report.approved_count, report.held_count, report.out_dir
+                )));
+                self.last_export = Some(report);
+            }
+            Err(e) => {
+                self.feedback = Some(Err(format!("Export failed: {e}")));
+            }
+        }
+    }
+
+    fn show_export(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &Snapshot,
+        synthetic: bool,
+    ) -> Option<GuidedAction> {
         let mut action = None;
-        ui.label(RichText::new("Step 4 — Export & Sync Preview").font(semibold(ui, 20.)));
+        ui.label(RichText::new("Step 4 — Export & Sync").font(semibold(ui, 20.)));
         muted(
             ui,
-            "Read-only preview of what currently Approved goals vs. Held tombstones will emit. Pending, Lead, and Observed Live goals never ship until verified and approved.",
+            "Exports only Approved bindings and Held tombstones into a verified portable bundle (dist/package/ safe to ship, dev/ private). Pending, Lead, and Observed Live goals are excluded automatically.",
         );
         ui.add_space(8.);
+
+        if let Some(msg) = &self.feedback {
+            match msg {
+                Ok(ok) => {
+                    ui.colored_label(ACCENT, ok);
+                }
+                Err(err) => {
+                    ui.colored_label(WARNING, err);
+                }
+            }
+            ui.add_space(4.);
+        }
 
         let Some(catalog) = &snapshot.goals else {
             muted(
                 ui,
-                "Initialize your Goal Catalog in Step 3 before previewing exports.",
+                "Initialize your Goal Catalog in Step 3 before exporting a bundle.",
             );
             if ui.button("<- Back to Goals Board").clicked() {
                 self.step = GuidedStep::Goals;
             }
             return None;
         };
+
+        // Populate sensible defaults lazily when empty.
+        if self.export_out_dir.trim().is_empty() {
+            let short_build = &catalog.build[..catalog.build.len().min(8)];
+            self.export_out_dir = root.join("exports").join(short_build).display().to_string();
+        }
+        if self.export_library.trim().is_empty() {
+            let raw_lib = catalog
+                .framework_id
+                .as_deref()
+                .or_else(|| snapshot.profile.as_ref().map(|p| p.framework_id.as_str()))
+                .or_else(|| root.file_name().and_then(|n| n.to_str()))
+                .unwrap_or("sledgehammer.game");
+            self.export_library = sanitize_library_name(raw_lib);
+        }
 
         let counts = catalog.counts();
         metric_row(
@@ -1125,7 +1437,10 @@ impl GuidedState {
                     .as_ref()
                     .and_then(|c| c.rva)
                     .map_or_else(|| "?".into(), |r| format!("0x{r:X}"));
-                ui.label(format!("✓  {}  ({})  ->  {rva}", g.id, g.kind.as_str()));
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, "Approved", ACCENT);
+                    ui.label(format!("{}  ({})  ->  {rva}", g.id, g.kind.as_str()));
+                });
             }
         }
 
@@ -1138,14 +1453,120 @@ impl GuidedState {
             ui.add_space(6.);
             eyebrow(ui, "HELD TOMBSTONES");
             for g in held {
-                ui.colored_label(
-                    WARNING,
-                    format!(
-                        "⏸  {}  —  {}",
-                        g.id,
-                        g.hold_reason.as_deref().unwrap_or("Held")
-                    ),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, "Held", WARNING);
+                    ui.colored_label(
+                        WARNING,
+                        format!(
+                            "{}  —  {}",
+                            g.id,
+                            g.hold_reason.as_deref().unwrap_or("Held")
+                        ),
+                    );
+                });
+            }
+        }
+
+        if !synthetic {
+            ui.add_space(10.);
+            Frame::new()
+                .fill(Color32::from_rgb(247, 250, 253))
+                .stroke(egui::Stroke::new(1_f32, LINE))
+                .corner_radius(8.)
+                .inner_margin(14)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    eyebrow(ui, "PORTABLE EXPORT BUNDLE");
+                    crate::ui::path_input(
+                        ui,
+                        "Output folder (writes dist/package/ and dev/)",
+                        &mut self.export_out_dir,
+                        true,
+                        "Folder where the portable bundle will be written",
+                        4096,
+                    );
+                    let lib_lbl = ui.label("Library namespace");
+                    ui.add(
+                        project_input(&mut self.export_library)
+                            .desired_width(320.)
+                            .hint_text("e.g. cyberpunk-2077 or fablex.core"),
+                    )
+                    .labelled_by(lib_lbl.id);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut self.export_sdk_rs,
+                            "Generate dev/sdk.rs (Rust constants)",
+                        );
+                        ui.checkbox(&mut self.export_sdk_h, "Generate dev/sdk.h (C/C++ header)");
+                    });
+                    crate::ui::path_input(
+                        ui,
+                        "Optional Ed25519 signing seed file (emits dist/package/manifest.sig)",
+                        &mut self.export_sign_key,
+                        false,
+                        "Leave blank for unsigned local bundle (32-byte raw or 64-hex seed)",
+                        4096,
+                    );
+                    ui.add_space(4.);
+                    let has_exportable = counts.exportable_approved + counts.exportable_held > 0;
+                    let has_out = !self.export_out_dir.trim().is_empty();
+                    let can_export = has_exportable && has_out;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_export, |ui| primary(ui, "Export Portable Bundle"))
+                            .inner
+                            .clicked()
+                        {
+                            self.run_export_bundle(root);
+                        }
+                        if !can_export {
+                            let why = if !has_exportable {
+                                "Approve (or hold) at least one verified goal in Step 3 to export."
+                            } else {
+                                "Choose an output folder above to enable export."
+                            };
+                            muted(ui, why);
+                        }
+                    });
+                });
+
+            if let Some(ref rep) = self.last_export {
+                ui.add_space(8.);
+                Frame::new()
+                    .fill(TINT)
+                    .stroke(egui::Stroke::new(1_f32, ACCENT))
+                    .corner_radius(7.)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "Bundle verified and exported: {} (release {})",
+                                rep.library, rep.release
+                            ))
+                            .font(semibold(ui, 15.))
+                            .color(ACCENT),
+                        );
+                        muted(
+                            ui,
+                            &format!(
+                                "Manifest SHA-256: {} · Payload SHA-256: {} · Signed: {}",
+                                &rep.manifest_sha256[..16],
+                                &rep.payload_sha256[..16],
+                                if rep.signed { "yes (Ed25519)" } else { "no" },
+                            ),
+                        );
+                        ui.add_space(4.);
+                        eyebrow(ui, "DISTRIBUTABLE (SAFE TO SHIP)");
+                        for f in &rep.dist_files {
+                            ui.label(format!("  {}/{f}", rep.out_dir));
+                        }
+                        ui.add_space(4.);
+                        eyebrow(ui, "PRIVATE DEVELOPER FILES (KEEP PRIVATE)");
+                        for f in &rep.dev_files {
+                            ui.label(format!("  {}/{f}", rep.out_dir));
+                        }
+                    });
             }
         }
 

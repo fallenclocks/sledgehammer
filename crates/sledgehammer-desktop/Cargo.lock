@@ -2647,6 +2647,7 @@ name = "sledgehammer-discover"
 version = "0.0.0"
 dependencies = [
  "ctrlc",
+ "ed25519-dalek",
  "fs4",
  "iced-x86",
  "serde",

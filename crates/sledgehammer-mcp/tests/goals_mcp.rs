@@ -1028,3 +1028,67 @@ fn live_redacted_mode_masks_live_registries_hits_and_watchpoint_class() {
     // Sibling struct offsets still fan out cleanly by RVA even in --redact mode!
     assert_eq!(promoted["sibling_fields"]["field_count"], 3, "{promoted}");
 }
+
+#[test]
+fn propose_candidate_auto_sig_synthesizes_and_repairs_locators() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+
+    // 1. Omitting signatures with `auto_sig: true` synthesizes verified locators for `ui.map.open`.
+    let prop = call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Function references OpenWorldMapDialog string",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+    assert_eq!(prop["status"], "lead", "{prop}");
+    assert_eq!(prop["auto_synthesized"], true, "{prop}");
+    assert!(
+        prop["signatures_attached"].as_u64().unwrap_or(0) >= 1,
+        "{prop}"
+    );
+    let ver = call_ok(
+        &mut server,
+        "verify_candidates",
+        json!({ "goal_id": "ui.map.open" }),
+    );
+    assert_eq!(ver["verified"], 1, "{ver}");
+    assert_eq!(ver["failed"], 0, "{ver}");
+
+    // 2. Passing a mid-function `StringRef` with offset=0 plus `auto_sig: true` repairs the offset cleanly.
+    let repaired = call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "signatures": [{ "kind": "string_ref", "string": "OpenWorldMapDialog" }],
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Mid-function StringRef repaired automatically",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+    assert_eq!(repaired["auto_synthesized"], true, "{repaired}");
+    let ver2 = call_ok(
+        &mut server,
+        "verify_candidates",
+        json!({ "goal_id": "ui.map.open" }),
+    );
+    assert_eq!(ver2["verified"], 1, "{ver2}");
+    assert_eq!(ver2["failed"], 0, "{ver2}");
+}
