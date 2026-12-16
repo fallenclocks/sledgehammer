@@ -468,11 +468,19 @@ pub fn build_api_anchors(
                 cursor = nodes.get(&step).and_then(|s| s.next_hop);
                 guard += 1;
             }
+            let mut apis: Vec<String> = state.apis.iter().cloned().collect();
+            apis.sort_by_key(|a| {
+                let matches_primary = a
+                    .split_once('!')
+                    .is_some_and(|(dll, sym)| classify_import(dll, sym) == state.category);
+                (!matches_primary, a.clone())
+            });
+            apis.truncate(MAX_APIS_PER_NODE);
             ApiAnchorHit {
                 rva: Rva(rva),
                 category: state.category,
                 min_hops: state.min_hops,
-                apis: state.apis.iter().take(MAX_APIS_PER_NODE).cloned().collect(),
+                apis,
                 path_to_api,
                 hub_capped: state.hub_capped,
             }

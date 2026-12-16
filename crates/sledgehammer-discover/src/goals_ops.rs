@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use sledgehammer_scan::{sig::Signature, HookPreference, PeImage, Rva, TargetKind};
 
 use crate::{
-    api_anchors::{build_api_anchors, AnchorOptions, ApiAnchorReport},
+    api_anchors::{
+        build_api_anchors, classify_import, AnchorOptions, ApiAnchorReport, ApiCategory,
+    },
     catalog::EntryName,
     cfg,
     engine_pack::{
@@ -23,8 +25,7 @@ use crate::{
         Effect, Pack,
     },
     explorer::anchor_queue::{
-        self, active_snapshot, AnchorQueueCounts, AnchorQueueOptions, AnchorQueueReport,
-        AnchorSignal, ANCHOR_QUEUE_SCHEMA,
+        self, active_snapshot, AnchorQueueOptions, AnchorQueueReport, AnchorSignal,
     },
     flow::{self, Limits},
     goals::{
@@ -196,21 +197,23 @@ impl GoalWorkspace {
             .transpose()?
             .unwrap_or_default();
 
-        let anchor_queue: AnchorQueueReport = match load_sidecar("anchor-queue.json")? {
-            Some(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("anchor-queue: {e}"))?
-            }
-            None => anchor_queue::query(&project_dir, AnchorQueueOptions::default())
-                .unwrap_or_else(|_| AnchorQueueReport {
-                    schema: ANCHOR_QUEUE_SCHEMA.to_owned(),
-                    build: project.main_sha256.clone(),
-                    include_middleware: false,
-                    include_unanchored: false,
-                    counts: AnchorQueueCounts::default(),
-                    next_step: None,
-                    items: Vec::new(),
-                }),
-        };
+        let live_pack_refs: Vec<&PackRun> = live_packs.iter().collect();
+        let live_reg_refs: Vec<&LiveRegistriesReport> = live_registries.iter().collect();
+        let live_wp_refs: Vec<&WatchpointObservationBatch> = live_watchpoints.iter().collect();
+        let (anchor_queue, _) = anchor_queue::build_anchor_queue(
+            &anchor_queue::AnchorQueueInputs {
+                index: &index,
+                api_anchors: &api_anchors,
+                reflection: reflection.as_ref(),
+                disk_pack: disk_pack.as_ref(),
+                live_pack_runs: &live_pack_refs,
+                live_registries: &live_reg_refs,
+                watchpoints: &live_wp_refs,
+                library_labels: &library_labels,
+                disk_coverage: None,
+            },
+            &AnchorQueueOptions::default(),
+        );
 
         let (catalog, reconciled) = open_or_init_project(&project_dir)?;
         if reconciled.build_changed
@@ -552,6 +555,64 @@ impl GoalWorkspace {
 
     fn suggested_anchors_for_goal(&self, goal: &Goal, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
+        let mut seen_rvas: BTreeSet<u32> = BTreeSet::new();
+        let preferred_cats = preferred_api_categories_for_goal(goal);
+
+        // Pass 1: Domain-matched API boundary items already ranked in the balanced anchor queue.
+        if !preferred_cats.is_empty()
+            && matches!(goal.playbook, Playbook::StaticApi | Playbook::ActionTrace)
+        {
+            for item in &self.anchor_queue.items {
+                if out.len() >= limit {
+                    break;
+                }
+                if item.middleware {
+                    continue;
+                }
+                let matches_cat = self
+                    .api_anchors
+                    .anchors
+                    .iter()
+                    .any(|a| a.rva == item.rva && preferred_cats.contains(&a.category));
+                if matches_cat && seen_rvas.insert(item.rva.0) {
+                    out.push(json!({
+                        "rva": format!("0x{:X}", item.rva.0),
+                        "label": self.redact_text(&item.label),
+                        "signals": item.signals,
+                        "summary": if self.redact { "[redacted]".to_owned() } else { item.summary.clone() },
+                        "source_ref": format!("fn:0x{:08X}", item.rva.0),
+                    }));
+                }
+            }
+
+            // Pass 2: Direct API boundary hits in the preferred category if the queue had fewer than `limit`.
+            for hit in &self.api_anchors.anchors {
+                if out.len() >= limit {
+                    break;
+                }
+                if self.library_labels.contains_key(&hit.rva.0)
+                    || !preferred_cats.contains(&hit.category)
+                {
+                    continue;
+                }
+                if seen_rvas.insert(hit.rva.0) {
+                    let api = primary_api_for_hit(hit);
+                    let label = format!("{} (hop {}: {api})", hit.category.as_str(), hit.min_hops);
+                    out.push(json!({
+                        "rva": format!("0x{:X}", hit.rva.0),
+                        "label": self.redact_text(&label),
+                        "signals": [AnchorSignal::ApiBoundary],
+                        "summary": if self.redact {
+                            "[redacted]".to_owned()
+                        } else {
+                            format!("{} API boundary (hop {}: {api})", hit.category.as_str(), hit.min_hops)
+                        },
+                        "source_ref": format!("fn:0x{:08X}", hit.rva.0),
+                    }));
+                }
+            }
+        }
+
         let preferred_signals: &[AnchorSignal] = match goal.playbook {
             Playbook::RegistryMine => &[
                 AnchorSignal::LivePack,
@@ -582,7 +643,9 @@ impl GoalWorkspace {
             if item.middleware {
                 continue;
             }
-            if item.signals.iter().any(|s| preferred_signals.contains(s)) {
+            if item.signals.iter().any(|s| preferred_signals.contains(s))
+                && seen_rvas.insert(item.rva.0)
+            {
                 out.push(json!({
                     "rva": format!("0x{:X}", item.rva.0),
                     "label": self.redact_text(&item.label),
@@ -1859,5 +1922,96 @@ fn fmt_signed_hex(off: i64) -> String {
         format!("-0x{:X}", off.unsigned_abs())
     } else {
         format!("+0x{off:X}")
+    }
+}
+
+fn preferred_api_categories_for_goal(goal: &Goal) -> &'static [ApiCategory] {
+    let domain = goal.domain.to_ascii_lowercase();
+    let text = format!("{} {}", goal.id, goal.title).to_ascii_lowercase();
+    if domain.contains("render")
+        || domain.contains("camera")
+        || text.contains("render")
+        || text.contains("frame")
+        || text.contains("dxgi")
+        || text.contains("present")
+    {
+        &[ApiCategory::Render]
+    } else if domain.contains("asset")
+        || domain.contains("save")
+        || domain.contains("file")
+        || text.contains("asset")
+        || text.contains("save")
+        || text.contains("load")
+    {
+        &[ApiCategory::FileIo]
+    } else if domain.contains("input")
+        || domain.contains("ui")
+        || text.contains("pause")
+        || text.contains("menu")
+        || text.contains("input")
+    {
+        &[ApiCategory::Input, ApiCategory::WindowLifecycle]
+    } else if domain.contains("audio") || text.contains("audio") || text.contains("sound") {
+        &[ApiCategory::Audio]
+    } else if domain.contains("net") || text.contains("network") || text.contains("socket") {
+        &[ApiCategory::Network]
+    } else {
+        &[]
+    }
+}
+
+fn primary_api_for_hit(hit: &crate::api_anchors::ApiAnchorHit) -> &str {
+    hit.apis
+        .iter()
+        .find(|a| {
+            a.split_once('!')
+                .is_some_and(|(dll, sym)| classify_import(dll, sym) == hit.category)
+        })
+        .or_else(|| hit.apis.first())
+        .map_or("api", String::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_anchors::ApiAnchorHit;
+    use crate::goals::{GoalCatalog, StarterPackId};
+
+    #[test]
+    fn domain_mapping_routes_render_assets_and_ui_goals_to_matching_api_categories() {
+        let mut catalog = GoalCatalog::new_with_defaults(&"aa".repeat(32), None).unwrap();
+        catalog.add_starter_pack(StarterPackId::CoreFramework);
+        assert_eq!(
+            preferred_api_categories_for_goal(catalog.get("core.frame_tick").unwrap()),
+            &[ApiCategory::Render]
+        );
+        assert_eq!(
+            preferred_api_categories_for_goal(catalog.get("core.asset_loader").unwrap()),
+            &[ApiCategory::FileIo]
+        );
+        assert_eq!(
+            preferred_api_categories_for_goal(catalog.get("core.save_load").unwrap()),
+            &[ApiCategory::FileIo]
+        );
+        assert_eq!(
+            preferred_api_categories_for_goal(catalog.get("core.pause_menu").unwrap()),
+            &[ApiCategory::Input, ApiCategory::WindowLifecycle]
+        );
+
+        let mixed = ApiAnchorHit {
+            rva: Rva(0x1000),
+            category: ApiCategory::Render,
+            min_hops: 0,
+            apis: vec![
+                "kernel32.dll!LoadLibraryA".to_owned(),
+                "sl.interposer.dll!slSetFeatureLoaded".to_owned(),
+            ],
+            path_to_api: Vec::new(),
+            hub_capped: false,
+        };
+        assert_eq!(
+            primary_api_for_hit(&mixed),
+            "sl.interposer.dll!slSetFeatureLoaded"
+        );
     }
 }
