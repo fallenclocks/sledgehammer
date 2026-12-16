@@ -2443,6 +2443,8 @@ Workflow commands:\n\
    `{bin} goals plan --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
    `{bin} goals export-preview --project \"{proj}\" --json`\n\
 \n\
+Tip: run `{bin} skill install --target agents` once to install the full bundled Sledgehammer progressive-disclosure skill (`SKILL.md`, `reference.md`, `examples.md`) for Claude Code, Codex, or Antigravity.\n\
+\n\
 Start by listing the goals, pick the highest-priority unblocked `pending` goal with strong static anchors, investigate it, and report verified `Lead` candidates ready for maintainer review."
     )
 }

@@ -2489,3 +2489,121 @@ branch_prefix = "sledgehammer"
         .unwrap();
     assert!(!second_apply.status.success());
 }
+
+#[test]
+fn cli_skill_install_status_and_print_work_atomically_without_bom() {
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("custom-skill");
+    let dest_s = dest.to_str().unwrap();
+
+    // 1. `skill --help` exits 0 and prints subcommands.
+    let help = Command::new(bin)
+        .args(["skill", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("skill install"), "{help_text}");
+    assert!(help_text.contains("skill status"), "{help_text}");
+    assert!(help_text.contains("skill print"), "{help_text}");
+
+    // 2. `skill status` before install reports missing.
+    let status_before_out = Command::new(bin)
+        .args(["skill", "status", "--dir", dest_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(status_before_out.status.success(), "{status_before_out:?}");
+    let status_before: Value = serde_json::from_slice(&status_before_out.stdout).unwrap();
+    assert_eq!(status_before["installed"], false);
+    assert_eq!(status_before["up_to_date"], false);
+
+    // 3. Fresh install writes all 3 files without UTF-8 BOM.
+    let install_out = Command::new(bin)
+        .args(["skill", "install", "--dir", dest_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "skill install failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    let install_json: Value = serde_json::from_slice(&install_out.stdout).unwrap();
+    assert_eq!(
+        install_json["written"],
+        json!(["SKILL.md", "reference.md", "examples.md"])
+    );
+    assert_eq!(install_json["unchanged"], json!([]));
+    for name in ["SKILL.md", "reference.md", "examples.md"] {
+        let bytes = fs::read(dest.join(name)).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "{name} had BOM");
+        assert!(!bytes.is_empty(), "{name} empty");
+    }
+
+    // 4. Idempotent re-run writes nothing, and `skill status` reports up_to_date.
+    let rerun_out = Command::new(bin)
+        .args(["skill", "install", "--dir", dest_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(rerun_out.status.success(), "{rerun_out:?}");
+    let rerun_json: Value = serde_json::from_slice(&rerun_out.stdout).unwrap();
+    assert_eq!(rerun_json["written"], json!([]));
+    assert_eq!(
+        rerun_json["unchanged"],
+        json!(["SKILL.md", "reference.md", "examples.md"])
+    );
+
+    let status_after_out = Command::new(bin)
+        .args(["skill", "status", "--dir", dest_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(status_after_out.status.success(), "{status_after_out:?}");
+    let status_after: Value = serde_json::from_slice(&status_after_out.stdout).unwrap();
+    assert_eq!(status_after["installed"], true);
+    assert_eq!(status_after["up_to_date"], true);
+
+    // 5. Modifying one file causes install without --force to fail closed, and --force restores it.
+    fs::write(dest.join("examples.md"), "local custom notes\n").unwrap();
+    let refused = Command::new(bin)
+        .args(["skill", "install", "--dir", dest_s])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--force"),
+        "{refused:?}"
+    );
+
+    let forced_out = Command::new(bin)
+        .args(["skill", "install", "--dir", dest_s, "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(forced_out.status.success(), "{forced_out:?}");
+    let forced_json: Value = serde_json::from_slice(&forced_out.stdout).unwrap();
+    assert_eq!(forced_json["written"], json!(["examples.md"]));
+
+    // 6. Combining --dir with --target or --global fails closed.
+    let conflict = Command::new(bin)
+        .args(["skill", "install", "--dir", dest_s, "--target", "claude"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    // 7. `skill print` outputs SKILL.md by default and supports `--file` + `--json`.
+    let print_default = Command::new(bin).args(["skill", "print"]).output().unwrap();
+    assert!(print_default.status.success(), "{print_default:?}");
+    let skill_md = String::from_utf8(print_default.stdout).unwrap();
+    assert!(skill_md.starts_with("---\nname: sledgehammer\n"));
+
+    let print_examples = Command::new(bin)
+        .args(["skill", "print", "--file", "examples.md", "--json"])
+        .output()
+        .unwrap();
+    assert!(print_examples.status.success(), "{print_examples:?}");
+    let examples_json: Value = serde_json::from_slice(&print_examples.stdout).unwrap();
+    assert_eq!(examples_json["name"], "examples.md");
+    assert!(examples_json["content"]
+        .as_str()
+        .unwrap()
+        .contains("MiniRpg.exe"));
+}

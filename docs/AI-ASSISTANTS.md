@@ -73,35 +73,48 @@ $exe = "C:\Games\MyGame\MyGame.exe"
 
 `--goals-project` runs in two modes:
 
-- **Offline Discovery Mode (default):** Exposes 9 narrow, hypothesis-driven tools (`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`). Proposals attach cited evidence and move goals to `Lead` (or `Held` on conflict); only explicit maintainer approval can mark a goal `Approved`.
-- **Live Guided Session Mode (`--live`):** Explicit opt-in that adds safe runtime tools (`live_status`, `live_pack_run`, `live_registries`, `live_scan`, `live_candidates`, `live_watch`, `live_hits`, `live_promote_watchpoint`, plus `session_*` when `--directions` is attached). Automatically refused whenever an attached engine pack declares `refuse_discovery_probes` (or does not list the recognized title), leaving all 9 offline tools available. Promoting a hardware watchpoint records `Observed Live` evidence on the matching goal and automatically runs static `struct_slice` fan-out to surface sibling struct fields.
+- **Offline Discovery Mode (default):** Exposes 10 narrow, hypothesis-driven tools (`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`). Proposals require both cited offline evidence (`static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`) and a non-trivial `counterevidence` check (naming a rival candidate ruled out or a falsification test) and only move goals to `Lead` (or `Held` on conflict); only explicit maintainer approval can mark a goal `Approved`.
+- **Live Guided Session Mode (`--live`):** Explicit opt-in that adds safe runtime tools (`live_status`, `live_pack_run`, `live_registries`, `live_scan`, `live_candidates`, `live_watch`, `live_hits`, `live_promote_watchpoint`, plus `session_*` when `--directions` is attached). Automatically refused whenever an attached engine pack declares `refuse_discovery_probes` (or does not list the recognized title), leaving all 10 offline tools available. Promoting a hardware watchpoint records `Observed Live` evidence on the matching goal and automatically runs static `struct_slice` fan-out to surface sibling struct fields.
 
-**Context & privacy contract:** Local RTTI class names, referenced strings, and registry names are enabled by default for local dev sessions with an explicit notice in `initialize.result.serverInfo.privacy_notice`. Pass `--redact` to mask game strings, RTTI names, registry entries, and field labels (counts, RVAs, and citations only). Raw executable bytes, disassembly dumps, and benchmark answer keys (`*_addresses.json`, `oracle.json`) are always excluded regardless of `--redact`.
+**Context & privacy contract:** Local RTTI class names, referenced strings, and registry names are enabled by default for local dev sessions with an explicit notice in `initialize.result.serverInfo.privacy_notice`. Pass `--redact` to mask game strings, RTTI names, registry entries, counterevidence text, and field labels (counts, RVAs, and citations only). Raw executable bytes, disassembly dumps, decompiler C output, and benchmark answer keys (`*_addresses.json`, `oracle.json`) are always excluded regardless of `--redact`.
 
-### Zero-config CLI workflow (offline discovery without MCP setup)
+### Bundled Agent Skill & Zero-Config CLI Workflow (1-Prompt Offline Autopilot)
 
-Coding agents with terminal access (Claude Code, Codex, Antigravity) can run the exact same offline goal-discovery loop directly through `sledgehammer-discover goals` with zero MCP configuration or client restarts:
+Coding agents with terminal access (Claude Code, Codex, Antigravity) can run the exact same offline goal-discovery loop directly through `sledgehammer-discover goals` with zero MCP configuration or client restarts. Install the bundled progressive-disclosure skill (`skills/sledgehammer/SKILL.md`, `reference.md`, `examples.md`) once so your coding agent knows the full workflow automatically:
 
 ```powershell
 $tool = ".\target\release\sledgehammer-discover.exe"
 $project = ".\.sledgehammer-local\my-game\project"
 $exe = "C:\Games\MyGame\MyGame.exe"
 
+# Install the bundled Agent Skill (targets: agents, claude, codex, antigravity; add --global or --dir)
+& $tool skill install --target agents
+& $tool skill status --target agents
+
 # Generate a ready-to-paste prompt for Claude Code, Codex, or Antigravity (add --redact if desired)
 & $tool goals agent-prompt --project $project --exe $exe
 
 # Individual offline commands backed by the same shared core as --goals-project MCP
-& $tool goals list --project $project
+& $tool goals list --project $project --ready-only
+& $tool goals depend --project $project --goal player.health --depends-on engine.world
 & $tool goals brief --project $project --goal core.frame_tick --json
 & $tool goals search --project $project --query Present --json
 & $tool goals inspect --project $project --exe $exe --rva 0x10100 --json
 & $tool goals struct-slice --project $project --exe $exe --rva 0x10200 --base-reg 1 --json
-& $tool goals propose --project $project --goal core.frame_tick --rva 0x10100 --sig '{"kind":"pattern","pattern":"..."}' --source-ref fn:0x00010100 --summary "..." --json
+& $tool goals decompile --project $project --exe $exe --rva 0x10100 --goal core.frame_tick --json
+& $tool goals propose --project $project --goal core.frame_tick --rva 0x10100 --exe $exe --auto-sig --source-ref fn:0x00010100 --summary "Unique render caller" --counterevidence "Checked sibling 0x10240; it only runs during loading screens." --json
 & $tool goals verify --project $project --exe $exe --goal core.frame_tick --json
 & $tool goals plan --project $project --goal rpg.health_damage --json
 & $tool goals export-preview --project $project --json
+
+# After maintainer approval (`goals approve`), run two-stage linked framework sync (`package-sync-v1`):
+& $tool goals sync-preview --project $project --exe $exe --framework "C:\Dev\fable-ext" --checker "C:\Dev\fable-ext\target\release\fablex.exe" --json
+& $tool goals sync-apply --project $project --preview "$project\sync-stage\<run>\preview.json" --json
 ```
 
+> **Windows PowerShell tip:** Never write JSON files using Windows PowerShell 5.1 `Set-Content -Encoding UTF8` (which prepends a UTF-8 BOM that Sledgehammer rejects). Prefer `--exe $exe --auto-sig` over inline JSON signatures, and use `[System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))` if writing JSON from PowerShell.
+
 Use `--goals-project` MCP when you want **Live Guided Sessions** (`--live` watchpoints, narrowed scans, inline screenshots), a hard non-shell sandbox for `--redact`, or Desktop's live tool activity monitor.
+
 
 
