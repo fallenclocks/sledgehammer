@@ -23,6 +23,9 @@ def smoke(archive):
         manifest = files.pop("SHA256SUMS").read_text(encoding="utf-8").splitlines()
         if sorted(manifest) != sorted(f"{digest(p)}  {name}" for name, p in files.items()):
             raise ValueError("Extracted files do not match SHA256SUMS")
+        notices = files.get("NOTICES.md")
+        if notices is None or "## eframe " not in notices.read_text(encoding="utf-8"):
+            raise ValueError("Missing third-party notices")
         tools = {f"sledgehammer-{tool}.exe" for tool in ("desktop", "discover", "mcp")}
         if {name for name in files if name.lower().endswith(".exe")} != tools:
             raise ValueError("Unexpected executable set")

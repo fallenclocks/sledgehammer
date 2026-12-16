@@ -68,6 +68,8 @@ try {
         $text = $text.Replace('](AGREEMENT.md)', "]($repository/docs/AGREEMENT.md)")
         [IO.File]::WriteAllText((Join-Path $docs.FullName "$guide.md"), $text)
     }
+    python (Join-Path $PSScriptRoot 'desktop-notices.py') --out (Join-Path $dest 'NOTICES.md')
+    if ($LASTEXITCODE) { throw 'Could not generate the third-party notices.' }
     $licenses = New-Item -ItemType Directory -Path (Join-Path $dest 'epaint_default_fonts-0.32.3')
     foreach ($notice in $notices) {
         Copy-Item -LiteralPath $notice.FullName -Destination $licenses.FullName

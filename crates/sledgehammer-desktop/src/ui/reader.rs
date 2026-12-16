@@ -109,8 +109,15 @@ pub(super) fn start(ctx: &Context, generation: Generation) -> (Queue, Receiver<R
             for newer in requests.try_iter() {
                 job = newer;
             }
+            // A panic in a reader must answer the request, or the spinner never ends.
             let Some(answer) = dispatch(job.0, &generation, |cancelled| {
-                resolve(job.1, &mut cache, cancelled)
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    resolve(job.1, &mut cache, cancelled)
+                }))
+                .unwrap_or_else(|_| {
+                    cache = None;
+                    Err("Internal error while reading local files. Try again.".into())
+                })
             }) else {
                 continue;
             };

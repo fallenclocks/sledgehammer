@@ -4,7 +4,12 @@ use crate::imports::checker::Binding;
 use crate::profiles::{self, Profile};
 use serde_json::{json, Value};
 use sledgehammer_discover::{
-    engine_pack::Pack,
+    catalog,
+    engine_pack::{
+        identify::{identify, InstallFacts},
+        pack::Effect,
+        Pack,
+    },
     offline,
     project::{IndexOptions, Project},
     run_directions::Directions,
@@ -517,6 +522,69 @@ fn resolved(dir: &Path) -> Result<PathBuf, String> {
     real.extend(tail.into_iter().rev());
     Ok(real)
 }
+/// A run with no pack of its own still obeys the hazards of the packs Desktop
+/// knows. `refuse_all` means nothing is done with that title, so a project that
+/// skips its pack cannot step around it. Packs that cannot be read are skipped.
+fn refuse_by_known_packs(f: &Form, o: &offline::Options) -> Result<(), String> {
+    if path(&f.pack).is_some() {
+        return Ok(());
+    }
+    let exe = match &o.index.exe {
+        Some(exe) => exe.clone(),
+        None => {
+            use sledgehammer_discover::inventory::{scan, select_exe};
+            match scan(&o.root, &o.out).and_then(|e| select_exe(&o.root, &e, None)) {
+                Ok(exe) => exe,
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    let mut files = std::collections::BTreeSet::new();
+    let mut packs = Vec::new();
+    for profile in profiles::catalog().into_iter().flatten() {
+        let Some(file) = profile.engine_pack else {
+            continue;
+        };
+        if !files.insert(file.clone()) {
+            continue;
+        }
+        if let Ok(pack) = offline::read_private_input(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Pack::parse(&b))
+        {
+            packs.push(pack);
+        }
+    }
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let file = o.root.join(&exe);
+    let bytes = offline::read_private_input_with_limit(&file, o.index.max_bytes)?;
+    refuse_all_by(
+        &packs,
+        &bytes,
+        &o.root,
+        &file.file_name().unwrap_or_default().to_string_lossy(),
+    )
+}
+fn refuse_all_by(packs: &[Pack], bytes: &[u8], root: &Path, name: &str) -> Result<(), String> {
+    let Ok(image) = sledgehammer_scan::PeImage::from_file_bytes(bytes) else {
+        return Ok(());
+    };
+    let mut facts = InstallFacts::from_image(&image, &catalog::harvest(&image));
+    let scanned = facts.add_install(root).is_ok();
+    let report = identify(bytes, &image, &facts, scanned, packs, name, None)?;
+    if report
+        .packs
+        .iter()
+        .any(|m| m.applies && m.effects.contains(&Effect::RefuseAll))
+    {
+        return Err(
+            "A known engine pack refuses everything for this title. Nothing was started.".into(),
+        );
+    }
+    Ok(())
+}
 pub(super) fn preflight(f: &Form, o: &mut offline::Options) -> Result<(), String> {
     let root = resolved(&o.root)?;
     let out = resolved(&o.out)?;
@@ -566,6 +634,7 @@ pub(super) fn preflight(f: &Form, o: &mut offline::Options) -> Result<(), String
         return Err("Keep the game and private project in separate folders.".into());
     }
     validate_context(f)?;
+    refuse_by_known_packs(f, o)?;
     let saved = out.join("project.json").is_file();
     if f.existing.is_some() && !saved {
         return Err("The saved project moved. Reopen it or choose a new folder.".into());
@@ -812,6 +881,32 @@ engine_pack="packs/engine.json"
         fs::write(p, b"{}").unwrap();
         fs::write(root.join("demo.exe"), b"fixture").unwrap();
         assert!(installation(root).is_err());
+    }
+    #[test]
+    fn a_known_pack_that_refuses_a_title_stops_a_project_without_a_pack() {
+        let pack = |effect: &str| {
+            Pack::parse(
+                format!(
+                    r#"{{"schema":"sledgehammer.engine-pack/1","id":"engine","version":1,
+"maintained_in":"test","recognise":[{{"signal":"install_file","suffix":"marker.dat","weight":1}}],
+"min_recognition":1,"sources":[],"hashes":[],"recipes":[],
+"hazards":[{{"id":"h","titles":["*"],"effect":"{effect}","reason":"test","origin":"own"}}],
+"titles":[{{"id":"t","exe":"game.exe","role":"target","note":"x"}}],"oracles":[]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = sledgehammer_scan::testing::sample_game(0, false, false)
+            .builder
+            .build_file();
+        let run = |packs: &[Pack]| refuse_all_by(packs, &exe, tmp.path(), "game.exe");
+        run(&[pack("refuse_all")]).unwrap(); // marker absent: the pack does not apply
+        fs::write(tmp.path().join("marker.dat"), b"x").unwrap();
+        assert!(run(&[pack("refuse_all")]).is_err());
+        run(&[pack("refuse_discovery_probes")]).unwrap(); // reading files is not a probe
+        run(&[]).unwrap();
     }
     #[test]
     fn explicit_checkout_and_shared_exe_offer_choices() {
