@@ -1,4 +1,5 @@
 mod activity;
+mod ai_bar;
 mod art;
 mod browse;
 mod check;
@@ -705,9 +706,14 @@ impl Desktop {
                 );
                 return;
             };
-            let action = self
-                .guided
-                .show(ui, &self.request.root, snapshot, self.synthetic);
+            let activity_status = (!self.synthetic).then(|| self.monitor.status());
+            let action = self.guided.show(
+                ui,
+                &self.request.root,
+                snapshot,
+                activity_status,
+                self.synthetic,
+            );
             if let Some(action) = action {
                 match action {
                     goals::GuidedAction::OpenSetup => {
@@ -724,6 +730,11 @@ impl Desktop {
                     }
                     goals::GuidedAction::OpenAdvanced(view) => {
                         self.switch(view);
+                    }
+                    goals::GuidedAction::OpenActivity => {
+                        if !self.synthetic && !self.runner.busy() && !self.open_dialog {
+                            self.monitor.open_preview();
+                        }
                     }
                     goals::GuidedAction::ReloadProject => {
                         self.open(self.request.root.clone());
@@ -2990,7 +3001,7 @@ mode="Second"
             app,
             scale: 1.,
         };
-        let size = egui::vec2(1200., 1450.);
+        let size = egui::vec2(1200., 1700.);
         let click_sized = |h: &mut Harness, label: &str| {
             let tree = h.sized_frame(vec![], size);
             let r = find(&tree, label).bounds().unwrap();
@@ -3171,5 +3182,195 @@ mode="Second"
         h.sized_frame(vec![], size);
         click_sized(&mut h, "Guided Mode");
         assert!(!h.app.advanced_inspector);
+    }
+
+    #[test]
+    fn guided_ai_bar_modes_redact_toggle_live_controls_and_batch_approve_verified() {
+        use sledgehammer_discover::{
+            goals::{EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate, GoalStatus},
+            naming::file_sha256,
+        };
+        use sledgehammer_scan::{BytePattern, PeImage, Signature, TargetKind};
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, _) = crate::fixture::fixture(tmp.path(), 0);
+        let exe_path = tmp.path().join("source/sample.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let build = file_sha256(&exe_bytes);
+        let img = PeImage::from_file_bytes(&exe_bytes).unwrap();
+        let sample = sledgehammer_scan::testing::sample_game(0, false, false);
+        let fn_rva = sample.expected[0].1;
+        let fn_bytes = img.read(sledgehammer_scan::Rva(fn_rva), 16).unwrap();
+        let pat_str = fn_bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pattern = BytePattern::parse(&pat_str).unwrap();
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::new(&ctx, Launch::Path(root.clone()), false, None, false);
+        settle(&mut app);
+
+        let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_log = sent.clone();
+        app.guided.ai.set_transport(Box::new(move |_pipe, req| {
+            let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
+            sent_log.lock().unwrap().push(cmd.clone());
+            Ok(match cmd.as_str() {
+                "status" => serde_json::json!({ "ok": true, "exe_sha256": "deadbeef00112233" }),
+                _ => serde_json::json!({ "ok": true }),
+            })
+        }));
+
+        let mut h = Harness {
+            ctx,
+            app,
+            scale: 1.,
+        };
+        let size = egui::vec2(1200., 1600.);
+        let click_sized = |h: &mut Harness, label: &str| {
+            let tree = h.sized_frame(vec![], size);
+            let r = find(&tree, label).bounds().unwrap();
+            assert!(
+                r.x0 >= 0. && r.x1 <= size.x as f64 && r.y0 >= 0. && r.y1 <= size.y as f64,
+                "{label} outside viewport {r:?}"
+            );
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.);
+            for pressed in [true, false] {
+                h.sized_frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+        };
+
+        // Enter Step 3 Goals Board (initializes goals.json).
+        click_sized(&mut h, "Continue to Goals Board ->");
+        h.sized_frame(vec![], size);
+        let board = h.sized_frame(vec![], size);
+        for label in [
+            "AI Assistant",
+            "Offline Discovery",
+            "Local Names ON",
+            "Copy CLI Prompt",
+            "MCP & Live Mode",
+            "Dismiss notice",
+        ] {
+            find(&board, label);
+        }
+
+        // Toggle Redact ON and verify privacy state updates cleanly.
+        click_sized(&mut h, "Local Names ON");
+        assert!(h.app.guided.ai.redact);
+        let redacted = h.sized_frame(vec![], size);
+        find(&redacted, "Redact ON");
+
+        // Open MCP & Live Mode drawer, switch to Live Guided Session, and test distinct Pause vs End controls.
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "MCP & Live Mode");
+        assert!(h.app.guided.ai.show_mcp_panel, "MCP panel should open");
+        h.sized_frame(vec![], size);
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Live Guided Session (opt-in)");
+        assert_eq!(h.app.guided.ai.mode, ai_bar::AiMode::LiveGuided);
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Pause Input");
+        assert_eq!(h.app.guided.ai.live_status, ai_bar::LiveStatus::InputPaused);
+        assert_eq!(h.app.guided.ai.mode, ai_bar::AiMode::LiveGuided);
+
+        // End Session requires two-step confirmation before sending `end`.
+        click_sized(&mut h, "End Session");
+        assert!(h.app.guided.ai.confirm_end_session);
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Confirm End Session");
+        assert_eq!(
+            h.app.guided.ai.live_status,
+            ai_bar::LiveStatus::SessionEnded
+        );
+        assert_eq!(h.app.guided.ai.mode, ai_bar::AiMode::Offline);
+        assert_eq!(*sent.lock().unwrap(), vec!["play_stop", "end"]);
+
+        // Safe Batch Approve Verified: 1 verified Lead + 1 Held goal + 1 Pending goal -> only the verified Lead approves!
+        let (fn_goal_id, held_goal_id, pending_goal_id) = {
+            let snap = h.app.snapshot.as_mut().unwrap();
+            let cat = snap.goals.as_mut().unwrap();
+            let fn_id = cat
+                .goals
+                .iter()
+                .find(|g| g.kind == TargetKind::Function)
+                .expect("function goal")
+                .id
+                .clone();
+            let others: Vec<String> = cat
+                .goals
+                .iter()
+                .filter(|g| g.id != fn_id)
+                .map(|g| g.id.clone())
+                .collect();
+            let held_id = others[0].clone();
+            let pending_id = others[1].clone();
+            cat.propose_lead(
+                &fn_id,
+                GoalCandidate {
+                    kind: TargetKind::Function,
+                    rva: Some(fn_rva),
+                    fn_rva: None,
+                    signatures: vec![Signature::Pattern {
+                        pattern,
+                        offset: 0,
+                        rip: None,
+                    }],
+                    contract: None,
+                    icf_shared: false,
+                    hook_mechanism: None,
+                    verified_build: None,
+                    verification_errors: Vec::new(),
+                },
+                vec![EvidenceItem {
+                    id: "ev-batch".into(),
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Supporting,
+                    summary: "Unique fixture prologue pattern".into(),
+                    source_ref: format!("fn:0x{fn_rva:08X}"),
+                    build: build.clone(),
+                    project_revision: None,
+                    target_value: Some(fn_rva),
+                    stale: false,
+                }],
+            )
+            .unwrap();
+            let ver = cat.verify_goal(&fn_id, &img, &build).unwrap();
+            assert!(
+                ver.ok,
+                "fixture pattern should verify uniquely: {:?}",
+                ver.errors
+            );
+            cat.hold_goal(&held_id, "Intentionally held").unwrap();
+            (fn_id, held_id, pending_id)
+        };
+        h.app.guided.exe_input = exe_path.display().to_string();
+        h.app.guided.batch_approve_reason = "Verified on fixture build".into();
+        h.sized_frame(vec![], size);
+        let ready_tree = h.sized_frame(vec![], size);
+        find(&ready_tree, "1 verified goal(s) ready to approve");
+        click_sized(&mut h, "Approve 1 Verified");
+        let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
+        assert_eq!(cat.get(&fn_goal_id).unwrap().status, GoalStatus::Approved);
+        assert_eq!(cat.get(&held_goal_id).unwrap().status, GoalStatus::Held);
+        assert_eq!(
+            cat.get(&pending_goal_id).unwrap().status,
+            GoalStatus::Pending
+        );
     }
 }
