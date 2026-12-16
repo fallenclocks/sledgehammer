@@ -6,12 +6,14 @@ use serde_json::{json, Value};
 use sledgehammer_discover::{
     catalog,
     engine_pack::{
-        identify::{identify, InstallFacts},
-        pack::Effect,
+        identify::{code_on_disk, evaluate_hazards},
+        pack::{Effect, Signal},
         Pack,
     },
+    live::Harvest,
+    live_registry::{LiveRegistriesReport, LIVE_REGISTRIES_SCHEMA},
     offline,
-    project::{IndexOptions, Project},
+    project::{IndexOptions, Project, MAX_HARVEST_BYTES},
     run_directions::Directions,
 };
 use std::{
@@ -52,6 +54,22 @@ pub struct EngineHint {
     pub matched_clues: Vec<String>,
     pub refuses_probes: bool,
     pub refusal_note: Option<String>,
+}
+
+/// Read-only on-disk code coverage summary for a selected EXE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCodeStatus {
+    pub readable_on_disk: bool,
+    pub opaque_percent: u8,
+    pub runtime_functions: usize,
+}
+
+/// Hazard preview for opt-in in-memory harvest / live-registry capture in Step 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarvestHazardStatus {
+    pub refusal: Option<String>,
+    pub firewall_warnings: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Prior saved project for the same game executable with a different build hash (Patch Update Mode).
@@ -102,17 +120,309 @@ pub(crate) fn slug_for_exe(exe: &Path) -> String {
     }
 }
 
-/// Computes an auto-managed private project path `<Projects>/<game-slug>-<sha8>` and measured build SHA-256.
-pub(crate) fn managed_destination_for_exe(exe: &Path) -> (String, Option<String>) {
+/// Measures on-disk code readability from already-loaded PE bytes.
+pub(crate) fn disk_code_from_bytes(bytes: &[u8]) -> Option<DiskCodeStatus> {
+    let image = sledgehammer_scan::PeImage::from_file_bytes(bytes).ok()?;
+    let cov = code_on_disk(&image);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let opaque_percent = (cov.opaque_share * 100.0).round().clamp(0.0, 100.0) as u8;
+    Some(DiskCodeStatus {
+        readable_on_disk: cov.readable_on_disk,
+        opaque_percent,
+        runtime_functions: cov.runtime_functions,
+    })
+}
+
+/// Measures on-disk code readability for an EXE file without running any game code.
+#[allow(dead_code)]
+pub(crate) fn inspect_disk_code(exe: &Path) -> Option<DiskCodeStatus> {
+    let bytes =
+        offline::read_private_input_with_limit(exe, IndexOptions::default().max_bytes).ok()?;
+    disk_code_from_bytes(&bytes)
+}
+
+fn ps_single_quote(p: &Path) -> String {
+    let raw = p.display().to_string();
+    let escaped = raw.replace(['\r', '\n'], " ").replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+/// Builds the opt-in single-boot PowerShell harvest command. Callers must enforce
+/// engine-pack hazard checks before displaying or copying this command.
+pub(crate) fn single_boot_harvest_command(exe: &Path, pack: Option<&Path>) -> String {
+    let mut cmd = format!(
+        ".\\scripts\\live-session.ps1 -Exe {} -HarvestOnly",
+        ps_single_quote(exe)
+    );
+    if let Some(pack) = pack {
+        cmd.push_str(&format!(" -EnginePack {}", ps_single_quote(pack)));
+    }
+    cmd
+}
+
+fn empty_catalog() -> catalog::Catalog {
+    catalog::Catalog {
+        format: catalog::CATALOG_FORMAT,
+        image: catalog::ImageSummary::default(),
+        classes: Vec::new(),
+        strings: Vec::new(),
+        registries: Vec::new(),
+        registration_sites: None,
+        imports: Vec::new(),
+    }
+}
+
+fn packs_need_disk_catalog(packs: &[Pack]) -> bool {
+    packs.iter().any(|p| {
+        p.recognise
+            .iter()
+            .any(|s| matches!(s, Signal::RttiContains { .. } | Signal::ImageString { .. }))
+    })
+}
+
+fn collect_all_packs(selected: Option<&Path>) -> Result<Vec<Pack>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut packs = Vec::new();
+    if let Some(path) = selected {
+        let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        seen.insert(key);
+        let bytes = offline::read_private_input(path)?;
+        packs.push(Pack::parse(&bytes)?);
+    }
+    for file in known_pack_paths() {
+        let key = std::path::absolute(&file).unwrap_or_else(|_| file.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Ok(pack) = offline::read_private_input(&file).and_then(|b| Pack::parse(&b)) {
+            packs.push(pack);
+        }
+    }
+    Ok(packs)
+}
+
+fn infer_search_root(exe: &Path, install_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = install_dir.or_else(|| exe.parent())?;
+    let mut search_root = dir.to_path_buf();
+    // Many games place the EXE in `bin/x64/Game.exe`; look up to 2 parents up when `bin` is present.
+    if search_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("x64") || n.eq_ignore_ascii_case("win64"))
+    {
+        if let Some(p) = search_root.parent() {
+            search_root = p.to_path_buf();
+        }
+    }
+    if search_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("binaries"))
+    {
+        if let Some(p) = search_root.parent() {
+            search_root = p.to_path_buf();
+        }
+    }
+    Some(search_root)
+}
+
+/// Fast Step 1 preview of engine-pack hazards for opt-in in-memory harvest / live registries.
+/// Authoritative fail-closed enforcement also runs on the worker thread in [`preflight`].
+pub(crate) fn inspect_harvest_hazards(
+    exe: &Path,
+    pack_override: Option<&Path>,
+    bytes_opt: Option<&[u8]>,
+) -> HarvestHazardStatus {
+    let Ok(packs) = collect_all_packs(pack_override) else {
+        return HarvestHazardStatus::default();
+    };
+    if packs.is_empty() {
+        return HarvestHazardStatus::default();
+    }
+    let owned_bytes;
+    let bytes = match bytes_opt {
+        Some(b) => b,
+        None => {
+            match offline::read_private_input_with_limit(exe, IndexOptions::default().max_bytes) {
+                Ok(b) => {
+                    owned_bytes = b;
+                    &owned_bytes
+                }
+                Err(_) => return HarvestHazardStatus::default(),
+            }
+        }
+    };
+    inspect_harvest_hazards_with_packs(exe, bytes, &packs, pack_override.is_some())
+}
+
+fn inspect_harvest_hazards_with_packs(
+    exe: &Path,
+    bytes: &[u8],
+    packs: &[Pack],
+    explicit_pack: bool,
+) -> HarvestHazardStatus {
+    let mut status = HarvestHazardStatus::default();
+    let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return status;
+    };
+    let lower_names: Vec<String> = infer_search_root(exe, None)
+        .map(|root| {
+            collect_install_names(&root)
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Run exact image/import (and bounded catalog) evaluation through `evaluate_hazards`.
+    if let Ok(image) = sledgehammer_scan::PeImage::from_file_bytes(bytes) {
+        let disk_catalog = if packs_need_disk_catalog(packs)
+            && (explicit_pack || bytes.len() <= 16 * 1024 * 1024)
+        {
+            catalog::harvest(&image)
+        } else {
+            empty_catalog()
+        };
+        if let Ok((_, verdict)) = evaluate_hazards(
+            bytes,
+            &image,
+            &disk_catalog,
+            None,
+            None,
+            packs,
+            exe_name,
+            None,
+        ) {
+            if let Err(reason) = verdict.check_live_or_harvest() {
+                status.refusal = Some(reason);
+            }
+            status.firewall_warnings.extend(verdict.firewall_warnings);
+            status.warnings.extend(verdict.warnings);
+        }
+    }
+
+    // 2. Also fold bounded install-folder suffix/extension & title-name clues so packs
+    //    that recognise via `install_file` / `install_extension` gate Step 1 immediately
+    //    without blocking the UI thread on a full recursive directory scan.
+    for pack in packs {
+        let matched_title = pack
+            .titles
+            .iter()
+            .find(|t| !t.exe.is_empty() && t.exe.eq_ignore_ascii_case(exe_name));
+        let mut score = 0u32;
+        for sig in &pack.recognise {
+            match sig {
+                Signal::InstallFile { suffix, weight } => {
+                    let suf = suffix.to_ascii_lowercase();
+                    let file_tail = suf.rsplit('/').next().unwrap_or(&suf);
+                    if lower_names
+                        .iter()
+                        .any(|n| n == file_tail || n.ends_with(&suf))
+                    {
+                        score = score.saturating_add(*weight);
+                    }
+                }
+                Signal::InstallExtension {
+                    ext,
+                    min_files,
+                    weight,
+                } => {
+                    let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+                    let count = lower_names.iter().filter(|n| n.ends_with(&dot_ext)).count();
+                    if u32::try_from(count).unwrap_or(u32::MAX) >= *min_files {
+                        score = score.saturating_add(*weight);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let applies = score >= pack.min_recognition || matched_title.is_some();
+        if !applies {
+            continue;
+        }
+        let effects = pack.effects_for(matched_title.map(|t| t.id.as_str()));
+        let matching_reasons = |effect: Effect| -> Vec<String> {
+            pack.hazards
+                .iter()
+                .filter(|h| {
+                    h.effect == effect
+                        && h.titles
+                            .iter()
+                            .any(|t| t == "*" || matched_title.is_some_and(|m| m.id == *t))
+                })
+                .map(|h| format!("{} ({}): {}", pack.id, h.id, h.reason))
+                .collect()
+        };
+        if effects.contains(&Effect::RefuseAll) && status.refusal.is_none() {
+            let details = matching_reasons(Effect::RefuseAll);
+            status.refusal = Some(if details.is_empty() {
+                format!(
+                    "engine pack '{}' refuses all operations for '{}'",
+                    pack.id, exe_name
+                )
+            } else {
+                format!(
+                    "engine pack '{}' refuses all operations: {}",
+                    pack.id,
+                    details.join("; ")
+                )
+            });
+        } else if effects.contains(&Effect::RefuseDiscoveryProbes) && status.refusal.is_none() {
+            let details = matching_reasons(Effect::RefuseDiscoveryProbes);
+            status.refusal = Some(if matched_title.is_none() {
+                format!(
+                    "engine pack '{}' recognises this installation but does not list '{}' in its titles; live probes and in-memory harvests are refused by default",
+                    pack.id, exe_name
+                )
+            } else if details.is_empty() {
+                format!(
+                    "engine pack '{}' forbids live discovery probes and in-memory harvests for '{}'",
+                    pack.id, exe_name
+                )
+            } else {
+                format!(
+                    "engine pack '{}' forbids live discovery probes and in-memory harvests: {}",
+                    pack.id,
+                    details.join("; ")
+                )
+            });
+        }
+        if effects.contains(&Effect::RequireFirewallBlock) {
+            for msg in matching_reasons(Effect::RequireFirewallBlock) {
+                if !status.firewall_warnings.contains(&msg) {
+                    status.firewall_warnings.push(msg);
+                }
+            }
+        }
+        if effects.contains(&Effect::Warn) {
+            for msg in matching_reasons(Effect::Warn) {
+                if !status.warnings.contains(&msg) {
+                    status.warnings.push(msg);
+                }
+            }
+        }
+    }
+    status
+}
+
+/// Computes an auto-managed private project path `<Projects>/<game-slug>-<sha8>` and measured build SHA-256
+/// from already-loaded executable bytes.
+pub(crate) fn managed_destination_for_exe_bytes(
+    exe: &Path,
+    bytes: Option<&[u8]>,
+) -> (String, Option<String>) {
     let slug = slug_for_exe(exe);
-    let sha = fs::read(exe)
-        .ok()
-        .map(|b| sledgehammer_discover::naming::file_sha256(&b));
+    let sha = bytes.map(sledgehammer_discover::naming::file_sha256);
     let folder = match sha.as_deref().and_then(|h| h.get(..8)) {
         Some(short) => format!("{slug}-{short}"),
         None => slug,
     };
     (destination(&folder), sha)
+}
+
+/// Computes an auto-managed private project path `<Projects>/<game-slug>-<sha8>` and measured build SHA-256.
+#[cfg(test)]
+pub(crate) fn managed_destination_for_exe(exe: &Path) -> (String, Option<String>) {
+    let bytes = fs::read(exe).ok();
+    managed_destination_for_exe_bytes(exe, bytes.as_deref())
 }
 
 fn known_pack_paths() -> Vec<PathBuf> {
@@ -182,25 +492,7 @@ fn collect_install_names(root: &Path) -> Vec<String> {
 /// silently overwriting user settings or coupling the suggestion to the measured build hash.
 pub(crate) fn detect_engine_hint(exe: &Path, install_dir: Option<&Path>) -> Option<EngineHint> {
     let exe_name = exe.file_name()?.to_string_lossy().into_owned();
-    let dir = install_dir.or_else(|| exe.parent())?;
-    let mut search_root = dir.to_path_buf();
-    // Many games place the EXE in `bin/x64/Game.exe`; look up to 2 parents up when `bin` is present.
-    if search_root
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("x64") || n.eq_ignore_ascii_case("win64"))
-    {
-        if let Some(p) = search_root.parent() {
-            search_root = p.to_path_buf();
-        }
-    }
-    if search_root
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("binaries"))
-    {
-        if let Some(p) = search_root.parent() {
-            search_root = p.to_path_buf();
-        }
-    }
+    let search_root = infer_search_root(exe, install_dir)?;
     let install_names = collect_install_names(&search_root);
     let lower_names: Vec<String> = install_names
         .iter()
@@ -515,14 +807,16 @@ fn build_with_suggestion(
         form.exe = file.display().to_string();
         let parent = file.parent().ok_or("Choose a file inside a game folder.")?;
         form.root = parent.display().to_string();
-        let exe_sha = if form.profile.is_none() {
-            let (managed_out, sha) = managed_destination_for_exe(&file);
+        let exe_bytes =
+            offline::read_private_input_with_limit(&file, IndexOptions::default().max_bytes).ok();
+        let (managed_out, exe_sha) = managed_destination_for_exe_bytes(&file, exe_bytes.as_deref());
+        if form.profile.is_none() {
             if !managed_out.is_empty() {
                 form.out = managed_out;
                 if let Some(dir) = path(&form.out) {
                     if dir.join("project.json").is_file() {
                         if let Ok(existing_proj) = Project::open(&dir) {
-                            if sha
+                            if exe_sha
                                 .as_deref()
                                 .is_some_and(|h| existing_proj.main_sha256.eq_ignore_ascii_case(h))
                             {
@@ -532,15 +826,11 @@ fn build_with_suggestion(
                     }
                 }
             }
-            sha
-        } else {
-            fs::read(&file)
-                .ok()
-                .map(|b| sledgehammer_discover::naming::file_sha256(&b))
-        };
-        if form.profile.is_none() {
             form.engine_hint = detect_engine_hint(&file, Some(parent));
         }
+        form.disk_code = exe_bytes.as_deref().and_then(disk_code_from_bytes);
+        form.harvest_hazards =
+            inspect_harvest_hazards(&file, path(&form.pack).as_deref(), exe_bytes.as_deref());
         if let Some(exe_name) = file.file_name().and_then(|n| n.to_str()) {
             form.prior_projects = find_prior_projects(exe_name, exe_sha.as_deref());
         }
@@ -850,11 +1140,21 @@ fn resolved(dir: &Path) -> Result<PathBuf, String> {
     real.extend(tail.into_iter().rev());
     Ok(real)
 }
-/// A run with no pack of its own still obeys the hazards of the packs Desktop
-/// knows. `refuse_all` means nothing is done with that title, so a project that
-/// skips its pack cannot step around it. Packs that cannot be read are skipped.
-fn refuse_by_known_packs(f: &Form, o: &offline::Options) -> Result<(), String> {
-    if path(&f.pack).is_some() {
+/// Enforces hazards across the explicitly selected pack (if any) AND every engine pack
+/// Desktop knows (profiles + `packs/*.json`).
+///
+/// * `refuse_all` always stops the run — a project without a pack cannot bypass it.
+/// * `refuse_discovery_probes` (and unlisted titles of a recognizing pack) stops any run
+///   that attaches `--harvest` or `--live-registries`, while leaving offline disk-only
+///   indexing available.
+/// * Harvest and live-registry inputs are also verified against the selected EXE build
+///   SHA-256 and merged into `evaluate_hazards` so packed binaries cannot evade pack
+///   recognition signals that only appear in memory.
+fn check_pack_hazards_and_harvest(_f: &Form, o: &offline::Options) -> Result<(), String> {
+    const MAX_LIVE_REG_BYTES: u64 = 64 << 20;
+    let uses_harvest = o.index.harvest.is_some() || o.live_registries.is_some();
+    let packs = collect_all_packs(o.engine_pack.as_deref())?;
+    if !uses_harvest && packs.is_empty() {
         return Ok(());
     }
     let exe = match &o.index.exe {
@@ -863,55 +1163,93 @@ fn refuse_by_known_packs(f: &Form, o: &offline::Options) -> Result<(), String> {
             use sledgehammer_discover::inventory::{scan, select_exe};
             match scan(&o.root, &o.out).and_then(|e| select_exe(&o.root, &e, None)) {
                 Ok(exe) => exe,
+                Err(e) if uses_harvest => return Err(e),
                 Err(_) => return Ok(()),
             }
         }
     };
-    let mut files = std::collections::BTreeSet::new();
-    let mut packs = Vec::new();
-    for profile in profiles::catalog().into_iter().flatten() {
-        let Some(file) = profile.engine_pack else {
-            continue;
-        };
-        if !files.insert(file.clone()) {
-            continue;
+    let file = o.root.join(&exe);
+    let bytes = offline::read_private_input_with_limit(&file, o.index.max_bytes)?;
+    let exe_sha = sledgehammer_discover::naming::file_sha256(&bytes);
+
+    let parsed_harvest = if let Some(ref harvest_path) = o.index.harvest {
+        let h_bytes = offline::read_private_input_with_limit(harvest_path, MAX_HARVEST_BYTES)
+            .map_err(|e| format!("Cannot read in-memory harvest file: {e}"))?;
+        let harvest: Harvest = serde_json::from_slice(&h_bytes)
+            .map_err(|e| format!("Invalid in-memory harvest JSON: {e}"))?;
+        harvest
+            .check(&exe_sha)
+            .map_err(|e| format!("In-memory harvest does not match this executable build: {e}"))?;
+        Some(harvest)
+    } else {
+        None
+    };
+
+    if let Some(ref reg_path) = o.live_registries {
+        let r_bytes = offline::read_private_input_with_limit(reg_path, MAX_LIVE_REG_BYTES)
+            .map_err(|e| format!("Cannot read live registries file: {e}"))?;
+        let reg: LiveRegistriesReport = serde_json::from_slice(&r_bytes)
+            .map_err(|e| format!("Invalid live registries JSON: {e}"))?;
+        if reg.schema != LIVE_REGISTRIES_SCHEMA {
+            return Err(format!(
+                "Unsupported live registries schema '{}' (expected '{}').",
+                reg.schema, LIVE_REGISTRIES_SCHEMA
+            ));
         }
-        if let Ok(pack) = offline::read_private_input(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|b| Pack::parse(&b))
-        {
-            packs.push(pack);
-        }
+        reg.validate_for(&exe_sha)
+            .map_err(|e| format!("Live registries do not match this executable build: {e}"))?;
     }
+
     if packs.is_empty() {
         return Ok(());
     }
-    let file = o.root.join(&exe);
-    let bytes = offline::read_private_input_with_limit(&file, o.index.max_bytes)?;
-    refuse_all_by(
+    check_hazards_by(
         &packs,
         &bytes,
+        parsed_harvest.as_ref().map(|h| &h.catalog),
         &o.root,
         &file.file_name().unwrap_or_default().to_string_lossy(),
+        uses_harvest,
     )
 }
-fn refuse_all_by(packs: &[Pack], bytes: &[u8], root: &Path, name: &str) -> Result<(), String> {
+
+fn check_hazards_by(
+    packs: &[Pack],
+    bytes: &[u8],
+    harvest_catalog: Option<&catalog::Catalog>,
+    root: &Path,
+    name: &str,
+    uses_harvest: bool,
+) -> Result<(), String> {
     let Ok(image) = sledgehammer_scan::PeImage::from_file_bytes(bytes) else {
         return Ok(());
     };
-    let mut facts = InstallFacts::from_image(&image, &catalog::harvest(&image));
-    let scanned = facts.add_install(root).is_ok();
-    let report = identify(bytes, &image, &facts, scanned, packs, name, None)?;
-    if report
-        .packs
-        .iter()
-        .any(|m| m.applies && m.effects.contains(&Effect::RefuseAll))
-    {
-        return Err(
-            "A known engine pack refuses everything for this title. Nothing was started.".into(),
-        );
+    let disk_catalog = if packs_need_disk_catalog(packs) {
+        catalog::harvest(&image)
+    } else {
+        empty_catalog()
+    };
+    let install_root = root.is_dir().then_some(root);
+    let (_, verdict) = evaluate_hazards(
+        bytes,
+        &image,
+        &disk_catalog,
+        harvest_catalog,
+        install_root,
+        packs,
+        name,
+        None,
+    )?;
+    verdict.check_offline()?;
+    if uses_harvest {
+        verdict.check_live_or_harvest()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn refuse_all_by(packs: &[Pack], bytes: &[u8], root: &Path, name: &str) -> Result<(), String> {
+    check_hazards_by(packs, bytes, None, root, name, false)
 }
 pub(super) fn preflight(f: &Form, o: &mut offline::Options) -> Result<(), String> {
     let root = resolved(&o.root)?;
@@ -962,7 +1300,7 @@ pub(super) fn preflight(f: &Form, o: &mut offline::Options) -> Result<(), String
         return Err("Keep the game and private project in separate folders.".into());
     }
     validate_context(f)?;
-    refuse_by_known_packs(f, o)?;
+    check_pack_hazards_and_harvest(f, o)?;
     let saved = out.join("project.json").is_file();
     if f.existing.is_some() && !saved {
         return Err("The saved project moved. Reopen it or choose a new folder.".into());
@@ -1579,5 +1917,122 @@ mode="Sandbox"
         let plain_exe = plain_dir.join("Plain.exe");
         fs::write(&plain_exe, b"stub").unwrap();
         assert!(detect_engine_hint(&plain_exe, None).is_none());
+    }
+
+    #[test]
+    fn packed_pe_detection_harvest_command_and_hazard_gating() {
+        let fx = sledgehammer_scan::testing::call_graph_game();
+        let clear = disk_code_from_bytes(&fx.file).expect("unpacked PE status");
+        assert!(clear.readable_on_disk);
+        assert!(clear.runtime_functions > 0);
+
+        // Scramble .text and .rdata to simulate a packed EXE on disk.
+        let img = sledgehammer_scan::PeImage::from_file_bytes(&fx.file).unwrap();
+        let mut packed = fx.file.clone();
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        for sec in img.sections() {
+            if sec.name == ".text" || sec.name == ".rdata" {
+                let start = sec.raw_offset as usize;
+                let end = start + sec.raw_size as usize;
+                for b in &mut packed[start..end] {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *b = (state & 0xFF) as u8;
+                }
+            }
+        }
+        let opaque = disk_code_from_bytes(&packed).expect("packed PE status");
+        assert!(!opaque.readable_on_disk);
+        assert!(opaque.opaque_percent >= 50);
+
+        // Single-boot PowerShell helper uses safe single-quoted arguments.
+        let cmd = single_boot_harvest_command(
+            Path::new(r"C:\Games\O'Malley's Game\Game.exe"),
+            Some(Path::new(r"C:\packs\engine.json")),
+        );
+        assert!(cmd.contains("-HarvestOnly"));
+        assert!(cmd.contains("O''Malley''s Game"));
+        assert!(cmd.contains("-EnginePack 'C:\\packs\\engine.json'"));
+
+        // Hazard gating: refuse_discovery_probes allows offline disk-only but blocks harvest,
+        // and a packed EXE cannot evade RTTI signals revealed by the harvest catalog.
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_path = tmp.path().join("Packed.exe");
+        fs::write(&exe_path, &packed).unwrap();
+        fs::write(tmp.path().join("engine.marker"), b"x").unwrap();
+
+        let make_pack = |signal: &str, effect: &str, title_exe: &str| {
+            Pack::parse(
+                format!(
+                    r#"{{"schema":"sledgehammer.engine-pack/1","id":"guard","version":1,
+"maintained_in":"test","recognise":[{signal}],
+"min_recognition":1,"sources":[],"hashes":[],"recipes":[],
+"hazards":[{{"id":"h1","titles":["t1"],"effect":"{effect}","reason":"policy","origin":"own"}}],
+"titles":[{{"id":"t1","exe":"{title_exe}","role":"target","note":"x"}}],"oracles":[]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+
+        let probe_pack = make_pack(
+            r#"{"signal":"install_file","suffix":"engine.marker","weight":1}"#,
+            "refuse_discovery_probes",
+            "Packed.exe",
+        );
+        check_hazards_by(
+            std::slice::from_ref(&probe_pack),
+            &packed,
+            None,
+            tmp.path(),
+            "Packed.exe",
+            false,
+        )
+        .unwrap();
+        assert!(check_hazards_by(
+            std::slice::from_ref(&probe_pack),
+            &packed,
+            None,
+            tmp.path(),
+            "Packed.exe",
+            true
+        )
+        .is_err());
+        let preview = inspect_harvest_hazards_with_packs(&exe_path, &packed, &[probe_pack], true);
+        assert!(preview.refusal.is_some());
+
+        // Unlisted title of a recognizing pack refuses harvest.
+        let unlisted_pack = make_pack(
+            r#"{"signal":"install_file","suffix":"engine.marker","weight":1}"#,
+            "warn",
+            "Other.exe",
+        );
+        assert!(check_hazards_by(
+            &[unlisted_pack],
+            &packed,
+            None,
+            tmp.path(),
+            "Packed.exe",
+            true
+        )
+        .is_err());
+
+        // Packed EXE whose RTTI signal only appears in memory (harvest catalog) is still caught.
+        let rtti_pack = make_pack(
+            r#"{"signal":"rtti_contains","needle":"Actor","min_classes":1,"weight":1}"#,
+            "refuse_discovery_probes",
+            "Packed.exe",
+        );
+        let decrypted_catalog = catalog::harvest(&img);
+        assert!(check_hazards_by(
+            &[rtti_pack],
+            &packed,
+            Some(&decrypted_catalog),
+            tmp.path(),
+            "Packed.exe",
+            true
+        )
+        .is_err());
     }
 }

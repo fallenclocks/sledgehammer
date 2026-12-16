@@ -416,8 +416,8 @@ print(json.dumps(summary))
             fs::read_to_string(checkout.join("data/addrlib/sample-ids.json")).unwrap(),
             baseline
         );
-        assert!(preview
-            .staged_dir
+        assert!(fs::canonicalize(&preview.staged_dir)
+            .unwrap()
             .starts_with(fs::canonicalize(&project_root).unwrap()));
 
         // Stage 2: Apply creates new branch, writes ONLY table_path, leaves main untouched.

@@ -161,6 +161,10 @@ pub struct Overview {
     pub anchored_leads: usize,
     pub low_disk_coverage: bool,
     pub disk_coverage_notice: Option<String>,
+    pub hybrid_harvest: bool,
+    pub hybrid_harvest_taken: Option<String>,
+    pub live_registry_entries: usize,
+    pub hazard_warnings: Vec<String>,
 }
 
 impl Overview {
@@ -188,6 +192,23 @@ impl Overview {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(clipped),
+            hybrid_harvest: m["hybrid_harvest"]["enabled"] == true,
+            hybrid_harvest_taken: m["hybrid_harvest"]["taken"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(clipped),
+            live_registry_entries: count(&m["live_artifacts"]["counts"]["registry_entries"]),
+            hazard_warnings: m["hazard_warnings"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .take(8)
+                        .map(clipped)
+                        .collect()
+                })
+                .unwrap_or_default(),
             ..Default::default()
         };
         // Read optional snapshot sidecars read-only (best-effort; older snapshots simply leave zeros).
