@@ -2658,17 +2658,28 @@ name = "sledgehammer-discover"
 version = "0.0.0"
 dependencies = [
  "ctrlc",
- "ed25519-dalek",
  "fs4",
- "iced-x86",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "sledgehammer-diff",
+ "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",
+]
+
+[[package]]
+name = "sledgehammer-goals"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "iced-x86",
+ "serde",
+ "serde_json",
+ "sledgehammer-index",
+ "sledgehammer-scan",
 ]
 
 [[package]]

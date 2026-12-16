@@ -83,6 +83,7 @@ pub use sledgehammer_diff::{
     calibration, held_out, library_match, match_builds, pack_verify, patch, regen, registry_carry,
     repair, roads, struct_diff,
 };
+pub use sledgehammer_goals::{export_bundle, goals, goals_ops};
 pub use sledgehammer_index::{
     access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
     contract, decode, dehash, discover, evidence, flow, ghidra, initializers, inventory, leaf,
@@ -104,9 +105,6 @@ pub mod differential;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
-pub mod export_bundle;
-pub mod goals;
-pub mod goals_ops;
 pub mod lifecycle;
 pub mod narration_report;
 pub mod narration_trials;

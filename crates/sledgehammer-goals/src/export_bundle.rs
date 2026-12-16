@@ -34,12 +34,9 @@ use sledgehammer_scan::{
     RUNTIME_TABLE_SCHEMA,
 };
 
-use crate::{
-    evidence::parse_field,
-    goals::{open_or_init_project, Goal, GoalCatalog, GoalStatus},
-    naming::file_sha256,
-    project::Project,
-    shrt_writer::pack,
+use crate::goals::{open_or_init_project, Goal, GoalCatalog, GoalStatus};
+use sledgehammer_index::{
+    evidence::parse_field, naming::file_sha256, project::Project, shrt_writer::pack,
     watch_observation::validate_domain,
 };
 
