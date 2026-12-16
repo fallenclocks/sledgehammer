@@ -302,7 +302,7 @@ pub fn launch(args: &[String]) -> Result<Option<Assistant>, &'static str> {
     let (project, rest) = args.split_first().ok_or(USAGE)?;
     let dir = std::path::absolute(project).map_err(|_| STALE)?;
     let data = snapshot(&dir, &json!({}))?;
-    let (activity, rest) = match rest {
+    let (activity, pinned, rest) = match rest {
         [flag, pin, tail @ ..] if flag == "--pin" => {
             if data["pin"] != *pin {
                 return Err(STALE);
@@ -316,12 +316,12 @@ pub fn launch(args: &[String]) -> Result<Option<Assistant>, &'static str> {
                         "local-check" if remaining.is_empty() => Client::LocalCheck,
                         _ => return Err(USAGE),
                     };
-                    (Some((label, client)), remaining)
+                    (Some((label, client)), true, remaining)
                 }
-                _ => (None, tail),
+                _ => (None, true, tail),
             }
         }
-        _ => (None, rest),
+        _ => (None, false, rest),
     };
     let server = Assistant {
         dir,
@@ -329,7 +329,9 @@ pub fn launch(args: &[String]) -> Result<Option<Assistant>, &'static str> {
         activity: activity.map(|(_, client)| client),
     };
     match rest {
-        [] => return Ok(Some(server)),
+        // Serving needs the pin the client was configured with. Without one the
+        // server would answer from whatever snapshot is current at startup.
+        [] if pinned => return Ok(Some(server)),
         [flag] if flag == "--describe" && activity.is_none() => {
             println!("{}", server.initialize(&Value::Null)["serverInfo"])
         }

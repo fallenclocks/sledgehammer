@@ -219,6 +219,13 @@ fn check_assistant(out: &std::path::Path, disk: &Value) {
         .unwrap()
         .status
         .success());
+    // Serving without a pin would answer from whatever snapshot is current.
+    let unpinned = assistant_command(out)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!unpinned.status.success());
+    assert!(unpinned.stdout.is_empty());
     let snippet = assistant_command(out)
         .args(["--client-config", "claude"])
         .output()
