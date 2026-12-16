@@ -73,7 +73,7 @@ pub mod watch_promote;
 #[cfg(windows)]
 pub use harvest::{
     copy_main_module, copy_main_module_with_holes, AddressDbSummary, HarvestOptions,
-    HarvestSummary, Harvester,
+    HarvestSummary, Harvester, LiveRegistriesSummary,
 };
 #[cfg(windows)]
 pub use live::{LiveServer, SessionLink};

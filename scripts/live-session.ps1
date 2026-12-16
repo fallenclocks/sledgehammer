@@ -37,6 +37,23 @@
   and sledgehammer.memory-db-report/1 report during harvest passes
   (default $true; pass -RecordAddressDb:$false to disable).
 
+.PARAMETER RecordLiveRegistries
+  Also emit runtime-populated descriptor registries (sledgehammer.live-registries/1,
+  zero code bytes) during harvest passes (default $true; pass -RecordLiveRegistries:$false
+  to disable).
+
+.PARAMETER HarvestOnly
+  Single-boot dump-first harvest mode: waits for the first in-process harvest pass
+  (harvest_image + optional structure/address-db/live-registries) and closes the game
+  automatically so you can feed the output straight into `sledgehammer-discover run --harvest`.
+
+.PARAMETER EnginePack
+  Optional engine pack JSON to check hazards against before launching (in addition to
+  all packs under packs\*.json).
+
+.PARAMETER Title
+  Optional engine-pack title ID override for the pre-launch hazard check.
+
 .PARAMETER RecordStructureMaxFunctions
   Maximum functions included in the live structure harvest pass (default 5000).
 
@@ -78,6 +95,10 @@ param(
     [int]$HarvestEvery = 0,
     [switch]$RecordStructure = $true,
     [switch]$RecordAddressDb = $true,
+    [switch]$RecordLiveRegistries = $true,
+    [switch]$HarvestOnly,
+    [string]$EnginePack = '',
+    [string]$Title = '',
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$RecordAudio,
@@ -133,6 +154,83 @@ if ($Exe) {
     }
 }
 
+$discoverExe = 'sledgehammer-discover'
+foreach ($toolCandidate in @(
+    (Join-Path $selftestDir 'tools\sledgehammer-discover.exe'),
+    (Join-Path $repoRoot 'target\release\sledgehammer-discover.exe'),
+    (Join-Path $repoRoot 'target\debug\sledgehammer-discover.exe')
+)) {
+    if (Test-Path -LiteralPath $toolCandidate) {
+        $discoverExe = $toolCandidate
+        break
+    }
+}
+
+# Dynamic engine-pack hazard pre-check before ever launching the game.
+if ($resolvedExe) {
+    $packFiles = @()
+    $repoPacksDir = Join-Path $repoRoot 'packs'
+    if (Test-Path -LiteralPath $repoPacksDir) {
+        $packFiles += @(Get-ChildItem -LiteralPath $repoPacksDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+    }
+    if ($EnginePack) {
+        if (-not (Test-Path -LiteralPath $EnginePack)) {
+            throw "Engine pack not found: $EnginePack"
+        }
+        $resolvedPack = (Resolve-Path -LiteralPath $EnginePack).Path
+        if ($packFiles -notcontains $resolvedPack) {
+            $packFiles += $resolvedPack
+        }
+    }
+    if ($packFiles.Count -gt 0 -and (Test-Path -LiteralPath $discoverExe)) {
+        $idArgs = @('identify', $resolvedExe)
+        foreach ($pf in $packFiles) {
+            $idArgs += @('--pack', $pf)
+        }
+        if ($gameDir) {
+            $idArgs += @('--install', $gameDir)
+        }
+        if ($Title) {
+            $idArgs += @('--title', $Title)
+        }
+        $idArgs += '--json'
+        $idRaw = & $discoverExe @idArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Engine-pack hazard check failed (identify exit $LASTEXITCODE)."
+        }
+        $idReport = ($idRaw -join "`n") | ConvertFrom-Json
+        foreach ($pm in @($idReport.packs)) {
+            if (-not $pm.applies) { continue }
+            $effects = @($pm.effects)
+            if ($effects -contains 'refuse_all') {
+                throw "Engine pack '$($pm.pack)' declares refuse_all for this title; nothing was launched."
+            }
+            if ($effects -contains 'refuse_discovery_probes') {
+                $titleDesc = if ($pm.title) { "title '$($pm.title)'" } else { 'an unlisted title' }
+                throw "Engine pack '$($pm.pack)' refuses live discovery probes / in-memory harvests for $titleDesc. Offline file indexing remains available."
+            }
+            if ($effects -contains 'require_firewall_block') {
+                Write-Warning "Engine pack '$($pm.pack)' requires an outbound Windows Firewall block before running live sessions."
+            }
+            if ($effects -contains 'warn') {
+                Write-Warning "Engine pack '$($pm.pack)' carries a warning hazard for this title."
+            }
+        }
+    }
+}
+
+if ($HarvestOnly) {
+    if (-not $PSBoundParameters.ContainsKey('Duration')) {
+        $Duration = 300
+    }
+    if (-not $PSBoundParameters.ContainsKey('HarvestEvery')) {
+        $HarvestEvery = 0
+    }
+    if ($HarvestSeconds -le 0) {
+        throw '-HarvestOnly requires -HarvestSeconds > 0.'
+    }
+}
+
 if (-not $BinDir) {
     foreach ($candidate in @(
         (Join-Path $selftestDir 'bin'),
@@ -171,6 +269,8 @@ if ($exeRel) { $params.ExeRel = $exeRel }
 if ($BinDir) { $params.BinDir = $BinDir }
 if ([bool]$RecordStructure) { $params.RecordStructure = $true }
 if ([bool]$RecordAddressDb) { $params.RecordAddressDb = $true }
+if ([bool]$RecordLiveRegistries) { $params.RecordLiveRegistries = $true }
+if ([bool]$HarvestOnly) { $params.HarvestOnly = $true }
 if ([bool]$RecordAudio) { $params.RecordAudio = $true }
 if ($PlayScript) { $params.PlayScript = $PlayScript }
 if ([bool]$PlayStartNow) { $params.PlayStartNow = $true }
@@ -204,31 +304,21 @@ if ($newRun -and $newRun.Count -gt 0) {
     $structureFile = $null
     $addressDbFile = $null
     $addressDbReportFile = $null
+    $liveRegistriesFile = $null
     $wavFile = $null
     $audioSidecar = $null
 
     if (Test-Path -LiteralPath $recordDir) {
         $traceFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.shtrace' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $harvestFile = Get-ChildItem -LiteralPath $recordDir -Filter 'harvest-*.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' } |
+            Where-Object { $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json' } |
             Select-Object -First 1
         $structureFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $addressDbFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.address-db.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $addressDbReportFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.address-db.report.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $liveRegistriesFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.live-registries.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $wavFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.wav' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $audioSidecar = Get-ChildItem -LiteralPath $recordDir -Filter '*.audio.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    }
-
-    $discoverExe = 'sledgehammer-discover'
-    foreach ($toolCandidate in @(
-        (Join-Path $selftestDir 'tools\sledgehammer-discover.exe'),
-        (Join-Path $repoRoot 'target\release\sledgehammer-discover.exe'),
-        (Join-Path $repoRoot 'target\debug\sledgehammer-discover.exe')
-    )) {
-        if (Test-Path -LiteralPath $toolCandidate) {
-            $discoverExe = $toolCandidate
-            break
-        }
     }
 
     $rootArg = if ($gameDir) { "`"$gameDir`"" } else { '"<path-to-game-folder>"' }
@@ -236,6 +326,7 @@ if ($newRun -and $newRun.Count -gt 0) {
     $traceArg = if ($traceFile) { "`"$($traceFile.FullName)`"" } else { "`"$(Join-Path $recordDir '<nonce>.shtrace')`"" }
     $harvestArg = if ($harvestFile) { "`"$($harvestFile.FullName)`"" } else { "`"$(Join-Path $recordDir 'harvest-<nonce>.json')`"" }
     $structArg = if ($structureFile) { "`"$($structureFile.FullName)`"" } else { "`"$(Join-Path $recordDir '<nonce>.structure.json')`"" }
+    $liveRegArg = if ($liveRegistriesFile) { "`"$($liveRegistriesFile.FullName)`"" } else { '' }
     $wavArg = if ($wavFile) { "`"$($wavFile.FullName)`"" } else { "`"$(Join-Path $recordDir '<nonce>.wav')`"" }
     $audioArg = if ($audioSidecar) { "`"$($audioSidecar.FullName)`"" } else { "`"$(Join-Path $recordDir '<nonce>.audio.json')`"" }
     $transcriptName = if ($wavFile) { "$($wavFile.BaseName).json" } else { '<nonce>.json' }
@@ -260,13 +351,18 @@ if ($newRun -and $newRun.Count -gt 0) {
     if ($structureFile) { Write-Host "    structure/2: $($structureFile.FullName)" }
     if ($addressDbFile) { Write-Host "    address-db:  $($addressDbFile.FullName)" }
     if ($addressDbReportFile) { Write-Host "    memory rep:  $($addressDbReportFile.FullName)" }
+    if ($liveRegistriesFile) { Write-Host "    live reg:    $($liveRegistriesFile.FullName)" }
     if ($wavFile) { Write-Host "    audio wav:   $($wavFile.FullName)" }
     if ($audioSidecar) { Write-Host "    audio sync:  $($audioSidecar.FullName)" }
 
     Write-Host ''
     Write-Host '==> Offline next steps' -ForegroundColor Cyan
-    Write-Host '  0. Import all build-verified live artifacts into a private Sledgehammer project:'
-    Write-Host "     `"$discoverExe`" run $rootArg --out $projectOutArg --exe $exeArg --exe-only --recordings `"$runDir`""
+    $hybridCmd = "`"$discoverExe`" run $rootArg --out $projectOutArg --exe $exeArg --exe-only --harvest $harvestArg"
+    if ($liveRegArg) { $hybridCmd += " --live-registries $liveRegArg" }
+    if ($EnginePack) { $hybridCmd += " --engine-pack `"$EnginePack`"" }
+    if (-not $HarvestOnly) { $hybridCmd += " --recordings `"$runDir`"" }
+    Write-Host '  0. Index in Hybrid Dump-First Offline Mode (using the verified single-boot harvest):'
+    Write-Host "     $hybridCmd"
     if ($wavFile -or $audioSidecar -or [bool]$RecordAudio) {
         Write-Host '  1. Transcribe narration audio offline (e.g. whisper) and align with trace:'
         Write-Host "     whisper $wavArg --model small --output_format json --output_dir `"$recordDir`""

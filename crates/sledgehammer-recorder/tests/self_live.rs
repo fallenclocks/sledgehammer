@@ -238,6 +238,9 @@ struct Command {
     category: *const std::ffi::c_char,
     handler: Slot,
     flags: u64,
+    // Fill the default 8-word (64-byte) descriptor scan window with constant zeros so
+    // `read_registries` never reads past into unrelated neighboring heap allocations.
+    _pad: [u64; 3],
 }
 
 #[repr(C)]
@@ -246,18 +249,29 @@ struct Field {
     name: *const std::ffi::c_char,
     offset: u64,
     size: u64,
+    // Fill the default 8-word (64-byte) descriptor scan window with constant zeros so
+    // `read_registries` never mistakes neighboring heap metadata for a second offset column.
+    _pad: [u64; 4],
 }
 
-/// Overwrites the stack below the caller, where values built for `Box::new` left their
-/// copies.
+#[allow(clippy::vec_box)] // Each descriptor is intentionally its own heap allocation.
+struct SendDescriptors {
+    _commands: Vec<Box<Command>>,
+    _fields: Vec<Box<Field>>,
+}
+
+// SAFETY: Owned test descriptor allocations whose pointers reference `'static` C-strings,
+// vtables, and function items; transferred once after the builder thread exits.
+unsafe impl Send for SendDescriptors {}
+
 #[inline(never)]
-fn scrub_stack() {
-    let mut buf = [0u8; 64 * 1024];
-    for b in &mut buf {
-        // SAFETY: A write to a local through a valid reference; volatile so it stays.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::hint::black_box(&buf);
+fn command_vtable_va() -> u64 {
+    std::ptr::addr_of!(COMMAND_VTABLE) as u64
+}
+
+#[inline(never)]
+fn field_vtable_va() -> u64 {
+    std::ptr::addr_of!(FIELD_VTABLE) as u64
 }
 
 #[test]
@@ -284,34 +298,39 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
         (c"position", 0x40),
     ];
     let category = c"gameplay";
-    let registered: Vec<Box<Command>> = commands
-        .iter()
-        .map(|(name, handler)| {
-            Box::new(Command {
-                vtable: &raw const COMMAND_VTABLE,
-                name: name.as_ptr(),
-                category: category.as_ptr(),
-                handler: *handler,
-                flags: 1,
+    // Build the heap descriptor objects on a short-lived thread so Windows unmaps the
+    // builder's entire stack before the live reader scans process memory: stale copies in
+    // this thread's own frame would otherwise join the group with torn fields.
+    let descriptors = std::thread::spawn(move || {
+        let _commands: Vec<Box<Command>> = commands
+            .iter()
+            .map(|(name, handler)| {
+                Box::new(Command {
+                    vtable: &raw const COMMAND_VTABLE,
+                    name: name.as_ptr(),
+                    category: category.as_ptr(),
+                    handler: *handler,
+                    flags: 1,
+                    _pad: [0; 3],
+                })
             })
-        })
-        .collect();
-    let reflected: Vec<Box<Field>> = fields
-        .iter()
-        .map(|(name, offset)| {
-            Box::new(Field {
-                vtable: &raw const FIELD_VTABLE,
-                name: name.as_ptr(),
-                offset: *offset,
-                size: 4,
+            .collect();
+        let _fields: Vec<Box<Field>> = fields
+            .iter()
+            .map(|(name, offset)| {
+                Box::new(Field {
+                    vtable: &raw const FIELD_VTABLE,
+                    name: name.as_ptr(),
+                    offset: *offset,
+                    size: 4,
+                    _pad: [0; 4],
+                })
             })
-        })
-        .collect();
-
-    // Each `Box::new(Command { .. })` builds its value on this thread's stack first, and
-    // the reader scans every thread's private memory except the server's own stack: the
-    // stale stack copies would join the group with torn fields and spoil its reading.
-    scrub_stack();
+            .collect();
+        SendDescriptors { _commands, _fields }
+    })
+    .join()
+    .unwrap();
     let mut server = LiveServer::start(REGISTRY_PIPE, std::env::current_exe().unwrap()).unwrap();
     let r = exchange_on(
         REGISTRY_PIPE,
@@ -335,7 +354,7 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
             .clone()
     };
 
-    let g = group(std::ptr::addr_of!(COMMAND_VTABLE) as u64);
+    let g = group(command_vtable_va());
     assert_eq!(g["value_kind"], "function", "{g}");
     assert_eq!(
         (g["name_field"].as_u64(), g["value_field"].as_u64()),
@@ -358,7 +377,7 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
         );
     }
 
-    let g = group(std::ptr::addr_of!(FIELD_VTABLE) as u64);
+    let g = group(field_vtable_va());
     assert_eq!(g["value_kind"], "offset", "{g}");
     for (name, offset) in fields {
         let name = name.to_str().unwrap();
@@ -371,7 +390,7 @@ fn live_descriptor_objects_are_grouped_by_class_and_read() {
             "{name}: {g}"
         );
     }
-    drop((registered, reflected));
+    drop(descriptors);
 }
 
 #[test]

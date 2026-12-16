@@ -21,6 +21,7 @@ use sledgehammer_discover::address_db::AddressDb;
 use sledgehammer_discover::live::{
     harvest_image, harvest_structure_with_catalog, Harvest, MergeCounts,
 };
+use sledgehammer_discover::live_registry::ModuleMap;
 use sledgehammer_discover::memory_db::{harvest_memory_db, merge_passes, PlaintextCounts};
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -58,6 +59,9 @@ pub struct HarvestSummary {
     /// (`sledgehammer_discover::memory_db`), and the functions in the merged database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_db: Option<AddressDbSummary>,
+    /// With live descriptor registries requested: accepted groups and entries captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_registries: Option<LiveRegistriesSummary>,
 }
 
 /// The address-database part of one pass, in counts.
@@ -67,6 +71,17 @@ pub struct AddressDbSummary {
     pub pass: PlaintextCounts,
     /// Functions in the database after merging every pass.
     pub functions: usize,
+}
+
+/// The live descriptor-registry part of one pass, in counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LiveRegistriesSummary {
+    /// Accepted descriptor groups (unique vtable + unambiguous name/value fields).
+    pub groups: usize,
+    /// Total name/value entries across all accepted groups.
+    pub entries: usize,
+    /// Groups with enough objects that were rejected as ambiguous.
+    pub rejected: usize,
 }
 
 /// What a harvest writes besides the harvest file.
@@ -81,6 +96,9 @@ pub struct HarvestOptions {
     /// passes. Its report (`sledgehammer.memory-db-report/1`, `image_source: memory`)
     /// goes next to it as `<stem>.report.json`.
     pub address_db_out: Option<PathBuf>,
+    /// Build-bound runtime-populated descriptor registries (`sledgehammer.live-registries/1`,
+    /// zero code bytes), scanned from process heap/data after dropping the private module copy.
+    pub live_registries_out: Option<PathBuf>,
 }
 
 type Results = Arc<Mutex<Vec<Result<HarvestSummary, String>>>>;
@@ -133,6 +151,7 @@ impl Harvester {
                 structure_out,
                 max_structure_functions,
                 address_db_out: None,
+                live_registries_out: None,
             },
             exe,
             first,
@@ -303,9 +322,29 @@ fn run(
         Some(_) => Some(harvest_memory_db(&image, sha, &holes)?),
         None => None,
     };
+    let registry_map = options
+        .live_registries_out
+        .as_ref()
+        .map(|_| ModuleMap::from_image(base, &image, true));
     let image_bytes = copy.len() as u64;
     drop(image);
     drop(copy);
+    // Scan heap/data descriptor objects only after dropping the private module copy
+    // so our own copy buffer is never scanned as heap.
+    let live_registries = match (&options.live_registries_out, registry_map) {
+        (Some(path), Some(map)) => {
+            let report = crate::live::scan_live_registries(&map, sha, 4);
+            report.validate_for(sha)?;
+            write_json_atomic(path, &report)?;
+            let entries = report.scan.groups.iter().map(|g| g.entries.len()).sum();
+            Some(LiveRegistriesSummary {
+                groups: report.scan.groups.len(),
+                entries,
+                rejected: report.scan.rejected.len(),
+            })
+        }
+        _ => None,
+    };
     let added = match merged {
         Some(m) => m.merge(h)?,
         None => {
@@ -360,6 +399,7 @@ fn run(
         added,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         address_db,
+        live_registries,
     })
 }
 

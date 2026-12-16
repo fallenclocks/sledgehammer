@@ -45,7 +45,9 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadStackLimits,
 };
 
-use sledgehammer_discover::live_registry::{read_registries, ModuleMap, RegistryOptions};
+use sledgehammer_discover::live_registry::{
+    read_registries, LiveRegistriesReport, ModuleMap, RegistryOptions, LIVE_REGISTRIES_SCHEMA,
+};
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
 
 use crate::memscan::{Memory, Scanner, ValueType};
@@ -365,14 +367,16 @@ impl GuardedMemory for GuardedProcess {
     }
 }
 
-/// Reads the registries of the main module from its descriptor objects.
-fn registries(mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<Value, String> {
-    let map = {
-        let (base, copy, _) = crate::harvest::copy_main_module()?;
-        let image = sledgehammer_scan::PeImage::from_mapped(&copy, base)
-            .map_err(|e| format!("main module: {e}"))?;
-        ModuleMap::from_image(base, &image, true)
-        // The copy is dropped here, before the scan, so it is not read as heap.
+/// Scans live heap and module writable memory for runtime-populated descriptor
+/// registries behind `map`'s vtables. Caller must drop any private copy of the main
+/// module BEFORE calling this so the copy is never mistaken for heap objects.
+pub(crate) fn scan_live_registries(
+    map: &ModuleMap,
+    exe_sha256: &str,
+    min_objects: usize,
+) -> LiveRegistriesReport {
+    let mem = ProcessMemory {
+        module: main_module(),
     };
     let exclude = mem.exclude();
     let regions: Vec<(u64, usize)> = mem
@@ -387,7 +391,24 @@ fn registries(mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<V
         min_objects: min_objects.max(2),
         ..RegistryOptions::default()
     };
-    let mut scan = read_registries(&GuardedProcess, &regions, &map, &options);
+    let scan = read_registries(&GuardedProcess, &regions, map, &options);
+    LiveRegistriesReport {
+        schema: LIVE_REGISTRIES_SCHEMA.to_owned(),
+        build: exe_sha256.to_ascii_lowercase(),
+        scan,
+    }
+}
+
+/// Reads the registries of the main module from its descriptor objects.
+fn registries(_mem: &ProcessMemory, min_objects: usize, limit: usize) -> Result<Value, String> {
+    let map = {
+        let (base, copy, _) = crate::harvest::copy_main_module()?;
+        let image = sledgehammer_scan::PeImage::from_mapped(&copy, base)
+            .map_err(|e| format!("main module: {e}"))?;
+        ModuleMap::from_image(base, &image, true)
+        // The copy is dropped here, before the scan, so it is not read as heap.
+    };
+    let mut scan = scan_live_registries(&map, "", min_objects).scan;
     let mut totals = Vec::with_capacity(scan.groups.len());
     for group in &mut scan.groups {
         totals.push(group.entries.len());

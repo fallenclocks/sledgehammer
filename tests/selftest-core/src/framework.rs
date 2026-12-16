@@ -425,6 +425,10 @@ impl TestCore {
                     .plan
                     .record_address_db
                     .then(|| dir.join(format!("{}.address-db.json", self.plan.nonce))),
+                live_registries_out: self
+                    .plan
+                    .record_live_registries
+                    .then(|| dir.join(format!("{}.live-registries.json", self.plan.nonce))),
             };
             let harvest_res = Harvester::start_with_options(
                 file,
@@ -838,12 +842,20 @@ impl TestCore {
         for r in results {
             match r {
                 Ok(s) => {
+                    let live_reg_note = match &s.live_registries {
+                        Some(lr) => format!(
+                            ", {} live registry groups ({} entries)",
+                            lr.groups, lr.entries
+                        ),
+                        None => String::new(),
+                    };
                     let detail = format!(
-                        "pass {}: {} strings, {} classes, {} registries, {} call edges (added {} strings, {} call edges); {} MB copied ({} KB unreadable) in {} s",
+                        "pass {}: {} strings, {} classes, {} registries{}, {} call edges (added {} strings, {} call edges); {} MB copied ({} KB unreadable) in {} s",
                         s.pass,
                         s.strings,
                         s.classes,
                         s.registries,
+                        live_reg_note,
                         s.call_edges,
                         s.added.strings,
                         s.added.call_edges,
