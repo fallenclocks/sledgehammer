@@ -1235,3 +1235,127 @@ fn decompile_target_advertised_and_fails_closed_without_exe_or_toolchain() {
     assert_eq!(bad_goal["isError"], true, "{bad_goal}");
     assert!(bad_goal.to_string().contains("unknown goal"), "{bad_goal}");
 }
+
+#[test]
+fn mcp_hitl_judge_self_replication_and_approval_boundary() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+
+    // MCP MUST advertise judge/replication/request/check tools, and NEVER expose any approve/decide tool!
+    for tool in [
+        "judge_goal",
+        "record_replication",
+        "request_approval",
+        "check_approvals",
+    ] {
+        assert!(server.advertises(tool), "missing MCP tool {tool}");
+    }
+    for forbidden in ["approve_goal", "decide_approval", "approval_decide"] {
+        assert!(
+            !server.advertises(forbidden),
+            "MCP must never advertise maintainer approval tool {forbidden}"
+        );
+    }
+
+    // Propose a single-pattern verified Lead on `ui.map.open` -> judge reports `needs_self_replication`.
+    let exe_bytes = fs::read(&tp.exe_path).unwrap();
+    let img = sledgehammer_scan::PeImage::from_file_bytes(&exe_bytes).unwrap();
+    let bytes = img
+        .read(sledgehammer_scan::Rva(tp.fn_map_open), 16)
+        .unwrap();
+    let pat_str = bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "signatures": [{ "kind": "pattern", "pattern": pat_str, "offset": 0 }],
+            "counterevidence": "Checked fn_player_update; it only manipulates health offsets, not map UI.",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "Sole function referencing OpenWorldMapDialog",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_map_open)
+            }]
+        }),
+    );
+    call_ok(
+        &mut server,
+        "verify_candidates",
+        json!({ "goal_id": "ui.map.open" }),
+    );
+
+    let j1 = call_ok(
+        &mut server,
+        "judge_goal",
+        json!({ "goal_id": "ui.map.open" }),
+    );
+    assert_eq!(
+        j1["judgements"][0]["tier"], "needs_self_replication",
+        "{j1}"
+    );
+
+    // Submitting before self-replication bounces cleanly.
+    let bounced = call_ok(
+        &mut server,
+        "request_approval",
+        json!({
+            "goal_id": "ui.map.open",
+            "summary": "Map open handler ready"
+        }),
+    );
+    assert_eq!(bounced["outcome"], "bounced", "{bounced}");
+
+    // Log an inconclusive self-replication with a human test suggestion -> escalates to `needs_human_judgement`.
+    let rep = call_ok(
+        &mut server,
+        "record_replication",
+        json!({
+            "goal_id": "ui.map.open",
+            "strategy": "rival_elimination",
+            "hypothesis": "Only ui.map.open should be invoked when pressing the map toggle key.",
+            "command": format!("function_inspect 0x{:X}", tp.fn_map_open),
+            "outcome": "inconclusive",
+            "summary": "Static callers are indirect; live toggle press needed to be 100% sure.",
+            "evidence_refs": [format!("fn:0x{:08X}", tp.fn_map_open)],
+            "suggested_human_test": "Open the world map in-game while recording a short trace to confirm 0xRVA fires."
+        }),
+    );
+    assert_eq!(rep["judgement"]["tier"], "needs_human_judgement", "{rep}");
+
+    let queued = call_ok(
+        &mut server,
+        "request_approval",
+        json!({
+            "goal_id": "ui.map.open",
+            "summary": "Need maintainer confirmation after inconclusive static caller check"
+        }),
+    );
+    assert_eq!(queued["outcome"], "queued", "{queued}");
+    assert_eq!(
+        queued["request"]["tier"], "needs_human_judgement",
+        "{queued}"
+    );
+    assert_eq!(
+        queued["request"]["testing_suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let queue = call_ok(
+        &mut server,
+        "check_approvals",
+        json!({ "pending_only": true }),
+    );
+    assert_eq!(queue["counts"]["pending_needs_decision"], 1, "{queue}");
+    assert_eq!(queue["counts"]["pending_clear"], 0, "{queue}");
+}

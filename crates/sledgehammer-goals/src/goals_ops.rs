@@ -16,6 +16,11 @@ use sledgehammer_scan::{
     BytePattern, HookPreference, PeImage, Rva, TargetKind,
 };
 
+use crate::approvals::{
+    judge_catalog, load_approval_queue, read_replications, record_replication_attempt,
+    submit_approval_request, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
+    ReplicationStrategy, RivalOption, SubmitApprovalRequest,
+};
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
     EvidenceStance, Goal, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
@@ -1773,6 +1778,29 @@ impl GoalWorkspace {
                 };
                 self.catalog.record_static_evidence(gid, ev_item)?;
                 self.save_goals()?;
+                let _ = record_replication_attempt(
+                    &self.project_dir,
+                    NewReplicationAttempt {
+                        goal_id: gid.clone(),
+                        strategy: ReplicationStrategy::GhidraPcode,
+                        hypothesis: format!(
+                            "Targeted Ghidra SSA P-Code at 0x{:X} should confirm parameter count and field/call structure.",
+                            parsed.rva
+                        ),
+                        command: format!("goals decompile --rva 0x{:X} --goal {gid}", parsed.rva),
+                        outcome: ReplicationOutcome::Confirmed,
+                        summary: format!(
+                            "Verified P-Code structure receipt {}: {} param(s), {} field site(s), {} call(s).",
+                            &receipt_sha256[..12],
+                            param_count,
+                            func.sites.len(),
+                            func.calls.len()
+                        ),
+                        evidence_refs: vec![source_ref.clone()],
+                        suggested_human_test: None,
+                        recorded_by: "auto:decompile".into(),
+                    },
+                );
                 Some(json!({
                     "goal_id": gid,
                     "attached": true,
@@ -2138,6 +2166,43 @@ impl GoalWorkspace {
                     } else {
                         failed += 1;
                     }
+                    let unique_kinds: BTreeSet<&str> = sig_kinds.iter().copied().collect();
+                    let _ = record_replication_attempt(
+                        &self.project_dir,
+                        NewReplicationAttempt {
+                            goal_id: id.clone(),
+                            strategy: ReplicationStrategy::OrthogonalSignature,
+                            hypothesis: format!(
+                                "Synthesized fallback signatures for 0x{target_rva:X} should resolve uniquely on the exact build."
+                            ),
+                            command: format!("goals auto-sig --goal {id}"),
+                            outcome: if verify.ok && unique_kinds.len() >= 2 {
+                                ReplicationOutcome::Confirmed
+                            } else if verify.ok {
+                                ReplicationOutcome::Inconclusive
+                            } else {
+                                ReplicationOutcome::Failed
+                            },
+                            summary: if verify.ok {
+                                format!(
+                                    "Verified {after} signature(s) across {} kind(s): {}.",
+                                    unique_kinds.len(),
+                                    unique_kinds.into_iter().collect::<Vec<_>>().join(", ")
+                                )
+                            } else {
+                                format!("Signature verification failed: {}", verify.errors.join("; "))
+                            },
+                            evidence_refs: vec![format!("fn:0x{target_rva:08X}")],
+                            suggested_human_test: if !verify.ok {
+                                Some(format!(
+                                    "Inspect 0x{target_rva:X} and verify whether a live watchpoint or trace locates a cleaner anchor."
+                                ))
+                            } else {
+                                None
+                            },
+                            recorded_by: "auto:auto_sig".into(),
+                        },
+                    );
                     results.push(json!({
                         "goal_id": id,
                         "rva": format!("0x{target_rva:X}"),
@@ -2376,6 +2441,190 @@ impl GoalWorkspace {
             "warnings": warnings,
             "note": "Read-only preview. Only Approved goals emit active bindings; Held goals emit tombstones; Pending/Lead/ObservedLive goals stay excluded until verified and approved by the maintainer.",
         }))
+    }
+
+    /// Evaluates one goal (or all open goals) through the deterministic 4-stage judgement engine.
+    ///
+    /// # Errors
+    /// Returns an error if `goals.json` or `approvals/replications.jsonl` cannot be read, or if
+    /// `goal_id` is unknown.
+    pub fn judge_goals(&mut self, args: &Value) -> Result<Value, String> {
+        self.reload_goals()?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let replications = read_replications(&self.project_dir)?;
+        let judgements = judge_catalog(&self.catalog, &replications, goal_id)?;
+        let mut by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for j in &judgements {
+            *by_tier.entry(j.tier.as_str()).or_default() += 1;
+        }
+        Ok(json!({
+            "build": self.build,
+            "revision": self.revision,
+            "evaluated": judgements.len(),
+            "by_tier": by_tier,
+            "judgements": judgements,
+        }))
+    }
+
+    /// Logs one autonomous self-replication or falsification attempt into `<project>/approvals/replications.jsonl`.
+    ///
+    /// # Errors
+    /// Fails closed on unknown goals, invalid strategy/outcome, or unsafe/empty text fields.
+    pub fn record_replication(&mut self, args: &Value, recorded_by: &str) -> Result<Value, String> {
+        self.reload_goals()?;
+        let goal_id = str_arg(args, "goal_id")?.to_owned();
+        let strategy = ReplicationStrategy::parse(str_arg(args, "strategy")?)?;
+        let hypothesis = str_arg(args, "hypothesis")?.to_owned();
+        let command = str_arg(args, "command")?.to_owned();
+        let outcome = ReplicationOutcome::parse(str_arg(args, "outcome")?)?;
+        let summary = str_arg(args, "summary")?.to_owned();
+        let evidence_refs: Vec<String> = match args.get("evidence_refs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "evidence_refs entries must be strings".to_owned())
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("evidence_refs must be an array of strings".into()),
+        };
+        let suggested_human_test = args
+            .get("suggested_human_test")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let attempt = record_replication_attempt(
+            &self.project_dir,
+            NewReplicationAttempt {
+                goal_id: goal_id.clone(),
+                strategy,
+                hypothesis,
+                command,
+                outcome,
+                summary,
+                evidence_refs,
+                suggested_human_test,
+                recorded_by: recorded_by.to_owned(),
+            },
+        )?;
+        let replications = read_replications(&self.project_dir)?;
+        let goal = self
+            .catalog
+            .get(&goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        let updated_judgement = crate::approvals::judge_goal(&self.catalog, goal, &replications);
+        Ok(json!({
+            "attempt": attempt,
+            "judgement": updated_judgement,
+        }))
+    }
+
+    /// Runs the deterministic 4-stage judge and submits a validated approval request to
+    /// `<project>/approvals/requests.jsonl` (or bounces back with concrete research/replication steps).
+    ///
+    /// # Errors
+    /// Fails closed on unknown/approved goals, invalid request kind/rivals, or missing testing
+    /// suggestions when escalating to `NeedsHumanJudgement`.
+    pub fn request_approval(&mut self, args: &Value, requested_by: &str) -> Result<Value, String> {
+        self.reload_goals()?;
+        let goal_id = str_arg(args, "goal_id")?.to_owned();
+        let kind = match args.get("kind").and_then(Value::as_str) {
+            Some(raw) => ApprovalRequestKind::parse(raw)?,
+            None => ApprovalRequestKind::ApproveGoal,
+        };
+        let summary = str_arg(args, "summary")?.to_owned();
+        let counterevidence = args
+            .get("counterevidence")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let testing_suggestions: Vec<String> = match args.get("testing_suggestions") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "testing_suggestions entries must be strings".to_owned())
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("testing_suggestions must be an array of strings".into()),
+        };
+        let rival_options: Vec<RivalOption> = match args.get("rival_options") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    let rva = v.get("rva").and_then(parse_rva_value).ok_or_else(|| {
+                        "each rival_option requires a hex or integer 'rva'".to_owned()
+                    })?;
+                    let label = v
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "each rival_option requires a string 'label'".to_owned())?
+                        .to_owned();
+                    let summary = v
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "each rival_option requires a string 'summary'".to_owned())?
+                        .to_owned();
+                    Ok(RivalOption {
+                        rva,
+                        label,
+                        summary,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+            Some(_) => return Err("rival_options must be an array of objects".into()),
+        };
+
+        let outcome = submit_approval_request(
+            &self.project_dir,
+            SubmitApprovalRequest {
+                goal_id,
+                kind,
+                summary,
+                counterevidence,
+                rival_options,
+                testing_suggestions,
+                requested_by: requested_by.to_owned(),
+            },
+        )?;
+        serde_json::to_value(&outcome).map_err(|e| format!("serialize approval outcome: {e}"))
+    }
+
+    /// Reads pending and decided approval queue items from `<project>/approvals/`.
+    ///
+    /// # Errors
+    /// Fails closed if the approval queue files are malformed or symlinked.
+    pub fn check_approvals(&mut self, args: &Value) -> Result<Value, String> {
+        self.reload_goals()?;
+        let pending_only = args
+            .get("pending_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let filter_req_id = args
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut snap = load_approval_queue(&self.project_dir)?;
+        if let Some(req_id) = filter_req_id {
+            snap.pending_clear.retain(|r| r.id == req_id);
+            snap.pending_needs_decision.retain(|r| r.id == req_id);
+            snap.stale_requests.retain(|r| r.id == req_id);
+            snap.decided.retain(|d| d.request.id == req_id);
+        }
+        if pending_only {
+            snap.decided.clear();
+            snap.stale_requests.clear();
+        }
+        serde_json::to_value(&snap).map_err(|e| format!("serialize approval queue: {e}"))
     }
 }
 
