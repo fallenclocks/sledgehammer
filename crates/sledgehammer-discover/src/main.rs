@@ -4720,8 +4720,11 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
         Some("struct-slice") => {
             "Usage: sledgehammer-discover goals struct-slice --project <dir> [--rva <0x...>] [--owner <class>] [--base-reg 0..15] [--insn-rva <0x...>] [--exe <game.exe>] [--limit N] [--redact] [--json]"
         }
+        Some("decompile") => {
+            "Usage: sledgehammer-discover goals decompile --project <dir> --exe <game.exe> --rva <0x...> [--goal <id>] [--mode targeted|auto] [--timeout <secs>] [--tools-dir <dir>] [--no-cache] [--redact] [--json]\n\nRuns cached, bounded Ghidra SSA P-Code extraction (`sledgehammer.structure/2`, `-noanalysis` by default, zero C output) and emits a clean-room `sledgehammer.decompile-receipt/1` receipt. When `--goal <id>` is provided and extraction succeeds, attaches a static `ghidra_pcode` citation to that goal."
+        }
         Some("propose") => {
-            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
+            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ghidra_pcode|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
         }
         Some("auto-sig") => {
             "Usage: sledgehammer-discover goals auto-sig --project <dir> --exe <game.exe> (--goal <id> | --all-leads) [--json]\n\nDeterministically synthesizes or repairs verified fallback signatures (repaired StringRef offsets, unique function patterns, RTTI vtable slots, RIP-relative data/vtable patterns, and unambiguous FieldInsn locators) and runs verification immediately."
@@ -4748,7 +4751,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
         }
         _ => {
-            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
         }
     }
 }
@@ -4762,7 +4765,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
+            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, decompile, propose, auto-sig, verify, plan, export-preview, export, agent-prompt, approve, hold; run `goals --help`)"
                 .into(),
         );
     };
@@ -4783,6 +4786,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
             | "search"
             | "inspect"
             | "struct-slice"
+            | "decompile"
             | "propose"
             | "auto-sig"
             | "plan"
@@ -5230,6 +5234,10 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut source_ref: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut counterevidence: Option<String> = None;
+    let mut analysis_mode: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut tools_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
     let mut cli_bin: Option<String> = None;
     let mut json_flag = false;
 
@@ -5424,7 +5432,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 i += 1;
                 evidence_kind = Some(
                     rest.get(i)
-                        .ok_or("goals: --evidence-kind needs ai_proposal|static_anchor|engine_pack_disk")?
+                        .ok_or("goals: --evidence-kind needs ai_proposal|static_anchor|ghidra_pcode|engine_pack_disk")?
                         .clone(),
                 );
             }
@@ -5448,6 +5456,32 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                         .clone(),
                 );
             }
+            "--mode" | "--analysis-mode" => {
+                i += 1;
+                analysis_mode = Some(
+                    rest.get(i)
+                        .ok_or("goals decompile: --mode needs targeted or auto")?
+                        .clone(),
+                );
+            }
+            "--timeout" | "--timeout-secs" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals decompile: --timeout needs a positive integer")?;
+                timeout_secs = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --timeout '{raw}'"))?,
+                );
+            }
+            "--tools-dir" => {
+                i += 1;
+                tools_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals decompile: --tools-dir needs a directory path")?,
+                ));
+            }
+            "--no-cache" => no_cache = true,
             "--bin" => {
                 i += 1;
                 cli_bin = Some(
@@ -5484,6 +5518,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     cfg.packs = packs;
     cfg.title = title;
     cfg.install = install;
+    cfg.tools_dir = tools_dir;
     let mut ws = GoalWorkspace::open(cfg)?;
 
     let value = match subcmd {
@@ -5509,6 +5544,16 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
             "insn_rva": insn_rva,
             "limit": limit,
         }))?,
+        "decompile" => {
+            let r = rva.ok_or("goals decompile: requires --rva <0x...>")?;
+            ws.decompile_target(&json!({
+                "rva": r,
+                "goal_id": goal_id,
+                "analysis_mode": analysis_mode,
+                "timeout_secs": timeout_secs,
+                "use_cache": !no_cache,
+            }))?
+        }
         "propose" => {
             let id = goal_id.ok_or("goals propose: requires --goal <id>")?;
             let evidence = if let Some(ev) = evidence_json {

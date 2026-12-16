@@ -889,7 +889,10 @@ fn cli_describe_client_config_and_stdio_roundtrip() {
     let info: Value = serde_json::from_slice(&desc.stdout).unwrap();
     assert_eq!(info["mode"], "offline");
     assert_eq!(info["privacy_notice"], LOCAL_CONTEXT_PRIVACY_NOTICE);
-    assert_eq!(info["allowedTools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        info["allowedTools"].as_array().unwrap().len(),
+        OFFLINE_TOOL_NAMES.len()
+    );
 
     // --client-config for codex, claude, antigravity (with --redact)
     for (client, expected_snippet) in [
@@ -943,7 +946,10 @@ fn cli_describe_client_config_and_stdio_roundtrip() {
     assert_eq!(init["result"]["serverInfo"]["mode"], "offline");
 
     let list = send(2, "tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        list["result"]["tools"].as_array().unwrap().len(),
+        OFFLINE_TOOL_NAMES.len()
+    );
 
     let goals = send(
         3,
@@ -1195,4 +1201,37 @@ fn goal_dag_surfaces_prerequisites_and_ready_only_filter() {
         brief["prerequisites"][0]["candidate_rva"],
         format!("0x{:X}", tp.fn_map_open)
     );
+}
+
+#[test]
+fn decompile_target_advertised_and_fails_closed_without_exe_or_toolchain() {
+    let tp = build_test_project();
+    let cfg_no_exe = GoalsConfig::offline(tp.project_dir.clone());
+    let mut server_no_exe = GoalsServer::open(cfg_no_exe).unwrap();
+    assert!(server_no_exe.advertises("decompile_target"));
+
+    let no_exe = call_raw(
+        &mut server_no_exe,
+        "decompile_target",
+        json!({ "rva": format!("0x{:X}", tp.fn_map_open) }),
+    );
+    assert_eq!(no_exe["isError"], true, "{no_exe}");
+    assert!(no_exe.to_string().contains("--exe"), "{no_exe}");
+
+    let empty_tools = tp._tmp.path().join("no-ghidra-tools");
+    fs::create_dir_all(&empty_tools).unwrap();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    cfg.tools_dir = Some(empty_tools);
+    let mut server = GoalsServer::open(cfg).unwrap();
+    let bad_goal = call_raw(
+        &mut server,
+        "decompile_target",
+        json!({
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "goal_id": "nonexistent.goal"
+        }),
+    );
+    assert_eq!(bad_goal["isError"], true, "{bad_goal}");
+    assert!(bad_goal.to_string().contains("unknown goal"), "{bad_goal}");
 }

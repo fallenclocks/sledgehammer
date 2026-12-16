@@ -38,14 +38,18 @@ use sledgehammer_index::{
         Effect, Pack,
     },
     flow::{self, Limits},
+    ghidra::{self, DecompileOptions, DecompileReport, TargetRequest, ToolchainIdentity},
     live_registry::{LiveRegistriesReport, ValueKind},
     module_index::ModuleIndex,
     naming::{file_sha256, is_placeholder_name},
     project::Project,
     reflection_scan::ReflectionScanReport,
-    structure_v2::StructureBatch,
+    structure_v2::{FunctionHypothesis, FunctionStatus, StructureBatch, STRUCTURE_V2_SCHEMA},
     watch_observation::WatchpointObservationBatch,
 };
+
+/// Schema identifier for bounded clean-room `goals decompile` evidence receipts.
+pub const DECOMPILE_RECEIPT_SCHEMA: &str = "sledgehammer.decompile-receipt/1";
 
 /// Notice surfaced whenever local project names and referenced strings are enabled.
 pub const LOCAL_CONTEXT_PRIVACY_NOTICE: &str = "Local dev context is ON: this server shares this project's RTTI class names, referenced strings, and registry names with your connected MCP client (which may transmit them to its cloud model provider). Start with --redact for counts and citations only. Raw EXE bytes, disassembly dumps, and benchmark answer keys are always excluded.";
@@ -68,6 +72,8 @@ pub struct GoalWorkspaceConfig {
     pub title: Option<String>,
     /// Optional game install directory for engine-pack recognition clues.
     pub install: Option<PathBuf>,
+    /// Optional managed toolchain directory overriding default Ghidra/JDK resolution.
+    pub tools_dir: Option<PathBuf>,
 }
 
 impl GoalWorkspaceConfig {
@@ -81,6 +87,7 @@ impl GoalWorkspaceConfig {
             packs: Vec::new(),
             title: None,
             install: None,
+            tools_dir: None,
         }
     }
 }
@@ -103,6 +110,8 @@ pub fn is_forbidden_answer_key_path(path: &Path) -> bool {
 /// Loaded offline goal-discovery workspace over a verified Sledgehammer project.
 pub struct GoalWorkspace {
     project_dir: PathBuf,
+    exe_path: Option<PathBuf>,
+    tools_dir: Option<PathBuf>,
     build: String,
     revision: String,
     report_sha256: Option<String>,
@@ -126,6 +135,14 @@ pub struct GoalWorkspace {
     callees_by_rva: BTreeMap<u32, Vec<u32>>,
     globals_read_by_rva: BTreeMap<u32, Vec<u32>>,
     globals_written_by_rva: BTreeMap<u32, Vec<u32>>,
+}
+
+struct ParsedDecompileArgs {
+    exe_path: PathBuf,
+    rva: u32,
+    goal_id: Option<String>,
+    target: TargetRequest,
+    options: DecompileOptions,
 }
 
 impl GoalWorkspace {
@@ -224,7 +241,7 @@ impl GoalWorkspace {
             save_to_project(&project_dir, &catalog)?;
         }
 
-        let (exe_bytes, exe_name) = match &config.exe_path {
+        let (exe_bytes, exe_path, exe_name) = match &config.exe_path {
             Some(path) => {
                 let bytes =
                     std::fs::read(path).map_err(|e| format!("--exe {}: {e}", path.display()))?;
@@ -236,12 +253,13 @@ impl GoalWorkspace {
                         &project.main_sha256[..12]
                     ));
                 }
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                (Some(bytes), name)
+                (Some(bytes), Some(canonical), name)
             }
             None => {
                 let name = project
@@ -251,7 +269,7 @@ impl GoalWorkspace {
                     .and_then(|s| Path::new(&s.locator).file_name().and_then(|n| n.to_str()))
                     .unwrap_or_default()
                     .to_owned();
-                (None, name)
+                (None, None, name)
             }
         };
 
@@ -322,6 +340,8 @@ impl GoalWorkspace {
 
         Ok(Self {
             project_dir,
+            exe_path,
+            tools_dir: config.tools_dir,
             build: project.main_sha256,
             revision: project.revision,
             report_sha256,
@@ -1473,6 +1493,326 @@ impl GoalWorkspace {
         }))
     }
 
+    /// Runs bounded, cached targeted Ghidra SSA P-Code extraction (`sledgehammer.structure/2`,
+    /// `-noanalysis` by default, zero C output) for one function RVA and emits a clean-room
+    /// `sledgehammer.decompile-receipt/1` evidence receipt.
+    ///
+    /// When `goal_id` is supplied and extraction succeeds (`status == "ok"`), attaches a static
+    /// [`EvidenceKind::GhidraPcode`] citation (`structure_v2:0x<RVA>`) to that goal in
+    /// `<project>/goals.json` without changing its lifecycle status.
+    ///
+    /// # Errors
+    /// Fails closed if `--exe` was not supplied, `rva` or options are invalid, `goal_id` is
+    /// unknown, the Ghidra/JDK toolchain is unavailable, or Ghidra extraction/validation fails.
+    pub fn decompile_target(&mut self, args: &Value) -> Result<Value, String> {
+        let parsed = self.parse_decompile_args(args)?;
+        let report = ghidra::run_cached(
+            &self.project_dir,
+            &parsed.exe_path,
+            std::slice::from_ref(&parsed.target),
+            &parsed.options,
+        )?;
+        self.finalize_decompile_receipt(&parsed, report)
+    }
+
+    /// Same as [`Self::decompile_target`], using a caller-supplied executor closure for
+    /// deterministic offline tests of cold runs, warm cache hits, redaction, and receipt hashing.
+    ///
+    /// # Errors
+    /// Same error conditions as [`Self::decompile_target`].
+    pub fn decompile_target_with_executor<F>(
+        &mut self,
+        args: &Value,
+        identity: &ToolchainIdentity,
+        executor: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(
+            &[TargetRequest],
+            &DecompileOptions,
+            &ToolchainIdentity,
+        ) -> Result<StructureBatch, String>,
+    {
+        let parsed = self.parse_decompile_args(args)?;
+        let report = ghidra::run_cached_with_executor(
+            &self.project_dir,
+            &parsed.exe_path,
+            std::slice::from_ref(&parsed.target),
+            &parsed.options,
+            identity,
+            executor,
+        )?;
+        self.finalize_decompile_receipt(&parsed, report)
+    }
+
+    fn parse_decompile_args(&mut self, args: &Value) -> Result<ParsedDecompileArgs, String> {
+        self.reload_goals()?;
+        let exe_path = self
+            .exe_path
+            .clone()
+            .ok_or("decompile_target requires --exe <game.exe> matching the project build")?;
+        let rva = parse_rva_arg(args, "rva")?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref id) = goal_id {
+            if self.catalog.get(id).is_none() {
+                return Err(format!("unknown goal '{id}'"));
+            }
+        }
+        let analysis_mode = args
+            .get("analysis_mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ghidra::DEFAULT_ANALYSIS_MODE)
+            .to_owned();
+        let timeout_secs = match args.get("timeout_secs") {
+            None | Some(Value::Null) => 30u32,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or("timeout_secs must be a positive integer")?;
+                u32::try_from(raw).map_err(|_| "timeout_secs exceeds u32 range")?
+            }
+        };
+        let use_cache = args
+            .get("use_cache")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tools_dir = args
+            .get("tools_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.tools_dir.clone());
+
+        let mut type_hints: BTreeMap<u32, String> = BTreeMap::new();
+        if let Some(hints_val) = args.get("type_hints") {
+            if !hints_val.is_null() {
+                let obj = hints_val.as_object().ok_or(
+                    "type_hints must be an object mapping param index strings to type names",
+                )?;
+                for (k, v) in obj {
+                    let idx: u32 = k
+                        .parse()
+                        .map_err(|_| format!("invalid type_hints parameter index '{k}'"))?;
+                    let name = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("type_hints['{k}'] must be a non-empty type name string")
+                        })?;
+                    if name.chars().any(char::is_control) {
+                        return Err(format!(
+                            "type_hints['{k}'] must not contain control characters"
+                        ));
+                    }
+                    type_hints.insert(idx, name.to_owned());
+                }
+            }
+        }
+
+        let options = DecompileOptions {
+            decompile_timeout_secs: timeout_secs,
+            batch_timeout_secs: u64::from(timeout_secs).saturating_add(60).max(120),
+            max_functions: 1,
+            analysis_mode,
+            use_cache,
+            tools_dir,
+            exporter_override: None,
+        };
+        options.validate()?;
+
+        Ok(ParsedDecompileArgs {
+            exe_path,
+            rva,
+            goal_id,
+            target: TargetRequest::with_hints(rva, type_hints),
+            options,
+        })
+    }
+
+    fn finalize_decompile_receipt(
+        &mut self,
+        parsed: &ParsedDecompileArgs,
+        report: DecompileReport,
+    ) -> Result<Value, String> {
+        let func: &FunctionHypothesis = report
+            .batch
+            .functions
+            .iter()
+            .find(|f| f.entry_rva == parsed.rva)
+            .ok_or_else(|| {
+                format!(
+                    "structure/2 batch did not include requested function 0x{:X}",
+                    parsed.rva
+                )
+            })?;
+
+        let receipt_bytes =
+            serde_json::to_vec(func).map_err(|e| format!("decompile receipt: {e}"))?;
+        let receipt_sha256 = file_sha256(&receipt_bytes);
+        let cache_path = report.cache_path.as_deref().map(|p| {
+            p.strip_prefix(&self.project_dir)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| format!("structure/v2/{}.json", report.cache_key))
+        });
+
+        let signature_summary = func.signature.as_ref().map(|sig| {
+            json!({
+                "calling_convention": sig.calling_convention,
+                "param_count": sig.param_count,
+                "params": sig.params.iter().take(16).map(|p| json!({
+                    "index": p.index,
+                    "storage": p.storage,
+                    "size": p.size,
+                    "kind": p.kind,
+                })).collect::<Vec<_>>(),
+                "return_storage": sig.return_storage,
+                "return_size": sig.return_size,
+                "return_kind": sig.return_kind,
+                "mutates_memory": sig.mutates_memory,
+            })
+        });
+
+        let field_accesses: Vec<Value> = func
+            .sites
+            .iter()
+            .take(32)
+            .map(|site| {
+                json!({
+                    "site_rva": format!("0x{:X}", site.site_rva),
+                    "access": site.access,
+                    "width": site.width,
+                    "value_kind": site.value_kind,
+                    "owner": {
+                        "kind": site.owner.kind,
+                        "index": site.owner.index,
+                        "global_rva": site.owner.global_rva.map(|g| format!("0x{g:X}")),
+                        "type_name": site.owner.type_name.as_deref().map(|t| self.redact_text(t)),
+                        "evidence": site.owner.evidence,
+                    },
+                    "deref_path": site.deref_path,
+                    "offset": site.offset,
+                    "offset_hex": fmt_signed_hex(site.offset),
+                    "indexed": site.indexed,
+                    "alternatives_count": site.alternatives.len(),
+                    "limitations": site.limitations,
+                })
+            })
+            .collect();
+
+        let calls: Vec<Value> = func
+            .calls
+            .iter()
+            .take(32)
+            .map(|call| {
+                json!({
+                    "site_rva": format!("0x{:X}", call.site_rva),
+                    "callee_rva": call.callee_rva.map(|r| format!("0x{r:X}")),
+                    "callee_label": call.callee_rva.and_then(|r| self.label_for_rva(r)),
+                    "indirect": call.indirect,
+                    "arg_flows": call.arg_flows.iter().take(8).map(|af| json!({
+                        "arg_index": af.arg_index,
+                        "source_kind": af.source_kind,
+                        "param_index": af.param_index,
+                        "global_rva": af.global_rva.map(|g| format!("0x{g:X}")),
+                        "deref_path": af.deref_path,
+                        "offset": af.offset,
+                        "is_deref": af.is_deref,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let function_summary = json!({
+            "entry_rva": format!("0x{:X}", func.entry_rva),
+            "label": self.label_for_rva(func.entry_rva),
+            "status": func.status,
+            "reason": func.reason.as_deref().map(|r| if self.redact { "[redacted]".to_owned() } else { r.to_owned() }),
+            "decompile_ms": func.decompile_ms,
+            "signature": signature_summary,
+            "field_access_count": func.sites.len(),
+            "field_accesses": field_accesses,
+            "call_count": func.calls.len(),
+            "calls": calls,
+            "limitations": func.limitations,
+        });
+
+        let cache_hit = report.cache_hits > 0 && report.executed == 0;
+        let goal_attachment = if let Some(ref gid) = parsed.goal_id {
+            if func.status == FunctionStatus::Ok {
+                let param_count = func.signature.as_ref().map_or(0, |s| s.param_count);
+                let evidence_id = format!("pcode:0x{:08X}", parsed.rva);
+                let source_ref = format!("structure_v2:0x{:08X}", parsed.rva);
+                let summary = format!(
+                    "Cached Ghidra P-Code ({}, {}): {} param(s), {} field access(es), {} call(s), receipt {}.",
+                    report.batch.settings.analysis_mode,
+                    if cache_hit { "cache hit" } else { "fresh" },
+                    param_count,
+                    func.sites.len(),
+                    func.calls.len(),
+                    &receipt_sha256[..12],
+                );
+                let ev_item = EvidenceItem {
+                    id: evidence_id.clone(),
+                    kind: EvidenceKind::GhidraPcode,
+                    stance: EvidenceStance::Supporting,
+                    summary,
+                    source_ref: source_ref.clone(),
+                    build: self.build.clone(),
+                    project_revision: Some(self.revision.clone()),
+                    target_value: Some(parsed.rva),
+                    stale: false,
+                };
+                self.catalog.record_static_evidence(gid, ev_item)?;
+                self.save_goals()?;
+                Some(json!({
+                    "goal_id": gid,
+                    "attached": true,
+                    "evidence_id": evidence_id,
+                    "evidence_kind": "ghidra_pcode",
+                    "source_ref": source_ref,
+                }))
+            } else {
+                Some(json!({
+                    "goal_id": gid,
+                    "attached": false,
+                    "reason": format!("decompile status was {:?}; only status 'ok' attaches evidence", func.status),
+                }))
+            }
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "schema": DECOMPILE_RECEIPT_SCHEMA,
+            "structure_schema": STRUCTURE_V2_SCHEMA,
+            "build": self.build,
+            "revision": self.revision,
+            "rva": format!("0x{:X}", parsed.rva),
+            "analysis_mode": report.batch.settings.analysis_mode,
+            "c_output": false,
+            "cache_hit": cache_hit,
+            "executed": report.executed > 0,
+            "cache_key": report.cache_key,
+            "cache_path": cache_path,
+            "receipt_sha256": receipt_sha256,
+            "provider": report.batch.provider,
+            "tool_version": report.batch.tool_version,
+            "status": func.status,
+            "redacted": self.redact,
+            "function_summary": function_summary,
+            "goal_attachment": goal_attachment,
+        }))
+    }
+
     /// Attaches a candidate locator + cited evidence to a goal in `<project>/goals.json`.
     /// Moves `Pending` -> `Lead` only (auto-holds on conflict; rejects forged live evidence kinds).
     ///
@@ -1543,10 +1883,11 @@ impl GoalWorkspace {
             let ev_kind = match kind_str {
                 "ai_proposal" => EvidenceKind::AiProposal,
                 "static_anchor" => EvidenceKind::StaticAnchor,
+                "ghidra_pcode" => EvidenceKind::GhidraPcode,
                 "engine_pack_disk" => EvidenceKind::EnginePackDisk,
                 other => {
                     return Err(format!(
-                        "propose_candidate cannot forge live evidence kind '{other}' (use ai_proposal, static_anchor, or engine_pack_disk)"
+                        "propose_candidate cannot forge live evidence kind '{other}' (use ai_proposal, static_anchor, ghidra_pcode, or engine_pack_disk)"
                     ))
                 }
             };
@@ -2094,9 +2435,11 @@ Workflow commands:\n\
    `{bin} goals inspect --project \"{proj}\" --rva <0xRVA>{exe_flag}{redact_flag} --json`\n\
 5. Slice sibling struct fields on a function or RTTI class:\n\
    `{bin} goals struct-slice --project \"{proj}\" --rva <0xRVA> --base-reg 1{exe_flag}{redact_flag} --json`\n\
-6. Propose a candidate locator (`Pending` -> `Lead` only) and verify it deterministically:\n\
+6. Optional deeper static P-Code check (cached `structure/2`, zero C output; requires local Ghidra toolchain + `--exe`):\n\
+   `{bin} goals decompile --project \"{proj}\" --rva <0xRVA>{exe_flag}{redact_flag} --goal <goal_id> --json`\n\
+7. Propose a candidate locator (`Pending` -> `Lead` only) and verify it deterministically:\n\
 {auto_sig_hint}\n\
-7. If a goal needs live gameplay confirmation, print its live check plan (or preview ready exports):\n\
+8. If a goal needs live gameplay confirmation, print its live check plan (or preview ready exports):\n\
    `{bin} goals plan --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
    `{bin} goals export-preview --project \"{proj}\" --json`\n\
 \n\
