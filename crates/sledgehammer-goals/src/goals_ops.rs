@@ -16,7 +16,11 @@ use sledgehammer_scan::{
     BytePattern, HookPreference, PeImage, Rva, TargetKind,
 };
 
-use crate::{
+use crate::goals::{
+    open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance, Goal,
+    GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook, GOALS_FILENAME,
+};
+use sledgehammer_index::{
     anchor_queue::{
         self, active_snapshot, parse_library_labels, AnchorQueueOptions, AnchorQueueReport,
         AnchorSignal,
@@ -33,10 +37,6 @@ use crate::{
         Effect, Pack,
     },
     flow::{self, Limits},
-    goals::{
-        open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance, Goal,
-        GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook, GOALS_FILENAME,
-    },
     live_registry::{LiveRegistriesReport, ValueKind},
     module_index::ModuleIndex,
     naming::{file_sha256, is_placeholder_name},
@@ -2087,7 +2087,7 @@ pub fn synthesize_candidate_signatures(
             let has_string_ref = out.iter().any(|s| matches!(s, Signature::StringRef { .. }));
             if !has_string_ref {
                 if let Some(idx) = index {
-                    let mut string_cands: Vec<&crate::catalog::CatalogString> = idx
+                    let mut string_cands: Vec<&sledgehammer_index::catalog::CatalogString> = idx
                         .harvest
                         .catalog
                         .strings
@@ -2152,7 +2152,9 @@ pub fn synthesize_candidate_signatures(
             // 4. Synthesize a unique masked byte pattern (prologue or interior window).
             let has_pattern = out.iter().any(|s| matches!(s, Signature::Pattern { .. }));
             if !has_pattern {
-                if let Ok((sig, _, _)) = crate::discover::unique_pattern_in(image, target) {
+                if let Ok((sig, _, _)) =
+                    sledgehammer_index::discover::unique_pattern_in(image, target)
+                {
                     push_verified(&mut out, sig);
                 }
             }
@@ -2406,7 +2408,9 @@ fn scan_code_for_rip_sites(image: &PeImage<'_>, target_rva: u32, cap: usize) -> 
 
     // 1. Reuse fast LEA scanner first.
     let targets = HashSet::from([target_rva]);
-    if let Some(leas) = crate::discover::lea_refs_to(image, &targets).remove(&target_rva) {
+    if let Some(leas) =
+        sledgehammer_index::discover::lea_refs_to(image, &targets).remove(&target_rva)
+    {
         for r in leas {
             if seen.insert(r) {
                 candidate_insns.push(r);
@@ -2728,7 +2732,7 @@ fn synthesize_field_insn_signature(
                 rip: None,
             },
             _,
-        )) = crate::discover::unique_pattern_at(image, Rva(fn_start))
+        )) = sledgehammer_index::discover::unique_pattern_at(image, Rva(fn_start))
         else {
             continue;
         };
@@ -2989,7 +2993,7 @@ fn preferred_api_categories_for_goal(goal: &Goal) -> &'static [ApiCategory] {
     }
 }
 
-fn primary_api_for_hit(hit: &crate::api_anchors::ApiAnchorHit) -> &str {
+fn primary_api_for_hit(hit: &sledgehammer_index::api_anchors::ApiAnchorHit) -> &str {
     hit.apis
         .iter()
         .find(|a| {
@@ -3003,8 +3007,8 @@ fn primary_api_for_hit(hit: &crate::api_anchors::ApiAnchorHit) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_anchors::ApiAnchorHit;
     use crate::goals::{GoalCatalog, StarterPackId};
+    use sledgehammer_index::api_anchors::ApiAnchorHit;
 
     #[test]
     fn domain_mapping_routes_render_assets_and_ui_goals_to_matching_api_categories() {

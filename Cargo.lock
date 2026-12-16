@@ -637,6 +637,7 @@ dependencies = [
  "sha2 0.11.3",
  "sledgehammer-abi",
  "sledgehammer-diff",
+ "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-rt",
  "sledgehammer-scan",
@@ -649,6 +650,19 @@ name = "sledgehammer-gate"
 version = "0.0.0"
 dependencies = [
  "sledgehammer-abi",
+]
+
+[[package]]
+name = "sledgehammer-goals"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "iced-x86",
+ "serde",
+ "serde_json",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+ "tempfile",
 ]
 
 [[package]]

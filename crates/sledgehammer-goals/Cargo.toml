@@ -1,0 +1,27 @@
+[package]
+name = "sledgehammer-goals"
+description = "Developer-only goal catalogs, offline goal-driven discovery operations, and portable address-library export bundles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "developer"
+
+[dependencies]
+sledgehammer-index = { path = "../sledgehammer-index" }
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["package-signing"] }
+ed25519-dalek = { version = "2.2", default-features = false }
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -37,9 +37,9 @@ use sledgehammer_scan::{
     Rva, TargetKind,
 };
 
-use crate::project::{self, Project};
-use crate::run_directions::Directions;
-use crate::watch_observation::{validate_domain, validate_id};
+use sledgehammer_index::project::{self, Project};
+use sledgehammer_index::run_directions::Directions;
+use sledgehammer_index::watch_observation::{validate_domain, validate_id};
 
 /// Schema identifier for serialized [`GoalCatalog`] files (`<project>/goals.json`).
 pub const GOALS_SCHEMA: &str = "sledgehammer.goals/1";
