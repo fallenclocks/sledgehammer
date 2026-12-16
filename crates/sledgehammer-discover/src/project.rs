@@ -29,7 +29,7 @@ const SCHEMA: u32 = 1;
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
 // Version of a module decode job, matching the cache key below.
-const DECODE: &str = "disk-v1-imports1";
+const DECODE: &str = "disk-v1-static2";
 
 /// Runtime limits for an indexing pass.
 #[derive(Debug, Clone)]

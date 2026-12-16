@@ -325,6 +325,14 @@ fn sources(
     Ok(())
 }
 
+/// Additional main-module static analysis results published alongside a disk snapshot.
+#[derive(Default)]
+pub(crate) struct StaticEnrichment {
+    pub(crate) reflection: Option<crate::reflection_scan::ReflectionScanReport>,
+    pub(crate) pack_run: Option<crate::engine_pack::apply::PackRun>,
+    pub(crate) library_matches: Option<crate::library_match::LibrarySubtractionReport>,
+}
+
 /// Generate a standalone snapshot under the writer lock. The disk revision
 /// and earlier reports remain usable on any error or cooperative interruption.
 ///
@@ -351,13 +359,14 @@ pub fn publish_with_diff(
     cancelled: impl Fn() -> bool,
 ) -> Result<Report, String> {
     let writer = project::Writer::acquire(&out.canonicalize().map_err(error)?)?;
-    publish_locked(out, inputs, struct_diff, cancelled, &writer, None)
+    publish_locked(out, inputs, struct_diff, None, cancelled, &writer, None)
 }
 
 pub(crate) fn publish_locked(
     out: &Path,
     inputs: Inputs<'_>,
     struct_diff: Option<&crate::struct_diff::StructDiffReport>,
+    enrichment: Option<&StaticEnrichment>,
     cancelled: impl Fn() -> bool,
     _writer: &project::Writer,
     offline_run: Option<Value>,
@@ -428,6 +437,12 @@ pub(crate) fn publish_locked(
     };
     sink.check()?;
     let main = &active.main_sha256;
+    let empty_library_labels = BTreeMap::new();
+    let main_library_labels = enrichment
+        .and_then(|e| e.library_matches.as_ref())
+        .map(crate::library_match::LibrarySubtractionReport::names_by_rva)
+        .unwrap_or_default();
+    let mut main_api_anchors = None;
     let mut modules = BTreeMap::new();
     let mut reasons = BTreeMap::new();
     let mut coverage = Value::Null;
@@ -474,6 +489,12 @@ pub(crate) fn publish_locked(
         disk_functions += index.functions.len();
         modules.insert(digest, &source.locator);
         let activity = if digest == main {
+            let graph = index.harvest.call_graph();
+            main_api_anchors = Some(crate::api_anchors::build_api_anchors(
+                &index.harvest.catalog,
+                &graph,
+                &crate::api_anchors::AnchorOptions::default(),
+            ));
             if let Some(bytes) = answers {
                 pilot = pilot::emit(
                     &mut sink,
@@ -532,7 +553,12 @@ pub(crate) fn publish_locked(
         } else {
             Activity::default()
         };
-        catalog::module(&mut sink, &index, &activity)?;
+        let lib_labels = if digest == main {
+            &main_library_labels
+        } else {
+            &empty_library_labels
+        };
+        catalog::module(&mut sink, &index, &activity, lib_labels)?;
         if !sink.suggestions.is_empty() {
             return Err("pilot subject missing from the main module".into());
         }
@@ -541,6 +567,29 @@ pub(crate) fn publish_locked(
     if disk_functions != inputs.run.index.functions || modules.len() != inputs.run.index.modules {
         return Err("disk counts changed before publication".into());
     }
+    let api_anchors_summary = if let Some(ref anchors) = main_api_anchors {
+        emit_api_anchors(&mut sink, main, anchors)?
+    } else {
+        Value::Null
+    };
+    let reflection_summary = if let Some(refl) = enrichment.and_then(|e| e.reflection.as_ref()) {
+        emit_reflection_scan(&mut sink, main, refl)?
+    } else {
+        Value::Null
+    };
+    let (pack_run_summary, pack_run_counts) =
+        if let Some(pack_run) = enrichment.and_then(|e| e.pack_run.as_ref()) {
+            let (summary, counts) = emit_pack_run(&mut sink, main, pack_run)?;
+            (summary, Some(counts))
+        } else {
+            (Value::Null, None)
+        };
+    let library_summary = if let Some(lib) = enrichment.and_then(|e| e.library_matches.as_ref()) {
+        emit_library_matches(&mut sink, main, lib)?
+    } else {
+        Value::Null
+    };
+    sink.finish_module()?;
     sources(&mut sink, &active, &mut reasons)?;
     sink.finish_module()?;
     if let Some(found) = import {
@@ -603,12 +652,30 @@ pub(crate) fn publish_locked(
     }
     let mut counts = json!({"disk":inputs.run.index,"kinds":sink.kinds,"total":total,"coverage":coverage,"reasons":reasons,"pilot":pilot.get("arms"),
         "investigation":{"eligible":research.get("eligible"),"typed":research.get("typed"),"remaining":remaining}});
-    if let (Some(diff), Some(obj)) = (struct_diff, counts.as_object_mut()) {
-        obj.insert("struct_diff".into(), json!(diff.counts));
+    if let Some(obj) = counts.as_object_mut() {
+        if let Some(ref anchors) = main_api_anchors {
+            obj.insert("api_anchors".into(), json!(anchors.counts));
+        }
+        if let Some(refl) = enrichment.and_then(|e| e.reflection.as_ref()) {
+            obj.insert("reflection".into(), json!(refl.counts));
+        }
+        if let Some(pack_counts) = pack_run_counts {
+            obj.insert("engine_pack".into(), pack_counts);
+        }
+        if let Some(lib) = enrichment.and_then(|e| e.library_matches.as_ref()) {
+            obj.insert("library_subtraction".into(), json!(lib.counts));
+        }
+        if let Some(diff) = struct_diff {
+            obj.insert("struct_diff".into(), json!(diff.counts));
+        }
     }
     let mut manifest = json!({
         "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
         "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
+        "api_anchors":api_anchors_summary,
+        "reflection":reflection_summary,
+        "engine_pack":pack_run_summary,
+        "library_subtraction":library_summary,
         "struct_diff":struct_diff_summary,
         "import":summary,"coverage":coverage,"import_ms":inputs.import_ms,"report_ms":start.elapsed().as_millis(),
         "bytes":sink.bytes,"project_bytes":project_bytes,"reasons":reasons,"modules":modules,
@@ -803,5 +870,294 @@ fn emit_struct_diff(
         "provenance": diff.provenance,
         "limits": diff.limits,
         "truncated": diff.truncated,
+    }))
+}
+
+fn write_sidecar_json<T: Serialize>(
+    sink: &mut Sink<'_>,
+    filename: &str,
+    value: &T,
+) -> Result<(), String> {
+    sink.check()?;
+    let data = serde_json::to_vec_pretty(value).map_err(error)?;
+    let size = data.len() as u64;
+    if fs4::available_space(sink.dir).map_err(error)? < size.saturating_add(sink.reserve) {
+        return Err("insufficient free space for report".into());
+    }
+    fs::write(sink.dir.join(filename), &data).map_err(error)?;
+    sink.bytes += size;
+    Ok(())
+}
+
+fn emit_api_anchors(
+    sink: &mut Sink<'_>,
+    main: &str,
+    report: &crate::api_anchors::ApiAnchorReport,
+) -> Result<Value, String> {
+    write_sidecar_json(sink, "api-anchors.json", report)?;
+    for (idx, hit) in report.anchors.iter().enumerate() {
+        let mut status = format!("static boundary {}", hit.category.as_str());
+        if hit.hub_capped {
+            status.push_str(" hub_capped");
+        }
+        let apis_preview = hit.apis.first().map_or("api", String::as_str);
+        let label = format!(
+            "{} · hop {} · {}",
+            hit.category.as_str(),
+            hit.min_hops,
+            apis_preview
+        );
+        let mut links = vec![function_key(hit.rva.0)];
+        for step in &hit.path_to_api {
+            let key = function_key(step.0);
+            if !links.contains(&key) {
+                links.push(key);
+            }
+        }
+        sink.row(
+            "api-anchor",
+            main,
+            &format!("api-anchor:{idx}"),
+            &label,
+            "disk",
+            &status,
+            "",
+            serde_json::to_value(hit).map_err(error)?,
+            links,
+        )?;
+    }
+    Ok(json!({
+        "schema": report.schema,
+        "max_hops": report.max_hops,
+        "file": "api-anchors.json",
+        "counts": report.counts,
+    }))
+}
+
+fn emit_reflection_scan(
+    sink: &mut Sink<'_>,
+    main: &str,
+    report: &crate::reflection_scan::ReflectionScanReport,
+) -> Result<Value, String> {
+    if report.schema != crate::reflection_scan::REFLECTION_SCAN_SCHEMA || report.build != main {
+        return Err("reflection scan report does not match active project build".into());
+    }
+    write_sidecar_json(sink, "reflection-scan.json", report)?;
+    for (idx, cluster) in report.clusters.iter().enumerate() {
+        let status = format!("static unverified {}", cluster.kind);
+        let owner = cluster
+            .entries
+            .iter()
+            .find_map(|e| e.class_name.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("0x{:X}", cluster.registrar_rva));
+        let label = format!(
+            "Reflection {} · {} ({} fields)",
+            cluster.kind,
+            owner,
+            cluster.entries.len()
+        );
+        let links = if cluster.kind == "call_site" {
+            vec![function_key(cluster.registrar_rva)]
+        } else {
+            vec![]
+        };
+        sink.row(
+            "reflection",
+            main,
+            &format!("reflection:{idx}"),
+            &label,
+            "disk",
+            &status,
+            "",
+            json!({
+                "registrar_rva": cluster.registrar_rva,
+                "kind": cluster.kind,
+                "verified": false,
+                "field_count": cluster.entries.len(),
+                "entries": cluster.entries,
+            }),
+            links,
+        )?;
+    }
+    Ok(json!({
+        "schema": report.schema,
+        "verified": report.verified,
+        "file": "reflection-scan.json",
+        "counts": report.counts,
+    }))
+}
+
+fn emit_pack_run(
+    sink: &mut Sink<'_>,
+    main: &str,
+    pack_run: &crate::engine_pack::apply::PackRun,
+) -> Result<(Value, Value), String> {
+    use crate::engine_pack::recipe::Cell;
+
+    const MAX_PACK_ENTRY_ROWS_PER_RECIPE: usize = 4096;
+
+    if pack_run.schema != crate::engine_pack::apply::PACK_RUN_SCHEMA || pack_run.build != main {
+        return Err("engine pack run does not match active project build".into());
+    }
+    write_sidecar_json(sink, "pack-run.json", pack_run)?;
+
+    let mut disk_succeeded = 0usize;
+    let mut disk_failed = 0usize;
+    let mut loaded_deferred = 0usize;
+    let mut total_rows = 0usize;
+
+    for (idx, recipe) in pack_run.recipes.iter().enumerate() {
+        let recipe_key = format!("pack-recipe:{idx}");
+        let status = match recipe.error.as_deref() {
+            None => {
+                disk_succeeded += 1;
+                total_rows += recipe.rows.len();
+                format!("pack-ok {}", recipe.grade)
+            }
+            Some(msg) if msg.contains("reads the loaded image") => {
+                loaded_deferred += 1;
+                "pack-loaded-deferred".to_owned()
+            }
+            Some(_) => {
+                disk_failed += 1;
+                "pack-error".to_owned()
+            }
+        };
+
+        let mut recipe_links = Vec::new();
+        for (row_idx, row) in recipe
+            .rows
+            .iter()
+            .take(MAX_PACK_ENTRY_ROWS_PER_RECIPE)
+            .enumerate()
+        {
+            let rvas: Vec<u32> = row
+                .iter()
+                .filter_map(|c| match c {
+                    Cell::Rva(r) => Some(*r),
+                    _ => None,
+                })
+                .collect();
+            let entry_label = row
+                .iter()
+                .find_map(|c| match c {
+                    Cell::Text(t) => Some(t.clone()),
+                    Cell::Number(n) => Some(format!("0x{n:X}")),
+                    Cell::Rva(_) => None,
+                })
+                .unwrap_or_else(|| format!("{}:row:{row_idx}", recipe.recipe));
+
+            let mut links = vec![recipe_key.clone()];
+            for rva in &rvas {
+                let fk = function_key(*rva);
+                if recipe_links.len() < 64 && !recipe_links.contains(&fk) {
+                    recipe_links.push(fk.clone());
+                }
+                if !links.contains(&fk) {
+                    links.push(fk);
+                }
+            }
+            sink.row(
+                "pack-entry",
+                main,
+                &format!("pack-entry:{idx}:{row_idx}"),
+                &entry_label,
+                "engine-pack",
+                &format!("pack {}", recipe.grade),
+                "",
+                json!({
+                    "pack": pack_run.pack,
+                    "recipe": recipe.recipe,
+                    "role": recipe.role,
+                    "grade": recipe.grade,
+                    "hash": recipe.hash,
+                    "contract": recipe.contract,
+                    "columns": recipe.columns,
+                    "cells": row,
+                }),
+                links,
+            )?;
+        }
+
+        sink.row(
+            "pack-recipe",
+            main,
+            &recipe_key,
+            &format!("{} ({})", recipe.recipe, recipe.role),
+            "engine-pack",
+            &status,
+            "",
+            json!({
+                "pack": pack_run.pack,
+                "version": pack_run.version,
+                "recipe": recipe.recipe,
+                "role": recipe.role,
+                "grade": recipe.grade,
+                "hash": recipe.hash,
+                "contract": recipe.contract,
+                "error": recipe.error,
+                "columns": recipe.columns,
+                "row_count": recipe.rows.len(),
+            }),
+            recipe_links,
+        )?;
+    }
+
+    let counts = json!({
+        "recipes": pack_run.recipes.len(),
+        "disk_succeeded": disk_succeeded,
+        "disk_failed": disk_failed,
+        "loaded_deferred": loaded_deferred,
+        "rows": total_rows,
+    });
+    let summary = json!({
+        "schema": pack_run.schema,
+        "pack": pack_run.pack,
+        "version": pack_run.version,
+        "file": "pack-run.json",
+        "counts": counts,
+    });
+    Ok((summary, counts))
+}
+
+fn emit_library_matches(
+    sink: &mut Sink<'_>,
+    main: &str,
+    report: &crate::library_match::LibrarySubtractionReport,
+) -> Result<Value, String> {
+    if report.schema != crate::library_match::LIBRARY_MATCHES_SCHEMA || report.game_build != main {
+        return Err("library subtraction report does not match active project build".into());
+    }
+    write_sidecar_json(sink, "library-matches.json", report)?;
+
+    let mut idx = 0usize;
+    for lib_report in &report.reports {
+        for hit in &lib_report.names {
+            sink.row(
+                "library-match",
+                main,
+                &format!("library-match:{idx}"),
+                &hit.name,
+                "library-match",
+                "static middleware archive_matched",
+                "",
+                json!({
+                    "library": lib_report.library,
+                    "version": lib_report.version,
+                    "game_rva": hit.game_rva,
+                    "ref_rva": hit.ref_rva,
+                    "reason": hit.reason,
+                    "evidence": "archive_matched",
+                }),
+                vec![function_key(hit.game_rva)],
+            )?;
+            idx += 1;
+        }
+    }
+    Ok(json!({
+        "schema": report.schema,
+        "file": "library-matches.json",
+        "counts": report.counts,
     }))
 }

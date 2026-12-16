@@ -51,11 +51,13 @@ pub(super) fn module(
     sink: &mut Sink<'_>,
     index: &ModuleIndex,
     activity: &Activity,
+    library_labels: &BTreeMap<u32, String>,
 ) -> Result<(), String> {
     let names = index.names_by_function();
     for (&rva, function) in &index.functions {
         let disk = names.get(&rva).map_or(&[][..], Vec::as_slice);
         let harvest = activity.names(rva.0);
+        let lib_label = library_labels.get(&rva.0).map(String::as_str);
         let mut labels = disk
             .iter()
             .copied()
@@ -63,10 +65,14 @@ pub(super) fn module(
         let label = labels
             .clone()
             .find(|s| !is_placeholder_name(s))
+            .or(lib_label)
             .or_else(|| labels.next());
         let mut status = format!("candidate {}", activity.status(rva.0));
         if function.uncertain() {
             status.push_str(" uncertain");
+        }
+        if lib_label.is_some() {
+            status.push_str(" middleware archive_matched");
         }
         match label {
             None => status.push_str(" unnamed"),
@@ -79,6 +85,10 @@ pub(super) fn module(
         }
         if !harvest.is_empty() {
             detail["harvest_labels"] = json!(harvest);
+        }
+        if let Some(lib) = lib_label {
+            detail["library_label"] = json!(lib);
+            detail["library_evidence"] = json!("archive_matched");
         }
         sink.row(
             "function",

@@ -23,16 +23,26 @@
 //! `library::name`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sledgehammer_scan::PeImage;
 
 use crate::match_builds::{MatchReason, MatchReport};
-use crate::naming::{Evidence, NameRecord};
+use crate::naming::{file_sha256, Evidence, NameRecord};
 
 /// Schema of the reference names file.
 pub const LIBRARY_NAMES_SCHEMA: &str = "sledgehammer.library-names/1";
 /// Schema of [`LibraryMatchReport`].
 pub const LIBRARY_MATCH_SCHEMA: &str = "sledgehammer.library-match/1";
+/// Schema of [`LibrarySubtractionReport`] combining all reference libraries checked in one run.
+pub const LIBRARY_MATCHES_SCHEMA: &str = "sledgehammer.library-matches/1";
+
+/// Maximum accepted size of one `*.names.json` file in a library-reference folder (16 MiB).
+const MAX_NAMES_FILE_BYTES: u64 = 16 << 20;
+/// Maximum accepted size of one reference `.dll` / `.exe` binary (128 MiB).
+const MAX_REF_BINARY_BYTES: u64 = 128 << 20;
 
 /// Names of the functions in our own build of a library, from its linker map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +313,277 @@ pub fn records(report: &LibraryMatchReport) -> Vec<NameRecord> {
             alias: None,
         })
         .collect()
+}
+
+/// Pure aggregate shareable counts across all reference libraries checked in one run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySubtractionCounts {
+    /// Reference library specs checked against the game executable.
+    pub references_checked: usize,
+    /// Libraries that matched a contiguous exact block (`block.is_some()`).
+    pub libraries_matched: usize,
+    /// Distinct game functions unambiguously tagged as middleware (`ArchiveMatched`).
+    pub functions_named: usize,
+}
+
+/// Combined middleware-subtraction report (`sledgehammer.library-matches/1`) across an
+/// optional local reference directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySubtractionReport {
+    /// [`LIBRARY_MATCHES_SCHEMA`].
+    pub schema: String,
+    /// Lowercase SHA-256 of the game executable.
+    pub game_build: String,
+    /// Deterministic SHA-256 fingerprint over the checked reference specs (zero paths).
+    pub inputs_sha256: String,
+    /// Shareable aggregate counts.
+    pub counts: LibrarySubtractionCounts,
+    /// Individual per-library subtraction reports in deterministic order.
+    pub reports: Vec<LibraryMatchReport>,
+}
+
+impl LibrarySubtractionReport {
+    /// Unambiguous middleware `library::name` labels keyed by game RVA.
+    ///
+    /// If two distinct libraries claim the same RVA with different names, that RVA is
+    /// withheld (fail-closed).
+    #[must_use]
+    pub fn names_by_rva(&self) -> BTreeMap<u32, String> {
+        let mut by_rva: BTreeMap<u32, Option<String>> = BTreeMap::new();
+        for report in &self.reports {
+            for hit in &report.names {
+                by_rva
+                    .entry(hit.game_rva)
+                    .and_modify(|slot| {
+                        if slot.as_deref() != Some(hit.name.as_str()) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(hit.name.clone()));
+            }
+        }
+        by_rva
+            .into_iter()
+            .filter_map(|(rva, label)| label.map(|l| (rva, l)))
+            .collect()
+    }
+}
+
+fn read_bounded_no_symlink(root: &Path, relative: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = crate::inventory::open_file(root, relative)
+        .map_err(|e| format!("library-refs: cannot open '{}': {e}", relative.display()))?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("library-refs: failed reading '{}': {e}", relative.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "library-refs: '{}' exceeds {} MiB limit",
+            relative.display(),
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn is_pe_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dll") || lower.ends_with(".exe")
+}
+
+struct DiscoveredRef {
+    names: LibraryNames,
+    names_sha256: String,
+    pe_bytes: Vec<u8>,
+}
+
+fn discover_library_refs(refs_dir: &Path) -> Result<Vec<DiscoveredRef>, String> {
+    let meta = std::fs::symlink_metadata(refs_dir)
+        .map_err(|e| format!("library-refs: cannot inspect '{}': {e}", refs_dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "library-refs: '{}' must be a real directory (not a symlink or file)",
+            refs_dir.display()
+        ));
+    }
+
+    let mut top_entries: Vec<PathBuf> = std::fs::read_dir(refs_dir)
+        .map_err(|e| format!("library-refs: cannot read '{}': {e}", refs_dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("library-refs: cannot read entry: {e}"))?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    top_entries.sort();
+
+    // Collect (names_rel_path, candidate_pe_rel_paths) pairs from both flat files
+    // (`<stem>.names.json` + `<stem>.dll`/`.exe`) and one-level subdirectories
+    // (`<dir>/*.names.json` or `<dir>/names.json` + `<dir>/*.dll|*.exe`).
+    let mut pairs: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+
+    for entry_path in &top_entries {
+        let entry_meta = std::fs::symlink_metadata(entry_path)
+            .map_err(|e| format!("library-refs: cannot inspect entry: {e}"))?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(format!(
+                "library-refs: symlink '{}' is not permitted",
+                entry_path.display()
+            ));
+        }
+        let Some(file_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if entry_meta.is_file() {
+            if let Some(stem) = file_name.strip_suffix(".names.json") {
+                let mut candidates = Vec::new();
+                for ext in [".dll", ".exe", ".DLL", ".EXE"] {
+                    let cand = PathBuf::from(format!("{stem}{ext}"));
+                    if refs_dir.join(&cand).is_file() {
+                        candidates.push(cand);
+                    }
+                }
+                pairs.push((PathBuf::from(file_name), candidates));
+            }
+        } else if entry_meta.is_dir() {
+            let mut sub_entries: Vec<PathBuf> = std::fs::read_dir(entry_path)
+                .map_err(|e| format!("library-refs: cannot read subdir: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("library-refs: cannot read subdir entry: {e}"))?
+                .into_iter()
+                .map(|e| e.path())
+                .collect();
+            sub_entries.sort();
+
+            let mut sub_names = Vec::new();
+            let mut sub_pes = Vec::new();
+            for sub in sub_entries {
+                let sub_meta = std::fs::symlink_metadata(&sub)
+                    .map_err(|e| format!("library-refs: cannot inspect subdir entry: {e}"))?;
+                if sub_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "library-refs: symlink '{}' is not permitted",
+                        sub.display()
+                    ));
+                }
+                if !sub_meta.is_file() {
+                    continue;
+                }
+                let Some(sub_name) = sub.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel = PathBuf::from(file_name).join(sub_name);
+                if sub_name == "names.json" || sub_name.ends_with(".names.json") {
+                    sub_names.push(rel);
+                } else if is_pe_extension(sub_name) {
+                    sub_pes.push(rel);
+                }
+            }
+            for names_rel in sub_names {
+                pairs.push((names_rel, sub_pes.clone()));
+            }
+        }
+    }
+
+    let mut discovered = Vec::with_capacity(pairs.len());
+    for (names_rel, candidates) in pairs {
+        let names_bytes = read_bounded_no_symlink(refs_dir, &names_rel, MAX_NAMES_FILE_BYTES)?;
+        let names_sha256 = file_sha256(&names_bytes);
+        let names = LibraryNames::from_slice(&names_bytes)
+            .map_err(|e| format!("library-refs: '{}': {e}", names_rel.display()))?;
+
+        let mut matched_pe: Option<Vec<u8>> = None;
+        for cand_rel in &candidates {
+            let pe_bytes = read_bounded_no_symlink(refs_dir, cand_rel, MAX_REF_BINARY_BYTES)?;
+            if file_sha256(&pe_bytes).eq_ignore_ascii_case(&names.build) {
+                matched_pe = Some(pe_bytes);
+                break;
+            }
+        }
+        let Some(pe_bytes) = matched_pe else {
+            return Err(format!(
+                "library-refs: '{}' ({}) has no matching reference PE binary with build SHA-256 {}",
+                names_rel.display(),
+                names.library,
+                names.build
+            ));
+        };
+        discovered.push(DiscoveredRef {
+            names,
+            names_sha256,
+            pe_bytes,
+        });
+    }
+
+    discovered.sort_by(|a, b| {
+        a.names
+            .library
+            .cmp(&b.names.library)
+            .then_with(|| a.names.version.cmp(&b.names.version))
+            .then_with(|| a.names.build.cmp(&b.names.build))
+    });
+    Ok(discovered)
+}
+
+/// Runs upfront library subtraction against every valid `(LibraryNames, reference PE)` pair
+/// inside `refs_dir`, harvesting the game image once and failing closed on malformed specs
+/// or mismatched reference binaries.
+///
+/// An empty directory (no `*.names.json` files) succeeds cleanly with zero matches.
+///
+/// # Errors
+/// Returns an error if `refs_dir` is missing/symlinked, contains invalid `LibraryNames`,
+/// lacks a matching reference binary for a names file, or `game_sha256` is invalid.
+pub fn subtract_directory(
+    refs_dir: &Path,
+    game: &PeImage<'_>,
+    game_sha256: &str,
+    opts: SubtractOptions,
+) -> Result<LibrarySubtractionReport, String> {
+    let refs = discover_library_refs(refs_dir)?;
+    let mut manifest = Vec::new();
+    for r in &refs {
+        manifest.extend_from_slice(r.names_sha256.as_bytes());
+        manifest.push(b':');
+        manifest.extend_from_slice(r.names.build.to_ascii_lowercase().as_bytes());
+        manifest.push(b'\n');
+    }
+    let inputs_sha256 = file_sha256(&manifest);
+
+    if refs.is_empty() {
+        return Ok(LibrarySubtractionReport {
+            schema: LIBRARY_MATCHES_SCHEMA.into(),
+            game_build: game_sha256.to_ascii_lowercase(),
+            inputs_sha256,
+            counts: LibrarySubtractionCounts::default(),
+            reports: Vec::new(),
+        });
+    }
+
+    let game_harvested = crate::address_db::harvest_image_for_db(game, game_sha256)?;
+    let mut reports = Vec::with_capacity(refs.len());
+    for item in refs {
+        let ref_img = PeImage::from_file_bytes(&item.pe_bytes)
+            .map_err(|e| format!("library-refs: invalid PE for '{}': {e}", item.names.library))?;
+        let ref_harvested = crate::address_db::harvest_image_for_db(&ref_img, &item.names.build)?;
+        let match_report = crate::match_builds::match_harvested(&ref_harvested, &game_harvested);
+        let sub = subtract(&item.names, &match_report, opts)?;
+        reports.push(sub);
+    }
+
+    let libraries_matched = reports.iter().filter(|r| r.block.is_some()).count();
+    let mut out = LibrarySubtractionReport {
+        schema: LIBRARY_MATCHES_SCHEMA.into(),
+        game_build: game_sha256.to_ascii_lowercase(),
+        inputs_sha256,
+        counts: LibrarySubtractionCounts {
+            references_checked: reports.len(),
+            libraries_matched,
+            functions_named: 0,
+        },
+        reports,
+    };
+    out.counts.functions_named = out.names_by_rva().len();
+    Ok(out)
 }
 
 #[cfg(test)]

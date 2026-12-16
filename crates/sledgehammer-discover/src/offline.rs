@@ -68,10 +68,13 @@ pub struct Options {
     pub resume: bool,
     /// Record the deferred local-model capability without opening a model.
     pub local_model: bool,
-    /// Optional engine pack to validate and fingerprint for provenance only.
+    /// Optional engine pack to validate, fingerprint, and execute disk recipes from.
     pub engine_pack: Option<PathBuf>,
     /// Optional recording directions to validate and fingerprint without executing.
     pub directions: Option<PathBuf>,
+    /// Optional local directory of open-source middleware reference pairs
+    /// (`*.names.json` + matching reference `.dll`/`.exe`) for upfront library subtraction.
+    pub library_refs: Option<PathBuf>,
     /// Recording directory for a fresh import.
     pub recordings: Option<PathBuf>,
     /// Paired pilot results.
@@ -161,7 +164,7 @@ pub fn run(
     let baseline = request.baseline.as_deref();
     let baseline_structure_path = request.baseline_structure.as_deref();
     let structure_path = request.structure.as_deref();
-    use crate::explorer::{publish_locked, Inputs};
+    use crate::explorer::{publish_locked, Inputs, StaticEnrichment};
     use crate::struct_diff::{diff_builds, load_project_snapshot, DiffOptions};
     use crate::structure_v2::{StructureBatch, MAX_BATCH_BYTES};
     if (pilot_results.is_some()
@@ -213,8 +216,8 @@ pub fn run(
     }
     // Full installations retain independently optional provenance pins.
     if let Some(directions) = directions.filter(|_| options.exe_only) {
-        if let Some(pack) = pack {
-            directions.check_pack(&pack)?;
+        if let Some(ref pack) = pack {
+            directions.check_pack(pack)?;
         }
         let selected = options.exe.as_deref().ok_or("--exe-only requires --exe")?;
         if !selected
@@ -302,23 +305,66 @@ pub fn run(
         if stopped() {
             return Err("comparison/review stopped".into());
         }
-        let main_exe_bytes = if (selection.is_some() && review.is_some())
-            || baseline_snapshot.is_some()
-            || current_structure_override.is_some()
-        {
-            Some(read_project_main_exe(root, out)?)
+        let (main_project, main_exe_bytes) = read_project_main_exe(root, out)?;
+        let main_img = PeImage::from_file_bytes(&main_exe_bytes).map_err(|e| e.to_string())?;
+        if let Some(ref batch) = current_structure_override {
+            batch.validate_against_image(&main_exe_bytes, &main_img)?;
+        }
+        if stopped() {
+            return Err("static enrichment stopped".into());
+        }
+        let reflection = Some(crate::reflection_scan::scan_reflection(
+            &main_img,
+            &main_project.main_sha256,
+        ));
+        if stopped() {
+            return Err("static enrichment stopped".into());
+        }
+        let pack_run = if let Some(ref active_pack) = pack {
+            let main_object = main_project
+                .sources
+                .iter()
+                .find(|s| {
+                    s.sha256.as_ref() == Some(&main_project.main_sha256)
+                        && s.status == crate::project::Status::Indexed
+                })
+                .and_then(|s| s.object.as_deref())
+                .ok_or("main executable index object missing")?;
+            let main_index =
+                crate::project::read_object(out, &main_project.main_sha256, main_object)?;
+            Some(crate::engine_pack::apply::run_pack(
+                active_pack,
+                &main_exe_bytes,
+                &main_img,
+                &main_index.harvest.catalog,
+            ))
         } else {
             None
         };
-        if let (Some(batch), Some(exe_bytes)) = (&current_structure_override, &main_exe_bytes) {
-            let img = PeImage::from_file_bytes(exe_bytes).map_err(|e| e.to_string())?;
-            batch.validate_against_image(exe_bytes, &img)?;
+        if stopped() {
+            return Err("static enrichment stopped".into());
         }
+        let library_matches = if let Some(refs_dir) = request.library_refs.as_deref() {
+            let lib_report = crate::library_match::subtract_directory(
+                refs_dir,
+                &main_img,
+                &main_project.main_sha256,
+                crate::library_match::SubtractOptions::default(),
+            )?;
+            pins.insert("library_refs".into(), json!(lib_report.inputs_sha256));
+            Some(lib_report)
+        } else {
+            None
+        };
+        let enrichment = StaticEnrichment {
+            reflection,
+            pack_run,
+            library_matches,
+        };
         let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
-            let bytes = main_exe_bytes.as_deref().ok_or("main executable missing")?;
             Some(crate::export::export_review(
                 out,
-                bytes,
+                &main_exe_bytes,
                 &input(&mut pins, "selection", entries, CAP)?,
                 &input(&mut pins, "review", decisions, CAP)?,
                 names
@@ -334,7 +380,7 @@ pub fn run(
             let base_inputs = base_snap.as_inputs(baseline_structure_override.as_ref(), None, None);
             let cur_inputs = cur_snap.as_inputs(
                 current_structure_override.as_ref(),
-                main_exe_bytes.as_deref(),
+                Some(main_exe_bytes.as_slice()),
                 reviewed.as_ref(),
             );
             Some(diff_builds(
@@ -367,7 +413,9 @@ pub fn run(
                 "inputs_sha256":pins,"baseline_build":baseline_snapshot.as_ref().map(|b|&b.build),
                 "policy":{"exe_only":options.exe_only,"max_bytes":options.max_bytes,"reserve_bytes":options.reserve_bytes,"workers":options.workers,
                     "resume":request.resume,"local_model_deferred":request.local_model},
-                "stages":{"index":true,"import":recordings.is_some(),"comparison":comparison.is_some(),
+                "stages":{"index":true,"reflection":enrichment.reflection.is_some(),"engine_pack":enrichment.pack_run.is_some(),
+                    "library_subtraction":enrichment.library_matches.is_some(),
+                    "import":recordings.is_some(),"comparison":comparison.is_some(),
                     "differential":differential.is_some(),"review":reviewed.is_some(),"baseline":baseline_snapshot.is_some(),
                     "investigator":investigator.is_some(),"pilot":pilot_results.is_some(),"observations":options.observations.is_some(),"publish":true}});
         if let Some(framework) = &request.framework {
@@ -387,6 +435,7 @@ pub fn run(
                 reserve: options.reserve_bytes,
             },
             struct_diff.as_ref(),
+            Some(&enrichment),
             stopped,
             &writer,
             Some(descriptor),
@@ -441,7 +490,10 @@ pub fn read_private_input_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn read_project_main_exe(root: &Path, project_dir: &Path) -> Result<Vec<u8>, String> {
+fn read_project_main_exe(
+    root: &Path,
+    project_dir: &Path,
+) -> Result<(crate::project::Project, Vec<u8>), String> {
     let project = crate::project::Project::open(project_dir)?;
     let main = project
         .sources
@@ -457,5 +509,5 @@ fn read_project_main_exe(root: &Path, project_dir: &Path) -> Result<Vec<u8>, Str
     if crate::naming::file_sha256(&bytes) != project.main_sha256 {
         return Err("main executable changed after indexing".into());
     }
-    Ok(bytes)
+    Ok((project, bytes))
 }
