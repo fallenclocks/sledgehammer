@@ -185,9 +185,14 @@ Private offline projects (share only the report's counts.json):
   goals <subcommand> --project <dir> [...] [--json]
                                         manage a project's private Goal Catalog
                                         (sledgehammer.goals/1): init, add-pack, add-custom,
-                                        list, brief, search, inspect, struct-slice, propose,
-                                        auto-sig, verify, plan, export-preview, export,
+                                        depend, list, brief, search, inspect, struct-slice,
+                                        decompile, propose, auto-sig, verify, plan,
+                                        export-preview, export, sync-preview, sync-apply,
                                         agent-prompt, approve, hold (use `goals --help`)
+  skill <install|status|print> [--target claude|codex|antigravity|agents] [--dir <path>]
+        [--global] [--force] [--file SKILL.md|reference.md|examples.md] [--json]
+                                        install or inspect the bundled Sledgehammer Agent
+                                        Skill (`skills/sledgehammer/`) for coding agents
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -530,6 +535,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "identify" {
         return pack_cli::run_identify(rest);
+    }
+    if command == "skill" {
+        return run_skill(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -5812,4 +5820,190 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
 
     print(&value)?;
     Ok(ExitCode::SUCCESS)
+}
+
+const SKILL_USAGE: &str = "\
+usage: sledgehammer-discover skill <install|status|print> [options]
+
+Install or inspect the bundled Sledgehammer progressive-disclosure Agent Skill
+(`skills/sledgehammer/`: SKILL.md, reference.md, examples.md).
+
+Subcommands:
+  skill install [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--force] [--json]
+      Atomically write SKILL.md, reference.md, and examples.md (UTF-8, no BOM).
+      Default target: `agents` (.agents/skills/sledgehammer).
+      Refuses to overwrite locally modified files unless --force is passed.
+
+  skill status [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--json]
+      Check whether the bundled skill is installed and matches this binary's SHA-256.
+
+  skill print [--file SKILL.md|reference.md|examples.md] [--json]
+      Print a bundled skill Markdown file (default: SKILL.md) to stdout.
+";
+
+fn run_skill(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::skill::{
+        bundle_sha256, bundled_file, install_skill, skill_status, user_home_dir,
+        SkillInstallOptions, SkillTarget,
+    };
+
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        println!("{SKILL_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    if matches!(subcmd, "-h" | "--help" | "help") {
+        println!("{SKILL_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let rest = &args[1..];
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{SKILL_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match subcmd {
+        "install" | "status" => {
+            let mut target_arg: Option<&str> = None;
+            let mut dir_arg: Option<&str> = None;
+            let mut global = false;
+            let mut force = false;
+            let mut json = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        i += 1;
+                        target_arg = Some(
+                            rest.get(i)
+                                .ok_or(
+                                    "skill: --target needs claude, codex, antigravity, or agents",
+                                )?
+                                .as_str(),
+                        );
+                    }
+                    "--dir" => {
+                        i += 1;
+                        dir_arg = Some(
+                            rest.get(i)
+                                .ok_or("skill: --dir needs a destination directory path")?
+                                .as_str(),
+                        );
+                    }
+                    "--global" => global = true,
+                    "--force" => {
+                        if subcmd != "install" {
+                            return Err(
+                                "skill status: --force is only valid with `skill install`".into()
+                            );
+                        }
+                        force = true;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("skill {subcmd}: unknown option '{other}'")),
+                }
+                i += 1;
+            }
+
+            if dir_arg.is_some() && (target_arg.is_some() || global) {
+                return Err("skill: --dir cannot be combined with --target or --global".into());
+            }
+
+            let target = if let Some(dir) = dir_arg {
+                SkillTarget::Dir(std::path::PathBuf::from(dir))
+            } else if let Some(raw) = target_arg {
+                SkillTarget::parse(raw)?
+            } else {
+                SkillTarget::Agents
+            };
+
+            let workspace = std::env::current_dir()
+                .map_err(|e| format!("cannot determine current working directory: {e}"))?;
+            let home = user_home_dir();
+            let target_dir = target.resolve_dir(&workspace, home.as_deref(), global)?;
+
+            if subcmd == "install" {
+                let report = install_skill(&SkillInstallOptions { target_dir, force })?;
+                if json {
+                    print(&report)?;
+                } else {
+                    println!(
+                        "skill '{}' ready at {} (bundle_sha256: {})",
+                        report.skill_name,
+                        report.target_dir.display(),
+                        &report.bundle_sha256[..12]
+                    );
+                    if !report.written.is_empty() {
+                        println!("  written:   {}", report.written.join(", "));
+                    }
+                    if !report.unchanged.is_empty() {
+                        println!("  unchanged: {}", report.unchanged.join(", "));
+                    }
+                }
+            } else {
+                let report = skill_status(&target_dir)?;
+                if json {
+                    print(&report)?;
+                } else {
+                    let summary = if report.up_to_date {
+                        "installed (up to date)"
+                    } else if report.installed {
+                        "installed (out of date / modified)"
+                    } else {
+                        "not installed"
+                    };
+                    println!(
+                        "skill '{}' at {}: {summary} (bundle_sha256: {})",
+                        report.skill_name,
+                        report.target_dir.display(),
+                        &report.bundle_sha256[..12]
+                    );
+                    for file in &report.files {
+                        println!("  {:14} {}", file.name, file.state);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "print" => {
+            let mut file_name = "SKILL.md";
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--file" => {
+                        i += 1;
+                        file_name = rest
+                            .get(i)
+                            .ok_or(
+                                "skill print: --file needs SKILL.md, reference.md, or examples.md",
+                            )?
+                            .as_str();
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("skill print: unknown option '{other}'")),
+                }
+                i += 1;
+            }
+            let file = bundled_file(file_name).ok_or_else(|| {
+                format!(
+                    "skill print: unknown bundled file '{file_name}' (expected SKILL.md, reference.md, or examples.md)"
+                )
+            })?;
+            if json {
+                print(&serde_json::json!({
+                    "name": file.name,
+                    "bundle_sha256": bundle_sha256(),
+                    "content": file.content,
+                }))?;
+            } else {
+                print!("{}", file.content);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "skill: unsupported subcommand '{other}' (expected install, status, or print)"
+        )),
+    }
 }

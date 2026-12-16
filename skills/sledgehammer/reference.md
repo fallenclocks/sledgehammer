@@ -1,0 +1,106 @@
+# Sledgehammer CLI & MCP Reference
+
+This reference accompanies `SKILL.md`. Load it only when you need exact subcommand flags, schema fields, lifecycle transitions, or `package-sync-v1` rules.
+
+## 5-State Goal Lifecycle
+
+| State | Meaning | Export Behavior | Who Can Enter |
+| --- | --- | --- | --- |
+| `pending` | No candidate attached yet. | Excluded | Initial import / custom goal |
+| `lead` | Candidate locator + cited offline evidence + non-trivial counterevidence attached. | Excluded | Agent (`goals propose`) or developer |
+| `observed_live` | Runtime confirmation recorded (hardware watchpoint, live pack walk, live registry, or held-out comparison). | Excluded until approved | Live Guided Session (`--live`) |
+| `approved` | Deterministically verified on exact build and explicitly approved by maintainer. | Active binding in `dist/package/` | Maintainer only (`goals approve`) |
+| `held` | Explicitly held by maintainer, or auto-held on candidate conflict, build change, or verification failure. | Tombstone (`held`) in `dist/package/` | Maintainer (`goals hold`) or automatic safety hold |
+
+**Key invariants:**
+- Proposals never auto-approve and never silently reopen `held` goals.
+- A conflicting proposal on an `observed_live` or `approved` goal appends a `contradictory` citation and auto-holds the goal.
+- Active contradictions on the current candidate block `goals approve` even with `--acknowledge-hold`.
+
+## Goal Dependency DAG (`depends_on`)
+
+Goals can declare prerequisite IDs via `depends_on`:
+- `goals add-custom --project <dir> --title <text> [--goal <id>] [--kind <kind>] [--depends-on <prereq_id>]...`
+- `goals depend --project <dir> --goal <id> (--depends-on <prereq_id>... | --clear)`
+- Framework JSON tables (`{ "ids": { "<key>": { "depends_on": ["<prereq>"] } } }`) also import `depends_on` edges automatically.
+
+**Rules:**
+- Unknown prerequisites, self-dependencies, duplicates, and cycles are rejected fail-closed with rollback.
+- A goal is considered blocked (`blocked_by` non-empty) while any prerequisite is still `pending` or `held`. Once every prerequisite reaches `lead`, `observed_live`, or `approved`, the dependent goal is unblocked and its `goals brief` output includes each prerequisite's `candidate_rva`, `status`, and `verified` flag under `prerequisites`.
+- `goals list` orders unblocked goals ahead of blocked ones in topological order; pass `--ready-only` (or `{"ready_only": true}` in MCP `goals_list`) to hide blocked goals.
+
+## Mandatory Proposal Counterevidence (`--counterevidence`)
+
+Every `goals propose` / `propose_candidate` call requires a non-trivial `--counterevidence` string (24–600 characters, at least 4 distinct words, at least 2 substantive non-filler words, no control or bidi override characters).
+
+Good counterevidence notes either:
+- Name a concrete rival candidate/RVA/class/global checked and explain why it was ruled out, OR
+- State a concrete falsification test or limitation (for example, what live watchpoint or caller check would disprove the hypothesis).
+
+Empty strings, `"none"`, `"n/a"`, `"no rival candidate found"`, `"looks good"`, and repeated filler words are rejected fail-closed. Under `--redact`, `counterevidence` is masked to `"[redacted]"` in read output.
+
+## Offline CLI Subcommands (`sledgehammer-discover goals`)
+
+Append `--help` to any subcommand for exact usage.
+
+| Subcommand | Purpose |
+| --- | --- |
+| `goals init` | Initialize/update `goals.json` from `--directions`, `--table`, and `--pack` (`jackpot`, `core_framework`, `rpg_starter`). |
+| `goals add-pack` | Enable one or more built-in starter packs. |
+| `goals add-custom` | Add a private custom goal with optional `--depends-on` prerequisites. |
+| `goals depend` | Set or `--clear` prerequisite IDs (`depends_on`) with cycle validation. |
+| `goals list` | List goals in topological readiness order (`--ready-only`, `--json`). |
+| `goals brief` | Return full evidence packet, `prerequisites` RVAs, and `suggested_anchors` for `--goal <id>`. |
+| `goals search` | Search balanced anchors, API boundaries, RTTI classes, strings, registries, reflection (`--query`, `--signal`, `--api-category`, `--limit`). |
+| `goals inspect` | Inspect one `--rva <0x...>` (callers, callees, globals read/written, strings, vtable slots, static flow; zero raw bytes). |
+| `goals struct-slice` | Extract static field accesses for `--rva <0x...>` + `--base-reg` / `--insn-rva` or `--owner <class>` (disabled under `--redact`). |
+| `goals decompile` | Run cached, bounded Ghidra SSA P-Code extraction (`structure/2`, `-noanalysis` default, zero C output) and emit `sledgehammer.decompile-receipt/1` (`--exe`, `--rva`, optional `--goal`, `--mode targeted|auto`, `--timeout`, `--tools-dir`, `--no-cache`). |
+| `goals propose` | Attach candidate + signatures (`--auto-sig`, `--sig-string`, `--sig-file`, `--sig`) + cited evidence + `--counterevidence` (`Pending -> Lead` only). |
+| `goals auto-sig` | Deterministically synthesize/repair and verify signatures for `--goal <id>` or `--all-leads`. |
+| `goals verify` | Deterministically verify signatures against `--exe` (`--goal <id>` or all goals). |
+| `goals plan` | Print a playbook-matched live verification recipe (respecting engine-pack hazards). |
+| `goals export-preview` | Read-only preview of `Approved` bindings vs. `Held` tombstones. |
+| `goals export` | Export verified portable bundle (`dist/package/` + `dev/`, optional `--sdk-rs`, `--sdk-h`, `--sign-key`, `--parent`). |
+| `goals sync-preview` | Stage 1 read-only linked framework sync preview (`package-sync-v1`), writing `<project>/sync-stage/<run>/preview.json`. |
+| `goals sync-apply` | Stage 2 branch-only local commit of a verified `--preview <preview.json>` (never touches `main`, never pushes). |
+| `goals approve` | Maintainer-only approval (`--exe`, `--goal`, `--reason`, optional `--acknowledge-hold`). |
+| `goals hold` | Put a goal on Hold with `--reason`. |
+| `goals agent-prompt` | Print a ready-to-paste zero-config prompt for coding agents. |
+
+## Unified MCP Server (`sledgehammer-mcp --goals-project`)
+
+Offline Discovery Mode exposes 10 narrow tools matching the shared `goals_ops` core:
+`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`.
+
+Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title).
+
+## Evidence Kinds & Cached `goals decompile` Receipts
+
+- **Allowed offline proposal kinds:** `static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`.
+- **Live-only kinds (rejected on offline proposals):** `live_watchpoint`, `live_pack_agreement`, `live_registry`, `live_differential`.
+- **`goals decompile` receipt (`sledgehammer.decompile-receipt/1`):**
+  - Runs Ghidra headless with `-noanalysis` (`targeted` mode) by default and enforces `c_output: false` (zero decompiler C text).
+  - Caches per-function hypotheses under `<project>/structure/v2/<cache_key>.json` tracked in `<project>/ledger.json`. Warm hits return `cache_hit: true`, `executed: false`, and an identical `receipt_sha256` without re-invoking Ghidra.
+  - Emits only a project-relative `cache_path` (no absolute host paths) and masks type/callee labels when `--redact` is active.
+
+## Linked Framework Sync (`package-sync-v1`)
+
+1. The linked framework repository declares `[profiles.sync]` in `<repo>/sledgehammer.toml` (`protocol = "package-sync-v1"`, `library`, `table_path`, optional `requirements`, `branch_prefix`).
+2. **Stage 1 (`goals sync-preview`)** is strictly read-only on the framework repo:
+   - Exports a verified portable package into `<project>/sync-stage/<run>/dist/package/`.
+   - Hashes `<repo>/<table_path>` before and after invoking `<checker> sync-preview --json ...`, aborting if the checker mutates the baseline.
+   - Independently validates `candidate.json` (rejecting UTF-8 BOMs and digest mismatches) and writes `<project>/sync-stage/<run>/preview.json`.
+3. **Stage 2 (`goals sync-apply`)** commits locally on a new branch only:
+   - Rejects receipts outside `<project>/sync-stage/`, dirty git worktrees, changed `goals.json` / project revision / baseline / candidate digests, or existing target branches.
+   - Creates `<branch_prefix>/r<release>-<manifest8>` (refusing `main`, `master`, `HEAD`, `origin`), atomically replaces ONLY `table_path`, verifies ONLY `table_path` is staged, and commits locally without pushing.
+
+## Skill Installation Commands (`sledgehammer-discover skill`)
+
+- `sledgehammer-discover skill install [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--force] [--json]`
+- `sledgehammer-discover skill status [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--json]`
+- `sledgehammer-discover skill print [--file SKILL.md|reference.md|examples.md] [--json]`
+
+## Windows PowerShell Hygiene
+
+- **Never write JSON with UTF-8 BOM:** PowerShell 5.1 `Set-Content -Encoding UTF8` writes a leading `EF BB BF` BOM, which Sledgehammer's strict JSON and TOML parsers reject. In PowerShell, use `[System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))` (or PowerShell 7+ `Set-Content -Encoding utf8NoBOM`).
+- **Avoid nested JSON quote mangling:** Prefer `--exe "<game.exe>" --auto-sig`, `--sig-string "<exact>"`, or `--sig-file "<path.json>"` instead of passing raw JSON strings on `--sig`.

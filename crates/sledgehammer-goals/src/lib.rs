@@ -10,4 +10,5 @@
 pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;
+pub mod skill;
 pub mod sync;
