@@ -11,11 +11,11 @@ use sledgehammer_scan::anchor::is_valid_sha256;
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
-use crate::address_db::{
+use sledgehammer_index::address_db::{
     compute_counts, export_runtime_table, harvest_image_for_db, AddressDb, FunctionRecord,
     VtableRecord, ADDRESS_DB_SCHEMA,
 };
-use crate::callgraph::CallGraph;
+use sledgehammer_index::callgraph::CallGraph;
 
 /// Schema identifier for serialized two-build match reports.
 pub const MATCH_REPORT_SCHEMA: &str = "sledgehammer.match-builds/1";
@@ -1358,8 +1358,8 @@ pub(crate) fn wave_from_seeds(
 
 /// Both builds harvested once, functions sorted by RVA, as the matcher sees them.
 pub(crate) struct HarvestedPair {
-    pub(crate) old: crate::address_db::HarvestedImage,
-    pub(crate) new: crate::address_db::HarvestedImage,
+    pub(crate) old: sledgehammer_index::address_db::HarvestedImage,
+    pub(crate) new: sledgehammer_index::address_db::HarvestedImage,
 }
 
 impl HarvestedPair {
@@ -1391,8 +1391,8 @@ impl HarvestedPair {
 /// Runs the whole-binary matcher over two already-harvested images so callers matching
 /// multiple reference libraries against one game avoid re-harvesting the game image.
 pub(crate) fn match_harvested(
-    old: &crate::address_db::HarvestedImage,
-    new: &crate::address_db::HarvestedImage,
+    old: &sledgehammer_index::address_db::HarvestedImage,
+    new: &sledgehammer_index::address_db::HarvestedImage,
 ) -> MatchReport {
     let mut old_fns: Vec<&FunctionRecord> = old.db.functions.iter().collect();
     old_fns.sort_unstable_by_key(|f| f.rva);
@@ -1656,7 +1656,7 @@ pub fn migrate_address_db_with_old_image(
 #[cfg(test)]
 mod tests {
     use super::{DenseAdjacency, MatchReason, MatchState};
-    use crate::address_db::{FunctionFingerprint, FunctionRecord};
+    use sledgehammer_index::address_db::{FunctionFingerprint, FunctionRecord};
 
     fn record(rva: u32) -> FunctionRecord {
         FunctionRecord {

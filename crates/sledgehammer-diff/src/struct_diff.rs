@@ -30,16 +30,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sledgehammer_scan::{enumerate_classes, is_valid_sha256, PeImage, Rva};
 
-use crate::discover::{self, MAX_STRING_LEN, MIN_STRING_LEN};
-use crate::evidence::parse_field;
-use crate::module_index::ModuleIndex;
-use crate::naming::file_sha256;
-use crate::project::{self, Project};
-use crate::structure_v2::{
+use sledgehammer_index::discover::{self, MAX_STRING_LEN, MIN_STRING_LEN};
+use sledgehammer_index::evidence::parse_field;
+use sledgehammer_index::module_index::ModuleIndex;
+use sledgehammer_index::naming::file_sha256;
+use sledgehammer_index::project::{self, Project};
+use sledgehammer_index::structure_v2::{
     AccessKind, FunctionHypothesis, FunctionStatus, OwnerHypothesis, OwnerKind, SiteHypothesis,
     StructureBatch, ValueKind, MAX_BATCH_BYTES,
 };
-use crate::{cfg, flow};
+use sledgehammer_index::{cfg, flow};
 
 /// Schema identifier for two-build structural diff reports.
 pub const STRUCT_DIFF_SCHEMA: &str = "sledgehammer.struct-diff/1";

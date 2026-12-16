@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Catalog, EntryName, Registry};
 use crate::match_builds::MatchReport;
+use sledgehammer_index::catalog::{Catalog, EntryName, Registry};
 
 /// Schema of a [`RegistryCarryReport`].
 pub const REGISTRY_CARRY_SCHEMA: &str = "sledgehammer.registry-carry/1";
@@ -419,7 +419,7 @@ mod tests {
     use super::*;
 
     fn registry(rows: &[(EntryName, u32)]) -> Registry {
-        use crate::catalog::{RegistryEntry, RegistryShape};
+        use sledgehammer_index::catalog::{RegistryEntry, RegistryShape};
         use sledgehammer_scan::Rva;
         Registry {
             shape: RegistryShape::CallSites {
@@ -437,8 +437,8 @@ mod tests {
 
     fn catalog(registries: Vec<Registry>) -> Catalog {
         let mut c: Catalog = serde_json::from_value(serde_json::json!({
-            "format": crate::catalog::CATALOG_FORMAT,
-            "image": serde_json::to_value(crate::catalog::ImageSummary::default()).unwrap(),
+            "format": sledgehammer_index::catalog::CATALOG_FORMAT,
+            "image": serde_json::to_value(sledgehammer_index::catalog::ImageSummary::default()).unwrap(),
             "classes": [],
             "strings": [],
             "registries": []

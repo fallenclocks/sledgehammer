@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sledgehammer-abi",
+    "crates/sledgehammer-diff",
     "crates/sledgehammer-discover",
     "crates/sledgehammer-gate",
     "crates/sledgehammer-hook",

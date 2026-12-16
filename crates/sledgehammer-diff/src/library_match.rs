@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sledgehammer_scan::PeImage;
 
 use crate::match_builds::{MatchReason, MatchReport};
-use crate::naming::{file_sha256, Evidence, NameRecord};
+use sledgehammer_index::naming::{file_sha256, Evidence, NameRecord};
 
 /// Schema of the reference names file.
 pub const LIBRARY_NAMES_SCHEMA: &str = "sledgehammer.library-names/1";
@@ -370,7 +370,7 @@ impl LibrarySubtractionReport {
 }
 
 fn read_bounded_no_symlink(root: &Path, relative: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = crate::inventory::open_file(root, relative)
+    let file = sledgehammer_index::inventory::open_file(root, relative)
         .map_err(|e| format!("library-refs: cannot open '{}': {e}", relative.display()))?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
@@ -559,12 +559,13 @@ pub fn subtract_directory(
         });
     }
 
-    let game_harvested = crate::address_db::harvest_image_for_db(game, game_sha256)?;
+    let game_harvested = sledgehammer_index::address_db::harvest_image_for_db(game, game_sha256)?;
     let mut reports = Vec::with_capacity(refs.len());
     for item in refs {
         let ref_img = PeImage::from_file_bytes(&item.pe_bytes)
             .map_err(|e| format!("library-refs: invalid PE for '{}': {e}", item.names.library))?;
-        let ref_harvested = crate::address_db::harvest_image_for_db(&ref_img, &item.names.build)?;
+        let ref_harvested =
+            sledgehammer_index::address_db::harvest_image_for_db(&ref_img, &item.names.build)?;
         let match_report = crate::match_builds::match_harvested(&ref_harvested, &game_harvested);
         let sub = subtract(&item.names, &match_report, opts)?;
         reports.push(sub);
@@ -776,7 +777,7 @@ mod tests {
             reports: vec![rep_a, rep_b],
         };
         let bytes = serde_json::to_vec(&combined).unwrap();
-        let parsed = crate::anchor_queue::parse_library_labels(&bytes).unwrap();
+        let parsed = sledgehammer_index::anchor_queue::parse_library_labels(&bytes).unwrap();
         assert_eq!(parsed, combined.names_by_rva());
         assert_eq!(
             parsed.get(&0x1000).map(String::as_str),
@@ -787,6 +788,6 @@ mod tests {
         let mut wrong_schema = combined;
         wrong_schema.schema = "sledgehammer.wrong/1".into();
         let bad_bytes = serde_json::to_vec(&wrong_schema).unwrap();
-        assert!(crate::anchor_queue::parse_library_labels(&bad_bytes).is_err());
+        assert!(sledgehammer_index::anchor_queue::parse_library_labels(&bad_bytes).is_err());
     }
 }

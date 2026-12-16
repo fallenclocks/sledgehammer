@@ -26,11 +26,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::PeImage;
 
-use crate::catalog::Catalog;
-use crate::engine_pack::apply::{needs, run_recipe, Needs, PackRun};
-use crate::engine_pack::pack::{Pack, Recipe};
-use crate::engine_pack::recipe::{Cell, Rows};
 use crate::match_builds::MatchReport;
+use sledgehammer_index::catalog::Catalog;
+use sledgehammer_index::engine_pack::apply::{needs, run_recipe, Needs, PackRun};
+use sledgehammer_index::engine_pack::pack::{Pack, Recipe};
+use sledgehammer_index::engine_pack::recipe::{Cell, Rows};
 
 /// Schema identifier of a `pack verify` report.
 pub const PACK_VERIFY_SCHEMA: &str = "sledgehammer.pack-verify/1";
@@ -329,9 +329,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::catalog::harvest;
     use crate::match_builds::{MatchCounts, MatchEntry, MatchReason};
-    use crate::naming::file_sha256;
+    use sledgehammer_index::catalog::harvest;
+    use sledgehammer_index::naming::file_sha256;
 
     const HASHES: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
 
@@ -589,8 +589,9 @@ mod tests {
     fn loaded_pack() -> Pack {
         let mut pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
         for r in &mut pack.recipes {
-            if let crate::engine_pack::pack::Body::Walk { read_from, .. } = &mut r.body {
-                *read_from = crate::engine_pack::pack::ReadFrom::LoadedImage;
+            if let sledgehammer_index::engine_pack::pack::Body::Walk { read_from, .. } = &mut r.body
+            {
+                *read_from = sledgehammer_index::engine_pack::pack::ReadFrom::LoadedImage;
             }
         }
         pack
@@ -598,7 +599,9 @@ mod tests {
 
     /// What `live_pack_run` would have written for one build.
     fn live_report(pack: &Pack, build: &Build<'_, '_>) -> PackRun {
-        use crate::engine_pack::apply::{live_walk_result, run_loaded_walk, PACK_RUN_SCHEMA};
+        use sledgehammer_index::engine_pack::apply::{
+            live_walk_result, run_loaded_walk, PACK_RUN_SCHEMA,
+        };
         PackRun {
             schema: PACK_RUN_SCHEMA.into(),
             pack: pack.id.clone(),
