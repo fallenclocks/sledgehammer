@@ -171,7 +171,8 @@ impl ModuleIndex {
     }
 
     /// Invert the cached search index without repeating name inference.
-    pub(crate) fn names_by_function(&self) -> BTreeMap<Rva, Vec<&str>> {
+    #[must_use]
+    pub fn names_by_function(&self) -> BTreeMap<Rva, Vec<&str>> {
         let mut names = BTreeMap::<Rva, Vec<&str>>::new();
         for (name, targets) in &self.names {
             for target in targets {

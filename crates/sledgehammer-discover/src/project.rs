@@ -354,7 +354,11 @@ impl Project {
             .collect())
     }
 
-    pub(crate) fn main_index(&self, out: &Path) -> Result<ModuleIndex, String> {
+    /// Loads the verified main-executable [`ModuleIndex`] stored in this project.
+    ///
+    /// # Errors
+    /// Returns an error if the main executable has not been indexed or its cached object is missing/corrupt.
+    pub fn main_index(&self, out: &Path) -> Result<ModuleIndex, String> {
         let source = self
             .sources
             .iter()

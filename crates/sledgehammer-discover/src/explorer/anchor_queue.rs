@@ -662,17 +662,51 @@ fn select_balanced(mut candidates: Vec<Candidate>, max_items: usize) -> Vec<Cand
     selected
 }
 
-/// Read-only query over a published project's active snapshot, supporting live toggling
-/// of [`AnchorQueueOptions::include_middleware`] and [`AnchorQueueOptions::include_unanchored`]
-/// without re-running offline analysis.
+/// Verified active snapshot pointer for a published project: relative snapshot path
+/// (`reports/snapshot-...`), SHA-256 of `report.html`, and parsed `manifest.json`.
+#[derive(Debug, Clone)]
+pub struct ActiveSnapshot {
+    /// Snapshot directory relative to the project root (for example `reports/snapshot-abc`).
+    pub relative_dir: std::path::PathBuf,
+    /// Lowercase SHA-256 of `report.html`.
+    pub entry_sha256: String,
+    /// Verified `manifest.json` matching `project.main_sha256` and `project.revision`.
+    pub manifest: Value,
+}
+
+impl ActiveSnapshot {
+    /// Reads an optional sidecar JSON file from this verified snapshot (rejecting symlinks
+    /// and files over 64 MiB).
+    ///
+    /// # Errors
+    /// Returns an error for I/O errors other than `NotFound` or oversized/linked files.
+    pub fn read_sidecar(
+        &self,
+        project_root: &Path,
+        filename: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match project::read_private(project_root, &self.relative_dir.join(filename), 64 << 20) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("report: {e}")),
+        }
+    }
+}
+
+/// Resolves and verifies the active published snapshot pointer (`report.html` →
+/// `reports/snapshot-*/manifest.json`) for `project`, returning `Ok(None)` if no
+/// `report.html` exists yet.
 ///
 /// # Errors
-/// Rejects missing, stale, damaged, or mismatched reports.
-pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueReport, String> {
+/// Rejects damaged, digest-mismatched, or stale reports.
+pub fn active_snapshot(out: &Path, project: &Project) -> Result<Option<ActiveSnapshot>, String> {
     let absolute = out.canonicalize().map_err(|e| format!("report: {e}"))?;
-    let project = Project::open(&absolute)?;
-    let entry = project::read_private(&absolute, Path::new("report.html"), 1 << 20)
-        .map_err(|e| format!("report: {e}"))?;
+    let entry = match project::read_private(&absolute, Path::new("report.html"), 1 << 20) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("report: {e}")),
+    };
+    let entry_sha256 = file_sha256(&entry);
     let (name, digest) = std::str::from_utf8(&entry)
         .map_err(|e| format!("report: {e}"))?
         .trim_end()
@@ -703,6 +737,25 @@ pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueRepor
     {
         return Err("stale report".into());
     }
+    Ok(Some(ActiveSnapshot {
+        relative_dir: snap_rel,
+        entry_sha256,
+        manifest,
+    }))
+}
+
+/// Read-only query over a published project's active snapshot, supporting live toggling
+/// of [`AnchorQueueOptions::include_middleware`] and [`AnchorQueueOptions::include_unanchored`]
+/// without re-running offline analysis.
+///
+/// # Errors
+/// Rejects missing, stale, damaged, or mismatched reports.
+pub fn query(out: &Path, options: AnchorQueueOptions) -> Result<AnchorQueueReport, String> {
+    let absolute = out.canonicalize().map_err(|e| format!("report: {e}"))?;
+    let project = Project::open(&absolute)?;
+    let snap = active_snapshot(&absolute, &project)?.ok_or("no active published snapshot found")?;
+    let snap_rel = &snap.relative_dir;
+    let manifest = &snap.manifest;
 
     let main_source = project
         .sources

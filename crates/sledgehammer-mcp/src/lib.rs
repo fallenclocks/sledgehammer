@@ -50,6 +50,7 @@ mod ai_session;
 pub mod assistant;
 mod directed;
 mod evidence;
+pub mod goals_server;
 mod live;
 pub mod research;
 pub use ai_session::LIVE_TRACE;
