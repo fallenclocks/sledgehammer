@@ -2828,3 +2828,331 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
         assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "{file} had BOM");
     }
 }
+
+#[test]
+fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
+    use sledgehammer_discover::naming::file_sha256;
+    use sledgehammer_trace::TraceWriter;
+
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let recs = tmp.path().join("recordings");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&recs).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+    let build = file_sha256(&pe.bytes);
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    save_to_project(&project, &catalog).unwrap();
+
+    // Helper that writes one synthetic leaf `.shtrace` with 15 trials (5 positive, 5 matched_negative, 5 confounder).
+    // `cand_mode`: 0 = absent at leaf (`insufficient_evidence`), 1 = positive only (`supported`), 2 = positive + confounder (`rejected` vs rival).
+    let write_trace = |name: &str, salt: u32, cand_mode: u8, rival_wins: bool| -> (String, Value) {
+        let mut writer = TraceWriter::new(Vec::new(), 100, &build).unwrap();
+        for n in 0..45u32 {
+            let mut hits = vec![(pe.fn_console + salt, 1u32)];
+            if n % 3 != 0 {
+                if n < 15 {
+                    if cand_mode >= 1 {
+                        hits.push((pe.fn_script, 2));
+                    }
+                    if rival_wins {
+                        hits.push((pe.fn_asset, 2));
+                    }
+                }
+                if cand_mode == 2 && n >= 30 {
+                    hits.push((pe.fn_script, 2));
+                }
+                // Rival fires on both positive and confounder windows during training/supported;
+                // during rejected test, rival fires only on positive windows so rival outperforms candidate.
+                if !rival_wins && !(15..30).contains(&n) {
+                    hits.push((pe.fn_asset, 1));
+                }
+            }
+            let mut leaf = hits.clone();
+            writer
+                .window_with_leaf(u64::from(n) * 100, 1000, &mut hits, &mut leaf)
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap();
+        let sha = file_sha256(&bytes);
+        fs::write(recs.join(name), &bytes).unwrap();
+        let labels: Vec<Value> = (0..15)
+            .map(|n| {
+                let role = ["positive", "matched_negative", "confounder"][n / 5];
+                json!({
+                    "trace": sha,
+                    "t_ms": n * 300 + 100,
+                    "role": role,
+                    "cohort": "a",
+                    "source": "manual"
+                })
+            })
+            .collect();
+        (sha, Value::Array(labels))
+    };
+
+    let (train_sha, train_labels) = write_trace("train.shtrace", 0, 1, false);
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let recs_s = recs.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Readiness sees 1 eligible leaf session and returns goal control guidance.
+    let ready = run_cli(&[
+        "goals",
+        "trace",
+        "readiness",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--json",
+    ]);
+    assert_eq!(ready["readiness"]["eligible_sessions"], 1, "{ready}");
+    assert_eq!(ready["goal"]["goal_id"], "jackpot.script_registry");
+
+    // 2. Rank on training trials with `--attach-lead` -> attaches Lead ONLY (never ObservedLive).
+    let train_plan = json!({
+        "schema": 1,
+        "exe_sha256": build,
+        "train": [train_sha],
+        "labels": train_labels,
+        "criteria": {
+            "before_ms": 100,
+            "after_ms": 200,
+            "min_per_role": 5,
+            "min_score": 0.5,
+            "min_margin": 0.2
+        }
+    });
+    let train_plan_path = tmp.path().join("train-plan.json");
+    fs::write(
+        &train_plan_path,
+        serde_json::to_vec_pretty(&train_plan).unwrap(),
+    )
+    .unwrap();
+
+    // Omitting --counterevidence with --attach-lead must fail closed.
+    let bad_rank = Command::new(bin)
+        .args([
+            "goals",
+            "trace",
+            "rank",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            train_plan_path.to_str().unwrap(),
+            "--attach-lead",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_rank.status.success());
+
+    let ranked = run_cli(&[
+        "goals",
+        "trace",
+        "rank",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--plan",
+        train_plan_path.to_str().unwrap(),
+        "--attach-lead",
+        "--counterevidence",
+        "Checked rival fn_asset; it fires on confounder trials as well, unlike fn_script.",
+        "--json",
+    ]);
+    assert_eq!(ranked["differential"]["verdict"], "ranked", "{ranked}");
+    assert_eq!(ranked["lead_attachment"]["status"], "lead", "{ranked}");
+    assert_eq!(
+        ranked["lead_attachment"]["attached_rva"],
+        format!("0x{:X}", pe.fn_script)
+    );
+
+    // 3. Freeze pre-registered prediction BEFORE fresh held-out recordings exist.
+    let proposal = json!({
+        "training": train_plan,
+        "hypothesis": "fn_script handles script registry dispatch on positive action trials",
+        "alternative": "fn_asset handles generic action traffic across confounders too",
+        "falsifier": "fn_script fails to outperform fn_asset by at least 0.20 on fresh test trials",
+        "candidate_rva": pe.fn_script,
+        "rival_rva": pe.fn_asset
+    });
+    let proposal_path = tmp.path().join("proposal.json");
+    let frozen_path = tmp.path().join("frozen.json");
+    fs::write(
+        &proposal_path,
+        serde_json::to_vec_pretty(&proposal).unwrap(),
+    )
+    .unwrap();
+
+    let frozen_out = run_cli(&[
+        "goals",
+        "trace",
+        "freeze",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--proposal",
+        proposal_path.to_str().unwrap(),
+        "--out",
+        frozen_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(frozen_path.is_file());
+    let mut frozen_doc = frozen_out["frozen"].clone();
+
+    // 4. Write fresh held-out `test_ok.shtrace` and confirm -> `supported` upgrades to ObservedLive!
+    let (test_ok_sha, test_ok_labels) = write_trace("test_ok.shtrace", 1, 1, false);
+    frozen_doc["test"] = json!([test_ok_sha]);
+    frozen_doc["labels"] = test_ok_labels;
+    let test_ok_plan = tmp.path().join("test-ok.json");
+    fs::write(
+        &test_ok_plan,
+        serde_json::to_vec_pretty(&frozen_doc).unwrap(),
+    )
+    .unwrap();
+
+    let confirmed = run_cli(&[
+        "goals",
+        "trace",
+        "confirm",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--plan",
+        test_ok_plan.to_str().unwrap(),
+        "--exe",
+        exe_s,
+        "--auto-sig",
+        "--json",
+    ]);
+    assert_eq!(confirmed["verdict"], "supported", "{confirmed}");
+    assert_eq!(confirmed["status"], "observed_live", "{confirmed}");
+    assert_eq!(confirmed["verified"]["ok"], true, "{confirmed}");
+    assert!(confirmed["replication_id"].as_str().is_some());
+
+    // After held-out live confirmation + verified signatures, `goals judge` promotes to `high_confidence_ready`!
+    let judged = run_cli(&[
+        "goals",
+        "judge",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--json",
+    ]);
+    assert_eq!(
+        judged["judgements"][0]["tier"], "high_confidence_ready",
+        "{judged}"
+    );
+
+    // 5. Fresh held-out `test_missing.shtrace` where candidate wasn't sampled at leaf -> `insufficient_evidence` (Inconclusive replication, does not hold!).
+    let (test_miss_sha, test_miss_labels) = write_trace("test_missing.shtrace", 2, 0, true);
+    let mut miss_doc = frozen_out["frozen"].clone();
+    miss_doc["test"] = json!([test_miss_sha]);
+    miss_doc["labels"] = test_miss_labels;
+    let test_miss_plan = tmp.path().join("test-missing.json");
+    fs::write(
+        &test_miss_plan,
+        serde_json::to_vec_pretty(&miss_doc).unwrap(),
+    )
+    .unwrap();
+    let inconclusive = run_cli(&[
+        "goals",
+        "trace",
+        "confirm",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--plan",
+        test_miss_plan.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        inconclusive["verdict"], "insufficient_evidence",
+        "{inconclusive}"
+    );
+    assert_eq!(inconclusive["status"], "observed_live", "{inconclusive}");
+
+    // 6. Fresh held-out `test_fail.shtrace` where candidate fires on confounder too (score 0.0) while rival wins (score 1.0) -> `rejected` auto-holds fail-closed!
+    let (test_fail_sha, test_fail_labels) = write_trace("test_fail.shtrace", 3, 2, true);
+    let mut rejected_doc = frozen_out["frozen"].clone();
+    rejected_doc["test"] = json!([test_fail_sha]);
+    rejected_doc["labels"] = test_fail_labels;
+    let test_fail_plan = tmp.path().join("test-fail.json");
+    fs::write(
+        &test_fail_plan,
+        serde_json::to_vec_pretty(&rejected_doc).unwrap(),
+    )
+    .unwrap();
+
+    let rejected = run_cli(&[
+        "goals",
+        "trace",
+        "confirm",
+        "--project",
+        proj_s,
+        "--recordings",
+        recs_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--plan",
+        test_fail_plan.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rejected["verdict"], "rejected", "{rejected}");
+    assert_eq!(rejected["status"], "held", "{rejected}");
+
+    let (final_cat, _) = open_or_init_project(&project).unwrap();
+    let g = final_cat.get("jackpot.script_registry").unwrap();
+    assert_eq!(g.status, sledgehammer_discover::goals::GoalStatus::Held);
+    assert!(g.evidence.iter().any(|e| {
+        e.kind == sledgehammer_discover::goals::EvidenceKind::LiveDifferential
+            && e.stance == sledgehammer_discover::goals::EvidenceStance::Contradictory
+    }));
+}
