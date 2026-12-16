@@ -37,6 +37,9 @@ struct Form {
     baseline: String,
     directions: String,
     pack: String,
+    engine_hint: Option<setup::EngineHint>,
+    engine_hint_dismissed: bool,
+    prior_projects: Vec<setup::PriorProject>,
 }
 fn path(s: &str) -> Option<PathBuf> {
     let s = s.trim().trim_matches('"');
@@ -249,6 +252,35 @@ fn execute(
         return Err("Selected executable not found.".into());
     }
     let result = offline::run(o, || stop.load(Ordering::Acquire), progress)?;
+    if let Ok((mut catalog, reconciled)) =
+        sledgehammer_discover::goals::open_or_init_project(&o.out)
+    {
+        let mut changed = reconciled.build_changed
+            || reconciled.revision_changed
+            || !o
+                .out
+                .join(sledgehammer_discover::goals::GOALS_FILENAME)
+                .exists();
+        if let Some(fw) = &o.framework {
+            if catalog.framework_id.is_none() {
+                catalog.framework_id = Some(fw.framework_id.clone());
+                changed = true;
+            }
+        }
+        if let Some(dir_path) = &o.directions {
+            if let Ok(bytes) = offline::read_private_input(dir_path) {
+                if let Ok(dirs) = sledgehammer_discover::run_directions::Directions::parse(&bytes) {
+                    let rep = catalog.import_run_directions(&dirs);
+                    if rep.added > 0 || rep.updated > 0 {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = sledgehammer_discover::goals::save_to_project(&o.out, &catalog);
+        }
+    }
     let counts = result.run.index;
     let mut summary = format!(
         "{} modules   ·   {} functions   ·   {} skipped   ·   {} failed",
@@ -616,10 +648,112 @@ impl Runner {
                     f.guided_file_changed(size);
                 } else {
                     f.size = size;
+                    if let Some(file) = path(&f.exe).filter(|p| p.is_file()) {
+                        let parent = file.parent();
+                        f.engine_hint = setup::detect_engine_hint(&file, parent);
+                        f.engine_hint_dismissed = false;
+                        let sha = if size.is_some_and(|n| n <= 512 * 1024 * 1024) {
+                            let (managed, sha) = setup::managed_destination_for_exe(&file);
+                            let default_custom = setup::projects_root()
+                                .map(|r| r.join("custom").display().to_string())
+                                .unwrap_or_default();
+                            if !managed.is_empty()
+                                && (f.out.trim().is_empty() || f.out == default_custom)
+                            {
+                                f.out = managed;
+                            }
+                            sha
+                        } else {
+                            None
+                        };
+                        if let Some(exe_name) = file.file_name().and_then(|n| n.to_str()) {
+                            f.prior_projects = setup::find_prior_projects(exe_name, sha.as_deref());
+                        }
+                    }
                 }
             }
             self.stages.clear();
             self.result = None;
+        }
+        if !f.engine_hint_dismissed {
+            if let Some(hint) = f.engine_hint.clone() {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(236, 246, 244))
+                    .stroke(egui::Stroke::new(1_f32, crate::ui::LINE))
+                    .corner_radius(7.)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Suggested engine: {} — matched {}",
+                                hint.label,
+                                hint.matched_clues.join(" + ")
+                            ))
+                            .strong(),
+                        );
+                        crate::ui::muted(
+                            ui,
+                            "Suggestion only — kept separate from your game's measured build hash. Confirm or keep custom.",
+                        );
+                        if let Some(note) = &hint.refusal_note {
+                            ui.colored_label(egui::Color32::from_rgb(148, 62, 12), note);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(pack_path) = &hint.pack_path {
+                                let already = path(&f.pack).as_deref() == Some(pack_path.as_path());
+                                if already {
+                                    crate::ui::muted(ui, "Suggested engine pack active.");
+                                } else if ui.button("Use suggested pack").clicked() {
+                                    f.pack = pack_path.display().to_string();
+                                }
+                            }
+                            if ui.button("Dismiss suggestion").clicked() {
+                                f.engine_hint_dismissed = true;
+                            }
+                        });
+                    });
+            }
+        }
+        if !f.prior_projects.is_empty() {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(245, 248, 253))
+                .stroke(egui::Stroke::new(1_f32, crate::ui::LINE))
+                .corner_radius(7.)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Patch Update Mode available (Build N -> Build N+1)")
+                            .strong(),
+                    );
+                    crate::ui::muted(
+                        ui,
+                        "A saved project from an earlier build of this game was found. Use it as the baseline to migrate anchors automatically.",
+                    );
+                    for prior in f.prior_projects.clone() {
+                        let active = path(&f.baseline).as_deref() == Some(prior.dir.as_path());
+                        ui.horizontal_wrapped(|ui| {
+                            if active {
+                                ui.strong(format!(
+                                    "Baseline active: {} (build {})",
+                                    prior.exe, prior.build_short
+                                ));
+                                if ui.button("Clear baseline").clicked() {
+                                    f.baseline.clear();
+                                }
+                            } else if ui
+                                .button(format!(
+                                    "Compare against build {}",
+                                    prior.build_short
+                                ))
+                                .clicked()
+                            {
+                                f.baseline = prior.dir.display().to_string();
+                            }
+                        });
+                    }
+                });
         }
         ui.separator();
         crate::ui::eyebrow(ui, "02    PRIVATE PROJECT");
@@ -665,9 +799,7 @@ impl Runner {
         let start = ui
             .horizontal_wrapped(|ui| {
                 let start = ui
-                    .add_enabled_ui(options.is_ok(), |ui| {
-                        crate::ui::primary(ui, "Start offline run")
-                    })
+                    .add_enabled_ui(options.is_ok(), |ui| crate::ui::primary(ui, "Analyze Game"))
                     .inner
                     .clicked();
                 if let Err(reason) = &options {

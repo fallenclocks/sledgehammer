@@ -1,0 +1,1127 @@
+//! 4-Step Guided Mode shell & Goals Board (PR 6).
+//!
+//! Keeps guided onboarding (`1. Pick Game` -> `2. Analyze` -> `3. Goals Board` -> `4. Export & Sync`)
+//! cleanly modular outside `ui.rs`, while preserving one-click links into the 11 Advanced Inspector
+//! views and returning straight back to the same goal.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
+use sledgehammer_discover::{
+    goals::{
+        classify_custom_goal, open_or_init_project, save_to_project, EvidenceStance, Goal,
+        GoalCatalog, GoalSource, GoalStatus, StarterPackId,
+    },
+    naming::file_sha256,
+};
+use sledgehammer_scan::PeImage;
+
+use super::{
+    eyebrow, muted, primary, project::count, project_input, semibold, ACCENT, CANVAS, DIM, INK,
+    LINE, TEAL, TINT, WARNING,
+};
+use crate::data::{ResultReport, Snapshot, View};
+
+/// Active step inside Guided Mode for an open project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuidedStep {
+    PickGame,
+    Analyze,
+    #[default]
+    Goals,
+    Export,
+}
+
+impl GuidedStep {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::PickGame, "1. Pick Game"),
+        (Self::Analyze, "2. Analyze"),
+        (Self::Goals, "3. Goals Board"),
+        (Self::Export, "4. Export & Sync"),
+    ];
+}
+
+/// Filter pills for the Goals Board list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Pending,
+    Lead,
+    ObservedLive,
+    Approved,
+    Held,
+}
+
+impl StatusFilter {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::All, "All"),
+        (Self::Pending, "Pending"),
+        (Self::Lead, "Lead"),
+        (Self::ObservedLive, "Observed Live"),
+        (Self::Approved, "Approved"),
+        (Self::Held, "Held"),
+    ];
+
+    fn matches(self, status: GoalStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => status == GoalStatus::Pending,
+            Self::Lead => status == GoalStatus::Lead,
+            Self::ObservedLive => status == GoalStatus::ObservedLive,
+            Self::Approved => status == GoalStatus::Approved,
+            Self::Held => status == GoalStatus::Held,
+        }
+    }
+}
+
+/// Action emitted by the Guided Mode UI for [`super::Desktop`] to execute.
+pub enum GuidedAction {
+    OpenSetup,
+    InspectFunction { rva: String, from_goal: String },
+    OpenAdvanced(View),
+    ReloadProject,
+}
+
+/// Persistent UI state for Guided Mode, Goals Board, and Goal Detail actions.
+#[derive(Default)]
+pub struct GuidedState {
+    pub step: GuidedStep,
+    pub filter: StatusFilter,
+    pub selected_goal: Option<String>,
+    pub return_goal: Option<String>,
+    pub show_add_custom: bool,
+    pub custom_title: String,
+    pub custom_desc: String,
+    pub exe_input: String,
+    pub approve_reason: String,
+    pub acknowledge_hold: bool,
+    pub hold_reason: String,
+    pub feedback: Option<Result<String, String>>,
+}
+
+impl GuidedState {
+    pub fn reset_for_project(&mut self, same_root: bool, snapshot: &Snapshot) {
+        if !same_root {
+            self.step = if snapshot.goals.is_some() {
+                GuidedStep::Goals
+            } else {
+                GuidedStep::Analyze
+            };
+            self.filter = StatusFilter::All;
+            self.selected_goal = snapshot
+                .goals
+                .as_ref()
+                .and_then(|c| c.goals.first().map(|g| g.id.clone()));
+            self.return_goal = None;
+            self.show_add_custom = false;
+            self.custom_title.clear();
+            self.custom_desc.clear();
+            self.approve_reason.clear();
+            self.acknowledge_hold = false;
+            self.hold_reason.clear();
+            self.feedback = None;
+        } else {
+            let keep = self
+                .selected_goal
+                .as_deref()
+                .is_some_and(|id| snapshot.goals.as_ref().is_some_and(|c| c.get(id).is_some()));
+            if !keep {
+                self.selected_goal = snapshot
+                    .goals
+                    .as_ref()
+                    .and_then(|c| c.goals.first().map(|g| g.id.clone()));
+            }
+        }
+        if !same_root || self.exe_input.trim().is_empty() {
+            self.exe_input = snapshot
+                .exe_locator
+                .as_ref()
+                .or(snapshot.suggested_exe.as_ref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Selects a goal and clears per-goal decision drafts while keeping the game EXE path.
+    pub fn select_goal(&mut self, goal_id: String) {
+        self.selected_goal = Some(goal_id);
+        self.approve_reason.clear();
+        self.hold_reason.clear();
+        self.acknowledge_hold = false;
+        self.feedback = None;
+    }
+
+    /// Renders the 4-step horizontal stepper bar at the top of an open project in Guided Mode.
+    pub fn stepper(&mut self, ui: &mut Ui) -> Option<GuidedAction> {
+        let mut action = None;
+        Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1_f32, LINE))
+            .corner_radius(8.)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    for (step, label) in GuidedStep::ALL {
+                        let active = self.step == step;
+                        let text = RichText::new(label)
+                            .font(semibold(ui, 13.))
+                            .color(if active { Color32::WHITE } else { INK });
+                        let btn = egui::Button::new(text)
+                            .fill(if active { TEAL } else { Color32::WHITE })
+                            .stroke(egui::Stroke::new(1_f32, if active { ACCENT } else { LINE }))
+                            .corner_radius(6.);
+                        if ui.add(btn).clicked() {
+                            if step == GuidedStep::PickGame {
+                                action = Some(GuidedAction::OpenSetup);
+                            } else {
+                                self.step = step;
+                            }
+                        }
+                    }
+                });
+            });
+        action
+    }
+
+    /// Renders the active Guided step body (`Analyze`, `Goals`, or `Export`).
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &mut Snapshot,
+        synthetic: bool,
+    ) -> Option<GuidedAction> {
+        if let Some(action) = self.stepper(ui) {
+            return Some(action);
+        }
+        ui.add_space(10.);
+        match self.step {
+            GuidedStep::PickGame => Some(GuidedAction::OpenSetup),
+            GuidedStep::Analyze => self.show_analyze(ui, root, snapshot, synthetic),
+            GuidedStep::Goals => self.show_goals(ui, root, snapshot, synthetic),
+            GuidedStep::Export => self.show_export(ui, snapshot),
+        }
+    }
+
+    fn show_analyze(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &mut Snapshot,
+        synthetic: bool,
+    ) -> Option<GuidedAction> {
+        let mut action = None;
+        let ov = &snapshot.overview;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Step 2 — Analysis Summary").font(semibold(ui, 20.)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !synthetic && primary(ui, "Analyze Game").clicked() {
+                    action = Some(GuidedAction::OpenSetup);
+                }
+            });
+        });
+        muted(
+            ui,
+            "Plain-English snapshot of what Sledgehammer discovered automatically on disk (and any imported recordings).",
+        );
+        ui.add_space(6.);
+
+        let (status_label, status_color) = match &snapshot.report {
+            ResultReport::Missing => ("Index only (not published yet)", DIM),
+            ResultReport::Invalid(_) => ("Report needs re-analysis", WARNING),
+            ResultReport::Current { partial: true, .. } => ("Partial analysis", WARNING),
+            ResultReport::Current { .. } => ("Analysis verified", ACCENT),
+        };
+        pill(ui, status_label, status_color);
+        ui.add_space(6.);
+
+        metric_row(
+            ui,
+            &[
+                ("Indexed functions", ov.functions),
+                ("RTTI classes", ov.classes),
+                ("Static registries", ov.registries),
+            ],
+        );
+        ui.add_space(6.);
+        metric_row(
+            ui,
+            &[
+                ("PE API anchors", ov.api_anchors),
+                ("Reflection fields", ov.reflection_fields),
+                ("Middleware hidden", ov.middleware_hidden),
+            ],
+        );
+        ui.add_space(6.);
+
+        if ov.anchored_leads > 0 || ov.unanchored_hidden > 0 {
+            muted(
+                ui,
+                &format!(
+                    "Anchor-outward filter: {} anchored leads surfaced · {} unanchored functions hidden by default.",
+                    count(ov.anchored_leads),
+                    count(ov.unanchored_hidden),
+                ),
+            );
+        }
+        if !ov.api_by_category.is_empty() {
+            let breakdown = ov
+                .api_by_category
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", count(*v)))
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            muted(ui, &format!("API boundary breakdown — {breakdown}"));
+        }
+
+        if ov.low_disk_coverage {
+            ui.add_space(8.);
+            Frame::new()
+                .fill(Color32::from_rgb(255, 244, 229))
+                .stroke(egui::Stroke::new(1_f32, WARNING))
+                .corner_radius(8.)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Low readable code coverage on disk")
+                            .font(semibold(ui, 15.))
+                            .color(WARNING),
+                    );
+                    let notice = ov.disk_coverage_notice.as_deref().unwrap_or(
+                        "Very little readable code was decoded from disk; this game may unpack code in memory. Run an opt-in in-memory harvest (`scripts/live-session.ps1` with `-RecordAddressDb`) to inspect the loaded image, subject to engine-pack hazards.",
+                    );
+                    ui.label(notice);
+                });
+        }
+
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "Continue to Goals Board ->").clicked() {
+                if snapshot.goals.is_none() && !synthetic {
+                    if let Ok((cat, _)) = open_or_init_project(root) {
+                        let _ = save_to_project(root, &cat);
+                        snapshot.goals = Some(cat);
+                    }
+                }
+                self.step = GuidedStep::Goals;
+            }
+            if ui.button("Open Advanced Overview").clicked() {
+                action = Some(GuidedAction::OpenAdvanced(View::Overview));
+            }
+        });
+        action
+    }
+
+    fn show_goals(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &mut Snapshot,
+        synthetic: bool,
+    ) -> Option<GuidedAction> {
+        let mut action = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Step 3 — Goals Board").font(semibold(ui, 20.)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Next: Export & Sync ->").clicked() {
+                    self.step = GuidedStep::Export;
+                }
+                if !synthetic && ui.button("Reload goals").clicked() {
+                    action = Some(GuidedAction::ReloadProject);
+                }
+            });
+        });
+        muted(
+            ui,
+            "Works completely offline or alongside your AI client (CLI or MCP). Proposals stop at Lead; only you can Approve.",
+        );
+
+        if let Some(msg) = &self.feedback {
+            ui.add_space(4.);
+            match msg {
+                Ok(ok) => {
+                    ui.colored_label(ACCENT, ok);
+                }
+                Err(err) => {
+                    ui.colored_label(WARNING, err);
+                }
+            }
+        }
+
+        if snapshot.goals.is_none() {
+            ui.add_space(8.);
+            Frame::new()
+                .fill(Color32::from_rgb(247, 250, 253))
+                .stroke(egui::Stroke::new(1_f32, LINE))
+                .corner_radius(8.)
+                .inner_margin(14)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No Goal Catalog initialized for this project yet")
+                            .font(semibold(ui, 16.)),
+                    );
+                    muted(
+                        ui,
+                        "Initialize a private goals.json starting with the Jackpot Scan pack (and any linked framework wishes), stored only in your local project folder.",
+                    );
+                    if !synthetic && primary(ui, "Initialize Goals Catalog").clicked() {
+                        match open_or_init_project(root) {
+                            Ok((mut cat, _)) => {
+                                if let Some(profile) = &snapshot.profile {
+                                    cat.framework_id = Some(profile.framework_id.clone());
+                                    if let Some(dir_path) = &profile.directions {
+                                        if let Ok(bytes) =
+                                            sledgehammer_discover::offline::read_private_input(
+                                                dir_path,
+                                            )
+                                        {
+                                            if let Ok(dirs) =
+                                                sledgehammer_discover::run_directions::Directions::parse(
+                                                    &bytes,
+                                                )
+                                            {
+                                                cat.import_run_directions(&dirs);
+                                            }
+                                        }
+                                    }
+                                }
+                                match save_to_project(root, &cat) {
+                                    Ok(()) => {
+                                        self.selected_goal =
+                                            cat.goals.first().map(|g| g.id.clone());
+                                        snapshot.goals = Some(cat);
+                                        self.feedback = Some(Ok(
+                                            "Initialized private goals.json for this project."
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(e) => self.feedback = Some(Err(e)),
+                                }
+                            }
+                            Err(e) => self.feedback = Some(Err(e)),
+                        }
+                    }
+                });
+            return action;
+        }
+
+        // Starter Goal Packs + Custom Goal bar.
+        ui.add_space(6.);
+        let mut pack_to_add: Option<StarterPackId> = None;
+        if let Some(catalog) = &snapshot.goals {
+            ui.horizontal_wrapped(|ui| {
+                eyebrow(ui, "STARTER PACKS");
+                for (pack, label) in [
+                    (StarterPackId::Jackpot, "Jackpot Scan"),
+                    (StarterPackId::CoreFramework, "Core Framework"),
+                    (StarterPackId::RpgStarter, "RPG / Open-World"),
+                ] {
+                    let enabled = catalog.enabled_packs.contains(&pack);
+                    if enabled {
+                        pill(ui, &format!("{label} ✓"), ACCENT);
+                    } else if !synthetic && ui.button(format!("+ {label}")).clicked() {
+                        pack_to_add = Some(pack);
+                    }
+                }
+                if !synthetic && ui.button("+ Add Custom Goal").clicked() {
+                    self.show_add_custom = !self.show_add_custom;
+                }
+            });
+        }
+        if let Some(pack) = pack_to_add {
+            if let Some(catalog) = snapshot.goals.as_mut() {
+                let rep = catalog.add_starter_pack(pack);
+                match save_to_project(root, catalog) {
+                    Ok(()) => {
+                        self.feedback = Some(Ok(format!(
+                            "Added {} goal(s) from starter pack {}.",
+                            rep.added,
+                            pack.as_str()
+                        )));
+                    }
+                    Err(e) => self.feedback = Some(Err(e)),
+                }
+            }
+        }
+
+        if self.show_add_custom && !synthetic {
+            ui.add_space(4.);
+            Frame::new()
+                .fill(Color32::from_rgb(247, 250, 253))
+                .stroke(egui::Stroke::new(1_f32, LINE))
+                .corner_radius(7.)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Add a custom plain-English goal").font(semibold(ui, 15.)),
+                    );
+                    let title_lbl =
+                        ui.label("Goal title (e.g. \"Add 5000 gold\" or \"Immortality\")");
+                    ui.add(
+                        project_input(&mut self.custom_title)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("What do you want to find or mod?"),
+                    )
+                    .labelled_by(title_lbl.id);
+                    let desc_lbl = ui.label("Description (optional)");
+                    ui.add(
+                        project_input(&mut self.custom_desc)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Optional notes or trigger steps"),
+                    )
+                    .labelled_by(desc_lbl.id);
+                    if !self.custom_title.trim().is_empty() {
+                        let (playbook, kind) = classify_custom_goal(
+                            self.custom_title.trim(),
+                            self.custom_desc.trim(),
+                            None,
+                        );
+                        muted(
+                            ui,
+                            &format!(
+                                "Auto-classified playbook: {} · target kind: {}",
+                                playbook.as_str(),
+                                kind.as_str()
+                            ),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let can_add = !self.custom_title.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(can_add, |ui| primary(ui, "Save custom goal"))
+                            .inner
+                            .clicked()
+                        {
+                            if let Some(catalog) = snapshot.goals.as_mut() {
+                                match catalog.add_custom_goal(
+                                    None,
+                                    self.custom_title.trim(),
+                                    self.custom_desc.trim(),
+                                    None,
+                                    None,
+                                ) {
+                                    Ok(added) => {
+                                        let new_id = added.id.clone();
+                                        match save_to_project(root, catalog) {
+                                            Ok(()) => {
+                                                self.select_goal(new_id.clone());
+                                                self.custom_title.clear();
+                                                self.custom_desc.clear();
+                                                self.show_add_custom = false;
+                                                self.feedback = Some(Ok(format!(
+                                                    "Added custom goal '{new_id}'."
+                                                )));
+                                            }
+                                            Err(e) => self.feedback = Some(Err(e)),
+                                        }
+                                    }
+                                    Err(e) => self.feedback = Some(Err(e)),
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_add_custom = false;
+                        }
+                    });
+                });
+        }
+
+        // Status filter strip.
+        ui.add_space(6.);
+        let counts = snapshot.goals.as_ref().map(GoalCatalog::counts);
+        ui.horizontal_wrapped(|ui| {
+            for (filt, label) in StatusFilter::ALL {
+                let n = counts.as_ref().map_or(0, |c| match filt {
+                    StatusFilter::All => c.total,
+                    StatusFilter::Pending => *c.by_status.get(&GoalStatus::Pending).unwrap_or(&0),
+                    StatusFilter::Lead => *c.by_status.get(&GoalStatus::Lead).unwrap_or(&0),
+                    StatusFilter::ObservedLive => {
+                        *c.by_status.get(&GoalStatus::ObservedLive).unwrap_or(&0)
+                    }
+                    StatusFilter::Approved => *c.by_status.get(&GoalStatus::Approved).unwrap_or(&0),
+                    StatusFilter::Held => *c.by_status.get(&GoalStatus::Held).unwrap_or(&0),
+                });
+                ui.selectable_value(&mut self.filter, filt, format!("{label} ({n})"));
+            }
+        });
+        ui.separator();
+
+        // Goal rows (framework wishes first -> starter packs -> custom, already sorted in GoalCatalog).
+        let visible_goals: Vec<(String, String, GoalStatus, String, String)> = snapshot
+            .goals
+            .as_ref()
+            .map(|c| {
+                c.goals
+                    .iter()
+                    .filter(|g| self.filter.matches(g.status))
+                    .map(|g| {
+                        (
+                            g.id.clone(),
+                            g.title.clone(),
+                            g.status,
+                            g.playbook.as_str().to_owned(),
+                            source_badge(&g.source),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if visible_goals.is_empty() {
+            muted(ui, "No goals match this filter.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("goals-list")
+                .max_height(210.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (id, title, status, playbook, src) in &visible_goals {
+                        let selected = self.selected_goal.as_deref() == Some(id.as_str());
+                        let fill = if selected { TINT } else { Color32::WHITE };
+                        let stroke = if selected {
+                            egui::Stroke::new(1.5_f32, ACCENT)
+                        } else {
+                            egui::Stroke::new(1_f32, LINE)
+                        };
+                        Frame::new()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(6.)
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (badge_label, badge_color) = status_style(*status);
+                                    pill(ui, badge_label, badge_color);
+                                    if ui
+                                        .button(RichText::new(format!("{title} ({id})")).strong())
+                                        .clicked()
+                                        && self.selected_goal.as_deref() != Some(id.as_str())
+                                    {
+                                        self.select_goal(id.clone());
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            muted(ui, &format!("{src} · {playbook}"));
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                });
+        }
+
+        // Goal Detail pane for the selected goal.
+        if let Some(selected_id) = self.selected_goal.clone() {
+            let goal_and_assess = snapshot.goals.as_ref().and_then(|cat| {
+                let g = cat.get(&selected_id)?.clone();
+                let a = cat.assess(&g);
+                Some((g, a))
+            });
+            if let Some((goal, assess)) = goal_and_assess {
+                ui.add_space(10.);
+                ui.separator();
+                if let Some(detail_action) =
+                    self.show_goal_detail(ui, root, snapshot, &goal, &assess, synthetic)
+                {
+                    action = Some(detail_action);
+                }
+            }
+        }
+
+        action
+    }
+
+    fn show_goal_detail(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        snapshot: &mut Snapshot,
+        goal: &Goal,
+        assess: &sledgehammer_discover::goals::GoalAssessment,
+        synthetic: bool,
+    ) -> Option<GuidedAction> {
+        let mut action = None;
+        Frame::new()
+            .fill(Color32::from_rgb(247, 250, 253))
+            .stroke(egui::Stroke::new(1_f32, LINE))
+            .corner_radius(8.)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (badge, color) = status_style(goal.status);
+                    pill(ui, badge, color);
+                    ui.label(
+                        RichText::new(format!("{}  ({})", goal.title, goal.id))
+                            .font(semibold(ui, 17.)),
+                    );
+                });
+                if !goal.description.is_empty() {
+                    muted(ui, &goal.description);
+                }
+                muted(
+                    ui,
+                    &format!(
+                        "Domain: {} · Target: {} · Playbook: {}",
+                        goal.domain,
+                        goal.kind.as_str(),
+                        goal.playbook.as_str()
+                    ),
+                );
+                if let Some(reason) = &goal.hold_reason {
+                    ui.colored_label(WARNING, format!("Held reason: {reason}"));
+                }
+
+                // Candidate locator summary.
+                ui.add_space(6.);
+                eyebrow(ui, "CANDIDATE LOCATOR");
+                if let Some(cand) = &goal.candidate {
+                    let rva_text = cand
+                        .rva
+                        .map_or_else(|| "unresolved".into(), |r| format!("0x{r:X}"));
+                    let verified = if assess.locator_verified_on_build {
+                        "Verified on current build"
+                    } else {
+                        "Not yet verified on current build"
+                    };
+                    ui.label(format!(
+                        "RVA/Offset: {rva_text} · {} signature(s) · {verified}",
+                        cand.signatures.len()
+                    ));
+                    for err in &cand.verification_errors {
+                        ui.colored_label(WARNING, format!("Verification error: {err}"));
+                    }
+                } else {
+                    muted(ui, "No candidate locator attached yet.");
+                }
+
+                // Supporting & contradictory evidence with clickable source links back to Evidence.
+                ui.add_space(6.);
+                eyebrow(ui, "EVIDENCE & CITATIONS");
+                if goal.evidence.is_empty() {
+                    muted(ui, "No supporting or contradictory evidence recorded yet.");
+                } else {
+                    for ev in &goal.evidence {
+                        ui.horizontal_wrapped(|ui| {
+                            let stance_tag = match ev.stance {
+                                EvidenceStance::Supporting => ("Supporting", ACCENT),
+                                EvidenceStance::Contradictory => ("Contradictory", WARNING),
+                            };
+                            pill(ui, stance_tag.0, stance_tag.1);
+                            if ev.stale {
+                                pill(ui, "Stale", WARNING);
+                            }
+                            ui.label(&ev.summary);
+                            if let Some(rva) = extract_fn_rva(&ev.source_ref) {
+                                if ui
+                                    .button(format!("Inspect {rva} in Evidence"))
+                                    .clicked()
+                                {
+                                    action = Some(GuidedAction::InspectFunction {
+                                        rva,
+                                        from_goal: goal.id.clone(),
+                                    });
+                                }
+                            } else {
+                                muted(ui, &ev.source_ref);
+                            }
+                        });
+                    }
+                }
+
+                // Missing evidence & next check.
+                ui.add_space(6.);
+                eyebrow(ui, "NEXT CHECK");
+                ui.label(&assess.next_check);
+                for missing in &assess.missing_evidence {
+                    muted(ui, &format!("• Missing: {missing}"));
+                }
+
+                // Maintainer Approve / Hold controls (fail-closed).
+                if !synthetic {
+                    ui.add_space(8.);
+                    ui.separator();
+                    eyebrow(ui, "MAINTAINER DECISION");
+                    crate::ui::path_input(
+                        ui,
+                        "Game executable (for deterministic verification & approval)",
+                        &mut self.exe_input,
+                        false,
+                        "Path to the exact game .exe matching this build",
+                        4096,
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let has_cand = goal.candidate.is_some();
+                        let exe_ready = !self.exe_input.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(has_cand && exe_ready, |ui| {
+                                ui.button("Verify candidate on EXE")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.run_verify(root, snapshot, &goal.id);
+                        }
+                    });
+
+                    let approve_lbl = ui.label("Approval reason");
+                    ui.add(
+                        project_input(&mut self.approve_reason)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Why this locator is verified and ready to ship"),
+                    )
+                    .labelled_by(approve_lbl.id);
+                    if goal.status == GoalStatus::Held {
+                        ui.checkbox(
+                            &mut self.acknowledge_hold,
+                            "I reviewed the hold reason above and intentionally approve reopening this goal",
+                        );
+                    }
+                    let can_approve = goal.candidate.is_some()
+                        && !self.exe_input.trim().is_empty()
+                        && !self.approve_reason.trim().is_empty()
+                        && (goal.status != GoalStatus::Held || self.acknowledge_hold);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_approve, |ui| primary(ui, "Approve goal"))
+                            .inner
+                            .clicked()
+                        {
+                            self.run_approve(root, snapshot, &goal.id);
+                        }
+                        if !can_approve {
+                            let why = if goal.candidate.is_none() {
+                                "Needs a candidate address/signature first (attach a Lead via AI or live session)."
+                            } else if self.exe_input.trim().is_empty() {
+                                "Select the game .exe above to verify before approving."
+                            } else if goal.status == GoalStatus::Held && !self.acknowledge_hold {
+                                "Check the hold acknowledgement box above to reopen."
+                            } else {
+                                "Enter an approval reason above to enable."
+                            };
+                            muted(ui, why);
+                        }
+                    });
+
+                    ui.add_space(6.);
+                    let hold_lbl = ui.label("Put on Hold (reason)");
+                    ui.add(
+                        project_input(&mut self.hold_reason)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Conflict, ambiguity, or waiting for live proof"),
+                    )
+                    .labelled_by(hold_lbl.id);
+                    let can_hold = !self.hold_reason.trim().is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_hold, |ui| ui.button("Hold goal"))
+                            .inner
+                            .clicked()
+                        {
+                            self.run_hold(root, snapshot, &goal.id);
+                        }
+                        if !can_hold {
+                            muted(ui, "Enter a hold reason above to mark this goal Held.");
+                        }
+                    });
+                }
+            });
+        action
+    }
+
+    fn run_verify(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let bytes = match std::fs::read(&exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
+                return;
+            }
+        };
+        let build = file_sha256(&bytes);
+        let img = match PeImage::from_file_bytes(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
+                return;
+            }
+        };
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            match catalog.verify_goal(goal_id, &img, &build) {
+                Ok(res) => {
+                    if let Err(e) = save_to_project(root, catalog) {
+                        self.feedback = Some(Err(e));
+                    } else if res.ok {
+                        self.feedback = Some(Ok(format!(
+                            "Verified '{goal_id}' uniquely on build {}.",
+                            &build[..8]
+                        )));
+                    } else {
+                        self.feedback = Some(Err(format!(
+                            "Verification failed for '{goal_id}': {}",
+                            res.errors.join("; ")
+                        )));
+                    }
+                }
+                Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn run_approve(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let bytes = match std::fs::read(&exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
+                return;
+            }
+        };
+        let build = file_sha256(&bytes);
+        let img = match PeImage::from_file_bytes(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
+                return;
+            }
+        };
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            match catalog.approve_goal(
+                goal_id,
+                self.approve_reason.trim(),
+                self.acknowledge_hold,
+                &img,
+                &build,
+            ) {
+                Ok(_) => match save_to_project(root, catalog) {
+                    Ok(()) => {
+                        self.approve_reason.clear();
+                        self.acknowledge_hold = false;
+                        self.feedback = Some(Ok(format!("Approved '{goal_id}'.")));
+                    }
+                    Err(e) => self.feedback = Some(Err(e)),
+                },
+                Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn run_hold(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            match catalog.hold_goal(goal_id, self.hold_reason.trim()) {
+                Ok(_) => match save_to_project(root, catalog) {
+                    Ok(()) => {
+                        self.hold_reason.clear();
+                        self.acknowledge_hold = false;
+                        self.feedback = Some(Ok(format!("Marked '{goal_id}' as Held.")));
+                    }
+                    Err(e) => self.feedback = Some(Err(e)),
+                },
+                Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn show_export(&mut self, ui: &mut Ui, snapshot: &Snapshot) -> Option<GuidedAction> {
+        let mut action = None;
+        ui.label(RichText::new("Step 4 — Export & Sync Preview").font(semibold(ui, 20.)));
+        muted(
+            ui,
+            "Read-only preview of what currently Approved goals vs. Held tombstones will emit. Pending, Lead, and Observed Live goals never ship until verified and approved.",
+        );
+        ui.add_space(8.);
+
+        let Some(catalog) = &snapshot.goals else {
+            muted(
+                ui,
+                "Initialize your Goal Catalog in Step 3 before previewing exports.",
+            );
+            if ui.button("<- Back to Goals Board").clicked() {
+                self.step = GuidedStep::Goals;
+            }
+            return None;
+        };
+
+        let counts = catalog.counts();
+        metric_row(
+            ui,
+            &[
+                ("Approved bindings", counts.exportable_approved),
+                ("Held tombstones", counts.exportable_held),
+                ("Total goals", counts.total),
+            ],
+        );
+        ui.add_space(8.);
+
+        eyebrow(ui, "APPROVED BINDINGS");
+        let approved: Vec<&Goal> = catalog
+            .goals
+            .iter()
+            .filter(|g| g.status == GoalStatus::Approved)
+            .collect();
+        if approved.is_empty() {
+            muted(
+                ui,
+                "No goals are Approved yet. Verify and approve goals in Step 3 first.",
+            );
+        } else {
+            for g in approved {
+                let rva = g
+                    .candidate
+                    .as_ref()
+                    .and_then(|c| c.rva)
+                    .map_or_else(|| "?".into(), |r| format!("0x{r:X}"));
+                ui.label(format!("✓  {}  ({})  ->  {rva}", g.id, g.kind.as_str()));
+            }
+        }
+
+        let held: Vec<&Goal> = catalog
+            .goals
+            .iter()
+            .filter(|g| g.status == GoalStatus::Held)
+            .collect();
+        if !held.is_empty() {
+            ui.add_space(6.);
+            eyebrow(ui, "HELD TOMBSTONES");
+            for g in held {
+                ui.colored_label(
+                    WARNING,
+                    format!(
+                        "⏸  {}  —  {}",
+                        g.id,
+                        g.hold_reason.as_deref().unwrap_or("Held")
+                    ),
+                );
+            }
+        }
+
+        ui.add_space(10.);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("<- Back to Goals Board").clicked() {
+                self.step = GuidedStep::Goals;
+            }
+            if ui
+                .button("Open Compatibility / Package Inspector")
+                .clicked()
+            {
+                action = Some(GuidedAction::OpenAdvanced(View::Package));
+            }
+        });
+        action
+    }
+}
+
+fn pill(ui: &mut Ui, label: &str, color: Color32) {
+    let fill = if color == WARNING {
+        Color32::from_rgb(255, 240, 220)
+    } else if color == ACCENT || color == TEAL {
+        TINT
+    } else {
+        CANVAS
+    };
+    Frame::new()
+        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(5.)
+        .fill(fill)
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(12.).strong().color(color));
+        });
+}
+
+fn metric_row(ui: &mut Ui, items: &[(&str, usize); 3]) {
+    ui.columns(3, |cols| {
+        for (col, (label, n)) in cols.iter_mut().zip(items) {
+            Frame::new()
+                .inner_margin(10)
+                .corner_radius(7.)
+                .fill(CANVAS)
+                .show(col, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.label(RichText::new(*label).font(semibold(ui, 13.)).color(DIM));
+                    ui.label(RichText::new(count(*n)).font(semibold(ui, 22.)).color(INK));
+                });
+        }
+    });
+}
+
+fn status_style(status: GoalStatus) -> (&'static str, Color32) {
+    match status {
+        GoalStatus::Pending => ("Pending", DIM),
+        GoalStatus::Lead => ("Lead", Color32::from_rgb(27, 94, 168)),
+        GoalStatus::ObservedLive => ("Observed Live", TEAL),
+        GoalStatus::Approved => ("Approved", ACCENT),
+        GoalStatus::Held => ("Held", WARNING),
+    }
+}
+
+fn source_badge(source: &GoalSource) -> String {
+    match source {
+        GoalSource::FrameworkWish { directions_id, .. } => format!("Framework ({directions_id})"),
+        GoalSource::FrameworkScreenValue { directions_id, .. } => {
+            format!("Framework ({directions_id})")
+        }
+        GoalSource::FrameworkTableKey { .. } => "Framework table".into(),
+        GoalSource::StarterPack { pack } => format!("Pack ({})", pack.as_str()),
+        GoalSource::Custom => "Custom".into(),
+    }
+}
+
+/// Extracts a canonical `0x...` hex RVA from evidence source citations such as
+/// `fn:0x00014200` or `watchpoint:fn:0x00014200@0x14204`.
+pub(crate) fn extract_fn_rva(source_ref: &str) -> Option<String> {
+    let tail = source_ref
+        .strip_prefix("fn:")
+        .or_else(|| source_ref.strip_prefix("watchpoint:fn:"))?;
+    let hex_part = tail.split('@').next()?;
+    let digits = hex_part
+        .strip_prefix("0x")
+        .or_else(|| hex_part.strip_prefix("0X"))?;
+    let rva = u32::from_str_radix(digits, 16).ok()?;
+    Some(format!("0x{rva:X}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_fn_rva, GuidedState};
+
+    #[test]
+    fn extract_fn_rva_parses_canonical_and_watchpoint_refs() {
+        assert_eq!(extract_fn_rva("fn:0x00014200").as_deref(), Some("0x14200"));
+        assert_eq!(
+            extract_fn_rva("watchpoint:fn:0x00001040@0x1044").as_deref(),
+            Some("0x1040")
+        );
+        assert_eq!(extract_fn_rva("string:hello"), None);
+        assert_eq!(extract_fn_rva("fn:not_hex"), None);
+    }
+
+    #[test]
+    fn select_goal_clears_per_goal_reasons_but_keeps_exe_input() {
+        let mut state = GuidedState {
+            selected_goal: Some("core.local_player".into()),
+            exe_input: "/path/to/game.exe".into(),
+            approve_reason: "Verified local player pointer".into(),
+            hold_reason: "Waiting on live check".into(),
+            acknowledge_hold: true,
+            feedback: Some(Ok("saved".into())),
+            ..Default::default()
+        };
+        state.select_goal("rpg.health_damage".into());
+        assert_eq!(state.selected_goal.as_deref(), Some("rpg.health_damage"));
+        assert_eq!(state.exe_input, "/path/to/game.exe");
+        assert!(state.approve_reason.is_empty());
+        assert!(state.hold_reason.is_empty());
+        assert!(!state.acknowledge_hold);
+        assert!(state.feedback.is_none());
+    }
+}

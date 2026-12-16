@@ -43,21 +43,316 @@ impl Setup {
     }
 }
 
-fn destination(slug: &str) -> String {
+/// Visible, non-binding engine suggestion derived from the selected EXE and install folder clues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineHint {
+    pub pack_id: String,
+    pub label: String,
+    pub pack_path: Option<PathBuf>,
+    pub matched_clues: Vec<String>,
+    pub refuses_probes: bool,
+    pub refusal_note: Option<String>,
+}
+
+/// Prior saved project for the same game executable with a different build hash (Patch Update Mode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorProject {
+    pub dir: PathBuf,
+    pub exe: String,
+    pub build_short: String,
+}
+
+pub(super) fn projects_root() -> Option<PathBuf> {
     ["LOCALAPPDATA", "USERPROFILE", "HOME"]
         .into_iter()
         .filter_map(env::var_os)
         .map(PathBuf::from)
         .find(|p| p.is_absolute())
-        .map(|p| {
-            p.join("Sledgehammer")
-                .join("Projects")
-                .join(slug)
-                .display()
-                .to_string()
-        })
+        .map(|p| p.join("Sledgehammer").join("Projects"))
+}
+
+fn destination(slug: &str) -> String {
+    projects_root()
+        .map(|p| p.join(slug).display().to_string())
         .unwrap_or_default()
 }
+
+pub(crate) fn slug_for_exe(exe: &Path) -> String {
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("game")
+        .to_ascii_lowercase();
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "game".to_owned()
+    } else {
+        slug.chars().take(40).collect()
+    }
+}
+
+/// Computes an auto-managed private project path `<Projects>/<game-slug>-<sha8>` and measured build SHA-256.
+pub(crate) fn managed_destination_for_exe(exe: &Path) -> (String, Option<String>) {
+    let slug = slug_for_exe(exe);
+    let sha = fs::read(exe)
+        .ok()
+        .map(|b| sledgehammer_discover::naming::file_sha256(&b));
+    let folder = match sha.as_deref().and_then(|h| h.get(..8)) {
+        Some(short) => format!("{slug}-{short}"),
+        None => slug,
+    };
+    (destination(&folder), sha)
+}
+
+fn known_pack_paths() -> Vec<PathBuf> {
+    let mut paths = std::collections::BTreeSet::new();
+    for profile in profiles::catalog().into_iter().flatten() {
+        if let Some(p) = profile.engine_pack {
+            paths.insert(p);
+        }
+    }
+    let mut candidate_dirs = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidate_dirs.push(dir.join("packs"));
+            if let Some(parent) = dir.parent().and_then(Path::parent) {
+                candidate_dirs.push(parent.join("packs"));
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidate_dirs.push(cwd.join("packs"));
+    }
+    for dir in candidate_dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.take(64).flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    && p.is_file()
+                {
+                    paths.insert(p);
+                }
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn collect_install_names(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if names.len() >= 256 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.take(128).flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            names.push(name);
+            if names.len() >= 256 {
+                break;
+            }
+            if depth < 2
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    names
+}
+
+/// Suggests an engine family from the selected EXE and surrounding install clues without
+/// silently overwriting user settings or coupling the suggestion to the measured build hash.
+pub(crate) fn detect_engine_hint(exe: &Path, install_dir: Option<&Path>) -> Option<EngineHint> {
+    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
+    let dir = install_dir.or_else(|| exe.parent())?;
+    let mut search_root = dir.to_path_buf();
+    // Many games place the EXE in `bin/x64/Game.exe`; look up to 2 parents up when `bin` is present.
+    if search_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("x64") || n.eq_ignore_ascii_case("win64"))
+    {
+        if let Some(p) = search_root.parent() {
+            search_root = p.to_path_buf();
+        }
+    }
+    if search_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("binaries"))
+    {
+        if let Some(p) = search_root.parent() {
+            search_root = p.to_path_buf();
+        }
+    }
+    let install_names = collect_install_names(&search_root);
+    let lower_names: Vec<String> = install_names
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    // 1. Check installed/local engine packs first so pack title/suffix clues and hazards stay accurate.
+    for pack_path in known_pack_paths() {
+        let Ok(bytes) = offline::read_private_input(&pack_path) else {
+            continue;
+        };
+        let Ok(pack) = Pack::parse(&bytes) else {
+            continue;
+        };
+        let mut clues = Vec::new();
+        let matched_title = pack
+            .titles
+            .iter()
+            .find(|t| !t.exe.is_empty() && t.exe.eq_ignore_ascii_case(&exe_name));
+        if matched_title.is_some() {
+            clues.push(exe_name.clone());
+        }
+        for sig in &pack.recognise {
+            if let sledgehammer_discover::engine_pack::pack::Signal::InstallFile {
+                suffix, ..
+            } = sig
+            {
+                let suf = suffix.to_ascii_lowercase();
+                if lower_names.iter().any(|n| n.ends_with(&suf)) {
+                    let label = format!("*{suffix}");
+                    if !clues.contains(&label) {
+                        clues.push(label);
+                    }
+                }
+            }
+        }
+        if !clues.is_empty() {
+            let refuses_probes = pack.hazards.iter().any(|h| {
+                matches!(h.effect, Effect::RefuseAll | Effect::RefuseDiscoveryProbes)
+                    && matched_title.is_none_or(|t| {
+                        h.titles.is_empty() || h.titles.iter().any(|id| id == &t.id)
+                    })
+            }) || matched_title.is_none();
+            let refusal_note = refuses_probes.then(|| {
+                "Engine pack declares live discovery probe refusal or unlisted title; Offline Discovery stays available.".to_owned()
+            });
+            return Some(EngineHint {
+                label: pack.id.clone(),
+                pack_id: pack.id,
+                pack_path: Some(pack_path),
+                matched_clues: clues,
+                refuses_probes,
+                refusal_note,
+            });
+        }
+    }
+
+    // 2. Fallback well-known engine-family file clues (informational suggestion only).
+    if lower_names.iter().any(|n| n.ends_with(".archive")) {
+        return Some(EngineHint {
+            pack_id: "redengine4".into(),
+            label: "REDengine 4".into(),
+            pack_path: None,
+            matched_clues: vec![exe_name, "*.archive files".into()],
+            refuses_probes: false,
+            refusal_note: None,
+        });
+    }
+    if lower_names
+        .iter()
+        .any(|n| n == "unityplayer.dll" || n == "gameassembly.dll")
+    {
+        let mut clues = vec![exe_name];
+        if lower_names.iter().any(|n| n == "unityplayer.dll") {
+            clues.push("UnityPlayer.dll".into());
+        }
+        if lower_names.iter().any(|n| n == "gameassembly.dll") {
+            clues.push("GameAssembly.dll (IL2CPP)".into());
+        }
+        return Some(EngineHint {
+            pack_id: "unity".into(),
+            label: "Unity".into(),
+            pack_path: None,
+            matched_clues: clues,
+            refuses_probes: false,
+            refusal_note: None,
+        });
+    }
+    if lower_names.iter().any(|n| n.ends_with(".pak"))
+        && lower_names
+            .iter()
+            .any(|n| n.contains("unreal") || n == "engine")
+    {
+        return Some(EngineHint {
+            pack_id: "unreal".into(),
+            label: "Unreal Engine".into(),
+            pack_path: None,
+            matched_clues: vec![exe_name, "*.pak + Engine folder".into()],
+            refuses_probes: false,
+            refusal_note: None,
+        });
+    }
+    None
+}
+
+/// Finds existing saved projects under `root` matching the same EXE basename with a different build hash.
+pub(crate) fn find_prior_projects_in(
+    root: &Path,
+    exe_name: &str,
+    current_sha256: Option<&str>,
+) -> Vec<PriorProject> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.take(64).flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || !dir.join("project.json").is_file() {
+            continue;
+        }
+        let Ok(project) = Project::open(&dir) else {
+            continue;
+        };
+        if current_sha256.is_some_and(|sha| sha.eq_ignore_ascii_case(&project.main_sha256)) {
+            continue;
+        }
+        if has_main(&project, exe_name) {
+            let short = project
+                .main_sha256
+                .get(..8)
+                .unwrap_or(&project.main_sha256)
+                .to_owned();
+            found.push(PriorProject {
+                dir,
+                exe: exe_name.to_owned(),
+                build_short: short,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.dir.cmp(&b.dir));
+    found
+}
+
+pub(crate) fn find_prior_projects(
+    exe_name: &str,
+    current_sha256: Option<&str>,
+) -> Vec<PriorProject> {
+    projects_root()
+        .map(|root| find_prior_projects_in(&root, exe_name, current_sha256))
+        .unwrap_or_default()
+}
+
 pub(super) const MISSING_PAIR: &str =
     "This profile needs both files. Reopen its manifest or choose Custom project for other inputs.";
 fn validate_context(f: &Form) -> Result<(usize, usize), String> {
@@ -218,11 +513,37 @@ fn build_with_suggestion(
             Err(reason) => return Err(reason),
         }
         form.exe = file.display().to_string();
-        form.root = file
-            .parent()
-            .ok_or("Choose a file inside a game folder.")?
-            .display()
-            .to_string();
+        let parent = file.parent().ok_or("Choose a file inside a game folder.")?;
+        form.root = parent.display().to_string();
+        let exe_sha = if form.profile.is_none() {
+            let (managed_out, sha) = managed_destination_for_exe(&file);
+            if !managed_out.is_empty() {
+                form.out = managed_out;
+                if let Some(dir) = path(&form.out) {
+                    if dir.join("project.json").is_file() {
+                        if let Ok(existing_proj) = Project::open(&dir) {
+                            if sha
+                                .as_deref()
+                                .is_some_and(|h| existing_proj.main_sha256.eq_ignore_ascii_case(h))
+                            {
+                                form.existing = Some(dir);
+                            }
+                        }
+                    }
+                }
+            }
+            sha
+        } else {
+            fs::read(&file)
+                .ok()
+                .map(|b| sledgehammer_discover::naming::file_sha256(&b))
+        };
+        if form.profile.is_none() {
+            form.engine_hint = detect_engine_hint(&file, Some(parent));
+        }
+        if let Some(exe_name) = file.file_name().and_then(|n| n.to_str()) {
+            form.prior_projects = find_prior_projects(exe_name, exe_sha.as_deref());
+        }
     }
     Ok(Setup { form, kind })
 }
@@ -1198,5 +1519,58 @@ mode="Sandbox"
         assert!(preflight(&form, &mut form.options().unwrap())
             .unwrap_err()
             .contains("different profile"));
+    }
+
+    #[test]
+    fn managed_destination_engine_hint_and_prior_project_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (prior_dir, _) = crate::fixture::fixture(tmp.path(), 0);
+        let prior_project = Project::open(&prior_dir).unwrap();
+
+        // Auto-managed destination appends <game-slug>-<sha8> from the measured EXE hash.
+        let sample_exe = tmp.path().join("source/sample.exe");
+        let (dest, sha) = managed_destination_for_exe(&sample_exe);
+        let sha = sha.expect("measured SHA-256");
+        assert_eq!(sha, prior_project.main_sha256);
+        let expected_suffix = format!("sample-{}", &sha[..8]);
+        assert!(
+            dest.ends_with(&expected_suffix) || dest.is_empty(),
+            "unexpected managed destination: {dest}"
+        );
+
+        // Prior project lookup skips the identical build hash and finds older builds of the same EXE.
+        let same =
+            find_prior_projects_in(tmp.path(), "sample.exe", Some(&prior_project.main_sha256));
+        assert!(same.is_empty());
+        let prior = find_prior_projects_in(tmp.path(), "sample.exe", Some("ffffffff"));
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].dir, prior_dir);
+        assert_eq!(prior[0].build_short, prior_project.main_sha256[..8]);
+        assert!(find_prior_projects_in(tmp.path(), "other.exe", Some("ffffffff")).is_empty());
+
+        // Engine hint detection inspects surrounding folder clues (kept separate from measured build hash).
+        let unity_dir = tmp.path().join("unity-game");
+        fs::create_dir(&unity_dir).unwrap();
+        let unity_exe = unity_dir.join("SyntheticTitle.exe");
+        fs::write(&unity_exe, b"stub").unwrap();
+        fs::write(unity_dir.join("UnityPlayer.dll"), b"stub").unwrap();
+        fs::write(unity_dir.join("GameAssembly.dll"), b"stub").unwrap();
+        let hint = detect_engine_hint(&unity_exe, None).expect("unity hint");
+        assert_eq!(hint.pack_id, "unity");
+        assert!(hint
+            .matched_clues
+            .iter()
+            .any(|c| c.contains("UnityPlayer.dll")));
+        assert!(hint
+            .matched_clues
+            .iter()
+            .any(|c| c.contains("GameAssembly.dll")));
+
+        // Unrecognized folder returns None cleanly instead of guessing.
+        let plain_dir = tmp.path().join("plain-game");
+        fs::create_dir(&plain_dir).unwrap();
+        let plain_exe = plain_dir.join("Plain.exe");
+        fs::write(&plain_exe, b"stub").unwrap();
+        assert!(detect_engine_hint(&plain_exe, None).is_none());
     }
 }

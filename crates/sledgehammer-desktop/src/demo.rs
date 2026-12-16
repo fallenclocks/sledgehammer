@@ -217,6 +217,7 @@ pub fn overview() -> crate::data::Snapshot {
             functions: 34912,
             scoped: true,
             has_profile: true,
+            ..Default::default()
         },
         report: ResultReport::Current {
             digest: String::new(),

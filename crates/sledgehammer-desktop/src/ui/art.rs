@@ -117,6 +117,33 @@ pub(super) fn icon(ui: &Ui, center: egui::Pos2, label: &str, color: Color32) {
                 line(&[(x, y), (x, 16)]);
             }
         }
+        "1. Pick Game" => {
+            p.circle_stroke(center, 7.6, stroke);
+            line(&[(5, 9), (13, 9)]);
+            line(&[(9, 5), (9, 13)]);
+        }
+        "2. Analyze" => {
+            for x in [2, 10] {
+                for y in [2, 10] {
+                    line(&[(x, y), (x + 5, y), (x + 5, y + 5), (x, y + 5), (x, y)]);
+                }
+            }
+        }
+        "3. Goals Board" => {
+            p.circle_stroke(center, 7.5, stroke);
+            line(&[(5, 9), (8, 12), (13, 6)]);
+        }
+        "4. Export & Sync" => {
+            line(&[(9, 14), (9, 3)]);
+            line(&[(5, 7), (9, 3), (13, 7)]);
+            line(&[(3, 15), (15, 15)]);
+        }
+        "Advanced Inspector" | "Guided Mode" => {
+            line(&[(2, 5), (16, 5)]);
+            line(&[(2, 13), (16, 13)]);
+            p.circle(point(6., 5.), 2.2, RAIL, stroke);
+            p.circle(point(12., 13.), 2.2, RAIL, stroke);
+        }
         name if name == "Compatibility"
             || name.ends_with(" check")
             || name.ends_with("diagnostics") =>
