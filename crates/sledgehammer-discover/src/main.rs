@@ -4699,10 +4699,23 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, list, verify, approve, hold)"
+            "goals: expected subcommand (init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, verify, plan, export-preview, agent-prompt, approve, hold)"
                 .into(),
         );
     };
+    if matches!(
+        subcmd.as_str(),
+        "brief"
+            | "search"
+            | "inspect"
+            | "struct-slice"
+            | "propose"
+            | "plan"
+            | "export-preview"
+            | "agent-prompt"
+    ) {
+        return run_goals_ops(subcmd, rest);
+    }
 
     let mut project_dir: Option<&str> = None;
     let mut exe_path: Option<&str> = None;
@@ -4904,7 +4917,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         }
         other => {
             return Err(format!(
-                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, verify, approve, or hold)"
+                "goals: unknown subcommand '{other}' (expected init, add-pack, add-custom, list, brief, search, inspect, struct-slice, propose, verify, plan, export-preview, agent-prompt, approve, or hold)"
             ))
         }
     }
@@ -4940,5 +4953,321 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
             println!("  out: {out}");
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
+    use std::path::PathBuf;
+
+    use serde_json::{json, Value};
+    use sledgehammer_discover::goals_ops::{
+        render_agent_prompt, GoalWorkspace, GoalWorkspaceConfig,
+    };
+
+    let mut project_dir: Option<PathBuf> = None;
+    let mut exe_path: Option<PathBuf> = None;
+    let mut redact = false;
+    let mut packs: Vec<PathBuf> = Vec::new();
+    let mut title: Option<String> = None;
+    let mut install: Option<PathBuf> = None;
+    let mut goal_id: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut signal: Option<String> = None;
+    let mut api_category: Option<String> = None;
+    let mut include_middleware = false;
+    let mut limit: Option<u64> = None;
+    let mut rva: Option<String> = None;
+    let mut fn_rva: Option<String> = None;
+    let mut insn_rva: Option<String> = None;
+    let mut owner: Option<String> = None;
+    let mut base_reg: Option<u64> = None;
+    let mut kind: Option<String> = None;
+    let mut signatures: Vec<Value> = Vec::new();
+    let mut contract: Option<String> = None;
+    let mut icf_shared = false;
+    let mut hook_mechanism: Option<String> = None;
+    let mut evidence_json: Option<Value> = None;
+    let mut evidence_kind: Option<String> = None;
+    let mut source_ref: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut cli_bin: Option<String> = None;
+    let mut json_flag = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals: --project needs a directory path")?,
+                ));
+            }
+            "--exe" => {
+                i += 1;
+                exe_path = Some(PathBuf::from(
+                    rest.get(i).ok_or("goals: --exe needs a file path")?,
+                ));
+            }
+            "--redact" => redact = true,
+            "--pack" => {
+                i += 1;
+                packs.push(PathBuf::from(
+                    rest.get(i).ok_or("goals: --pack needs a file path")?,
+                ));
+            }
+            "--title" => {
+                i += 1;
+                title = Some(rest.get(i).ok_or("goals: --title needs text")?.clone());
+            }
+            "--install" => {
+                i += 1;
+                install = Some(PathBuf::from(
+                    rest.get(i)
+                        .ok_or("goals: --install needs a directory path")?,
+                ));
+            }
+            "--goal" | "--id" => {
+                i += 1;
+                goal_id = Some(rest.get(i).ok_or("goals: --goal needs an ID")?.clone());
+            }
+            "--query" => {
+                i += 1;
+                query = Some(rest.get(i).ok_or("goals: --query needs text")?.clone());
+            }
+            "--signal" => {
+                i += 1;
+                signal = Some(
+                    rest.get(i)
+                        .ok_or("goals: --signal needs a signal name")?
+                        .clone(),
+                );
+            }
+            "--api-category" => {
+                i += 1;
+                api_category = Some(
+                    rest.get(i)
+                        .ok_or("goals: --api-category needs a category")?
+                        .clone(),
+                );
+            }
+            "--include-middleware" => include_middleware = true,
+            "--limit" => {
+                i += 1;
+                let raw = rest.get(i).ok_or("goals: --limit needs an integer")?;
+                limit = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --limit '{raw}'"))?,
+                );
+            }
+            "--rva" | "--function-rva" => {
+                i += 1;
+                rva = Some(
+                    rest.get(i)
+                        .ok_or("goals: --rva needs a hex/dec RVA")?
+                        .clone(),
+                );
+            }
+            "--fn-rva" => {
+                i += 1;
+                fn_rva = Some(
+                    rest.get(i)
+                        .ok_or("goals: --fn-rva needs a hex/dec RVA")?
+                        .clone(),
+                );
+            }
+            "--insn-rva" => {
+                i += 1;
+                insn_rva = Some(
+                    rest.get(i)
+                        .ok_or("goals: --insn-rva needs a hex/dec RVA")?
+                        .clone(),
+                );
+            }
+            "--owner" => {
+                i += 1;
+                owner = Some(
+                    rest.get(i)
+                        .ok_or("goals: --owner needs an RTTI class name")?
+                        .clone(),
+                );
+            }
+            "--base-reg" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals: --base-reg needs a register index (0..15)")?;
+                base_reg = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --base-reg '{raw}'"))?,
+                );
+            }
+            "--kind" => {
+                i += 1;
+                kind = Some(
+                    rest.get(i)
+                        .ok_or("goals: --kind needs a target kind")?
+                        .clone(),
+                );
+            }
+            "--sig" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals: --sig needs a Signature JSON object")?;
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("goals propose: invalid --sig JSON: {e}"))?;
+                signatures.push(parsed);
+            }
+            "--signatures" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals: --signatures needs a JSON array of Signature objects")?;
+                let parsed: Vec<Value> = serde_json::from_str(raw)
+                    .map_err(|e| format!("goals propose: invalid --signatures JSON array: {e}"))?;
+                signatures.extend(parsed);
+            }
+            "--contract" => {
+                i += 1;
+                contract = Some(rest.get(i).ok_or("goals: --contract needs text")?.clone());
+            }
+            "--icf-shared" => icf_shared = true,
+            "--hook" | "--hook-mechanism" => {
+                i += 1;
+                hook_mechanism = Some(
+                    rest.get(i)
+                        .ok_or("goals: --hook needs a hook mechanism")?
+                        .clone(),
+                );
+            }
+            "--evidence" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("goals: --evidence needs a JSON array of cited evidence")?;
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("goals propose: invalid --evidence JSON: {e}"))?;
+                evidence_json = Some(parsed);
+            }
+            "--evidence-kind" => {
+                i += 1;
+                evidence_kind = Some(
+                    rest.get(i)
+                        .ok_or("goals: --evidence-kind needs ai_proposal|static_anchor|engine_pack_disk")?
+                        .clone(),
+                );
+            }
+            "--source-ref" => {
+                i += 1;
+                source_ref = Some(
+                    rest.get(i)
+                        .ok_or("goals: --source-ref needs a citation like fn:0x10100")?
+                        .clone(),
+                );
+            }
+            "--summary" => {
+                i += 1;
+                summary = Some(rest.get(i).ok_or("goals: --summary needs text")?.clone());
+            }
+            "--bin" => {
+                i += 1;
+                cli_bin = Some(
+                    rest.get(i)
+                        .ok_or("goals: --bin needs a binary path")?
+                        .clone(),
+                );
+            }
+            "--json" => json_flag = true,
+            other => return Err(format!("goals {subcmd}: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_dir = project_dir.ok_or("goals: requires --project <dir>")?;
+    if subcmd == "agent-prompt" {
+        let canonical = project_dir.canonicalize().unwrap_or(project_dir);
+        let exe_canon = exe_path
+            .as_ref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+        let prompt =
+            render_agent_prompt(&canonical, exe_canon.as_deref(), redact, cli_bin.as_deref());
+        if json_flag {
+            print(&json!({ "prompt": prompt, "redacted": redact }))?;
+        } else {
+            println!("{prompt}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut cfg = GoalWorkspaceConfig::offline(project_dir);
+    cfg.exe_path = exe_path;
+    cfg.redact = redact;
+    cfg.packs = packs;
+    cfg.title = title;
+    cfg.install = install;
+    let mut ws = GoalWorkspace::open(cfg)?;
+
+    let value = match subcmd {
+        "brief" => {
+            let id = goal_id.ok_or("goals brief: requires --goal <id>")?;
+            ws.goal_brief(&json!({ "goal_id": id }))?
+        }
+        "search" => ws.anchor_search(&json!({
+            "query": query,
+            "signal": signal,
+            "api_category": api_category,
+            "include_middleware": include_middleware,
+            "limit": limit,
+        }))?,
+        "inspect" => {
+            let r = rva.ok_or("goals inspect: requires --rva <0x...>")?;
+            ws.function_inspect(&json!({ "rva": r }))?
+        }
+        "struct-slice" => ws.struct_slice(&json!({
+            "owner": owner,
+            "function_rva": rva,
+            "base_reg": base_reg,
+            "insn_rva": insn_rva,
+            "limit": limit,
+        }))?,
+        "propose" => {
+            let id = goal_id.ok_or("goals propose: requires --goal <id>")?;
+            let evidence = if let Some(ev) = evidence_json {
+                ev
+            } else {
+                let sref = source_ref.ok_or(
+                    "goals propose: requires --evidence <json> OR both --source-ref and --summary",
+                )?;
+                let sum = summary.ok_or(
+                    "goals propose: requires --evidence <json> OR both --source-ref and --summary",
+                )?;
+                json!([{
+                    "kind": evidence_kind.unwrap_or_else(|| "static_anchor".to_owned()),
+                    "source_ref": sref,
+                    "summary": sum,
+                }])
+            };
+            ws.propose_candidate(&json!({
+                "goal_id": id,
+                "kind": kind,
+                "rva": rva,
+                "fn_rva": fn_rva,
+                "signatures": signatures,
+                "contract": contract,
+                "icf_shared": icf_shared,
+                "hook_mechanism": hook_mechanism,
+                "evidence": evidence,
+            }))?
+        }
+        "plan" => {
+            let id = goal_id.ok_or("goals plan: requires --goal <id>")?;
+            ws.plan_live_check(&json!({ "goal_id": id }), false)?
+        }
+        "export-preview" => ws.export_preview()?,
+        other => return Err(format!("goals: unsupported subcommand '{other}'")),
+    };
+
+    print(&value)?;
     Ok(ExitCode::SUCCESS)
 }

@@ -78,3 +78,30 @@ $exe = "C:\Games\MyGame\MyGame.exe"
 
 **Context & privacy contract:** Local RTTI class names, referenced strings, and registry names are enabled by default for local dev sessions with an explicit notice in `initialize.result.serverInfo.privacy_notice`. Pass `--redact` to mask game strings, RTTI names, registry entries, and field labels (counts, RVAs, and citations only). Raw executable bytes, disassembly dumps, and benchmark answer keys (`*_addresses.json`, `oracle.json`) are always excluded regardless of `--redact`.
 
+### Zero-config CLI workflow (offline discovery without MCP setup)
+
+Coding agents with terminal access (Claude Code, Codex, Antigravity) can run the exact same offline goal-discovery loop directly through `sledgehammer-discover goals` with zero MCP configuration or client restarts:
+
+```powershell
+$tool = ".\target\release\sledgehammer-discover.exe"
+$project = ".\.sledgehammer-local\my-game\project"
+$exe = "C:\Games\MyGame\MyGame.exe"
+
+# Generate a ready-to-paste prompt for Claude Code, Codex, or Antigravity (add --redact if desired)
+& $tool goals agent-prompt --project $project --exe $exe
+
+# Individual offline commands backed by the same shared core as --goals-project MCP
+& $tool goals list --project $project
+& $tool goals brief --project $project --goal core.frame_tick --json
+& $tool goals search --project $project --query Present --json
+& $tool goals inspect --project $project --exe $exe --rva 0x10100 --json
+& $tool goals struct-slice --project $project --exe $exe --rva 0x10200 --base-reg 1 --json
+& $tool goals propose --project $project --goal core.frame_tick --rva 0x10100 --sig '{"kind":"pattern","pattern":"..."}' --source-ref fn:0x00010100 --summary "..." --json
+& $tool goals verify --project $project --exe $exe --goal core.frame_tick --json
+& $tool goals plan --project $project --goal rpg.health_damage --json
+& $tool goals export-preview --project $project --json
+```
+
+Use `--goals-project` MCP when you want **Live Guided Sessions** (`--live` watchpoints, narrowed scans, inline screenshots), a hard non-shell sandbox for `--redact`, or Desktop's live tool activity monitor.
+
+

@@ -774,3 +774,237 @@ fn project_persistence_and_cli_goals_commands_stay_clean_room() {
     assert_eq!(final_counts["exportable_approved"], 1);
     assert_eq!(final_counts["exportable_held"], 0);
 }
+
+#[test]
+fn cli_offline_agent_workflow_covers_brief_search_inspect_slice_propose_plan_and_prompt() {
+    let pe = build_test_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("demo.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    catalog.add_starter_pack(StarterPackId::RpgStarter);
+    save_to_project(&project, &catalog).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    // 1. goals brief
+    let brief = run_cli(&[
+        "goals",
+        "brief",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--json",
+    ]);
+    assert_eq!(brief["goal"]["id"], "core.frame_tick");
+    assert_eq!(brief["goal"]["status"], "pending");
+
+    // 2. goals search (normal & --redact)
+    let search = run_cli(&[
+        "goals",
+        "search",
+        "--project",
+        proj_s,
+        "--limit",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(search["build"], pe.build);
+    let search_redacted = run_cli(&["goals", "search", "--project", proj_s, "--redact", "--json"]);
+    assert_eq!(search_redacted["redacted"], true);
+
+    // 3. goals inspect
+    let rva_map = format!("0x{:X}", pe.fn_open_map);
+    let inspect = run_cli(&[
+        "goals",
+        "inspect",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--rva",
+        &rva_map,
+        "--json",
+    ]);
+    assert_eq!(inspect["rva"], rva_map);
+    assert!(inspect.get("disasm").is_none());
+
+    // 4. goals struct-slice on fn_health_write (`mov [rcx + 0x48], edx`)
+    let rva_health = format!("0x{:X}", pe.fn_health_write);
+    let slice = run_cli(&[
+        "goals",
+        "struct-slice",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--rva",
+        &rva_health,
+        "--base-reg",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(slice["field_count"], 1, "{slice}");
+    assert_eq!(slice["fields"][0]["offset"], 0x48, "{slice}");
+
+    // --owner blocked in --redact mode
+    let bad_owner = Command::new(bin)
+        .args([
+            "goals",
+            "struct-slice",
+            "--project",
+            proj_s,
+            "--owner",
+            "Player",
+            "--redact",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_owner.status.success());
+
+    // 5. goals propose (ergonomic flat flags) -> Lead only, then verify -> passes!
+    let prop = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--kind",
+        "function",
+        "--rva",
+        &rva_map,
+        "--sig",
+        r#"{"kind":"pattern","pattern":"48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3"}"#,
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_open_map),
+        "--summary",
+        "Unique function prologue matched in test PE",
+        "--json",
+    ]);
+    assert_eq!(prop["status"], "lead", "{prop}");
+
+    // Forged live evidence kind rejected by CLI too!
+    let forged = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.asset_loader",
+            "--rva",
+            &rva_map,
+            "--evidence-kind",
+            "live_watchpoint",
+            "--source-ref",
+            "watchpoint:fake",
+            "--summary",
+            "forged",
+        ])
+        .output()
+        .unwrap();
+    assert!(!forged.status.success());
+
+    // Verify & approve via CLI, then check export-preview!
+    let _ = run_cli(&[
+        "goals",
+        "verify",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--goal",
+        "core.frame_tick",
+        "--json",
+    ]);
+    let preview_before = run_cli(&["goals", "export-preview", "--project", proj_s, "--json"]);
+    assert!(preview_before["approved_bindings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let _ = run_cli(&[
+        "goals",
+        "approve",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--goal",
+        "core.frame_tick",
+        "--reason",
+        "maintainer verified",
+        "--json",
+    ]);
+    let preview_after = run_cli(&["goals", "export-preview", "--project", proj_s, "--json"]);
+    assert_eq!(
+        preview_after["approved_bindings"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        preview_after["approved_bindings"][0]["id"],
+        "core.frame_tick"
+    );
+
+    // 6. goals plan
+    let plan = run_cli(&[
+        "goals",
+        "plan",
+        "--project",
+        proj_s,
+        "--goal",
+        "rpg.health_damage",
+        "--json",
+    ]);
+    assert_eq!(plan["live_allowed"], true);
+    assert_eq!(plan["plan"]["kind"], "watchpoint_recipe");
+
+    // 7. goals agent-prompt (zero-config prompt for coding agents)
+    let prompt_json = run_cli(&[
+        "goals",
+        "agent-prompt",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--redact",
+        "--json",
+    ]);
+    let prompt_text = prompt_json["prompt"].as_str().unwrap();
+    assert!(prompt_text.contains("goals list"));
+    assert!(prompt_text.contains("goals brief"));
+    assert!(prompt_text.contains("goals propose"));
+    assert!(prompt_text.contains("--redact"));
+}

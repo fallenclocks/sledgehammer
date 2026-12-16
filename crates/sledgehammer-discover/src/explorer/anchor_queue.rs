@@ -268,7 +268,16 @@ pub(crate) fn build_anchor_queue(
     // Index every signal source by RVA.
     let mut api_by_rva: BTreeMap<u32, (u8, String, String)> = BTreeMap::new();
     for hit in &inputs.api_anchors.anchors {
-        let first_api = hit.apis.first().map_or("api", String::as_str);
+        let first_api = hit
+            .apis
+            .iter()
+            .find(|a| {
+                a.split_once('!').is_some_and(|(dll, sym)| {
+                    crate::api_anchors::classify_import(dll, sym) == hit.category
+                })
+            })
+            .or_else(|| hit.apis.first())
+            .map_or("api", String::as_str);
         api_by_rva.insert(
             hit.rva.0,
             (
