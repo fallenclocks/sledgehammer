@@ -80,6 +80,7 @@ pub enum GuidedAction {
     OpenSetup,
     InspectFunction { rva: String, from_goal: String },
     OpenAdvanced(View),
+    OpenActivity,
     ReloadProject,
 }
 
@@ -95,9 +96,11 @@ pub struct GuidedState {
     pub custom_desc: String,
     pub exe_input: String,
     pub approve_reason: String,
+    pub batch_approve_reason: String,
     pub acknowledge_hold: bool,
     pub hold_reason: String,
     pub feedback: Option<Result<String, String>>,
+    pub ai: super::ai_bar::AiAssistantBar,
 }
 
 impl GuidedState {
@@ -118,9 +121,11 @@ impl GuidedState {
             self.custom_title.clear();
             self.custom_desc.clear();
             self.approve_reason.clear();
+            self.batch_approve_reason.clear();
             self.acknowledge_hold = false;
             self.hold_reason.clear();
             self.feedback = None;
+            self.ai.reset_for_project();
         } else {
             let keep = self
                 .selected_goal
@@ -191,6 +196,7 @@ impl GuidedState {
         ui: &mut Ui,
         root: &Path,
         snapshot: &mut Snapshot,
+        activity_status: Option<&str>,
         synthetic: bool,
     ) -> Option<GuidedAction> {
         if let Some(action) = self.stepper(ui) {
@@ -200,7 +206,7 @@ impl GuidedState {
         match self.step {
             GuidedStep::PickGame => Some(GuidedAction::OpenSetup),
             GuidedStep::Analyze => self.show_analyze(ui, root, snapshot, synthetic),
-            GuidedStep::Goals => self.show_goals(ui, root, snapshot, synthetic),
+            GuidedStep::Goals => self.show_goals(ui, root, snapshot, activity_status, synthetic),
             GuidedStep::Export => self.show_export(ui, snapshot),
         }
     }
@@ -320,6 +326,7 @@ impl GuidedState {
         ui: &mut Ui,
         root: &Path,
         snapshot: &mut Snapshot,
+        activity_status: Option<&str>,
         synthetic: bool,
     ) -> Option<GuidedAction> {
         let mut action = None;
@@ -339,6 +346,17 @@ impl GuidedState {
             ui,
             "Works completely offline or alongside your AI client (CLI or MCP). Proposals stop at Lead; only you can Approve.",
         );
+        ui.add_space(6.);
+        if let Some(super::ai_bar::AiBarAction::OpenActivity) = self.ai.show(
+            ui,
+            root,
+            snapshot,
+            &self.exe_input,
+            activity_status,
+            synthetic,
+        ) {
+            action = Some(GuidedAction::OpenActivity);
+        }
 
         if let Some(msg) = &self.feedback {
             ui.add_space(4.);
@@ -551,6 +569,71 @@ impl GuidedState {
             }
         });
         ui.separator();
+
+        // Safe batch approval bar: ONLY appears for already-verified, non-Held, conflict-free goals.
+        let ready_verified_ids: Vec<String> = snapshot
+            .goals
+            .as_ref()
+            .map(|c| {
+                c.goals
+                    .iter()
+                    .filter(|g| {
+                        matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                            && c.assess(g).ready_to_approve
+                    })
+                    .map(|g| g.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ready_verified_ids.is_empty() && !synthetic {
+            Frame::new()
+                .fill(TINT)
+                .stroke(egui::Stroke::new(1_f32, ACCENT))
+                .corner_radius(7.)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let n = ready_verified_ids.len();
+                    ui.label(
+                        RichText::new(format!("{n} verified goal(s) ready to approve"))
+                            .font(semibold(ui, 14.))
+                            .color(ACCENT),
+                    );
+                    muted(
+                        ui,
+                        "Re-verifies each eligible locator against the selected EXE before approving. Pending, unverified, contradicted, and Held goals are skipped automatically.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let lbl = ui.label("Batch reason");
+                        ui.add(
+                            project_input(&mut self.batch_approve_reason)
+                                .desired_width(280.)
+                                .hint_text("Shared approval reason (e.g. Verified on current build)"),
+                        )
+                        .labelled_by(lbl.id);
+                        let can_batch = !self.exe_input.trim().is_empty()
+                            && !self.batch_approve_reason.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(can_batch, |ui| {
+                                primary(ui, &format!("Approve {n} Verified"))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.run_batch_approve_verified(root, snapshot, &ready_verified_ids);
+                        }
+                        if !can_batch {
+                            let why = if self.exe_input.trim().is_empty() {
+                                "Select the game .exe in Goal Detail first."
+                            } else {
+                                "Enter a shared batch approval reason to enable."
+                            };
+                            muted(ui, why);
+                        }
+                    });
+                });
+            ui.add_space(6.);
+        }
 
         // Goal rows (framework wishes first -> starter packs -> custom, already sorted in GoalCatalog).
         let visible_goals: Vec<(String, String, GoalStatus, String, String)> = snapshot
@@ -926,6 +1009,69 @@ impl GuidedState {
                     Err(e) => self.feedback = Some(Err(e)),
                 },
                 Err(e) => self.feedback = Some(Err(e)),
+            }
+        }
+    }
+
+    fn run_batch_approve_verified(
+        &mut self,
+        root: &Path,
+        snapshot: &mut Snapshot,
+        eligible_ids: &[String],
+    ) {
+        let reason = self.batch_approve_reason.trim().to_owned();
+        if reason.is_empty() {
+            self.feedback = Some(Err("Enter a shared batch approval reason first.".into()));
+            return;
+        }
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let bytes = match std::fs::read(&exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
+                return;
+            }
+        };
+        let build = file_sha256(&bytes);
+        let img = match PeImage::from_file_bytes(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
+                return;
+            }
+        };
+        if let Some(catalog) = snapshot.goals.as_mut() {
+            let mut approved = 0usize;
+            let mut skipped = 0usize;
+            for id in eligible_ids {
+                // Never pass acknowledge_hold=true in a batch; Held goals always require individual review.
+                let is_non_held_ready = catalog.get(id).is_some_and(|g| {
+                    matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                        && catalog.assess(g).ready_to_approve
+                });
+                if !is_non_held_ready {
+                    skipped += 1;
+                    continue;
+                }
+                match catalog.approve_goal(id, &reason, false, &img, &build) {
+                    Ok(_) => approved += 1,
+                    Err(_) => skipped += 1,
+                }
+            }
+            if approved > 0 {
+                match save_to_project(root, catalog) {
+                    Ok(()) => {
+                        self.batch_approve_reason.clear();
+                        self.feedback = Some(Ok(format!(
+                            "Approved {approved} verified goal(s) ({skipped} skipped)."
+                        )));
+                    }
+                    Err(e) => self.feedback = Some(Err(e)),
+                }
+            } else {
+                self.feedback = Some(Err(format!(
+                    "No goals approved ({skipped} skipped — verify locators against the exact build first)."
+                )));
             }
         }
     }
