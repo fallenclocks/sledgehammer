@@ -128,12 +128,14 @@ fn paired_counts(evaluation: &Value) -> Value {
     pair
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::explorer) fn emit(
     sink: &mut Sink<'_>,
     out: &Path,
     project: &Project,
     main: &ModuleIndex,
     found: &Import,
+    library_labels: &BTreeMap<u32, String>,
     plan: Option<&[u8]>,
     config: Option<&Config>,
 ) -> Result<Value, String> {
@@ -171,9 +173,14 @@ pub(in crate::explorer) fn emit(
         .iter()
         .flat_map(|h| h.graph.calls.iter().copied())
         .collect();
+    let mut middleware_hidden = 0usize;
     let mut ranked = Vec::new();
     for (&r, s) in &samples {
         if s.leaf == 0 || index.named.contains(&r) {
+            continue;
+        }
+        if library_labels.contains_key(&r) {
+            middleware_hidden += 1;
             continue;
         }
         let cohort = index.cohort(r).unwrap_or("other");
@@ -340,6 +347,7 @@ pub(in crate::explorer) fn emit(
     }
     Ok(
         json!({"total":positions.len(),"rvas":positions,"eligible":eligible,"typed":with_typed,
+        "middleware_hidden":middleware_hidden,
         "leaf_sessions":leaf_sessions,"comparison":evaluation,"linked":linked,
         "worker":researcher.map(|w|w.totals)}),
     )

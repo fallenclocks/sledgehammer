@@ -2,6 +2,7 @@
 //! Only the final atomic replacement of report.html makes a snapshot current.
 
 mod activity;
+pub mod anchor_queue;
 mod catalog;
 pub mod investigation;
 pub mod pilot;
@@ -331,6 +332,7 @@ pub(crate) struct StaticEnrichment {
     pub(crate) reflection: Option<crate::reflection_scan::ReflectionScanReport>,
     pub(crate) pack_run: Option<crate::engine_pack::apply::PackRun>,
     pub(crate) library_matches: Option<crate::library_match::LibrarySubtractionReport>,
+    pub(crate) disk_coverage: Option<anchor_queue::DiskCoverage>,
 }
 
 /// Generate a standalone snapshot under the writer lock. The disk revision
@@ -393,7 +395,7 @@ pub(crate) fn publish_locked(
                     "Some recording files were excluded. Inspect skipped records for build mismatches or damage.".to_owned()
                 );
             }
-            if found.verified().next().is_none() && found.harvests.is_empty() {
+            if !found.has_verified_material() {
                 warning = Some(
                     "No matching recordings. Check the build and folder, inspect skipped records and retry with --resume --recordings <folder>.".into()
                 );
@@ -442,7 +444,10 @@ pub(crate) fn publish_locked(
         .and_then(|e| e.library_matches.as_ref())
         .map(crate::library_match::LibrarySubtractionReport::names_by_rva)
         .unwrap_or_default();
+    let (live_pack_runs, live_registries, live_watchpoints) =
+        anchor_queue::collect_live_slices(import);
     let mut main_api_anchors = None;
+    let mut main_anchor_queue = None;
     let mut modules = BTreeMap::new();
     let mut reasons = BTreeMap::new();
     let mut coverage = Value::Null;
@@ -488,13 +493,31 @@ pub(crate) fn publish_locked(
             .len();
         disk_functions += index.functions.len();
         modules.insert(digest, &source.locator);
+        let mut main_anchored_rvas = None;
         let activity = if digest == main {
             let graph = index.harvest.call_graph();
-            main_api_anchors = Some(crate::api_anchors::build_api_anchors(
+            let api_anchors = crate::api_anchors::build_api_anchors(
                 &index.harvest.catalog,
                 &graph,
                 &crate::api_anchors::AnchorOptions::default(),
-            ));
+            );
+            let (queue_report, anchored_rvas) = anchor_queue::build_anchor_queue(
+                &anchor_queue::AnchorQueueInputs {
+                    index: &index,
+                    api_anchors: &api_anchors,
+                    reflection: enrichment.and_then(|e| e.reflection.as_ref()),
+                    disk_pack: enrichment.and_then(|e| e.pack_run.as_ref()),
+                    live_pack_runs: &live_pack_runs,
+                    live_registries: &live_registries,
+                    watchpoints: &live_watchpoints,
+                    library_labels: &main_library_labels,
+                    disk_coverage: enrichment.and_then(|e| e.disk_coverage.as_ref()),
+                },
+                &anchor_queue::AnchorQueueOptions::default(),
+            );
+            main_api_anchors = Some(api_anchors);
+            main_anchor_queue = Some(queue_report);
+            main_anchored_rvas = Some(anchored_rvas);
             if let Some(bytes) = answers {
                 pilot = pilot::emit(
                     &mut sink,
@@ -527,6 +550,7 @@ pub(crate) fn publish_locked(
                     &active,
                     &index,
                     found,
+                    &main_library_labels,
                     inputs.comparison,
                     inputs.investigator,
                 )?;
@@ -558,7 +582,13 @@ pub(crate) fn publish_locked(
         } else {
             &empty_library_labels
         };
-        catalog::module(&mut sink, &index, &activity, lib_labels)?;
+        catalog::module(
+            &mut sink,
+            &index,
+            &activity,
+            lib_labels,
+            main_anchored_rvas.as_ref(),
+        )?;
         if !sink.suggestions.is_empty() {
             return Err("pilot subject missing from the main module".into());
         }
@@ -569,6 +599,11 @@ pub(crate) fn publish_locked(
     }
     let api_anchors_summary = if let Some(ref anchors) = main_api_anchors {
         emit_api_anchors(&mut sink, main, anchors)?
+    } else {
+        Value::Null
+    };
+    let anchor_queue_summary = if let Some(ref queue) = main_anchor_queue {
+        emit_anchor_queue(&mut sink, main, queue)?
     } else {
         Value::Null
     };
@@ -592,6 +627,8 @@ pub(crate) fn publish_locked(
     sink.finish_module()?;
     sources(&mut sink, &active, &mut reasons)?;
     sink.finish_module()?;
+    let mut live_artifacts_summary = Value::Null;
+    let mut live_artifacts_counts = None;
     if let Some(found) = import {
         for (source, h) in found.harvests.iter().zip(&found.harvest_data) {
             sink.row(
@@ -606,6 +643,12 @@ pub(crate) fn publish_locked(
                 vec![],
             )?;
             catalog::harvest(&mut sink, main, &source.sha256, h)?;
+            sink.finish_module()?;
+        }
+        if !found.artifacts.is_empty() {
+            let (summary, counts) = emit_live_artifacts(&mut sink, main, found)?;
+            live_artifacts_summary = summary;
+            live_artifacts_counts = Some(counts);
             sink.finish_module()?;
         }
         for (n, skipped) in found.skipped.iter().enumerate() {
@@ -633,7 +676,7 @@ pub(crate) fn publish_locked(
     };
     sink.finish_module()?;
     let total = sink.kinds.values().sum::<usize>();
-    let mode = if import.is_some_and(|i| i.verified().next().is_some() || !i.harvests.is_empty()) {
+    let mode = if import.is_some_and(Import::has_verified_material) {
         "Disk + recordings"
     } else {
         "Disk only"
@@ -651,10 +694,16 @@ pub(crate) fn publish_locked(
         run_details["partial"] = json!(true);
     }
     let mut counts = json!({"disk":inputs.run.index,"kinds":sink.kinds,"total":total,"coverage":coverage,"reasons":reasons,"pilot":pilot.get("arms"),
-        "investigation":{"eligible":research.get("eligible"),"typed":research.get("typed"),"remaining":remaining}});
+        "investigation":{"eligible":research.get("eligible"),"typed":research.get("typed"),"middleware_hidden":research.get("middleware_hidden"),"remaining":remaining}});
     if let Some(obj) = counts.as_object_mut() {
         if let Some(ref anchors) = main_api_anchors {
             obj.insert("api_anchors".into(), json!(anchors.counts));
+        }
+        if let Some(ref queue) = main_anchor_queue {
+            obj.insert("anchor_queue".into(), json!(queue.counts));
+        }
+        if let Some(cov) = enrichment.and_then(|e| e.disk_coverage.as_ref()) {
+            obj.insert("disk_coverage".into(), cov.counts_json());
         }
         if let Some(refl) = enrichment.and_then(|e| e.reflection.as_ref()) {
             obj.insert("reflection".into(), json!(refl.counts));
@@ -665,17 +714,26 @@ pub(crate) fn publish_locked(
         if let Some(lib) = enrichment.and_then(|e| e.library_matches.as_ref()) {
             obj.insert("library_subtraction".into(), json!(lib.counts));
         }
+        if let Some(live_counts) = live_artifacts_counts {
+            obj.insert("live_artifacts".into(), live_counts);
+        }
         if let Some(diff) = struct_diff {
             obj.insert("struct_diff".into(), json!(diff.counts));
         }
     }
+    let disk_coverage_summary = enrichment
+        .and_then(|e| e.disk_coverage.as_ref())
+        .map_or(Value::Null, |cov| json!(cov));
     let mut manifest = json!({
         "schema":"sledgehammer.explorer/1","build":main,"revision":active.revision,
         "mode":mode,"warning":warning,"saved":saved_note,"run":run_details,"pilot":pilot,"investigation":research,
         "api_anchors":api_anchors_summary,
+        "anchor_queue":anchor_queue_summary,
+        "disk_coverage":disk_coverage_summary,
         "reflection":reflection_summary,
         "engine_pack":pack_run_summary,
         "library_subtraction":library_summary,
+        "live_artifacts":live_artifacts_summary,
         "struct_diff":struct_diff_summary,
         "import":summary,"coverage":coverage,"import_ms":inputs.import_ms,"report_ms":start.elapsed().as_millis(),
         "bytes":sink.bytes,"project_bytes":project_bytes,"reasons":reasons,"modules":modules,
@@ -1160,4 +1218,291 @@ fn emit_library_matches(
         "file": "library-matches.json",
         "counts": report.counts,
     }))
+}
+
+fn emit_anchor_queue(
+    sink: &mut Sink<'_>,
+    main: &str,
+    report: &anchor_queue::AnchorQueueReport,
+) -> Result<Value, String> {
+    if report.schema != anchor_queue::ANCHOR_QUEUE_SCHEMA || report.build != main {
+        return Err("anchor queue report does not match active project build".into());
+    }
+    write_sidecar_json(sink, "anchor-queue.json", report)?;
+
+    for (idx, item) in report.items.iter().enumerate() {
+        let is_live = item.signals.iter().any(|s| {
+            matches!(
+                s,
+                anchor_queue::AnchorSignal::Watchpoint
+                    | anchor_queue::AnchorSignal::LivePack
+                    | anchor_queue::AnchorSignal::LiveRegistry
+            )
+        });
+        let source = if is_live { "live" } else { "disk" };
+        let mut status = if item.middleware {
+            "middleware archive_matched".to_owned()
+        } else if item.anchored {
+            "anchored".to_owned()
+        } else {
+            "unanchored".to_owned()
+        };
+        if let Some(primary) = item.signals.first() {
+            status.push(' ');
+            status.push_str(&word(&json!(primary)));
+        }
+        sink.row(
+            "anchor-lead",
+            main,
+            &format!("anchor-lead:{idx}"),
+            &item.label,
+            source,
+            &status,
+            "",
+            serde_json::to_value(item).map_err(error)?,
+            vec![function_key(item.rva.0)],
+        )?;
+    }
+
+    Ok(json!({
+        "schema": report.schema,
+        "file": "anchor-queue.json",
+        "include_middleware": report.include_middleware,
+        "include_unanchored": report.include_unanchored,
+        "counts": report.counts,
+        "next_step": report.next_step,
+    }))
+}
+
+fn emit_live_artifacts(
+    sink: &mut Sink<'_>,
+    main: &str,
+    found: &Import,
+) -> Result<(Value, Value), String> {
+    use crate::engine_pack::recipe::Cell;
+    use crate::live_registry::ValueKind;
+    use crate::recordings::LiveArtifactPayload;
+
+    const MAX_LIVE_ROWS_PER_GROUP: usize = 4096;
+
+    let mut address_dbs = Vec::new();
+    let mut address_db_functions = 0usize;
+    let mut memory_reports = Vec::new();
+    let mut structures = Vec::new();
+    let mut structure_functions = 0usize;
+    let mut pack_runs = Vec::new();
+    let mut pack_rows = 0usize;
+    let mut registries = Vec::new();
+    let mut registry_entries = 0usize;
+    let mut watchpoints = Vec::new();
+    let mut watchpoint_observations = 0usize;
+
+    let mut live_pack_idx = 0usize;
+    let mut live_reg_idx = 0usize;
+    let mut watch_idx = 0usize;
+
+    for (src, payload) in found.artifacts.iter().zip(&found.artifact_data) {
+        let artifact_key = format!("live-artifact:{}", src.sha256);
+        let kind_word = word(&json!(src.kind));
+        sink.row(
+            "live-artifact",
+            main,
+            &artifact_key,
+            &src.locator,
+            "recording",
+            &format!("live {kind_word}"),
+            "",
+            json!(src),
+            vec![],
+        )?;
+
+        match payload {
+            LiveArtifactPayload::AddressDb(db) => {
+                address_db_functions += db.functions.len();
+                address_dbs.push(db.as_ref());
+            }
+            LiveArtifactPayload::MemoryDbReport(rep) => {
+                memory_reports.push(rep.as_ref());
+            }
+            LiveArtifactPayload::Structure(batch) => {
+                structure_functions += batch.functions.len();
+                structures.push(batch.as_ref());
+            }
+            LiveArtifactPayload::PackRuns(runs) => {
+                for run in runs {
+                    pack_runs.push(run);
+                    for recipe in &run.recipes {
+                        let recipe_key = format!("live-pack-recipe:{live_pack_idx}");
+                        live_pack_idx += 1;
+                        let status = if recipe.error.is_none() {
+                            pack_rows += recipe.rows.len();
+                            format!("live pack-ok {}", recipe.grade)
+                        } else {
+                            "live pack-error".to_owned()
+                        };
+                        let mut recipe_links = vec![artifact_key.clone()];
+                        for (row_idx, row) in
+                            recipe.rows.iter().take(MAX_LIVE_ROWS_PER_GROUP).enumerate()
+                        {
+                            let entry_label = row
+                                .iter()
+                                .find_map(|c| match c {
+                                    Cell::Text(t) => Some(t.clone()),
+                                    Cell::Number(n) => Some(format!("0x{n:X}")),
+                                    Cell::Rva(_) => None,
+                                })
+                                .unwrap_or_else(|| format!("{}:row:{row_idx}", recipe.recipe));
+                            let mut links = vec![recipe_key.clone()];
+                            for cell in row {
+                                if let Cell::Rva(rva) = cell {
+                                    let fk = function_key(*rva);
+                                    if recipe_links.len() < 64 && !recipe_links.contains(&fk) {
+                                        recipe_links.push(fk.clone());
+                                    }
+                                    if !links.contains(&fk) {
+                                        links.push(fk);
+                                    }
+                                }
+                            }
+                            sink.row(
+                                "live-pack-entry",
+                                main,
+                                &format!("live-pack-entry:{live_pack_idx}:{row_idx}"),
+                                &entry_label,
+                                "live-pack",
+                                &format!("live {}", recipe.grade),
+                                "",
+                                json!({
+                                    "pack": run.pack,
+                                    "recipe": recipe.recipe,
+                                    "role": recipe.role,
+                                    "grade": recipe.grade,
+                                    "columns": recipe.columns,
+                                    "cells": row,
+                                }),
+                                links,
+                            )?;
+                        }
+                        sink.row(
+                            "live-pack-recipe",
+                            main,
+                            &recipe_key,
+                            &format!("{} ({})", recipe.recipe, recipe.role),
+                            "live-pack",
+                            &status,
+                            "",
+                            json!({
+                                "pack": run.pack,
+                                "version": run.version,
+                                "recipe": recipe.recipe,
+                                "role": recipe.role,
+                                "grade": recipe.grade,
+                                "error": recipe.error,
+                                "columns": recipe.columns,
+                                "row_count": recipe.rows.len(),
+                            }),
+                            recipe_links,
+                        )?;
+                    }
+                }
+            }
+            LiveArtifactPayload::LiveRegistries(rep) => {
+                registries.push(rep.as_ref());
+                for group in &rep.scan.groups {
+                    registry_entries += group.entries.len();
+                    for entry in group.entries.iter().take(MAX_LIVE_ROWS_PER_GROUP) {
+                        let mut links = vec![artifact_key.clone()];
+                        if group.value_kind == ValueKind::Function {
+                            if let Ok(rva) = u32::try_from(entry.value) {
+                                links.push(function_key(rva));
+                            }
+                        }
+                        sink.row(
+                            "live-registry",
+                            main,
+                            &format!("live-registry:{live_reg_idx}"),
+                            &entry.name,
+                            "live-registry",
+                            &format!("live {} {}", group.grade, word(&json!(group.value_kind))),
+                            "",
+                            json!({
+                                "vtable": group.vtable,
+                                "class": group.class,
+                                "value_kind": group.value_kind,
+                                "value": entry.value,
+                                "grade": group.grade,
+                            }),
+                            links,
+                        )?;
+                        live_reg_idx += 1;
+                    }
+                }
+            }
+            LiveArtifactPayload::Watchpoints(batch) => {
+                watchpoints.push(batch.as_ref());
+                watchpoint_observations += batch.observations.len();
+                for obs in &batch.observations {
+                    sink.row(
+                        "watchpoint",
+                        main,
+                        &format!("watchpoint:{watch_idx}"),
+                        &format!("{} (+0x{:X})", obs.id, obs.offset),
+                        "watchpoint",
+                        &format!("live watchpoint {}", word(&json!(obs.label_evidence))),
+                        "",
+                        serde_json::to_value(obs).map_err(error)?,
+                        vec![artifact_key.clone(), function_key(obs.fn_rva)],
+                    )?;
+                    watch_idx += 1;
+                }
+            }
+        }
+    }
+
+    let mut sidecar_files = BTreeMap::<&str, &str>::new();
+    if !address_dbs.is_empty() {
+        write_sidecar_json(sink, "live-address-db.json", &address_dbs)?;
+        sidecar_files.insert("address_db", "live-address-db.json");
+    }
+    if !memory_reports.is_empty() {
+        write_sidecar_json(sink, "live-memory-reports.json", &memory_reports)?;
+        sidecar_files.insert("memory_reports", "live-memory-reports.json");
+    }
+    if !structures.is_empty() {
+        write_sidecar_json(sink, "live-structures.json", &structures)?;
+        sidecar_files.insert("structures", "live-structures.json");
+    }
+    if !pack_runs.is_empty() {
+        write_sidecar_json(sink, "live-pack-runs.json", &pack_runs)?;
+        sidecar_files.insert("pack_runs", "live-pack-runs.json");
+    }
+    if !registries.is_empty() {
+        write_sidecar_json(sink, "live-registries.json", &registries)?;
+        sidecar_files.insert("registries", "live-registries.json");
+    }
+    if !watchpoints.is_empty() {
+        write_sidecar_json(sink, "live-watchpoints.json", &watchpoints)?;
+        sidecar_files.insert("watchpoints", "live-watchpoints.json");
+    }
+
+    let counts = json!({
+        "files": found.artifacts.len(),
+        "address_dbs": address_dbs.len(),
+        "address_db_functions": address_db_functions,
+        "memory_reports": memory_reports.len(),
+        "structures": structures.len(),
+        "structure_functions": structure_functions,
+        "pack_runs": pack_runs.len(),
+        "pack_rows": pack_rows,
+        "registries": registries.len(),
+        "registry_entries": registry_entries,
+        "watchpoint_batches": watchpoints.len(),
+        "watchpoint_observations": watchpoint_observations,
+    });
+    let summary = json!({
+        "counts": counts,
+        "files": sidecar_files,
+        "sources": found.artifacts,
+    });
+    Ok((summary, counts))
 }

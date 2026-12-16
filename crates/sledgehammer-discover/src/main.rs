@@ -176,6 +176,12 @@ Private offline projects (share only the report's counts.json):
                                         anchor-outward map walking caller hops from imported
                                         OS/graphics API boundaries; prints counts only and
                                         writes private RVAs/paths to --out when given
+  anchor-queue --project <dir> [--include-middleware] [--include-unanchored]
+        [--max N] [--out <file.json>] [--json]
+                                        query a published project's anchor-outward queue
+                                        (hides library::* middleware and unanchored starts
+                                        by default); prints counts only and writes private
+                                        items to --out when given
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -417,6 +423,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "api-anchors" {
         return run_api_anchors(rest);
+    }
+    if command == "anchor-queue" {
+        return run_anchor_queue(rest);
     }
     if command == "analyze" {
         return analyze(rest);
@@ -4580,6 +4589,91 @@ fn run_api_anchors(args: &[String]) -> Result<ExitCode, String> {
         );
         for (cat, count) in &c.by_category {
             println!("  {}: {}", cat.as_str(), count);
+        }
+        if let Some(out) = out_path {
+            println!("  out: {out}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_anchor_queue(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::explorer::anchor_queue::{self, AnchorQueueOptions};
+
+    let mut project_dir: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut options = AnchorQueueOptions::default();
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {
+                i += 1;
+                project_dir = Some(
+                    args.get(i)
+                        .ok_or("anchor-queue: --project needs a directory path")?
+                        .as_str(),
+                );
+            }
+            "--include-middleware" => options.include_middleware = true,
+            "--include-unanchored" => options.include_unanchored = true,
+            "--max" => {
+                i += 1;
+                let raw = args.get(i).ok_or("anchor-queue: --max needs a number")?;
+                options.max_items = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("anchor-queue: invalid --max '{raw}'"))?;
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or("anchor-queue: --out needs a path")?
+                        .as_str(),
+                );
+            }
+            "--json" => json = true,
+            other => return Err(format!("anchor-queue: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let project_dir = project_dir.ok_or("anchor-queue: requires --project <dir>")?;
+    let report = anchor_queue::query(Path::new(project_dir), options)?;
+    if let Some(out) = out_path {
+        write_pretty_json_atomic(out, &report)?;
+    }
+
+    if json {
+        print(&report.counts)?;
+    } else {
+        let c = &report.counts;
+        println!(
+            "anchor-queue (include_middleware={}, include_unanchored={}): {} emitted ({} anchored candidates, {} middleware hidden, {} unanchored hidden, {} total functions)",
+            report.include_middleware,
+            report.include_unanchored,
+            c.emitted,
+            c.anchored_candidates,
+            c.hidden_middleware,
+            c.hidden_unanchored,
+            c.total_functions,
+        );
+        for (signal, count) in &c.by_signal {
+            println!(
+                "  {}: {}",
+                serde_json::to_value(signal)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{signal:?}")),
+                count
+            );
+        }
+        for (cat, count) in &c.by_api_category {
+            println!("  api_boundary/{cat}: {count}");
+        }
+        if let Some(step) = &report.next_step {
+            println!("  next_step: {step}");
         }
         if let Some(out) = out_path {
             println!("  out: {out}");

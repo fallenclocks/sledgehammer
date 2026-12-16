@@ -52,6 +52,7 @@ pub(super) fn module(
     index: &ModuleIndex,
     activity: &Activity,
     library_labels: &BTreeMap<u32, String>,
+    anchored_rvas: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
     let names = index.names_by_function();
     for (&rva, function) in &index.functions {
@@ -73,6 +74,12 @@ pub(super) fn module(
         }
         if lib_label.is_some() {
             status.push_str(" middleware archive_matched");
+        } else if let Some(anchored) = anchored_rvas {
+            if anchored.contains(&rva.0) {
+                status.push_str(" anchored");
+            } else {
+                status.push_str(" unanchored");
+            }
         }
         match label {
             None => status.push_str(" unnamed"),
@@ -89,6 +96,9 @@ pub(super) fn module(
         if let Some(lib) = lib_label {
             detail["library_label"] = json!(lib);
             detail["library_evidence"] = json!("archive_matched");
+        }
+        if let Some(anchored) = anchored_rvas {
+            detail["anchored"] = json!(lib_label.is_none() && anchored.contains(&rva.0));
         }
         sink.row(
             "function",
