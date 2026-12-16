@@ -143,6 +143,15 @@ impl GuidedState {
         }
     }
 
+    /// Selects a goal and clears per-goal decision drafts while keeping the game EXE path.
+    pub fn select_goal(&mut self, goal_id: String) {
+        self.selected_goal = Some(goal_id);
+        self.approve_reason.clear();
+        self.hold_reason.clear();
+        self.acknowledge_hold = false;
+        self.feedback = None;
+    }
+
     /// Renders the 4-step horizontal stepper bar at the top of an open project in Guided Mode.
     pub fn stepper(&mut self, ui: &mut Ui) -> Option<GuidedAction> {
         let mut action = None;
@@ -501,7 +510,7 @@ impl GuidedState {
                                         let new_id = added.id.clone();
                                         match save_to_project(root, catalog) {
                                             Ok(()) => {
-                                                self.selected_goal = Some(new_id.clone());
+                                                self.select_goal(new_id.clone());
                                                 self.custom_title.clear();
                                                 self.custom_desc.clear();
                                                 self.show_add_custom = false;
@@ -593,10 +602,9 @@ impl GuidedState {
                                     if ui
                                         .button(RichText::new(format!("{title} ({id})")).strong())
                                         .clicked()
+                                        && self.selected_goal.as_deref() != Some(id.as_str())
                                     {
-                                        self.selected_goal = Some(id.clone());
-                                        self.acknowledge_hold = false;
-                                        self.feedback = None;
+                                        self.select_goal(id.clone());
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -781,13 +789,27 @@ impl GuidedState {
                         && !self.exe_input.trim().is_empty()
                         && !self.approve_reason.trim().is_empty()
                         && (goal.status != GoalStatus::Held || self.acknowledge_hold);
-                    if ui
-                        .add_enabled_ui(can_approve, |ui| primary(ui, "Approve goal"))
-                        .inner
-                        .clicked()
-                    {
-                        self.run_approve(root, snapshot, &goal.id);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_approve, |ui| primary(ui, "Approve goal"))
+                            .inner
+                            .clicked()
+                        {
+                            self.run_approve(root, snapshot, &goal.id);
+                        }
+                        if !can_approve {
+                            let why = if goal.candidate.is_none() {
+                                "Needs a candidate address/signature first (attach a Lead via AI or live session)."
+                            } else if self.exe_input.trim().is_empty() {
+                                "Select the game .exe above to verify before approving."
+                            } else if goal.status == GoalStatus::Held && !self.acknowledge_hold {
+                                "Check the hold acknowledgement box above to reopen."
+                            } else {
+                                "Enter an approval reason above to enable."
+                            };
+                            muted(ui, why);
+                        }
+                    });
 
                     ui.add_space(6.);
                     let hold_lbl = ui.label("Put on Hold (reason)");
@@ -798,13 +820,18 @@ impl GuidedState {
                     )
                     .labelled_by(hold_lbl.id);
                     let can_hold = !self.hold_reason.trim().is_empty();
-                    if ui
-                        .add_enabled_ui(can_hold, |ui| ui.button("Hold goal"))
-                        .inner
-                        .clicked()
-                    {
-                        self.run_hold(root, snapshot, &goal.id);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_hold, |ui| ui.button("Hold goal"))
+                            .inner
+                            .clicked()
+                        {
+                            self.run_hold(root, snapshot, &goal.id);
+                        }
+                        if !can_hold {
+                            muted(ui, "Enter a hold reason above to mark this goal Held.");
+                        }
+                    });
                 }
             });
         action
@@ -1065,7 +1092,7 @@ pub(crate) fn extract_fn_rva(source_ref: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_fn_rva;
+    use super::{extract_fn_rva, GuidedState};
 
     #[test]
     fn extract_fn_rva_parses_canonical_and_watchpoint_refs() {
@@ -1076,5 +1103,25 @@ mod tests {
         );
         assert_eq!(extract_fn_rva("string:hello"), None);
         assert_eq!(extract_fn_rva("fn:not_hex"), None);
+    }
+
+    #[test]
+    fn select_goal_clears_per_goal_reasons_but_keeps_exe_input() {
+        let mut state = GuidedState {
+            selected_goal: Some("core.local_player".into()),
+            exe_input: "/path/to/game.exe".into(),
+            approve_reason: "Verified local player pointer".into(),
+            hold_reason: "Waiting on live check".into(),
+            acknowledge_hold: true,
+            feedback: Some(Ok("saved".into())),
+            ..Default::default()
+        };
+        state.select_goal("rpg.health_damage".into());
+        assert_eq!(state.selected_goal.as_deref(), Some("rpg.health_damage"));
+        assert_eq!(state.exe_input, "/path/to/game.exe");
+        assert!(state.approve_reason.is_empty());
+        assert!(state.hold_reason.is_empty());
+        assert!(!state.acknowledge_hold);
+        assert!(state.feedback.is_none());
     }
 }
