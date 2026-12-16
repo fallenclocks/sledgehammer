@@ -214,11 +214,17 @@ pub fn export_goal_bundle(opts: &ExportOptions) -> Result<ExportReport, String> 
             .filter(|s| !s.trim().is_empty())
             .map(sanitize_library_name)
             .unwrap_or_else(|| {
-                let folder = project_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
+                let exe_stem = project
+                    .sources
+                    .iter()
+                    .find(|s| s.sha256.as_deref() == Some(project.main_sha256.as_str()))
+                    .and_then(|s| s.locator.rsplit('/').next())
+                    .and_then(|name| Path::new(name).file_stem().and_then(|st| st.to_str()))
+                    .filter(|s| !s.is_empty());
+                let fallback = exe_stem
+                    .or_else(|| project_dir.file_name().and_then(|n| n.to_str()))
                     .unwrap_or("sledgehammer-game");
-                sanitize_library_name(folder)
+                sanitize_library_name(fallback)
             }),
     };
 

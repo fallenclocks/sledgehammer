@@ -3365,6 +3365,17 @@ mode="Second"
         let ready_tree = h.sized_frame(vec![], size);
         find(&ready_tree, "1 verified goal(s) ready to approve");
         click_sized(&mut h, "Approve 1 Verified");
+        for _ in 0..500 {
+            h.sized_frame(vec![], size);
+            if !h.app.guided.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !h.app.guided.is_busy(),
+            "batch approve task did not finish in time"
+        );
         let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
         assert_eq!(cat.get(&fn_goal_id).unwrap().status, GoalStatus::Approved);
         assert_eq!(cat.get(&held_goal_id).unwrap().status, GoalStatus::Held);
@@ -3424,6 +3435,16 @@ mode="Second"
                     size,
                 );
             }
+        };
+        let settle_guided = |h: &mut Harness| {
+            for _ in 0..500 {
+                h.sized_frame(vec![], size);
+                if !h.app.guided.is_busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("guided background task did not finish in time");
         };
 
         // Enter Step 3 Goals Board and confirm ASCII `(on)` pill (no missing-font checkmark).
@@ -3491,8 +3512,9 @@ mode="Second"
         h.app.guided.exe_input = exe_path.display().to_string();
         h.sized_frame(vec![], size);
 
-        // 1. Single-goal `Auto-generate & verify signature` repairs fn_id_1 immediately.
+        // 1. Single-goal `Auto-generate & verify signature` runs asynchronously and verifies fn_id_1.
         click_sized(&mut h, "Auto-generate & verify signature");
+        settle_guided(&mut h);
         {
             let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
             let g1 = cat.get(&fn_id_1).unwrap();
@@ -3500,9 +3522,10 @@ mode="Second"
             assert!(cat.assess(g1).locator_verified_on_build);
         }
 
-        // 2. Batch `Auto-sig & verify 1 Lead(s)` repairs remaining unverified lead fn_id_2!
+        // 2. Batch `Auto-sig & verify 1 Lead(s)` runs asynchronously and verifies fn_id_2.
         h.sized_frame(vec![], size);
         click_sized(&mut h, "Auto-sig & verify 1 Lead(s)");
+        settle_guided(&mut h);
         {
             let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
             assert!(
@@ -3515,6 +3538,7 @@ mode="Second"
         h.app.guided.batch_approve_reason = "Verified via auto-sig".into();
         h.sized_frame(vec![], size);
         click_sized(&mut h, "Approve 2 Verified");
+        settle_guided(&mut h);
         {
             let cat = h.app.snapshot.as_ref().unwrap().goals.as_ref().unwrap();
             assert_eq!(cat.get(&fn_id_1).unwrap().status, GoalStatus::Approved);
@@ -3523,12 +3547,14 @@ mode="Second"
         }
 
         click_sized(&mut h, "Next: Export & Sync ->");
+        let step4_tree = h.sized_frame(vec![], size);
+        // Default library namespace prefers the EXE stem (`sample`) over folder name (`project`).
+        assert_eq!(h.app.guided.export_library, "sample");
         let export_out = tmp.path().join("desktop-bundle");
         h.app.guided.export_out_dir = export_out.display().to_string();
         h.app.guided.export_library = "desktop.sample".into();
         h.app.guided.export_sdk_rs = true;
         h.app.guided.export_sdk_h = true;
-        let step4_tree = h.sized_frame(vec![], size);
         assert!(
             !step4_tree.nodes.iter().any(|(_, n)| n
                 .label()
@@ -3537,6 +3563,7 @@ mode="Second"
         );
 
         click_sized(&mut h, "Export Portable Bundle");
+        settle_guided(&mut h);
         let done_tree = h.sized_frame(vec![], size);
         find(&done_tree, "DISTRIBUTABLE (SAFE TO SHIP)");
         find(&done_tree, "PRIVATE DEVELOPER FILES (KEEP PRIVATE)");

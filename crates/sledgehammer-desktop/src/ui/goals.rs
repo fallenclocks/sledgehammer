@@ -4,7 +4,11 @@
 //! cleanly modular outside `ui.rs`, while preserving one-click links into the 11 Advanced Inspector
 //! views and returning straight back to the same goal.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
 use sledgehammer_discover::{
@@ -24,6 +28,20 @@ use super::{
     LINE, TEAL, TINT, WARNING,
 };
 use crate::data::{ResultReport, Snapshot, View};
+
+struct PendingGuidedTask {
+    generation: u64,
+    status: Arc<Mutex<String>>,
+    rx: mpsc::Receiver<GuidedTaskOutcome>,
+}
+
+struct GuidedTaskOutcome {
+    catalog: Option<GoalCatalog>,
+    export: Option<ExportReport>,
+    clear_approve_draft: bool,
+    clear_batch_approve_draft: bool,
+    feedback: Result<String, String>,
+}
 
 /// Active step inside Guided Mode for an open project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,11 +128,129 @@ pub struct GuidedState {
     pub last_export: Option<ExportReport>,
     pub feedback: Option<Result<String, String>>,
     pub ai: super::ai_bar::AiAssistantBar,
+    task_generation: u64,
+    pending_task: Option<PendingGuidedTask>,
 }
 
 impl GuidedState {
+    /// `true` while a background EXE verification, auto-sig, approval, or export job is running.
+    pub fn is_busy(&self) -> bool {
+        self.pending_task.is_some()
+    }
+
+    fn busy_status(&self) -> Option<String> {
+        self.pending_task.as_ref().map(|task| {
+            task.status
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| "Working...".into())
+        })
+    }
+
+    fn spawn_task<F>(&mut self, ctx: &egui::Context, initial_status: impl Into<String>, work: F)
+    where
+        F: FnOnce(&dyn Fn(String)) -> GuidedTaskOutcome + Send + 'static,
+    {
+        if self.pending_task.is_some() {
+            return;
+        }
+        let status = Arc::new(Mutex::new(initial_status.into()));
+        let status_bg = Arc::clone(&status);
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        let generation = self.task_generation;
+        self.feedback = None;
+        self.pending_task = Some(PendingGuidedTask {
+            generation,
+            status,
+            rx,
+        });
+        ctx.request_repaint();
+
+        std::thread::spawn(move || {
+            let set_status = |msg: String| {
+                if let Ok(mut guard) = status_bg.lock() {
+                    *guard = msg;
+                }
+                repaint.request_repaint();
+            };
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(&set_status)
+            })) {
+                Ok(out) => out,
+                Err(_) => GuidedTaskOutcome {
+                    catalog: None,
+                    export: None,
+                    clear_approve_draft: false,
+                    clear_batch_approve_draft: false,
+                    feedback: Err("Background task stopped unexpectedly.".into()),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint.request_repaint();
+        });
+    }
+
+    fn poll_task(&mut self, ctx: &egui::Context, snapshot: &mut Snapshot) {
+        let Some(task) = self.pending_task.as_ref() else {
+            return;
+        };
+        match task.rx.try_recv() {
+            Ok(outcome) => {
+                let matches_gen = task.generation == self.task_generation;
+                self.pending_task = None;
+                if matches_gen {
+                    if let Some(cat) = outcome.catalog {
+                        snapshot.goals = Some(cat);
+                    }
+                    if let Some(rep) = outcome.export {
+                        self.last_export = Some(rep);
+                    }
+                    if outcome.clear_approve_draft {
+                        self.approve_reason.clear();
+                        self.acknowledge_hold = false;
+                    }
+                    if outcome.clear_batch_approve_draft {
+                        self.batch_approve_reason.clear();
+                    }
+                    self.feedback = Some(outcome.feedback);
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_task = None;
+                self.feedback = Some(Err("Background task ended without a result.".into()));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn show_busy_banner(&self, ui: &mut Ui) {
+        if let Some(status) = self.busy_status() {
+            ui.add_space(4.);
+            Frame::new()
+                .fill(Color32::from_rgb(239, 246, 255))
+                .stroke(egui::Stroke::new(1_f32, ACCENT))
+                .corner_radius(7.)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(status).font(semibold(ui, 14.)).color(INK));
+                    });
+                });
+            ui.add_space(4.);
+        }
+    }
+
     pub fn reset_for_project(&mut self, same_root: bool, snapshot: &Snapshot) {
         if !same_root {
+            self.task_generation = self.task_generation.wrapping_add(1);
+            self.pending_task = None;
             self.step = if snapshot.goals.is_some() {
                 GuidedStep::Goals
             } else {
@@ -214,6 +350,7 @@ impl GuidedState {
         activity_status: Option<&str>,
         synthetic: bool,
     ) -> Option<GuidedAction> {
+        self.poll_task(ui.ctx(), snapshot);
         if let Some(action) = self.stepper(ui) {
             return Some(action);
         }
@@ -373,6 +510,7 @@ impl GuidedState {
             action = Some(GuidedAction::OpenActivity);
         }
 
+        self.show_busy_banner(ui);
         if let Some(msg) = &self.feedback {
             ui.add_space(4.);
             match msg {
@@ -384,6 +522,7 @@ impl GuidedState {
                 }
             }
         }
+        let busy = self.is_busy();
 
         if snapshot.goals.is_none() {
             ui.add_space(8.);
@@ -457,11 +596,21 @@ impl GuidedState {
                     let enabled = catalog.enabled_packs.contains(&pack);
                     if enabled {
                         pill(ui, &format!("{label} (on)"), ACCENT);
-                    } else if !synthetic && ui.button(format!("+ {label}")).clicked() {
+                    } else if !synthetic
+                        && ui
+                            .add_enabled_ui(!busy, |ui| ui.button(format!("+ {label}")))
+                            .inner
+                            .clicked()
+                    {
                         pack_to_add = Some(pack);
                     }
                 }
-                if !synthetic && ui.button("+ Add Custom Goal").clicked() {
+                if !synthetic
+                    && ui
+                        .add_enabled_ui(!busy, |ui| ui.button("+ Add Custom Goal"))
+                        .inner
+                        .clicked()
+                {
                     self.show_add_custom = !self.show_add_custom;
                 }
             });
@@ -525,7 +674,7 @@ impl GuidedState {
                         );
                     }
                     ui.horizontal_wrapped(|ui| {
-                        let can_add = !self.custom_title.trim().is_empty();
+                        let can_add = !busy && !self.custom_title.trim().is_empty();
                         if ui
                             .add_enabled_ui(can_add, |ui| primary(ui, "Save custom goal"))
                             .inner
@@ -619,16 +768,18 @@ impl GuidedState {
                         );
                         let exe_ready = !self.exe_input.trim().is_empty();
                         if ui
-                            .add_enabled_ui(exe_ready, |ui| {
+                            .add_enabled_ui(!busy && exe_ready, |ui| {
                                 ui.button(format!("Auto-sig & verify {n} Lead(s)"))
                             })
                             .inner
                             .clicked()
                         {
-                            self.run_batch_auto_sig(root, snapshot, &unverified_lead_ids);
+                            self.run_batch_auto_sig(ui.ctx(), root, snapshot, &unverified_lead_ids);
                         }
                         if !exe_ready {
                             muted(ui, "Select the game .exe in Goal Detail below first.");
+                        } else if busy {
+                            muted(ui, "Waiting for background task...");
                         }
                     });
                 });
@@ -676,7 +827,8 @@ impl GuidedState {
                                 .hint_text("Shared approval reason (e.g. Verified on current build)"),
                         )
                         .labelled_by(lbl.id);
-                        let can_batch = !self.exe_input.trim().is_empty()
+                        let can_batch = !busy
+                            && !self.exe_input.trim().is_empty()
                             && !self.batch_approve_reason.trim().is_empty();
                         if ui
                             .add_enabled_ui(can_batch, |ui| {
@@ -685,10 +837,17 @@ impl GuidedState {
                             .inner
                             .clicked()
                         {
-                            self.run_batch_approve_verified(root, snapshot, &ready_verified_ids);
+                            self.run_batch_approve_verified(
+                                ui.ctx(),
+                                root,
+                                snapshot,
+                                &ready_verified_ids,
+                            );
                         }
                         if !can_batch {
-                            let why = if self.exe_input.trim().is_empty() {
+                            let why = if busy {
+                                "Working in background..."
+                            } else if self.exe_input.trim().is_empty() {
                                 "Select the game .exe in Goal Detail first."
                             } else {
                                 "Enter a shared batch approval reason to enable."
@@ -895,6 +1054,7 @@ impl GuidedState {
 
                 // Maintainer Approve / Hold controls (fail-closed).
                 if !synthetic {
+                    let busy = self.is_busy();
                     ui.add_space(8.);
                     ui.separator();
                     eyebrow(ui, "MAINTAINER DECISION");
@@ -911,22 +1071,25 @@ impl GuidedState {
                         let has_rva = goal.candidate.as_ref().and_then(|c| c.rva).is_some();
                         let exe_ready = !self.exe_input.trim().is_empty();
                         if ui
-                            .add_enabled_ui(has_rva && exe_ready, |ui| {
+                            .add_enabled_ui(!busy && has_rva && exe_ready, |ui| {
                                 ui.button("Auto-generate & verify signature")
                             })
                             .inner
                             .clicked()
                         {
-                            self.run_auto_sig(root, snapshot, &goal.id);
+                            self.run_auto_sig(ui.ctx(), root, snapshot, &goal.id);
                         }
                         if ui
-                            .add_enabled_ui(has_cand && exe_ready, |ui| {
+                            .add_enabled_ui(!busy && has_cand && exe_ready, |ui| {
                                 ui.button("Verify candidate on EXE")
                             })
                             .inner
                             .clicked()
                         {
-                            self.run_verify(root, snapshot, &goal.id);
+                            self.run_verify(ui.ctx(), root, snapshot, &goal.id);
+                        }
+                        if busy {
+                            muted(ui, "Working in background...");
                         }
                     });
 
@@ -943,7 +1106,8 @@ impl GuidedState {
                             "I reviewed the hold reason above and intentionally approve reopening this goal",
                         );
                     }
-                    let can_approve = goal.candidate.is_some()
+                    let can_approve = !busy
+                        && goal.candidate.is_some()
                         && !self.exe_input.trim().is_empty()
                         && !self.approve_reason.trim().is_empty()
                         && (goal.status != GoalStatus::Held || self.acknowledge_hold);
@@ -953,10 +1117,12 @@ impl GuidedState {
                             .inner
                             .clicked()
                         {
-                            self.run_approve(root, snapshot, &goal.id);
+                            self.run_approve(ui.ctx(), root, snapshot, &goal.id);
                         }
                         if !can_approve {
-                            let why = if goal.candidate.is_none() {
+                            let why = if busy {
+                                "Working in background..."
+                            } else if goal.candidate.is_none() {
                                 "Needs a candidate address/signature first (attach a Lead via AI or live session)."
                             } else if self.exe_input.trim().is_empty() {
                                 "Select the game .exe above to verify before approving."
@@ -977,7 +1143,7 @@ impl GuidedState {
                             .hint_text("Conflict, ambiguity, or waiting for live proof"),
                     )
                     .labelled_by(hold_lbl.id);
-                    let can_hold = !self.hold_reason.trim().is_empty();
+                    let can_hold = !busy && !self.hold_reason.trim().is_empty();
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled_ui(can_hold, |ui| ui.button("Hold goal"))
@@ -987,7 +1153,12 @@ impl GuidedState {
                             self.run_hold(root, snapshot, &goal.id);
                         }
                         if !can_hold {
-                            muted(ui, "Enter a hold reason above to mark this goal Held.");
+                            let why = if busy {
+                                "Working in background..."
+                            } else {
+                                "Enter a hold reason above to mark this goal Held."
+                            };
+                            muted(ui, why);
                         }
                     });
                 }
@@ -995,81 +1166,109 @@ impl GuidedState {
         action
     }
 
-    fn run_verify(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+    fn run_verify(&mut self, ctx: &egui::Context, root: &Path, snapshot: &Snapshot, goal_id: &str) {
+        let Some(mut catalog) = snapshot.goals.clone() else {
+            return;
+        };
+        let root = root.to_path_buf();
         let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
-                return;
-            }
-        };
-        let build = file_sha256(&bytes);
-        let img = match PeImage::from_file_bytes(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
-                return;
-            }
-        };
-        if let Some(catalog) = snapshot.goals.as_mut() {
-            match catalog.verify_goal(goal_id, &img, &build) {
-                Ok(res) => {
-                    if let Err(e) = save_to_project(root, catalog) {
-                        self.feedback = Some(Err(e));
-                    } else if res.ok {
-                        self.feedback = Some(Ok(format!(
-                            "Verified '{goal_id}' uniquely on build {}.",
-                            &build[..8]
-                        )));
-                    } else {
-                        self.feedback = Some(Err(format!(
-                            "Verification failed for '{goal_id}': {}",
-                            res.errors.join("; ")
-                        )));
+        let goal_id = goal_id.to_owned();
+        let exe_name = exe_display_name(&exe_path);
+
+        self.spawn_task(
+            ctx,
+            format!("Reading {exe_name} to verify '{goal_id}'..."),
+            move |set_status| {
+                let bytes = match std::fs::read(&exe_path) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                set_status(format!("Hashing & verifying '{goal_id}' on {exe_name}..."));
+                let build = file_sha256(&bytes);
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                match catalog.verify_goal(&goal_id, &img, &build) {
+                    Ok(res) => {
+                        if let Err(e) = save_to_project(&root, &catalog) {
+                            err_outcome(e)
+                        } else if res.ok {
+                            GuidedTaskOutcome {
+                                catalog: Some(catalog),
+                                export: None,
+                                clear_approve_draft: false,
+                                clear_batch_approve_draft: false,
+                                feedback: Ok(format!(
+                                    "Verified '{goal_id}' uniquely on build {}.",
+                                    &build[..8]
+                                )),
+                            }
+                        } else {
+                            GuidedTaskOutcome {
+                                catalog: Some(catalog),
+                                export: None,
+                                clear_approve_draft: false,
+                                clear_batch_approve_draft: false,
+                                feedback: Err(format!(
+                                    "Verification failed for '{goal_id}': {}",
+                                    res.errors.join("; ")
+                                )),
+                            }
+                        }
                     }
+                    Err(e) => err_outcome(e),
                 }
-                Err(e) => self.feedback = Some(Err(e)),
-            }
-        }
+            },
+        );
     }
 
-    fn run_approve(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+    fn run_approve(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        snapshot: &Snapshot,
+        goal_id: &str,
+    ) {
+        let Some(mut catalog) = snapshot.goals.clone() else {
+            return;
+        };
+        let root = root.to_path_buf();
         let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
-                return;
-            }
-        };
-        let build = file_sha256(&bytes);
-        let img = match PeImage::from_file_bytes(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
-                return;
-            }
-        };
-        if let Some(catalog) = snapshot.goals.as_mut() {
-            match catalog.approve_goal(
-                goal_id,
-                self.approve_reason.trim(),
-                self.acknowledge_hold,
-                &img,
-                &build,
-            ) {
-                Ok(_) => match save_to_project(root, catalog) {
-                    Ok(()) => {
-                        self.approve_reason.clear();
-                        self.acknowledge_hold = false;
-                        self.feedback = Some(Ok(format!("Approved '{goal_id}'.")));
-                    }
-                    Err(e) => self.feedback = Some(Err(e)),
-                },
-                Err(e) => self.feedback = Some(Err(e)),
-            }
-        }
+        let goal_id = goal_id.to_owned();
+        let reason = self.approve_reason.trim().to_owned();
+        let acknowledge_hold = self.acknowledge_hold;
+        let exe_name = exe_display_name(&exe_path);
+
+        self.spawn_task(
+            ctx,
+            format!("Reading {exe_name} to verify & approve '{goal_id}'..."),
+            move |set_status| {
+                let bytes = match std::fs::read(&exe_path) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                set_status(format!("Verifying & approving '{goal_id}'..."));
+                let build = file_sha256(&bytes);
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                match catalog.approve_goal(&goal_id, &reason, acknowledge_hold, &img, &build) {
+                    Ok(_) => match save_to_project(&root, &catalog) {
+                        Ok(()) => GuidedTaskOutcome {
+                            catalog: Some(catalog),
+                            export: None,
+                            clear_approve_draft: true,
+                            clear_batch_approve_draft: false,
+                            feedback: Ok(format!("Approved '{goal_id}'.")),
+                        },
+                        Err(e) => err_outcome(e),
+                    },
+                    Err(e) => err_outcome(e),
+                }
+            },
+        );
     }
 
     fn run_hold(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
@@ -1090,8 +1289,9 @@ impl GuidedState {
 
     fn run_batch_approve_verified(
         &mut self,
+        ctx: &egui::Context,
         root: &Path,
-        snapshot: &mut Snapshot,
+        snapshot: &Snapshot,
         eligible_ids: &[String],
     ) {
         let reason = self.batch_approve_reason.trim().to_owned();
@@ -1099,179 +1299,123 @@ impl GuidedState {
             self.feedback = Some(Err("Enter a shared batch approval reason first.".into()));
             return;
         }
+        let Some(mut catalog) = snapshot.goals.clone() else {
+            return;
+        };
+        let root = root.to_path_buf();
         let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
-                return;
-            }
-        };
-        let build = file_sha256(&bytes);
-        let img = match PeImage::from_file_bytes(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
-                return;
-            }
-        };
-        if let Some(catalog) = snapshot.goals.as_mut() {
-            let mut approved = 0usize;
-            let mut skipped = 0usize;
-            for id in eligible_ids {
-                // Never pass acknowledge_hold=true in a batch; Held goals always require individual review.
-                let is_non_held_ready = catalog.get(id).is_some_and(|g| {
-                    matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
-                        && catalog.assess(g).ready_to_approve
-                });
-                if !is_non_held_ready {
-                    skipped += 1;
-                    continue;
-                }
-                match catalog.approve_goal(id, &reason, false, &img, &build) {
-                    Ok(_) => approved += 1,
-                    Err(_) => skipped += 1,
-                }
-            }
-            if approved > 0 {
-                match save_to_project(root, catalog) {
-                    Ok(()) => {
-                        self.batch_approve_reason.clear();
-                        self.feedback = Some(Ok(format!(
-                            "Approved {approved} verified goal(s) ({skipped} skipped)."
-                        )));
+        let ids = eligible_ids.to_vec();
+        let total = ids.len();
+        let exe_name = exe_display_name(&exe_path);
+
+        self.spawn_task(
+            ctx,
+            format!("Reading {exe_name} to approve {total} verified goal(s)..."),
+            move |set_status| {
+                let bytes = match std::fs::read(&exe_path) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                set_status(format!("Hashing & parsing {exe_name}..."));
+                let build = file_sha256(&bytes);
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                let mut approved = 0usize;
+                let mut skipped = 0usize;
+                for (idx, id) in ids.iter().enumerate() {
+                    set_status(format!(
+                        "Verifying & approving {}/{total} ({id})...",
+                        idx + 1
+                    ));
+                    // Never pass acknowledge_hold=true in a batch; Held goals always require individual review.
+                    let is_non_held_ready = catalog.get(id).is_some_and(|g| {
+                        matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                            && catalog.assess(g).ready_to_approve
+                    });
+                    if !is_non_held_ready {
+                        skipped += 1;
+                        continue;
                     }
-                    Err(e) => self.feedback = Some(Err(e)),
+                    match catalog.approve_goal(id, &reason, false, &img, &build) {
+                        Ok(_) => approved += 1,
+                        Err(_) => skipped += 1,
+                    }
                 }
-            } else {
-                self.feedback = Some(Err(format!(
-                    "No goals approved ({skipped} skipped — verify locators against the exact build first)."
-                )));
-            }
-        }
+                if approved > 0 {
+                    match save_to_project(&root, &catalog) {
+                        Ok(()) => GuidedTaskOutcome {
+                            catalog: Some(catalog),
+                            export: None,
+                            clear_approve_draft: false,
+                            clear_batch_approve_draft: true,
+                            feedback: Ok(format!(
+                                "Approved {approved} verified goal(s) ({skipped} skipped)."
+                            )),
+                        },
+                        Err(e) => err_outcome(e),
+                    }
+                } else {
+                    err_outcome(format!(
+                        "No goals approved ({skipped} skipped — verify locators against the exact build first)."
+                    ))
+                }
+            },
+        );
     }
 
-    fn run_auto_sig(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
+    fn run_auto_sig(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        snapshot: &Snapshot,
+        goal_id: &str,
+    ) {
+        let Some(mut catalog) = snapshot.goals.clone() else {
+            return;
+        };
+        let root = root.to_path_buf();
         let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
-                return;
-            }
-        };
-        let build = file_sha256(&bytes);
-        let img = match PeImage::from_file_bytes(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
-                return;
-            }
-        };
-        let index = Project::open(root)
-            .ok()
-            .and_then(|p| p.main_index(root).ok());
-        if let Some(catalog) = snapshot.goals.as_mut() {
-            if build != catalog.build {
-                self.feedback = Some(Err(format!(
-                    "EXE build {} does not match project build {}.",
-                    &build[..8],
-                    &catalog.build[..8]
-                )));
-                return;
-            }
-            let Some(goal_snapshot) = catalog.get(goal_id).cloned() else {
-                self.feedback = Some(Err(format!("Unknown goal '{goal_id}'.")));
-                return;
-            };
-            let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
-                self.feedback = Some(Err(format!("Goal '{goal_id}' has no candidate attached.")));
-                return;
-            };
-            let Some(target_rva) = cand_snapshot.rva else {
-                self.feedback = Some(Err(format!("Goal '{goal_id}' has no RVA/offset yet.")));
-                return;
-            };
-            match synthesize_candidate_signatures(
-                &img,
-                index.as_ref(),
-                cand_snapshot.kind,
-                target_rva,
-                cand_snapshot.fn_rva,
-                &goal_snapshot.evidence,
-                &cand_snapshot.signatures,
-            ) {
-                Ok(synthesized) => {
-                    let count = synthesized.len();
-                    if let Some(goal_mut) = catalog.get_mut(goal_id) {
-                        if let Some(cand_mut) = goal_mut.candidate.as_mut() {
-                            cand_mut.signatures = synthesized;
-                        }
-                    }
-                    match catalog.verify_goal(goal_id, &img, &build) {
-                        Ok(res) => {
-                            if let Err(e) = save_to_project(root, catalog) {
-                                self.feedback = Some(Err(e));
-                            } else if res.ok {
-                                self.feedback = Some(Ok(format!(
-                                    "Synthesized {count} signature(s) and verified '{goal_id}' on build {}.",
-                                    &build[..8]
-                                )));
-                            } else {
-                                self.feedback = Some(Err(format!(
-                                    "Synthesized {count} signature(s) but verification failed for '{goal_id}': {}",
-                                    res.errors.join("; ")
-                                )));
-                            }
-                        }
-                        Err(e) => self.feedback = Some(Err(e)),
-                    }
-                }
-                Err(e) => self.feedback = Some(Err(e)),
-            }
-        }
-    }
+        let goal_id = goal_id.to_owned();
+        let exe_name = exe_display_name(&exe_path);
 
-    fn run_batch_auto_sig(&mut self, root: &Path, snapshot: &mut Snapshot, goal_ids: &[String]) {
-        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Could not read EXE: {e}")));
-                return;
-            }
-        };
-        let build = file_sha256(&bytes);
-        let img = match PeImage::from_file_bytes(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.feedback = Some(Err(format!("Invalid PE executable: {e}")));
-                return;
-            }
-        };
-        let index = Project::open(root)
-            .ok()
-            .and_then(|p| p.main_index(root).ok());
-        if let Some(catalog) = snapshot.goals.as_mut() {
-            if build != catalog.build {
-                self.feedback = Some(Err(format!(
-                    "EXE build {} does not match project build {}.",
-                    &build[..8],
-                    &catalog.build[..8]
-                )));
-                return;
-            }
-            let mut verified = 0usize;
-            let mut failed = 0usize;
-            for id in goal_ids {
-                let Some(goal_snapshot) = catalog.get(id).cloned() else {
-                    continue;
+        self.spawn_task(
+            ctx,
+            format!("Reading {exe_name} for '{goal_id}'..."),
+            move |set_status| {
+                let bytes = match std::fs::read(&exe_path) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                set_status(format!("Hashing & parsing {exe_name}..."));
+                let build = file_sha256(&bytes);
+                if build != catalog.build {
+                    return err_outcome(format!(
+                        "EXE build {} does not match project build {}.",
+                        &build[..8],
+                        &catalog.build[..8]
+                    ));
+                }
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                set_status("Loading cached project index...".into());
+                let index = Project::open(&root)
+                    .ok()
+                    .and_then(|p| p.main_index(&root).ok());
+                set_status(format!(
+                    "Auto-generating & verifying signature for '{goal_id}'..."
+                ));
+                let Some(goal_snapshot) = catalog.get(&goal_id).cloned() else {
+                    return err_outcome(format!("Unknown goal '{goal_id}'."));
                 };
                 let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
-                    continue;
+                    return err_outcome(format!("Goal '{goal_id}' has no candidate attached."));
                 };
                 let Some(target_rva) = cand_snapshot.rva else {
-                    continue;
+                    return err_outcome(format!("Goal '{goal_id}' has no RVA/offset yet."));
                 };
                 match synthesize_candidate_signatures(
                     &img,
@@ -1283,41 +1427,158 @@ impl GuidedState {
                     &cand_snapshot.signatures,
                 ) {
                     Ok(synthesized) => {
-                        if let Some(goal_mut) = catalog.get_mut(id) {
+                        let count = synthesized.len();
+                        if let Some(goal_mut) = catalog.get_mut(&goal_id) {
                             if let Some(cand_mut) = goal_mut.candidate.as_mut() {
                                 cand_mut.signatures = synthesized;
                             }
                         }
-                        if catalog
-                            .verify_goal(id, &img, &build)
-                            .is_ok_and(|res| res.ok)
-                        {
-                            verified += 1;
-                        } else {
-                            failed += 1;
+                        match catalog.verify_goal(&goal_id, &img, &build) {
+                            Ok(res) => {
+                                if let Err(e) = save_to_project(&root, &catalog) {
+                                    err_outcome(e)
+                                } else if res.ok {
+                                    GuidedTaskOutcome {
+                                        catalog: Some(catalog),
+                                        export: None,
+                                        clear_approve_draft: false,
+                                        clear_batch_approve_draft: false,
+                                        feedback: Ok(format!(
+                                            "Synthesized {count} signature(s) and verified '{goal_id}' on build {}.",
+                                            &build[..8]
+                                        )),
+                                    }
+                                } else {
+                                    GuidedTaskOutcome {
+                                        catalog: Some(catalog),
+                                        export: None,
+                                        clear_approve_draft: false,
+                                        clear_batch_approve_draft: false,
+                                        feedback: Err(format!(
+                                            "Synthesized {count} signature(s) but verification failed for '{goal_id}': {}",
+                                            res.errors.join("; ")
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(e) => err_outcome(e),
                         }
                     }
-                    Err(_) => failed += 1,
+                    Err(e) => err_outcome(e),
                 }
-            }
-            match save_to_project(root, catalog) {
-                Ok(()) if verified > 0 => {
-                    self.feedback = Some(Ok(format!(
-                        "Auto-generated signatures and verified {verified} lead(s) ({failed} failed) on build {}.",
-                        &build[..8]
-                    )));
-                }
-                Ok(()) => {
-                    self.feedback = Some(Err(format!(
-                        "Could not auto-verify any leads ({failed} failed)."
-                    )));
-                }
-                Err(e) => self.feedback = Some(Err(e)),
-            }
-        }
+            },
+        );
     }
 
-    fn run_export_bundle(&mut self, root: &Path) {
+    fn run_batch_auto_sig(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        snapshot: &Snapshot,
+        goal_ids: &[String],
+    ) {
+        let Some(mut catalog) = snapshot.goals.clone() else {
+            return;
+        };
+        let root = root.to_path_buf();
+        let exe_path = PathBuf::from(self.exe_input.trim().trim_matches('"'));
+        let ids = goal_ids.to_vec();
+        let total = ids.len();
+        let exe_name = exe_display_name(&exe_path);
+
+        self.spawn_task(
+            ctx,
+            format!("Reading {exe_name} to auto-generate signatures for {total} lead(s)..."),
+            move |set_status| {
+                let bytes = match std::fs::read(&exe_path) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                set_status(format!("Hashing & parsing {exe_name}..."));
+                let build = file_sha256(&bytes);
+                if build != catalog.build {
+                    return err_outcome(format!(
+                        "EXE build {} does not match project build {}.",
+                        &build[..8],
+                        &catalog.build[..8]
+                    ));
+                }
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                set_status("Loading cached project index...".into());
+                let index = Project::open(&root)
+                    .ok()
+                    .and_then(|p| p.main_index(&root).ok());
+
+                let mut verified = 0usize;
+                let mut failed = 0usize;
+                for (idx, id) in ids.iter().enumerate() {
+                    set_status(format!(
+                        "Auto-generating & verifying signature {}/{total} ({id})...",
+                        idx + 1
+                    ));
+                    let Some(goal_snapshot) = catalog.get(id).cloned() else {
+                        continue;
+                    };
+                    let Some(cand_snapshot) = goal_snapshot.candidate.as_ref() else {
+                        continue;
+                    };
+                    let Some(target_rva) = cand_snapshot.rva else {
+                        continue;
+                    };
+                    match synthesize_candidate_signatures(
+                        &img,
+                        index.as_ref(),
+                        cand_snapshot.kind,
+                        target_rva,
+                        cand_snapshot.fn_rva,
+                        &goal_snapshot.evidence,
+                        &cand_snapshot.signatures,
+                    ) {
+                        Ok(synthesized) => {
+                            if let Some(goal_mut) = catalog.get_mut(id) {
+                                if let Some(cand_mut) = goal_mut.candidate.as_mut() {
+                                    cand_mut.signatures = synthesized;
+                                }
+                            }
+                            if catalog.verify_goal(id, &img, &build).is_ok_and(|res| res.ok) {
+                                verified += 1;
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                        Err(_) => failed += 1,
+                    }
+                }
+                match save_to_project(&root, &catalog) {
+                    Ok(()) if verified > 0 => GuidedTaskOutcome {
+                        catalog: Some(catalog),
+                        export: None,
+                        clear_approve_draft: false,
+                        clear_batch_approve_draft: false,
+                        feedback: Ok(format!(
+                            "Auto-generated signatures and verified {verified} lead(s) ({failed} failed) on build {}.",
+                            &build[..8]
+                        )),
+                    },
+                    Ok(()) => GuidedTaskOutcome {
+                        catalog: Some(catalog),
+                        export: None,
+                        clear_approve_draft: false,
+                        clear_batch_approve_draft: false,
+                        feedback: Err(format!(
+                            "Could not auto-verify any leads ({failed} failed)."
+                        )),
+                    },
+                    Err(e) => err_outcome(e),
+                }
+            },
+        );
+    }
+
+    fn run_export_bundle(&mut self, ctx: &egui::Context, root: &Path) {
         let out_trimmed = self.export_out_dir.trim().trim_matches('"');
         if out_trimmed.is_empty() {
             self.feedback = Some(Err("Choose an export output folder first.".into()));
@@ -1341,18 +1602,26 @@ impl GuidedState {
             include_sdk_h: self.export_sdk_h,
             sign_key_path,
         };
-        match export_goal_bundle(&opts) {
-            Ok(report) => {
-                self.feedback = Some(Ok(format!(
-                    "Exported '{}' ({} approved, {} held) to {}.",
-                    report.library, report.approved_count, report.held_count, report.out_dir
-                )));
-                self.last_export = Some(report);
+        let label = if opts.exe_path.is_some() {
+            "Re-verifying bindings on EXE and exporting portable bundle..."
+        } else {
+            "Exporting verified portable bundle..."
+        };
+        self.spawn_task(ctx, label, move |_set_status| {
+            match export_goal_bundle(&opts) {
+                Ok(report) => GuidedTaskOutcome {
+                    catalog: None,
+                    export: Some(report.clone()),
+                    clear_approve_draft: false,
+                    clear_batch_approve_draft: false,
+                    feedback: Ok(format!(
+                        "Exported '{}' ({} approved, {} held) to {}.",
+                        report.library, report.approved_count, report.held_count, report.out_dir
+                    )),
+                },
+                Err(e) => err_outcome(format!("Export failed: {e}")),
             }
-            Err(e) => {
-                self.feedback = Some(Err(format!("Export failed: {e}")));
-            }
-        }
+        });
     }
 
     fn show_export(
@@ -1370,6 +1639,7 @@ impl GuidedState {
         );
         ui.add_space(8.);
 
+        self.show_busy_banner(ui);
         if let Some(msg) = &self.feedback {
             match msg {
                 Ok(ok) => {
@@ -1381,6 +1651,7 @@ impl GuidedState {
             }
             ui.add_space(4.);
         }
+        let busy = self.is_busy();
 
         let Some(catalog) = &snapshot.goals else {
             muted(
@@ -1393,16 +1664,21 @@ impl GuidedState {
             return None;
         };
 
-        // Populate sensible defaults lazily when empty.
+        // Populate sensible defaults lazily when empty (prefer framework ID -> EXE stem -> folder name).
         if self.export_out_dir.trim().is_empty() {
             let short_build = &catalog.build[..catalog.build.len().min(8)];
             self.export_out_dir = root.join("exports").join(short_build).display().to_string();
         }
         if self.export_library.trim().is_empty() {
+            let exe_stem = Path::new(snapshot.exe.trim())
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty());
             let raw_lib = catalog
                 .framework_id
                 .as_deref()
                 .or_else(|| snapshot.profile.as_ref().map(|p| p.framework_id.as_str()))
+                .or(exe_stem)
                 .or_else(|| root.file_name().and_then(|n| n.to_str()))
                 .unwrap_or("sledgehammer.game");
             self.export_library = sanitize_library_name(raw_lib);
@@ -1489,7 +1765,7 @@ impl GuidedState {
                     ui.add(
                         project_input(&mut self.export_library)
                             .desired_width(320.)
-                            .hint_text("e.g. cyberpunk-2077 or fablex.core"),
+                            .hint_text("e.g. cyberpunk2077 or fablex.core"),
                     )
                     .labelled_by(lib_lbl.id);
                     ui.horizontal_wrapped(|ui| {
@@ -1510,17 +1786,19 @@ impl GuidedState {
                     ui.add_space(4.);
                     let has_exportable = counts.exportable_approved + counts.exportable_held > 0;
                     let has_out = !self.export_out_dir.trim().is_empty();
-                    let can_export = has_exportable && has_out;
+                    let can_export = !busy && has_exportable && has_out;
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled_ui(can_export, |ui| primary(ui, "Export Portable Bundle"))
                             .inner
                             .clicked()
                         {
-                            self.run_export_bundle(root);
+                            self.run_export_bundle(ui.ctx(), root);
                         }
                         if !can_export {
-                            let why = if !has_exportable {
+                            let why = if busy {
+                                "Working in background..."
+                            } else if !has_exportable {
                                 "Approve (or hold) at least one verified goal in Step 3 to export."
                             } else {
                                 "Choose an output folder above to enable export."
@@ -1559,12 +1837,14 @@ impl GuidedState {
                         ui.add_space(4.);
                         eyebrow(ui, "DISTRIBUTABLE (SAFE TO SHIP)");
                         for f in &rep.dist_files {
-                            ui.label(format!("  {}/{f}", rep.out_dir));
+                            let full = join_rel_native(&rep.out_dir, f);
+                            ui.label(format!("  {}", full.display()));
                         }
                         ui.add_space(4.);
                         eyebrow(ui, "PRIVATE DEVELOPER FILES (KEEP PRIVATE)");
                         for f in &rep.dev_files {
-                            ui.label(format!("  {}/{f}", rep.out_dir));
+                            let full = join_rel_native(&rep.out_dir, f);
+                            ui.label(format!("  {}", full.display()));
                         }
                     });
             }
@@ -1585,6 +1865,35 @@ impl GuidedState {
         });
         action
     }
+}
+
+fn err_outcome(msg: String) -> GuidedTaskOutcome {
+    GuidedTaskOutcome {
+        catalog: None,
+        export: None,
+        clear_approve_draft: false,
+        clear_batch_approve_draft: false,
+        feedback: Err(msg),
+    }
+}
+
+fn exe_display_name(exe_path: &Path) -> String {
+    exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game.exe")
+        .to_owned()
+}
+
+fn join_rel_native(base: &str, rel_posix: &str) -> PathBuf {
+    let mut out = PathBuf::from(base);
+    for seg in rel_posix.split('/') {
+        if !seg.is_empty() {
+            out.push(seg);
+        }
+    }
+    out
 }
 
 fn pill(ui: &mut Ui, label: &str, color: Color32) {
