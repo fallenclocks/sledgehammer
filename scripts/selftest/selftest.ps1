@@ -174,6 +174,7 @@ $script:RecordAudioEnabled = [bool]$RecordAudio
 $script:RecordStructureEnabled = [bool]$RecordStructure
 $script:RecordAddressDbEnabled = [bool]$RecordAddressDb
 $script:RecordLiveRegistriesEnabled = [bool]$RecordLiveRegistries
+$script:HarvestOnlyEnabled = [bool]$HarvestOnly
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
@@ -193,6 +194,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         }
         if ($script:RecordLiveRegistriesEnabled) {
             $plan.record_live_registries = $true
+        }
+        if ($script:HarvestOnlyEnabled) {
+            $plan.harvest_only = $true
         }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')

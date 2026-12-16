@@ -1002,7 +1002,9 @@ function Invoke-Launch($ctx, [string]$scenario) {
     $harvests = @()
     $harvestDir = Join-Path $ctx.Paths.Root '_runtime\harvest'
     if ($scenario -eq 'record' -and (Test-Path -LiteralPath $harvestDir)) {
-        foreach ($h in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.structure.json' })) {
+        foreach ($h in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json'
+        })) {
             $dest = Join-Path $launchDir ("harvest-" + $h.Name)
             Copy-Item -LiteralPath $h.FullName -Destination $dest -Force
             $harvests += Get-Item -LiteralPath $dest
@@ -1023,6 +1025,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         Traces     = $traces
         Harvests   = $harvests
         HarvestSeconds = $harvestSeconds
+        HarvestOnly = $harvestOnly
         OsEvents   = $osEvents
         ExpectOsEvents = (@($prof.SaveDirsResolved | Where-Object { $_ }).Count -gt 0)
         Frames     = $frames
@@ -1167,9 +1170,12 @@ function Get-LaunchRows($launch) {
     }
 
     if ($sc -eq 'record') {
+        $isHarvestOnly = [bool](Get-Prop $launch 'HarvestOnly' $false)
         $t = @($launch.Traces) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
         if ($t) {
             $rows += New-Row $sc 'record.file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $t.Name, ($t.Length / 1KB), $launch.Dir)
+        } elseif ($isHarvestOnly) {
+            $rows += New-Row $sc 'record.file' 'SKIP' 'harvest-only mode: no stack trace recorded'
         } else {
             $rows += New-Row $sc 'record.file' 'FAIL' 'no trace file was written'
         }
@@ -1177,6 +1183,8 @@ function Get-LaunchRows($launch) {
         $h = @(Get-Prop $launch 'Harvests' @()) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
         if ($h) {
             $rows += New-Row $sc 'record.harvest_file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $h.Name, ($h.Length / 1KB), $launch.Dir)
+        } elseif ($isHarvestOnly) {
+            $rows += New-Row $sc 'record.harvest_file' 'FAIL' "no harvest file was written (harvest starts $hs s after the first frame)"
         } elseif ($hs -gt 0) {
             $rows += New-Row $sc 'record.harvest_file' 'WARN' "no harvest file: it starts $hs s after the first frame, so the game may have closed first (play longer, or lower -HarvestSeconds)"
         }

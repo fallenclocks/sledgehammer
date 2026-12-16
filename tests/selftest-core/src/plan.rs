@@ -165,6 +165,11 @@ pub struct Plan {
     /// passes (`<nonce>.live-registries.json`, `sledgehammer.live-registries/1`).
     #[serde(default)]
     pub record_live_registries: bool,
+    /// Record scenario: single-boot dump-first harvest mode. Runs only the in-process
+    /// [`Harvester`] without starting the 1 kHz thread-suspending stack sampler or live
+    /// pipe server, avoiding VEH collisions in engines such as Unreal Engine 5.
+    #[serde(default)]
+    pub harvest_only: bool,
     /// Record scenario: capture synchronized microphone narration audio beside the trace.
     #[serde(default)]
     pub record_audio: bool,
@@ -215,6 +220,7 @@ impl Default for Plan {
             record_structure_max_functions: default_record_structure_max_functions(),
             record_address_db: false,
             record_live_registries: false,
+            harvest_only: false,
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
@@ -501,6 +507,12 @@ mod tests {
                 .unwrap()
                 .record_live_registries
         );
+        assert!(
+            Plan::parse(r#"{"scenario":"record","harvest_only":true}"#)
+                .unwrap()
+                .harvest_only
+        );
+        assert!(!Plan::default().harvest_only);
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 48_000);

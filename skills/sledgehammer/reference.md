@@ -94,6 +94,17 @@ Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Sessio
    - Rejects receipts outside `<project>/sync-stage/`, dirty git worktrees, changed `goals.json` / project revision / baseline / candidate digests, or existing target branches.
    - Creates `<branch_prefix>/r<release>-<manifest8>` (refusing `main`, `master`, `HEAD`, `origin`), atomically replaces ONLY `table_path`, verifies ONLY `table_path` is staged, and commits locally without pushing.
 
+## Dump-First Hybrid Offline Mode (`--harvest` & `--live-registries`)
+
+When a target executable is packed/opaque on disk (`identify` reports `code.readable_on_disk == false`) or populates command/reflection registries at runtime, a human developer can run one opt-in single-boot harvest (subject to engine-pack hazards) and feed the resulting build-verified JSON directly into offline discovery:
+
+- **Capture (single boot, no 1 kHz stack sampler):**
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -HarvestOnly [-EnginePack "<pack.json>"]`
+- **Index offline:**
+  `sledgehammer-discover run "<install>" --exe "<game.exe>" --exe-only --out "<project>" --harvest "<harvest.json>" [--live-registries "<live-registries.json>"] [--engine-pack "<pack.json>" [--title "<id>"]] --json`
+- **Hazard gating (fail-closed):** `refuse_all` blocks all runs; `refuse_discovery_probes` (and unlisted titles of a recognizing pack) blocks harvesting and `--harvest` / `--live-registries` while keeping disk-only runs available. Harvest catalog facts are merged before checking hazards so packed EXEs cannot evade recognition.
+- **Downstream integration:** Harvested functions, vtables, registries, and `live-registries.json` entries are automatically surfaced in `anchor-queue`, `goals search` (including `--signal live_registry`), `goals inspect`, and `sledgehammer-mcp --goals-project`.
+
 ## Skill Installation Commands (`sledgehammer-discover skill`)
 
 - `sledgehammer-discover skill install [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--force] [--json]`

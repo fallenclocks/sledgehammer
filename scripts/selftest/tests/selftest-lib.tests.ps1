@@ -81,7 +81,7 @@ try {
 
 Write-Host 'profiles'
 $gamesDir = Join-Path $PSScriptRoot '..\games'
-foreach ($name in @('cyberpunk', 'rdr2', 'dummy')) {
+foreach ($name in @('cyberpunk', 'rdr2', 'dummy', 'custom')) {
     $p = Import-GameProfile $gamesDir $name
     Assert-That ($p.LiveFrames -gt 0) "$name has LiveFrames"
     Assert-That ($p.FaultAfterFrames -lt $p.LiveFrames) "$name faults before LiveFrames would end the run"
@@ -408,6 +408,25 @@ Assert-That (@($rows | Where-Object { $_.id -eq 'crash.patch_ledger' -and $_.sta
 
 $rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'gate-refusal'; Outcome = 'no-boot'; ExitCode = 0; Note = ''; Close = ''; Lines = (Lines @()); CrashCheck = $null })
 Assert-That (@($rows | Where-Object { $_.id -eq 'run_start' -and $_.status -eq 'FAIL' }).Count -eq 1) 'a core that never wrote fails'
+
+$harvestOnlyLines = Lines @(
+    '{"type":"run_start","scenario":"record","cases":["plan.read","record.started","present.frames","record.sampling","record.script"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"record","nonce":"n"}',
+    '{"type":"case","id":"record.started","status":"PASS","detail":"harvest-only mode","nonce":"n"}',
+    '{"type":"case","id":"present.frames","status":"PASS","detail":"1200 ticks","nonce":"n"}',
+    '{"type":"case","id":"record.sampling","status":"SKIP","detail":"harvest-only mode","nonce":"n"}',
+    '{"type":"case","id":"record.script","status":"SKIP","detail":"harvest-only mode","nonce":"n"}',
+    '{"type":"case","id":"record.harvest","status":"PASS","detail":"pass 1","nonce":"n"}',
+    '{"type":"done","frame":1200,"nonce":"n"}',
+    '{"type":"shutdown","frame":1200,"nonce":"n"}'
+)
+$fakeHarvest = [pscustomobject]@{ Name = 'harvest-n.json'; Length = 4096 }
+$rows = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'wm_close'; Lines = $harvestOnlyLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @($fakeHarvest); HarvestSeconds = 15; HarvestOnly = $true })
+Assert-That ((Get-RunVerdict $rows) -eq 'PASS') 'a harvest-only run without a trace passes when harvest file is present'
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'SKIP' }).Count -eq 1) 'harvest-only skips record.file'
+Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' -and $_.status -eq 'PASS' }).Count -eq 1) 'harvest-only reports harvest file pass'
+$rowsMissing = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'wm_close'; Lines = $harvestOnlyLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @(); HarvestSeconds = 15; HarvestOnly = $true })
+Assert-That ((Get-RunVerdict $rowsMissing) -eq 'FAIL') 'a harvest-only run without a harvest file fails'
 
 Write-Host ''
 Write-Host "$($script:count - $script:failures) of $($script:count) passed"

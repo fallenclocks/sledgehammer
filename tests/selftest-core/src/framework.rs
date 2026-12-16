@@ -446,6 +446,14 @@ impl TestCore {
                 ),
             }
         }
+        if self.plan.harvest_only {
+            self.case(
+                RECORD_STARTED,
+                Status::Pass,
+                "harvest-only mode: skipped 1 kHz stack sampler; running single-boot in-process harvest",
+            );
+            return;
+        }
         match LiveServer::start(sledgehammer_recorder::protocol::PIPE_NAME, exe.clone()) {
             Ok(l) => {
                 self.live = Some(l);
@@ -682,15 +690,30 @@ impl TestCore {
             self.present_path,
         );
         self.case(PRESENT_FRAMES, status, &detail);
-        let (status, detail) = match &self.recorder {
-            Some(r) => {
-                let s = r.stats();
-                checks::record_sampling(s.samples, s.game_samples, s.windows)
+        let (status, detail) = if self.plan.harvest_only {
+            (
+                Status::Skip,
+                "harvest-only mode: 1 kHz stack sampler disabled".to_string(),
+            )
+        } else {
+            match &self.recorder {
+                Some(r) => {
+                    let s = r.stats();
+                    checks::record_sampling(s.samples, s.game_samples, s.windows)
+                }
+                None => (Status::Fail, "the recorder is not running".to_string()),
             }
-            None => (Status::Fail, "the recorder is not running".to_string()),
         };
         self.case(RECORD_SAMPLING, status, &detail);
         self.finish();
+        if self.plan.harvest_only {
+            self.case(
+                RECORD_SCRIPT,
+                Status::Skip,
+                "harvest-only mode: no play script",
+            );
+            return;
+        }
         self.start_script();
         if self.plan.ai_session {
             self.attach_ai_session();
@@ -839,6 +862,9 @@ impl TestCore {
         let Some(h) = &self.harvester else { return };
         let results = h.drain();
         let finished = h.is_finished();
+        if self.plan.harvest_only && !self.done && !results.is_empty() {
+            self.finish_record();
+        }
         for r in results {
             match r {
                 Ok(s) => {

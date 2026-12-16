@@ -14,6 +14,29 @@ Each successful run adds a private `offline_run` object with schema `sledgehamme
 
 For a narrow first pass use `--exe-only` with an explicit executable under the input root. This leaves siblings such as launchers and unrelated DLLs out of the inventory. Omit the switch for normal folder indexing. From an extracted profile bundle, choose a new private output and replace the sample paths.
 
+### Dump-First Hybrid Offline Mode (`--harvest` & `--live-registries`)
+
+When a game executable is packed or encrypted on disk (`identify` reports `code.readable_on_disk == false`), or populates large descriptor/command registries dynamically at runtime, capture a single-boot in-memory harvest first (strictly gated by engine-pack hazards) and feed the verified JSON directly into offline indexing:
+
+```powershell
+# 1. Single-boot harvest (boots once, skips 1 kHz stack sampling, reads memory via
+#    ReadProcessMemory, saves harvest.json + live-registries.json, exits cleanly).
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\live-session.ps1 `
+  -Exe 'D:\Games\Example\Game.exe' -HarvestOnly
+
+# 2. Index offline from the verified harvest + runtime descriptor registries.
+.\target\release\sledgehammer-discover.exe run 'D:\Games\Example' `
+  --exe Game.exe --exe-only --out 'D:\Research\HybridProject' `
+  --harvest '<run>\record\harvest-<nonce>.json' `
+  --live-registries '<run>\record\<nonce>.live-registries.json' `
+  [--engine-pack '<pack.json>' [--title '<title-id>']] --json
+```
+
+* Both `--harvest` (up to 512 MiB) and `--live-registries` (up to 64 MiB) are verified against the selected executable's exact SHA-256 build hash before creating or updating the output folder.
+* Harvest-backed projects scope their module cache keys and project revisions by the verified harvest digest so disk-only and hybrid projects never collide.
+* **Engine-pack hazard gate (fail-closed):** Both `scripts/live-session.ps1` and `sledgehammer-discover run` evaluate hazards across disk facts plus the harvested catalog so packed binaries cannot evade recognition. `refuse_all` blocks every run; `refuse_discovery_probes` (and unlisted titles of a recognizing pack) blocks single-boot harvesting, `--harvest`, and `--live-registries` while keeping offline disk-only indexing available; `require_firewall_block` warnings are recorded in private `manifest.json` (never in shareable `counts.json`).
+* Reports built with `--harvest` publish mode `"Hybrid (disk + harvest)"` (or `"Hybrid (disk + harvest + recordings)"`), write numeric-only `hybrid_harvest` counts to `counts.json`, and expose harvested vtables/registries plus `live-registries.json` entries straight into `anchor-queue`, `goals search`, and `sledgehammer-mcp --goals-project`.
+
 ```powershell
 .\sledgehammer-discover.exe run 'D:\Games\RDR2' --exe RDR2.exe --exe-only --out 'D:\Research\Story' --engine-pack .\profiles\rage-ext\engine-packs\rage.json --directions .\profiles\rage-ext\run-directions\rdr2-story.json --json
 ```

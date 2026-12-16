@@ -36,7 +36,7 @@ Follow this exact sequence for each open goal:
    ```text
    sledgehammer-discover goals search --project "<project>" --query <term_or_rva> --json
    ```
-   Filter with `--signal` (`api_boundary`, `registrar`, `reflection_cluster`, `string_global_write`, `vtable_method`) or `--api-category` (`render`, `file_io`, `input`, `audio`, `network`, `window_lifecycle`).
+   Filter with `--signal` (`api_boundary`, `live_registry`, `registrar`, `reflection_cluster`, `string_global_write`, `vtable_method`) or `--api-category` (`render`, `file_io`, `input`, `audio`, `network`, `window_lifecycle`). When the disk binary is packed/opaque or builds registries at runtime (and engine-pack hazards permit), ask the user to capture a single-boot harvest (`scripts/live-session.ps1 -Exe "<game.exe>" -HarvestOnly`) and index with `sledgehammer-discover run ... --harvest "<harvest.json>" --live-registries "<live-registries.json>"` so unpacked code, live vtables, and runtime descriptor registries appear automatically in `goals search`.
 4. **Inspect candidate functions and sibling fields:**
    ```text
    sledgehammer-discover goals inspect --project "<project>" --rva <0xRVA> --exe "<game.exe>" --json
