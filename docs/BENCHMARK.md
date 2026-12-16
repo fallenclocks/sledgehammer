@@ -170,3 +170,15 @@ The two builds enforce a `disp8 -> disp32` boundary crossing (`<= 0x7F` in `v1` 
 ```
 
 The release gate requires `wrong_public_bindings == 0` in the evaluated set, reported alongside coverage, held/unresolved counts, and active review time. Only counts-only summaries leave the machine; keep `project/`, `address-db.json`, `pack-run.json`, and `api-anchors.json` local under `.sledgehammer-local/`.
+
+### Measured single-build rehearsal (Cyberpunk 2077, offline-only)
+
+| Measurement | Offline single-build (`packs/redengine4.json` v2) | Two-build patch migration |
+| --- | --- | --- |
+| Offline pipeline wall time (`run --exe-only`) | `5.06 s` (`161,907` functions, `0` failed, `0` skipped) | Unmeasured |
+| Anchor-Outward queue reduction | `140,709` unanchored hidden (`512` surfaced across all 6 API categories + reflection/vtable/pack) | Unmeasured |
+| Engine pack (`red4.static_string_registry`) | `10` rows matched (`pack_run_exit_code = 0`) | Unmeasured |
+| Shipped answer-key function coverage (`index`) | `95.14%` (`206,699 / 217,251`, including `62,827` leaves) | Unmeasured |
+| Exported bundle zero-wrong gate (`bundle`) | **`0` wrong public bindings** (`5 / 5` matched answer key: `4` functions + `1` data; `0` outside key) | Unmeasured |
+| Goal catalog funnel (`goals.json`) | `5 / 19` approved (`26.31%`), `0` conflicts, `0` stale (`14` pending live/gameplay goals) | Unmeasured |
+| Active review time | Unmeasured (not timed on this rehearsal) | Unmeasured |
