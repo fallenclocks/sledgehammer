@@ -39,4 +39,4 @@ Checked items refer to local development and generated fixtures. They do not imp
 
 For every supported build report wrong public bindings, required IDs available out of those requested, held and unscored counts, time spent reviewing each restored capability and time to a usable package. Fail the fixture on a wrong public binding or an automatic promotion from ambiguous evidence. Treat unmeasured results as unknown.
 
-The first framework is Fable-EXT. Use the workspace's existing project ledger, offline report, calibration, review and domain quarantine. Borrow the separation of capabilities, pinned inputs and resumable sessions from [Decepticon's workflow design](https://github.com/BitterSecurity/Decepticon/blob/76849b10439139fd3e04c2dfab62aacfedc9da08/docs/design/extension-contract.md). Keep analysis local and independent of the choice of model or client.
+The first framework is Fable-EXT. Use the workspace's existing project ledger, offline report, calibration, review and domain quarantine. Keep analysis local and independent of the choice of model or client.
