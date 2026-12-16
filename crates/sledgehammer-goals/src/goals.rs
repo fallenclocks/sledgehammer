@@ -440,6 +440,9 @@ pub enum EvidenceKind {
     /// Static structural evidence (API boundary, string ref, RTTI vtable, registrar,
     /// reflection cluster, flow/struct slice).
     StaticAnchor,
+    /// Cached targeted Ghidra SSA P-Code structure hypothesis (`sledgehammer.structure/2`,
+    /// zero C output; static evidence only).
+    GhidraPcode,
     /// Disk-image engine-pack recipe walk.
     EnginePackDisk,
     /// AI / agent hypothesis citing local project facts (never promotes beyond `Lead`).
@@ -2047,6 +2050,36 @@ impl GoalCatalog {
             }
         }
 
+        Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Attaches one static (non-live) evidence item (such as a cached `sledgehammer.structure/2`
+    /// Ghidra P-Code receipt) to `goal_id` without altering lifecycle status, approval, or hold
+    /// state.
+    ///
+    /// # Errors
+    /// Rejects unknown goal IDs, live evidence kinds, invalid evidence fields, or evidence limit
+    /// overflow.
+    pub fn record_static_evidence(
+        &mut self,
+        goal_id: &str,
+        mut evidence: EvidenceItem,
+    ) -> Result<&Goal, String> {
+        if evidence.kind.is_live() {
+            return Err(format!(
+                "goal '{goal_id}': record_static_evidence rejects live evidence kinds"
+            ));
+        }
+        let build = self.build.clone();
+        let revision = self.project_revision.clone();
+        validate_evidence_item(goal_id, &evidence, &build)?;
+        if evidence.project_revision.is_none() {
+            evidence.project_revision.clone_from(&revision);
+        }
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        append_evidence(goal, evidence)?;
         Ok(self.get(goal_id).expect("goal exists"))
     }
 

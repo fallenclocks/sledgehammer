@@ -33,13 +33,14 @@ pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTE
 
 use crate::{directed, live, LiveLink, Session};
 
-/// The 9 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 10 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
     "anchor_search",
     "function_inspect",
     "struct_slice",
+    "decompile_target",
     "propose_candidate",
     "verify_candidates",
     "plan_live_check",
@@ -69,7 +70,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "session_end",
 ];
 
-const USAGE: &str = "expected <project> [--exe <game.exe>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
+const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
 
 /// Configuration for launching a [`GoalsServer`].
 #[derive(Debug, Clone)]
@@ -78,6 +79,8 @@ pub struct GoalsConfig {
     pub project_dir: PathBuf,
     /// Optional path to the exact game executable matching the project's `main_sha256`.
     pub exe_path: Option<PathBuf>,
+    /// Optional managed toolchain directory overriding default Ghidra/JDK resolution.
+    pub tools_dir: Option<PathBuf>,
     /// When `true`, masks game strings, RTTI names, registry names, and field labels.
     pub redact: bool,
     /// Explicit opt-in for Live Guided Session tools (`--live`).
@@ -105,6 +108,7 @@ impl GoalsConfig {
         Self {
             project_dir,
             exe_path: None,
+            tools_dir: None,
             redact: false,
             live: false,
             live_pipe: None,
@@ -150,6 +154,7 @@ impl GoalsServer {
             packs: config.packs.clone(),
             title: config.title.clone(),
             install: config.install.clone(),
+            tools_dir: config.tools_dir.clone(),
         })?;
 
         let live_session = if config.live {
@@ -252,7 +257,9 @@ impl GoalsServer {
         if self.advertises(name) {
             Some(match name {
                 "plan_live_check" => Tool::NextExperiment,
-                "goal_brief" | "function_inspect" | "struct_slice" => Tool::ExplainEvidence,
+                "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target" => {
+                    Tool::ExplainEvidence
+                }
                 _ => Tool::Research,
             })
         } else {
@@ -364,7 +371,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (9 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice -> propose_candidate -> verify_candidates. Proposals only move goals to Lead; only the maintainer can Approve.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (10 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target -> propose_candidate -> verify_candidates. Proposals only move goals to Lead; only the maintainer can Approve.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         init
@@ -399,6 +406,7 @@ impl GoalsServer {
             "anchor_search" => self.workspace.anchor_search(&args),
             "function_inspect" => self.workspace.function_inspect(&args),
             "struct_slice" => self.workspace.struct_slice(&args),
+            "decompile_target" => self.workspace.decompile_target(&args),
             "propose_candidate" => self.workspace.propose_candidate(&args),
             "verify_candidates" => self.workspace.verify_candidates(&args),
             "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
@@ -651,6 +659,12 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
                 config.exe_path =
                     Some(PathBuf::from(rest.get(i).ok_or("--exe needs a file path")?));
             }
+            "--tools-dir" => {
+                i += 1;
+                config.tools_dir = Some(PathBuf::from(
+                    rest.get(i).ok_or("--tools-dir needs a directory path")?,
+                ));
+            }
             "--redact" => config.redact = true,
             "--live" => config.live = true,
             "--live-pipe" => {
@@ -740,6 +754,11 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
         if let Some(ref exe_path) = config.exe_path {
             let abs = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
             cli_args.push("--exe".into());
+            cli_args.push(abs.display().to_string());
+        }
+        if let Some(ref td) = config.tools_dir {
+            let abs = td.canonicalize().unwrap_or_else(|_| td.clone());
+            cli_args.push("--tools-dir".into());
             cli_args.push(abs.display().to_string());
         }
         if config.redact {
@@ -887,6 +906,24 @@ fn offline_tools(redact: bool) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
+            "name": "decompile_target",
+            "description": format!("Run cached, bounded Ghidra SSA P-Code extraction (sledgehammer.structure/2, -noanalysis targeted mode by default, zero C output) for one function RVA and return a clean-room sledgehammer.decompile-receipt/1 evidence receipt. Optionally attaches a static ghidra_pcode citation to goal_id.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rva": { "description": "Function entry RVA as hex string (0x14200) or integer." },
+                    "goal_id": { "type": "string", "description": "Optional goal ID to attach a static ghidra_pcode citation when extraction succeeds." },
+                    "analysis_mode": { "type": "string", "enum": ["targeted", "auto"], "description": "Default 'targeted' (-noanalysis); use 'auto' only when targeted misses a control-flow boundary." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                    "use_cache": { "type": "boolean", "description": "Reuse cached <project>/structure/v2/ entries (default true)." },
+                    "type_hints": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of zero-based parameter index string to caller-supplied type name." }
+                },
+                "required": ["rva"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
             "name": "propose_candidate",
             "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
@@ -914,7 +951,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string" },
-                                "kind": { "type": "string", "enum": ["ai_proposal", "static_anchor", "engine_pack_disk"] },
+                                "kind": { "type": "string", "enum": ["ai_proposal", "static_anchor", "ghidra_pcode", "engine_pack_disk"] },
                                 "summary": { "type": "string" },
                                 "source_ref": { "type": "string" }
                             },

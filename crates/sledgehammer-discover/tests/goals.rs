@@ -1878,3 +1878,253 @@ fn cli_goals_depend_and_ready_only_enforce_dag() {
         .depends_on
         .is_empty());
 }
+
+#[test]
+fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
+    use sledgehammer_discover::{
+        ghidra::{embedded_exporter_sha256, ToolchainIdentity, DEFAULT_PROVIDER},
+        goals_ops::{GoalWorkspace, GoalWorkspaceConfig, DECOMPILE_RECEIPT_SCHEMA},
+        structure_v2::{
+            AccessKind, BatchSettings, CallHypothesis, FunctionHypothesis,
+            FunctionSignatureHypothesis, FunctionStatus, OwnerHypothesis, OwnerKind,
+            ParamSignature, SiteHypothesis, StructureBatch, ValueKind, STRUCTURE_V2_SCHEMA,
+        },
+    };
+
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    // 1. Workspace without --exe fails closed.
+    let mut ws_no_exe = GoalWorkspace::open(GoalWorkspaceConfig::offline(project.clone())).unwrap();
+    let no_exe_err = ws_no_exe
+        .decompile_target(&json!({ "rva": format!("0x{:X}", pe.fn_script) }))
+        .unwrap_err();
+    assert!(no_exe_err.contains("--exe"), "{no_exe_err}");
+
+    let identity = ToolchainIdentity {
+        provider: DEFAULT_PROVIDER.to_owned(),
+        tool_version: "12.2-test".to_owned(),
+        jdk_version: "25.0-test".to_owned(),
+        exporter_sha256: embedded_exporter_sha256(),
+    };
+    let build_hex = pe.build.clone();
+    let fn_rva = pe.fn_script;
+    let callee_rva = pe.fn_asset;
+    let make_batch = move |targets: &[sledgehammer_discover::ghidra::TargetRequest],
+                           decompile_opts: &sledgehammer_discover::ghidra::DecompileOptions,
+                           id: &ToolchainIdentity|
+          -> Result<StructureBatch, String> {
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].rva, fn_rva);
+        assert_eq!(decompile_opts.analysis_mode, "targeted");
+        Ok(StructureBatch {
+            schema: STRUCTURE_V2_SCHEMA.to_owned(),
+            build: build_hex.clone(),
+            image_base: 0x1_4000_0000,
+            provider: id.provider.clone(),
+            tool_version: id.tool_version.clone(),
+            jdk_version: id.jdk_version.clone(),
+            exporter_sha256: id.exporter_sha256.clone(),
+            settings: BatchSettings {
+                decompile_timeout_secs: decompile_opts.decompile_timeout_secs,
+                max_functions: decompile_opts.max_functions,
+                analysis_mode: decompile_opts.analysis_mode.clone(),
+                simplify_style: "decompile".to_owned(),
+                c_output: false,
+            },
+            functions: vec![FunctionHypothesis {
+                entry_rva: fn_rva,
+                status: FunctionStatus::Ok,
+                reason: None,
+                decompile_ms: Some(42),
+                sites: vec![SiteHypothesis {
+                    site_rva: fn_rva + 4,
+                    access: AccessKind::Write,
+                    width: 4,
+                    value_kind: ValueKind::Int,
+                    owner: OwnerHypothesis {
+                        kind: OwnerKind::RttiThis,
+                        index: Some(0),
+                        global_rva: None,
+                        type_name: Some("SyntheticSecretScriptHost".to_owned()),
+                        evidence: "rtti_this".to_owned(),
+                    },
+                    deref_path: Vec::new(),
+                    offset: 0x28,
+                    indexed: false,
+                    alternatives: Vec::new(),
+                    limitations: Vec::new(),
+                }],
+                calls: vec![CallHypothesis {
+                    site_rva: fn_rva + 10,
+                    callee_rva: Some(callee_rva),
+                    indirect: false,
+                    arg_flows: Vec::new(),
+                }],
+                signature: Some(FunctionSignatureHypothesis {
+                    calling_convention: "__fastcall".to_owned(),
+                    param_count: 2,
+                    params: vec![
+                        ParamSignature {
+                            index: 0,
+                            storage: "RCX".to_owned(),
+                            size: 8,
+                            kind: "pointer".to_owned(),
+                        },
+                        ParamSignature {
+                            index: 1,
+                            storage: "RDX".to_owned(),
+                            size: 4,
+                            kind: "int".to_owned(),
+                        },
+                    ],
+                    return_storage: "RAX".to_owned(),
+                    return_size: 4,
+                    return_kind: "int".to_owned(),
+                    mutates_memory: true,
+                }),
+                limitations: Vec::new(),
+            }],
+        })
+    };
+
+    let mut cfg = GoalWorkspaceConfig::offline(project.clone());
+    cfg.exe_path = Some(exe_path.clone());
+    let mut ws = GoalWorkspace::open(cfg).unwrap();
+
+    // 2. Cold run executes once, caches under project-relative `structure/v2/...`, and attaches
+    //    static `ghidra_pcode` evidence to `jackpot.script_registry` without promoting Pending -> Lead.
+    let mut exec_count = 0usize;
+    let cold = ws
+        .decompile_target_with_executor(
+            &json!({
+                "rva": format!("0x{fn_rva:X}"),
+                "goal_id": "jackpot.script_registry"
+            }),
+            &identity,
+            |targets, opts, id| {
+                exec_count += 1;
+                make_batch(targets, opts, id)
+            },
+        )
+        .unwrap();
+    assert_eq!(exec_count, 1);
+    assert_eq!(cold["schema"], DECOMPILE_RECEIPT_SCHEMA);
+    assert_eq!(cold["c_output"], false);
+    assert_eq!(cold["cache_hit"], false);
+    assert_eq!(cold["executed"], true);
+    let cache_path = cold["cache_path"].as_str().unwrap();
+    assert!(
+        cache_path.starts_with("structure/v2/") && cache_path.ends_with(".json"),
+        "cache_path must be project-relative: {cache_path}"
+    );
+    let sha1 = cold["receipt_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha1.len(), 64);
+    assert_eq!(cold["goal_attachment"]["attached"], true);
+    assert_eq!(cold["goal_attachment"]["evidence_kind"], "ghidra_pcode");
+    assert_eq!(
+        cold["goal_attachment"]["source_ref"],
+        format!("structure_v2:0x{fn_rva:08X}")
+    );
+    assert_eq!(
+        cold["function_summary"]["field_accesses"][0]["owner"]["type_name"],
+        "SyntheticSecretScriptHost"
+    );
+
+    let cat = load_from_project(&project).unwrap().unwrap();
+    let goal = cat.get("jackpot.script_registry").unwrap();
+    assert_eq!(goal.status, GoalStatus::Pending);
+    assert!(goal
+        .evidence
+        .iter()
+        .any(|e| e.kind == EvidenceKind::GhidraPcode
+            && e.source_ref == format!("structure_v2:0x{fn_rva:08X}")));
+
+    // 3. Warm cache hit does NOT re-invoke the executor and yields identical receipt_sha256.
+    let warm = ws
+        .decompile_target_with_executor(
+            &json!({ "rva": format!("0x{fn_rva:X}") }),
+            &identity,
+            |_, _, _| panic!("warm cache hit must not invoke Ghidra executor"),
+        )
+        .unwrap();
+    assert_eq!(warm["cache_hit"], true);
+    assert_eq!(warm["executed"], false);
+    assert_eq!(warm["receipt_sha256"], sha1);
+
+    // 4. Redacted workspace serves warm cache hit while masking owner type_name.
+    let mut redact_cfg = GoalWorkspaceConfig::offline(project.clone());
+    redact_cfg.exe_path = Some(exe_path.clone());
+    redact_cfg.redact = true;
+    let mut ws_redacted = GoalWorkspace::open(redact_cfg).unwrap();
+    let redacted = ws_redacted
+        .decompile_target_with_executor(
+            &json!({ "rva": format!("0x{fn_rva:X}") }),
+            &identity,
+            |_, _, _| panic!("redacted warm hit must not invoke Ghidra executor"),
+        )
+        .unwrap();
+    assert_eq!(redacted["redacted"], true);
+    assert_eq!(redacted["cache_hit"], true);
+    assert_eq!(redacted["receipt_sha256"], sha1);
+    assert!(
+        !redacted.to_string().contains("SyntheticSecretScriptHost"),
+        "redacted receipt leaked owner type_name: {redacted}"
+    );
+    assert_eq!(
+        redacted["function_summary"]["field_accesses"][0]["offset"],
+        0x28
+    );
+
+    // 5. CLI `--help`, missing `--exe`, and empty `--tools-dir` fail closed with clear messages.
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let help = Command::new(bin)
+        .args(["goals", "decompile", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("sledgehammer.decompile-receipt/1"));
+
+    let empty_tools = tmp.path().join("empty-tools");
+    fs::create_dir_all(&empty_tools).unwrap();
+    let missing_tc = Command::new(bin)
+        .args([
+            "goals",
+            "decompile",
+            "--project",
+            project.to_str().unwrap(),
+            "--exe",
+            exe_path.to_str().unwrap(),
+            "--rva",
+            &format!("0x{fn_rva:X}"),
+            "--tools-dir",
+            empty_tools.to_str().unwrap(),
+            "--json",
+        ])
+        .env_remove("SLEDGEHAMMER_GHIDRA_HOME")
+        .env_remove("SLEDGEHAMMER_JAVA_HOME")
+        .env_remove("GHIDRA_INSTALL_DIR")
+        .env_remove("JAVA_HOME")
+        .output()
+        .unwrap();
+    assert!(!missing_tc.status.success());
+    let stderr = String::from_utf8_lossy(&missing_tc.stderr);
+    assert!(
+        stderr.contains("Ghidra") || stderr.contains("toolchain"),
+        "expected actionable toolchain message, got: {stderr}"
+    );
+}
