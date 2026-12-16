@@ -74,7 +74,10 @@ pub enum Reason {
     BadJson,
     /// A harvest that fails its own consistency checks or cannot merge.
     InvalidHarvest,
-    /// A harvest whose build cannot be checked because no EXE was selected.
+    /// A live artifact (`address-db`, `structure/2`, `pack-run`, `live-registries`,
+    /// `watchpoint-observations`) failed schema or consistency checks.
+    InvalidArtifact,
+    /// A harvest or live artifact whose build cannot be checked because no EXE was selected.
     NoExe,
 }
 
@@ -211,6 +214,58 @@ pub struct HarvestSource {
     pub copies: Vec<String>,
 }
 
+/// Kind of clean-room live artifact discovered alongside recordings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveArtifactKind {
+    /// In-memory clean-room address database (`sledgehammer.address-db/1`, zero code bytes).
+    AddressDb,
+    /// Plaintext coverage report beside a memory address database (`sledgehammer.memory-db-report/1`).
+    MemoryDbReport,
+    /// In-process `sledgehammer.structure/2` batch.
+    Structure,
+    /// Live engine-pack walk output (`sledgehammer.pack-run/1`).
+    PackRun,
+    /// Live heap descriptor registry scan (`sledgehammer.live-registries/1`).
+    LiveRegistries,
+    /// Hardware watchpoint field observations (`sledgehammer.watchpoint-observation/2` or `/1`).
+    Watchpoints,
+}
+
+/// One distinct, build-verified live artifact of the selected build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveArtifactSource {
+    /// SHA-256 of the artifact file.
+    pub sha256: String,
+    /// First location of the file under the imported folder.
+    pub locator: String,
+    /// Run folder it came from.
+    pub run: String,
+    /// Artifact schema category.
+    pub kind: LiveArtifactKind,
+    /// Primary record count (functions, rows, entries, or observations).
+    pub items: usize,
+    /// Further identical copies of the same file.
+    pub copies: Vec<String>,
+}
+
+/// Validated live artifact payload kept separate from disk facts.
+#[derive(Debug, Clone)]
+pub enum LiveArtifactPayload {
+    /// Memory-harvested [`crate::address_db::AddressDb`].
+    AddressDb(Box<crate::address_db::AddressDb>),
+    /// Accompanying [`crate::memory_db::MemoryDbReport`].
+    MemoryDbReport(Box<crate::memory_db::MemoryDbReport>),
+    /// Live [`crate::structure_v2::StructureBatch`].
+    Structure(Box<crate::structure_v2::StructureBatch>),
+    /// One or more [`crate::engine_pack::apply::PackRun`] reports.
+    PackRuns(Vec<crate::engine_pack::apply::PackRun>),
+    /// Build-bound [`crate::live_registry::LiveRegistriesReport`].
+    LiveRegistries(Box<crate::live_registry::LiveRegistriesReport>),
+    /// Validated [`crate::watch_observation::WatchpointObservationBatch`].
+    Watchpoints(Box<crate::watch_observation::WatchpointObservationBatch>),
+}
+
 /// Everything found under one folder.
 #[derive(Debug, Default)]
 pub struct Import {
@@ -220,12 +275,17 @@ pub struct Import {
     pub sessions: Vec<Session>,
     /// Distinct harvests of the selected build, in path order.
     pub harvests: Vec<HarvestSource>,
+    /// Distinct build-verified live artifacts (`address-db`, `structure/2`, `pack-run`,
+    /// `live-registries`, `watchpoints`) in path order.
+    pub artifacts: Vec<LiveArtifactSource>,
     /// Files left out.
     pub skipped: Vec<Skipped>,
     /// Trace contents, parallel to [`Import::sessions`].
     pub traces: Vec<Trace>,
     /// Harvest contents, parallel to [`Import::harvests`].
     pub harvest_data: Vec<Harvest>,
+    /// Parsed live artifact payloads, parallel to [`Import::artifacts`].
+    pub artifact_data: Vec<LiveArtifactPayload>,
     /// Every harvest of the selected build merged in path order.
     pub combined: Option<Harvest>,
 }
@@ -237,6 +297,12 @@ impl Import {
             .iter()
             .zip(&self.traces)
             .filter(|(s, _)| s.identity == Identity::Verified)
+    }
+
+    /// `true` when at least one build-verified session, harvest, or live artifact was imported.
+    #[must_use]
+    pub fn has_verified_material(&self) -> bool {
+        self.verified().next().is_some() || !self.harvests.is_empty() || !self.artifacts.is_empty()
     }
 }
 
@@ -465,9 +531,11 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
     };
     let mut by_digest: BTreeMap<String, usize> = BTreeMap::new();
     let mut harvest_digest: BTreeMap<String, usize> = BTreeMap::new();
+    let mut artifact_digest: BTreeMap<String, usize> = BTreeMap::new();
     // (run, stem) -> session index, for pairing.
     let mut stems: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut pending_harvests = Vec::new();
+    let mut pending_artifacts = Vec::new();
 
     for path in files {
         let name = path
@@ -476,8 +544,11 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
             .unwrap_or_default();
         let lower = name.to_ascii_lowercase();
         let is_trace = lower.ends_with(".shtrace");
-        let is_harvest = lower.starts_with("harvest") && lower.ends_with(".json");
-        if !is_trace && !is_harvest {
+        let artifact_kind = classify_live_artifact_name(&lower);
+        let is_report_json = artifact_kind.is_none() && lower.ends_with(".report.json");
+        let is_harvest =
+            artifact_kind.is_none() && lower.starts_with("harvest") && lower.ends_with(".json");
+        if !is_trace && !is_harvest && artifact_kind.is_none() && !is_report_json {
             continue;
         }
         let locator = label(dir, &path);
@@ -493,9 +564,27 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
                 continue;
             }
         };
+        let resolved_artifact_kind = if let Some(kind) = artifact_kind {
+            Some(kind)
+        } else if is_report_json
+            && bytes
+                .windows(crate::memory_db::MEMORY_DB_REPORT_SCHEMA.len())
+                .any(|w| w == crate::memory_db::MEMORY_DB_REPORT_SCHEMA.as_bytes())
+        {
+            Some(LiveArtifactKind::MemoryDbReport)
+        } else {
+            None
+        };
+        if !is_trace && !is_harvest && resolved_artifact_kind.is_none() {
+            continue;
+        }
         let digest = file_sha256(&bytes);
         let run_path = run_dir(dir, &path, &has_results);
         let run = run_label(&run_path);
+        if let Some(kind) = resolved_artifact_kind {
+            pending_artifacts.push((locator, run, kind, digest, bytes));
+            continue;
+        }
         if is_harvest {
             pending_harvests.push((locator, run, name, digest, bytes));
             continue;
@@ -653,12 +742,194 @@ pub fn import(dir: &Path, exe_sha256: Option<&str>) -> Import {
         });
         out.harvest_data.push(h);
     }
+
+    for (locator, run, kind, digest, bytes) in pending_artifacts {
+        if let Some(&i) = artifact_digest.get(&digest) {
+            out.artifacts[i].copies.push(locator);
+            continue;
+        }
+        let Some(exe) = &exe else {
+            out.skipped.push(Skipped {
+                locator,
+                reason: Reason::NoExe,
+                detail: "no EXE selected to check the build".into(),
+            });
+            continue;
+        };
+        match parse_live_artifact(kind, &bytes, exe) {
+            Ok((payload, items)) => {
+                artifact_digest.insert(digest.clone(), out.artifacts.len());
+                out.artifacts.push(LiveArtifactSource {
+                    sha256: digest,
+                    locator,
+                    run,
+                    kind,
+                    items,
+                    copies: Vec::new(),
+                });
+                out.artifact_data.push(payload);
+            }
+            Err((reason, detail)) => {
+                out.skipped.push(Skipped {
+                    locator,
+                    reason,
+                    detail,
+                });
+            }
+        }
+    }
+
     for s in &mut out.sessions {
         if s.identity == Identity::Verified && s.harvest_sha256.is_none() {
             s.warnings.push("no paired harvest".into());
         }
     }
     out
+}
+
+fn classify_live_artifact_name(lower: &str) -> Option<LiveArtifactKind> {
+    if lower.ends_with(".address-db.json") {
+        Some(LiveArtifactKind::AddressDb)
+    } else if lower.ends_with(".address-db.report.json") {
+        Some(LiveArtifactKind::MemoryDbReport)
+    } else if lower.ends_with(".structure.json") {
+        Some(LiveArtifactKind::Structure)
+    } else if lower.starts_with("pack-run") && lower.ends_with(".json") {
+        Some(LiveArtifactKind::PackRun)
+    } else if lower.starts_with("live-registries") && lower.ends_with(".json") {
+        Some(LiveArtifactKind::LiveRegistries)
+    } else if lower.starts_with("watchpoint-observations") && lower.ends_with(".json") {
+        Some(LiveArtifactKind::Watchpoints)
+    } else {
+        None
+    }
+}
+
+fn check_build_digest(
+    label: &str,
+    build: &str,
+    expected_exe: &str,
+) -> Result<(), (Reason, String)> {
+    let lower = build.to_ascii_lowercase();
+    if !is_valid_sha256(&lower) {
+        return Err((
+            Reason::InvalidArtifact,
+            format!("{label} has invalid build SHA-256 '{build}'"),
+        ));
+    }
+    if !lower.eq_ignore_ascii_case(expected_exe) {
+        return Err((
+            Reason::OtherBuild,
+            format!("{label} belongs to another build ({lower})"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_live_artifact(
+    kind: LiveArtifactKind,
+    bytes: &[u8],
+    exe: &str,
+) -> Result<(LiveArtifactPayload, usize), (Reason, String)> {
+    match kind {
+        LiveArtifactKind::AddressDb => {
+            let db: crate::address_db::AddressDb = serde_json::from_slice(bytes)
+                .map_err(|e| (Reason::BadJson, format!("not an address-db file: {e}")))?;
+            if db.schema != crate::address_db::ADDRESS_DB_SCHEMA {
+                return Err((
+                    Reason::InvalidArtifact,
+                    format!("unexpected address-db schema '{}'", db.schema),
+                ));
+            }
+            check_build_digest("address-db", &db.build, exe)?;
+            let items = db.functions.len();
+            Ok((LiveArtifactPayload::AddressDb(Box::new(db)), items))
+        }
+        LiveArtifactKind::MemoryDbReport => {
+            let report: crate::memory_db::MemoryDbReport = serde_json::from_slice(bytes)
+                .map_err(|e| (Reason::BadJson, format!("not a memory-db report: {e}")))?;
+            if report.schema != crate::memory_db::MEMORY_DB_REPORT_SCHEMA {
+                return Err((
+                    Reason::InvalidArtifact,
+                    format!("unexpected memory-db report schema '{}'", report.schema),
+                ));
+            }
+            check_build_digest("memory-db report", &report.build, exe)?;
+            let items = report.counts.proven + report.counts.weak;
+            Ok((LiveArtifactPayload::MemoryDbReport(Box::new(report)), items))
+        }
+        LiveArtifactKind::Structure => {
+            let batch = crate::structure_v2::StructureBatch::parse(bytes).map_err(|e| {
+                if e.contains("invalid structure/2 batch JSON") {
+                    (Reason::BadJson, e)
+                } else {
+                    (Reason::InvalidArtifact, e)
+                }
+            })?;
+            check_build_digest("structure/2 batch", &batch.build, exe)?;
+            batch
+                .validate_build(exe)
+                .map_err(|e| (Reason::InvalidArtifact, e))?;
+            let items = batch.functions.len();
+            Ok((LiveArtifactPayload::Structure(Box::new(batch)), items))
+        }
+        LiveArtifactKind::PackRun => {
+            let runs: Vec<crate::engine_pack::apply::PackRun> =
+                if let Ok(single) = serde_json::from_slice(bytes) {
+                    vec![single]
+                } else {
+                    serde_json::from_slice(bytes)
+                        .map_err(|e| (Reason::BadJson, format!("not a pack-run file: {e}")))?
+                };
+            if runs.is_empty() {
+                return Err((Reason::InvalidArtifact, "pack-run array is empty".into()));
+            }
+            let mut rows = 0usize;
+            for run in &runs {
+                if run.schema != crate::engine_pack::apply::PACK_RUN_SCHEMA {
+                    return Err((
+                        Reason::InvalidArtifact,
+                        format!("unexpected pack-run schema '{}'", run.schema),
+                    ));
+                }
+                check_build_digest("pack-run", &run.build, exe)?;
+                rows += run.recipes.iter().map(|r| r.rows.len()).sum::<usize>();
+            }
+            Ok((LiveArtifactPayload::PackRuns(runs), rows))
+        }
+        LiveArtifactKind::LiveRegistries => {
+            let report: crate::live_registry::LiveRegistriesReport = serde_json::from_slice(bytes)
+                .map_err(|e| (Reason::BadJson, format!("not a live-registries file: {e}")))?;
+            if report.schema != crate::live_registry::LIVE_REGISTRIES_SCHEMA {
+                return Err((
+                    Reason::InvalidArtifact,
+                    format!("unexpected live-registries schema '{}'", report.schema),
+                ));
+            }
+            check_build_digest("live-registries", &report.build, exe)?;
+            report
+                .validate_for(exe)
+                .map_err(|e| (Reason::InvalidArtifact, e))?;
+            let items = report.scan.groups.iter().map(|g| g.entries.len()).sum();
+            Ok((LiveArtifactPayload::LiveRegistries(Box::new(report)), items))
+        }
+        LiveArtifactKind::Watchpoints => {
+            let batch = crate::watch_observation::WatchpointObservationBatch::parse_json(bytes)
+                .map_err(|e| {
+                    if e.contains("invalid watchpoint observation JSON") {
+                        (Reason::BadJson, e)
+                    } else {
+                        (Reason::InvalidArtifact, e)
+                    }
+                })?;
+            check_build_digest("watchpoint observations", &batch.exe_sha256, exe)?;
+            batch
+                .validate_for(exe)
+                .map_err(|e| (Reason::InvalidArtifact, e))?;
+            let items = batch.observations.len();
+            Ok((LiveArtifactPayload::Watchpoints(Box::new(batch)), items))
+        }
+    }
 }
 
 /// What one source adds over the disk index.
@@ -791,6 +1062,9 @@ pub struct Summary {
     pub sessions: BTreeMap<String, usize>,
     /// Harvests by role.
     pub harvests: BTreeMap<String, usize>,
+    /// Verified live artifacts by kind (omitted when none were imported).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts: BTreeMap<String, usize>,
     /// Skipped files by reason.
     pub skipped: BTreeMap<String, usize>,
     /// Source counts.
@@ -815,6 +1089,10 @@ pub fn summarize(import: &Import, comparison: Comparison, revision: Option<&str>
     for h in &import.harvests {
         *harvests.entry(word(&h.role)).or_insert(0) += 1;
     }
+    let mut artifacts = BTreeMap::new();
+    for a in &import.artifacts {
+        *artifacts.entry(word(&a.kind)).or_insert(0) += 1;
+    }
     let mut skipped = BTreeMap::new();
     for s in &import.skipped {
         *skipped.entry(word(&s.reason)).or_insert(0) += 1;
@@ -826,6 +1104,7 @@ pub fn summarize(import: &Import, comparison: Comparison, revision: Option<&str>
         revision: revision.map(str::to_owned),
         sessions,
         harvests,
+        artifacts,
         skipped,
         comparison,
     }
@@ -839,6 +1118,11 @@ pub(crate) fn records(import: &Import) -> Vec<u8> {
     }
     for h in &import.harvests {
         serde_json::to_writer(&mut bytes, &serde_json::json!({ "harvest": h }))
+            .expect("serializable");
+        bytes.push(b'\n');
+    }
+    for a in &import.artifacts {
+        serde_json::to_writer(&mut bytes, &serde_json::json!({ "artifact": a }))
             .expect("serializable");
         bytes.push(b'\n');
     }

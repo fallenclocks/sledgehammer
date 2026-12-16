@@ -320,18 +320,23 @@ pub fn run(
         if stopped() {
             return Err("static enrichment stopped".into());
         }
+        let main_index = main_project
+            .sources
+            .iter()
+            .find(|s| {
+                s.sha256.as_ref() == Some(&main_project.main_sha256)
+                    && s.status == crate::project::Status::Indexed
+            })
+            .and_then(|s| s.object.as_deref())
+            .map(|obj| crate::project::read_object(out, &main_project.main_sha256, obj))
+            .transpose()?;
+        let disk_coverage = main_index
+            .as_ref()
+            .map(|idx| crate::explorer::anchor_queue::assess_disk_coverage(&main_img, idx));
         let pack_run = if let Some(ref active_pack) = pack {
-            let main_object = main_project
-                .sources
-                .iter()
-                .find(|s| {
-                    s.sha256.as_ref() == Some(&main_project.main_sha256)
-                        && s.status == crate::project::Status::Indexed
-                })
-                .and_then(|s| s.object.as_deref())
+            let main_index = main_index
+                .as_ref()
                 .ok_or("main executable index object missing")?;
-            let main_index =
-                crate::project::read_object(out, &main_project.main_sha256, main_object)?;
             Some(crate::engine_pack::apply::run_pack(
                 active_pack,
                 &main_exe_bytes,
@@ -360,6 +365,7 @@ pub fn run(
             reflection,
             pack_run,
             library_matches,
+            disk_coverage,
         };
         let reviewed = if let (Some(entries), Some(decisions)) = (selection, review) {
             Some(crate::export::export_review(
@@ -393,10 +399,7 @@ pub fn run(
         };
         let partial = result.partial
             || match &imported {
-                Some(Ok((found, _))) => {
-                    !found.skipped.is_empty()
-                        || (found.verified().next().is_none() && found.harvests.is_empty())
-                }
+                Some(Ok((found, _))) => !found.skipped.is_empty() || !found.has_verified_material(),
                 Some(Err(_)) => true,
                 None => false,
             }
@@ -414,7 +417,7 @@ pub fn run(
                 "policy":{"exe_only":options.exe_only,"max_bytes":options.max_bytes,"reserve_bytes":options.reserve_bytes,"workers":options.workers,
                     "resume":request.resume,"local_model_deferred":request.local_model},
                 "stages":{"index":true,"reflection":enrichment.reflection.is_some(),"engine_pack":enrichment.pack_run.is_some(),
-                    "library_subtraction":enrichment.library_matches.is_some(),
+                    "library_subtraction":enrichment.library_matches.is_some(),"anchor_queue":true,
                     "import":recordings.is_some(),"comparison":comparison.is_some(),
                     "differential":differential.is_some(),"review":reviewed.is_some(),"baseline":baseline_snapshot.is_some(),
                     "investigator":investigator.is_some(),"pilot":pilot_results.is_some(),"observations":options.observations.is_some(),"publish":true}});

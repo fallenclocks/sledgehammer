@@ -4,9 +4,11 @@
 
 .DESCRIPTION
   Launches a live recording session with optional in-process structure/2 harvest
-  (-RecordStructure, enabled by default) and synchronized 16 kHz mono PCM16 narration
+  (-RecordStructure, enabled by default), in-process memory address-db harvest
+  (-RecordAddressDb, enabled by default), and synchronized 16 kHz mono PCM16 narration
   capture (-RecordAudio), archives all captured artifacts into the run folder, and
-  prints exact offline next-step commands for narration-align, object-graph, and auto-bind.
+  prints exact offline next-step commands for unified project import, narration-align,
+  object-graph, and auto-bind.
 
 .PARAMETER Exe
   Path to the game executable to record (for example C:\Games\MyGame\Game.exe).
@@ -29,6 +31,11 @@
 .PARAMETER RecordStructure
   Also emit a metadata-only sledgehammer.structure/2 batch during harvest passes
   (default $true; pass -RecordStructure:$false to disable).
+
+.PARAMETER RecordAddressDb
+  Also emit a clean-room in-memory sledgehammer.address-db/1 database (zero code bytes)
+  and sledgehammer.memory-db-report/1 report during harvest passes
+  (default $true; pass -RecordAddressDb:$false to disable).
 
 .PARAMETER RecordStructureMaxFunctions
   Maximum functions included in the live structure harvest pass (default 5000).
@@ -70,6 +77,7 @@ param(
     [ValidateRange(0, 240)]
     [int]$HarvestEvery = 0,
     [switch]$RecordStructure = $true,
+    [switch]$RecordAddressDb = $true,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$RecordAudio,
@@ -162,6 +170,7 @@ if ($gameDir) { $params.GameDir = $gameDir }
 if ($exeRel) { $params.ExeRel = $exeRel }
 if ($BinDir) { $params.BinDir = $BinDir }
 if ([bool]$RecordStructure) { $params.RecordStructure = $true }
+if ([bool]$RecordAddressDb) { $params.RecordAddressDb = $true }
 if ([bool]$RecordAudio) { $params.RecordAudio = $true }
 if ($PlayScript) { $params.PlayScript = $PlayScript }
 if ([bool]$PlayStartNow) { $params.PlayStartNow = $true }
@@ -193,15 +202,19 @@ if ($newRun -and $newRun.Count -gt 0) {
     $traceFile = $null
     $harvestFile = $null
     $structureFile = $null
+    $addressDbFile = $null
+    $addressDbReportFile = $null
     $wavFile = $null
     $audioSidecar = $null
 
     if (Test-Path -LiteralPath $recordDir) {
         $traceFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.shtrace' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $harvestFile = Get-ChildItem -LiteralPath $recordDir -Filter 'harvest-*.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notlike '*.structure.json' } |
+            Where-Object { $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' } |
             Select-Object -First 1
         $structureFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $addressDbFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.address-db.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $addressDbReportFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.address-db.report.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $wavFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.wav' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $audioSidecar = Get-ChildItem -LiteralPath $recordDir -Filter '*.audio.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
     }
@@ -218,6 +231,7 @@ if ($newRun -and $newRun.Count -gt 0) {
         }
     }
 
+    $rootArg = if ($gameDir) { "`"$gameDir`"" } else { '"<path-to-game-folder>"' }
     $exeArg = if ($resolvedExe) { "`"$resolvedExe`"" } else { '"<path-to-game.exe>"' }
     $traceArg = if ($traceFile) { "`"$($traceFile.FullName)`"" } else { "`"$(Join-Path $recordDir '<nonce>.shtrace')`"" }
     $harvestArg = if ($harvestFile) { "`"$($harvestFile.FullName)`"" } else { "`"$(Join-Path $recordDir 'harvest-<nonce>.json')`"" }
@@ -229,6 +243,7 @@ if ($newRun -and $newRun.Count -gt 0) {
     $alignedJsonArg = "`"$(Join-Path $recordDir 'narration-aligned.json')`""
     $alignedHtmlArg = "`"$(Join-Path $recordDir 'narration-aligned.html')`""
     $graphOutArg = "`"$(Join-Path $recordDir 'object-graph.json')`""
+    $projectOutArg = "`"$(Join-Path $runDir 'project')`""
     $watchpointsArg = if ($resolvedExe) {
         $sha16 = (Get-FileHash -LiteralPath $resolvedExe -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16)
         "`".sledgehammer-local\watchpoint-observations-$sha16.json`""
@@ -243,11 +258,15 @@ if ($newRun -and $newRun.Count -gt 0) {
     if ($traceFile) { Write-Host "    trace:       $($traceFile.FullName)" }
     if ($harvestFile) { Write-Host "    harvest:     $($harvestFile.FullName)" }
     if ($structureFile) { Write-Host "    structure/2: $($structureFile.FullName)" }
+    if ($addressDbFile) { Write-Host "    address-db:  $($addressDbFile.FullName)" }
+    if ($addressDbReportFile) { Write-Host "    memory rep:  $($addressDbReportFile.FullName)" }
     if ($wavFile) { Write-Host "    audio wav:   $($wavFile.FullName)" }
     if ($audioSidecar) { Write-Host "    audio sync:  $($audioSidecar.FullName)" }
 
     Write-Host ''
     Write-Host '==> Offline next steps' -ForegroundColor Cyan
+    Write-Host '  0. Import all build-verified live artifacts into a private Sledgehammer project:'
+    Write-Host "     `"$discoverExe`" run $rootArg --out $projectOutArg --exe $exeArg --exe-only --recordings `"$runDir`""
     if ($wavFile -or $audioSidecar -or [bool]$RecordAudio) {
         Write-Host '  1. Transcribe narration audio offline (e.g. whisper) and align with trace:'
         Write-Host "     whisper $wavArg --model small --output_format json --output_dir `"$recordDir`""

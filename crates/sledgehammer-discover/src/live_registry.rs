@@ -198,6 +198,46 @@ pub struct RegistryScan {
     pub rejected: Vec<RejectedGroup>,
 }
 
+/// Schema identifier for build-bound live registry scans saved from a running game.
+pub const LIVE_REGISTRIES_SCHEMA: &str = "sledgehammer.live-registries/1";
+
+/// A build-bound live registry scan report written privately on the developer's machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRegistriesReport {
+    /// Always [`LIVE_REGISTRIES_SCHEMA`].
+    pub schema: String,
+    /// Lowercase SHA-256 of the running executable.
+    pub build: String,
+    /// Scan results grouped by vtable.
+    pub scan: RegistryScan,
+}
+
+impl LiveRegistriesReport {
+    /// Validates the report schema and checks that it belongs to `exe_sha256`.
+    ///
+    /// # Errors
+    /// Returns an error if the schema is unknown or `build` is invalid or mismatches `exe_sha256`.
+    pub fn validate_for(&self, exe_sha256: &str) -> Result<(), String> {
+        if self.schema != LIVE_REGISTRIES_SCHEMA {
+            return Err(format!(
+                "unsupported live registries schema '{}' (expected '{LIVE_REGISTRIES_SCHEMA}')",
+                self.schema
+            ));
+        }
+        let build = self.build.to_ascii_lowercase();
+        if !sledgehammer_scan::is_valid_sha256(&build) {
+            return Err(format!("invalid live registries build '{}'", self.build));
+        }
+        if !build.eq_ignore_ascii_case(exe_sha256) {
+            return Err(format!(
+                "live registries report belongs to build {build}, expected {exe_sha256}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn word_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
