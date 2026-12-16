@@ -1,0 +1,2338 @@
+//! Private per-project Goal Catalog (`sledgehammer.goals/1`), Starter Goal Packs,
+//! framework wish/table-key import, and the unambiguous 5-state goal lifecycle.
+//!
+//! A goal organizes discovery around what a modder or framework actually needs—for example
+//! `ui.map.open` from a linked framework's `run-directions`, or `rpg.currency` from a
+//! built-in Starter Pack—while keeping **technical evidence** completely separate from
+//! **maintainer approval**:
+//!
+//! * [`GoalStatus::Pending`] — no candidate location attached yet.
+//! * [`GoalStatus::Lead`] — candidate location + cited static, pack, or AI evidence.
+//! * [`GoalStatus::ObservedLive`] — confirmed in a live session (hardware watchpoint,
+//!   live pack agreement, live descriptor registry, or held-out differential comparison).
+//! * [`GoalStatus::Approved`] — explicitly approved by the maintainer after deterministic
+//!   locator verification on the exact measured build.
+//! * [`GoalStatus::Held`] — explicitly held by the user, or auto-held on conflict,
+//!   ambiguity, or stale build.
+//!
+//! Hard invariants enforced across every transition:
+//! 1. A user can place any goal on [`GoalStatus::Held`] at any time.
+//! 2. Approving a goal **never** supplies missing technical evidence—the candidate locator
+//!    must resolve uniquely on the exact PE image with non-stale supporting evidence and
+//!    no unresolved contradictions on the active candidate.
+//! 3. Approving a previously [`GoalStatus::Held`] goal fails closed unless the caller
+//!    explicitly acknowledges the recorded hold reason (`acknowledge_hold = true`).
+//! 4. Contradictory, conflicting, and stale-revision evidence remains visible on the goal.
+//!
+//! Goal catalogs contain private project facts and live at `<project>/goals.json`. Only
+//! [`GoalCatalogCounts`] is safe to share outside the developer's machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sledgehammer_scan::{
+    is_valid_sha256, package::Requirements, sig::Signature, AnchorTable, HookPreference, PeImage,
+    Rva, TargetKind,
+};
+
+use crate::project::{self, Project};
+use crate::run_directions::Directions;
+use crate::watch_observation::{validate_domain, validate_id};
+
+/// Schema identifier for serialized [`GoalCatalog`] files (`<project>/goals.json`).
+pub const GOALS_SCHEMA: &str = "sledgehammer.goals/1";
+
+/// File name inside a private Sledgehammer project directory.
+pub const GOALS_FILENAME: &str = "goals.json";
+
+/// Maximum file size accepted when reading `<project>/goals.json`.
+const MAX_GOALS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum goals stored in one project catalog.
+pub const MAX_GOALS: usize = 2_048;
+
+/// Maximum evidence citations retained on a single goal.
+pub const MAX_EVIDENCE_PER_GOAL: usize = 256;
+
+/// Maximum fallback signatures attached to one goal candidate.
+pub const MAX_SIGNATURES_PER_GOAL: usize = 32;
+
+/// Built-in Starter Goal Packs for standalone games or layering on top of framework wishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarterPackId {
+    /// Default-on scan for high-leverage engine registries, reflection tables, and console
+    /// command registrars.
+    Jackpot,
+    /// Universal framework foundation: frame/render tick, file/asset loader, save/load,
+    /// pause/menu state, local player pointer, and camera transform.
+    CoreFramework,
+    /// Common single-player RPG / open-world modding goals (health/immortality, money,
+    /// inventory, XP/level/skill points, quest state, entity spawn).
+    RpgStarter,
+}
+
+impl StarterPackId {
+    /// All built-in starter packs in presentation order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Jackpot, Self::CoreFramework, Self::RpgStarter]
+    }
+
+    /// Stable machine identifier (`jackpot`, `core_framework`, `rpg_starter`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jackpot => "jackpot",
+            Self::CoreFramework => "core_framework",
+            Self::RpgStarter => "rpg_starter",
+        }
+    }
+
+    /// Parses a CLI or UI pack name (`jackpot`, `core_framework` / `core`, `rpg_starter` / `rpg`).
+    #[must_use]
+    pub fn parse_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jackpot" | "jackpot_scan" => Some(Self::Jackpot),
+            "core" | "core_framework" | "framework" => Some(Self::CoreFramework),
+            "rpg" | "rpg_starter" | "open_world" => Some(Self::RpgStarter),
+            _ => None,
+        }
+    }
+
+    /// Human-friendly display title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Jackpot => "Jackpot Scan",
+            Self::CoreFramework => "Core Framework Foundation",
+            Self::RpgStarter => "RPG / Open-World Starter",
+        }
+    }
+
+    /// Plain-English summary shown in Desktop and CLI help.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Jackpot => {
+                "Find the engine's reflection table, script/native registry, and console command registrar."
+            }
+            Self::CoreFramework => {
+                "Find frame/render tick, file loader, save/load boundary, pause/menu state, local player, and camera."
+            }
+            Self::RpgStarter => {
+                "Find health/immortality, money, item grants, XP/level/skill points, quest state, and entity spawning."
+            }
+        }
+    }
+}
+
+/// Primary discovery strategy recommended for a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Playbook {
+    /// Mine static initializers, dehashed registries, reflection scans, and live engine-pack
+    /// or heap-descriptor registry walks.
+    RegistryMine,
+    /// Walk caller hops outward from imported OS/GPU/file/input/audio API boundaries.
+    StaticApi,
+    /// Perform a repeated in-game action vs. matched negative and competing control actions.
+    ActionTrace,
+    /// Narrow a changing gameplay number in memory, attach a hardware watchpoint, promote
+    /// `FieldInsn`, and fan out sibling fields through static object-graph slices.
+    ValueWatchpoint,
+}
+
+impl Playbook {
+    /// Stable snake_case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RegistryMine => "registry_mine",
+            Self::StaticApi => "static_api",
+            Self::ActionTrace => "action_trace",
+            Self::ValueWatchpoint => "value_watchpoint",
+        }
+    }
+
+    /// Short plain-English explanation of the playbook.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::RegistryMine => {
+                "Search static initializers, reflection clusters, and live descriptor/pack registries."
+            }
+            Self::StaticApi => {
+                "Trace callers upward from imported OS, graphics, file I/O, or input APIs."
+            }
+            Self::ActionTrace => {
+                "Record the action against an idle negative and competing actions to isolate the handler."
+            }
+            Self::ValueWatchpoint => {
+                "Scan the live gameplay value, capture the writing instruction with a watchpoint, and slice sibling struct fields."
+            }
+        }
+    }
+}
+
+/// Unambiguous 5-state lifecycle for every goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    /// No candidate location attached yet.
+    Pending,
+    /// Candidate location + cited static, engine-pack, or AI evidence attached.
+    Lead,
+    /// Confirmed in a live session (watchpoint, live pack/registry, or held-out comparison).
+    ObservedLive,
+    /// Explicitly approved by the maintainer after deterministic verification on the exact build.
+    Approved,
+    /// Explicitly held by the user, or auto-held due to conflict, ambiguity, or stale build.
+    Held,
+}
+
+impl GoalStatus {
+    /// Stable snake_case name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Lead => "lead",
+            Self::ObservedLive => "observed_live",
+            Self::Approved => "approved",
+            Self::Held => "held",
+        }
+    }
+
+    /// `true` when this goal is eligible for export as an active binding.
+    #[must_use]
+    pub const fn is_exportable_binding(self) -> bool {
+        matches!(self, Self::Approved)
+    }
+
+    /// `true` when this goal exports as a held tombstone rather than an active address.
+    #[must_use]
+    pub const fn is_held_tombstone(self) -> bool {
+        matches!(self, Self::Held)
+    }
+}
+
+/// Where a goal came from, keeping linked framework wishes distinguishable from built-in
+/// starter packs and private custom goals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalSource {
+    /// Imported from a linked framework's `run-directions` `wishes` list, preserving exact
+    /// wording and comparison actions.
+    FrameworkWish {
+        /// Identifier of the source `run-directions` document.
+        directions_id: String,
+        /// Action ID that triggers the wished behavior, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        /// Matched negative control action ID (for example `idle`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative: Option<String>,
+        /// Competing action IDs from the same state (for example other full-screen menus).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        competing: Vec<String>,
+        /// Number of repeated trials specified by the directions file.
+        repeats: u32,
+    },
+    /// Imported from a linked framework's `run-directions` `values` list (numbers on screen).
+    FrameworkScreenValue {
+        /// Identifier of the source `run-directions` document.
+        directions_id: String,
+        /// Where the value is shown on screen.
+        shown: String,
+        /// Suspected storage type (`i32`, `f32`, ...), when specified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_type: Option<String>,
+        /// Action IDs documented as changing the value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<String>,
+    },
+    /// Imported from a linked framework's address table (`fablex-ids.json`, `AnchorTable`,
+    /// or `requirements.json`).
+    FrameworkTableKey {
+        /// Framework library or table name (for example `fablex.core` or `fable`).
+        library: String,
+        /// Optional feature group name from `requirements.json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<String>,
+    },
+    /// Seeded from one of Sledgehammer's built-in Starter Goal Packs.
+    StarterPack {
+        /// Starter pack identifier.
+        pack: StarterPackId,
+    },
+    /// Plain-English private goal created by the developer.
+    Custom,
+}
+
+impl GoalSource {
+    /// Stable source-category key for clean-room aggregate counts.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::FrameworkWish { .. } => "framework_wish",
+            Self::FrameworkScreenValue { .. } => "framework_screen_value",
+            Self::FrameworkTableKey { .. } => "framework_table_key",
+            Self::StarterPack { .. } => "starter_pack",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Presentation ordering: framework wishes & keys first, then starter packs, then custom.
+    #[must_use]
+    pub const fn sort_rank(&self) -> u8 {
+        match self {
+            Self::FrameworkWish { .. } => 0,
+            Self::FrameworkScreenValue { .. } => 1,
+            Self::FrameworkTableKey { .. } => 2,
+            Self::StarterPack { .. } => 3,
+            Self::Custom => 4,
+        }
+    }
+}
+
+/// Provenance class of one cited evidence item on a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    /// Static structural evidence (API boundary, string ref, RTTI vtable, registrar,
+    /// reflection cluster, flow/struct slice).
+    StaticAnchor,
+    /// Disk-image engine-pack recipe walk.
+    EnginePackDisk,
+    /// AI / agent hypothesis citing local project facts (never promotes beyond `Lead`).
+    AiProposal,
+    /// Live hardware watchpoint observation (`FieldInsn` + hit proof).
+    LiveWatchpoint,
+    /// Live `loaded_image` engine-pack walk agreeing across reads.
+    LivePackAgreement,
+    /// Live heap descriptor registry scan.
+    LiveRegistry,
+    /// Held-out live differential comparison against negative/competing controls.
+    LiveDifferential,
+}
+
+impl EvidenceKind {
+    /// `true` when this evidence class represents runtime confirmation in a live game session.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::LiveWatchpoint
+                | Self::LivePackAgreement
+                | Self::LiveRegistry
+                | Self::LiveDifferential
+        )
+    }
+}
+
+/// Whether an evidence item supports or contradicts the goal's candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceStance {
+    /// Evidence supports the candidate locator or behavior.
+    Supporting,
+    /// Evidence contradicts, conflicts with, or invalidates the candidate.
+    Contradictory,
+}
+
+/// One cited technical fact attached to a goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceItem {
+    /// Stable per-goal citation identifier (for example `ev-1` or `wp:player.health`).
+    pub id: String,
+    /// Evidence provenance class.
+    pub kind: EvidenceKind,
+    /// Supporting vs. contradictory stance.
+    pub stance: EvidenceStance,
+    /// Plain-English summary of what this fact shows.
+    pub summary: String,
+    /// Clickable reference key into the project snapshot (for example `fn:0x00014200`,
+    /// `watchpoint:0`, `comparison:held-out`, `pack-recipe:0`).
+    pub source_ref: String,
+    /// Lowercase SHA-256 of the executable build this evidence was collected on.
+    pub build: String,
+    /// Optional project snapshot revision digest when collected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_revision: Option<String>,
+    /// Optional target RVA or field offset this evidence pertains to, so replacing a
+    /// contradicted candidate keeps old contradictions visible without blocking a new target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_value: Option<u32>,
+    /// `true` once the project build or snapshot revision moved past when this fact was captured.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// Technical candidate locator attached to a goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCandidate {
+    /// Target interpretation (`function`, `data`, `vtable`, `field_offset`).
+    pub kind: TargetKind,
+    /// Resolved RVA (or byte offset when `kind == FieldOffset`) on the current build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rva: Option<u32>,
+    /// Containing function RVA when `kind == FieldOffset` was observed at a `FieldInsn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_rva: Option<u32>,
+    /// Patch-resilient locators (`sledgehammer_scan::Signature`) that resolve back to `rva`.
+    #[serde(default)]
+    pub signatures: Vec<Signature>,
+    /// Optional calling convention / ABI / type contract (for example `"fn(this, i32)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// `true` if `/OPT:ICF` folded this function body with another function.
+    #[serde(default)]
+    pub icf_shared: bool,
+    /// Preferred hook mechanism (must never be `InlinePrologue` when `icf_shared` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_mechanism: Option<HookPreference>,
+    /// Exact lowercase SHA-256 build on which deterministic verification last succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_build: Option<String>,
+    /// Exact resolution, ambiguity, or conflict errors from the last verification pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_errors: Vec<String>,
+}
+
+/// Explicit maintainer sign-off record stored on an [`GoalStatus::Approved`] goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRecord {
+    /// Exact lowercase SHA-256 build approved.
+    pub build: String,
+    /// Maintainer's recorded reason for approving.
+    pub reason: String,
+    /// `true` if the maintainer explicitly acknowledged and cleared a prior `Held` status.
+    #[serde(default)]
+    pub prior_hold_acknowledged: bool,
+}
+
+/// One modding or framework discovery goal inside a [`GoalCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Goal {
+    /// Stable identifier (ASCII `[A-Za-z0-9._-:]`, for example `ui.map.open` or `rpg.currency`).
+    pub id: String,
+    /// Plain-English title shown in Desktop and CLI listings.
+    pub title: String,
+    /// Plain-English explanation of what this goal controls or provides.
+    pub description: String,
+    /// Capability domain (for example `cap.ui`, `cap.player`, `cap.render`).
+    pub domain: String,
+    /// Expected target interpretation (`function`, `data`, `vtable`, `field_offset`).
+    pub kind: TargetKind,
+    /// Provenance of the goal (framework wish, table key, starter pack, or custom).
+    pub source: GoalSource,
+    /// Recommended discovery playbook.
+    pub playbook: Playbook,
+    /// Current unambiguous lifecycle state.
+    pub status: GoalStatus,
+    /// Attached candidate locator, once proposed or observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<GoalCandidate>,
+    /// All supporting and contradictory technical citations (kept visible even when stale).
+    #[serde(default)]
+    pub evidence: Vec<EvidenceItem>,
+    /// Plain-English reason why this goal is [`GoalStatus::Held`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
+    /// Previous build digest if this goal was auto-held due to a build update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_from_build: Option<String>,
+    /// Explicit maintainer approval record (present only when [`GoalStatus::Approved`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRecord>,
+}
+
+/// Computed diagnostic guidance for one [`Goal`] (missing evidence, conflicts, next step).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAssessment {
+    /// Plain-English list of evidence or verification steps still missing.
+    pub missing_evidence: Vec<String>,
+    /// Concrete recommended next check tailored to the goal's playbook and state.
+    pub next_check: String,
+    /// `true` if at least one non-stale supporting live observation exists on the current build.
+    pub has_live_evidence: bool,
+    /// `true` if any contradictory evidence exists on the goal (active or historical).
+    pub has_contradictions: bool,
+    /// `true` if any evidence item is marked stale.
+    pub has_stale_evidence: bool,
+    /// `true` if the candidate's locators resolved uniquely on the current build.
+    pub locator_verified_on_build: bool,
+    /// `true` if `approve_goal` can succeed right now (assuming hold acknowledgement if held).
+    pub ready_to_approve: bool,
+}
+
+/// Shareable clean-room aggregate counts for a [`GoalCatalog`] (zero game strings or RVAs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCatalogCounts {
+    /// Total goals in the catalog.
+    pub total: usize,
+    /// Goal counts grouped by [`GoalStatus`].
+    pub by_status: BTreeMap<GoalStatus, usize>,
+    /// Goal counts grouped by [`Playbook`].
+    pub by_playbook: BTreeMap<Playbook, usize>,
+    /// Goal counts grouped by fixed source category (`framework_wish`, `starter_pack`, ...).
+    pub by_source: BTreeMap<String, usize>,
+    /// Goals carrying contradictory evidence or locator verification errors.
+    pub with_conflicts: usize,
+    /// Goals carrying stale evidence from an older build or project revision.
+    pub stale: usize,
+    /// Goals eligible for export as active bindings (`Approved`).
+    pub exportable_approved: usize,
+    /// Goals exported as held tombstones (`Held`).
+    pub exportable_held: usize,
+}
+
+/// Summary returned by [`GoalCatalog::reconcile_project`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileSummary {
+    /// `true` if the project's main executable SHA-256 changed.
+    pub build_changed: bool,
+    /// `true` if the project's disk snapshot revision changed.
+    pub revision_changed: bool,
+    /// Goal IDs automatically transitioned from `Approved` to `Held` due to build change.
+    pub auto_held_goals: Vec<String>,
+    /// Number of evidence items newly marked stale.
+    pub stale_evidence_marked: usize,
+}
+
+/// Summary returned when importing wishes, table keys, or starter packs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    /// New goals added.
+    pub added: usize,
+    /// Existing framework goals whose metadata was refreshed without dropping evidence.
+    pub updated: usize,
+    /// Existing goals left untouched (already present).
+    pub skipped_existing: usize,
+}
+
+/// Outcome of deterministic locator verification on one goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyGoalResult {
+    /// Verified goal identifier.
+    pub goal_id: String,
+    /// `true` when every signature resolved uniquely and agreed on the exact PE image.
+    pub ok: bool,
+    /// Unanimously resolved RVA (or field offset), when `ok` is `true`.
+    pub resolved_value: Option<u32>,
+    /// Concrete verification failures, if any.
+    pub errors: Vec<String>,
+    /// `true` if an `Approved` goal was auto-held because verification failed.
+    pub auto_held: bool,
+}
+
+/// Per-project Goal Catalog (`sledgehammer.goals/1`), stored privately at `<project>/goals.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCatalog {
+    /// Always [`GOALS_SCHEMA`].
+    pub schema: String,
+    /// Exact lowercase SHA-256 of the project's main executable.
+    pub build: String,
+    /// Last reconciled project snapshot revision digest, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_revision: Option<String>,
+    /// Optional linked framework identifier (for example `fable-ext`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework_id: Option<String>,
+    /// Built-in starter packs enabled on this project.
+    #[serde(default)]
+    pub enabled_packs: Vec<StarterPackId>,
+    /// Ordered goals (framework wishes & keys first, then starter packs, then custom).
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+}
+
+/// Classifies a plain-English custom goal into the best matching [`Playbook`] and
+/// default [`TargetKind`].
+#[must_use]
+pub fn classify_custom_goal(
+    title: &str,
+    description: &str,
+    kind_hint: Option<TargetKind>,
+) -> (Playbook, TargetKind) {
+    let haystack = format!("{} {}", title, description).to_ascii_lowercase();
+
+    let contains_any = |terms: &[&str]| terms.iter().any(|t| haystack.contains(t));
+
+    if contains_any(&[
+        "health",
+        "hp",
+        "stamina",
+        "mana",
+        "ammo",
+        "money",
+        "gold",
+        "currency",
+        "eddies",
+        "credit",
+        "xp",
+        "experience",
+        "level",
+        "skill point",
+        "perk point",
+        "attribute",
+        "immortal",
+        "god mode",
+        "invincible",
+        "damage",
+        "position",
+        "coord",
+        "camera",
+        "transform",
+        "weight",
+        "carry capacity",
+        "local player",
+    ]) {
+        let kind = kind_hint.unwrap_or_else(|| {
+            if contains_any(&["local player", "camera", "transform"]) {
+                TargetKind::Data
+            } else {
+                TargetKind::FieldOffset
+            }
+        });
+        return (Playbook::ValueWatchpoint, kind);
+    }
+
+    if contains_any(&[
+        "reflection",
+        "rtti",
+        "native",
+        "script",
+        "console",
+        "cvar",
+        "command",
+        "quest",
+        "spawn",
+        "give item",
+        "add item",
+        "inventory",
+        "cheat",
+        "registry",
+        "table",
+    ]) {
+        let kind = kind_hint.unwrap_or_else(|| {
+            if contains_any(&["reflection table", "type table"]) {
+                TargetKind::Data
+            } else {
+                TargetKind::Function
+            }
+        });
+        return (Playbook::RegistryMine, kind);
+    }
+
+    if contains_any(&[
+        "render",
+        "frame",
+        "present",
+        "swapchain",
+        "dxgi",
+        "d3d12",
+        "tick",
+        "file",
+        "asset",
+        "load",
+        "save",
+        "audio",
+        "sound",
+        "network",
+        "socket",
+        "window",
+        "xinput",
+        "input",
+    ]) {
+        return (
+            Playbook::StaticApi,
+            kind_hint.unwrap_or(TargetKind::Function),
+        );
+    }
+
+    if kind_hint == Some(TargetKind::FieldOffset) {
+        return (Playbook::ValueWatchpoint, TargetKind::FieldOffset);
+    }
+
+    (
+        Playbook::ActionTrace,
+        kind_hint.unwrap_or(TargetKind::Function),
+    )
+}
+
+/// Returns the built-in goals belonging to `pack`.
+#[must_use]
+pub fn starter_pack_goals(pack: StarterPackId) -> Vec<Goal> {
+    let make = |id: &str,
+                title: &str,
+                description: &str,
+                domain: &str,
+                kind: TargetKind,
+                playbook: Playbook| Goal {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        domain: domain.to_owned(),
+        kind,
+        source: GoalSource::StarterPack { pack },
+        playbook,
+        status: GoalStatus::Pending,
+        candidate: None,
+        evidence: Vec::new(),
+        hold_reason: None,
+        held_from_build: None,
+        approval: None,
+    };
+
+    match pack {
+        StarterPackId::Jackpot => vec![
+            make(
+                "jackpot.reflection_table",
+                "Engine reflection table",
+                "Locate the engine's runtime type/property reflection registry to name classes and struct fields in bulk.",
+                "cap.engine",
+                TargetKind::Data,
+                Playbook::RegistryMine,
+            ),
+            make(
+                "jackpot.script_registry",
+                "Script / native function registry",
+                "Locate the startup or heap-populated native/script function registration table.",
+                "cap.script",
+                TargetKind::Function,
+                Playbook::RegistryMine,
+            ),
+            make(
+                "jackpot.console_registrar",
+                "Console command registrar",
+                "Locate the console command / CVar registrar so built-in debug and gameplay commands are enumerated.",
+                "cap.console",
+                TargetKind::Function,
+                Playbook::RegistryMine,
+            ),
+        ],
+        StarterPackId::CoreFramework => vec![
+            make(
+                "core.frame_tick",
+                "Frame / render tick",
+                "Main per-frame render or simulation loop entry near the DXGI/D3D12 present boundary.",
+                "cap.render",
+                TargetKind::Function,
+                Playbook::StaticApi,
+            ),
+            make(
+                "core.asset_loader",
+                "File / asset loader",
+                "Core archive or asset loading entry point above OS file I/O boundaries.",
+                "cap.io",
+                TargetKind::Function,
+                Playbook::StaticApi,
+            ),
+            make(
+                "core.save_load",
+                "Save / load boundary",
+                "Function entered when saving or loading a game state.",
+                "cap.save",
+                TargetKind::Function,
+                Playbook::StaticApi,
+            ),
+            make(
+                "core.pause_menu",
+                "Pause / menu state",
+                "Handler or state toggle controlling the game's pause and top-level menus.",
+                "cap.ui",
+                TargetKind::Function,
+                Playbook::ActionTrace,
+            ),
+            make(
+                "core.local_player",
+                "Local player pointer",
+                "Global pointer or accessor yielding the active local player object.",
+                "cap.player",
+                TargetKind::Data,
+                Playbook::ValueWatchpoint,
+            ),
+            make(
+                "core.camera_transform",
+                "World / camera transform",
+                "Active world camera object or transform struct.",
+                "cap.camera",
+                TargetKind::Data,
+                Playbook::ValueWatchpoint,
+            ),
+        ],
+        StarterPackId::RpgStarter => vec![
+            make(
+                "rpg.health_damage",
+                "Health & damage (Immortality)",
+                "Player health field or damage-application function used to inspect or prevent incoming damage.",
+                "cap.player",
+                TargetKind::FieldOffset,
+                Playbook::ValueWatchpoint,
+            ),
+            make(
+                "rpg.currency",
+                "Currency / money (Add money)",
+                "Player currency balance field or add/spend currency routine.",
+                "cap.economy",
+                TargetKind::FieldOffset,
+                Playbook::ValueWatchpoint,
+            ),
+            make(
+                "rpg.inventory_give",
+                "Inventory / item grant (Give item)",
+                "Inventory manager routine that adds or spawns an item into the player's inventory.",
+                "cap.inventory",
+                TargetKind::Function,
+                Playbook::RegistryMine,
+            ),
+            make(
+                "rpg.progression",
+                "Progression (XP / Level / Skill points)",
+                "Player experience, level, or unspent skill/perk points field and writer.",
+                "cap.player",
+                TargetKind::FieldOffset,
+                Playbook::ValueWatchpoint,
+            ),
+            make(
+                "rpg.quest_state",
+                "Quest state (Start / advance quest)",
+                "Quest system manager or script routine that initiates or updates quest objectives.",
+                "cap.quest",
+                TargetKind::Function,
+                Playbook::RegistryMine,
+            ),
+            make(
+                "rpg.entity_spawn",
+                "Entity spawn (Spawn item / NPC)",
+                "World entity spawner used to instantiate items, props, or NPCs.",
+                "cap.world",
+                TargetKind::Function,
+                Playbook::RegistryMine,
+            ),
+        ],
+    }
+}
+
+impl GoalCatalog {
+    /// Creates an empty goal catalog bound to `build` (lowercase 64-hex SHA-256).
+    ///
+    /// # Errors
+    /// Rejects malformed SHA-256 build digests.
+    pub fn new_empty(build: &str, project_revision: Option<String>) -> Result<Self, String> {
+        let lower = build.to_ascii_lowercase();
+        if !is_valid_sha256(&lower) {
+            return Err(format!("goals: invalid build SHA-256 '{build}'"));
+        }
+        Ok(Self {
+            schema: GOALS_SCHEMA.to_owned(),
+            build: lower,
+            project_revision,
+            framework_id: None,
+            enabled_packs: Vec::new(),
+            goals: Vec::new(),
+        })
+    }
+
+    /// Creates a new goal catalog with the default [`StarterPackId::Jackpot`] pack enabled.
+    ///
+    /// # Errors
+    /// Rejects malformed SHA-256 build digests.
+    pub fn new_with_defaults(
+        build: &str,
+        project_revision: Option<String>,
+    ) -> Result<Self, String> {
+        let mut catalog = Self::new_empty(build, project_revision)?;
+        catalog.add_starter_pack(StarterPackId::Jackpot);
+        Ok(catalog)
+    }
+
+    /// Parses and validates a serialized `sledgehammer.goals/1` JSON document.
+    ///
+    /// # Errors
+    /// Rejects malformed JSON, unsupported schemas, or violated lifecycle invariants.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_GOALS_BYTES {
+            return Err(format!(
+                "goals file exceeds {} MiB limit",
+                MAX_GOALS_BYTES / (1024 * 1024)
+            ));
+        }
+        let catalog: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid goals JSON: {e}"))?;
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Checks every structural and lifecycle invariant on this catalog.
+    ///
+    /// # Errors
+    /// Returns the first broken invariant.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != GOALS_SCHEMA {
+            return Err(format!(
+                "unsupported goals schema '{}' (expected '{GOALS_SCHEMA}')",
+                self.schema
+            ));
+        }
+        if !is_valid_sha256(&self.build) {
+            return Err(format!("invalid goals build SHA-256 '{}'", self.build));
+        }
+        if self.goals.len() > MAX_GOALS {
+            return Err(format!(
+                "goals catalog exceeds maximum of {MAX_GOALS} goals"
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        for goal in &self.goals {
+            validate_id(&goal.id).map_err(|e| format!("goal '{}': {e}", goal.id))?;
+            if !seen_ids.insert(goal.id.as_str()) {
+                return Err(format!("duplicate goal id '{}'", goal.id));
+            }
+            if goal.title.trim().is_empty() {
+                return Err(format!("goal '{}' has an empty title", goal.id));
+            }
+            validate_domain(&goal.domain).map_err(|e| format!("goal '{}' domain: {e}", goal.id))?;
+            if goal.evidence.len() > MAX_EVIDENCE_PER_GOAL {
+                return Err(format!(
+                    "goal '{}' exceeds {MAX_EVIDENCE_PER_GOAL} evidence items",
+                    goal.id
+                ));
+            }
+            let mut seen_ev = BTreeSet::new();
+            for ev in &goal.evidence {
+                if ev.id.trim().is_empty() || !seen_ev.insert(ev.id.as_str()) {
+                    return Err(format!(
+                        "goal '{}' has missing or duplicate evidence id '{}'",
+                        goal.id, ev.id
+                    ));
+                }
+                if ev.summary.trim().is_empty() || ev.source_ref.trim().is_empty() {
+                    return Err(format!(
+                        "goal '{}' evidence '{}' needs non-empty summary and source_ref",
+                        goal.id, ev.id
+                    ));
+                }
+                if !is_valid_sha256(&ev.build) {
+                    return Err(format!(
+                        "goal '{}' evidence '{}' has invalid build SHA-256 '{}'",
+                        goal.id, ev.id, ev.build
+                    ));
+                }
+            }
+            if let Some(cand) = &goal.candidate {
+                if cand.kind != goal.kind {
+                    return Err(format!(
+                        "goal '{}' candidate kind '{}' disagrees with goal kind '{}'",
+                        goal.id,
+                        cand.kind.as_str(),
+                        goal.kind.as_str()
+                    ));
+                }
+                if cand.signatures.len() > MAX_SIGNATURES_PER_GOAL {
+                    return Err(format!(
+                        "goal '{}' candidate exceeds {MAX_SIGNATURES_PER_GOAL} signatures",
+                        goal.id
+                    ));
+                }
+                for (idx, sig) in cand.signatures.iter().enumerate() {
+                    sig.validate()
+                        .map_err(|e| format!("goal '{}' signature #{idx}: {e}", goal.id))?;
+                    if sig.is_field() != (cand.kind == TargetKind::FieldOffset) {
+                        return Err(format!(
+                            "goal '{}' signature #{idx} does not match target kind '{}'",
+                            goal.id,
+                            cand.kind.as_str()
+                        ));
+                    }
+                }
+                if cand.hook_mechanism == Some(HookPreference::InlinePrologue) {
+                    if cand.kind != TargetKind::Function {
+                        return Err(format!(
+                            "goal '{}' cannot use inline_prologue on '{}'",
+                            goal.id,
+                            cand.kind.as_str()
+                        ));
+                    }
+                    if cand.icf_shared {
+                        return Err(format!(
+                            "goal '{}' cannot use inline_prologue on an icf_shared target",
+                            goal.id
+                        ));
+                    }
+                }
+            }
+
+            match goal.status {
+                GoalStatus::Pending => {
+                    if goal.approval.is_some() {
+                        return Err(format!(
+                            "pending goal '{}' must not carry an approval record",
+                            goal.id
+                        ));
+                    }
+                }
+                GoalStatus::Lead | GoalStatus::ObservedLive => {
+                    if goal.candidate.is_none() {
+                        return Err(format!(
+                            "{} goal '{}' must have a candidate locator",
+                            goal.status.as_str(),
+                            goal.id
+                        ));
+                    }
+                    if goal.approval.is_some() {
+                        return Err(format!(
+                            "{} goal '{}' must not carry an approval record",
+                            goal.status.as_str(),
+                            goal.id
+                        ));
+                    }
+                    if goal.status == GoalStatus::ObservedLive
+                        && !goal
+                            .evidence
+                            .iter()
+                            .any(|e| e.stance == EvidenceStance::Supporting && e.kind.is_live())
+                    {
+                        return Err(format!(
+                            "observed_live goal '{}' requires at least one supporting live observation",
+                            goal.id
+                        ));
+                    }
+                }
+                GoalStatus::Approved => {
+                    let Some(approval) = &goal.approval else {
+                        return Err(format!(
+                            "approved goal '{}' is missing an approval record",
+                            goal.id
+                        ));
+                    };
+                    if approval.reason.trim().is_empty() || approval.build != self.build {
+                        return Err(format!(
+                            "approved goal '{}' approval record must match build {} with non-empty reason",
+                            goal.id, self.build
+                        ));
+                    }
+                    let Some(cand) = &goal.candidate else {
+                        return Err(format!(
+                            "approved goal '{}' is missing a verified candidate",
+                            goal.id
+                        ));
+                    };
+                    if cand.verified_build.as_deref() != Some(self.build.as_str())
+                        || !cand.verification_errors.is_empty()
+                        || cand.signatures.is_empty()
+                    {
+                        return Err(format!(
+                            "approved goal '{}' must have signatures verified on build {}",
+                            goal.id, self.build
+                        ));
+                    }
+                    let has_supporting = goal.evidence.iter().any(|e| {
+                        e.stance == EvidenceStance::Supporting && e.build == self.build && !e.stale
+                    });
+                    if !has_supporting {
+                        return Err(format!(
+                            "approved goal '{}' requires non-stale supporting evidence on build {}",
+                            goal.id, self.build
+                        ));
+                    }
+                }
+                GoalStatus::Held => {
+                    if goal
+                        .hold_reason
+                        .as_deref()
+                        .is_none_or(|r| r.trim().is_empty())
+                    {
+                        return Err(format!(
+                            "held goal '{}' must record a non-empty hold_reason",
+                            goal.id
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds a goal by stable ID.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&Goal> {
+        self.goals.iter().find(|g| g.id == id)
+    }
+
+    /// Finds a mutable goal by stable ID.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Goal> {
+        self.goals.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Keeps goals deterministically ordered: framework wishes & keys first, then starter
+    /// packs, then custom goals—preserving insertion order within each group.
+    fn sort_goals_by_source_priority(&mut self) {
+        self.goals.sort_by_key(|g| g.source.sort_rank());
+    }
+
+    /// Imports wishes and screen values from a framework's validated [`Directions`] file.
+    ///
+    /// Framework wishes always appear ahead of Starter Packs and Custom Goals, preserving
+    /// each framework's exact wording, domain, and comparison controls (`negative` +
+    /// `competing`). Re-importing refreshes framework wording without discarding existing
+    /// evidence, candidate locators, approvals, or holds.
+    pub fn import_run_directions(&mut self, directions: &Directions) -> ImportReport {
+        let mut report = ImportReport::default();
+
+        for wish in &directions.wishes {
+            let domain = normalize_domain(&wish.domain, "cap.gameplay");
+            let source = GoalSource::FrameworkWish {
+                directions_id: directions.id.clone(),
+                action: wish.action.clone(),
+                negative: wish.negative.clone(),
+                competing: wish.competing.clone(),
+                repeats: wish.repeats,
+            };
+            let title = humanize_id(&wish.id);
+            if let Some(existing) = self.get_mut(&wish.id) {
+                existing.description.clone_from(&wish.note);
+                existing.domain = domain;
+                existing.source = source;
+                existing.playbook = Playbook::ActionTrace;
+                report.updated += 1;
+            } else if self.goals.len() < MAX_GOALS {
+                self.goals.push(Goal {
+                    id: wish.id.clone(),
+                    title,
+                    description: wish.note.clone(),
+                    domain,
+                    kind: TargetKind::Function,
+                    source,
+                    playbook: Playbook::ActionTrace,
+                    status: GoalStatus::Pending,
+                    candidate: None,
+                    evidence: Vec::new(),
+                    hold_reason: None,
+                    held_from_build: None,
+                    approval: None,
+                });
+                report.added += 1;
+            }
+        }
+
+        for val in &directions.values {
+            let changes: Vec<String> = val.changes.iter().map(|c| c.action.clone()).collect();
+            let source = GoalSource::FrameworkScreenValue {
+                directions_id: directions.id.clone(),
+                shown: val.shown.clone(),
+                value_type: val.ty.clone(),
+                changes,
+            };
+            let title = humanize_id(&val.id);
+            let description = match &val.ty {
+                Some(ty) => format!("{} (expected type: {ty})", val.shown),
+                None => val.shown.clone(),
+            };
+            if let Some(existing) = self.get_mut(&val.id) {
+                existing.description = description;
+                existing.source = source;
+                existing.playbook = Playbook::ValueWatchpoint;
+                report.updated += 1;
+            } else if self.goals.len() < MAX_GOALS {
+                self.goals.push(Goal {
+                    id: val.id.clone(),
+                    title,
+                    description,
+                    domain: infer_domain_from_id(&val.id),
+                    kind: TargetKind::FieldOffset,
+                    source,
+                    playbook: Playbook::ValueWatchpoint,
+                    status: GoalStatus::Pending,
+                    candidate: None,
+                    evidence: Vec::new(),
+                    hold_reason: None,
+                    held_from_build: None,
+                    approval: None,
+                });
+                report.added += 1;
+            }
+        }
+
+        self.sort_goals_by_source_priority();
+        report
+    }
+
+    /// Imports existing symbol keys from a linked framework's requirements file
+    /// (`sledgehammer.requirements`), [`AnchorTable`], or `fablex-ids.json`-style table
+    /// (`{ format: 1, game, ids: { ... } }`).
+    ///
+    /// # Errors
+    /// Rejects invalid JSON or unrecognized table formats.
+    pub fn import_framework_table_bytes(&mut self, bytes: &[u8]) -> Result<ImportReport, String> {
+        let mut report = ImportReport::default();
+
+        // 1. Try `sledgehammer_scan::package::Requirements`.
+        if let Ok(req) = serde_json::from_slice::<Requirements>(bytes) {
+            for feature in &req.features {
+                for dep in &feature.dependencies {
+                    let Some(key) = dep.key.as_deref() else {
+                        continue;
+                    };
+                    if validate_id(key).is_err() {
+                        continue;
+                    }
+                    let domain = normalize_domain(&dep.domain, &infer_domain_from_id(key));
+                    let playbook = playbook_for_table_key(key, dep.kind);
+                    let source = GoalSource::FrameworkTableKey {
+                        library: req.library.clone(),
+                        feature: Some(feature.name.clone()),
+                    };
+                    self.upsert_table_key(
+                        key,
+                        &humanize_id(key),
+                        &format!("Required by {} ({})", req.library, feature.name),
+                        &domain,
+                        dep.kind,
+                        playbook,
+                        source,
+                        &mut report,
+                    );
+                }
+            }
+            self.sort_goals_by_source_priority();
+            return Ok(report);
+        }
+
+        // 2. Try `sledgehammer_scan::AnchorTable`.
+        if let Ok(table) = serde_json::from_slice::<AnchorTable>(bytes) {
+            for (key, anchor) in &table.anchors {
+                if validate_id(key).is_err() {
+                    continue;
+                }
+                let domain = normalize_domain(
+                    anchor.domain.as_deref().unwrap_or(""),
+                    &infer_domain_from_id(key),
+                );
+                let playbook = playbook_for_table_key(key, anchor.kind);
+                let description = format!("Anchor key '{key}' from framework table.");
+                self.upsert_table_key(
+                    key,
+                    &humanize_id(key),
+                    &description,
+                    &domain,
+                    anchor.kind,
+                    playbook,
+                    GoalSource::FrameworkTableKey {
+                        library: self
+                            .framework_id
+                            .clone()
+                            .unwrap_or_else(|| "framework".to_owned()),
+                        feature: None,
+                    },
+                    &mut report,
+                );
+            }
+            self.sort_goals_by_source_priority();
+            return Ok(report);
+        }
+
+        // 3. Try `fablex-ids.json` style (`{ format, game?, ids: { "<key>": { ... } } }`).
+        let doc: Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid framework table JSON: {e}"))?;
+        let Some(ids_obj) = doc.get("ids").and_then(Value::as_object) else {
+            return Err(
+                "unrecognized framework table JSON (expected requirements, AnchorTable, or { \"ids\": { ... } })"
+                    .into(),
+            );
+        };
+        let library = doc
+            .get("library")
+            .or_else(|| doc.get("game"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.framework_id.clone())
+            .unwrap_or_else(|| "framework".to_owned());
+
+        for (key, meta) in ids_obj {
+            if validate_id(key).is_err() {
+                continue;
+            }
+            let kind = meta
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(parse_target_kind)
+                .unwrap_or(TargetKind::Function);
+            let domain = normalize_domain(
+                meta.get("domain").and_then(Value::as_str).unwrap_or(""),
+                &infer_domain_from_id(key),
+            );
+            let description = meta
+                .get("description")
+                .or_else(|| meta.get("note"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(
+                    || format!("Tracked key '{key}' from {library}."),
+                    str::to_owned,
+                );
+            let playbook = playbook_for_table_key(key, kind);
+            self.upsert_table_key(
+                key,
+                &humanize_id(key),
+                &description,
+                &domain,
+                kind,
+                playbook,
+                GoalSource::FrameworkTableKey {
+                    library: library.clone(),
+                    feature: None,
+                },
+                &mut report,
+            );
+        }
+        self.sort_goals_by_source_priority();
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_table_key(
+        &mut self,
+        key: &str,
+        title: &str,
+        description: &str,
+        domain: &str,
+        kind: TargetKind,
+        playbook: Playbook,
+        source: GoalSource,
+        report: &mut ImportReport,
+    ) {
+        if let Some(existing) = self.get_mut(key) {
+            // Preserve richer framework wish / screen-value metadata when already imported.
+            if matches!(
+                existing.source,
+                GoalSource::FrameworkWish { .. } | GoalSource::FrameworkScreenValue { .. }
+            ) {
+                report.skipped_existing += 1;
+            } else {
+                existing.description = description.to_owned();
+                existing.domain = domain.to_owned();
+                existing.source = source;
+                report.updated += 1;
+            }
+        } else if self.goals.len() < MAX_GOALS {
+            self.goals.push(Goal {
+                id: key.to_owned(),
+                title: title.to_owned(),
+                description: description.to_owned(),
+                domain: domain.to_owned(),
+                kind,
+                source,
+                playbook,
+                status: GoalStatus::Pending,
+                candidate: None,
+                evidence: Vec::new(),
+                hold_reason: None,
+                held_from_build: None,
+                approval: None,
+            });
+            report.added += 1;
+        }
+    }
+
+    /// Adds all goals from a built-in [`StarterPackId`] (idempotent).
+    pub fn add_starter_pack(&mut self, pack: StarterPackId) -> ImportReport {
+        let mut report = ImportReport::default();
+        if !self.enabled_packs.contains(&pack) {
+            self.enabled_packs.push(pack);
+        }
+        for goal in starter_pack_goals(pack) {
+            if self.get(&goal.id).is_some() {
+                report.skipped_existing += 1;
+                continue;
+            }
+            if self.goals.len() >= MAX_GOALS {
+                break;
+            }
+            self.goals.push(goal);
+            report.added += 1;
+        }
+        self.sort_goals_by_source_priority();
+        report
+    }
+
+    /// Adds a private plain-English custom goal and auto-classifies its playbook.
+    ///
+    /// # Errors
+    /// Rejects empty titles, invalid IDs/domains, duplicate IDs, or catalog overflow.
+    pub fn add_custom_goal(
+        &mut self,
+        id: Option<&str>,
+        title: &str,
+        description: &str,
+        domain: Option<&str>,
+        kind_hint: Option<TargetKind>,
+    ) -> Result<&Goal, String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("custom goal requires a non-empty title".into());
+        }
+        if self.goals.len() >= MAX_GOALS {
+            return Err(format!("goal catalog reached limit of {MAX_GOALS} goals"));
+        }
+        let goal_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                validate_id(explicit)?;
+                explicit.to_owned()
+            }
+            None => self.unique_custom_id(title),
+        };
+        if self.get(&goal_id).is_some() {
+            return Err(format!("goal '{goal_id}' already exists"));
+        }
+        let desc = if description.trim().is_empty() {
+            title.to_owned()
+        } else {
+            description.trim().to_owned()
+        };
+        let (playbook, kind) = classify_custom_goal(title, &desc, kind_hint);
+        let domain = match domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                validate_domain(explicit)?;
+                explicit.to_owned()
+            }
+            None => infer_domain_from_id(&goal_id),
+        };
+        self.goals.push(Goal {
+            id: goal_id.clone(),
+            title: title.to_owned(),
+            description: desc,
+            domain,
+            kind,
+            source: GoalSource::Custom,
+            playbook,
+            status: GoalStatus::Pending,
+            candidate: None,
+            evidence: Vec::new(),
+            hold_reason: None,
+            held_from_build: None,
+            approval: None,
+        });
+        self.sort_goals_by_source_priority();
+        Ok(self.get(&goal_id).expect("just inserted"))
+    }
+
+    fn unique_custom_id(&self, title: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_sep = false;
+        for ch in title.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            } else if !prev_sep && !slug.is_empty() {
+                slug.push('_');
+                prev_sep = true;
+            }
+            if slug.len() >= 48 {
+                break;
+            }
+        }
+        let trimmed = slug.trim_matches('_');
+        let base = if trimmed.is_empty() {
+            "custom.goal".to_owned()
+        } else {
+            format!("custom.{trimmed}")
+        };
+        if self.get(&base).is_none() {
+            return base;
+        }
+        for n in 2..=9_999 {
+            let candidate = format!("{base}_{n}");
+            if self.get(&candidate).is_none() {
+                return candidate;
+            }
+        }
+        format!("{base}_overflow")
+    }
+
+    /// Attaches a proposed candidate locator + cited evidence to a goal.
+    ///
+    /// * Moves `Pending` → `Lead` (never directly to `ObservedLive` or `Approved`).
+    /// * Never silently reopens a [`GoalStatus::Held`] goal.
+    /// * If a new proposal conflicts with an existing `ObservedLive` or `Approved` candidate's
+    ///   location, appends a [`EvidenceStance::Contradictory`] record and auto-holds the goal.
+    ///
+    /// # Errors
+    /// Rejects unknown goal IDs, empty evidence, invalid signatures, or kind/build mismatches.
+    pub fn propose_lead(
+        &mut self,
+        goal_id: &str,
+        mut candidate: GoalCandidate,
+        evidence: Vec<EvidenceItem>,
+    ) -> Result<&Goal, String> {
+        if evidence.is_empty() {
+            return Err(format!(
+                "goal '{goal_id}': cannot attach a lead without cited evidence"
+            ));
+        }
+        let build = self.build.clone();
+        let revision = self.project_revision.clone();
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+
+        if candidate.kind != goal.kind {
+            return Err(format!(
+                "goal '{goal_id}': candidate kind '{}' disagrees with goal kind '{}'",
+                candidate.kind.as_str(),
+                goal.kind.as_str()
+            ));
+        }
+        validate_candidate_shape(goal_id, &candidate)?;
+        // A proposal alone never claims verification until `verify_goal` runs on the image.
+        candidate.verified_build = None;
+        candidate.verification_errors.clear();
+
+        let prior_rva = goal.candidate.as_ref().and_then(|c| c.rva);
+        let new_rva = candidate.rva;
+        let conflicts_with_live_or_approved =
+            matches!(goal.status, GoalStatus::ObservedLive | GoalStatus::Approved)
+                && prior_rva.is_some()
+                && new_rva.is_some()
+                && prior_rva != new_rva;
+
+        for mut item in evidence {
+            validate_evidence_item(goal_id, &item, &build)?;
+            if item.project_revision.is_none() {
+                item.project_revision.clone_from(&revision);
+            }
+            if item.target_value.is_none() {
+                item.target_value = new_rva;
+            }
+            append_evidence(goal, item)?;
+        }
+
+        if conflicts_with_live_or_approved {
+            let old_v = prior_rva.unwrap_or(0);
+            let new_v = new_rva.unwrap_or(0);
+            let conflict_id = next_auto_evidence_id(goal, "conflict");
+            append_evidence(
+                goal,
+                EvidenceItem {
+                    id: conflict_id,
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Contradictory,
+                    summary: format!(
+                        "Competing proposal at 0x{new_v:X} disagrees with prior location 0x{old_v:X}."
+                    ),
+                    source_ref: format!("fn:0x{new_v:08X}"),
+                    build: build.clone(),
+                    project_revision: revision,
+                    target_value: prior_rva,
+                    stale: false,
+                },
+            )?;
+            goal.approval = None;
+            goal.status = GoalStatus::Held;
+            goal.hold_reason = Some(format!(
+                "Conflicting candidate locations (0x{old_v:X} vs 0x{new_v:X}); inspect evidence before re-approving."
+            ));
+        } else {
+            goal.candidate = Some(candidate);
+            if goal.status == GoalStatus::Pending {
+                goal.status = GoalStatus::Lead;
+            }
+            // If `Held`, stay `Held` so a held ID is never silently reopened.
+        }
+
+        Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Records live runtime confirmation (or contradiction) from a watchpoint, live engine
+    /// pack walk, live descriptor registry, or held-out differential comparison.
+    ///
+    /// * Supporting live evidence transitions `Pending` / `Lead` → `ObservedLive`.
+    /// * Contradictory live evidence stays visible and auto-holds `ObservedLive` / `Approved`.
+    /// * Never silently reopens a [`GoalStatus::Held`] goal.
+    ///
+    /// # Errors
+    /// Rejects unknown goal IDs, non-live evidence kinds, missing candidate on supporting
+    /// promotion, or build/shape mismatches.
+    pub fn record_live_observation(
+        &mut self,
+        goal_id: &str,
+        candidate_update: Option<GoalCandidate>,
+        mut evidence: EvidenceItem,
+    ) -> Result<&Goal, String> {
+        if !evidence.kind.is_live() {
+            return Err(format!(
+                "goal '{goal_id}': record_live_observation requires a live evidence kind"
+            ));
+        }
+        let build = self.build.clone();
+        let revision = self.project_revision.clone();
+        validate_evidence_item(goal_id, &evidence, &build)?;
+        if evidence.project_revision.is_none() {
+            evidence.project_revision.clone_from(&revision);
+        }
+
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+
+        if let Some(mut cand) = candidate_update {
+            if cand.kind != goal.kind {
+                return Err(format!(
+                    "goal '{goal_id}': candidate kind '{}' disagrees with goal kind '{}'",
+                    cand.kind.as_str(),
+                    goal.kind.as_str()
+                ));
+            }
+            validate_candidate_shape(goal_id, &cand)?;
+            cand.verified_build = None;
+            cand.verification_errors.clear();
+            if evidence.target_value.is_none() {
+                evidence.target_value = cand.rva;
+            }
+            goal.candidate = Some(cand);
+        } else if evidence.target_value.is_none() {
+            evidence.target_value = goal.candidate.as_ref().and_then(|c| c.rva);
+        }
+
+        let stance = evidence.stance;
+        let summary = evidence.summary.clone();
+        append_evidence(goal, evidence)?;
+
+        match stance {
+            EvidenceStance::Supporting => {
+                if goal.candidate.is_none() {
+                    return Err(format!(
+                        "goal '{goal_id}': supporting live observation requires an attached candidate"
+                    ));
+                }
+                if matches!(goal.status, GoalStatus::Pending | GoalStatus::Lead) {
+                    goal.status = GoalStatus::ObservedLive;
+                }
+            }
+            EvidenceStance::Contradictory => {
+                if matches!(goal.status, GoalStatus::ObservedLive | GoalStatus::Approved) {
+                    goal.approval = None;
+                    goal.status = GoalStatus::Held;
+                    goal.hold_reason = Some(format!("Contradictory live observation: {summary}"));
+                }
+            }
+        }
+
+        Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Deterministically resolves every signature on one goal's candidate against `image`.
+    ///
+    /// Checks uniqueness, unanimous agreement across all signatures, [`TargetKind::check`],
+    /// and `/OPT:ICF` hook-mechanism safety. If an [`GoalStatus::Approved`] goal fails
+    /// verification, it is automatically placed on [`GoalStatus::Held`].
+    ///
+    /// # Errors
+    /// Returns an error if `goal_id` is unknown or `build_sha256` does not match the catalog.
+    pub fn verify_goal(
+        &mut self,
+        goal_id: &str,
+        image: &PeImage<'_>,
+        build_sha256: &str,
+    ) -> Result<VerifyGoalResult, String> {
+        let build = build_sha256.to_ascii_lowercase();
+        if build != self.build {
+            return Err(format!(
+                "verify_goal build '{build}' does not match catalog build '{}'",
+                self.build
+            ));
+        }
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+
+        let mut errors = Vec::new();
+        let mut resolved_value = None;
+        let mut auto_held = false;
+
+        match goal.candidate.as_mut() {
+            None => {
+                errors.push("no candidate locator attached".to_owned());
+            }
+            Some(cand) => {
+                if let Err(e) = validate_candidate_shape(goal_id, cand) {
+                    errors.push(e);
+                }
+                if cand.signatures.is_empty() {
+                    errors.push("candidate has no fallback signatures to verify".to_owned());
+                } else {
+                    let mut agreed: Option<Rva> = None;
+                    for (idx, sig) in cand.signatures.iter().enumerate() {
+                        match sig.resolve(image) {
+                            Ok(rva) => {
+                                if let Err(e) = cand.kind.check(image, rva) {
+                                    errors.push(format!("signature #{idx}: {e}"));
+                                    continue;
+                                }
+                                match agreed {
+                                    None => agreed = Some(rva),
+                                    Some(prev) if prev == rva => {}
+                                    Some(prev) => errors.push(format!(
+                                        "signature #{idx} resolved to {rva}, conflicting with earlier signature ({prev})"
+                                    )),
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!("signature #{idx}: {e}"));
+                            }
+                        }
+                    }
+                    if errors.is_empty() {
+                        if let Some(rva) = agreed {
+                            if let Some(expected) = cand.rva {
+                                if expected != rva.0 {
+                                    errors.push(format!(
+                                        "signatures resolved to 0x{:X}, disagreeing with recorded candidate 0x{expected:X}",
+                                        rva.0
+                                    ));
+                                }
+                            } else {
+                                cand.rva = Some(rva.0);
+                            }
+                            if errors.is_empty() {
+                                resolved_value = Some(rva.0);
+                            }
+                        }
+                    }
+                }
+
+                if errors.is_empty() {
+                    cand.verified_build = Some(build.clone());
+                    cand.verification_errors.clear();
+                } else {
+                    cand.verified_build = None;
+                    cand.verification_errors.clone_from(&errors);
+                }
+            }
+        }
+
+        if !errors.is_empty() && goal.status == GoalStatus::Approved {
+            goal.approval = None;
+            goal.status = GoalStatus::Held;
+            goal.hold_reason = Some(format!(
+                "Locator verification failed on build {}: {}",
+                &build[..8],
+                errors.join("; ")
+            ));
+            auto_held = true;
+        }
+
+        Ok(VerifyGoalResult {
+            goal_id: goal_id.to_owned(),
+            ok: errors.is_empty(),
+            resolved_value,
+            errors,
+            auto_held,
+        })
+    }
+
+    /// Verifies every goal that currently has a candidate attached.
+    ///
+    /// # Errors
+    /// Rejects a `build_sha256` that does not match the catalog.
+    pub fn verify_all(
+        &mut self,
+        image: &PeImage<'_>,
+        build_sha256: &str,
+    ) -> Result<Vec<VerifyGoalResult>, String> {
+        let ids: Vec<String> = self
+            .goals
+            .iter()
+            .filter(|g| g.candidate.is_some())
+            .map(|g| g.id.clone())
+            .collect();
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            results.push(self.verify_goal(&id, image, build_sha256)?);
+        }
+        Ok(results)
+    }
+
+    /// Explicitly approves a goal for export.
+    ///
+    /// Enforces all hard invariants:
+    /// * Rejects empty maintainer `reason`.
+    /// * Refuses to silently reopen a [`GoalStatus::Held`] goal unless `acknowledge_hold`
+    ///   is `true`, quoting the recorded hold reason in the error.
+    /// * Deterministically verifies every locator on `image` for `build_sha256`—never
+    ///   supplies missing technical evidence.
+    /// * Requires at least one non-stale supporting evidence item on `build_sha256` and
+    ///   zero active contradictory citations against the candidate's resolved location.
+    ///
+    /// # Errors
+    /// Returns a plain-English reason whenever any gate fails.
+    pub fn approve_goal(
+        &mut self,
+        goal_id: &str,
+        reason: &str,
+        acknowledge_hold: bool,
+        image: &PeImage<'_>,
+        build_sha256: &str,
+    ) -> Result<&Goal, String> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("approve requires a non-empty maintainer reason".into());
+        }
+        let build = build_sha256.to_ascii_lowercase();
+        if build != self.build {
+            return Err(format!(
+                "approve build '{build}' does not match catalog build '{}'",
+                self.build
+            ));
+        }
+
+        let (was_held, hold_reason) = {
+            let goal = self
+                .get(goal_id)
+                .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+            (goal.status == GoalStatus::Held, goal.hold_reason.clone())
+        };
+        if was_held && !acknowledge_hold {
+            let why = hold_reason.as_deref().unwrap_or("unspecified hold reason");
+            return Err(format!(
+                "goal '{goal_id}' is Held ({why}). Review the hold reason and pass acknowledge_hold=true to reopen and approve."
+            ));
+        }
+
+        let verification = self.verify_goal(goal_id, image, &build)?;
+        if !verification.ok {
+            return Err(format!(
+                "cannot approve goal '{goal_id}': locator verification failed ({})",
+                verification.errors.join("; ")
+            ));
+        }
+
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        let current_target = verification.resolved_value;
+
+        let has_supporting = goal
+            .evidence
+            .iter()
+            .any(|e| e.stance == EvidenceStance::Supporting && e.build == build && !e.stale);
+        if !has_supporting {
+            return Err(format!(
+                "cannot approve goal '{goal_id}': missing non-stale supporting evidence on build {}",
+                &build[..8]
+            ));
+        }
+
+        let active_contradiction = goal.evidence.iter().find(|e| {
+            e.stance == EvidenceStance::Contradictory
+                && e.build == build
+                && !e.stale
+                && (e.target_value.is_none() || e.target_value == current_target)
+        });
+        if let Some(contra) = active_contradiction {
+            return Err(format!(
+                "cannot approve goal '{goal_id}': unresolved contradictory evidence ({}: {})",
+                contra.id, contra.summary
+            ));
+        }
+
+        goal.status = GoalStatus::Approved;
+        goal.hold_reason = None;
+        goal.held_from_build = None;
+        goal.approval = Some(ApprovalRecord {
+            build,
+            reason: reason.to_owned(),
+            prior_hold_acknowledged: was_held,
+        });
+
+        Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Places any goal on [`GoalStatus::Held`] with a required plain-English `reason`.
+    ///
+    /// Always allowed from any state; preserves all candidate and evidence history visibly.
+    ///
+    /// # Errors
+    /// Rejects unknown goal IDs or an empty reason.
+    pub fn hold_goal(&mut self, goal_id: &str, reason: &str) -> Result<&Goal, String> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("hold requires a non-empty reason".into());
+        }
+        let goal = self
+            .get_mut(goal_id)
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        goal.approval = None;
+        goal.status = GoalStatus::Held;
+        goal.hold_reason = Some(reason.to_owned());
+        Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Reconciles this catalog against a project's current executable `build` and snapshot
+    /// `revision`.
+    ///
+    /// * When `build` changes: marks prior-build evidence stale, clears `verified_build`,
+    ///   and auto-holds every `Approved` goal with a clear explanation while preserving its
+    ///   prior build digest and evidence visibly.
+    /// * When only `revision` changes: marks evidence from earlier revisions stale so the UI
+    ///   and MCP clearly flag it without discarding history.
+    pub fn reconcile_project(&mut self, build: &str, revision: Option<&str>) -> ReconcileSummary {
+        let new_build = build.to_ascii_lowercase();
+        let mut summary = ReconcileSummary::default();
+
+        if self.build != new_build {
+            summary.build_changed = true;
+            let old_build = self.build.clone();
+            let old_short = &old_build[..old_build.len().min(8)];
+            let new_short = &new_build[..new_build.len().min(8)];
+            for goal in &mut self.goals {
+                for ev in &mut goal.evidence {
+                    if ev.build != new_build && !ev.stale {
+                        ev.stale = true;
+                        summary.stale_evidence_marked += 1;
+                    }
+                }
+                if let Some(cand) = &mut goal.candidate {
+                    if cand.verified_build.as_deref() != Some(new_build.as_str()) {
+                        cand.verified_build = None;
+                    }
+                }
+                if goal.status == GoalStatus::Approved {
+                    goal.approval = None;
+                    goal.status = GoalStatus::Held;
+                    goal.held_from_build = Some(old_build.clone());
+                    goal.hold_reason = Some(format!(
+                        "Executable build changed ({old_short} -> {new_short}); re-verify locator on the new build before re-approving."
+                    ));
+                    summary.auto_held_goals.push(goal.id.clone());
+                }
+            }
+            self.build = new_build;
+            self.project_revision = revision.map(str::to_owned);
+            return summary;
+        }
+
+        if let Some(rev) = revision {
+            if self.project_revision.as_deref() != Some(rev) {
+                summary.revision_changed = true;
+                for goal in &mut self.goals {
+                    for ev in &mut goal.evidence {
+                        if ev.project_revision.as_deref() != Some(rev) && !ev.stale {
+                            ev.stale = true;
+                            summary.stale_evidence_marked += 1;
+                        }
+                    }
+                }
+                self.project_revision = Some(rev.to_owned());
+            }
+        }
+        summary
+    }
+
+    /// Computes missing evidence, conflict/staleness flags, and concrete next-step guidance
+    /// for one goal.
+    #[must_use]
+    pub fn assess(&self, goal: &Goal) -> GoalAssessment {
+        let mut missing_evidence = Vec::new();
+
+        let has_supporting = goal
+            .evidence
+            .iter()
+            .any(|e| e.stance == EvidenceStance::Supporting && e.build == self.build && !e.stale);
+        let has_live_evidence = goal.evidence.iter().any(|e| {
+            e.stance == EvidenceStance::Supporting
+                && e.kind.is_live()
+                && e.build == self.build
+                && !e.stale
+        });
+        let has_contradictions = goal
+            .evidence
+            .iter()
+            .any(|e| e.stance == EvidenceStance::Contradictory)
+            || goal
+                .candidate
+                .as_ref()
+                .is_some_and(|c| !c.verification_errors.is_empty());
+        let has_stale_evidence = goal.evidence.iter().any(|e| e.stale);
+
+        let current_target = goal.candidate.as_ref().and_then(|c| c.rva);
+        let has_active_contradiction = goal.evidence.iter().any(|e| {
+            e.stance == EvidenceStance::Contradictory
+                && e.build == self.build
+                && !e.stale
+                && (e.target_value.is_none() || e.target_value == current_target)
+        });
+
+        let locator_verified_on_build = goal.candidate.as_ref().is_some_and(|c| {
+            c.verified_build.as_deref() == Some(self.build.as_str())
+                && c.verification_errors.is_empty()
+                && !c.signatures.is_empty()
+        });
+
+        match &goal.candidate {
+            None => {
+                missing_evidence.push("No candidate locator attached yet.".to_owned());
+            }
+            Some(cand) => {
+                if cand.signatures.is_empty() {
+                    missing_evidence
+                        .push("Attach at least one patch-resilient locator signature.".to_owned());
+                }
+                if !cand.verification_errors.is_empty() {
+                    for err in &cand.verification_errors {
+                        missing_evidence.push(format!("Locator verification error: {err}"));
+                    }
+                } else if !locator_verified_on_build {
+                    missing_evidence.push(
+                        "Run deterministic verification on the current executable build."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        if !has_supporting {
+            missing_evidence
+                .push("Attach non-stale supporting evidence on the current build.".to_owned());
+        }
+        if has_active_contradiction {
+            missing_evidence.push(
+                "Resolve contradictory evidence on the active candidate before approving."
+                    .to_owned(),
+            );
+        }
+        if matches!(
+            goal.playbook,
+            Playbook::ActionTrace | Playbook::ValueWatchpoint
+        ) && !has_live_evidence
+        {
+            missing_evidence
+                .push("Live runtime confirmation recommended for this gameplay goal.".to_owned());
+        }
+
+        let next_check = match goal.status {
+            GoalStatus::Held => {
+                let why = goal.hold_reason.as_deref().unwrap_or("held pending review");
+                format!(
+                    "Held: {why}. Inspect supporting and contradictory evidence, verify a clean locator, then explicitly acknowledge the hold to approve."
+                )
+            }
+            GoalStatus::Approved => {
+                "Approved and verified on the active build; ready for export.".to_owned()
+            }
+            GoalStatus::ObservedLive => {
+                if locator_verified_on_build && !has_active_contradiction {
+                    "Live observation recorded and locator verified; inspect the contract and approve when ready.".to_owned()
+                } else {
+                    "Run deterministic locator verification on the exact build before approving."
+                        .to_owned()
+                }
+            }
+            GoalStatus::Lead => {
+                if !locator_verified_on_build {
+                    "Verify the proposed candidate signature uniquely against the executable."
+                        .to_owned()
+                } else if matches!(
+                    goal.playbook,
+                    Playbook::ActionTrace | Playbook::ValueWatchpoint
+                ) {
+                    recommend_pending_step(goal)
+                } else {
+                    "Static lead verified; review the evidence and either confirm live or approve."
+                        .to_owned()
+                }
+            }
+            GoalStatus::Pending => recommend_pending_step(goal),
+        };
+
+        let ready_to_approve =
+            locator_verified_on_build && has_supporting && !has_active_contradiction;
+
+        GoalAssessment {
+            missing_evidence,
+            next_check,
+            has_live_evidence,
+            has_contradictions,
+            has_stale_evidence,
+            locator_verified_on_build,
+            ready_to_approve,
+        }
+    }
+
+    /// Computes clean-room numeric counts safe to share anywhere (zero game strings/RVAs).
+    #[must_use]
+    pub fn counts(&self) -> GoalCatalogCounts {
+        let mut counts = GoalCatalogCounts {
+            total: self.goals.len(),
+            ..GoalCatalogCounts::default()
+        };
+        for goal in &self.goals {
+            *counts.by_status.entry(goal.status).or_default() += 1;
+            *counts.by_playbook.entry(goal.playbook).or_default() += 1;
+            *counts
+                .by_source
+                .entry(goal.source.kind_name().to_owned())
+                .or_default() += 1;
+            let assessment = self.assess(goal);
+            if assessment.has_contradictions {
+                counts.with_conflicts += 1;
+            }
+            if assessment.has_stale_evidence {
+                counts.stale += 1;
+            }
+            if goal.status.is_exportable_binding() {
+                counts.exportable_approved += 1;
+            }
+            if goal.status.is_held_tombstone() {
+                counts.exportable_held += 1;
+            }
+        }
+        counts
+    }
+}
+
+/// Reads `<project>/goals.json` if present, without modifying the project.
+///
+/// # Errors
+/// Rejects symlinks, oversized files, invalid JSON, or invalid goal invariants.
+pub fn load_from_project(project_dir: &Path) -> Result<Option<GoalCatalog>, String> {
+    let absolute = project_dir
+        .canonicalize()
+        .map_err(|e| format!("goals: {e}"))?;
+    match project::read_private(&absolute, Path::new(GOALS_FILENAME), MAX_GOALS_BYTES) {
+        Ok(bytes) => Ok(Some(GoalCatalog::parse(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("goals: {e}")),
+    }
+}
+
+/// Loads `<project>/goals.json` (reconciling it against the active project build and
+/// revision), or initializes a fresh catalog with the default [`StarterPackId::Jackpot`]
+/// pack if no `goals.json` exists yet.
+///
+/// Does not write to disk until [`save_to_project`] is called.
+///
+/// # Errors
+/// Returns an error if the project cannot be opened or an existing `goals.json` is invalid.
+pub fn open_or_init_project(project_dir: &Path) -> Result<(GoalCatalog, ReconcileSummary), String> {
+    let absolute = project_dir
+        .canonicalize()
+        .map_err(|e| format!("goals: {e}"))?;
+    let project = Project::open(&absolute)?;
+    if let Some(mut existing) = load_from_project(&absolute)? {
+        let reconciled =
+            existing.reconcile_project(&project.main_sha256, Some(project.revision.as_str()));
+        Ok((existing, reconciled))
+    } else {
+        let fresh =
+            GoalCatalog::new_with_defaults(&project.main_sha256, Some(project.revision.clone()))?;
+        Ok((fresh, ReconcileSummary::default()))
+    }
+}
+
+/// Validates and atomically persists `<project>/goals.json` under the project writer lock.
+///
+/// # Errors
+/// Rejects invalid catalogs, build mismatches against `project.json`, lock contention, or
+/// I/O failures.
+pub fn save_to_project(project_dir: &Path, catalog: &GoalCatalog) -> Result<(), String> {
+    catalog.validate()?;
+    let absolute = project_dir
+        .canonicalize()
+        .map_err(|e| format!("goals: {e}"))?;
+    let project = Project::open(&absolute)?;
+    if project.main_sha256 != catalog.build {
+        return Err(format!(
+            "goals build '{}' does not match active project build '{}'",
+            catalog.build, project.main_sha256
+        ));
+    }
+    let _writer = project::Writer::acquire(&absolute)?;
+    let mut bytes = serde_json::to_vec_pretty(catalog).map_err(|e| format!("goals: {e}"))?;
+    bytes.push(b'\n');
+    project::atomic(&absolute.join(GOALS_FILENAME), &bytes)
+}
+
+fn validate_candidate_shape(goal_id: &str, cand: &GoalCandidate) -> Result<(), String> {
+    if cand.signatures.len() > MAX_SIGNATURES_PER_GOAL {
+        return Err(format!(
+            "goal '{goal_id}': exceeds {MAX_SIGNATURES_PER_GOAL} signatures"
+        ));
+    }
+    for (idx, sig) in cand.signatures.iter().enumerate() {
+        sig.validate()
+            .map_err(|e| format!("goal '{goal_id}' signature #{idx}: {e}"))?;
+        if sig.is_field() != (cand.kind == TargetKind::FieldOffset) {
+            return Err(format!(
+                "goal '{goal_id}' signature #{idx} does not match target kind '{}'",
+                cand.kind.as_str()
+            ));
+        }
+    }
+    if cand.hook_mechanism == Some(HookPreference::InlinePrologue) {
+        if cand.kind != TargetKind::Function {
+            return Err(format!(
+                "goal '{goal_id}': inline_prologue is only valid on function targets"
+            ));
+        }
+        if cand.icf_shared {
+            return Err(format!(
+                "goal '{goal_id}': icf_shared target cannot use inline_prologue"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_evidence_item(goal_id: &str, item: &EvidenceItem, build: &str) -> Result<(), String> {
+    if item.id.trim().is_empty() {
+        return Err(format!("goal '{goal_id}': evidence id must not be empty"));
+    }
+    if item.summary.trim().is_empty() {
+        return Err(format!(
+            "goal '{goal_id}' evidence '{}': summary must not be empty",
+            item.id
+        ));
+    }
+    if item.source_ref.trim().is_empty() {
+        return Err(format!(
+            "goal '{goal_id}' evidence '{}': source_ref must not be empty",
+            item.id
+        ));
+    }
+    if !item.build.eq_ignore_ascii_case(build) {
+        return Err(format!(
+            "goal '{goal_id}' evidence '{}' build '{}' does not match active build '{build}'",
+            item.id, item.build
+        ));
+    }
+    Ok(())
+}
+
+fn append_evidence(goal: &mut Goal, item: EvidenceItem) -> Result<(), String> {
+    if let Some(existing) = goal.evidence.iter_mut().find(|e| e.id == item.id) {
+        *existing = item;
+        return Ok(());
+    }
+    if goal.evidence.len() >= MAX_EVIDENCE_PER_GOAL {
+        return Err(format!(
+            "goal '{}' reached evidence limit ({MAX_EVIDENCE_PER_GOAL})",
+            goal.id
+        ));
+    }
+    goal.evidence.push(item);
+    Ok(())
+}
+
+fn next_auto_evidence_id(goal: &Goal, prefix: &str) -> String {
+    for n in 1..=MAX_EVIDENCE_PER_GOAL + 1 {
+        let id = format!("{prefix}-{n}");
+        if !goal.evidence.iter().any(|e| e.id == id) {
+            return id;
+        }
+    }
+    format!("{prefix}-overflow")
+}
+
+fn recommend_pending_step(goal: &Goal) -> String {
+    match &goal.source {
+        GoalSource::FrameworkWish {
+            action: Some(action),
+            negative,
+            competing,
+            ..
+        } => {
+            let neg = negative.as_deref().unwrap_or("idle");
+            if competing.is_empty() {
+                format!(
+                    "Run a guided action trace for '{action}' with matched negative '{neg}' (or search static anchor leads)."
+                )
+            } else {
+                format!(
+                    "Run a guided action trace for '{action}' against negative '{neg}' and competing actions ({}).",
+                    competing.join(", ")
+                )
+            }
+        }
+        GoalSource::FrameworkScreenValue {
+            shown,
+            value_type,
+            changes,
+            ..
+        } => {
+            let ty = value_type.as_deref().unwrap_or("numeric");
+            if changes.is_empty() {
+                format!("Scan the live {ty} value ({shown}) and set a hardware watchpoint.")
+            } else {
+                format!(
+                    "Scan the live {ty} value ({shown}), trigger {}, and capture the writing instruction with a watchpoint.",
+                    changes.join(" / ")
+                )
+            }
+        }
+        _ => goal.playbook.summary().to_owned(),
+    }
+}
+
+fn parse_target_kind(raw: &str) -> Option<TargetKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "function" | "fn" => Some(TargetKind::Function),
+        "data" | "global" => Some(TargetKind::Data),
+        "vtable" => Some(TargetKind::Vtable),
+        "field_offset" | "field" | "offset" => Some(TargetKind::FieldOffset),
+        _ => None,
+    }
+}
+
+fn normalize_domain(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && validate_domain(&trimmed).is_ok() {
+        trimmed
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn infer_domain_from_id(id: &str) -> String {
+    let prefix = id.split(['.', '_', '-']).next().unwrap_or("custom");
+    let candidate = format!("cap.{}", prefix.to_ascii_lowercase());
+    if validate_domain(&candidate).is_ok() {
+        candidate
+    } else {
+        "cap.custom".to_owned()
+    }
+}
+
+fn playbook_for_table_key(key: &str, kind: TargetKind) -> Playbook {
+    if kind == TargetKind::FieldOffset {
+        return Playbook::ValueWatchpoint;
+    }
+    let (playbook, _) = classify_custom_goal(key, "", Some(kind));
+    playbook
+}
+
+fn humanize_id(id: &str) -> String {
+    let mut parts = Vec::new();
+    for token in id.split(['.', '_', '-', ':']).filter(|t| !t.is_empty()) {
+        let mut chars = token.chars();
+        if let Some(first) = chars.next() {
+            let mut word = first.to_ascii_uppercase().to_string();
+            word.push_str(chars.as_str());
+            parts.push(word);
+        }
+    }
+    if parts.is_empty() {
+        id.to_owned()
+    } else {
+        parts.join(" ")
+    }
+}

@@ -1,0 +1,776 @@
+//! Integration tests for PR 4: Goal Catalog (`sledgehammer.goals/1`), framework wish &
+//! table-key import, built-in Starter Goal Packs, custom goal classification, strict
+//! 5-state lifecycle invariants, build/revision reconciliation, and CLI persistence.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{json, Value};
+use sledgehammer_discover::goals::{
+    classify_custom_goal, load_from_project, open_or_init_project, save_to_project, EvidenceItem,
+    EvidenceKind, EvidenceStance, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
+    StarterPackId, GOALS_SCHEMA,
+};
+use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_discover::offline::{run, Options};
+use sledgehammer_discover::run_directions::Directions;
+use sledgehammer_scan::sig::Signature;
+use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
+use sledgehammer_scan::{BytePattern, HookPreference, PeImage, TargetKind};
+
+struct TestPe {
+    bytes: Vec<u8>,
+    build: String,
+    fn_open_map: u32,
+    fn_open_inv: u32,
+    fn_health_write: u32,
+    fn_ambig_1: u32,
+}
+
+fn build_test_pe() -> TestPe {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let pdata_rva = section_rva(3);
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind_rva = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
+    let mut text = Blob::code(text_rva, 0x2000);
+    let data = Blob::data(data_rva, 0x1000);
+
+    // Unique function 1: open_map (12 bytes)
+    let fn_open_map = text_rva + 0x100;
+    let body_map = [
+        0x48, 0x83, 0xEC, 0x28, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ];
+    text.put(0x100, &body_map);
+
+    // Unique function 2: open_inv (14 bytes)
+    let fn_open_inv = text_rva + 0x140;
+    let body_inv = [
+        0x48, 0x83, 0xEC, 0x28, 0xB8, 0x55, 0x66, 0x77, 0x88, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ];
+    text.put(0x140, &body_inv);
+
+    // Unique function 3: health write `sub rsp, 0x28; mov [rcx + 0x48], edx; add rsp, 0x28; ret`
+    let fn_health_write = text_rva + 0x180;
+    let body_health = [
+        0x48, 0x83, 0xEC, 0x28, 0x89, 0x51, 0x48, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ];
+    text.put(0x180, &body_health);
+
+    // Two identical bodies for ambiguity testing
+    let fn_ambig_1 = text_rva + 0x200;
+    let fn_ambig_2 = text_rva + 0x240;
+    let body_dup = [
+        0x48, 0x83, 0xEC, 0x38, 0xB8, 0x99, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x38, 0xC3,
+    ];
+    text.put(0x200, &body_dup);
+    text.put(0x240, &body_dup);
+
+    let entries = [
+        (fn_open_map, fn_open_map + body_map.len() as u32),
+        (fn_open_inv, fn_open_inv + body_inv.len() as u32),
+        (fn_health_write, fn_health_write + body_health.len() as u32),
+        (fn_ambig_1, fn_ambig_1 + body_dup.len() as u32),
+        (fn_ambig_2, fn_ambig_2 + body_dup.len() as u32),
+    ];
+    let mut pdata = Blob::data(pdata_rva, 0x1000);
+    for (i, &(b, e)) in entries.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, e);
+        pdata.put_u32(i * 12 + 8, unwind_rva);
+    }
+
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (entries.len() * 12) as u32)
+        .build_file();
+    let build = file_sha256(&bytes);
+    TestPe {
+        bytes,
+        build,
+        fn_open_map,
+        fn_open_inv,
+        fn_health_write,
+        fn_ambig_1,
+    }
+}
+
+fn pattern_sig(hex: &str) -> Signature {
+    Signature::Pattern {
+        pattern: BytePattern::parse(hex).unwrap(),
+        offset: 0,
+        rip: None,
+    }
+}
+
+fn ev(
+    id: &str,
+    kind: EvidenceKind,
+    stance: EvidenceStance,
+    summary: &str,
+    source_ref: &str,
+    build: &str,
+) -> EvidenceItem {
+    EvidenceItem {
+        id: id.to_owned(),
+        kind,
+        stance,
+        summary: summary.to_owned(),
+        source_ref: source_ref.to_owned(),
+        build: build.to_owned(),
+        project_revision: None,
+        target_value: None,
+        stale: false,
+    }
+}
+
+#[test]
+fn framework_wishes_and_table_keys_import_first_preserving_controls_and_idempotency() {
+    let build = "aa".repeat(32);
+    let mut catalog = GoalCatalog::new_with_defaults(&build, Some("rev-1".to_owned())).unwrap();
+    assert_eq!(catalog.schema, GOALS_SCHEMA);
+    assert_eq!(catalog.enabled_packs, vec![StarterPackId::Jackpot]);
+    assert_eq!(catalog.goals.len(), 3);
+
+    // Import the repository's real run-directions/cyberpunk2077.json (4 wishes).
+    let dirs_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../run-directions/cyberpunk2077.json");
+    let dirs = Directions::parse(&fs::read(dirs_path).unwrap()).unwrap();
+    let wish_report = catalog.import_run_directions(&dirs);
+    assert_eq!(wish_report.added, 4);
+    assert_eq!(wish_report.updated, 0);
+
+    // Import fablex-ids.json-style tracked table keys + requirements.json keys.
+    let fable_table = serde_json::to_vec(&json!({
+        "format": 1,
+        "game": "fable",
+        "table_version": 1,
+        "ids": {
+            "fable.player.money": {
+                "kind": "field_offset",
+                "domain": "cap.economy",
+                "description": "Player gold balance offset"
+            },
+            "ui.map.open": {
+                "kind": "function",
+                "domain": "cap.ui",
+                "description": "Should not overwrite richer run-directions wish"
+            }
+        },
+        "builds": {}
+    }))
+    .unwrap();
+    let tbl_report = catalog.import_framework_table_bytes(&fable_table).unwrap();
+    assert_eq!(tbl_report.added, 1);
+    assert_eq!(tbl_report.skipped_existing, 1);
+
+    let reqs = serde_json::to_vec(&json!({
+        "library": "fablex.core",
+        "features": [
+            {
+                "name": "camera",
+                "dependencies": [
+                    {
+                        "key": "fable.camera.fov",
+                        "kind": "field_offset",
+                        "domain": "cap.camera",
+                        "contract_revision": 1
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let req_report = catalog.import_framework_table_bytes(&reqs).unwrap();
+    assert_eq!(req_report.added, 1);
+
+    // Add Core Framework & RPG Starter packs plus plain-English custom goals.
+    assert_eq!(
+        catalog.add_starter_pack(StarterPackId::CoreFramework).added,
+        6
+    );
+    assert_eq!(catalog.add_starter_pack(StarterPackId::RpgStarter).added, 6);
+    // Re-adding is idempotent.
+    let repeat_pack = catalog.add_starter_pack(StarterPackId::RpgStarter);
+    assert_eq!(repeat_pack.added, 0);
+    assert_eq!(repeat_pack.skipped_existing, 6);
+
+    let custom_money = catalog
+        .add_custom_goal(
+            None,
+            "Add 5000 gold",
+            "Increase player gold balance",
+            None,
+            None,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(custom_money.id, "custom.add_5000_gold");
+    assert_eq!(custom_money.playbook, Playbook::ValueWatchpoint);
+    assert_eq!(custom_money.kind, TargetKind::FieldOffset);
+
+    assert_eq!(
+        classify_custom_goal("Spawn legendary item", "via native command", None),
+        (Playbook::RegistryMine, TargetKind::Function)
+    );
+    assert_eq!(
+        classify_custom_goal("DXGI SwapChain Present frame tick", "", None),
+        (Playbook::StaticApi, TargetKind::Function)
+    );
+    assert_eq!(
+        classify_custom_goal("Open photo mode menu", "toggles UI", None),
+        (Playbook::ActionTrace, TargetKind::Function)
+    );
+
+    // Ordering invariant: Framework wishes FIRST, then table keys, then starter packs, then custom.
+    let ranks: Vec<u8> = catalog.goals.iter().map(|g| g.source.sort_rank()).collect();
+    assert!(
+        ranks.windows(2).all(|w| w[0] <= w[1]),
+        "unsorted ranks: {ranks:?}"
+    );
+    assert_eq!(catalog.goals[0].id, "ui.map.open");
+    assert_eq!(catalog.goals[3].id, "player.jump");
+    assert_eq!(catalog.goals.last().unwrap().id, "custom.add_5000_gold");
+
+    // Exact framework wording, domain, negative, and competing actions preserved!
+    let map_goal = catalog.get("ui.map.open").unwrap();
+    assert_eq!(map_goal.domain, "cap.ui");
+    assert_eq!(
+        map_goal.source,
+        GoalSource::FrameworkWish {
+            directions_id: "cyberpunk2077".to_owned(),
+            action: Some("map.open".to_owned()),
+            negative: Some("idle".to_owned()),
+            competing: vec![
+                "inventory.open".to_owned(),
+                "journal.open".to_owned(),
+                "hub.open".to_owned(),
+            ],
+            repeats: 6,
+        }
+    );
+    let assessment = catalog.assess(map_goal);
+    assert!(assessment.next_check.contains("map.open"));
+    assert!(assessment.next_check.contains("inventory.open"));
+
+    // Re-importing directions updates wording without dropping evidence or status.
+    catalog
+        .hold_goal("ui.map.open", "waiting on menu trace")
+        .unwrap();
+    let reimport = catalog.import_run_directions(&dirs);
+    assert_eq!(reimport.added, 0);
+    assert_eq!(reimport.updated, 4);
+    assert_eq!(catalog.get("ui.map.open").unwrap().status, GoalStatus::Held);
+    assert_eq!(
+        catalog.get("ui.map.open").unwrap().hold_reason.as_deref(),
+        Some("waiting on menu trace")
+    );
+    catalog.validate().unwrap();
+}
+
+#[test]
+fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
+    let pe = build_test_pe();
+    let img = PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let mut catalog = GoalCatalog::new_empty(&pe.build, Some("rev-1".to_owned())).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    catalog.add_starter_pack(StarterPackId::RpgStarter);
+
+    // 1. Pending goal CANNOT be approved (Approve never supplies missing technical evidence).
+    let err = catalog
+        .approve_goal("core.frame_tick", "looks good", false, &img, &pe.build)
+        .unwrap_err();
+    assert!(err.contains("no candidate locator"), "err: {err}");
+
+    // 2. Propose lead rejects empty evidence.
+    let map_sig = pattern_sig("48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3");
+    let map_cand = GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(pe.fn_open_map),
+        fn_rva: None,
+        signatures: vec![map_sig.clone()],
+        contract: Some("fn() -> u32".to_owned()),
+        icf_shared: false,
+        hook_mechanism: Some(HookPreference::InlinePrologue),
+        verified_build: None,
+        verification_errors: vec![],
+    };
+    assert!(catalog
+        .propose_lead("core.frame_tick", map_cand.clone(), vec![])
+        .unwrap_err()
+        .contains("without cited evidence"));
+
+    // 3. Ambiguous signature fails deterministic verification and blocks approval.
+    let ambig_cand = GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(pe.fn_ambig_1),
+        fn_rva: None,
+        signatures: vec![pattern_sig("48 83 EC 38 B8 99 00 00 00 48 83 C4 38 C3")],
+        contract: None,
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: vec![],
+    };
+    catalog
+        .propose_lead(
+            "core.frame_tick",
+            ambig_cand,
+            vec![ev(
+                "ev-ambig",
+                EvidenceKind::AiProposal,
+                EvidenceStance::Supporting,
+                "Candidate proposed from static scan",
+                "fn:0x00001200",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.get("core.frame_tick").unwrap().status,
+        GoalStatus::Lead
+    );
+    let v_ambig = catalog
+        .verify_goal("core.frame_tick", &img, &pe.build)
+        .unwrap();
+    assert!(!v_ambig.ok);
+    assert!(catalog
+        .approve_goal("core.frame_tick", "approve anyway", false, &img, &pe.build)
+        .is_err());
+
+    // 4. ICF-shared function with inline_prologue is rejected at proposal/validation time.
+    let bad_icf = GoalCandidate {
+        icf_shared: true,
+        hook_mechanism: Some(HookPreference::InlinePrologue),
+        ..map_cand.clone()
+    };
+    assert!(catalog
+        .propose_lead(
+            "core.asset_loader",
+            bad_icf,
+            vec![ev(
+                "ev-icf",
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "ICF function",
+                "fn:0x00001100",
+                &pe.build,
+            )],
+        )
+        .unwrap_err()
+        .contains("icf_shared"));
+
+    // 5. Clean unique candidate: Lead -> verify -> Approved -> Hold -> refuse silent reopen -> ack reopen!
+    catalog
+        .propose_lead(
+            "core.frame_tick",
+            map_cand.clone(),
+            vec![ev(
+                "ev-static-1",
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Unique caller above DXGI present boundary",
+                "fn:0x00001100",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    let v_ok = catalog
+        .verify_goal("core.frame_tick", &img, &pe.build)
+        .unwrap();
+    assert!(v_ok.ok);
+    assert_eq!(v_ok.resolved_value, Some(pe.fn_open_map));
+
+    catalog
+        .approve_goal(
+            "core.frame_tick",
+            "Verified unique pattern and call graph",
+            false,
+            &img,
+            &pe.build,
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.get("core.frame_tick").unwrap().status,
+        GoalStatus::Approved
+    );
+
+    // User can hold any goal at any time.
+    catalog
+        .hold_goal("core.frame_tick", "double-checking DX11 fallback path")
+        .unwrap();
+    assert_eq!(
+        catalog.get("core.frame_tick").unwrap().status,
+        GoalStatus::Held
+    );
+
+    // Silent reopen (acknowledge_hold = false) MUST fail closed quoting the hold reason.
+    let reopen_err = catalog
+        .approve_goal("core.frame_tick", "looks fine", false, &img, &pe.build)
+        .unwrap_err();
+    assert!(reopen_err.contains("double-checking DX11 fallback path"));
+    assert_eq!(
+        catalog.get("core.frame_tick").unwrap().status,
+        GoalStatus::Held
+    );
+
+    // Proposing another lead on a Held goal never silently reopens it.
+    catalog
+        .propose_lead(
+            "core.frame_tick",
+            map_cand,
+            vec![ev(
+                "ev-static-2",
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Re-checked callers",
+                "fn:0x00001100",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.get("core.frame_tick").unwrap().status,
+        GoalStatus::Held
+    );
+
+    // Explicit acknowledge_hold = true reopens & approves after re-verifying on the image.
+    catalog
+        .approve_goal(
+            "core.frame_tick",
+            "DX11 path confirmed separate; safe to approve",
+            true,
+            &img,
+            &pe.build,
+        )
+        .unwrap();
+    let approved = catalog.get("core.frame_tick").unwrap();
+    assert_eq!(approved.status, GoalStatus::Approved);
+    assert!(approved.approval.as_ref().unwrap().prior_hold_acknowledged);
+
+    // 6. Competing proposal on an Approved goal records contradiction AND auto-holds!
+    let conflicting_cand = GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(pe.fn_open_inv),
+        fn_rva: None,
+        signatures: vec![pattern_sig("48 83 EC 28 B8 55 66 77 88 48 83 C4 28 C3")],
+        contract: None,
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: vec![],
+    };
+    catalog
+        .propose_lead(
+            "core.frame_tick",
+            conflicting_cand,
+            vec![ev(
+                "ev-rival",
+                EvidenceKind::AiProposal,
+                EvidenceStance::Supporting,
+                "Alternative candidate",
+                "fn:0x00001140",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    let conflicted = catalog.get("core.frame_tick").unwrap();
+    assert_eq!(conflicted.status, GoalStatus::Held);
+    assert!(conflicted
+        .evidence
+        .iter()
+        .any(|e| e.stance == EvidenceStance::Contradictory));
+    // Active contradiction against the candidate blocks approval even with acknowledge_hold = true!
+    assert!(catalog
+        .approve_goal("core.frame_tick", "ignore conflict", true, &img, &pe.build)
+        .unwrap_err()
+        .contains("unresolved contradictory evidence"));
+
+    // 7. Live watchpoint observation on a FieldOffset goal (`rpg.health_damage`):
+    //    Pending -> ObservedLive -> verify FieldInsn -> Approved!
+    let health_cand = GoalCandidate {
+        kind: TargetKind::FieldOffset,
+        rva: Some(0x48),
+        fn_rva: Some(pe.fn_health_write),
+        signatures: vec![Signature::FieldInsn {
+            pattern: Some(BytePattern::parse("48 83 EC 28 89 51 48 48 83 C4 28 C3").unwrap()),
+            string: None,
+            type_name: None,
+            slot: None,
+            offset: 0,
+            insn_index: 1,
+            base_reg: Some(1),
+        }],
+        contract: Some("i32 health field".to_owned()),
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: vec![],
+    };
+    catalog
+        .record_live_observation(
+            "rpg.health_damage",
+            Some(health_cand),
+            ev(
+                "wp-1",
+                EvidenceKind::LiveWatchpoint,
+                EvidenceStance::Supporting,
+                "Hardware watchpoint hit 5x writing [rcx+0x48] on damage",
+                "watchpoint:0",
+                &pe.build,
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.get("rpg.health_damage").unwrap().status,
+        GoalStatus::ObservedLive
+    );
+    catalog
+        .approve_goal(
+            "rpg.health_damage",
+            "Confirmed live watchpoint + unique FieldInsn",
+            false,
+            &img,
+            &pe.build,
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.get("rpg.health_damage").unwrap().status,
+        GoalStatus::Approved
+    );
+    catalog.validate().unwrap();
+}
+
+#[test]
+fn build_and_revision_reconciliation_marks_stale_and_auto_holds_approved_goals() {
+    let pe = build_test_pe();
+    let img = PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let mut catalog = GoalCatalog::new_empty(&pe.build, Some("rev-1".to_owned())).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+
+    let map_cand = GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(pe.fn_open_map),
+        fn_rva: None,
+        signatures: vec![pattern_sig("48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3")],
+        contract: None,
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: vec![],
+    };
+    catalog
+        .propose_lead(
+            "core.frame_tick",
+            map_cand,
+            vec![ev(
+                "ev-1",
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Verified render tick",
+                "fn:0x00001100",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    catalog
+        .approve_goal(
+            "core.frame_tick",
+            "verified on rev-1",
+            false,
+            &img,
+            &pe.build,
+        )
+        .unwrap();
+
+    // Revision change on same build marks older evidence stale visibly without hiding it.
+    let rev_rec = catalog.reconcile_project(&pe.build, Some("rev-2"));
+    assert!(!rev_rec.build_changed);
+    assert!(rev_rec.revision_changed);
+    assert_eq!(rev_rec.stale_evidence_marked, 1);
+    assert!(
+        catalog
+            .assess(catalog.get("core.frame_tick").unwrap())
+            .has_stale_evidence
+    );
+
+    // Build change auto-holds the previously Approved goal and clears verified_build.
+    let build_b = "bb".repeat(32);
+    let build_rec = catalog.reconcile_project(&build_b, Some("rev-3"));
+    assert!(build_rec.build_changed);
+    assert_eq!(build_rec.auto_held_goals, vec!["core.frame_tick"]);
+    let held = catalog.get("core.frame_tick").unwrap();
+    assert_eq!(held.status, GoalStatus::Held);
+    assert_eq!(held.held_from_build.as_deref(), Some(pe.build.as_str()));
+    assert!(held.candidate.as_ref().unwrap().verified_build.is_none());
+    assert!(held
+        .hold_reason
+        .as_deref()
+        .unwrap()
+        .contains("Executable build changed"));
+    // Previous evidence remains visible on the card!
+    assert_eq!(held.evidence.len(), 1);
+    assert!(held.evidence[0].stale);
+    catalog.validate().unwrap();
+}
+
+#[test]
+fn project_persistence_and_cli_goals_commands_stay_clean_room() {
+    let pe = build_test_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("demo.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    // Initially no goals.json; open_or_init_project seeds Jackpot default.
+    assert!(load_from_project(&project).unwrap().is_none());
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    assert_eq!(catalog.goals.len(), 3);
+    save_to_project(&project, &catalog).unwrap();
+    assert!(project.join("goals.json").exists());
+
+    // CLI `goals init` with run-directions + starter packs + custom goal.
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let dirs_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../run-directions/cyberpunk2077.json")
+        .canonicalize()
+        .unwrap();
+    let init = Command::new(bin)
+        .args(["goals", "init", "--project"])
+        .arg(&project)
+        .arg("--directions")
+        .arg(&dirs_path)
+        .args([
+            "--pack",
+            "core_framework",
+            "--pack",
+            "rpg_starter",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let init_stdout = String::from_utf8_lossy(&init.stdout);
+    // Clean-room stdout: counts only, zero game/wish names or build hashes!
+    assert!(!init_stdout.contains("ui.map.open"));
+    assert!(!init_stdout.contains(&pe.build));
+    let init_counts: Value = serde_json::from_str(&init_stdout).unwrap();
+    assert_eq!(init_counts["total"], 19); // 4 wishes + 3 jackpot + 6 core + 6 rpg
+
+    let add_custom = Command::new(bin)
+        .args(["goals", "add-custom", "--project"])
+        .arg(&project)
+        .args([
+            "--title",
+            "Infinite Stamina",
+            "--description",
+            "Keep player stamina full",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_custom.status.success(), "{add_custom:?}");
+    let custom_counts: Value = serde_json::from_slice(&add_custom.stdout).unwrap();
+    assert_eq!(custom_counts["total"], 20);
+
+    // Attach a verified candidate via library API, then exercise CLI `verify`, `hold`, and `approve`.
+    catalog = load_from_project(&project).unwrap().unwrap();
+    catalog
+        .propose_lead(
+            "ui.map.open",
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(pe.fn_open_map),
+                fn_rva: None,
+                signatures: vec![pattern_sig("48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3")],
+                contract: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: vec![],
+            },
+            vec![ev(
+                "ev-cli",
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Verified map handler",
+                "fn:0x00001100",
+                &pe.build,
+            )],
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+
+    let verify = Command::new(bin)
+        .args(["goals", "verify", "--project"])
+        .arg(&project)
+        .arg("--exe")
+        .arg(&exe_path)
+        .args(["--goal", "ui.map.open", "--json"])
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{verify:?}");
+
+    let hold = Command::new(bin)
+        .args(["goals", "hold", "--project"])
+        .arg(&project)
+        .args([
+            "--goal",
+            "ui.map.open",
+            "--reason",
+            "waiting for competing menu check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(hold.status.success(), "{hold:?}");
+
+    // Approve without --acknowledge-hold must fail closed!
+    let bad_approve = Command::new(bin)
+        .args(["goals", "approve", "--project"])
+        .arg(&project)
+        .arg("--exe")
+        .arg(&exe_path)
+        .args(["--goal", "ui.map.open", "--reason", "approved"])
+        .output()
+        .unwrap();
+    assert!(!bad_approve.status.success());
+
+    // Approve with --acknowledge-hold succeeds!
+    let ok_approve = Command::new(bin)
+        .args(["goals", "approve", "--project"])
+        .arg(&project)
+        .arg("--exe")
+        .arg(&exe_path)
+        .args([
+            "--goal",
+            "ui.map.open",
+            "--reason",
+            "confirmed against competing menus",
+            "--acknowledge-hold",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_approve.status.success(), "{ok_approve:?}");
+    let final_counts: Value = serde_json::from_slice(&ok_approve.stdout).unwrap();
+    assert_eq!(final_counts["exportable_approved"], 1);
+    assert_eq!(final_counts["exportable_held"], 0);
+}
