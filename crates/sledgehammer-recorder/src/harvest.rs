@@ -463,20 +463,11 @@ pub fn copy_main_module_with_holes() -> Result<(u64, Vec<u8>, Holes), String> {
             && mbi.Protect != 0;
         if readable {
             let dst = &mut copy[at..end];
-            let src = (base as usize + at) as *const u8;
-            let len = dst.len();
-            let dst_ptr = dst.as_mut_ptr();
-            // A page can change protection between the query and the read; the guard
-            // turns that fault into a status instead of a crash.
-            let status =
-                sledgehammer_seh::guarded(c"sledgehammer_recorder", c"harvest_copy", -1, || {
-                    // SAFETY: `src..src+len` is committed and readable per the query above
-                    // (a race is caught by the guard); `dst` is our own buffer of `len` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(src, dst_ptr, len) };
-                    0
-                });
-            if status != 0 {
-                copy[at..end].fill(0);
+            // Use `ReadProcessMemory` rather than a raw pointer copy inside an SEH guard:
+            // engines with strict Vectored Exception Handlers (such as Unreal Engine 5)
+            // can intercept first-chance access violations before SEH catches them.
+            if !crate::live::guarded_read(base + at as u64, dst) {
+                dst.fill(0);
                 hole(at, end);
             }
         } else {

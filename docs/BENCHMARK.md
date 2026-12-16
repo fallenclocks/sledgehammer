@@ -182,3 +182,31 @@ The release gate requires `wrong_public_bindings == 0` in the evaluated set, rep
 | Exported bundle zero-wrong gate (`bundle`) | **`0` wrong public bindings** (`5 / 5` matched answer key: `4` functions + `1` data; `0` outside key) | Unmeasured |
 | Goal catalog funnel (`goals.json`) | `5 / 19` approved (`26.31%`), `0` conflicts, `0` stale (`14` pending live/gameplay goals) | Unmeasured |
 | Active review time | Unmeasured (not timed on this rehearsal) | Unmeasured |
+
+## Dump-First Hybrid Offline Mode benchmark (Unreal Engine 5 — Oblivion Remastered)
+
+The second local counts-only real-game rehearsal verifies **Phase 2 M3 (Dump-First Hybrid Offline Mode)** end-to-end on a shipping monolithic Unreal Engine 5.3.2 title (**The Elder Scrolls IV: Oblivion Remastered**, `153.21 MiB` main executable, zero anti-cheat, no game strings or addresses exported). All artifacts stay strictly local under `.sledgehammer-local/m3-oblivion-remastered/`.
+
+1. **Disk-only baseline:** `sledgehammer-discover run <Win64> --exe OblivionRemastered-Win64-Shipping.exe --exe-only --out <disk-project> --json`.
+2. **Single-boot harvest:** `scripts/live-session.ps1 -Exe <exe> -HarvestOnly -HarvestSeconds 15` boots the game once through `version.dll` (skipping the 1 kHz stack sampler and reading process memory via kernel-checked `ReadProcessMemory` so Unreal Engine 5's Vectored Exception Handler never fires), captures build-bound `harvest.json` + `live-registries.json` + `address-db.json` + `structure.json` (zero code bytes), closes cleanly (`exit code 0x00000000`, `13 passed, 0 failed`), and removes all temporary files from the install folder.
+3. **Dump-First Hybrid offline run:** `sledgehammer-discover run <Win64> --exe OblivionRemastered-Win64-Shipping.exe --exe-only --harvest <harvest.json> --live-registries <live-registries.json> --out <hybrid-project> --json`.
+
+### Measured single-build rehearsal (Oblivion Remastered, UE 5.3.2 — counts only)
+
+| Measurement | Disk-Only (`run --exe-only`) | Dump-First Hybrid (`run --harvest --live-registries`) |
+| --- | --- | --- |
+| Report mode | `Disk only` | `Hybrid (disk + harvest)` |
+| Single-boot live harvest (`-HarvestOnly`) | Not run | `158 MiB` copied (`0 KiB` unreadable) in `160 s`, `13 passed / 0 failed`, clean exit `0` |
+| Offline pipeline wall time | `34.30 s` (`22.30 s` index + `4.32 s` publish) | `20.09 s` (`9.77 s` index + `4.52 s` publish; `1.7×` faster offline index) |
+| Indexed functions (`0` failed, `0` skipped) | `340,381` (`1,036,293` call edges) | `339,032` (`1,036,293` call edges) |
+| RTTI classes / vtables / referenced strings | `1,982` / `2,312` / `83,621` | `1,982` / `2,312` / `83,711` |
+| Indexed registries / registrations | `1,529` registries / `39,191` registrations | **`11,240` registries (`7.35×`) / `96,672` registrations (`2.47×`)** |
+| Live heap descriptor registries (`sledgehammer.live-registries/1`) | `0` | **`5` unambiguous groups (`250` entries: `49` functions + `201` field offsets)** from `1,606,127` objects across `15,590` vtables (`2,664` ambiguous rejected) |
+| PE API anchors / static reflection | `1,516` functions (`129` imports, all 6 categories) / `1,415` clusters (`13,041` fields) | `1,516` functions (`129` imports, all 6 categories) / `1,415` clusters (`13,041` fields) |
+| Anchor-Outward queue reduction | `283,444` unanchored hidden (`83.27%`) -> `512` leads | `292,965` unanchored hidden (`86.41%`) -> `512` leads (including `48` live-registry leads) |
+| In-memory plaintext DB (`memory-db-report/1`) | Not run | `0` unreadable bytes (`88,777` proven + `167,988` weak + `139,132` scrambled, `0` virtualised) |
+| Shipped answer key / two-build patch migration | None shipped (counts-only single-build rehearsal) | Unmeasured (deferred to M5 UE5 pack + two-build gate) |
+
+Read-only `identify` sanity checks were also run on two additional local installs listed in [ROADMAP.md](ROADMAP.md):
+- **Probably Stolen** (`0.86 MiB` Unity Mono launcher EXE): `code.opaque_share = 0.849` (`.bind` SteamStub wrapper, `readable_on_disk = false`), confirming real-world opaque-EXE detection in `identify` and Desktop Step 1.
+- **Satisfactory** (`0.27 MiB` modular UE5 launcher EXE + modular `FactoryGameSteam-*.dll`s): `readable_on_disk = true`, `468` stub runtime functions (game code lives in sibling shipping DLLs; shipped PDBs are never read).

@@ -87,6 +87,7 @@ param(
     [string]$Exe = '',
     [ValidatePattern('^([a-z0-9-]+)?$')]
     [string]$Game = '',
+    [string]$GameProfile = '',
     [ValidateRange(1, 14400)]
     [int]$Duration = 1200,
     [ValidateRange(0, 3600)]
@@ -121,8 +122,8 @@ if (-not (Test-Path -LiteralPath $selftestScript)) {
     throw "Self-test script not found: $selftestScript"
 }
 
-if (-not $Exe -and -not $Game) {
-    throw 'Specify -Exe <path-to-game.exe> (or -Game <profile>).'
+if (-not $Exe -and -not $Game -and -not $GameProfile) {
+    throw 'Specify -Exe <path-to-game.exe> (or -Game <profile> / -GameProfile <path.psd1>).'
 }
 
 $resolvedExe = ''
@@ -136,12 +137,13 @@ if ($Exe) {
     $leaf = Split-Path -Leaf $resolvedExe
     $parent = Split-Path -Parent $resolvedExe
 
-    if (-not $Game) {
+    if (-not $Game -and -not $GameProfile) {
         switch -Regex ($leaf.ToLowerInvariant()) {
             '^cyberpunk2077\.exe$' { $Game = 'cyberpunk' }
             '^rdr2\.exe$' { $Game = 'rdr2' }
+            '^dummy-dx12-host\.exe$' { $Game = 'dummy' }
             '^forzahorizon6\.exe$' { throw 'Recording is refused in Forza Horizon 6: no discovery probe runs in a Horizon game (hazard horizon-discovery-off in the ForzaTech engine pack).' }
-            default { $Game = 'dummy' }
+            default { $Game = 'custom' }
         }
     }
 
@@ -256,7 +258,6 @@ foreach ($d in @(Get-ChildItem -LiteralPath $OutDir -Directory -ErrorAction Sile
 
 $recordMinutes = [Math]::Max(1, [int][Math]::Ceiling($Duration / 60.0))
 $params = @{
-    Game                        = $Game
     Scenario                    = @('record')
     OutDir                      = $OutDir
     RecordMinutes               = $recordMinutes
@@ -264,6 +265,7 @@ $params = @{
     HarvestEvery                = $HarvestEvery
     RecordStructureMaxFunctions = $RecordStructureMaxFunctions
 }
+if ($GameProfile) { $params.GameProfile = $GameProfile } else { $params.Game = $Game }
 if ($gameDir) { $params.GameDir = $gameDir }
 if ($exeRel) { $params.ExeRel = $exeRel }
 if ($BinDir) { $params.BinDir = $BinDir }

@@ -47,7 +47,7 @@ All 10 PRs of the initial Autopilot & Goal-Driven Desktop blueprint landed on `m
 
 - [x] **M1 — Split `sledgehammer-discover` into focused crates:** Separate indexing (`sledgehammer-index`), build diff/repair (`sledgehammer-diff`), and goal catalog/sync (`sledgehammer-goals`) behind a thin `sledgehammer-discover` CLI/facade to cut incremental compile times while preserving downstream library compatibility.
 - [x] **M2 — 1-Prompt Offline Autopilot:** Ship a bundled progressive-disclosure Agent Skill (`skills/sledgehammer/SKILL.md` + `reference.md` + `examples.md`) with `sledgehammer-discover skill install`, expose shared `package-sync-v1` preview/apply CLI subcommands, add a Goal dependency DAG (`depends_on`) and mandatory non-trivial `--counterevidence` on proposals, and add cached on-demand `goals decompile` (`structure/2`) evidence receipts.
-- [ ] **M3 — Dump-First Hybrid Offline Mode:** Feed `sledgehammer-recorder`'s single-boot `harvest_image` directly into `sledgehammer-discover run --harvest` and Desktop Step 1 (strictly gated by engine-pack hazards) so packed binaries, live vtables, and runtime-populated registries index cleanly, and add a second real-game benchmark in [BENCHMARK.md](BENCHMARK.md).
+- [x] **M3 — Dump-First Hybrid Offline Mode:** Feed `sledgehammer-recorder`'s single-boot `harvest_image` directly into `sledgehammer-discover run --harvest` and Desktop Step 1 (strictly gated by engine-pack hazards) so packed binaries, live vtables, and runtime-populated registries index cleanly, and add a second real-game benchmark in [BENCHMARK.md](BENCHMARK.md).
 - [ ] **M4 — Guided Live Watchpoints, Action Traces & File-Backed HITL:** Wrap `memscan`, hardware watchpoints (`FieldInsn` promotion + automatic sibling struct slicing), and differential action traces into `goals watch` / `goals trace`; add a file-backed approval queue (`approvals/requests.jsonl` <-> `decisions.jsonl`) watched live by Desktop; and support first-class Day-1 `field_offset` sync in `package-sync-v1`.
 - [ ] **M5 — Multi-Engine Packs & Two-Build Patch Gate:** Add clean-room engine packs for Unreal Engine 4/5 (`FNamePool` / `GUObjectArray` / `GWorld`) and Unity IL2CPP (`global-metadata.dat` / `GameAssembly.dll`), finalize ForzaTech Day-1 rehearsal fixtures for Fable-EXT, and record a real two-build `Build N -> Build N+1` patch migration benchmark in [BENCHMARK.md](BENCHMARK.md).
 
@@ -57,7 +57,7 @@ All binaries, dumps, strings, and project indexes stay strictly local under `.sl
 
 - **REDengine 4 (native x64, RTTI-rich):** Cyberpunk 2077 — baseline offline & answer-key zero-wrong gate.
 - **Unreal Engine 5 (single-player, reflection-heavy):** Satisfactory / The Elder Scrolls IV: Oblivion Remastered — `FNamePool` / `GUObjectArray` / `GWorld` pack and RPG watchpoint validation.
-- **Unity IL2CPP (DLL-hosted game code via `GameAssembly.dll` + `global-metadata.dat`):** Probably Stolen - Cyberpunk Shopkeeper Sim — IL2CPP pack, fast watchpoint iteration, and two-build patch migration rehearsal.
+- **Unity (Mono / IL2CPP):** Probably Stolen - Cyberpunk Shopkeeper Sim (Unity Mono with `.bind` SteamStub wrapper — real-world opaque-EXE `identify` check and fast watchpoint iteration) plus clean-room IL2CPP (`GameAssembly.dll` + `global-metadata.dat`) pack fixtures.
 - **ForzaTech (primary framework target):** Fable (`fallenclocks/fable-ext`) — end-to-end `package-sync-v1` release-day readiness.
 
 
