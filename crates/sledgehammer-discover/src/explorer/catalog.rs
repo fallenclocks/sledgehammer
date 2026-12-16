@@ -229,6 +229,29 @@ impl Facts<'_, '_> {
                 owners.into_iter().map(|r| function_key(r.0)).collect(),
             )?;
         }
+        for (i, imp) in c.imports.iter().enumerate() {
+            let owners: BTreeSet<_> = imp.uses.iter().filter_map(|u| u.function).collect();
+            let category = crate::api_anchors::classify_import(&imp.dll, &imp.symbol);
+            let status = if category.is_boundary() {
+                format!("static boundary {}", category.as_str())
+            } else {
+                "static".to_owned()
+            };
+            self.row(
+                "import",
+                &format!("import:{i}"),
+                &format!("{}!{}", imp.dll, imp.symbol),
+                &status,
+                json!({
+                    "iat_rva": imp.iat_rva,
+                    "dll": imp.dll,
+                    "symbol": imp.symbol,
+                    "category": category,
+                    "uses": imp.uses
+                }),
+                owners.into_iter().map(|r| function_key(r.0)).collect(),
+            )?;
+        }
         self.registries(c)
     }
 

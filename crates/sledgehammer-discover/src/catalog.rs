@@ -84,6 +84,45 @@ pub struct CatalogString {
     pub uses: Vec<StringUse>,
 }
 
+/// How an instruction reaches a statically imported IAT slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportUseKind {
+    /// Direct `call qword ptr [rip + iat]`.
+    DirectCall,
+    /// Direct tail `jmp qword ptr [rip + iat]`.
+    TailJump,
+    /// Direct `call`/`jmp` to a `jmp qword ptr [rip + iat]` import thunk.
+    ThunkCall,
+    /// RIP-relative load of the IAT slot pointer (for example `mov rax, [rip + iat]`).
+    AddressLoad,
+}
+
+/// One instruction that calls or loads a statically imported API symbol.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ImportUse {
+    /// The calling, jumping, or loading instruction RVA.
+    pub insn: Rva,
+    /// The enclosing primary function start, when the exception directory knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<Rva>,
+    /// How the import slot was reached.
+    pub kind: ImportUseKind,
+}
+
+/// A statically imported API symbol referenced by code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogImport {
+    /// RVA of the IAT pointer slot (`FirstThunk + index * 8`).
+    pub iat_rva: Rva,
+    /// Imported DLL filename as recorded in the PE import directory.
+    pub dll: String,
+    /// Imported symbol name (or `"#<ordinal>"` for ordinal imports).
+    pub symbol: String,
+    /// Every instruction referencing this import (direct, tail jump, thunk call, or load).
+    pub uses: Vec<ImportUse>,
+}
+
 /// How a registry entry names its function.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
@@ -207,6 +246,9 @@ pub struct Catalog {
     /// Per-transfer evidence. Absent in catalogs made before site tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_sites: Option<Vec<RegistrationSite>>,
+    /// Statically imported API symbols that code calls or loads, in IAT RVA order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<CatalogImport>,
 }
 
 /// Numbers only: how much a game gives the tools to work with. Safe to share.
@@ -232,6 +274,12 @@ pub struct CatalogCounts {
     pub registry_entries: usize,
     /// Distinct functions named by some registry.
     pub functions_named_by_registries: usize,
+    /// Imported API symbols referenced by code.
+    #[serde(default)]
+    pub referenced_imports: usize,
+    /// Distinct functions that call or load at least one imported API.
+    #[serde(default)]
+    pub functions_with_imports: usize,
 }
 
 impl Catalog {
@@ -247,6 +295,11 @@ impl Catalog {
             .registries
             .iter()
             .flat_map(|r| r.entries.iter().map(|e| e.target.0))
+            .collect();
+        let functions_with_imports: HashSet<u32> = self
+            .imports
+            .iter()
+            .flat_map(|imp| imp.uses.iter().filter_map(|u| u.function.map(|f| f.0)))
             .collect();
         CatalogCounts {
             image: self.image.clone(),
@@ -268,6 +321,8 @@ impl Catalog {
             hashed_registries: self.registries.iter().filter(|r| r.hashed()).count(),
             registry_entries: self.registries.iter().map(|r| r.entries.len()).sum(),
             functions_named_by_registries: named.len(),
+            referenced_imports: self.imports.len(),
+            functions_with_imports: functions_with_imports.len(),
         }
     }
 }
@@ -283,10 +338,26 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         by_rva.entry(r.0).or_insert(t.as_str());
     }
 
+    let import_slots = image.imports().map(|t| t.slots).unwrap_or_default();
+    let iat_by_rva: HashMap<u32, usize> = import_slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.iat_rva, i))
+        .collect();
+
     let mut uses: BTreeMap<u32, Vec<StringUse>> = BTreeMap::new();
+    let mut import_uses: BTreeMap<usize, Vec<ImportUse>> = BTreeMap::new();
     let mut consumers = BTreeSet::new();
     let mut bases = BTreeSet::new();
-    let (calls, sites) = sites::scan(image, &by_rva, &mut uses, &mut consumers, &mut bases);
+    let (calls, sites) = sites::scan(
+        image,
+        &by_rva,
+        &iat_by_rva,
+        &mut uses,
+        &mut import_uses,
+        &mut consumers,
+        &mut bases,
+    );
 
     let catalog_strings = uses
         .into_iter()
@@ -295,6 +366,21 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
                 rva: Rva(rva),
                 text: (*t).to_owned(),
                 wide: wide_rvas.contains(&rva),
+                uses: u,
+            })
+        })
+        .collect();
+
+    let catalog_imports = import_uses
+        .into_iter()
+        .filter_map(|(slot_idx, mut u)| {
+            let slot = import_slots.get(slot_idx)?;
+            u.sort();
+            u.dedup();
+            Some(CatalogImport {
+                iat_rva: Rva(slot.iat_rva),
+                dll: slot.dll.clone(),
+                symbol: slot.symbol.clone(),
                 uses: u,
             })
         })
@@ -317,6 +403,7 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         strings: catalog_strings,
         registries,
         registration_sites: Some(sites),
+        imports: catalog_imports,
     }
 }
 

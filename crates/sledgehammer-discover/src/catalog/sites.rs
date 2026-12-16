@@ -1,7 +1,7 @@
 //! Conservative Windows x64 argument tracking within one straight-line block.
 use super::{
-    plausible_hash32, EntryName, Registry, RegistryEntry, RegistryShape, StringUse,
-    MIN_REGISTRY_ENTRIES,
+    plausible_hash32, EntryName, ImportUse, ImportUseKind, Registry, RegistryEntry, RegistryShape,
+    StringUse, MIN_REGISTRY_ENTRIES,
 };
 use iced_x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -176,10 +176,36 @@ struct Transfer {
     thunk: bool,
 }
 
+/// Resolves a 6-byte `FF 25 <disp32>` (or 7-byte `48 FF 25 <disp32>`) import jump thunk
+/// at `target` to its parsed IAT slot index in O(1) time.
+fn import_thunk_slot(
+    image: &PeImage<'_>,
+    target: u32,
+    iat_by_rva: &HashMap<u32, usize>,
+) -> Option<usize> {
+    let bytes = image.read(Rva(target), 6)?;
+    let (disp_bytes, len) = if bytes[0] == 0xFF && bytes[1] == 0x25 {
+        ([bytes[2], bytes[3], bytes[4], bytes[5]], 6i64)
+    } else if bytes[0] == 0x48 && bytes[1] == 0xFF && bytes[2] == 0x25 {
+        let full = image.read(Rva(target), 7)?;
+        ([full[3], full[4], full[5], full[6]], 7i64)
+    } else {
+        return None;
+    };
+    let disp = i32::from_le_bytes(disp_bytes);
+    let slot = i64::from(target)
+        .checked_add(len)?
+        .checked_add(i64::from(disp))?;
+    let slot_rva = u32::try_from(slot).ok()?;
+    iat_by_rva.get(&slot_rva).copied()
+}
+
 pub(super) fn scan(
     image: &PeImage<'_>,
     strings: &HashMap<u32, &str>,
+    iat_by_rva: &HashMap<u32, usize>,
     uses: &mut BTreeMap<u32, Vec<StringUse>>,
+    import_uses: &mut BTreeMap<usize, Vec<ImportUse>>,
     consumers: &mut BTreeSet<u32>,
     bases: &mut BTreeSet<u32>,
 ) -> (Vec<Registry>, Vec<RegistrationSite>) {
@@ -218,6 +244,27 @@ pub(super) fn scan(
                     }
                 }
             }
+        } else if !iat_by_rva.is_empty() && i.is_ip_rel_memory_operand() {
+            if let Some(&slot_idx) = u32::try_from(i.ip_rel_memory_address())
+                .ok()
+                .and_then(|t| iat_by_rva.get(&t))
+            {
+                let kind = match (i.mnemonic(), i.flow_control()) {
+                    (Mnemonic::Call, FlowControl::IndirectCall) => Some(ImportUseKind::DirectCall),
+                    (Mnemonic::Jmp, FlowControl::IndirectBranch) if caller.is_some() => {
+                        Some(ImportUseKind::TailJump)
+                    }
+                    (Mnemonic::Mov, _) => Some(ImportUseKind::AddressLoad),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    import_uses.entry(slot_idx).or_default().push(ImportUse {
+                        insn: site,
+                        function: caller,
+                        kind,
+                    });
+                }
+            }
         }
         if i.flow_control() == FlowControl::Next {
             if lea.is_some()
@@ -230,6 +277,20 @@ pub(super) fn scan(
             return;
         }
         if matches!(i.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) {
+            if !iat_by_rva.is_empty() && i.op0_kind() == OpKind::NearBranch64 {
+                if let Some(target) = u32::try_from(i.near_branch_target())
+                    .ok()
+                    .filter(|&t| image.is_code(u64::from(t)))
+                {
+                    if let Some(slot_idx) = import_thunk_slot(image, target, iat_by_rva) {
+                        import_uses.entry(slot_idx).or_default().push(ImportUse {
+                            insn: site,
+                            function: caller,
+                            kind: ImportUseKind::ThunkCall,
+                        });
+                    }
+                }
+            }
             let dest = match i.op0_kind() {
                 OpKind::NearBranch64 => u32::try_from(i.near_branch_target()).ok().map(Rva),
                 OpKind::Register => block.regs.get(&i.op0_register()).and_then(|v| v.target()),

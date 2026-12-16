@@ -557,6 +557,9 @@ pub struct MergeCounts {
     /// Global writes not seen before.
     #[serde(default)]
     pub global_writes: usize,
+    /// Imported API symbols added or extended with new call sites.
+    #[serde(default)]
+    pub imports: usize,
 }
 
 impl MergeCounts {
@@ -570,6 +573,7 @@ impl MergeCounts {
             && self.call_edges == 0
             && self.globals == 0
             && self.global_writes == 0
+            && self.imports == 0
     }
 }
 
@@ -752,6 +756,39 @@ impl Harvest {
             }
         }
         self.catalog.strings.sort_by_key(|s| s.rva);
+
+        let mut imports: BTreeMap<(u32, String, String), usize> = self
+            .catalog
+            .imports
+            .iter()
+            .enumerate()
+            .map(|(i, imp)| ((imp.iat_rva.0, imp.dll.clone(), imp.symbol.clone()), i))
+            .collect();
+        for imp in later.catalog.imports {
+            let key = (imp.iat_rva.0, imp.dll.clone(), imp.symbol.clone());
+            match imports.get(&key) {
+                Some(&i) => {
+                    let known = &mut self.catalog.imports[i].uses;
+                    let before = known.len();
+                    for u in imp.uses {
+                        if !known.iter().any(|k| k.insn == u.insn && k.kind == u.kind) {
+                            known.push(u);
+                        }
+                    }
+                    if known.len() > before {
+                        known.sort();
+                        known.dedup();
+                        added.imports += 1;
+                    }
+                }
+                None => {
+                    imports.insert(key, self.catalog.imports.len());
+                    self.catalog.imports.push(imp);
+                    added.imports += 1;
+                }
+            }
+        }
+        self.catalog.imports.sort_by_key(|imp| imp.iat_rva);
 
         added.call_edges = union(&mut self.graph.calls, later.graph.calls);
         added.globals = union(&mut self.graph.globals, later.graph.globals);

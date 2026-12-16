@@ -91,6 +91,7 @@ fn overrides_and_aliases() {
     // slot 2.
     let catalog = Catalog {
         registration_sites: None,
+        imports: Vec::new(),
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: vec![

@@ -50,6 +50,7 @@ fn registry_names_come_back() {
     });
     let catalog = Catalog {
         registration_sites: None,
+        imports: Vec::new(),
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: Vec::new(),
@@ -94,6 +95,7 @@ fn unconfirmed_algorithms_are_ignored() {
     // One lucky match is not enough to trust an algorithm.
     let catalog = Catalog {
         registration_sites: None,
+        imports: Vec::new(),
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: Vec::new(),
@@ -135,6 +137,7 @@ fn the_games_own_spelling_wins_a_case_blind_tie() {
     let names = ["get_player_health", "set_player_health", "spawn_horse"];
     let catalog = Catalog {
         registration_sites: None,
+        imports: Vec::new(),
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: Vec::new(),
@@ -192,6 +195,7 @@ fn collision_catalog(support: usize) -> Catalog {
         .collect();
     Catalog {
         registration_sites: None,
+        imports: Vec::new(),
         format: CATALOG_FORMAT,
         image: ImageSummary::default(),
         classes: Vec::new(),

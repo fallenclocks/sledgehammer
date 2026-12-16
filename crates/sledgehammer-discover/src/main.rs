@@ -166,9 +166,15 @@ Private offline projects (share only the report's counts.json):
         [--reserve-bytes N] [--observations <verified-input.json>]
                                         index modules on disk, reusing cached results
                                         (select --exe if multiple EXEs are present)
-  survey <game.exe>                     image, function, string, RTTI and registry
+  survey <game.exe>                     image, function, string, import, RTTI and registry
                                         counts, plus a discovery self-check (exit 2
                                         if it fails)
+  api-anchors (--exe <game.exe> | --harvest <harvest.json>) [--hops N]
+        [--max-callers N] [--max-hop-fanin N] [--max-nodes N] [--include-other]
+        [--out <file.json>] [--json]
+                                        anchor-outward map walking caller hops from imported
+                                        OS/graphics API boundaries; prints counts only and
+                                        writes private RVAs/paths to --out when given
   self-check <game.exe> [--samples N]   the discovery self-check in detail (default 200)
   drill <old.exe> <new.exe> [--samples N]
                                         rehearse patch-day repair on two real builds
@@ -408,6 +414,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         )?)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if command == "api-anchors" {
+        return run_api_anchors(rest);
+    }
     if command == "analyze" {
         return analyze(rest);
     }
@@ -614,6 +623,8 @@ struct Survey {
     virtual_methods: usize,
     referenced_strings: usize,
     functions_with_strings: usize,
+    referenced_imports: usize,
+    functions_with_imports: usize,
     registries: usize,
     hashed_registries: usize,
     registry_entries: usize,
@@ -637,6 +648,8 @@ fn survey(path: &str, json: bool) -> Result<ExitCode, String> {
         virtual_methods: c.virtual_methods,
         referenced_strings: c.referenced_strings,
         functions_with_strings: c.functions_with_strings,
+        referenced_imports: c.referenced_imports,
+        functions_with_imports: c.functions_with_imports,
         registries: c.registries,
         hashed_registries: c.hashed_registries,
         registry_entries: c.registry_entries,
@@ -654,6 +667,10 @@ fn survey(path: &str, json: bool) -> Result<ExitCode, String> {
         println!(
             "RTTI classes: {} ({} with vtables)",
             report.rtti_classes, report.rtti_classes_with_vtables
+        );
+        println!(
+            "imports: {} referenced by {} functions",
+            report.referenced_imports, report.functions_with_imports
         );
         print_registries(&c);
         print_self_check(&report.self_check);
@@ -4432,6 +4449,136 @@ fn run_subtract_library(args: &[String]) -> Result<ExitCode, String> {
         println!("  out: {out}");
         if let Some((p, n)) = offered {
             println!("  book: {p} ({n} names taken)");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_api_anchors(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::api_anchors::{build_api_anchors, AnchorOptions};
+    use sledgehammer_discover::callgraph::CallGraph;
+
+    let mut exe_path: Option<&str> = None;
+    let mut harvest_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut options = AnchorOptions::default();
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--exe" => {
+                i += 1;
+                exe_path = Some(
+                    args.get(i)
+                        .ok_or("api-anchors: --exe needs a path")?
+                        .as_str(),
+                );
+            }
+            "--harvest" => {
+                i += 1;
+                harvest_path = Some(
+                    args.get(i)
+                        .ok_or("api-anchors: --harvest needs a path")?
+                        .as_str(),
+                );
+            }
+            "--hops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("api-anchors: --hops needs a number")?;
+                options.max_hops = raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("api-anchors: invalid --hops '{raw}'"))?;
+            }
+            "--max-callers" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("api-anchors: --max-callers needs a number")?;
+                options.max_api_callers = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("api-anchors: invalid --max-callers '{raw}'"))?;
+            }
+            "--max-hop-fanin" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("api-anchors: --max-hop-fanin needs a number")?;
+                options.max_hop_fanin = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("api-anchors: invalid --max-hop-fanin '{raw}'"))?;
+            }
+            "--max-nodes" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("api-anchors: --max-nodes needs a number")?;
+                options.max_nodes = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("api-anchors: invalid --max-nodes '{raw}'"))?;
+            }
+            "--include-other" => options.include_other = true,
+            "--out" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or("api-anchors: --out needs a path")?
+                        .as_str(),
+                );
+            }
+            "--json" => json = true,
+            other => return Err(format!("api-anchors: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (cat, graph) = match (exe_path, harvest_path) {
+        (Some(exe), None) => {
+            let bytes = read(exe)?;
+            let img = image(exe, &bytes)?;
+            (catalog::harvest(&img), CallGraph::build(&img))
+        }
+        (None, Some(path)) => {
+            let bytes = read(path)?;
+            let h: Harvest = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            let g = h.call_graph();
+            (h.catalog, g)
+        }
+        (Some(_), Some(_)) => {
+            return Err("api-anchors: choose either --exe or --harvest, not both".into());
+        }
+        (None, None) => {
+            return Err(
+                "api-anchors: requires --exe <game.exe> or --harvest <harvest.json>".into(),
+            );
+        }
+    };
+
+    let report = build_api_anchors(&cat, &graph, &options);
+    if let Some(out) = out_path {
+        write_pretty_json_atomic(out, &report)?;
+    }
+
+    if json {
+        print(&report.counts)?;
+    } else {
+        let c = &report.counts;
+        println!(
+            "api-anchors (max_hops={}): {} referenced imports, {} boundary ({} API hubs, {} hop hubs suppressed), {} direct callers -> {}/{} anchored functions",
+            report.max_hops,
+            c.referenced_imports,
+            c.boundary_imports,
+            c.suppressed_hubs,
+            c.suppressed_hop_hubs,
+            c.direct_callers,
+            c.anchored_functions,
+            c.total_reached,
+        );
+        for (cat, count) in &c.by_category {
+            println!("  {}: {}", cat.as_str(), count);
+        }
+        if let Some(out) = out_path {
+            println!("  out: {out}");
         }
     }
     Ok(ExitCode::SUCCESS)
