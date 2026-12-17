@@ -1508,3 +1508,122 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
         "{judged}"
     );
 }
+
+#[test]
+fn goals_server_live_free_play_exposes_screenshot_play_and_watch_only_end() {
+    let tp = build_test_project();
+
+    let list_names = |srv: &mut GoalsServer| -> Vec<String> {
+        rpc(srv, "tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    // Without --free-play, --live does not advertise input/screenshot free-play tools.
+    let mut live_only = GoalsConfig::offline(tp.project_dir.clone());
+    live_only.exe_path = Some(tp.exe_path.clone());
+    live_only.live = true;
+    let mut server_no_fp = GoalsServer::open(live_only).unwrap();
+    let names_no_fp = list_names(&mut server_no_fp);
+    assert!(names_no_fp.iter().any(|n| n == "live_status"));
+    for hidden in [
+        "live_screenshot",
+        "live_play",
+        "live_play_status",
+        "live_end",
+    ] {
+        assert!(
+            !names_no_fp.iter().any(|n| n == hidden),
+            "{hidden} should stay hidden without --free-play: {names_no_fp:?}"
+        );
+    }
+
+    // With --live --free-play, visual/input/end tools are advertised and work over a watch-only AI session.
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    cfg.live = true;
+    cfg.free_play = true;
+    let mut server = GoalsServer::open(cfg).unwrap();
+    let names = list_names(&mut server);
+    for expected in [
+        "live_screenshot",
+        "live_play",
+        "live_play_status",
+        "live_end",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} with --live --free-play: {names:?}"
+        );
+    }
+
+    let build = tp.build.clone();
+    server.set_live_link(Box::new(move |req: &Value| {
+        Ok(match req["cmd"].as_str().unwrap_or("") {
+            "status" => json!({
+                "ok": true,
+                "pid": 4242,
+                "exe_sha256": build,
+                "module_base": "0x140000000",
+                "module_size": 0x10000,
+                "scan": null,
+                "watching": false,
+                "session": {
+                    "input": true,
+                    "held": false,
+                    "trace": null,
+                    "watch_only": true,
+                    "t_ms": 500,
+                    "plays": 0,
+                    "screenshots": 0,
+                    "playing": false,
+                    "ended": false
+                }
+            }),
+            "screenshot" => json!({
+                "ok": true,
+                "file": "frames/shot.jpg",
+                "path": "C:/local/frames/shot.jpg",
+                "t_ms": 520,
+                "width": 640,
+                "height": 360,
+                "bytes": 12,
+                "blank": false,
+                "fingerprint": "0123456789abcdef",
+                "jpeg_base64": "/9j/4AAQSkZJRg=="
+            }),
+            "play" => json!({ "ok": true, "started": true, "t_ms": 600, "duration_ms": 100, "actions": 1 }),
+            "play_status" => json!({ "ok": true, "playing": false, "sent": 1, "actions": 1, "completed": true }),
+            "end" => json!({ "ok": true, "ended": true }),
+            other => json!({ "ok": false, "error": format!("unexpected cmd {other}") }),
+        })
+    }));
+
+    // Screenshot attaches JPEG image content alongside structured JSON.
+    let shot_raw = call_raw(&mut server, "live_screenshot", json!({ "label": "hud" }));
+    assert_ne!(shot_raw["isError"], true, "{shot_raw}");
+    let content = shot_raw["content"].as_array().unwrap();
+    assert!(
+        content
+            .iter()
+            .any(|c| c["type"] == "image" && c["mimeType"] == "image/jpeg"),
+        "expected JPEG image content: {shot_raw}"
+    );
+
+    // Play executes and completes cleanly.
+    let played = call_ok(
+        &mut server,
+        "live_play",
+        json!({ "script": { "steps": [{ "press": "SPACE" }, { "wait_ms": 100 }] } }),
+    );
+    assert_eq!(played["completed"], true, "{played}");
+
+    // Ending a watch-only AI session succeeds cleanly with trace: null.
+    let ended = call_ok(&mut server, "live_end", json!({}));
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert_eq!(ended["watch_only"], true, "{ended}");
+    assert!(ended["trace"].is_null(), "{ended}");
+}

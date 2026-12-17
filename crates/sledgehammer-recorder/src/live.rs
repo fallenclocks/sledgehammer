@@ -251,10 +251,17 @@ impl Shared {
             .and_then(|mut p| p.as_mut().map(LivePlay::running))
             .unwrap_or(false);
         self.with_link(|l| {
+            let watch_only = l.trace.as_os_str().is_empty();
+            let trace = if watch_only {
+                Value::Null
+            } else {
+                json!(l.trace.display().to_string())
+            };
             json!({
                 "input": l.input,
                 "held": self.held.load(Ordering::Acquire),
-                "trace": l.trace.display().to_string(),
+                "trace": trace,
+                "watch_only": watch_only,
                 "t_ms": l.shooter.now_ms(),
                 "plays": self.plays.load(Ordering::Acquire),
                 "screenshots": l.shooter.count(),

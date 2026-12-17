@@ -128,6 +128,7 @@
   Record scenario: lightweight live-watchpoint mode. Opens \\.\pipe\sledgehammer-live
   (memscan + DR0..=DR3 hardware watchpoints) without starting the 1 kHz stack sampler,
   preserving full FPS and avoiding VEH collisions in engines such as Unreal Engine 5.
+  May be combined with -AiSession for hands-free AI visual/input watchpoint testing.
 
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
@@ -287,9 +288,6 @@ if ($WatchOnly -and -not ($Scenario -contains 'record')) {
 }
 if ($WatchOnly -and $HarvestOnly) {
     Stop-WithMessage '-WatchOnly and -HarvestOnly do not go together.'
-}
-if ($WatchOnly -and $AiSession) {
-    Stop-WithMessage '-WatchOnly and -AiSession do not go together.'
 }
 if ($WatchOnly -and $PlayScript) {
     Stop-WithMessage '-WatchOnly and -PlayScript do not go together.'

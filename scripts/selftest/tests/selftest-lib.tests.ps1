@@ -447,6 +447,24 @@ $rowsWatchMissingLive = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; 
 Assert-That ((Get-RunVerdict $rowsWatchMissingLive) -eq 'FAIL') 'a watch-only run without record.live fails'
 Assert-That (@($rowsWatchMissingLive | Where-Object { $_.id -eq 'record.live' -and $_.status -eq 'FAIL' }).Count -eq 1) 'watch-only flags missing record.live as FAIL'
 
+$watchAiLines = Lines @(
+    '{"type":"run_start","scenario":"record","cases":["plan.read","record.started","present.frames","record.sampling","record.script"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"record","nonce":"n"}',
+    '{"type":"case","id":"record.live","status":"PASS","detail":"\\\\.\\pipe\\sledgehammer-live open","nonce":"n"}',
+    '{"type":"case","id":"record.started","status":"PASS","detail":"watch-only AI session","nonce":"n"}',
+    '{"type":"case","id":"present.frames","status":"PASS","detail":"600 ticks","nonce":"n"}',
+    '{"type":"case","id":"record.sampling","status":"SKIP","detail":"watch-only mode","nonce":"n"}',
+    '{"type":"case","id":"record.script","status":"SKIP","detail":"no play script: an AI plays over the live link (watch-only)","nonce":"n"}',
+    '{"type":"done","frame":600,"nonce":"n"}',
+    '{"type":"case","id":"record.session","status":"started","detail":"an AI may play","nonce":"n"}',
+    '{"type":"case","id":"record.session","status":"PASS","detail":"the AI ended it after 2 plays and 3 pictures","nonce":"n"}',
+    '{"type":"shutdown","frame":700,"nonce":"n"}'
+)
+$rowsWatchAi = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'wm_close'; Lines = $watchAiLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @(); HarvestSeconds = 0; HarvestOnly = $false; WatchOnly = $true; AiSession = $true; Frames = @() })
+Assert-That ((Get-RunVerdict $rowsWatchAi) -eq 'PASS') 'a watch-only AI session passes without a trace when record.live and record.session pass'
+Assert-That (@($rowsWatchAi | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'SKIP' }).Count -eq 1) 'watch-only AI session skips record.file'
+Assert-That (@($rowsWatchAi | Where-Object { $_.id -eq 'record.session' -and $_.status -eq 'PASS' }).Count -eq 1) 'watch-only AI session reports record.session pass'
+
 Write-Host ''
 Write-Host "$($script:count - $script:failures) of $($script:count) passed"
 if ($script:failures -gt 0) { exit 1 }

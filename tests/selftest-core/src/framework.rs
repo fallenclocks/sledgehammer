@@ -13,8 +13,8 @@ use sledgehammer_recorder::os_events::{OsEventTap, SaveFolders};
 use sledgehammer_recorder::script::{self as play_script, Timeline};
 use sledgehammer_recorder::shots::{Shooter, Shot, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use sledgehammer_recorder::{
-    AudioConfig, AudioError, AudioRecorder, Harvester, LiveServer, PlayOptions, Player, Recorder,
-    RecorderConfig, SessionLink,
+    AudioConfig, AudioError, AudioRecorder, EventSink, Harvester, LiveServer, PlayOptions, Player,
+    Recorder, RecorderConfig, SessionLink,
 };
 use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context, Stage1Trigger};
 use sledgehammer_seh::crashwatch::{self, Session};
@@ -97,6 +97,8 @@ pub(crate) struct TestCore {
     shooter: Option<Arc<Shooter>>,
     /// Record scenario: an AI session is attached to the live link and has not ended.
     ai_session: bool,
+    /// Record scenario (`watch_only` + `ai_session`): deadline when no sampler enforces `record_seconds`.
+    ai_session_deadline: Option<Instant>,
     /// The check picture of an AI session, taken off the frame thread.
     shot_check: Option<std::thread::JoinHandle<Result<Shot, String>>>,
 }
@@ -128,6 +130,7 @@ impl TestCore {
             os_events_done: false,
             shooter: None,
             ai_session: false,
+            ai_session_deadline: None,
             shot_check: None,
         }
     }
@@ -467,11 +470,25 @@ impl TestCore {
         }
         if self.plan.watch_only {
             if self.live.is_some() {
-                self.case(
-                    RECORD_STARTED,
-                    Status::Pass,
-                    "watch-only mode: opened live watchpoint pipe; skipped 1 kHz stack sampler",
-                );
+                if self.plan.ai_session {
+                    let traces_dir = self.root.join("_runtime/traces");
+                    let _ = std::fs::create_dir_all(&traces_dir);
+                    self.shooter = Some(Arc::new(Shooter::new(
+                        traces_dir,
+                        &self.plan.nonce,
+                        Instant::now(),
+                    )));
+                }
+                let detail = if self.plan.ai_session {
+                    format!(
+                        "watch-only AI session: opened live watchpoint & AI session pipe ({} s); skipped 1 kHz stack sampler",
+                        self.plan.record_seconds
+                    )
+                } else {
+                    "watch-only mode: opened live watchpoint pipe; skipped 1 kHz stack sampler"
+                        .to_string()
+                };
+                self.case(RECORD_STARTED, Status::Pass, &detail);
             } else {
                 self.case(
                     RECORD_STARTED,
@@ -591,15 +608,19 @@ impl TestCore {
     /// as the session's result, so the harness closes the game instead of waiting for
     /// an AI that cannot reach it.
     fn attach_ai_session(&mut self) {
-        let trace = self
-            .root
-            .join("_runtime/traces")
-            .join(format!("{}.shtrace", self.plan.nonce));
-        let (status, detail) = match (
-            self.recorder.as_ref(),
-            self.shooter.clone(),
-            self.live.as_mut(),
-        ) {
+        let trace = if self.plan.watch_only {
+            PathBuf::new()
+        } else {
+            self.root
+                .join("_runtime/traces")
+                .join(format!("{}.shtrace", self.plan.nonce))
+        };
+        let events = if self.plan.watch_only {
+            Some(EventSink::default())
+        } else {
+            self.recorder.as_ref().map(Recorder::events)
+        };
+        let (status, detail) = match (events, self.shooter.clone(), self.live.as_mut()) {
             (None, _, _) => (Status::Fail, "the recorder did not start".to_string()),
             (_, None, _) => (
                 Status::Fail,
@@ -607,9 +628,9 @@ impl TestCore {
                     .to_string(),
             ),
             (_, _, None) => (Status::Fail, "the live link is not open".to_string()),
-            (Some(r), Some(shooter), Some(live)) => {
+            (Some(events), Some(shooter), Some(live)) => {
                 let link = SessionLink {
-                    events: r.events(),
+                    events: events.clone(),
                     trace,
                     shooter,
                     input: true,
@@ -617,7 +638,12 @@ impl TestCore {
                 match live.attach_session(link) {
                     Ok(()) => {
                         self.ai_session = true;
-                        r.events().push("session", "an AI session started");
+                        if self.plan.watch_only {
+                            self.ai_session_deadline = Some(
+                                Instant::now() + Duration::from_secs(self.plan.record_seconds),
+                            );
+                        }
+                        events.push("session", "an AI session started");
                         (Status::Started, SESSION_STARTED.to_string())
                     }
                     Err(e) => (Status::Fail, format!("could not start: {e}")),
@@ -672,11 +698,17 @@ impl TestCore {
         }
         let Some(live) = &self.live else { return };
         let ended_by_ai = live.session_ended();
-        let recording = self.recorder.as_ref().is_some_and(Recorder::is_running);
-        if !ended_by_ai && recording {
+        let active = if self.plan.watch_only {
+            self.ai_session_deadline
+                .is_some_and(|deadline| Instant::now() < deadline)
+        } else {
+            self.recorder.as_ref().is_some_and(Recorder::is_running)
+        };
+        if !ended_by_ai && active {
             return;
         }
         self.ai_session = false;
+        self.ai_session_deadline = None;
         // No more plays or pictures, and no key stays down.
         live.end_session();
         let (plays, screenshots) = live.session_counts();
@@ -739,8 +771,18 @@ impl TestCore {
             self.case(
                 RECORD_SCRIPT,
                 Status::Skip,
-                "watch-only mode: no play script",
+                if self.plan.ai_session {
+                    "no play script: an AI plays over the live link (watch-only)"
+                } else {
+                    "watch-only mode: no play script"
+                },
             );
+            if self.plan.ai_session {
+                self.attach_ai_session();
+            }
+            if self.ai_session {
+                self.start_shot_check();
+            }
             return;
         }
         self.start_script();

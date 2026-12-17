@@ -108,7 +108,7 @@ pub struct Session {
     /// Engine packs that recognise this EXE, for `live_pack_run`.
     packs: Vec<sledgehammer_discover::engine_pack::Pack>,
     /// The model may send play scripts of its own in an AI session (`--free-play`).
-    free_play: bool,
+    pub(crate) free_play: bool,
     /// The run directions of a directed session (`--directions`), and how it stands.
     directed: Option<directed::Directed>,
     /// Messages for the client that answer no request, sent after the next reply.
