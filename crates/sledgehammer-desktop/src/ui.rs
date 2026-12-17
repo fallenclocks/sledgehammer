@@ -1,5 +1,6 @@
 mod activity;
 mod ai_bar;
+mod approvals;
 mod art;
 mod browse;
 mod check;
@@ -308,6 +309,7 @@ pub struct Desktop {
     screenshot: Option<PathBuf>,
     frames: usize,
     monitor: activity::Monitor,
+    approvals: approvals::ApprovalInbox,
     guided: goals::GuidedState,
     advanced_inspector: bool,
 }
@@ -360,6 +362,7 @@ impl Desktop {
             screenshot,
             frames: 0,
             monitor: activity::Monitor::new(ctx),
+            approvals: approvals::ApprovalInbox::new(ctx),
             guided: goals::GuidedState::default(),
             advanced_inspector,
         };
@@ -711,6 +714,7 @@ impl Desktop {
                 ui,
                 &self.request.root,
                 snapshot,
+                &mut self.approvals,
                 activity_status,
                 self.synthetic,
             );
@@ -832,6 +836,14 @@ impl eframe::App for Desktop {
             .filter(|_| !self.synthetic && !self.runner.busy())
             .and_then(|s| s.activity.as_ref());
         self.monitor.poll(ctx, scope);
+        let approval_root =
+            (self.local && !self.synthetic && !self.runner.busy() && self.snapshot.is_some())
+                .then_some(self.request.root.as_path());
+        if let Some(fresh_goals) = self.approvals.poll(ctx, approval_root) {
+            if let Some(snap) = self.snapshot.as_mut() {
+                snap.goals = Some(fresh_goals);
+            }
+        }
         if self.runner.poll(ctx) {
             self.revalidate();
         }
@@ -3838,5 +3850,254 @@ print(json.dumps({
             git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).trim(),
             "data/addrlib/sample-ids.json"
         );
+    }
+
+    #[test]
+    fn guided_live_approval_inbox_separates_needs_decision_from_clear_batch() {
+        use sledgehammer_discover::{
+            approvals::{
+                load_approval_queue, record_replication_attempt, submit_approval_request,
+                ApprovalDecision, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
+                ReplicationStrategy, SubmitApprovalRequest,
+            },
+            goals::{
+                open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance,
+                GoalCandidate, GoalStatus,
+            },
+            naming::file_sha256,
+        };
+        use sledgehammer_scan::{BytePattern, PeImage, Rva, Signature, TargetKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, _) = crate::fixture::fixture(tmp.path(), 0);
+        let exe_path = tmp.path().join("source/sample.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let build = file_sha256(&exe_bytes);
+        let img = PeImage::from_file_bytes(&exe_bytes).unwrap();
+        let sample = sledgehammer_scan::testing::sample_game(0, false, false);
+        let fn_rva_1 = sample.expected[0].1;
+        let fn_rva_2 = sample.expected[1].1;
+
+        let make_pat = |rva: u32| -> Signature {
+            let bytes = img.read(Rva(rva), 16).unwrap();
+            let s = bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Signature::Pattern {
+                pattern: BytePattern::parse(&s).unwrap(),
+                offset: 0,
+                rip: None,
+            }
+        };
+
+        // Seed 2 function leads on disk:
+        //  - goal_clear: corroborated (confirmed replication) -> HighConfidenceReady
+        //  - goal_hard: inconclusive replication + testing suggestion -> NeedsHumanJudgement
+        let (mut cat, _) = open_or_init_project(&root).unwrap();
+        let fn_ids: Vec<String> = cat
+            .goals
+            .iter()
+            .filter(|g| g.kind == TargetKind::Function)
+            .map(|g| g.id.clone())
+            .collect();
+        let goal_clear = fn_ids[0].clone();
+        let goal_hard = fn_ids[1].clone();
+
+        for (gid, rva) in [(&goal_clear, fn_rva_1), (&goal_hard, fn_rva_2)] {
+            cat.propose_lead(
+                gid,
+                GoalCandidate {
+                    kind: TargetKind::Function,
+                    rva: Some(rva),
+                    fn_rva: None,
+                    signatures: vec![make_pat(rva)],
+                    contract: None,
+                    icf_shared: false,
+                    hook_mechanism: None,
+                    verified_build: None,
+                    verification_errors: Vec::new(),
+                    counterevidence: Some(
+                        "Checked rival fixture functions; excluded based on unique prologue and callers."
+                            .into(),
+                    ),
+                },
+                vec![EvidenceItem {
+                    id: format!("ev-{gid}"),
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Supporting,
+                    summary: "Direct anchor match".into(),
+                    source_ref: format!("fn:0x{rva:08X}"),
+                    build: build.clone(),
+                    project_revision: None,
+                    target_value: Some(rva),
+                    stale: false,
+                }],
+            )
+            .unwrap();
+            assert!(cat.verify_goal(gid, &img, &build).unwrap().ok);
+        }
+        save_to_project(&root, &cat).unwrap();
+
+        record_replication_attempt(
+            &root,
+            NewReplicationAttempt {
+                goal_id: goal_clear.clone(),
+                strategy: ReplicationStrategy::RivalElimination,
+                hypothesis: "Rival functions do not share this call path.".into(),
+                command: format!("goals inspect --rva 0x{fn_rva_1:X}"),
+                outcome: ReplicationOutcome::Confirmed,
+                summary: "Confirmed unique caller hierarchy and excluded rival.".into(),
+                evidence_refs: vec![format!("fn:0x{fn_rva_1:08X}")],
+                suggested_human_test: None,
+                recorded_by: "cli".into(),
+            },
+        )
+        .unwrap();
+        submit_approval_request(
+            &root,
+            SubmitApprovalRequest {
+                goal_id: goal_clear.clone(),
+                kind: ApprovalRequestKind::ApproveGoal,
+                summary: "Corroborated clear goal ready for batch approval".into(),
+                counterevidence: None,
+                rival_options: Vec::new(),
+                testing_suggestions: Vec::new(),
+                requested_by: "cli".into(),
+            },
+        )
+        .unwrap();
+
+        record_replication_attempt(
+            &root,
+            NewReplicationAttempt {
+                goal_id: goal_hard.clone(),
+                strategy: ReplicationStrategy::RivalElimination,
+                hypothesis: "Indirect caller should resolve statically.".into(),
+                command: format!("goals inspect --rva 0x{fn_rva_2:X}"),
+                outcome: ReplicationOutcome::Inconclusive,
+                summary: "Indirect virtual dispatch could not distinguish two callers statically."
+                    .into(),
+                evidence_refs: vec![format!("fn:0x{fn_rva_2:08X}")],
+                suggested_human_test: Some(
+                    "Trigger the action in-game and run a 30s action trace to confirm.".into(),
+                ),
+                recorded_by: "mcp".into(),
+            },
+        )
+        .unwrap();
+        let hard_req_id = match submit_approval_request(
+            &root,
+            SubmitApprovalRequest {
+                goal_id: goal_hard.clone(),
+                kind: ApprovalRequestKind::ApproveGoal,
+                summary: "Need maintainer judgement after inconclusive static check".into(),
+                counterevidence: None,
+                rival_options: Vec::new(),
+                testing_suggestions: Vec::new(),
+                requested_by: "mcp".into(),
+            },
+        )
+        .unwrap()
+        {
+            sledgehammer_discover::approvals::SubmitApprovalOutcome::Queued { request, .. } => {
+                request.id
+            }
+            _ => panic!("expected queued escalated request"),
+        };
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Desktop::new(&ctx, Launch::Path(root.clone()), false, None, false);
+        settle(&mut app);
+        app.approvals.refresh_now(&root);
+        app.guided.step = goals::GuidedStep::Goals;
+        app.guided.exe_input = exe_path.display().to_string();
+
+        let mut h = Harness {
+            ctx,
+            app,
+            scale: 1.,
+        };
+        let size = egui::vec2(1200., 1800.);
+        let click_sized = |h: &mut Harness, label: &str| {
+            let tree = h.sized_frame(vec![], size);
+            let r = find(&tree, label).bounds().unwrap();
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.);
+            for pressed in [true, false] {
+                h.sized_frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+        };
+        let settle_guided = |h: &mut Harness| {
+            for _ in 0..500 {
+                h.sized_frame(vec![], size);
+                if !h.app.guided.is_busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!h.app.guided.is_busy(), "guided task timed out");
+            h.app.approvals.refresh_now(&root);
+        };
+
+        let tree = h.sized_frame(vec![], size);
+        // Stepper badge counts ONLY Needs Your Decision (1), NOT the Clear & Ready batch!
+        find(&tree, "3. Goals Board (1)");
+        find(&tree, "Needs Your Decision (1)");
+        find(&tree, "What the AI already tried");
+        find(&tree, "Suggested tests");
+        find(&tree, "Clear & Ready (1) -- corroborated & verified");
+        find(&tree, "Approve All 1 Clear");
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n
+                .label()
+                .is_some_and(|l| l.contains('✓') || l.contains('⏸'))),
+            "Inbox UI must use pure ASCII glyphs"
+        );
+
+        // 1. Click "Approve All 1 Clear" -> approves `goal_clear` on EXE and writes decisions.jsonl!
+        click_sized(&mut h, "Approve All 1 Clear");
+        settle_guided(&mut h);
+        let (after_batch, _) = open_or_init_project(&root).unwrap();
+        assert_eq!(
+            after_batch.get(&goal_clear).unwrap().status,
+            GoalStatus::Approved
+        );
+        assert_eq!(
+            after_batch.get(&goal_hard).unwrap().status,
+            GoalStatus::Lead
+        );
+
+        // 2. Enter a note on the escalated request and click "Ask AI to Check Live"!
+        h.app.approvals.decision_reasons.insert(
+            hard_req_id.clone(),
+            "Run a short live trace to settle this".into(),
+        );
+        h.sized_frame(vec![], size);
+        click_sized(&mut h, "Ask AI to Check Live");
+        settle_guided(&mut h);
+
+        let final_q = load_approval_queue(&root).unwrap();
+        assert_eq!(final_q.counts.pending_clear, 0);
+        assert_eq!(final_q.counts.pending_needs_decision, 0);
+        assert_eq!(final_q.counts.decided, 2);
+        let hard_dec = final_q
+            .decided
+            .iter()
+            .find(|d| d.request.id == hard_req_id)
+            .expect("hard request decided");
+        assert_eq!(hard_dec.decision.decision, ApprovalDecision::NeedsLiveCheck);
     }
 }

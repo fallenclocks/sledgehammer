@@ -12,6 +12,7 @@ use std::{
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
 use sledgehammer_discover::{
+    approvals::{batch_approve_clear, decide_approval_request, ApprovalDecision},
     export_bundle::{export_goal_bundle, sanitize_library_name, ExportOptions, ExportReport},
     goals::{
         classify_custom_goal, open_or_init_project, save_to_project, EvidenceStance, Goal,
@@ -46,6 +47,7 @@ struct GuidedTaskOutcome {
     clear_sync_preview: bool,
     clear_approve_draft: bool,
     clear_batch_approve_draft: bool,
+    refresh_approvals: bool,
     feedback: Result<String, String>,
 }
 
@@ -198,7 +200,12 @@ impl GuidedState {
         });
     }
 
-    fn poll_task(&mut self, ctx: &egui::Context, snapshot: &mut Snapshot) {
+    fn poll_task(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot: &mut Snapshot,
+        approvals: &mut super::approvals::ApprovalInbox,
+    ) {
         let Some(task) = self.pending_task.as_ref() else {
             return;
         };
@@ -232,6 +239,9 @@ impl GuidedState {
                     }
                     if outcome.clear_batch_approve_draft {
                         self.batch_approve_reason.clear();
+                    }
+                    if outcome.refresh_approvals {
+                        approvals.invalidate();
                     }
                     self.feedback = Some(outcome.feedback);
                 }
@@ -337,7 +347,7 @@ impl GuidedState {
     }
 
     /// Renders the 4-step horizontal stepper bar at the top of an open project in Guided Mode.
-    pub fn stepper(&mut self, ui: &mut Ui) -> Option<GuidedAction> {
+    pub fn stepper(&mut self, ui: &mut Ui, needs_decision_count: usize) -> Option<GuidedAction> {
         let mut action = None;
         Frame::new()
             .fill(CANVAS)
@@ -347,8 +357,13 @@ impl GuidedState {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    for (step, label) in GuidedStep::ALL {
+                    for (step, base_label) in GuidedStep::ALL {
                         let active = self.step == step;
+                        let label = if step == GuidedStep::Goals && needs_decision_count > 0 {
+                            format!("{base_label} ({needs_decision_count})")
+                        } else {
+                            base_label.to_owned()
+                        };
                         let text = RichText::new(label)
                             .font(semibold(ui, 13.))
                             .color(if active { Color32::WHITE } else { INK });
@@ -375,18 +390,26 @@ impl GuidedState {
         ui: &mut Ui,
         root: &Path,
         snapshot: &mut Snapshot,
+        approvals: &mut super::approvals::ApprovalInbox,
         activity_status: Option<&str>,
         synthetic: bool,
     ) -> Option<GuidedAction> {
-        self.poll_task(ui.ctx(), snapshot);
-        if let Some(action) = self.stepper(ui) {
+        self.poll_task(ui.ctx(), snapshot, approvals);
+        let badge = if synthetic {
+            0
+        } else {
+            approvals.needs_decision_count()
+        };
+        if let Some(action) = self.stepper(ui, badge) {
             return Some(action);
         }
         ui.add_space(10.);
         match self.step {
             GuidedStep::PickGame => Some(GuidedAction::OpenSetup),
             GuidedStep::Analyze => self.show_analyze(ui, root, snapshot, synthetic),
-            GuidedStep::Goals => self.show_goals(ui, root, snapshot, activity_status, synthetic),
+            GuidedStep::Goals => {
+                self.show_goals(ui, root, snapshot, approvals, activity_status, synthetic)
+            }
             GuidedStep::Export => self.show_export(ui, root, snapshot, synthetic),
         }
     }
@@ -537,6 +560,7 @@ impl GuidedState {
         ui: &mut Ui,
         root: &Path,
         snapshot: &mut Snapshot,
+        approvals: &mut super::approvals::ApprovalInbox,
         activity_status: Option<&str>,
         synthetic: bool,
     ) -> Option<GuidedAction> {
@@ -582,6 +606,37 @@ impl GuidedState {
             }
         }
         let busy = self.is_busy();
+
+        let exe_ready = !self.exe_input.trim().is_empty();
+        if let Some(inbox_action) =
+            approvals.show(ui, snapshot.goals.as_ref(), exe_ready, busy, synthetic)
+        {
+            match inbox_action {
+                super::approvals::InboxAction::ApproveAllClear { reason } => {
+                    self.run_inbox_approve_all_clear(ui.ctx(), root, reason);
+                }
+                super::approvals::InboxAction::DecideOne {
+                    request_id,
+                    goal_id,
+                    decision,
+                    reason,
+                    acknowledge_hold,
+                } => {
+                    self.run_inbox_decide_one(
+                        ui.ctx(),
+                        root,
+                        request_id,
+                        goal_id,
+                        decision,
+                        reason,
+                        acknowledge_hold,
+                    );
+                }
+                super::approvals::InboxAction::JumpToGoal(goal_id) => {
+                    self.select_goal(goal_id);
+                }
+            }
+        }
 
         if snapshot.goals.is_none() {
             ui.add_space(8.);
@@ -1618,6 +1673,136 @@ impl GuidedState {
         );
     }
 
+    fn run_inbox_approve_all_clear(&mut self, ctx: &egui::Context, root: &Path, reason: String) {
+        let exe_trimmed = self.exe_input.trim().trim_matches('"').to_owned();
+        if exe_trimmed.is_empty() {
+            self.feedback = Some(Err(
+                "Select the game executable matching this build first.".into()
+            ));
+            return;
+        }
+        let root = root.to_path_buf();
+        self.spawn_task(
+            ctx,
+            "Re-verifying Clear & Ready requests against EXE and approving...",
+            move |set_status| {
+                set_status("Reading game executable for deterministic re-verification...".into());
+                let bytes = match std::fs::read(&exe_trimmed) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                let build = file_sha256(&bytes);
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                set_status("Re-judging and approving Clear & Ready batch...".into());
+                match batch_approve_clear(&root, None, &reason, &img, &build, "desktop") {
+                    Ok((report, catalog)) => {
+                        let approved = report.approved.len();
+                        let skipped = report.skipped.len();
+                        let msg = if approved > 0 {
+                            format!(
+                                "Approved {approved} Clear & Ready request(s) ({skipped} skipped) on build {}.",
+                                &build[..8]
+                            )
+                        } else {
+                            format!(
+                                "No Clear & Ready requests were approved ({skipped} skipped)."
+                            )
+                        };
+                        GuidedTaskOutcome {
+                            catalog: Some(catalog),
+                            refresh_approvals: true,
+                            ..if approved > 0 {
+                                ok_outcome(msg)
+                            } else {
+                                err_outcome(msg)
+                            }
+                        }
+                    }
+                    Err(e) => err_outcome(format!("Batch approval failed: {e}")),
+                }
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inbox_decide_one(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        request_id: String,
+        goal_id: String,
+        decision: ApprovalDecision,
+        reason: String,
+        acknowledge_hold: bool,
+    ) {
+        let exe_trimmed = self.exe_input.trim().trim_matches('"').to_owned();
+        if decision == ApprovalDecision::Approved && exe_trimmed.is_empty() {
+            self.feedback = Some(Err(
+                "Select the game executable matching this build before approving.".into(),
+            ));
+            return;
+        }
+        let root = root.to_path_buf();
+        let status_label = match decision {
+            ApprovalDecision::Approved => {
+                format!("Re-verifying '{goal_id}' on EXE and approving request...")
+            }
+            ApprovalDecision::Held => format!("Placing '{goal_id}' on Hold..."),
+            ApprovalDecision::NeedsLiveCheck => {
+                format!("Sending '{goal_id}' back for live verification...")
+            }
+            ApprovalDecision::Rejected => format!("Recording rejection for '{goal_id}'..."),
+        };
+        self.spawn_task(ctx, status_label, move |_set_status| {
+            let outcome = if decision == ApprovalDecision::Approved {
+                let bytes = match std::fs::read(&exe_trimmed) {
+                    Ok(b) => b,
+                    Err(e) => return err_outcome(format!("Could not read EXE: {e}")),
+                };
+                let build = file_sha256(&bytes);
+                let img = match PeImage::from_file_bytes(&bytes) {
+                    Ok(img) => img,
+                    Err(e) => return err_outcome(format!("Invalid PE executable: {e}")),
+                };
+                decide_approval_request(
+                    &root,
+                    &request_id,
+                    decision,
+                    &reason,
+                    acknowledge_hold,
+                    Some((&img, &build)),
+                    "desktop",
+                )
+            } else {
+                decide_approval_request(
+                    &root,
+                    &request_id,
+                    decision,
+                    &reason,
+                    acknowledge_hold,
+                    None,
+                    "desktop",
+                )
+            };
+            match outcome {
+                Ok((rec, catalog)) => GuidedTaskOutcome {
+                    catalog: Some(catalog),
+                    refresh_approvals: true,
+                    ..ok_outcome(format!(
+                        "Recorded '{}' for '{}' (request {}).",
+                        rec.decision.as_str(),
+                        rec.goal_id,
+                        rec.request_id
+                    ))
+                },
+                Err(e) => err_outcome(format!("Decision failed: {e}")),
+            }
+        });
+    }
+
     fn run_export_bundle(&mut self, ctx: &egui::Context, root: &Path) {
         let out_trimmed = self.export_out_dir.trim().trim_matches('"');
         if out_trimmed.is_empty() {
@@ -2451,6 +2636,7 @@ fn ok_outcome(msg: String) -> GuidedTaskOutcome {
         clear_sync_preview: false,
         clear_approve_draft: false,
         clear_batch_approve_draft: false,
+        refresh_approvals: false,
         feedback: Ok(msg),
     }
 }
@@ -2464,6 +2650,7 @@ fn err_outcome(msg: String) -> GuidedTaskOutcome {
         clear_sync_preview: false,
         clear_approve_draft: false,
         clear_batch_approve_draft: false,
+        refresh_approvals: false,
         feedback: Err(msg),
     }
 }
