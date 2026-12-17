@@ -20,6 +20,7 @@
 
 pub mod build_support;
 pub mod chain;
+pub mod companions;
 pub mod config;
 mod macros;
 
@@ -29,6 +30,11 @@ mod iat;
 mod stubs;
 
 pub use chain::{BootPath, HostVerdict, ProxyVariant};
+pub use companions::{
+    discover_companions, parse_companion_entry, parse_companion_env, parse_companion_list,
+    CompanionSpec, COMPANION_CORES_ENV, COMPANION_CORES_FILE, DEFAULT_COMPANION_SYMBOL,
+    MAX_COMPANION_CORES,
+};
 pub use config::{ConfigError, ProxyConfig};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use iat::dll_main;
