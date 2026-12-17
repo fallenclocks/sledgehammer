@@ -517,6 +517,7 @@ mod tests {
 
     const KNOWN_ANSWER: &str = include_str!("../../../../packs/known-answer.json");
     const REDENGINE4: &str = include_str!("../../../../packs/redengine4.json");
+    const UNREAL: &str = include_str!("../../../../packs/unreal.json");
 
     fn edited(base: &str, edit: impl FnOnce(&mut Value)) -> Result<Pack, String> {
         let mut value: Value = serde_json::from_str(base).unwrap();
@@ -539,7 +540,11 @@ mod tests {
 
     #[test]
     fn the_packs_in_the_repository_parse_and_check() {
-        for (name, text) in [("known-answer", KNOWN_ANSWER), ("redengine4", REDENGINE4)] {
+        for (name, text) in [
+            ("known-answer", KNOWN_ANSWER),
+            ("redengine4", REDENGINE4),
+            ("unreal", UNREAL),
+        ] {
             let pack = Pack::parse(text.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(pack.id, name);
             assert_eq!(pack.list_names, ListNames::Never, "{name}");

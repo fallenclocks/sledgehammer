@@ -2,12 +2,13 @@
 
 An engine pack (`sledgehammer.engine-pack/1`) is one strict JSON file per engine family. It holds the signals that recognise the engine, a ledger of every outside source and the lane it was filed under, the name hashes the engine uses, recipes that locate and read the engine's own tables, hazards the tools must obey, the titles of the family and its local answer keys. A pack holds no addresses and no game bytes.
 
-The format, the loader and the recipe runner live in `sledgehammer-discover` (`engine_pack`). Packs live with the framework that earns the knowledge: a game's pack sits in that framework's repository, next to its self-test profile. This folder keeps the two packs Sledgehammer uses as test material:
+The format, the loader and the recipe runner live in `sledgehammer-discover` (`engine_pack`). Packs live with the framework that earns the knowledge: a game's pack sits in that framework's repository, next to its self-test profile. This folder keeps the packs Sledgehammer ships for engine recognition and testing:
 
 | File | Engine | Why it is here |
 | --- | --- | --- |
 | `known-answer.json` | The mini game in `tests/known-answer` | End-to-end test of `identify` and recipes in Windows CI |
 | `redengine4.json` | REDengine 4 | The rehearsal game with a local answer key |
+| `unreal.json` | Unreal Engine 4/5 | Clean-room UE4/UE5 recognition, hazard gating, and `unreal-scan` companion pack |
 
 Check packs with:
 

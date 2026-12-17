@@ -1,0 +1,101 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "unreal",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "recognise": [
+    { "signal": "install_extension", "ext": "utoc", "min_files": 1, "weight": 3 },
+    { "signal": "install_extension", "ext": "ucas", "min_files": 1, "weight": 3 },
+    { "signal": "install_extension", "ext": "pak", "min_files": 1, "weight": 2 },
+    { "signal": "install_extension", "ext": "uproject", "min_files": 1, "weight": 3 },
+    { "signal": "rtti_contains", "needle": "UObject", "min_classes": 1, "weight": 2 },
+    { "signal": "image_string", "text": "ByteProperty", "weight": 2 },
+    { "signal": "image_string", "text": "ObjectProperty", "weight": 2 },
+    { "signal": "image_string", "text": "StructProperty", "weight": 2 }
+  ],
+  "min_recognition": 5,
+  "sources": [
+    {
+      "id": "ue-docs-fname",
+      "title": "Unreal Engine Documentation: FName and FNamePool overview",
+      "url": "https://dev.epicgames.com/documentation/en-us/unreal-engine/fname-in-unreal-engine",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-16",
+      "note": "Public Epic Games documentation describing FName case-insensitive name table semantics and CRC32/pool indexing."
+    },
+    {
+      "id": "ue-docs-uobject",
+      "title": "Unreal Engine Documentation: Objects and UObject architecture",
+      "url": "https://dev.epicgames.com/documentation/en-us/unreal-engine/objects-in-unreal-engine",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-16",
+      "note": "Public Epic Games documentation describing UObject, UClass, UStruct, and engine reflection properties."
+    },
+    {
+      "id": "ue-docs-iostore",
+      "title": "Unreal Engine Documentation: Zen Loader and IoStore containers (.utoc/.ucas/.pak)",
+      "url": "https://dev.epicgames.com/documentation/en-us/unreal-engine/zen-loader-in-unreal-engine",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-16",
+      "note": "Public Epic Games documentation describing packaged UE4/UE5 container extensions (.pak, .utoc, .ucas)."
+    }
+  ],
+  "hashes": [
+    {
+      "id": "ue.str_crc32",
+      "family": "crc32",
+      "bits": 32,
+      "lowercase": true,
+      "origin": "ue-docs-fname"
+    }
+  ],
+  "recipes": [
+    {
+      "id": "ue.static_string_registry",
+      "role": "engine_registrar",
+      "domain": "cap.core",
+      "origin": ["own"],
+      "grade": "registry_name",
+      "body": {
+        "kind": "label",
+        "select": {
+          "hashed": false,
+          "key_bits": 0,
+          "min_entries": 8,
+          "max_entries": 4096,
+          "call_sites": null
+        }
+      },
+      "note": "Labels a unique non-hashed static string registry harvested on disk or via live harvest (fails closed if zero or multiple fit). Use `sledgehammer-discover unreal-scan` for version-independent FNamePool, GUObjectArray, and GWorld anchor scanning."
+    }
+  ],
+  "hazards": [
+    {
+      "id": "ue-third-party-anticheat",
+      "titles": ["*"],
+      "effect": "warn",
+      "reason": "Many Unreal Engine multiplayer titles ship kernel anti-cheat (Easy Anti-Cheat, BattlEye). Unlisted titles automatically refuse discovery probes; never attach to an anti-cheat-protected title.",
+      "origin": "own"
+    }
+  ],
+  "titles": [
+    {
+      "id": "oblivion_remastered",
+      "exe": "OblivionRemastered-Win64-Shipping.exe",
+      "steam_app": 2623190,
+      "role": "rehearsal",
+      "note": "Unreal Engine 5.3.2 monolithic single-player rehearsal target."
+    },
+    {
+      "id": "satisfactory",
+      "exe": "FactoryGameSteam-Win64-Shipping.exe",
+      "steam_app": 526870,
+      "role": "rehearsal",
+      "note": "Unreal Engine 5 modular single-player/co-op rehearsal target."
+    }
+  ],
+  "oracles": []
+}
