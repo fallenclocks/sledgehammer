@@ -13,7 +13,7 @@ Read `reference.md` for complete CLI/MCP flags, lifecycle rules, and `package-sy
 
 1. **Never touch raw binaries or answer keys:** NEVER inspect raw game `.exe`/`.dll` bytes, run `objdump`/`strings`/disassemblers directly on the game executable, or read benchmark answer keys (`*_addresses.json`, `oracle.json`). Use only `sledgehammer-discover goals` (or `sledgehammer-mcp --goals-project`).
 2. **Never commit private game data:** Game strings, RTTI class names, project folders, recordings, screenshots, and per-build JSON artifacts stay local under `.sledgehammer-local/` (never in git).
-3. **Never forge live evidence or self-approve:** Proposals may only cite offline evidence kinds (`static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`) and only move goals to `Lead` (or `Held` on conflict). Only the human maintainer runs `goals approve`.
+3. **Never forge live evidence or self-approve:** Proposals may only cite offline evidence kinds (`static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`) and only move goals to `Lead` (or `Held` on conflict). Only real runtime workflows (`goals watch promote`, `goals trace confirm`, or `--live` MCP) record `ObservedLive`, and only the human maintainer runs `goals approve` / `goals approval-decide` (or clicks Approve in Desktop).
 4. **Always provide non-trivial `--counterevidence`:** Every `goals propose` / `propose_candidate` call MUST include a concrete `--counterevidence` note naming a rival candidate you checked and ruled out, or a concrete falsification test. Placeholder dismissals (`"none"`, `"no rival candidate found"`, `"looks good"`) are rejected fail-closed.
 5. **Respect privacy mode:** If the user asked for `--redact`, pass `--redact` on every read command (`brief`, `search`, `inspect`, `struct-slice`, `decompile`).
 6. **Never push git branches or write UTF-8 BOMs:** `goals sync-apply` commits only `table_path` on a brand-new local branch and never runs `git push`. On Windows PowerShell, never use PowerShell 5.1 `Set-Content -Encoding UTF8` (which writes a UTF-8 BOM that Sledgehammer rejects).
@@ -51,14 +51,22 @@ Follow this exact sequence for each open goal:
    Passing `--goal <goal_id>` attaches a static `ghidra_pcode` citation (`structure_v2:0x<RVA>`) without changing goal status.
 6. **Propose a verified `Lead` candidate:**
    ```text
-   sledgehammer-discover goals propose --project "<project>" --goal <goal_id> --kind <function|data|vtable|field_offset> --rva <0xRVA> --exe "<game.exe>" --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary "<cited facts>" --counterevidence "<rival candidate ruled out or falsification check>" --json
+   sledgehammer-discover goals propose --project "<project>" --goal <goal_id> --kind <function|data|vtable|field_offset> --rva <0xRVA> [--field-owner <Class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] --exe "<game.exe>" --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary "<cited facts>" --counterevidence "<rival candidate ruled out or falsification check>" --json
    sledgehammer-discover goals verify --project "<project>" --exe "<game.exe>" --goal <goal_id> --json
    ```
-   Prefer `--exe "<game.exe>" --auto-sig` (or `--sig-string` / `--sig-file`) over inline JSON signatures, especially in PowerShell.
-7. **Report clearly for human review & handoff:**
-   - Summarize verified `Lead` candidates (goal ID, RVA/offset, cited evidence, counterevidence check, signature verification status).
-   - For gameplay goals that still need runtime confirmation (`ActionTrace` / `ValueWatchpoint`), run `goals plan --project "<project>" --goal <goal_id> --json` and report the live check recipe.
-   - Stop at the human approval boundary: the maintainer reviews evidence, runs `goals approve`, and then runs `goals export` or the two-stage framework sync (`goals sync-preview` followed by `goals sync-apply`).
+   Prefer `--exe "<game.exe>" --auto-sig` (or `--sig-string` / `--sig-file`) over inline JSON signatures, especially in PowerShell. For Day-1 `field_offset` sync, always attach `--field-owner` and `--field-type` (or promote via `goals watch promote`, which fills both automatically).
+7. **Self-judge & self-replicate before asking the human (4-stage HITL loop):**
+   ```text
+   sledgehammer-discover goals judge --project "<project>" --goal <goal_id> --json
+   ```
+   - `needs_more_research`: finish prerequisites, signatures, or counterevidence before queueing.
+   - `needs_self_replication`: execute one of the returned `suggested_replications` (e.g., `goals decompile`, `goals struct-slice`, `goals auto-sig`, `goals watch`, or `goals trace`) and log the result with `goals replication-log` (note `decompile`, `auto-sig`, `watch promote`, and `trace confirm` log automatically).
+   - `high_confidence_ready`: queue via `goals approval-request` so it lands quietly in Desktop's 1-click **"Approve All N Clear"** batch bar without interrupting the user.
+   - `needs_human_judgement`: only after self-replication fails or is inconclusive, queue via `goals approval-request --testing-suggestion "<plain-English test>"` and optionally wait with `goals approvals --project "<project>" --request-id <req_id> --wait --json`.
+8. **Guided Live Verification (when permitted by engine-pack hazards):**
+   - For gameplay fields (`ValueWatchpoint`): use `goals watch <status|scan|candidates|arm|hits|stop|promote>` to capture a hardware watchpoint, synthesize a disk-verified `FieldInsn` + `field_spec`, mark `ObservedLive`, and automatically fan out sibling struct fields.
+   - For gameplay actions (`ActionTrace`): use `goals trace <readiness|rank|freeze|confirm>` on `.shtrace` recordings (`rank --attach-lead` stops at `Lead`; `confirm` upgrades to `ObservedLive` on held-out `"supported"` or attaches `Contradictory` evidence on `"rejected"`).
+   - Stop at the human approval boundary: once Desktop or `goals approval-decide` approves the verified bindings, run `goals export` or two-stage framework sync (`goals sync-preview` followed by `goals sync-apply`).
 
 ## Progressive Disclosure References
 

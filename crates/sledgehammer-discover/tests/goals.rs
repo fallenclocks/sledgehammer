@@ -296,6 +296,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         fn_rva: None,
         signatures: vec![map_sig.clone()],
         contract: Some("fn() -> u32".to_owned()),
+        field_spec: None,
         icf_shared: false,
         hook_mechanism: Some(HookPreference::InlinePrologue),
         verified_build: None,
@@ -314,6 +315,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         fn_rva: None,
         signatures: vec![pattern_sig("48 83 EC 38 B8 99 00 00 00 48 83 C4 38 C3")],
         contract: None,
+        field_spec: None,
         icf_shared: false,
         hook_mechanism: None,
         verified_build: None,
@@ -463,6 +465,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
         fn_rva: None,
         signatures: vec![pattern_sig("48 83 EC 28 B8 55 66 77 88 48 83 C4 28 C3")],
         contract: None,
+        field_spec: None,
         icf_shared: false,
         hook_mechanism: None,
         verified_build: None,
@@ -511,6 +514,7 @@ fn five_state_lifecycle_enforces_hard_invariants_and_approval_gates() {
             base_reg: Some(1),
         }],
         contract: Some("i32 health field".to_owned()),
+        field_spec: None,
         icf_shared: false,
         hook_mechanism: None,
         verified_build: None,
@@ -564,6 +568,7 @@ fn build_and_revision_reconciliation_marks_stale_and_auto_holds_approved_goals()
         fn_rva: None,
         signatures: vec![pattern_sig("48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3")],
         contract: None,
+        field_spec: None,
         icf_shared: false,
         hook_mechanism: None,
         verified_build: None,
@@ -706,6 +711,7 @@ fn project_persistence_and_cli_goals_commands_stay_clean_room() {
                 fn_rva: None,
                 signatures: vec![pattern_sig("48 83 EC 28 B8 11 22 33 44 48 83 C4 28 C3")],
                 contract: None,
+                field_spec: None,
                 icf_shared: false,
                 hook_mechanism: None,
                 verified_build: None,
@@ -2185,6 +2191,7 @@ manifest = json.loads(manifest_bytes)
 manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 payload_sha = hashlib.sha256(payload_bytes).hexdigest()
 assert manifest_sha == opts["--manifest-sha256"]
+assert "--field-specs" not in opts and "--field-specs-sha256" not in opts
 
 table = json.loads(baseline_bytes)
 table["table_version"] = table.get("table_version", 1) + 1
@@ -3155,4 +3162,408 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         e.kind == sledgehammer_discover::goals::EvidenceKind::LiveDifferential
             && e.stance == sledgehammer_discover::goals::EvidenceStance::Contradictory
     }));
+}
+
+#[test]
+fn cli_day1_field_offset_export_and_package_sync_v1_end_to_end() {
+    use sledgehammer_discover::naming::file_sha256;
+
+    const FIELD_SYNC_CHECKER: &str = r#"
+import hashlib, json, os, sys
+
+args = sys.argv[1:]
+assert args[0] == "sync-preview" and args[1] == "--json", args
+opts = {}
+i = 2
+while i < len(args):
+    opts[args[i]] = args[i + 1]
+    i += 2
+
+baseline_bytes = open(opts["--baseline"], "rb").read()
+baseline_sha = hashlib.sha256(baseline_bytes).hexdigest()
+manifest_bytes = open(os.path.join(opts["--package"], "manifest.json"), "rb").read()
+payload_bytes = open(os.path.join(opts["--package"], "table.shrt"), "rb").read()
+manifest = json.loads(manifest_bytes)
+manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+assert manifest_sha == opts["--manifest-sha256"]
+
+# Verify optional Day-1 field_offset sidecar was passed and matches SHA-256 pin.
+assert "--field-specs" in opts and "--field-specs-sha256" in opts, opts
+specs_bytes = open(opts["--field-specs"], "rb").read()
+assert hashlib.sha256(specs_bytes).hexdigest() == opts["--field-specs-sha256"]
+specs = json.loads(specs_bytes)
+assert specs["schema"] == "sledgehammer.field-specs/1"
+assert specs["library"] == manifest["library"]
+assert specs["build"] == manifest["build"]
+
+table = json.loads(baseline_bytes)
+table["table_version"] = table.get("table_version", 1) + 1
+for s in manifest["symbols"]:
+    if s["kind"] == "field_offset" and s["status"] == "available":
+        fs = specs["fields"][s["key"]]
+        assert fs["width"] == s["width"]
+        assert len(fs["signatures"]) >= 1
+        table["ids"][s["key"]] = {
+            "kind": "field_offset",
+            "field": {"owner": fs["owner"], "type": fs["type"]},
+            "signatures": fs["signatures"],
+        }
+table["builds"][manifest["build"]] = {
+    "offsets": {
+        s["key"]: specs["fields"][s["key"]]["offset"]
+        for s in manifest["symbols"]
+        if s["status"] == "available" and s["kind"] == "field_offset"
+    },
+    "held": [],
+}
+candidate_bytes = (json.dumps(table, indent=2, sort_keys=True) + "\n").encode("utf-8")
+with open(opts["--out-candidate"], "wb") as f:
+    f.write(candidate_bytes)
+candidate_sha = hashlib.sha256(candidate_bytes).hexdigest()
+
+summary = {
+    "schema": "sledgehammer.sync-preview/1",
+    "protocol": "package-sync-v1",
+    "framework": "mini-ext",
+    "library": manifest["library"],
+    "build": manifest["build"],
+    "release": manifest["release"],
+    "manifest_sha256": manifest_sha,
+    "payload_sha256": payload_sha,
+    "baseline_sha256": baseline_sha,
+    "candidate_sha256": candidate_sha,
+    "table_revision": table["table_version"],
+    "min_reader": 1,
+    "diff": {
+        "added": [s["key"] for s in manifest["symbols"] if s["status"] == "available"],
+        "moved": [],
+        "restored": [],
+        "held": [],
+        "unchanged": [],
+    },
+    "warnings": [],
+}
+print(json.dumps(summary))
+"#;
+
+    let pe = build_test_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("MiniRpg.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .add_custom_goal(
+            Some("player.health"),
+            "Player Health Field",
+            "Current player health scalar field",
+            Some("cap.player"),
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+
+    // 1. Passing --field-owner/--field-type on a non-field_offset goal must fail closed.
+    let bad_field_prop = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--kind",
+            "function",
+            "--rva",
+            &format!("0x{:X}", pe.fn_open_map),
+            "--field-owner",
+            "PlayerCharacter",
+            "--field-type",
+            "f32",
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_open_map),
+            "--summary",
+            "Should reject field spec on function",
+            "--counterevidence",
+            "Checked sibling functions; none share this pattern or caller chain.",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_field_prop.status.success());
+
+    // 2. Propose Day-1 `player.health` with --field-owner PlayerCharacter --field-type f32 + --auto-sig!
+    let prop = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "player.health",
+            "--kind",
+            "field_offset",
+            "--rva",
+            "0x48",
+            "--fn-rva",
+            &format!("0x{:X}", pe.fn_health_write),
+            "--field-owner",
+            "PlayerCharacter",
+            "--field-type",
+            "f32",
+            "--exe",
+            exe_s,
+            "--auto-sig",
+            "--evidence-kind",
+            "static_anchor",
+            "--source-ref",
+            &format!("fn:0x{:08X}", pe.fn_health_write),
+            "--summary",
+            "Verified [rcx+0x48] write in health writer function",
+            "--counterevidence",
+            "Checked fn_open_map and fn_open_inv; neither accesses struct offsets on RCX.",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prop.status.success(),
+        "propose failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&prop.stdout),
+        String::from_utf8_lossy(&prop.stderr)
+    );
+
+    let approve = Command::new(bin)
+        .args([
+            "goals",
+            "approve",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--goal",
+            "player.health",
+            "--reason",
+            "Verified FieldInsn and PlayerCharacter f32 field spec",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        approve.status.success(),
+        "approve failed: {}",
+        String::from_utf8_lossy(&approve.stderr)
+    );
+
+    // 3. Export bundle: dist/package/ remains 100% stripped (manifest.json + table.shrt ONLY),
+    //    while dev/field-specs.json carries the verified Day-1 field metadata!
+    let export_dir = tmp.path().join("exported");
+    let exp_out = Command::new(bin)
+        .args([
+            "goals",
+            "export",
+            "--project",
+            proj_s,
+            "--out",
+            export_dir.to_str().unwrap(),
+            "--exe",
+            exe_s,
+            "--library",
+            "minirpg.core",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_json: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    let mut dist_files: Vec<String> = fs::read_dir(export_dir.join("dist/package"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    dist_files.sort();
+    assert_eq!(dist_files, vec!["manifest.json", "table.shrt"]);
+
+    let manifest_val: Value =
+        serde_json::from_slice(&fs::read(export_dir.join("dist/package/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest_val["symbols"][0]["owner"], "PlayerCharacter");
+    assert_eq!(manifest_val["symbols"][0]["width"], 4);
+
+    let specs_bytes = fs::read(export_dir.join("dev/field-specs.json")).unwrap();
+    assert_eq!(
+        exp_json["field_specs_sha256"].as_str().unwrap(),
+        file_sha256(&specs_bytes)
+    );
+    let specs_val: Value = serde_json::from_slice(&specs_bytes).unwrap();
+    assert_eq!(specs_val["schema"], "sledgehammer.field-specs/1");
+    assert_eq!(
+        specs_val["fields"]["player.health"]["owner"],
+        "PlayerCharacter"
+    );
+    assert_eq!(specs_val["fields"]["player.health"]["type"], "f32");
+    assert_eq!(specs_val["fields"]["player.health"]["width"], 4);
+    assert_eq!(specs_val["fields"]["player.health"]["offset"], 0x48);
+    assert!(!specs_val["fields"]["player.health"]["signatures"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 4. Stage 1 sync-preview + Stage 2 sync-apply commits Day-1 field_offset on a new branch!
+    let fw_repo = tmp.path().join("mini-ext-field-repo");
+    fs::create_dir_all(fw_repo.join("data/addrlib")).unwrap();
+    fs::write(
+        fw_repo.join("sledgehammer.toml"),
+        r#"schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+
+[profiles.sync]
+protocol = "package-sync-v1"
+library = "minirpg.core"
+table_path = "data/addrlib/minirpg-ids.json"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fw_repo.join("data/addrlib/minirpg-ids.json"),
+        "{\n  \"format\": 1,\n  \"game\": \"minirpg\",\n  \"table_version\": 1,\n  \"ids\": {},\n  \"builds\": {}\n}\n",
+    )
+    .unwrap();
+
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&fw_repo, &["init", "-b", "main"]);
+    git(
+        &fw_repo,
+        &["config", "user.name", "Sledgehammer Field Test"],
+    );
+    git(
+        &fw_repo,
+        &["config", "user.email", "field-test@example.invalid"],
+    );
+    git(&fw_repo, &["add", "."]);
+    git(&fw_repo, &["commit", "-m", "initial baseline"]);
+
+    let checker_dir = tmp.path().join("bin");
+    fs::create_dir_all(&checker_dir).unwrap();
+    #[cfg(unix)]
+    let checker = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = checker_dir.join("mini-field-checker");
+        fs::write(
+            &path,
+            format!("#!/usr/bin/env python3\n{FIELD_SYNC_CHECKER}"),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let checker = {
+        let py = checker_dir.join("mini_field_checker.py");
+        fs::write(&py, FIELD_SYNC_CHECKER).unwrap();
+        let bat = checker_dir.join("mini-field-checker.cmd");
+        fs::write(&bat, format!("@python \"{}\" %*\r\n", py.display())).unwrap();
+        bat
+    };
+
+    let prev_out = Command::new(bin)
+        .args([
+            "goals",
+            "sync-preview",
+            "--project",
+            proj_s,
+            "--exe",
+            exe_s,
+            "--framework",
+            fw_repo.to_str().unwrap(),
+            "--checker",
+            checker.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prev_out.status.success(),
+        "sync-preview failed: {}",
+        String::from_utf8_lossy(&prev_out.stderr)
+    );
+    let prev_json: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
+    let preview_path = prev_json["preview_path"].as_str().unwrap().to_owned();
+    assert_eq!(
+        prev_json["preview"]["diff"]["added"],
+        json!(["player.health"])
+    );
+
+    let apply_out = Command::new(bin)
+        .args([
+            "goals",
+            "sync-apply",
+            "--project",
+            proj_s,
+            "--preview",
+            &preview_path,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "sync-apply failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let committed: Value =
+        serde_json::from_slice(&fs::read(fw_repo.join("data/addrlib/minirpg-ids.json")).unwrap())
+            .unwrap();
+    assert_eq!(committed["ids"]["player.health"]["kind"], "field_offset");
+    assert_eq!(
+        committed["ids"]["player.health"]["field"]["owner"],
+        "PlayerCharacter"
+    );
+    assert_eq!(committed["ids"]["player.health"]["field"]["type"], "f32");
+    assert_eq!(
+        committed["builds"][&pe.build]["offsets"]["player.health"],
+        0x48
+    );
 }

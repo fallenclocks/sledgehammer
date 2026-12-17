@@ -162,3 +162,48 @@ $sigJson = '{"kind":"string_ref","string":"InitWorldSingleton"}'
   [System.Text.UTF8Encoding]::new($false)
 )
 ```
+
+## Example 5: Self-Replication Judge, Guided Watchpoints & Day-1 `field_offset` Sync
+
+```bash
+# 1. Narrow a live gameplay value, arm a hardware watchpoint, and promote FieldInsn + field_spec
+sledgehammer-discover goals watch scan \
+  --project .sledgehammer-local/minirpg/project \
+  --exe "/path/to/MiniRpg.exe" \
+  --mode first --type f32 --value 100 --json
+
+sledgehammer-discover goals watch arm \
+  --project .sledgehammer-local/minirpg/project \
+  --exe "/path/to/MiniRpg.exe" \
+  --address 0x200001130 --type f32 --kind write --json
+
+# After taking damage in-game, read hits and promote (marks ObservedLive + auto-slices sibling fields)
+sledgehammer-discover goals watch hits \
+  --project .sledgehammer-local/minirpg/project \
+  --exe "/path/to/MiniRpg.exe" --json
+
+sledgehammer-discover goals watch promote \
+  --project .sledgehammer-local/minirpg/project \
+  --exe "/path/to/MiniRpg.exe" \
+  --goal player.health \
+  --insn-rva 0x10204 \
+  --owner PlayerCharacter \
+  --value-type f32 \
+  --json
+
+# 2. Check the 4-stage judge and submit to Desktop's live Approval Inbox
+sledgehammer-discover goals judge \
+  --project .sledgehammer-local/minirpg/project \
+  --goal player.health --json
+
+sledgehammer-discover goals approval-request \
+  --project .sledgehammer-local/minirpg/project \
+  --goal player.health \
+  --summary "Watchpoint-confirmed f32 health field at PlayerCharacter+0x130 with unique FieldInsn." \
+  --json
+
+# 3. Wait for the human maintainer to click Approve in Desktop (or run `goals approval-decide --all-clear`)
+sledgehammer-discover goals approvals \
+  --project .sledgehammer-local/minirpg/project \
+  --wait --timeout-secs 600 --json
+```

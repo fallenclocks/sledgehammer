@@ -23,8 +23,8 @@ use crate::approvals::{
 };
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
-    EvidenceStance, Goal, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
-    GOALS_FILENAME,
+    EvidenceStance, FieldValueType, Goal, GoalCandidate, GoalCatalog, GoalFieldSpec, GoalSource,
+    GoalStatus, Playbook, GOALS_FILENAME,
 };
 use sledgehammer_index::{
     anchor_queue::{
@@ -1874,10 +1874,62 @@ impl GoalWorkspace {
                 serde_json::from_value(v.clone()).map_err(|e| format!("invalid signatures: {e}"))?
             }
         };
-        let contract = args
+        let mut contract = args
             .get("contract")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let field_spec: Option<GoalFieldSpec> = match args.get("field_spec") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid field_spec: {e}"))?,
+            ),
+            _ => match (
+                args.get("field_owner").and_then(Value::as_str),
+                args.get("field_type").and_then(Value::as_str),
+            ) {
+                (Some(owner), Some(ty)) => {
+                    let owner = owner.trim();
+                    if owner.is_empty() {
+                        return Err("field_owner must not be empty".into());
+                    }
+                    Some(GoalFieldSpec {
+                        owner: owner.to_owned(),
+                        value_type: FieldValueType::parse(ty)?,
+                    })
+                }
+                (Some(_), None) => {
+                    return Err("field_owner requires field_type (i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr)".into());
+                }
+                (None, Some(_)) => {
+                    return Err("field_type requires field_owner (struct/class name)".into());
+                }
+                (None, None) => None,
+            },
+        };
+        if let Some(ref fs) = field_spec {
+            if kind != TargetKind::FieldOffset {
+                return Err(format!(
+                    "field_spec / field_owner / field_type can only be set on field_offset goals (got '{}')",
+                    kind.as_str()
+                ));
+            }
+            if contract.is_none() {
+                if let Some(off) = rva {
+                    let width_tag = match fs.value_type.size() {
+                        1 => "u8",
+                        2 => "u16",
+                        8 => "u64",
+                        _ => "u32",
+                    };
+                    let clean_owner: String = fs
+                        .owner
+                        .chars()
+                        .filter(|c| !matches!(c, '+' | ':' | '\n' | '\r'))
+                        .collect();
+                    contract = Some(format!("{clean_owner}+0x{off:X}:{width_tag}"));
+                }
+            }
+        }
         let icf_shared = args
             .get("icf_shared")
             .and_then(Value::as_bool)
@@ -2002,6 +2054,7 @@ impl GoalWorkspace {
             fn_rva,
             signatures,
             contract,
+            field_spec,
             icf_shared,
             hook_mechanism,
             verified_build: None,
@@ -2690,8 +2743,15 @@ Workflow commands:\n\
    `{bin} goals decompile --project \"{proj}\" --rva <0xRVA>{exe_flag}{redact_flag} --goal <goal_id> --json`\n\
 7. Propose a candidate locator (`Pending` -> `Lead` only) and verify it deterministically:\n\
 {auto_sig_hint}\n\
-8. If a goal needs live gameplay confirmation, print its live check plan (or preview ready exports):\n\
+8. Run the 4-stage self-replication judge before interrupting the human, self-verify if requested, and queue ready or escalated requests for Desktop's live Approval Inbox:\n\
+   `{bin} goals judge --project \"{proj}\" --goal <goal_id> --json`\n\
+   `{bin} goals replication-log --project \"{proj}\" --goal <goal_id> --strategy <strategy> --hypothesis \"<what>\" --command \"<cmd>\" --outcome <confirmed|inconclusive|failed> --summary \"<result>\" [--testing-suggestion \"<plain-English test>\"] --json`\n\
+   `{bin} goals approval-request --project \"{proj}\" --goal <goal_id> --summary \"<why ready or what needs a decision>\" [--testing-suggestion \"<test>\"] --json`\n\
+   `{bin} goals approvals --project \"{proj}\" --request-id <req_id> --wait --json`\n\
+9. For gameplay goals that need runtime confirmation (subject to engine-pack hazards), print the plan or use guided watchpoints / differential action traces (for Day-1 `field_offset` sync, include `--field-owner <Class> --field-type <i32|f32|...>` on `goals propose` or promote via `goals watch promote`):\n\
    `{bin} goals plan --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
+   `{bin} goals watch status --project \"{proj}\"{exe_flag} --json`\n\
+   `{bin} goals trace readiness --project \"{proj}\" --recordings \"<dir>\" --goal <goal_id> --json`\n\
    `{bin} goals export-preview --project \"{proj}\" --json`\n\
 \n\
 Tip: run `{bin} skill install --target agents` once to install the full bundled Sledgehammer progressive-disclosure skill (`SKILL.md`, `reference.md`, `examples.md`) for Claude Code, Codex, or Antigravity.\n\

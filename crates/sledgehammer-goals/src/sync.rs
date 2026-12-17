@@ -685,6 +685,12 @@ where
     if let Some(ref r) = req_rel {
         cmd.arg("--requirements").arg(checkout_root.join(r));
     }
+    if let Some(ref field_specs_sha256) = export_report.field_specs_sha256 {
+        cmd.arg("--field-specs")
+            .arg(staged_dir.join("dev").join("field-specs.json"))
+            .arg("--field-specs-sha256")
+            .arg(field_specs_sha256);
+    }
 
     let stdout_bytes = invoke_checker(cmd)?;
 

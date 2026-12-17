@@ -4746,7 +4746,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals decompile --project <dir> --exe <game.exe> --rva <0x...> [--goal <id>] [--mode targeted|auto] [--timeout <secs>] [--tools-dir <dir>] [--no-cache] [--redact] [--json]\n\nRuns cached, bounded Ghidra SSA P-Code extraction (`sledgehammer.structure/2`, `-noanalysis` by default, zero C output) and emits a clean-room `sledgehammer.decompile-receipt/1` receipt. When `--goal <id>` is provided and extraction succeeds, attaches a static `ghidra_pcode` citation to that goal."
         }
         Some("propose") => {
-            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ghidra_pcode|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
+            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--field-owner <class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ghidra_pcode|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
         }
         Some("auto-sig") => {
             "Usage: sledgehammer-discover goals auto-sig --project <dir> --exe <game.exe> (--goal <id> | --all-leads) [--json]\n\nDeterministically synthesizes or repairs verified fallback signatures (repaired StringRef offsets, unique function patterns, RTTI vtable slots, RIP-relative data/vtable patterns, and unambiguous FieldInsn locators) and runs verification immediately."
@@ -5493,6 +5493,8 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut auto_sig = false;
     let mut repair_string_refs = false;
     let mut contract: Option<String> = None;
+    let mut field_owner: Option<String> = None;
+    let mut field_type: Option<String> = None;
     let mut icf_shared = false;
     let mut hook_mechanism: Option<String> = None;
     let mut evidence_json: Option<Value> = None;
@@ -5676,6 +5678,22 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 i += 1;
                 contract = Some(rest.get(i).ok_or("goals: --contract needs text")?.clone());
             }
+            "--field-owner" => {
+                i += 1;
+                field_owner = Some(
+                    rest.get(i)
+                        .ok_or("goals propose: --field-owner needs a struct/class name")?
+                        .clone(),
+                );
+            }
+            "--field-type" => {
+                i += 1;
+                field_type = Some(
+                    rest.get(i)
+                        .ok_or("goals propose: --field-type needs i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr")?
+                        .clone(),
+                );
+            }
             "--icf-shared" => icf_shared = true,
             "--hook" | "--hook-mechanism" => {
                 i += 1;
@@ -5844,6 +5862,8 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 "fn_rva": fn_rva,
                 "signatures": signatures,
                 "contract": contract,
+                "field_owner": field_owner,
+                "field_type": field_type,
                 "icf_shared": icf_shared,
                 "hook_mechanism": hook_mechanism,
                 "counterevidence": counterevidence,

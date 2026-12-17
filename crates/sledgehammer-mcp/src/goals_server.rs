@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use sledgehammer_discover::{
     activity::{Client, Scope, Tool},
-    goals::{EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate},
+    goals::{
+        EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
+    },
     goals_ops::{
         is_forbidden_answer_key_path, parse_rva_value, redact_live_hits_value,
         redact_live_registries_value, GoalWorkspace, GoalWorkspaceConfig,
@@ -539,13 +541,42 @@ impl GoalsServer {
         let goal_update = if let Some(goal_id) = target_goal_id {
             if let Some(goal) = self.workspace.catalog_mut().get(&goal_id) {
                 let goal_kind = goal.kind;
+                let width_bytes = promoted
+                    .pointer("/locator/width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4);
+                let inferred_ty = match width_bytes {
+                    1 => FieldValueType::U8,
+                    2 => FieldValueType::U16,
+                    8 => FieldValueType::U64,
+                    _ => FieldValueType::U32,
+                };
+                let inferred_owner = owner_class
+                    .as_deref()
+                    .map(undecorate_type_name)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        goal_id
+                            .split('.')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("game")
+                            .to_owned()
+                    });
                 let candidate_update = match (goal_kind, offset_bytes, &sig) {
                     (TargetKind::FieldOffset, Some(off), Some(signature)) => Some(GoalCandidate {
                         kind: TargetKind::FieldOffset,
                         rva: Some(off),
                         fn_rva,
                         signatures: vec![signature.clone()],
-                        contract: None,
+                        contract: Some(format!(
+                            "{inferred_owner}+0x{off:X}:{}",
+                            inferred_ty.as_str()
+                        )),
+                        field_spec: Some(GoalFieldSpec {
+                            owner: inferred_owner,
+                            value_type: inferred_ty,
+                        }),
                         icf_shared: false,
                         hook_mechanism: None,
                         verified_build: None,
@@ -1103,6 +1134,8 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                     "signatures": { "type": "array", "items": { "type": "object" }, "description": "sledgehammer-scan Signature objects." },
                     "auto_sig": { "type": "boolean", "description": "When true (requires --exe), deterministically synthesize/repair verified fallback signatures for this target without exposing raw EXE bytes." },
                     "contract": { "type": "string" },
+                    "field_owner": { "type": "string", "description": "Declaring struct/class name for field_offset goals (e.g. PlayerCharacter or .?AVPlayerCharacter@@)." },
+                    "field_type": { "type": "string", "enum": ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool", "ptr"], "description": "Exact scalar value type for field_offset goals (used for Day-1 field_offset framework sync)." },
                     "icf_shared": { "type": "boolean" },
                     "hook_mechanism": { "type": "string", "enum": ["inline_prologue", "intra_func_call_site", "rdata_vtable_slot", "instance_shadow_vtable"] },
                     "counterevidence": {

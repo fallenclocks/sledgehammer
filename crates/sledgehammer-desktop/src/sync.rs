@@ -268,6 +268,7 @@ mod tests {
                 fn_rva: None,
                 signatures: sigs,
                 contract: None,
+                field_spec: None,
                 icf_shared: false,
                 hook_mechanism: None,
                 verified_build: None,
