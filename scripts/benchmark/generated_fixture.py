@@ -22,11 +22,22 @@ layout of every struct in both builds. Every scored function carries a unique to
 the token never appears in the binary itself (checked after each build).
 
 Commands:
-  generated_fixture.py generate ROOT [--modules N] [--seed S]
+  generated_fixture.py generate ROOT [--modules N] [--seed S] [--variant V]
       writes ROOT/private/src/{v1,v2}/*.cpp and ROOT/private/oracle.json
-  generated_fixture.py prepare ROOT [--modules N] [--seed S] [--ltcg]
+  generated_fixture.py prepare ROOT [--modules N] [--seed S] [--variant V | --ltcg]
       generates, then builds both with MSVC (Windows only) into
       ROOT/private/{v1,v2}/fixture.exe with a map file next to each
+
+Variants:
+  plain           /O2 /GR (default)
+  ltcg            /O2 /GR /GL /LTCG /OPT:ICF
+  scrambled-rtti  /O2 /GR, then RTTI TypeDescriptor names overwritten post-link with
+                  deterministic random opaque bytes that differ between v1 and v2
+  no-rtti         /O2 /GR- (vtables intact, no RTTI descriptors)
+  thunked         /O2 /GR, every direct call routed through a generated single-jump
+                  thunk, plus runtime-masked computed-jump / indirect-call dispatchers
+  aggressive-icf  /O2 /GR /Gy /Gw /GL /LTCG /OPT:ICF=10 with extra cross-class
+                  identical virtual methods and template instantiations to stress folding
 
 Nothing it writes is committed: the generator is the committed artifact.
 """
@@ -46,9 +57,12 @@ from pathlib import Path
 
 ORACLE_SCHEMA = "sledgehammer.generated-fixture-oracle/1"
 BUILDS = ("v1", "v2")
+VARIANTS = ("plain", "ltcg", "scrambled-rtti", "no-rtti", "thunked", "aggressive-icf")
 EXE_NAME = "fixture.exe"
 MAP_NAME = "fixture.map"
 TOKEN = re.compile(rb"fx\d{5}")
+RTTI_NAME = re.compile(rb"\.\?A[UV][A-Za-z0-9_@$?]+@@\x00")
+SCRAMBLE_ALPHABET = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789_"
 
 # (C++ type, size, alignment)
 FIELD_TYPES = (
@@ -151,9 +165,19 @@ def struct_fields(s: Struct, build: str) -> list[Field]:
     return [f for f in s.fields if build == "v2" or not f.inserted]
 
 
-def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -> Module:
+def generate_module(
+    index: int, rng: random.Random, ids: Ids, names: set[str], variant: str = "plain"
+) -> Module:
     m = Module(index=index)
     decls = {b: [] for b in BUILDS}
+    thunked = variant == "thunked"
+    aggressive_icf = variant == "aggressive-icf"
+
+    def thunk_name(tok: str) -> str:
+        return f"sh_thunk_{tok.replace('fx', 'm' + str(index) + '_')}"
+
+    def call_target(tok: str) -> str:
+        return thunk_name(tok) if thunked else tok
 
     # Structs, with a field inserted in v2 for about half of them.
     for k in range(3):
@@ -194,7 +218,7 @@ def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -
     m.functions.append(helper)
 
     def wrap(expr: str, leaf: bool) -> str:
-        return expr if leaf else f"{helper.token}({expr})"
+        return expr if leaf else f"{call_target(helper.token)}({expr})"
 
     # Accessors: one per field, all with the same shape. A field inserted before
     # another shifts its offset in v2, which changes the accessor's bytes.
@@ -247,10 +271,12 @@ def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -
     # both and overriding some of them.
     base, mixin = f"Node{index}", f"Mixin{index}"
     va, vb, vc = ids.token(), ids.token(), ids.token()
+    vshared = ids.token() if aggressive_icf else None
     derived = [f"Node{index}_{i}" for i in range(rng.randint(3, 5))]
+    shared_decl = f"\n    virtual int {vshared}(int x);" if vshared else ""
     class_text = [
-        f"struct {base} {{\n    virtual int {va}(int x);\n    virtual int {vb}(int x);\n    int a; int b;\n}};",
-        f"struct {mixin} {{\n    virtual int {vc}(int x);\n    int c;\n}};",
+        f"struct {base} {{\n    virtual int {va}(int x);\n    virtual int {vb}(int x);{shared_decl}\n    int a; int b;\n}};",
+        f"struct {mixin} {{\n    virtual int {vc}(int x);{shared_decl}\n    int c;\n}};",
     ]
     methods: list[tuple[str, str, str]] = [(base, va, "a"), (base, vb, "b"), (mixin, vc, "c")]
     overrides: dict[str, list[str]] = {}
@@ -259,6 +285,8 @@ def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -
         overrides[d] = own
         lines = [f"struct {d} : {base}, {mixin} {{"]
         lines += [f"    int {t}(int x) override;" for t in own]
+        if vshared:
+            lines.append(f"    int {vshared}(int x) override;")
         lines.append("    int d;\n};")
         class_text.append("\n".join(lines))
         for t in own:
@@ -280,11 +308,19 @@ def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -
         else:
             fn.body = {"v1": method_body(k), "v2": method_body(k)}
         m.functions.append(fn)
+    if vshared:
+        # Identical virtual method body across every class in every module so /OPT:ICF
+        # folds them into a single shared implementation sitting in many unrelated vtables.
+        for cls in (base, mixin, *derived):
+            fn = Function(vshared, "method", owner=cls, leaf=True)
+            body = f"__declspec(noinline) int {cls}::{vshared}(int x)\n{{\n    return (x ^ 0x1337) + 7;\n}}"
+            fn.body = {"v1": body, "v2": body}
+            m.functions.append(fn)
 
     # Templates: one family whose instantiations have identical bodies (ICF folds
     # them), one whose bodies differ by the template argument.
     fold, distinct = ids.token(), ids.token()
-    n_inst = rng.randint(3, 6)
+    n_inst = rng.randint(6, 10) if aggressive_icf else rng.randint(3, 6)
     for b in BUILDS:
         decls[b].append(
             f"template <int N> __declspec(noinline) int {fold}(int x)\n{{\n    return (x ^ 0x5a) + 3;\n}}"
@@ -341,21 +377,31 @@ def generate_module(index: int, rng: random.Random, ids: Ids, names: set[str]) -
     drv = Function(ids.token(), "driver", leaf=False)
     for b in BUILDS:
         lines = [f'extern "C" __declspec(noinline) int {drv.token}(int x)', "{"]
+        computed_targets: list[str] = []
         for fn in m.functions:
             if b not in fn.body:
                 continue
             if fn.kind == "accessor":
-                lines.append(f"    x += {fn.token}(&g_{fn.owner}, x);")
+                lines.append(f"    x += {call_target(fn.token)}(&g_{fn.owner}, x);")
             elif fn.kind in ("constant", "command"):
-                lines.append(f"    x += {fn.token}(x);")
+                lines.append(f"    x += {call_target(fn.token)}(x);")
+                if thunked and len(computed_targets) < 4:
+                    computed_targets.append(fn.token)
+        if thunked and computed_targets:
+            lines.append(f"    x += sh_computed_jmp_{index}(x, x + 1);")
+            lines.append(f"    x += sh_computed_call_{index}(x + 1, x);")
         for t in (fold, distinct):
             for n in range(n_inst):
                 lines.append(f"    x += {t}<{n}>(x);")
         for d in derived:
-            lines.append(f"    {{ {base}* volatile p = &g_{d}; x += p->{va}(x) + p->{vb}(x); }}")
-            lines.append(f"    {{ {mixin}* volatile q = &g_{d}; x += q->{vc}(x); }}")
-        lines.append(f"    {{ {base} b0; {base}* volatile p = &b0; x += p->{va}(x) + p->{vb}(x); }}")
-        lines.append(f"    {{ {mixin} c0; {mixin}* volatile q = &c0; x += q->{vc}(x); }}")
+            extra_base = f" + p->{vshared}(x)" if vshared else ""
+            extra_mixin = f" + q->{vshared}(x)" if vshared else ""
+            lines.append(f"    {{ {base}* volatile p = &g_{d}; x += p->{va}(x) + p->{vb}(x){extra_base}; }}")
+            lines.append(f"    {{ {mixin}* volatile q = &g_{d}; x += q->{vc}(x){extra_mixin}; }}")
+        extra_base = f" + p->{vshared}(x)" if vshared else ""
+        extra_mixin = f" + q->{vshared}(x)" if vshared else ""
+        lines.append(f"    {{ {base} b0; {base}* volatile p = &b0; x += p->{va}(x) + p->{vb}(x){extra_base}; }}")
+        lines.append(f"    {{ {mixin} c0; {mixin}* volatile q = &c0; x += q->{vc}(x){extra_mixin}; }}")
         for t in m.tables:
             lines.append(
                 f"    {{ const ShFieldDesc* volatile t = {t['symbol']}; x += (int)t[x & 3].offset + t[1].name[0]; }}"
@@ -377,7 +423,8 @@ struct ShRegistrar { ShRegistrar(const char* name, ShCmd fn); };
 """
 
 
-def module_source(m: Module, build: str, rng: random.Random) -> str:
+def module_source(m: Module, build: str, rng: random.Random, variant: str = "plain") -> str:
+    thunked = variant == "thunked"
     defs = [fn for fn in m.functions if fn.kind not in ("template_fold", "template_distinct", "driver") and build in fn.body]
     if build == "v2" and m.reordered:
         rng.shuffle(defs)
@@ -389,7 +436,59 @@ def module_source(m: Module, build: str, rng: random.Random) -> str:
         for fn in defs
         if fn.kind in ("accessor", "constant", "command", "helper")
     ]
-    parts = [HEADER, *m.decls[build], *protos, *(fn.body[build] for fn in defs), driver.body[build]]
+    thunk_protos: list[str] = []
+    thunk_defs: list[str] = []
+    computed_defs: list[str] = []
+    if thunked:
+        for fn in defs:
+            if fn.kind not in ("accessor", "constant", "command", "helper"):
+                continue
+            tname = f"sh_thunk_{fn.token.replace('fx', 'm' + str(m.index) + '_')}"
+            if fn.kind == "accessor":
+                thunk_protos.append(f'extern "C" __declspec(noinline) int {tname}(const {fn.owner}* s, int x);')
+                thunk_defs.append(
+                    f'extern "C" __declspec(noinline) int {tname}(const {fn.owner}* s, int x)\n{{\n    return {fn.token}(s, x);\n}}'
+                )
+            else:
+                thunk_protos.append(f'extern "C" __declspec(noinline) int {tname}(int x);')
+                thunk_defs.append(
+                    f'extern "C" __declspec(noinline) int {tname}(int x)\n{{\n    return {fn.token}(x);\n}}'
+                )
+        computed_targets = [
+            fn.token for fn in m.functions if fn.kind in ("constant", "command") and build in fn.body
+        ][:4]
+        if computed_targets:
+            mask = 0x5A5A3C3C12340000 | (m.index + 1)
+            entries = ", ".join(
+                f"reinterpret_cast<unsigned long long>(&{tok}) ^ 0x{mask:016X}ULL"
+                for tok in computed_targets
+            )
+            n = len(computed_targets)
+            computed_defs.append(
+                f"""static volatile unsigned long long g_sh_mask_{m.index} = 0x{mask:016X}ULL;
+extern "C" __declspec(noinline) int sh_computed_jmp_{m.index}(int sel, int x)
+{{
+    static const unsigned long long enc[{n}] = {{ {entries} }};
+    ShCmd target = reinterpret_cast<ShCmd>(enc[(unsigned)sel % {n}u] ^ g_sh_mask_{m.index});
+    return target(x);
+}}
+extern "C" __declspec(noinline) int sh_computed_call_{m.index}(int sel, int x)
+{{
+    static const unsigned long long enc[{n}] = {{ {entries} }};
+    ShCmd target = reinterpret_cast<ShCmd>(enc[(unsigned)sel % {n}u] ^ g_sh_mask_{m.index});
+    return target(x) ^ (sel & 1);
+}}"""
+            )
+    parts = [
+        HEADER,
+        *m.decls[build],
+        *protos,
+        *thunk_protos,
+        *(fn.body[build] for fn in defs),
+        *thunk_defs,
+        *computed_defs,
+        driver.body[build],
+    ]
     return "\n\n".join(parts) + "\n"
 
 
@@ -473,7 +572,7 @@ int main(int argc, char** argv)
     return "\n".join(lines) + "\n"
 
 
-def oracle_of(modules: list[Module], seed: int) -> dict:
+def oracle_of(modules: list[Module], seed: int, variant: str = "plain") -> dict:
     functions, tables, registry, layouts = [], [], [], {b: {} for b in BUILDS}
     for m in modules:
         for fn in m.functions:
@@ -496,9 +595,10 @@ def oracle_of(modules: list[Module], seed: int) -> dict:
     for t in tables:
         if t["real"]:
             t["entries"] = {b: len(layouts[b][t["struct"]]["fields"]) for b in BUILDS}
-    return {
+    out = {
         "schema": ORACLE_SCHEMA,
         "seed": seed,
+        "variant": variant,
         "modules": len(modules),
         "functions": functions,
         "tables": tables,
@@ -509,28 +609,66 @@ def oracle_of(modules: list[Module], seed: int) -> dict:
         "layouts": layouts,
         "reordered_modules": [m.index for m in modules if m.reordered],
     }
+    if variant == "thunked":
+        out["computed_dispatchers"] = [
+            f"sh_computed_{kind}_{m.index}"
+            for m in modules
+            for kind in ("jmp", "call")
+        ]
+    return out
 
 
-def generate(root: Path, modules: int = 40, seed: int = 1) -> dict:
+def generate(root: Path, modules: int = 40, seed: int = 1, variant: str = "plain") -> dict:
     """Writes both builds' sources and the oracle under ROOT/private/."""
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant {variant!r}; expected one of {VARIANTS}")
     rng = random.Random(seed)
     ids, names = Ids(), set()
-    mods = [generate_module(i, rng, ids, names) for i in range(modules)]
+    mods = [generate_module(i, rng, ids, names, variant=variant) for i in range(modules)]
     private = root / "private"
     for b in BUILDS:
         src = private / "src" / b
         src.mkdir(parents=True, exist_ok=True)
         order_rng = random.Random(f"{seed}-{b}")
         for m in mods:
-            (src / f"mod{m.index:03d}.cpp").write_text(module_source(m, b, order_rng), encoding="utf-8")
+            (src / f"mod{m.index:03d}.cpp").write_text(
+                module_source(m, b, order_rng, variant=variant), encoding="utf-8"
+            )
         (src / "main.cpp").write_text(main_source(mods, b), encoding="utf-8")
-    oracle = oracle_of(mods, seed)
+    oracle = oracle_of(mods, seed, variant=variant)
     (private / "oracle.json").write_text(json.dumps(oracle, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return oracle
 
 
-def build(root: Path, ltcg: bool) -> None:
-    """Builds both versions with MSVC: /MAP always, /GL /LTCG /OPT:ICF with --ltcg."""
+def scramble_rtti_bytes(data: bytes, seed: int, build: str) -> tuple[bytes, int]:
+    """Replaces MSVC RTTI TypeDescriptor names (`.?AV...@@\\0` / `.?AU...@@\\0`) in place
+    with deterministic random opaque bytes of the exact same length. Different builds
+    receive distinct random bytes so names are unstable across builds."""
+    rng = random.Random(f"scramble-rtti-{seed}-{build}")
+    buf = bytearray(data)
+    count = 0
+    for match in RTTI_NAME.finditer(data):
+        start = match.start()
+        name_len = match.end() - start - 1  # keep trailing NUL intact
+        while True:
+            # First byte is a letter (never '.') so standard `.?A` filters reject it.
+            first = bytes([rng.choice(b"abcdefghjkmnpqrstuvwxyz")])
+            rest = bytes(rng.choice(SCRAMBLE_ALPHABET) for _ in range(name_len - 1))
+            replacement = first + rest
+            if not TOKEN.search(replacement):
+                break
+        buf[start : start + name_len] = replacement
+        count += 1
+    return bytes(buf), count
+
+
+def build(root: Path, ltcg: bool = False, variant: str | None = None, seed: int = 1) -> None:
+    """Builds both versions with MSVC according to VARIANT."""
+    if variant is None:
+        variant = "ltcg" if ltcg else "plain"
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant {variant!r}; expected one of {VARIANTS}")
+
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from rtti_benchmark import find_msvc_env  # noqa: E402
 
@@ -538,24 +676,48 @@ def build(root: Path, ltcg: bool) -> None:
     cl = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path") or "")
     if not cl:
         raise RuntimeError("cl.exe not found")
+    use_rtti = variant != "no-rtti"
+    use_ltcg = variant in ("ltcg", "aggressive-icf")
     for b in BUILDS:
         src = root / "private" / "src" / b
         out = root / "private" / b
         out.mkdir(parents=True, exist_ok=True)
         sources = sorted(str(p) for p in src.glob("*.cpp"))
         with tempfile.TemporaryDirectory() as tmp:
+            cl_flags = [
+                cl, "/nologo", "/O2", "/GR" if use_rtti else "/GR-", "/EHsc", "/DNDEBUG", "/std:c++17",
+            ]
+            if variant == "aggressive-icf":
+                cl_flags += ["/Gy", "/Gw", "/GL"]
+            elif use_ltcg:
+                cl_flags += ["/GL"]
+            link_flags = ["/link", "/OPT:REF", "/INCREMENTAL:NO"]
+            if variant == "aggressive-icf":
+                link_flags += ["/LTCG", "/OPT:ICF=10"]
+            elif use_ltcg:
+                link_flags += ["/LTCG", "/OPT:ICF"]
+            elif variant == "thunked":
+                link_flags += ["/OPT:NOICF"]
             cmd = [
-                cl, "/nologo", "/O2", "/GR", "/EHsc", "/DNDEBUG", "/std:c++17",
-                *(["/GL"] if ltcg else []),
+                *cl_flags,
                 f"/Fo{tmp}\\", f"/Fe:{out / EXE_NAME}", *sources,
-                "/link", "/OPT:REF", "/INCREMENTAL:NO",
-                *(["/LTCG", "/OPT:ICF"] if ltcg else []),
+                *link_flags,
                 f"/MAP:{out / MAP_NAME}",
             ]
             proc = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(f"MSVC build of {b} failed:\n{proc.stdout}\n{proc.stderr}")
-        leak = TOKEN.search((out / EXE_NAME).read_bytes())
+                raise RuntimeError(f"MSVC build of {b} ({variant}) failed:\n{proc.stdout}\n{proc.stderr}")
+        exe_path = out / EXE_NAME
+        raw = exe_path.read_bytes()
+        if variant == "scrambled-rtti":
+            raw, scrambled = scramble_rtti_bytes(raw, seed=seed, build=b)
+            if scrambled == 0:
+                raise RuntimeError(f"{b}/{EXE_NAME} had no RTTI descriptors to scramble")
+            exe_path.write_bytes(raw)
+        elif variant == "no-rtti":
+            if re.search(rb"\.\?A[UV](?:Node|Mixin)\d+@@", raw):
+                raise RuntimeError(f"{b}/{EXE_NAME} unexpectedly retained fixture RTTI under /GR-")
+        leak = TOKEN.search(raw)
         if leak:
             raise RuntimeError(f"{b}/{EXE_NAME} contains oracle token {leak.group().decode()}")
 
@@ -566,15 +728,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("root", type=Path)
     parser.add_argument("--modules", type=int, default=40)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--ltcg", action="store_true")
+    parser.add_argument("--ltcg", action="store_true", help="alias for --variant ltcg")
+    parser.add_argument("--variant", choices=VARIANTS, default=None)
     args = parser.parse_args(argv)
-    oracle = generate(args.root, args.modules, args.seed)
+    if args.ltcg and args.variant not in (None, "ltcg"):
+        parser.error("--ltcg cannot be combined with a different --variant")
+    variant = args.variant or ("ltcg" if args.ltcg else "plain")
+    oracle = generate(args.root, args.modules, args.seed, variant=variant)
     if args.command == "prepare":
-        build(args.root, args.ltcg)
+        build(args.root, variant=variant, seed=args.seed)
     kinds: dict[str, int] = {}
     for f in oracle["functions"]:
         kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
-    print(f"generated {len(oracle['functions'])} function rows {kinds}, {len(oracle['tables'])} tables")
+    print(f"generated [{variant}] {len(oracle['functions'])} function rows {kinds}, {len(oracle['tables'])} tables")
     return 0
 
 

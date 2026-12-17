@@ -304,11 +304,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $failed = @()
           $tool = './target/release/sledgehammer-discover.exe'
-          foreach ($variant in @('plain', 'ltcg')) {
+          foreach ($variant in @('plain', 'ltcg', 'scrambled-rtti', 'no-rtti', 'thunked', 'aggressive-icf')) {
             $root = Join-Path $env:RUNNER_TEMP "generated-fixture-$variant"
-            $extra = @()
-            if ($variant -eq 'ltcg') { $extra = @('--ltcg') }
-            python scripts/benchmark/generated_fixture.py prepare $root @extra
+            python scripts/benchmark/generated_fixture.py prepare $root --variant $variant
             if ($LASTEXITCODE -ne 0) { throw "generated fixture ($variant) failed to build" }
             $report = Join-Path $root 'match-report.json'
             $carry = Join-Path $root 'registry-carry.json'
