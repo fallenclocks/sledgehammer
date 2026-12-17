@@ -517,6 +517,7 @@ mod tests {
 
     const KNOWN_ANSWER: &str = include_str!("../../../../packs/known-answer.json");
     const REDENGINE4: &str = include_str!("../../../../packs/redengine4.json");
+    const UNITY_IL2CPP: &str = include_str!("../../../../packs/unity-il2cpp.json");
     const UNREAL: &str = include_str!("../../../../packs/unreal.json");
 
     fn edited(base: &str, edit: impl FnOnce(&mut Value)) -> Result<Pack, String> {
@@ -543,6 +544,7 @@ mod tests {
         for (name, text) in [
             ("known-answer", KNOWN_ANSWER),
             ("redengine4", REDENGINE4),
+            ("unity-il2cpp", UNITY_IL2CPP),
             ("unreal", UNREAL),
         ] {
             let pack = Pack::parse(text.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));

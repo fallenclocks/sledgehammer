@@ -9,6 +9,7 @@ The format, the loader and the recipe runner live in `sledgehammer-discover` (`e
 | `known-answer.json` | The mini game in `tests/known-answer` | End-to-end test of `identify` and recipes in Windows CI |
 | `redengine4.json` | REDengine 4 | The rehearsal game with a local answer key |
 | `unreal.json` | Unreal Engine 4/5 | Clean-room UE4/UE5 recognition, hazard gating, and `unreal-scan` companion pack |
+| `unity-il2cpp.json` | Unity IL2CPP | Clean-room IL2CPP recognition (zero false positives on Unity Mono) and `read-il2cpp` companion pack |
 
 Check packs with:
 

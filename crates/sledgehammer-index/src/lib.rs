@@ -24,6 +24,7 @@ pub mod engine_pack;
 pub mod evidence;
 pub mod flow;
 pub mod ghidra;
+pub mod il2cpp;
 pub mod initializers;
 pub mod inventory;
 pub mod leaf;
