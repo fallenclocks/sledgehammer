@@ -437,8 +437,8 @@ fn plausible_hash32(v: u32) -> bool {
 }
 
 /// UTF-16LE strings in data sections: 2-aligned runs of printable ASCII-range code
-/// units between NUL code units, [`crate::discover::MIN_STRING_LEN`] to
-/// [`crate::discover::MAX_STRING_LEN`] characters.
+/// units between NUL code units (or starting right after a preceding NUL byte),
+/// [`crate::discover::MIN_STRING_LEN`] to [`crate::discover::MAX_STRING_LEN`] characters.
 #[must_use]
 pub fn wide_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
     use crate::discover::{MAX_STRING_LEN, MIN_STRING_LEN};
@@ -461,6 +461,9 @@ pub fn wide_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
                 .ok()
                 .filter(|b| b.is_ascii_graphic() || *b == b' ')
             {
+                if start.is_none() && (i == 0 || bytes[i - 1] == 0) {
+                    start = Some(i);
+                }
                 if start.is_some() {
                     text.push(char::from(c));
                 }

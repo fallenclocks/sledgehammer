@@ -120,7 +120,7 @@ Private offline projects (share only the report's counts.json):
                                         own build of it (sledgehammer.library-names/1):
                                         exact matches in one block, at archive_matched;
                                         --book offers them to the game's name book
-  scan-reflection --exe <game.exe> --out <reflection.json> [--json]
+  scan-reflection --exe <game.exe> --out <reflection.json> [--observations <obs.json>] [--predicate <name>] [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
   unreal-scan (--exe <game.exe> | --harvest <harvest.json>) [--out <unreal.json>] [--json]
@@ -4056,7 +4056,10 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
-    use sledgehammer_discover::reflection_scan::scan_reflection;
+    use sledgehammer_discover::dehash::words_from_observations_json;
+    use sledgehammer_discover::reflection_scan::{
+        scan_reflection, scan_reflection_with_vocabulary,
+    };
 
     if matches!(
         args.first().map(String::as_str),
@@ -4067,6 +4070,7 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut predicates: Vec<&str> = Vec::new();
     let mut json = false;
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
@@ -4083,7 +4087,13 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
             .next()
             .filter(|v| !v.is_empty() && !v.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
-        if !matches!(flag, "--exe" | "--out") || flags.insert(flag, value).is_some() {
+        if flag == "--predicate" {
+            predicates.push(value);
+            continue;
+        }
+        if !matches!(flag, "--exe" | "--out" | "--observations")
+            || flags.insert(flag, value).is_some()
+        {
             return Err(format!(
                 "unexpected or duplicate option for scan-reflection: {flag}"
             ));
@@ -4103,7 +4113,13 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
     let img = image(exe_path, &bytes)?;
     let sha = file_sha256(&bytes);
 
-    let report = scan_reflection(&img, &sha);
+    let report = if let Some(obs_path) = flags.get("--observations").copied() {
+        let obs_bytes = read(obs_path)?;
+        let extra_words = words_from_observations_json(&obs_bytes, &predicates)?;
+        scan_reflection_with_vocabulary(&img, &sha, &extra_words, &[])
+    } else {
+        scan_reflection(&img, &sha)
+    };
     write_pretty_json_atomic(out_path, &report)?;
 
     if json {
