@@ -29,6 +29,7 @@ use crate::chain::{
     classify_host_exe, join_config_path, plan_bootstrap, proxy_chain_candidates, BootPath,
     BootstrapPlan, HostVerdict,
 };
+use crate::companions::{discover_companions, COMPANION_CORES_ENV};
 use crate::config::ProxyConfig;
 
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
@@ -193,6 +194,22 @@ fn env_flag_set(name: &str) -> bool {
     len == 1 && buf[0] == u16::from(b'1')
 }
 
+fn get_env_string(name: &str) -> Option<String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: Querying required length with `None` buffer is defined by `GetEnvironmentVariableW`.
+    let needed = unsafe { GetEnvironmentVariableW(PCWSTR::from_raw(wide.as_ptr()), None) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `wide` is NUL-terminated and `buf` has capacity for the variable + NUL.
+    let len = unsafe { GetEnvironmentVariableW(PCWSTR::from_raw(wide.as_ptr()), Some(&mut buf)) };
+    if len == 0 || len as usize > buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
 fn set_env(name: &str, value: &str) {
     let n: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let v: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
@@ -312,9 +329,11 @@ pub(crate) fn ensure_core_bootstrapped(path: BootPath) {
 
         set_env(config.boot_path_env, path.id());
 
-        // Load `<exe_dir>\<core_dll>` (or proxy dir fallback). A panic here is caught so
-        // the host's call still reaches the real import.
+        // Load `<exe_dir>\<core_dll>` (or proxy dir fallback), followed by any configured
+        // companion cores (S-11). Panics are caught per module so the host's call still
+        // reaches the real import and a failing companion cannot block another core.
         let _ = std::panic::catch_unwind(|| load_and_bootstrap_core(config));
+        load_and_bootstrap_companions(config);
 
         BOOTSTRAP_TID.store(0, Ordering::Release);
         BOOTSTRAP_DONE.store(true, Ordering::Release);
@@ -325,22 +344,54 @@ fn load_and_bootstrap_core(config: &ProxyConfig) {
     if CORE_HMODULE.load(Ordering::Acquire) != 0 {
         return;
     }
-    let Some(core_mod) = load_core_library(config) else {
+    let Some(core_mod) = load_library_from_search_dirs(config.core_dll) else {
         return;
     };
     CORE_HMODULE.store(core_mod.0 as usize, Ordering::Release);
-    let Ok(symbol) = std::ffi::CString::new(config.bootstrap_symbol) else {
+    call_bootstrap_symbol(core_mod, config.bootstrap_symbol);
+}
+
+fn load_and_bootstrap_companions(config: &ProxyConfig) {
+    let exe_dir = exe_module_dir();
+    let proxy_dir = proxy_module_dir();
+    let env_val = get_env_string(COMPANION_CORES_ENV);
+    let specs = discover_companions(
+        exe_dir.as_deref(),
+        proxy_dir.as_deref(),
+        env_val.as_deref(),
+        config.core_dll,
+    );
+    let primary_raw = CORE_HMODULE.load(Ordering::Acquire);
+    let proxy_raw = PROXY_HMODULE.load(Ordering::Acquire);
+    for spec in specs {
+        let _ = std::panic::catch_unwind(|| {
+            let Some(hmod) = load_library_from_search_dirs(&spec.dll_path) else {
+                return;
+            };
+            let raw = hmod.0 as usize;
+            if raw == 0 || raw == primary_raw || raw == proxy_raw {
+                return;
+            }
+            if let Some(sym) = spec.bootstrap_symbol.as_deref() {
+                call_bootstrap_symbol(hmod, sym);
+            }
+        });
+    }
+}
+
+fn call_bootstrap_symbol(module: HMODULE, symbol_name: &str) {
+    let Ok(symbol) = std::ffi::CString::new(symbol_name) else {
         return;
     };
-    // SAFETY: `core_mod` is a valid loaded module and `symbol` is NUL-terminated.
-    let proc = unsafe { GetProcAddress(core_mod, PCSTR::from_raw(symbol.as_ptr().cast())) };
+    // SAFETY: `module` is a valid loaded module and `symbol` is NUL-terminated.
+    let proc = unsafe { GetProcAddress(module, PCSTR::from_raw(symbol.as_ptr().cast())) };
     if let Some(proc_addr) = proc {
         // SAFETY: The bootstrap export uses the C ABI `extern "C" fn() -> i32`
         // (ProxyConfig::bootstrap_symbol's documented contract).
         let bootstrap_fn = unsafe {
             core::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(proc_addr as usize)
         };
-        // SAFETY: See above; the core DLL is never freed, so the export stays mapped.
+        // SAFETY: See above; the loaded core DLL is never freed, so the export stays mapped.
         let _ = unsafe { bootstrap_fn() };
     }
 }
@@ -386,7 +437,17 @@ pub(crate) fn resolve_upstream_export(name: &str) -> usize {
     proc_opt.map(|f| f as usize).unwrap_or(0)
 }
 
-fn load_core_library(config: &ProxyConfig) -> Option<HMODULE> {
+fn load_library_from_search_dirs(dll_path: &str) -> Option<HMODULE> {
+    if Path::new(dll_path).is_absolute() {
+        let wide = to_wide_null(Path::new(dll_path));
+        // SAFETY: `wide` is NUL-terminated UTF-16 pointing to the configured DLL.
+        if let Ok(hmod) = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
+            if !hmod.is_invalid() {
+                return Some(hmod);
+            }
+        }
+        return None;
+    }
     let mut dirs = Vec::with_capacity(2);
     if let Some(exe_dir) = exe_module_dir() {
         dirs.push(exe_dir);
@@ -397,9 +458,9 @@ fn load_core_library(config: &ProxyConfig) -> Option<HMODULE> {
         }
     }
     for base in dirs {
-        let candidate = join_config_path(&base, config.core_dll);
+        let candidate = join_config_path(&base, dll_path);
         let wide = to_wide_null(&candidate);
-        // SAFETY: `wide` is NUL-terminated UTF-16 pointing to the configured core DLL.
+        // SAFETY: `wide` is NUL-terminated UTF-16 pointing to the configured DLL.
         if let Ok(hmod) = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
             if !hmod.is_invalid() {
                 return Some(hmod);

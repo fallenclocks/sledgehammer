@@ -17,6 +17,9 @@ dummy-host-api = { path = "../api" }
 sledgehammer-hook = { path = "../../../crates/sledgehammer-hook" }
 sledgehammer-io = { path = "../../../crates/sledgehammer-io" }
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Performance"] }
+
 [lints]
 workspace = true
 

@@ -265,6 +265,102 @@ pub unsafe extern "C" fn sh_dummy_plugin_entry(
     status::OK
 }
 
+/// Companion-core bootstrap export for S-11 co-hosting tests (`sledgehammer-proxy`).
+///
+/// When loaded alongside `sledgehammer_core.dll` via `sledgehammer-companions.txt` or
+/// `SLEDGEHAMMER_COMPANION_CORES`, writes a `sledgehammer.action-marks/1` JSONL file to
+/// `SH_COHOST_MARKS_OUT` using the process's `QueryPerformanceCounter` clock so marks
+/// and the co-hosted recorder's `.shtrace` share one clock.
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn cohost_marks_bootstrap() -> i32 {
+    let Ok(out_path) = std::env::var("SH_COHOST_MARKS_OUT") else {
+        return 0;
+    };
+    if out_path.trim().is_empty() {
+        return 0;
+    }
+    let exe_sha256 = std::env::var("SH_COHOST_MARKS_EXE_SHA256").unwrap_or_else(|_| "0".repeat(64));
+    let action = std::env::var("SH_COHOST_MARKS_ACTION").unwrap_or_else(|_| "buy_item".to_owned());
+    let directions =
+        std::env::var("SH_COHOST_MARKS_DIRECTIONS").unwrap_or_else(|_| "fable".to_owned());
+    let trials: u32 = std::env::var("SH_COHOST_MARKS_TRIALS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+    let delay_ms: u64 = std::env::var("SH_COHOST_MARKS_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(250);
+    let step_ms: u64 = std::env::var("SH_COHOST_MARKS_STEP_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let wait_trace = std::env::var("SH_COHOST_MARKS_WAIT_TRACE").ok();
+
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+
+        let qpc_freq = || -> u64 {
+            let mut f = 0i64;
+            // SAFETY: `f` is valid writable storage for `QueryPerformanceFrequency`.
+            let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+            f.max(1) as u64
+        };
+        let qpc_now = || -> u64 {
+            let mut c = 0i64;
+            // SAFETY: `c` is valid writable storage for `QueryPerformanceCounter`.
+            let _ = unsafe { QueryPerformanceCounter(&mut c) };
+            c.max(0) as u64
+        };
+
+        if let Some(trace_path) = wait_trace.filter(|s| !s.trim().is_empty()) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if std::fs::metadata(&trace_path).is_ok_and(|m| m.len() > 0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let path = std::path::PathBuf::from(&out_path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let freq = qpc_freq();
+        let header = format!(
+            "{{\"schema\":\"sledgehammer.action-marks/1\",\"exe_sha256\":\"{exe_sha256}\",\"qpc_frequency\":{freq},\"directions\":\"{directions}\",\"directions_version\":1,\"origin\":\"cohost-test\"}}\n"
+        );
+        if file.write_all(header.as_bytes()).is_err() {
+            return;
+        }
+        let mut frame: u64 = 1;
+        for trial in 1..=trials {
+            for step in ["baseline_begin", "baseline_end", "begin", "end"] {
+                let qpc = qpc_now();
+                let line = format!(
+                    "{{\"action\":\"{action}\",\"trial\":{trial},\"step\":\"{step}\",\"qpc\":{qpc},\"frame\":{frame}}}\n"
+                );
+                if file.write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = file.flush();
+                frame += 1;
+                std::thread::sleep(Duration::from_millis(step_ms));
+            }
+        }
+    });
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

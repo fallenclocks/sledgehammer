@@ -239,6 +239,7 @@ dependencies = [
  "dummy-host-api",
  "sledgehammer-hook",
  "sledgehammer-io",
+ "windows",
 ]
 
 [[package]]
