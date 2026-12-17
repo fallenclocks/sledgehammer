@@ -1359,3 +1359,152 @@ fn mcp_hitl_judge_self_replication_and_approval_boundary() {
     assert_eq!(queue["counts"]["pending_needs_decision"], 1, "{queue}");
     assert_eq!(queue["counts"]["pending_clear"], 0, "{queue}");
 }
+
+#[test]
+fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
+    use sledgehammer_trace::TraceWriter;
+
+    let tp = build_test_project();
+    let recs = tp._tmp.path().join("recordings");
+    fs::create_dir_all(&recs).unwrap();
+
+    let write_trace = |name: &str, salt: u32| -> (String, Value) {
+        let mut writer = TraceWriter::new(Vec::new(), 100, &tp.build).unwrap();
+        for n in 0..45u32 {
+            let mut hits = vec![(tp.fn_helper + salt, 1u32)];
+            if n % 3 != 0 {
+                if n < 15 {
+                    hits.push((tp.fn_map_open, 2));
+                }
+                if !(15..30).contains(&n) {
+                    hits.push((tp.fn_player_update, 1));
+                }
+            }
+            let mut leaf = hits.clone();
+            writer
+                .window_with_leaf(u64::from(n) * 100, 1000, &mut hits, &mut leaf)
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap();
+        let sha = file_sha256(&bytes);
+        fs::write(recs.join(name), &bytes).unwrap();
+        let labels: Vec<Value> = (0..15)
+            .map(|n| {
+                let role = ["positive", "matched_negative", "confounder"][n / 5];
+                json!({
+                    "trace": sha,
+                    "t_ms": n * 300 + 100,
+                    "role": role,
+                    "cohort": "a",
+                    "source": "manual"
+                })
+            })
+            .collect();
+        (sha, Value::Array(labels))
+    };
+
+    let (train_sha, train_labels) = write_trace("train.shtrace", 0);
+
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+
+    // Forbidden answer-key / oracle path must be refused fail-closed.
+    let bad = call_raw(
+        &mut server,
+        "trace_rank",
+        json!({
+            "recordings_dir": recs.to_str().unwrap(),
+            "goal_id": "ui.map.open",
+            "plan_path": "C:/private/oracle.json"
+        }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    assert!(bad.to_string().contains("forbidden"), "{bad}");
+
+    // 1. trace_readiness
+    let ready = call_ok(
+        &mut server,
+        "trace_readiness",
+        json!({
+            "recordings_dir": recs.to_str().unwrap(),
+            "goal_id": "ui.map.open"
+        }),
+    );
+    assert_eq!(ready["readiness"]["eligible_sessions"], 1, "{ready}");
+
+    // 2. trace_rank with inline plan + attach_lead -> Lead only
+    let train_plan = json!({
+        "schema": 1,
+        "exe_sha256": tp.build,
+        "train": [train_sha],
+        "labels": train_labels,
+        "criteria": {
+            "before_ms": 100,
+            "after_ms": 200,
+            "min_per_role": 5,
+            "min_score": 0.5,
+            "min_margin": 0.2
+        }
+    });
+    let ranked = call_ok(
+        &mut server,
+        "trace_rank",
+        json!({
+            "recordings_dir": recs.to_str().unwrap(),
+            "goal_id": "ui.map.open",
+            "plan": train_plan,
+            "attach_lead": true,
+            "counterevidence": "Checked fn_player_update; it also fires during confounder windows."
+        }),
+    );
+    assert_eq!(ranked["lead_attachment"]["status"], "lead", "{ranked}");
+
+    // 3. trace_freeze with inline proposal
+    let frozen_res = call_ok(
+        &mut server,
+        "trace_freeze",
+        json!({
+            "recordings_dir": recs.to_str().unwrap(),
+            "goal_id": "ui.map.open",
+            "proposal": {
+                "training": train_plan,
+                "hypothesis": "fn_map_open triggers specifically on world map open",
+                "alternative": "fn_player_update triggers on generic player actions",
+                "falsifier": "fn_map_open fails to beat fn_player_update on held-out test traces",
+                "candidate_rva": tp.fn_map_open,
+                "rival_rva": tp.fn_player_update
+            }
+        }),
+    );
+    let mut frozen = frozen_res["frozen"].clone();
+
+    // 4. Add fresh held-out trace and call trace_confirm -> ObservedLive + verified + high_confidence_ready!
+    let (test_sha, test_labels) = write_trace("heldout.shtrace", 1);
+    frozen["test"] = json!([test_sha]);
+    frozen["labels"] = test_labels;
+
+    let confirmed = call_ok(
+        &mut server,
+        "trace_confirm",
+        json!({
+            "recordings_dir": recs.to_str().unwrap(),
+            "goal_id": "ui.map.open",
+            "plan": frozen,
+            "auto_sig": true
+        }),
+    );
+    assert_eq!(confirmed["verdict"], "supported", "{confirmed}");
+    assert_eq!(confirmed["status"], "observed_live", "{confirmed}");
+    assert_eq!(confirmed["verified"]["ok"], true, "{confirmed}");
+
+    let judged = call_ok(
+        &mut server,
+        "judge_goal",
+        json!({ "goal_id": "ui.map.open" }),
+    );
+    assert_eq!(
+        judged["judgements"][0]["tier"], "high_confidence_ready",
+        "{judged}"
+    );
+}

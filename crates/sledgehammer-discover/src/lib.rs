@@ -106,6 +106,7 @@ pub mod differential;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
+pub mod goals_trace;
 pub mod lifecycle;
 pub mod narration_report;
 pub mod narration_trials;

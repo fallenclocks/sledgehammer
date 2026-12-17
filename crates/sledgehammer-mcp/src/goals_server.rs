@@ -26,6 +26,8 @@ use sledgehammer_discover::{
         is_forbidden_answer_key_path, parse_rva_value, redact_live_hits_value,
         redact_live_registries_value, GoalWorkspace, GoalWorkspaceConfig,
     },
+    goals_trace::{trace_confirm, trace_freeze, trace_rank, trace_readiness},
+    offline::read_private_input,
 };
 use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, TargetKind};
 
@@ -33,7 +35,7 @@ pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTE
 
 use crate::{directed, live, LiveLink, Session};
 
-/// The 14 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 18 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
@@ -47,6 +49,10 @@ pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "record_replication",
     "request_approval",
     "check_approvals",
+    "trace_readiness",
+    "trace_rank",
+    "trace_freeze",
+    "trace_confirm",
     "plan_live_check",
     "export_preview",
 ];
@@ -260,9 +266,11 @@ impl GoalsServer {
     pub fn activity_tool(&self, name: &str) -> Option<Tool> {
         if self.advertises(name) {
             Some(match name {
-                "plan_live_check" | "judge_goal" => Tool::NextExperiment,
+                "plan_live_check" | "judge_goal" | "trace_readiness" | "trace_freeze" => {
+                    Tool::NextExperiment
+                }
                 "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target"
-                | "check_approvals" => Tool::ExplainEvidence,
+                | "check_approvals" | "trace_rank" | "trace_confirm" => Tool::ExplainEvidence,
                 _ => Tool::Research,
             })
         } else {
@@ -374,7 +382,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (14 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         init
@@ -416,6 +424,10 @@ impl GoalsServer {
             "record_replication" => self.workspace.record_replication(&args, "mcp"),
             "request_approval" => self.workspace.request_approval(&args, "mcp"),
             "check_approvals" => self.workspace.check_approvals(&args),
+            "trace_readiness" => self.tool_trace_readiness(&args),
+            "trace_rank" => self.tool_trace_rank(&args),
+            "trace_freeze" => self.tool_trace_freeze(&args),
+            "trace_confirm" => self.tool_trace_confirm(&args),
             "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
@@ -671,6 +683,124 @@ impl GoalsServer {
         }
 
         Ok(promoted)
+    }
+
+    fn read_checked_json_arg(
+        args: &Value,
+        inline_key: &str,
+        path_key: &str,
+    ) -> Result<Vec<u8>, String> {
+        match (
+            args.get(inline_key),
+            args.get(path_key).and_then(Value::as_str),
+        ) {
+            (Some(_), Some(_)) => Err(format!(
+                "provide either '{inline_key}' or '{path_key}', not both"
+            )),
+            (Some(val), None) => {
+                serde_json::to_vec(val).map_err(|e| format!("serialize {inline_key}: {e}"))
+            }
+            (None, Some(path_str)) => {
+                let p = PathBuf::from(path_str);
+                if is_forbidden_answer_key_path(&p) {
+                    return Err(format!(
+                        "refusing forbidden answer-key or oracle path: {}",
+                        p.display()
+                    ));
+                }
+                read_private_input(&p)
+            }
+            (None, None) => Err(format!("missing required '{inline_key}' or '{path_key}'")),
+        }
+    }
+
+    fn checked_recordings_dir(args: &Value) -> Result<PathBuf, String> {
+        let raw = args
+            .get("recordings_dir")
+            .and_then(Value::as_str)
+            .ok_or("missing required 'recordings_dir'")?;
+        let p = PathBuf::from(raw);
+        if is_forbidden_answer_key_path(&p) {
+            return Err(format!(
+                "refusing forbidden answer-key or oracle path: {}",
+                p.display()
+            ));
+        }
+        Ok(p)
+    }
+
+    fn tool_trace_readiness(&mut self, args: &Value) -> Result<Value, String> {
+        let recordings_dir = Self::checked_recordings_dir(args)?;
+        let goal_id = args.get("goal_id").and_then(Value::as_str);
+        trace_readiness(&mut self.workspace, &recordings_dir, goal_id)
+    }
+
+    fn tool_trace_rank(&mut self, args: &Value) -> Result<Value, String> {
+        let recordings_dir = Self::checked_recordings_dir(args)?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .ok_or("trace_rank requires 'goal_id'")?;
+        let plan_bytes = Self::read_checked_json_arg(args, "plan", "plan_path")?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(20, |n| usize::try_from(n).unwrap_or(20).clamp(1, 100));
+        let attach_lead = args
+            .get("attach_lead")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let auto_sig = args
+            .get("auto_sig")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let counterevidence = args.get("counterevidence").and_then(Value::as_str);
+        trace_rank(
+            &mut self.workspace,
+            &recordings_dir,
+            goal_id,
+            &plan_bytes,
+            limit,
+            attach_lead,
+            auto_sig,
+            counterevidence,
+        )
+    }
+
+    fn tool_trace_freeze(&mut self, args: &Value) -> Result<Value, String> {
+        let recordings_dir = Self::checked_recordings_dir(args)?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .ok_or("trace_freeze requires 'goal_id'")?;
+        let proposal_bytes = Self::read_checked_json_arg(args, "proposal", "proposal_path")?;
+        trace_freeze(
+            &mut self.workspace,
+            &recordings_dir,
+            goal_id,
+            &proposal_bytes,
+            None,
+        )
+    }
+
+    fn tool_trace_confirm(&mut self, args: &Value) -> Result<Value, String> {
+        let recordings_dir = Self::checked_recordings_dir(args)?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .ok_or("trace_confirm requires 'goal_id'")?;
+        let plan_bytes = Self::read_checked_json_arg(args, "plan", "plan_path")?;
+        let auto_sig = args
+            .get("auto_sig")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        trace_confirm(
+            &mut self.workspace,
+            &recordings_dir,
+            goal_id,
+            &plan_bytes,
+            auto_sig,
+        )
     }
 }
 
@@ -1105,6 +1235,73 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "trace_readiness",
+            "description": format!("Inventory build-matching leaf `.shtrace` sessions in a local recordings directory and pair readiness with goal positive/negative/competing trial guidance.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recordings_dir": { "type": "string", "description": "Directory containing recorded `.shtrace` files for this build." },
+                    "goal_id": { "type": "string", "description": "Optional goal ID for action/negative/competing control guidance." }
+                },
+                "required": ["recordings_dir"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "trace_rank",
+            "description": format!("Rank candidate leaf function RVAs on labelled training `.shtrace` trials (`sledgehammer.differential-plan/1`). When `attach_lead` is true, attaches rank #1 as Lead ONLY (never ObservedLive) after validating non-trivial counterevidence.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recordings_dir": { "type": "string" },
+                    "goal_id": { "type": "string" },
+                    "plan": { "type": "object", "description": "Inline `sledgehammer.differential-plan/1` JSON object (alternative to plan_path)." },
+                    "plan_path": { "type": "string", "description": "Local path to a `sledgehammer.differential-plan/1` JSON file." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "attach_lead": { "type": "boolean", "description": "Attach rank #1 as a Lead only (requires counterevidence)." },
+                    "auto_sig": { "type": "boolean", "description": "Synthesize and verify signatures on --exe when attaching a Lead." },
+                    "counterevidence": { "type": "string", "minLength": 24, "maxLength": 600 }
+                },
+                "required": ["recordings_dir", "goal_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "trace_freeze",
+            "description": format!("Freeze a pre-registered candidate vs. rival prediction (`sledgehammer.experiment/1`) with a cryptographic training commitment before held-out test `.shtrace` recordings are evaluated.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recordings_dir": { "type": "string" },
+                    "goal_id": { "type": "string" },
+                    "proposal": { "type": "object", "description": "Inline `sledgehammer.experiment/1` proposal JSON object." },
+                    "proposal_path": { "type": "string", "description": "Local path to a `sledgehammer.experiment/1` proposal JSON file." }
+                },
+                "required": ["recordings_dir", "goal_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "trace_confirm",
+            "description": format!("Evaluate a frozen held-out differential experiment against independent test `.shtrace` trials: `supported` upgrades the goal to ObservedLive + Confirmed replication, `rejected` attaches Contradictory evidence + Failed replication, and `insufficient_evidence` logs an Inconclusive replication.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recordings_dir": { "type": "string" },
+                    "goal_id": { "type": "string" },
+                    "plan": { "type": "object", "description": "Inline frozen `sledgehammer.experiment/1` JSON with `test` trials attached." },
+                    "plan_path": { "type": "string", "description": "Local path to a frozen `sledgehammer.experiment/1` JSON file with `test` trials." },
+                    "auto_sig": { "type": "boolean", "description": "Synthesize and verify signatures on --exe when the held-out verdict is `supported`." }
+                },
+                "required": ["recordings_dir", "goal_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "plan_live_check",
