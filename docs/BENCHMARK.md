@@ -210,3 +210,59 @@ The second local counts-only real-game rehearsal verifies **Phase 2 M3 (Dump-Fir
 Read-only `identify` sanity checks were also run on two additional local installs listed in [ROADMAP.md](ROADMAP.md):
 - **Probably Stolen** (`0.86 MiB` Unity Mono launcher EXE): `code.opaque_share = 0.849` (`.bind` SteamStub wrapper, `readable_on_disk = false`), confirming real-world opaque-EXE detection in `identify` and Desktop Step 1.
 - **Satisfactory** (`0.27 MiB` modular UE5 launcher EXE + modular `FactoryGameSteam-*.dll`s): `readable_on_disk = true`, `468` stub runtime functions (game code lives in sibling shipping DLLs; shipped PDBs are never read).
+
+## Multi-Engine Pack Recognition & Scanner Validation (M5 — counts only)
+
+Clean-room engine packs for **Unreal Engine 4/5** (`packs/unreal.json` + `sledgehammer-discover unreal-scan`) and **Unity IL2CPP** (`packs/unity-il2cpp.json` + `sledgehammer-discover read-il2cpp`) were checked across all five local Steam installations (`identify --install <root> --pack packs/redengine4.json --pack packs/unreal.json --pack packs/unity-il2cpp.json`) alongside clean-room synthetic UE5 and IL2CPP v24/v27/v29/v31 tests in CI (`0` false positives across all packs):
+
+| Local install | Engine family | Matched pack (`applies`) | `redengine4` (`/3`) | `unreal` (`/5`) | `unity-il2cpp` (`/5`) | Hazard effects |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Oblivion Remastered** | UE 5.3.2 (monolithic) | `unreal` (`oblivion_remastered`) | `0` | **`16`** | `0` | `warn` |
+| **Satisfactory** | UE5 (modular DLLs) | `unreal` (`satisfactory`) | `0` | **`8`** | `0` | `warn` |
+| **Cyberpunk 2077** | REDengine 4 | `redengine4` (`cyberpunk2077`) | **`5`** | `0` | `0` | `warn` |
+| **Probably Stolen** | Unity Mono (`.bind` opaque) | none (`[]`) | `0` | `0` | `3` (below `5`) | none |
+| **Timberborn** | Unity Mono | none (`[]`) | `0` | `0` | `3` (below `5`) | none |
+
+Counts-only `sledgehammer-discover unreal-scan` validation (all private candidate RVAs kept local under `.sledgehammer-local/m5-engine-packs/`; zero game strings or RVAs exported):
+
+| Target module | Scan mode | RTTI classes (`UObject` / `UWorld`) | Clue strings (`FNamePool` / `GUObjectArray` / `GWorld`) | Static candidates (`FNamePool` / `GUObjectArray` / `GWorld`) |
+| --- | --- | --- | --- | --- |
+| Oblivion Remastered (`harvest.json`) | `harvest` | `1,982` (`3` / `2`) | `55` / `6` / `26` | `64` / `61` / `64` |
+| Oblivion Remastered (main EXE) | `disk_image` | `1,982` (`3` / `2`) | `55` / `6` / `26` | `64` / `28` / `64` |
+| Satisfactory `Core` DLL | `disk_image` | `327` (`1` / `0`) | `21` / `0` / `0` | `4` / `0` / `0` |
+| Satisfactory `CoreUObject` DLL | `disk_image` | `0` (`0` / `0`) | `42` / `9` / `0` | `64` / `19` / `0` |
+| Satisfactory `Engine` DLL | `disk_image` | `0` (`0` / `0`) | `3` / `0` / `51` | `3` / `0` / `52` |
+
+## Two-Build Patch Migration Gate Benchmark (`Build N -> Build N+1`, M5)
+
+`scripts/benchmark/two_build_patch_gate.ps1` runs the reusable counts-only `Build N -> Build N+1` patch migration gate locally under `.sledgehammer-local/`, combining `address-db` on both builds, `match-builds --calibrate`, optional `.map` oracle scoring (`score_map.py`) or shipped answer-key scoring (`answer_key.py match`), and optional multi-road `patch-diff --match-report --calibration --apply high` over a Build N anchor table:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\benchmark\two_build_patch_gate.ps1 `
+  -OldExe ".sledgehammer-local\m5-godot-two-build\godot-4.4\godot.exe" `
+  -NewExe ".sledgehammer-local\m5-godot-two-build\godot-4.5\godot.exe" `
+  -OldMap ".sledgehammer-local\m5-godot-two-build\godot-4.4\godot.map" `
+  -NewMap ".sledgehammer-local\m5-godot-two-build\godot-4.5\godot.map" `
+  -AnchorTable ".sledgehammer-local\m5-godot-two-build\auto-bind-4.4\sample-20-anchors.json" `
+  -AllowPpm "exact_fingerprint=1000"
+```
+
+### Measured two-build migration (`Godot 4.4-stable -> Godot 4.5-stable`, MSVC `/GL /LTCG /OPT:REF /OPT:ICF` — counts only)
+
+Measured locally on the two full-LTCG Windows x64 shipping builds produced by `.github/workflows/godot-oracle.yml` (Godot 4.4-stable `83.24 MiB`, `95,004` indexed functions -> Godot 4.5-stable `67.83 MiB`, `93,901` indexed functions; all binaries and `.map` oracles stayed strictly under `.sledgehammer-local/m5-godot-two-build/`):
+
+| Stage / Pass | Metric (Godot `4.4 -> 4.5`, counts only) |
+| --- | --- |
+| `address-db` (Build 4.4 / Build 4.5) | `6.07 s` (`95,004` fns, `15,939` leaves, `11,587` vtables) / `5.11 s` (`93,901` fns, `19,386` leaves, `12,087` vtables) |
+| `match-builds --calibrate` wall time | `21.72 s` (`38,811 / 95,004` matched = `40.85%`, `3,957` leaves matched, `10` folds, `25,414` hold-out pairs) |
+| Fail-closed safety holds (`calibrate`) | **`5` cross-pass exact disagreements left ambiguous**, `3,935` contradicted wave matches rejected |
+| `.map` oracle: `exact_rtti_slot` | **`9,240` correct**, `3` renamed, **`0` wrong** |
+| `.map` oracle: `exact_registry` | **`260` correct**, `9` renamed, **`0` wrong** |
+| `.map` oracle: `exact_fingerprint` | `7,809` correct, `918` renamed, `4` wrong (`512 ppm`, within `1,000 ppm` renamed-body ceiling) |
+| `.map` oracle: `unique_strings` | `6,998` correct, `129` renamed, `44` wrong |
+| `.map` oracle: `call_graph_wave` | `12,409` correct, `686` renamed, `302` wrong |
+| `.map` oracle: `ambiguous` + `unmatched` | `17,070` rightly unmatched (removed/rewritten in 4.5), `39,123` conservatively held/missed (`failing_wrong = 0`) |
+| `patch-diff` (`20`-anchor Build 4.4 table, multi-road `--apply high`) | `44.23 s`: `8` moved + `1` repaired = `9` resolved, `11` held/`needs_review` (`two_roads=3`, `single_witness=6`, `held=4`, `no_road=7`) |
+| `patch-diff` `.map` oracle check (`20`-anchor table) | **`0` wrong public bindings** (`8` exact match + `1` renamed = `9 / 9` resolved right; `11` safely held for review) |
+
+In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally exercises the complete clean-room `Build 1 -> Build 2` release lifecycle on synthetic x64 PEs: moved functions, single-signature `FieldInsn` survival across a `disp8 (0x74) -> disp32 (0x90)` shift, fail-closed `Held` tombstone for a rewritten function, `match-builds --calibrate` (`0` exact disagreements), multi-road `patch-diff`, and `goals export --release 2 --parent` verified with `Package::open` + `Package::open_parent`.

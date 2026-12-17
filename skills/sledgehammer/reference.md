@@ -112,6 +112,13 @@ When a target executable is packed/opaque on disk (`identify` reports `code.read
 - **Hazard gating (fail-closed):** `refuse_all` blocks all runs; `refuse_discovery_probes` (and unlisted titles of a recognizing pack) blocks harvesting and `--harvest` / `--live-registries` while keeping disk-only runs available. Harvest catalog facts are merged before checking hazards so packed EXEs cannot evade recognition.
 - **Downstream integration:** Harvested functions, vtables, registries, and `live-registries.json` entries are automatically surfaced in `anchor-queue`, `goals search` (including `--signal live_registry`), `goals inspect`, and `sledgehammer-mcp --goals-project`.
 
+## Multi-Engine Packs & Two-Build Patch Migration
+
+- **Built-in engine packs (`packs/`):** `packs/redengine4.json` (REDengine 4), `packs/unreal.json` (Unreal Engine 4/5 — `.utoc`/`.ucas`/`.pak`, UE RTTI/properties, unlisted titles refuse discovery probes), and `packs/unity-il2cpp.json` (Unity IL2CPP — `global-metadata.dat` + `GameAssembly.dll`, zero false positives on Unity Mono). Verify with `sledgehammer-discover identify <game.exe> --install <root> --pack packs/*.json --json`.
+- **Unreal Engine 4/5 static scanner (`unreal-scan`):** `sledgehammer-discover unreal-scan (--exe <game.exe> | --harvest <harvest.json>) [--out <unreal.json>] [--json]` surfaces unverified `FNamePool`, `GUObjectArray`, and `GWorld` candidate anchors and UE RTTI family counts (counts-only stdout; private RVAs in `--out`).
+- **Unity IL2CPP offline reader (`read-il2cpp`):** `sledgehammer-discover read-il2cpp --metadata <global-metadata.dat> [--assembly <GameAssembly.dll>] [--out <il2cpp.json>] [--out-observations <obs.json> --build-exe <game.exe> --locator <rel/path>] [--json]` parses unencrypted v24..=v31 metadata (failing closed on corrupt/obfuscated files), pairs `GameAssembly.dll` registration structs, and exports `sledgehammer.observations/1` (counts-only stdout).
+- **Two-build `Build N -> Build N+1` patch migration:** Run `sledgehammer-discover match-builds --old-exe <old.exe> --new-exe <new.exe> --out-report <match.json> --calibrate --out-calibration <cal.json>` followed by `patch-diff --table <anchors.json> --old-exe <old.exe> --new-exe <new.exe> --match-report <match.json> --calibration <cal.json> --apply high` (or `scripts/benchmark/two_build_patch_gate.ps1`), then export Build N+1 with `goals export --release <n+1> --parent <prev_dist_package_dir>`.
+
 ## Skill Installation Commands (`sledgehammer-discover skill`)
 
 - `sledgehammer-discover skill install [--target claude|codex|antigravity|agents] [--dir <path>] [--global] [--force] [--json]`
