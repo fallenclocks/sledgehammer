@@ -91,6 +91,14 @@ No outside sources: every recipe, hash and hazard is our own.
 | [Maintainer's statement about the address file that ships with the game](https://github.com/wopss/RED4ext/issues/169) (`red4ext-issue-169`) | facts | none | 2026-12-14 | cited as the source of a layout or fact; may score our results |
 | The address file inside the game's own installation (`shipped-address-file`) | data_list | none | 2026-12-14 | scores our results on the owner's machine, counts only |
 | [Community map of addresses between two game builds, in trust tiers](https://github.com/spuddeh/cp2077-address-map) (`cp2077-address-map`) | permissive_code | MIT | 2026-12-14 | code may be copied with its notice |
+
+### `unreal` (version 1, maintained in fallenclocks/sledgehammer)
+
+| Source | Lane | Licence | Read | Allowed use |
+| --- | --- | --- | --- | --- |
+| [Unreal Engine Documentation: FName and FNamePool overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/fname-in-unreal-engine) (`ue-docs-fname`) | facts | none | 2026-12-16 | cited as the source of a layout or fact; may score our results |
+| [Unreal Engine Documentation: Objects and UObject architecture](https://dev.epicgames.com/documentation/en-us/unreal-engine/objects-in-unreal-engine) (`ue-docs-uobject`) | facts | none | 2026-12-16 | cited as the source of a layout or fact; may score our results |
+| [Unreal Engine Documentation: Zen Loader and IoStore containers (.utoc/.ucas/.pak)](https://dev.epicgames.com/documentation/en-us/unreal-engine/zen-loader-in-unreal-engine) (`ue-docs-iostore`) | facts | none | 2026-12-16 | cited as the source of a layout or fact; may score our results |
 <!-- engine-pack-sources:end -->
 
 ## Vendored and linked libraries

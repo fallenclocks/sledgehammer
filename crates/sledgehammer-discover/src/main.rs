@@ -118,6 +118,10 @@ Private offline projects (share only the report's counts.json):
   scan-reflection --exe <game.exe> --out <reflection.json> [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
+  unreal-scan (--exe <game.exe> | --harvest <harvest.json>) [--out <unreal.json>] [--json]
+                                        clean-room UE4/UE5 RTTI family counts and static
+                                        FNamePool/GUObjectArray/GWorld candidate anchors
+                                        (prints counts only; private RVAs go to --out)
   auto-bind --exe <game.exe> [--reflection <refl.json>] [--observations <obs.json>]
         --out <dir> [--compile-runtime] [--prologue-len N] [--json]
         [--min-label-evidence <grade>] [--include-unverified-reflection]
@@ -524,6 +528,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "scan-reflection" {
         return run_scan_reflection(rest);
+    }
+    if command == "unreal-scan" {
+        return run_unreal_scan(rest);
     }
     if command == "auto-bind" {
         return run_auto_bind(rest);
@@ -3947,6 +3954,104 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
             report.counts.total_fields,
             report.counts.distinct_types
         );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_unreal_scan(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::unreal::{scan_unreal_harvest, scan_unreal_image};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for unreal-scan: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--harvest" | "--out") || flags.insert(flag, value).is_some() {
+            return Err(format!(
+                "unexpected or duplicate option for unreal-scan: {flag}"
+            ));
+        }
+    }
+
+    let exe_path = flags.get("--exe").copied();
+    let harvest_path = flags.get("--harvest").copied();
+    if exe_path.is_some() == harvest_path.is_some() {
+        return Err(
+            "unreal-scan requires exactly one of --exe <game.exe> or --harvest <harvest.json>"
+                .into(),
+        );
+    }
+
+    let report = if let Some(exe) = exe_path {
+        let bytes = read(exe)?;
+        let img = image(exe, &bytes)?;
+        let sha = file_sha256(&bytes);
+        let cat = catalog::harvest(&img);
+        scan_unreal_image(&img, &cat, &sha)
+    } else {
+        let path = harvest_path.ok_or("missing --harvest")?;
+        let bytes = read_private_input_with_limit(Path::new(path), 512 * 1024 * 1024)?;
+        let harvest: Harvest = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{path}: invalid harvest JSON: {e}"))?;
+        scan_unreal_harvest(&harvest)
+    };
+
+    let out_path = flags.get("--out").copied();
+    if let Some(out) = out_path {
+        write_pretty_json_atomic(out, &report)?;
+    }
+
+    let summary = report.to_summary();
+    if json {
+        print(&serde_json::json!({
+            "schema": summary.schema,
+            "build": summary.build,
+            "verified": summary.verified,
+            "counts": summary.counts,
+            "out": out_path,
+        }))?;
+    } else {
+        let c = &summary.counts;
+        println!(
+            "unreal-scan {} ({}): rtti={} (UObject={}, AActor={}, UWorld={}, FStruct={}), clues(FNamePool={}, GUObjectArray={}, GWorld={}), candidates(FNamePool={}, GUObjectArray={}, GWorld={})",
+            summary.build,
+            c.source_mode,
+            c.total_rtti_classes,
+            c.uobject_family_classes,
+            c.aactor_family_classes,
+            c.uworld_family_classes,
+            c.fstruct_family_classes,
+            c.fname_pool_clue_strings,
+            c.guobject_array_clue_strings,
+            c.gworld_clue_strings,
+            c.fname_pool_candidates,
+            c.guobject_array_candidates,
+            c.gworld_candidates,
+        );
+        if let Some(out) = out_path {
+            println!("  out: {out} (holds private candidate RVAs: keep on your PC)");
+        }
     }
 
     Ok(ExitCode::SUCCESS)

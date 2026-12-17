@@ -89,8 +89,8 @@ pub use sledgehammer_index::{
     contract, decode, dehash, discover, evidence, flow, ghidra, initializers, inventory, leaf,
     live, live_registry, locator_synth, memory_db, module_index, naming, object_graph,
     observations, project, recordings, reflection, reflection_live, reflection_scan,
-    run_directions, shrt_writer, structure, structure_v2, toolchain, trace, watch_observation,
-    watch_promote,
+    run_directions, shrt_writer, structure, structure_v2, toolchain, trace, unreal,
+    watch_observation, watch_promote,
 };
 
 /// Engine packs (`sledgehammer.engine-pack/1`) plus cross-build verification (`verify`).
