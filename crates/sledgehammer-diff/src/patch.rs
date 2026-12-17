@@ -1586,16 +1586,23 @@ mod tests {
             .claims
             .iter()
             .any(|c| c.road == "match_builds:call_graph_wave"));
-        // Anything else with only its own signatures is a single, unmeasured witness.
-        let other = report
-            .ids
-            .iter()
-            .find(|e| {
-                e.roads
-                    .as_ref()
-                    .is_some_and(|r| r.verdict == RoadVerdict::SingleWitness)
-            })
-            .expect("some ID has one road");
+        // Without a match report, game.gamma has only its own signatures: a single,
+        // unmeasured witness.
+        let (_, single_report) = patch_with_roads(
+            &table,
+            &build(&pair.new, 200),
+            &new,
+            Some(&old),
+            None,
+            &PatchOptions::default(),
+            &RoadInputs::default(),
+        )
+        .unwrap();
+        let other = entry(&single_report, "game.gamma");
+        assert_eq!(
+            other.roads.as_ref().unwrap().verdict,
+            RoadVerdict::SingleWitness
+        );
         assert_eq!(
             other.roads.as_ref().unwrap().gate.as_deref(),
             Some("unmeasured")
@@ -1677,14 +1684,23 @@ mod tests {
             .iter()
             .any(|c| c.target == expected(&pair, "game.delta")));
 
-        // zeta still "resolves", but four bytes into its function: caught by the check.
+        // zeta's old string_ref lands four bytes into its function; #156 rejects it
+        // in TargetKind::Function.check, so patch repair moves it cleanly to the true start.
         let zeta = entry(&report, "game.zeta");
-        assert_eq!(zeta.status, PatchStatus::Suspect, "{zeta:#?}");
-        assert!(zeta.checks.iter().any(|c| c.contains("function start")));
-        let best = &zeta.repair.as_ref().unwrap().candidates[0];
-        assert_eq!(best.target, expected(&pair, "game.zeta"));
+        assert_eq!(zeta.status, PatchStatus::Repaired, "{zeta:#?}");
+        assert!(
+            zeta.attempts
+                .iter()
+                .any(|a| a.contains("not a function start")),
+            "expected mid-function attempt on zeta: {zeta:#?}"
+        );
+        assert_eq!(zeta.new_rva, Some(expected(&pair, "game.zeta")));
+        assert_eq!(
+            scan_id(&new, &updated, "game.zeta").unwrap().rva,
+            expected(&pair, "game.zeta")
+        );
 
-        assert_eq!(report.needs_attention, 2);
+        assert_eq!(report.needs_attention, 1);
         assert_eq!(report.table_version_after, table.revision + 1);
         assert!(updated.builds.contains_key(&sha(&pair.new)));
         assert!(!updated.builds[&sha(&pair.new)]

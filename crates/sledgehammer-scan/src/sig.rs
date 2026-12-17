@@ -32,7 +32,7 @@ use crate::pe::PeImage;
 use crate::rva::Rva;
 use crate::x64;
 
-const MAX_REPORTED: usize = 8;
+pub(crate) const MAX_REPORTED: usize = 8;
 
 /// Highest field offset a `field_offset` anchor may resolve to (1 MiB). Real objects are far
 /// smaller; the bound catches a signature that read the wrong bytes.
@@ -436,7 +436,7 @@ fn read_code_window<'a>(image: &'a PeImage<'_>, rva: u32) -> Option<&'a [u8]> {
 
 /// Decodes `insn_index` instructions forward from `anchor + offset` and extracts the
 /// non-RIP base-register displacement of the resulting instruction.
-fn read_field_insn(
+pub(crate) fn read_field_insn(
     image: &PeImage<'_>,
     what: &str,
     anchor: Rva,
@@ -490,7 +490,7 @@ fn read_field_insn(
 }
 
 /// Reads the field displacement of the instruction at `anchor + offset`.
-fn read_field_disp(
+pub(crate) fn read_field_disp(
     image: &PeImage<'_>,
     what: &str,
     anchor: Rva,
@@ -521,7 +521,7 @@ fn read_field_disp(
     }
 }
 
-fn ambiguous(what: String, mut rvas: Vec<u32>) -> SigError {
+pub(crate) fn ambiguous(what: String, mut rvas: Vec<u32>) -> SigError {
     rvas.truncate(MAX_REPORTED);
     SigError::Ambiguous { what, rvas }
 }
@@ -553,7 +553,7 @@ pub fn scan_code_unique(image: &PeImage<'_>, pattern: &BytePattern) -> Result<Rv
     }
 }
 
-fn apply(
+pub(crate) fn apply(
     image: &PeImage<'_>,
     what: &str,
     anchor: Rva,
@@ -597,12 +597,9 @@ fn find_all(
     if needle.is_empty() || haystack.len() < needle.len() {
         return out;
     }
-    let first = needle[0];
-    for start in 0..=(haystack.len() - needle.len()) {
-        if haystack[start] == first
-            && &haystack[start..start + needle.len()] == needle
-            && accept(start)
-        {
+    let window = &haystack[..=haystack.len() - needle.len()];
+    for start in memchr::memchr_iter(needle[0], window) {
+        if &haystack[start..start + needle.len()] == needle && accept(start) {
             out.push(start);
             if out.len() >= limit {
                 break;
@@ -618,14 +615,30 @@ fn find_unique_string(image: &PeImage<'_>, text: &str) -> Result<Rva, SigError> 
     let mut needle = text.as_bytes().to_vec();
     needle.push(0);
     let mut hits = Vec::new();
+    let use_memmem = !text.contains('\0');
+    let finder = use_memmem.then(|| memchr::memmem::Finder::new(&needle));
     for (section, bytes) in image.data_sections() {
         // Require a string start: previous byte is NUL or the section start. Filtering
         // inside the scan keeps suffix matches ("OnApplyDamage") from hiding the real one.
-        let starts = find_all(bytes, &needle, MAX_REPORTED, |rel| {
-            rel == 0 || bytes[rel - 1] == 0
-        });
-        for rel in starts {
-            hits.push(section.virtual_address + rel as u32);
+        if let Some(ref f) = finder {
+            for rel in f.find_iter(bytes) {
+                if rel == 0 || bytes[rel - 1] == 0 {
+                    hits.push(section.virtual_address + rel as u32);
+                    if hits.len() >= MAX_REPORTED {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let starts = find_all(bytes, &needle, MAX_REPORTED, |rel| {
+                rel == 0 || bytes[rel - 1] == 0
+            });
+            for rel in starts {
+                hits.push(section.virtual_address + rel as u32);
+            }
+        }
+        if hits.len() >= MAX_REPORTED {
+            break;
         }
     }
     match hits.as_slice() {
@@ -644,18 +657,25 @@ fn find_unique_lea_ref(image: &PeImage<'_>, text: &str, target: Rva) -> Result<R
         if bytes.len() < 7 {
             continue;
         }
-        for i in 0..=(bytes.len() - 7) {
-            if matches!(bytes[i], 0x48 | 0x4C)
-                && bytes[i + 1] == 0x8D
-                && bytes[i + 2] & 0xC7 == 0x05
-            {
+        // The `0x8D` opcode sits at `i + 1` where `i` is in `0..=(bytes.len() - 7)`,
+        // so `j = i + 1` lies in `1..=(bytes.len() - 6)`.
+        let opcode_window = &bytes[1..=bytes.len() - 6];
+        for rel in memchr::memchr_iter(0x8D, opcode_window) {
+            let i = rel;
+            if matches!(bytes[i], 0x48 | 0x4C) && bytes[i + 2] & 0xC7 == 0x05 {
                 let disp =
                     i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]);
                 let insn = i64::from(section.virtual_address) + i as i64;
                 if insn + 7 + i64::from(disp) == i64::from(target.0) {
                     hits.push(insn as u32);
+                    if hits.len() >= MAX_REPORTED {
+                        break;
+                    }
                 }
             }
+        }
+        if hits.len() >= MAX_REPORTED {
+            break;
         }
     }
     match hits.as_slice() {
@@ -677,11 +697,12 @@ fn resolve_vtable_slot(image: &PeImage<'_>, type_name: &str, slot: u32) -> Resul
     vtable_slot_target(image, &what, vtable, slot)
 }
 
-/// Finds the primary vtable of MSVC RTTI type `type_name` (for example
-/// `.?AVPlayer@@`): the unique type descriptor, its unique complete object locator
-/// with offset 0, and the unique vtable that follows a pointer to that locator.
-pub fn find_vtable(image: &PeImage<'_>, type_name: &str) -> Result<Rva, SigError> {
-    let name = find_unique_string(image, type_name).map_err(|e| match e {
+pub(crate) fn find_vtable_from_name(
+    image: &PeImage<'_>,
+    type_name: &str,
+    name: Result<Rva, SigError>,
+) -> Result<Rva, SigError> {
+    let name = name.map_err(|e| match e {
         SigError::NotFound { .. } => SigError::NotFound {
             what: format!("RTTI type descriptor {type_name}"),
         },
@@ -750,6 +771,14 @@ pub fn find_vtable(image: &PeImage<'_>, type_name: &str) -> Result<Rva, SigError
         _ => return Err(ambiguous(format!("vtable for {type_name}"), vtables)),
     };
     Ok(Rva(vtable))
+}
+
+/// Finds the primary vtable of MSVC RTTI type `type_name` (for example
+/// `.?AVPlayer@@`): the unique type descriptor, its unique complete object locator
+/// with offset 0, and the unique vtable that follows a pointer to that locator.
+pub fn find_vtable(image: &PeImage<'_>, type_name: &str) -> Result<Rva, SigError> {
+    let name = find_unique_string(image, type_name);
+    find_vtable_from_name(image, type_name, name)
 }
 
 /// Reads slot `slot` of the vtable at `vtable` and checks it points into code.

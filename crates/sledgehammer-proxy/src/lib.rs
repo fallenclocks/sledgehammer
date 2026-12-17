@@ -18,6 +18,7 @@
 //!
 //! `sledgehammer-proxy-dll` in this workspace is that crate for Sledgehammer's own layout.
 
+pub mod breadcrumb;
 pub mod build_support;
 pub mod chain;
 pub mod companions;
@@ -29,6 +30,7 @@ mod iat;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod stubs;
 
+pub use breadcrumb::{explain_win32_load_error, BootstrapOutcome, ProxyBreadcrumb};
 pub use chain::{BootPath, HostVerdict, ProxyVariant};
 pub use companions::{
     discover_companions, parse_companion_entry, parse_companion_env, parse_companion_list,

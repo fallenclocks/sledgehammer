@@ -35,6 +35,9 @@ pub struct ProxyConfig {
     /// Extra host EXE names (case-insensitive) that only get a pass-through proxy, such as
     /// the framework's own crash watcher.
     pub extra_denied_host_exes: &'static [&'static str],
+    /// Optional relative path (from the game EXE folder, or proxy folder fallback) where
+    /// the proxy writes a one-line boot breadcrumb on every launch attempt.
+    pub breadcrumb_file: Option<&'static str>,
 }
 
 /// Problems [`ProxyConfig::validate`] reports.
@@ -60,6 +63,7 @@ impl ProxyConfig {
         force_fallback_env: "SLEDGEHAMMER_PROXY_FORCE_FALLBACK",
         force_fallback_marker: "Sledgehammer/_selftest/force_fallback",
         extra_denied_host_exes: &["sledgehammer-crashwatch.exe"],
+        breadcrumb_file: Some("Sledgehammer/_runtime/logs/proxy_boot.txt"),
     };
 
     /// fable-ext's current layout, kept identical so fable-ext can switch to this crate
@@ -72,6 +76,7 @@ impl ProxyConfig {
         force_fallback_env: "FABLEX_PROXY_FORCE_FALLBACK",
         force_fallback_marker: "FableExtMods/_selftest/force_fallback",
         extra_denied_host_exes: &["fablex-crashwatch.exe"],
+        breadcrumb_file: Some("FableExtMods/_runtime/logs/proxy_boot.txt"),
     };
 
     /// Returns a copy with another variant.
@@ -92,6 +97,13 @@ impl ProxyConfig {
     #[must_use]
     pub const fn with_bootstrap_symbol(mut self, symbol: &'static str) -> Self {
         self.bootstrap_symbol = symbol;
+        self
+    }
+
+    /// Returns a copy with another optional breadcrumb file path.
+    #[must_use]
+    pub const fn with_breadcrumb_file(mut self, breadcrumb_file: Option<&'static str>) -> Self {
+        self.breadcrumb_file = breadcrumb_file;
         self
     }
 

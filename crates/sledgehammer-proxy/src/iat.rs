@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering}
 use std::sync::Once;
 
 use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, MAX_PATH};
+use windows::Win32::Foundation::{GetLastError, HMODULE, MAX_PATH};
 use windows::Win32::System::Environment::{GetEnvironmentVariableW, SetEnvironmentVariableW};
 use windows::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
@@ -25,6 +25,7 @@ use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{CreateThread, GetCurrentThreadId, THREAD_CREATION_FLAGS};
 
+use crate::breadcrumb::{BootstrapOutcome, ProxyBreadcrumb};
 use crate::chain::{
     classify_host_exe, join_config_path, plan_bootstrap, proxy_chain_candidates, BootPath,
     BootstrapPlan, HostVerdict,
@@ -332,7 +333,7 @@ pub(crate) fn ensure_core_bootstrapped(path: BootPath) {
         // Load `<exe_dir>\<core_dll>` (or proxy dir fallback), followed by any configured
         // companion cores (S-11). Panics are caught per module so the host's call still
         // reaches the real import and a failing companion cannot block another core.
-        let _ = std::panic::catch_unwind(|| load_and_bootstrap_core(config));
+        let _ = std::panic::catch_unwind(|| load_and_bootstrap_core(config, path));
         load_and_bootstrap_companions(config);
 
         BOOTSTRAP_TID.store(0, Ordering::Release);
@@ -340,15 +341,109 @@ pub(crate) fn ensure_core_bootstrapped(path: BootPath) {
     });
 }
 
-fn load_and_bootstrap_core(config: &ProxyConfig) {
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_proxy_breadcrumb(config: &ProxyConfig, breadcrumb: &ProxyBreadcrumb) {
+    let Some(rel) = config.breadcrumb_file else {
+        return;
+    };
+    let Some(base_dir) = exe_module_dir().or_else(proxy_module_dir) else {
+        return;
+    };
+    let path = join_config_path(&base_dir, rel);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, breadcrumb.format_line().as_bytes());
+}
+
+fn load_and_bootstrap_core(config: &ProxyConfig, boot_path: BootPath) {
     if CORE_HMODULE.load(Ordering::Acquire) != 0 {
         return;
     }
-    let Some(core_mod) = load_library_from_search_dirs(config.core_dll) else {
-        return;
-    };
-    CORE_HMODULE.store(core_mod.0 as usize, Ordering::Release);
-    call_bootstrap_symbol(core_mod, config.bootstrap_symbol);
+    match load_library_from_search_dirs(config.core_dll) {
+        Ok((core_mod, loaded_path)) => {
+            CORE_HMODULE.store(core_mod.0 as usize, Ordering::Release);
+            let core_path = loaded_path.to_string_lossy().into_owned();
+            let Ok(symbol) = std::ffi::CString::new(config.bootstrap_symbol) else {
+                write_proxy_breadcrumb(
+                    config,
+                    &ProxyBreadcrumb {
+                        ts_unix: unix_now_secs(),
+                        boot_path: boot_path.id().to_owned(),
+                        load_err: 0,
+                        bootstrap_found: false,
+                        bootstrap_rc: BootstrapOutcome::NotCalled,
+                        core_path,
+                    },
+                );
+                return;
+            };
+            // SAFETY: `core_mod` is a valid loaded module and `symbol` is NUL-terminated.
+            let proc = unsafe { GetProcAddress(core_mod, PCSTR::from_raw(symbol.as_ptr().cast())) };
+            let Some(proc_addr) = proc else {
+                write_proxy_breadcrumb(
+                    config,
+                    &ProxyBreadcrumb {
+                        ts_unix: unix_now_secs(),
+                        boot_path: boot_path.id().to_owned(),
+                        load_err: 0,
+                        bootstrap_found: false,
+                        bootstrap_rc: BootstrapOutcome::NotCalled,
+                        core_path,
+                    },
+                );
+                return;
+            };
+            write_proxy_breadcrumb(
+                config,
+                &ProxyBreadcrumb {
+                    ts_unix: unix_now_secs(),
+                    boot_path: boot_path.id().to_owned(),
+                    load_err: 0,
+                    bootstrap_found: true,
+                    bootstrap_rc: BootstrapOutcome::Running,
+                    core_path: core_path.clone(),
+                },
+            );
+            // SAFETY: The bootstrap export uses the C ABI `extern "C" fn() -> i32`
+            // (ProxyConfig::bootstrap_symbol's documented contract).
+            let bootstrap_fn = unsafe {
+                core::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(proc_addr as usize)
+            };
+            // SAFETY: See above; the loaded core DLL is never freed, so the export stays mapped.
+            let rc = unsafe { bootstrap_fn() };
+            write_proxy_breadcrumb(
+                config,
+                &ProxyBreadcrumb {
+                    ts_unix: unix_now_secs(),
+                    boot_path: boot_path.id().to_owned(),
+                    load_err: 0,
+                    bootstrap_found: true,
+                    bootstrap_rc: BootstrapOutcome::Returned(rc),
+                    core_path,
+                },
+            );
+        }
+        Err((tried_path, load_err)) => {
+            write_proxy_breadcrumb(
+                config,
+                &ProxyBreadcrumb {
+                    ts_unix: unix_now_secs(),
+                    boot_path: boot_path.id().to_owned(),
+                    load_err,
+                    bootstrap_found: false,
+                    bootstrap_rc: BootstrapOutcome::NotCalled,
+                    core_path: tried_path.to_string_lossy().into_owned(),
+                },
+            );
+        }
+    }
 }
 
 fn load_and_bootstrap_companions(config: &ProxyConfig) {
@@ -365,7 +460,7 @@ fn load_and_bootstrap_companions(config: &ProxyConfig) {
     let proxy_raw = PROXY_HMODULE.load(Ordering::Acquire);
     for spec in specs {
         let _ = std::panic::catch_unwind(|| {
-            let Some(hmod) = load_library_from_search_dirs(&spec.dll_path) else {
+            let Ok((hmod, _)) = load_library_from_search_dirs(&spec.dll_path) else {
                 return;
             };
             let raw = hmod.0 as usize;
@@ -437,16 +532,19 @@ pub(crate) fn resolve_upstream_export(name: &str) -> usize {
     proc_opt.map(|f| f as usize).unwrap_or(0)
 }
 
-fn load_library_from_search_dirs(dll_path: &str) -> Option<HMODULE> {
+fn load_library_from_search_dirs(dll_path: &str) -> Result<(HMODULE, PathBuf), (PathBuf, u32)> {
     if Path::new(dll_path).is_absolute() {
-        let wide = to_wide_null(Path::new(dll_path));
+        let path = PathBuf::from(dll_path);
+        let wide = to_wide_null(&path);
         // SAFETY: `wide` is NUL-terminated UTF-16 pointing to the configured DLL.
-        if let Ok(hmod) = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
-            if !hmod.is_invalid() {
-                return Some(hmod);
+        match unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
+            Ok(hmod) if !hmod.is_invalid() => return Ok((hmod, path)),
+            _ => {
+                // SAFETY: `GetLastError` reads the calling thread's last-error slot.
+                let err = unsafe { GetLastError().0 };
+                return Err((path, err));
             }
         }
-        return None;
     }
     let mut dirs = Vec::with_capacity(2);
     if let Some(exe_dir) = exe_module_dir() {
@@ -457,17 +555,23 @@ fn load_library_from_search_dirs(dll_path: &str) -> Option<HMODULE> {
             dirs.push(proxy_dir);
         }
     }
+    let mut first_failure: Option<(PathBuf, u32)> = None;
     for base in dirs {
         let candidate = join_config_path(&base, dll_path);
         let wide = to_wide_null(&candidate);
         // SAFETY: `wide` is NUL-terminated UTF-16 pointing to the configured DLL.
-        if let Ok(hmod) = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
-            if !hmod.is_invalid() {
-                return Some(hmod);
+        match unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) } {
+            Ok(hmod) if !hmod.is_invalid() => return Ok((hmod, candidate)),
+            _ => {
+                // SAFETY: `GetLastError` reads the calling thread's last-error slot.
+                let err = unsafe { GetLastError().0 };
+                if first_failure.is_none() {
+                    first_failure = Some((candidate, err));
+                }
             }
         }
     }
-    None
+    Err(first_failure.unwrap_or_else(|| (PathBuf::from(dll_path), 126)))
 }
 
 fn module_dir(hmod: Option<HMODULE>) -> Option<PathBuf> {

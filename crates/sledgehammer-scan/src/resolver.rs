@@ -6,13 +6,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::anchor::{is_valid_sha256, matches_bytes_at, validate_prologue, Anchor, AnchorTable};
+use crate::anchor::{
+    is_valid_sha256, matches_bytes_at, validate_prologue, Anchor, AnchorTable, TargetKind,
+};
+use crate::batch::resolve_signatures_batched;
 use crate::error::{Error, SigError};
 use crate::pe::PeImage;
 use crate::rva::Rva;
+use crate::sig::Signature;
 
 /// Version 1 cached the first successful signature without checking agreement.
 pub const CACHE_FORMAT: u32 = 2;
+
+/// Format version of the sibling verified-agreement snapshot (`addrlib/<sha256>.verified.json`).
+pub const VERIFIED_CACHE_FORMAT: u32 = 1;
+
+/// Number of image bytes snapshotted per resolved non-field anchor under
+/// [`ResolvePolicy::VerifiedOnce`] for constant-time repeat-launch checks.
+const BYTE_CHECK_LEN: usize = 16;
 
 /// Policy controlling whether resolution may scan code sections or trust known-build offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +33,11 @@ pub enum ResolvePolicy {
     /// unknown builds or missing offsets, and verify any configured `prologue` invariant.
     #[default]
     Standard,
+    /// Runs the full multi-signature agreement check once per `(exe_sha256, table_fingerprint)`
+    /// and stores a short byte snapshot at each resolved address in the scan cache. Subsequent
+    /// launches for the same executable and table perform zero full image sweeps, verifying
+    /// `kind.check`, `prologue`, and the snapshotted bytes in O(1) per anchor.
+    VerifiedOnce,
     /// On a known build, resolve strictly via O(1) stored offset lookup, `kind.check`, and
     /// any local `prologue` invariant with zero `.text` sweeps (omitted or stale offsets
     /// fail closed rather than falling back to scanning). Unknown builds still fall back
@@ -31,6 +47,33 @@ pub enum ResolvePolicy {
     /// builds perform only O(1) stored offset lookup, `kind.check`, and any local `prologue`
     /// invariant verification.
     StrictKnownBuild,
+}
+
+/// Summary counters returned alongside [`Resolution`] by [`resolve_with_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolveStats {
+    /// Number of full executable-section sweeps performed.
+    pub full_code_passes: usize,
+    /// Number of full data-section sweeps performed.
+    pub full_data_passes: usize,
+    /// Number of deduplicated byte patterns scanned.
+    pub patterns_scanned: usize,
+    /// Number of deduplicated strings scanned.
+    pub strings_scanned: usize,
+    /// Anchors resolved from the table's known-build offsets.
+    pub table_hits: usize,
+    /// Anchors resolved from the on-disk scan cache.
+    pub cache_hits: usize,
+    /// Anchors resolved via a fresh signature scan.
+    pub scanned: usize,
+}
+
+impl ResolveStats {
+    /// Total number of full image sweeps (`full_code_passes + full_data_passes`).
+    #[must_use]
+    pub const fn total_full_passes(&self) -> usize {
+        self.full_code_passes + self.full_data_passes
+    }
 }
 
 /// Capability domains quarantined because one or more anchors in the domain failed to resolve.
@@ -251,6 +294,27 @@ pub struct CacheFile {
     pub failed: BTreeMap<String, String>,
 }
 
+/// Sibling cache written next to [`CacheFile`] (`addrlib/<sha256>.verified.json`) by
+/// [`ResolvePolicy::VerifiedOnce`] once full multi-signature agreement has passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedCacheFile {
+    /// Format version ([`VERIFIED_CACHE_FORMAT`]).
+    pub format: u32,
+    /// EXE hash this verified snapshot belongs to.
+    pub exe_sha256: String,
+    /// [`AnchorTable::fingerprint`] of the anchors that were verified.
+    pub table_fingerprint: String,
+    /// Verified RVAs (both table and scanned).
+    pub offsets: BTreeMap<String, Rva>,
+    /// Verified failures, so a broken anchor is not rescanned on every launch.
+    #[serde(default)]
+    pub failed: BTreeMap<String, String>,
+    /// Lowercase hex byte snapshots at each resolved non-field RVA for O(1) repeat checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub byte_checks: BTreeMap<String, String>,
+}
+
 /// Options for [`resolve`].
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
@@ -268,6 +332,16 @@ impl ResolveOptions {
         self.runtime_dir
             .as_ref()
             .map(|dir| dir.join("addrlib").join(format!("{exe_sha256}.json")))
+    }
+
+    /// Path of the sibling verified-agreement snapshot for `exe_sha256`
+    /// (`addrlib/<sha256>.verified.json`), when a runtime dir is configured.
+    #[must_use]
+    pub fn verified_cache_path(&self, exe_sha256: &str) -> Option<PathBuf> {
+        self.runtime_dir.as_ref().map(|dir| {
+            dir.join("addrlib")
+                .join(format!("{exe_sha256}.verified.json"))
+        })
     }
 }
 
@@ -303,27 +377,86 @@ pub(crate) fn verify_anchor_prologue(
     matches_bytes_at(image, rva, prologue)
 }
 
-fn scan_or_verify(
+fn snapshot_bytes_hex(image: &PeImage<'_>, kind: TargetKind, rva: Rva) -> Option<String> {
+    if kind == TargetKind::FieldOffset {
+        return None;
+    }
+    let section = image.section_for(u64::from(rva.0))?;
+    let sec_bytes = image.section_bytes(section)?;
+    let rel = (rva.0 - section.virtual_address) as usize;
+    let avail = sec_bytes.get(rel..)?;
+    let take = avail.len().min(BYTE_CHECK_LEN);
+    if take == 0 {
+        return None;
+    }
+    let mut hex = String::with_capacity(take * 2);
+    for &b in &avail[..take] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || (hex.len() & 1) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for i in (0..raw.len()).step_by(2) {
+        let s = std::str::from_utf8(&raw[i..i + 2]).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+enum ByteCheckOutcome {
+    Matched,
+    MissingSnapshot,
+    Changed(String),
+}
+
+fn verify_byte_check(
+    image: &PeImage<'_>,
+    kind: TargetKind,
+    rva: Rva,
+    expected_hex: Option<&String>,
+) -> ByteCheckOutcome {
+    if kind == TargetKind::FieldOffset {
+        return ByteCheckOutcome::Matched;
+    }
+    let Some(hex) = expected_hex else {
+        return ByteCheckOutcome::MissingSnapshot;
+    };
+    let Some(expected) = decode_hex_bytes(hex) else {
+        return ByteCheckOutcome::MissingSnapshot;
+    };
+    match image.read(rva, expected.len()) {
+        Some(actual) if actual == expected.as_slice() => ByteCheckOutcome::Matched,
+        Some(_) => ByteCheckOutcome::Changed(format!(
+            "verified bytes changed at {rva} since full agreement check"
+        )),
+        None => ByteCheckOutcome::Changed(format!(
+            "cannot read {} verified bytes at {rva}",
+            expected.len()
+        )),
+    }
+}
+
+fn evaluate_anchor_from_sig_results(
     image: &PeImage<'_>,
     anchor: &Anchor,
     stored: Option<Resolved>,
+    sig_results: &[Result<Rva, SigError>],
 ) -> Result<Resolved, ResolveFailure> {
-    // A single locator cannot contradict a second one. Keep the exact-build
-    // fast path for these anchors.
-    if let Some(found) = stored.filter(|_| anchor.signatures.len() <= 1) {
-        verify_anchor_prologue(image, anchor, found.rva).map_err(|why| ResolveFailure {
-            attempts: vec![why],
-        })?;
-        return Ok(found);
-    }
     let mut attempts = Vec::new();
     let mut first = None;
-    for (idx, sig) in anchor.signatures.iter().enumerate() {
-        match sig.resolve(image) {
-            Ok(rva) => match anchor.kind.check(image, rva) {
+    for (idx, (sig, res)) in anchor.signatures.iter().zip(sig_results).enumerate() {
+        match res {
+            Ok(rva) => match anchor.kind.check(image, *rva) {
                 Ok(()) => {
-                    let (signature, target) = *first.get_or_insert((idx, rva));
-                    if rva != target {
+                    let (signature, target) = *first.get_or_insert((idx, *rva));
+                    if *rva != target {
                         return Err(ResolveFailure {
                             attempts: vec![format!(
                                 "signatures disagree: #{signature} resolved to {target}, #{idx} to {rva}"
@@ -373,6 +506,24 @@ fn scan_or_verify(
     Ok(found)
 }
 
+fn scan_or_verify(
+    image: &PeImage<'_>,
+    anchor: &Anchor,
+    stored: Option<Resolved>,
+) -> Result<Resolved, ResolveFailure> {
+    // A single locator cannot contradict a second one. Keep the exact-build
+    // fast path for these anchors.
+    if let Some(found) = stored.filter(|_| anchor.signatures.len() <= 1) {
+        verify_anchor_prologue(image, anchor, found.rva).map_err(|why| ResolveFailure {
+            attempts: vec![why],
+        })?;
+        return Ok(found);
+    }
+    let sig_results: Vec<Result<Rva, SigError>> =
+        anchor.signatures.iter().map(|s| s.resolve(image)).collect();
+    evaluate_anchor_from_sig_results(image, anchor, stored, &sig_results)
+}
+
 fn read_cache(path: &Path, exe_sha256: &str, fingerprint: &str) -> Option<CacheFile> {
     let text = std::fs::read_to_string(path).ok()?;
     let cache: CacheFile = serde_json::from_str(&text).ok()?;
@@ -383,6 +534,29 @@ fn read_cache(path: &Path, exe_sha256: &str, fingerprint: &str) -> Option<CacheF
 }
 
 fn write_cache(path: &Path, cache: &CacheFile) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(cache)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_verified_cache(
+    path: &Path,
+    exe_sha256: &str,
+    fingerprint: &str,
+) -> Option<VerifiedCacheFile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let cache: VerifiedCacheFile = serde_json::from_str(&text).ok()?;
+    (cache.format == VERIFIED_CACHE_FORMAT
+        && cache.exe_sha256 == exe_sha256
+        && cache.table_fingerprint == fingerprint)
+        .then_some(cache)
+}
+
+fn write_verified_cache(path: &Path, cache: &VerifiedCacheFile) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -459,6 +633,21 @@ pub fn resolve_with_policy(
     holds: Option<&ResolutionHolds>,
     policy: ResolvePolicy,
 ) -> Resolution {
+    resolve_with_stats(table, exe_sha256, image, options, holds, policy, 0).0
+}
+
+/// Resolves every anchor in `table` under `policy`, capping batched image sweeps at
+/// `max_threads` (`0` = automatic up to 4 threads), and returns both the [`Resolution`]
+/// and [`ResolveStats`].
+pub fn resolve_with_stats(
+    table: &AnchorTable,
+    exe_sha256: &str,
+    image: &PeImage<'_>,
+    options: &ResolveOptions,
+    holds: Option<&ResolutionHolds>,
+    policy: ResolvePolicy,
+    max_threads: usize,
+) -> (Resolution, ResolveStats) {
     let exe_sha256 = exe_sha256.to_ascii_lowercase();
     let build = table.builds.get(&exe_sha256);
     let mut resolution = Resolution {
@@ -468,6 +657,7 @@ pub fn resolve_with_policy(
         resolved: BTreeMap::new(),
         failed: BTreeMap::new(),
     };
+    let mut stats = ResolveStats::default();
 
     let fingerprint = table.fingerprint();
     if let Some(review) = holds {
@@ -491,7 +681,7 @@ pub fn resolve_with_policy(
             }
         }
         if resolution.failed.len() == table.anchors.len() {
-            return resolution;
+            return (resolution, stats);
         }
     }
 
@@ -509,12 +699,12 @@ pub fn resolve_with_policy(
                 );
             }
         }
-        return resolution;
+        return (resolution, stats);
     }
 
-    // Known builds in Standard mode also use the cache for anchors whose stored offset is
-    // missing or stale. Policies that forbid `.text` sweeps on known builds never read or
-    // write the scan cache when scanning is disabled.
+    // Known builds in Standard/VerifiedOnce modes also use the cache for anchors whose stored
+    // offset is missing or stale. Policies that forbid `.text` sweeps on known builds never read
+    // or write the scan cache when scanning is disabled.
     let no_scan_fallback = policy == ResolvePolicy::StrictKnownBuild
         || (policy == ResolvePolicy::KnownBuildPrologueOnly && build.is_some());
     let cache_path = if !no_scan_fallback && is_valid_sha256(&exe_sha256) {
@@ -522,12 +712,34 @@ pub fn resolve_with_policy(
     } else {
         None
     };
+    let verified_path = if policy == ResolvePolicy::VerifiedOnce && is_valid_sha256(&exe_sha256) {
+        options.verified_cache_path(&exe_sha256)
+    } else {
+        None
+    };
     let cache = match (&cache_path, options.ignore_cache) {
         (Some(path), false) => read_cache(path, &exe_sha256, &fingerprint),
         _ => None,
     };
+    let verified_cache = match (&verified_path, options.ignore_cache) {
+        (Some(path), false) => read_verified_cache(path, &exe_sha256, &fingerprint),
+        _ => None,
+    };
 
+    struct PendingAnchor<'a> {
+        id: &'a str,
+        anchor: &'a Anchor,
+        stored: Option<Resolved>,
+        stale: Option<String>,
+        sig_start: usize,
+        sig_len: usize,
+    }
+
+    let mut pending: Vec<PendingAnchor<'_>> = Vec::new();
+    let mut batched_sigs: Vec<&Signature> = Vec::new();
     let mut scanned_any = false;
+    let mut need_write_verified_cache = false;
+
     for (id, anchor) in &table.anchors {
         if holds.is_some() && resolution.failed.contains_key(id) {
             continue;
@@ -543,6 +755,112 @@ pub fn resolve_with_policy(
             );
             continue;
         }
+
+        // VerifiedOnce fast path: once agreement was verified for this (EXE, table_fingerprint),
+        // repeat launches check kind, prologue, and snapshotted bytes in O(1) with zero sweeps.
+        if let Some(vc) = verified_cache.as_ref() {
+            if let Some(rva) = build.and_then(|b| b.offsets.get(id)) {
+                if let Some(reason) = vc.failed.get(id) {
+                    resolution.failed.insert(
+                        id.clone(),
+                        ResolveFailure {
+                            attempts: vec![format!("cached failure: {reason}")],
+                        },
+                    );
+                    continue;
+                }
+                if vc.offsets.get(id) == Some(rva) {
+                    match anchor.kind.check(image, *rva) {
+                        Ok(()) => {
+                            if let Err(why) = verify_anchor_prologue(image, anchor, *rva) {
+                                resolution.failed.insert(
+                                    id.clone(),
+                                    ResolveFailure {
+                                        attempts: vec![format!("stored offset rejected: {why}")],
+                                    },
+                                );
+                                continue;
+                            }
+                            match verify_byte_check(
+                                image,
+                                anchor.kind,
+                                *rva,
+                                vc.byte_checks.get(id),
+                            ) {
+                                ByteCheckOutcome::Matched => {
+                                    resolution.resolved.insert(
+                                        id.clone(),
+                                        Resolved {
+                                            rva: *rva,
+                                            source: ResolvedSource::Table,
+                                        },
+                                    );
+                                    continue;
+                                }
+                                ByteCheckOutcome::Changed(why) => {
+                                    resolution.failed.insert(
+                                        id.clone(),
+                                        ResolveFailure {
+                                            attempts: vec![why],
+                                        },
+                                    );
+                                    continue;
+                                }
+                                ByteCheckOutcome::MissingSnapshot => {
+                                    // Snapshot missing (e.g. hand-edited cache): fall through to
+                                    // full verification.
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            resolution.failed.insert(
+                                id.clone(),
+                                ResolveFailure {
+                                    attempts: vec![format!("stored offset rejected: {why}")],
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+            } else if let Some(rva) = vc.offsets.get(id) {
+                if anchor.kind.check(image, *rva).is_ok()
+                    && verify_anchor_prologue(image, anchor, *rva).is_ok()
+                {
+                    match verify_byte_check(image, anchor.kind, *rva, vc.byte_checks.get(id)) {
+                        ByteCheckOutcome::Matched => {
+                            resolution.resolved.insert(
+                                id.clone(),
+                                Resolved {
+                                    rva: *rva,
+                                    source: ResolvedSource::Cache,
+                                },
+                            );
+                            continue;
+                        }
+                        ByteCheckOutcome::Changed(why) => {
+                            resolution.failed.insert(
+                                id.clone(),
+                                ResolveFailure {
+                                    attempts: vec![why],
+                                },
+                            );
+                            continue;
+                        }
+                        ByteCheckOutcome::MissingSnapshot => {}
+                    }
+                }
+            } else if let Some(reason) = vc.failed.get(id) {
+                resolution.failed.insert(
+                    id.clone(),
+                    ResolveFailure {
+                        attempts: vec![format!("cached failure: {reason}")],
+                    },
+                );
+                continue;
+            }
+        }
+
         let mut stale = None;
         let mut stored = None;
 
@@ -567,7 +885,12 @@ pub fn resolve_with_policy(
             }
         }
 
-        if let Some(found) = stored.filter(|_| policy != ResolvePolicy::Standard) {
+        if let Some(found) = stored.filter(|_| {
+            matches!(
+                policy,
+                ResolvePolicy::KnownBuildPrologueOnly | ResolvePolicy::StrictKnownBuild
+            )
+        }) {
             resolution.resolved.insert(id.clone(), found);
             continue;
         }
@@ -582,7 +905,7 @@ pub fn resolve_with_policy(
             let policy_name = match policy {
                 ResolvePolicy::StrictKnownBuild => "strict_known_build",
                 ResolvePolicy::KnownBuildPrologueOnly => "known_build_prologue_only",
-                ResolvePolicy::Standard => unreachable!(),
+                ResolvePolicy::Standard | ResolvePolicy::VerifiedOnce => unreachable!(),
             };
             attempts.push(format!("scanning disabled by {policy_name} policy"));
             resolution
@@ -612,28 +935,85 @@ pub fn resolve_with_policy(
             }
         }
 
-        scanned_any |= stored.is_none();
-        match scan_or_verify(image, anchor, stored) {
-            Ok(found) => {
-                resolution.resolved.insert(id.clone(), found);
-            }
-            Err(mut failure) => {
-                if let Some(why) = stale {
-                    failure.attempts.insert(0, why);
+        if policy == ResolvePolicy::VerifiedOnce {
+            need_write_verified_cache = true;
+        }
+
+        // Single-signature fast path: a single locator cannot contradict a second one.
+        if let Some(found) = stored.filter(|_| anchor.signatures.len() <= 1) {
+            match verify_anchor_prologue(image, anchor, found.rva) {
+                Ok(()) => {
+                    resolution.resolved.insert(id.clone(), found);
                 }
-                resolution.failed.insert(id.clone(), failure);
+                Err(why) => {
+                    let mut failure = ResolveFailure {
+                        attempts: vec![why],
+                    };
+                    if let Some(stale_why) = stale {
+                        failure.attempts.insert(0, stale_why);
+                    }
+                    resolution.failed.insert(id.clone(), failure);
+                }
+            }
+            continue;
+        }
+
+        scanned_any |= stored.is_none();
+        let sig_start = batched_sigs.len();
+        for sig in &anchor.signatures {
+            batched_sigs.push(sig);
+        }
+        pending.push(PendingAnchor {
+            id: id.as_str(),
+            anchor,
+            stored,
+            stale,
+            sig_start,
+            sig_len: anchor.signatures.len(),
+        });
+    }
+
+    if !pending.is_empty() {
+        let (all_sig_results, batch_stats) =
+            resolve_signatures_batched(image, &batched_sigs, max_threads);
+        stats.full_code_passes = batch_stats.full_code_passes;
+        stats.full_data_passes = batch_stats.full_data_passes;
+        stats.patterns_scanned = batch_stats.patterns_scanned;
+        stats.strings_scanned = batch_stats.strings_scanned;
+
+        for item in pending {
+            let slice = &all_sig_results[item.sig_start..item.sig_start + item.sig_len];
+            match evaluate_anchor_from_sig_results(image, item.anchor, item.stored, slice) {
+                Ok(found) => {
+                    resolution.resolved.insert(item.id.to_owned(), found);
+                }
+                Err(mut failure) => {
+                    if let Some(why) = item.stale {
+                        failure.attempts.insert(0, why);
+                    }
+                    resolution.failed.insert(item.id.to_owned(), failure);
+                }
             }
         }
     }
 
-    if holds.is_some_and(|review| !review.ids.is_empty()) {
-        return resolution;
+    for resolved in resolution.resolved.values() {
+        match resolved.source {
+            ResolvedSource::Table => stats.table_hits += 1,
+            ResolvedSource::Cache => stats.cache_hits += 1,
+            ResolvedSource::Scan { .. } => stats.scanned += 1,
+        }
     }
+
+    if holds.is_some_and(|review| !review.ids.is_empty()) {
+        return (resolution, stats);
+    }
+
     if let (Some(path), true) = (cache_path, scanned_any) {
         let cache = CacheFile {
             format: CACHE_FORMAT,
-            exe_sha256,
-            table_fingerprint: fingerprint,
+            exe_sha256: exe_sha256.clone(),
+            table_fingerprint: fingerprint.clone(),
             offsets: resolution
                 .resolved
                 .iter()
@@ -649,7 +1029,35 @@ pub fn resolve_with_policy(
         let _ = write_cache(&path, &cache);
     }
 
-    resolution
+    if let (Some(vpath), true) = (verified_path, need_write_verified_cache) {
+        let byte_checks = resolution
+            .resolved
+            .iter()
+            .filter_map(|(id, r)| {
+                let kind = table.anchors.get(id)?.kind;
+                snapshot_bytes_hex(image, kind, r.rva).map(|hex| (id.clone(), hex))
+            })
+            .collect();
+        let vcache = VerifiedCacheFile {
+            format: VERIFIED_CACHE_FORMAT,
+            exe_sha256,
+            table_fingerprint: fingerprint,
+            offsets: resolution
+                .resolved
+                .iter()
+                .map(|(id, r)| (id.clone(), r.rva))
+                .collect(),
+            failed: resolution
+                .failed
+                .iter()
+                .map(|(id, f)| (id.clone(), f.summary()))
+                .collect(),
+            byte_checks,
+        };
+        let _ = write_verified_cache(&vpath, &vcache);
+    }
+
+    (resolution, stats)
 }
 
 /// Returns the subset of `ids` (anchor names) that did not resolve, keeping order and dropping
