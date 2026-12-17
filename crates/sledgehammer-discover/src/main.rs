@@ -37,6 +37,9 @@ Private offline projects (share only the report's counts.json):
   structure --project <project> --function <sha256+0xRVA> [--depth 1|2] [--exe <path>] [--annotations <json>]
   rtti-trust --exe <game.exe> [--against <other.exe>] [--out <trust.json>] [--json]
                                         classify RTTI type-name trust (sledgehammer.rtti-trust/1)
+  fog --exe <game.exe> [--seeds <0xRVA,...>] [--out <fog.json>] [--json]
+                                        list computed transfers, unresolved indirect calls, and
+                                        undecodable ranges (sledgehammer.fog/1)
   rtti-targets (--exe <game.exe> | --harvest <harvest.json>) [--max-functions N]
         [--out <targets.json>] [--json]
                                         extract deterministic RTTI virtual-method seeds
@@ -500,6 +503,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "rtti-trust" {
         return run_rtti_trust(rest);
+    }
+    if command == "fog" {
+        return run_fog(rest);
     }
     if command == "rtti-targets" {
         return run_rtti_targets(rest);
@@ -2567,6 +2573,76 @@ fn run_rtti_trust(args: &[String]) -> Result<ExitCode, String> {
             report.names_opaque,
             report.roads_enabled.join(",")
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_fog(args: &[String]) -> Result<ExitCode, String> {
+    use std::collections::BTreeSet;
+    use sledgehammer_discover::{callgraph::CallGraph, fog::collect_fog};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!("unexpected positional argument for fog: {flag}"));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--seeds" | "--out") {
+            return Err(format!("unknown flag for fog: {flag}"));
+        }
+        if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate flag for fog: {flag}"));
+        }
+    }
+    let exe_path = flags
+        .get("--exe")
+        .ok_or_else(|| "fog requires --exe <game.exe>".to_owned())?;
+    let bytes = std::fs::read(exe_path).map_err(|e| format!("cannot read {exe_path}: {e}"))?;
+    let sha = file_sha256(&bytes);
+    let image = PeImage::from_file_bytes(&bytes).map_err(|e| format!("cannot parse {exe_path}: {e}"))?;
+    let cg = CallGraph::build(&image);
+    let mut seeds = Vec::new();
+    if let Some(raw_seeds) = flags.get("--seeds") {
+        for tok in raw_seeds.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let cleaned = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+            let rva = u32::from_str_radix(cleaned, 16)
+                .map_err(|e| format!("invalid hex seed RVA '{tok}': {e}"))?;
+            seeds.push(rva);
+        }
+    }
+    let report = collect_fog(&image, &sha, &cg, &seeds, &BTreeSet::new());
+    let serialized = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("cannot serialize fog report: {e}"))?;
+    if let Some(out_path) = flags.get("--out") {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(out_path, format!("{serialized}\n"))
+            .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+    }
+    if json {
+        println!("{serialized}");
+    } else {
+        println!("{}", report.coverage_line());
     }
     Ok(ExitCode::SUCCESS)
 }

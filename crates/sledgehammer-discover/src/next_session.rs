@@ -8,6 +8,7 @@
 //! recommendation claims a cause.
 
 use serde::{Deserialize, Serialize};
+use sledgehammer_index::fog::{FogClearance, FogReport};
 
 /// Where the newest same-build evidence was captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,4 +234,91 @@ pub fn recommend(k: &Known, p: &Policy) -> Recommendation {
         "leave unresolved until a specific action is known",
         UserAction::None,
     )
+}
+
+/// Like [`recommend`], consulting an offline [`FogReport`] (`sledgehammer.fog/1`, `S-09`)
+/// so live sessions aim directly at static analysis stops (computed transfers and unresolved
+/// indirect calls) and report seed reachability coverage.
+#[must_use]
+pub fn recommend_with_fog(k: &Known, p: &Policy, fog: Option<&FogReport>) -> Recommendation {
+    let mut rec = recommend(k, p);
+    let Some(report) = fog else {
+        return rec;
+    };
+    rec.covered.push(report.coverage_line());
+    if k.blocked.is_some() || k.supported || k.unindexed_harvest {
+        return rec;
+    }
+    if let Some(entry) = report.first_actionable() {
+        let desc = entry.describe();
+        rec.missing.push(desc.clone());
+        if rec.kind == Kind::AnalyzeAfterExit && rec.observation.is_none() {
+            rec.kind = Kind::MatchedComparison;
+            rec.reason = format!("static analysis stopped at fog ({desc})");
+            rec.gap = format!(
+                "{} function(s) behind fog across {} fog entries",
+                report.coverage.behind_fog,
+                report.entries.len()
+            );
+            rec.observation = Some(match entry.cleared_by() {
+                FogClearance::EntryObservation => {
+                    format!("capture a live entry observation covering {desc}")
+                }
+                FogClearance::TypedReceiver => {
+                    format!("observe a concrete receiver type at {desc}")
+                }
+                FogClearance::None => format!("record boundaries around {desc}"),
+            });
+            rec.stop = "stop once the fog entry is observed or confirmed unreachable".to_owned();
+            rec.user_action = UserAction::NewActionOrAccept;
+        }
+    }
+    rec
+}
+
+#[cfg(test)]
+mod fog_tests {
+    use super::*;
+    use sledgehammer_index::fog::{FogCoverage, FogEntry, FOG_SCHEMA};
+
+    #[test]
+    fn recommend_with_fog_names_actionable_fog_entry_and_coverage() {
+        let known = Known {
+            supported: false,
+            unindexed_harvest: false,
+            usable_harvest: true,
+            credible_links: 20,
+            stage: Stage::World,
+            world_systems_missing: false,
+            competing_roles: Vec::new(),
+            pass_gains: vec![5],
+            blocked: None,
+            covered: vec!["static index".to_owned()],
+            missing: Vec::new(),
+        };
+        let fog = FogReport {
+            schema: FOG_SCHEMA.to_owned(),
+            exe_sha256: "ab".repeat(32),
+            coverage: FogCoverage {
+                functions: 1000,
+                reached_from_seeds: 200,
+                behind_fog: 15,
+            },
+            entries: vec![FogEntry::ComputedTransfer {
+                site_rva: 0x1060,
+                function_rva: 0x1000,
+                cleared_by: FogClearance::EntryObservation,
+            }],
+        };
+        let rec = recommend_with_fog(&known, &Policy::default(), Some(&fog));
+        assert!(rec.reason.contains("computed_transfer at 0x1060"));
+        assert!(rec
+            .observation
+            .as_deref()
+            .is_some_and(|o| o.contains("0x1060")));
+        assert!(rec
+            .covered
+            .iter()
+            .any(|c| c.contains("1000 functions, 200 reached from seeds, 15 behind fog")));
+    }
 }

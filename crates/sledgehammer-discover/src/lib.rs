@@ -86,10 +86,11 @@ pub use sledgehammer_diff::{
 pub use sledgehammer_goals::{approvals, export_bundle, goals, goals_ops, live_watch, skill, sync};
 pub use sledgehammer_index::{
     access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
-    contract, decode, dehash, discover, evidence, flow, ghidra, il2cpp, initializers, inventory,
+    contract, decode, dehash, discover, evidence, flow, fog, ghidra, il2cpp, initializers,
+    inventory,
     leaf, live, live_registry, locator_synth, memory_db, module_index, naming, object_graph,
     observations, project, recordings, reflection, reflection_live, reflection_scan,
-    run_directions, shrt_writer, structure, structure_v2, toolchain, trace, unreal,
+    run_directions, shrt_writer, static_vtables, structure, structure_v2, toolchain, trace, unreal,
     watch_observation, watch_promote,
 };
 
