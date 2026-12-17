@@ -922,11 +922,13 @@ function Invoke-Launch($ctx, [string]$scenario) {
             }
             if ($isDone -and $scenario -eq 'record') {
                 $harvestOnly = [bool](Get-Prop $ctx 'HarvestOnly' $false)
+                $watchOnly = [bool](Get-Prop $ctx 'WatchOnly' $false)
                 $scriptCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.script' }) | Select-Object -Last 1
                 $sessionCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.session' }) | Select-Object -Last 1
                 $harvestCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.harvest' }) | Select-Object -Last 1
                 if (-not $recordNoticeShown) {
                     if ($harvestOnly) { Write-Host "    single-boot harvest: waiting for record.harvest to finish; the game closes automatically afterwards." }
+                    elseif ($watchOnly) { Write-Host "    watch-only live session: \\.\pipe\sledgehammer-live is open (1 kHz stack sampler disabled). Run 'sledgehammer-discover goals watch ...' in another terminal, then close the game when finished (stops automatically after $recordMinutes min)." }
                     elseif ($aiSession) { Write-Host (Get-AiSessionNotice $recordMinutes) }
                     elseif ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }
                     elseif ($ctx.PlayScript) { Write-Host "    get into the game world, then press Pause to start the play script. Leave the game in focus; it closes when the script ends." }
@@ -1012,6 +1014,8 @@ function Invoke-Launch($ctx, [string]$scenario) {
     }
     Uninstall-Scratch $ctx.Paths
 
+    $harvestOnly = ($scenario -eq 'record') -and [bool](Get-Prop $ctx 'HarvestOnly' $false)
+    $watchOnly = ($scenario -eq 'record') -and [bool](Get-Prop $ctx 'WatchOnly' $false)
     return [pscustomobject]@{
         Scenario   = $scenario
         Nonce      = $nonce
@@ -1026,6 +1030,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
         Harvests   = $harvests
         HarvestSeconds = $harvestSeconds
         HarvestOnly = $harvestOnly
+        WatchOnly  = $watchOnly
         OsEvents   = $osEvents
         ExpectOsEvents = (@($prof.SaveDirsResolved | Where-Object { $_ }).Count -gt 0)
         Frames     = $frames
@@ -1171,13 +1176,25 @@ function Get-LaunchRows($launch) {
 
     if ($sc -eq 'record') {
         $isHarvestOnly = [bool](Get-Prop $launch 'HarvestOnly' $false)
+        $isWatchOnly = [bool](Get-Prop $launch 'WatchOnly' $false)
         $t = @($launch.Traces) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1
         if ($t) {
             $rows += New-Row $sc 'record.file' 'PASS' ("{0} ({1:N0} KB) in {2}" -f $t.Name, ($t.Length / 1KB), $launch.Dir)
         } elseif ($isHarvestOnly) {
             $rows += New-Row $sc 'record.file' 'SKIP' 'harvest-only mode: no stack trace recorded'
+        } elseif ($isWatchOnly) {
+            $rows += New-Row $sc 'record.file' 'SKIP' 'watch-only mode: no stack trace recorded'
         } else {
             $rows += New-Row $sc 'record.file' 'FAIL' 'no trace file was written'
+        }
+        if ($isWatchOnly) {
+            if ($last.ContainsKey('record.live')) {
+                if ($last['record.live'].status -ne 'FAIL') {
+                    $rows += New-Row $sc 'record.live' ([string]$last['record.live'].status) ([string]$last['record.live'].detail)
+                }
+            } else {
+                $rows += New-Row $sc 'record.live' 'FAIL' 'the live watchpoint pipe never started'
+            }
         }
         $hs = [int](Get-Prop $launch 'HarvestSeconds' 0)
         $h = @(Get-Prop $launch 'Harvests' @()) | Where-Object { $_ -and $_.Length -gt 16 } | Select-Object -First 1

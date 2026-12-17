@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
-    THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
 };
 
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, OpKind, Register};
@@ -131,6 +131,10 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
         OVER.fetch_or(1 << slot, Ordering::Relaxed);
     }
     let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    let (mut stack_lo, mut stack_hi) = (0usize, 0usize);
+    // SAFETY: Reads the current thread's stack bounds from its TEB without locking or allocating.
+    unsafe { GetCurrentThreadStackLimits(&raw mut stack_lo, &raw mut stack_hi) };
+    let (stack_lo, stack_hi) = (stack_lo as u64, stack_hi as u64);
     let mut frames = [0u32; HIT_FRAMES];
     let mut n = 0usize;
     let mut c = AlignedContext(*ctx);
@@ -148,6 +152,9 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
                 break;
             }
         }
+        if stack_hi > stack_lo && (c.0.Rsp < stack_lo || c.0.Rsp.saturating_add(8) > stack_hi) {
+            break;
+        }
         let mut image_base = 0u64;
         // SAFETY: A lookup in the loaded modules' exception tables.
         let entry =
@@ -157,7 +164,8 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
             if c.0.Rsp == 0 || !c.0.Rsp.is_multiple_of(8) {
                 break;
             }
-            // SAFETY: The live, aligned stack pointer of the stopped thread (this one).
+            // SAFETY: The live, aligned stack pointer of the stopped thread (this one),
+            // verified above to lie within `[stack_lo, stack_hi)`.
             c.0.Rip = unsafe { (c.0.Rsp as *const u64).read() };
             c.0.Rsp += 8;
         } else {
@@ -178,7 +186,7 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
                 );
             }
         }
-        if c.0.Rsp == 0 {
+        if c.0.Rsp == 0 || (stack_hi > stack_lo && (c.0.Rsp < stack_lo || c.0.Rsp > stack_hi)) {
             break;
         }
     }

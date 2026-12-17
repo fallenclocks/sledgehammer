@@ -266,3 +266,23 @@ Measured locally on the two full-LTCG Windows x64 shipping builds produced by `.
 | `patch-diff` `.map` oracle check (`20`-anchor table) | **`0` wrong public bindings** (`8` exact match + `1` renamed = `9 / 9` resolved right; `11` safely held for review) |
 
 In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally exercises the complete clean-room `Build 1 -> Build 2` release lifecycle on synthetic x64 PEs: moved functions, single-signature `FieldInsn` survival across a `disp8 (0x74) -> disp32 (0x90)` shift, fail-closed `Held` tombstone for a rewritten function, `match-builds --calibrate` (`0` exact disagreements), multi-road `patch-diff`, and `goals export --release 2 --parent` verified with `Package::open` + `Package::open_parent`.
+
+## Live In-Game Watchpoint & Approval Inbox Field Trial (`-WatchOnly`, M6 — counts only)
+
+To validate the complete live-discovery loop without starting the 1 kHz thread-suspending stack sampler (which causes VEH collisions in engines such as Unreal Engine 5), `scripts/live-session.ps1 -WatchOnly` opens `\\.\pipe\sledgehammer-live` (`memscan` + `DR0..=DR3` hardware watchpoints) with kernel-checked `ReadProcessMemory` / `WriteProcessMemory`, TEB stack-bounds checks inside the single-step VEH, and full-FPS gameplay until exit.
+
+Measured locally on **Cyberpunk 2077** (`packs/redengine4.json`, `role: "rehearsal"`, native x64 single-player; all project state, session artifacts, and exported files stayed strictly under `.sledgehammer-local/m6-live-watchpoint/`):
+
+| Stage / Check | Measured result (Cyberpunk 2077 `-WatchOnly`, counts only) |
+| --- | --- |
+| Offline disk baseline (`run --exe-only`) | `5.30 s` (`0` failed, `0` skipped, `redengine4` pack matched) |
+| `-WatchOnly` live session (`live-session.ps1`) | **`13` passed, `0` failed, `0` warnings, `3` skipped** (`record.sampling`, `record.script`, `record.file`), `record.live` PASS, clean exit `0x00000000`, `0` leftover proxy files |
+| Live `memscan` narrowing funnel (`i32`) | `9.74 GB` scanned (`0` unreadable) -> `129,480` -> `115,791` (`unchanged`) -> `848` (`decreased`) -> `96` (`range`) -> `85` (`unchanged`) -> `12` (`decreased`), isolating `2` exact target addresses |
+| Hardware watchpoints (`DR0`–`DR2`, write) | **`57` live threads watched**, **`0` dropped**, **`0` over-budget**, **`1` exact hit** per watched address (`2` distinct field-write instructions, including `1` polymorphic object hit with live vtable) |
+| Promotion & 4-stage judge (`watch promote` -> `judge`) | Unique disk-verified `Signature::FieldInsn` synthesized (`ok = true`, `0` errors), goal set to `observed_live`, `1` confirmed `live_watchpoint` replication logged, judge tier **`high_confidence_ready`** (`0` blockers) |
+| Approval Inbox & export (`approval-request` -> `approval-decide --all-clear` -> `export`) | `1` `pending_clear` request -> `1` approved, **`1` verified `field_offset` binding exported** (`dist/package/manifest.json` + `table.shrt` + `dev/field-specs.json` + `dev/anchors.json`, `verified_on_exe = true`, `0` warnings, `0` conflicts, `4` pending goals excluded) |
+
+Three real-world improvements uncovered during this field trial were fixed and regression-tested in the same milestone:
+1. Excluded `PAGE_WRITECOMBINE` and `PAGE_NOCACHE` pages (DX12 GPU upload heaps) from `ProcessMemory::writable()` and added native-width `i32`/`f32` fast paths to `memscan::Scanner::first()` to eliminate multi-minute first-scan stalls on large AAA heaps.
+2. Preserved recorded watchpoint hits across `goals watch stop` so `hits -> stop -> promote` works cleanly after disarming debug registers or closing the game.
+3. Added Unreal Engine `Binaries\Win64` install-root resolution and accurate `-WatchOnly` next-step hints in `scripts/live-session.ps1`.

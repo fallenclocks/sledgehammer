@@ -107,6 +107,9 @@ When a target executable is packed/opaque on disk (`identify` reports `code.read
 
 - **Capture (single boot, no 1 kHz stack sampler):**
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -HarvestOnly [-EnginePack "<pack.json>"]`
+- **Live watchpoints (full-FPS, no 1 kHz stack sampler):**
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -WatchOnly [-EnginePack "<pack.json>"]`
+  Opens `\\.\pipe\sledgehammer-live` for `goals watch status -> scan -> candidates -> arm -> hits -> stop -> promote` without starting the 1 kHz stack sampler (`goals watch stop` disarms `DR0..=DR3` while preserving captured hits for `promote`).
 - **Index offline:**
   `sledgehammer-discover run "<install>" --exe "<game.exe>" --exe-only --out "<project>" --harvest "<harvest.json>" [--live-registries "<live-registries.json>"] [--engine-pack "<pack.json>" [--title "<id>"]] --json`
 - **Hazard gating (fail-closed):** `refuse_all` blocks all runs; `refuse_discovery_probes` (and unlisted titles of a recognizing pack) blocks harvesting and `--harvest` / `--live-registries` while keeping disk-only runs available. Harvest catalog facts are merged before checking hazards so packed EXEs cannot evade recognition.

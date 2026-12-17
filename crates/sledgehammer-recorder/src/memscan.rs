@@ -264,12 +264,22 @@ impl Scanner {
                 // The scanner's own buffers hold copies of what it found: never report
                 // them. They move as they grow, so look them up per chunk.
                 let own = [span_of(&buf), span_of(&self.addrs), span_of(&self.values)];
+                let chunk_end = at + n as u64;
+                let check_own = own.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
+
+                if self.scan_chunk_fast(&buf[..n], at, filter, &own, check_own, &mut report) {
+                    if report.capped {
+                        break 'regions;
+                    }
+                    continue;
+                }
+
                 let mut i = 0usize;
                 while i + size <= n {
                     let v = self.ty.decode(&buf[i..]);
                     let a = at + i as u64;
                     if filter.keeps(v, v, self.tolerance)
-                        && !own.iter().any(|&(lo, hi)| a >= lo && a < hi)
+                        && (!check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi))
                     {
                         if self.addrs.len() >= MAX_CANDIDATES {
                             report.capped = true;
@@ -341,6 +351,140 @@ impl Scanner {
         report.candidates = self.addrs.len();
         Ok(report)
     }
+
+    /// Tight native-width fast path for the two hot first-scan shapes (`i32` and `f32`
+    /// `Exact`/`Range`). Returns `true` when it handled the chunk (whether or not any
+    /// candidates matched), or `false` to fall back to the generic decoder loop.
+    fn scan_chunk_fast(
+        &mut self,
+        chunk: &[u8],
+        at: u64,
+        filter: Filter,
+        own: &[(u64, u64); 3],
+        check_own: bool,
+        report: &mut ScanReport,
+    ) -> bool {
+        match (self.ty, filter) {
+            (ValueType::I32, Filter::Exact(target)) => {
+                let Some(want) = exact_i32(target) else {
+                    return true;
+                };
+                let (words, _) = chunk.as_chunks::<4>();
+                for (idx, &bytes) in words.iter().enumerate() {
+                    if i32::from_le_bytes(bytes) == want {
+                        let a = at + (idx * 4) as u64;
+                        if !check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi) {
+                            if self.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                return true;
+                            }
+                            self.addrs.push(a);
+                            self.values.push(f64::from(want));
+                        }
+                    }
+                }
+                true
+            }
+            (ValueType::I32, Filter::Range(lo, hi)) => {
+                let Some((lo_i, hi_i)) = range_i32(lo, hi) else {
+                    return true;
+                };
+                let (words, _) = chunk.as_chunks::<4>();
+                for (idx, &bytes) in words.iter().enumerate() {
+                    let v = i32::from_le_bytes(bytes);
+                    if v >= lo_i && v <= hi_i {
+                        let a = at + (idx * 4) as u64;
+                        if !check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi) {
+                            if self.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                return true;
+                            }
+                            self.addrs.push(a);
+                            self.values.push(f64::from(v));
+                        }
+                    }
+                }
+                true
+            }
+            (ValueType::F32, Filter::Exact(target)) => {
+                if target.is_nan() {
+                    return true;
+                }
+                let tol = self.tolerance;
+                let (words, _) = chunk.as_chunks::<4>();
+                for (idx, &bytes) in words.iter().enumerate() {
+                    let v = f64::from(f32::from_le_bytes(bytes));
+                    if (v - target).abs() <= tol {
+                        let a = at + (idx * 4) as u64;
+                        if !check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi) {
+                            if self.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                return true;
+                            }
+                            self.addrs.push(a);
+                            self.values.push(v);
+                        }
+                    }
+                }
+                true
+            }
+            (ValueType::F32, Filter::Range(lo, hi)) => {
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return true;
+                }
+                let (words, _) = chunk.as_chunks::<4>();
+                for (idx, &bytes) in words.iter().enumerate() {
+                    let v = f64::from(f32::from_le_bytes(bytes));
+                    if v >= lo && v <= hi {
+                        let a = at + (idx * 4) as u64;
+                        if !check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi) {
+                            if self.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                return true;
+                            }
+                            self.addrs.push(a);
+                            self.values.push(v);
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Converts a finite exact integer `f64` into an `i32`, returning `None` if it is
+/// fractional, NaN/infinite, or outside `i32::MIN..=i32::MAX`.
+fn exact_i32(x: f64) -> Option<i32> {
+    if !x.is_finite() || x.fract() != 0.0 {
+        return None;
+    }
+    if x < f64::from(i32::MIN) || x > f64::from(i32::MAX) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(x as i32)
+}
+
+/// Computes the inclusive `[lo_i, hi_i]` `i32` subrange of `[lo, hi]`, or `None` if no
+/// `i32` lies within `[lo, hi]`.
+fn range_i32(lo: f64, hi: f64) -> Option<(i32, i32)> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return None;
+    }
+    let min_f = f64::from(i32::MIN);
+    let max_f = f64::from(i32::MAX);
+    if hi < min_f || lo > max_f {
+        return None;
+    }
+    let lo_c = lo.ceil().max(min_f);
+    let hi_c = hi.floor().min(max_f);
+    if lo_c > hi_c {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some((lo_c as i32, hi_c as i32))
 }
 
 fn span_of<T>(v: &Vec<T>) -> (u64, u64) {
@@ -371,5 +515,66 @@ impl Memory for BufferMemory {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_i32_exact_and_range_match_boundary_and_fractional_cases() {
+        let mut bytes = Vec::new();
+        for v in [i32::MIN, -1, 0, 1, 2, 3, 4, 118, i32::MAX] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mem = BufferMemory {
+            regions: vec![(0x1000, bytes)],
+        };
+
+        let mut s = Scanner::new(ValueType::I32, 0.01);
+        let r = s.first(&mem, Filter::Exact(118.0)).unwrap();
+        assert_eq!(r.candidates, 1);
+        assert_eq!(s.candidates(0, 10)[0].addr, 0x1000 + 7 * 4);
+
+        let r = s.first(&mem, Filter::Exact(1.5)).unwrap();
+        assert_eq!(r.candidates, 0);
+
+        let r = s.first(&mem, Filter::Exact(f64::from(i32::MIN))).unwrap();
+        assert_eq!(r.candidates, 1);
+        assert_eq!(s.candidates(0, 10)[0].addr, 0x1000);
+
+        let r = s.first(&mem, Filter::Exact(f64::from(i32::MAX))).unwrap();
+        assert_eq!(r.candidates, 1);
+        assert_eq!(s.candidates(0, 10)[0].addr, 0x1000 + 8 * 4);
+
+        let r = s.first(&mem, Filter::Range(1.2, 3.8)).unwrap();
+        assert_eq!(r.candidates, 2);
+        let vals: Vec<f64> = s.candidates(0, 10).into_iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec![2.0, 3.0]);
+
+        let r = s.first(&mem, Filter::Range(1.2, 1.8)).unwrap();
+        assert_eq!(r.candidates, 0);
+    }
+
+    #[test]
+    fn fast_f32_exact_and_range_respect_tolerance_and_skip_nan() {
+        let mut bytes = Vec::new();
+        for v in [f32::NAN, -5.0f32, 10.0, 10.005, 25.0, f32::INFINITY] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mem = BufferMemory {
+            regions: vec![(0x2000, bytes)],
+        };
+
+        let mut s = Scanner::new(ValueType::F32, 0.01);
+        let r = s.first(&mem, Filter::Exact(10.0)).unwrap();
+        assert_eq!(r.candidates, 2);
+
+        let r = s.first(&mem, Filter::Range(0.0, 20.0)).unwrap();
+        assert_eq!(r.candidates, 2);
+
+        let r = s.first(&mem, Filter::Exact(f64::NAN)).unwrap();
+        assert_eq!(r.candidates, 0);
     }
 }

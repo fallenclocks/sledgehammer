@@ -305,14 +305,14 @@ impl<'a> WatchClient<'a> {
         Ok(reply)
     }
 
-    /// Disarms active hardware watchpoints and clears recorded hits.
+    /// Disarms active hardware watchpoints while preserving recorded hits so
+    /// `hits -> stop -> promote` works cleanly (even after closing the game).
     ///
     /// # Errors
     /// Fails closed on pipe or session-state errors.
     pub fn stop(&mut self) -> Result<Value, String> {
         let reply = self.ask(&json!({ "cmd": "unwatch" }))?;
         self.session.armed_specs.clear();
-        self.session.recorded.clear();
         self.save_session()?;
         Ok(reply)
     }
@@ -1196,6 +1196,8 @@ mod tests {
             assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
             assert_eq!(hits["hits"][0]["old"], 100.0);
             assert_eq!(hits["hits"][0]["new"], 85.0);
+            // Disarming watchpoints after reading hits must preserve recorded hits for promote!
+            client.stop().unwrap();
         }
 
         // Call 2 (brand-new WatchClient instance resuming `<project>/live/watch-session.json`!): promote!
