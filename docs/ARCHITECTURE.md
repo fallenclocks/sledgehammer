@@ -286,17 +286,18 @@ The emulator uses `icicle-vm` (permissive license). `unicorn-engine` is GPL-2.0 
 
 ### 6.2 `sledgehammer-mcp`
 
-An out-of-process Model Context Protocol server that lets an AI coding agent run the offline tools and, in a developer build, live probes over an ACL-restricted named pipe (`\\.\pipe\sledgehammer.<pid>`). Probes run inside the SEH shim, so a bad hypothesis returns a structured fault report instead of crashing the game.
+An out-of-process Model Context Protocol server on stdio that exposes offline project evidence and, in developer sessions, live recorder queries over the ACL-restricted named pipe (`\\.\pipe\sledgehammer-live`, configurable via `--live-pipe`). The server runs in four modes:
 
-| Tool | Runs | Purpose |
+| Mode / flag | Runs | Tools |
 | --- | --- | --- |
-| `recon_search` | Offline | Query RTTI classes, strings, de-hashed tokens, cross-references |
-| `emulate_fn` | Offline | Run a pure function against the snapshot with synthetic inputs |
-| `probe_trace` | Live | Sample calls to candidate functions for a short window |
-| `inspect_object` | Live | Classify the fields of a live object (vtable and RTTI, pointers, floats, strings) |
-| `diff_watch` | Live | Report which bytes of an object changed between two moments |
-| `invoke_sandbox` | Live | Call a native function on the main thread inside SEH and TLS guards |
-| `commit_binding` | Workspace | Record a verified symbol or field with the steps that reproduce it |
+| Default (`<game.exe>`) | Offline | `overview`, `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name`, `check_play_script` |
+| With `--project <dir>` | Offline | `investigate`, `evidence`, `structure`, `inspect_struct`, `function_evidence`, `slice_dataflow`, `audit_consistency` |
+| With `--trace` / `--recordings` | Offline | `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around`, `trace_events`, `trace_occurrences`, `trace_timeline` |
+| Live recorder link (`--live-pipe`) | Live, dev-only | `live_status`, `live_scan`, `live_candidates`, `live_write`, `live_watch`, `live_registries`, `live_pack_run`, `live_hits`, `live_promote_watchpoint` (with `--project`), `live_screenshot`, `live_trace`, `live_end`, plus `live_play` and `live_play_status` (with `--free-play`) |
+| Directed AI session (`--directions`) | Live, dev-only | `session_brief`, `session_look`, `session_confirm`, `session_next`, `session_act`, `session_score`, `session_end` |
+| Goal-driven (`--goals-project <dir>`) | Offline (+ optional `--live` / `--free-play`) | `goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `judge_goal`, `record_replication`, `request_approval`, `check_approvals`, `trace_readiness`, `trace_rank`, `trace_freeze`, `trace_confirm`, `plan_live_check`, `export_preview` |
+| Assistant (`--assistant-project <dir>`) | Offline, read-only | `explain_evidence`, `next_experiment` |
+| Research (`--research-only --project <dir>`) | Offline, read-only | `investigate`, `evidence`, `structure`, `inspect_struct`, `function_evidence`, `slice_dataflow`, `audit_consistency`, `plan_test`, `diff_traces`, `compare_recordings`, `triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph` |
 
 ### 6.3 Evidence tiers
 

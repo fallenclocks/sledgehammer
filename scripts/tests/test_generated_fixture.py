@@ -92,17 +92,52 @@ class GeneratorTests(unittest.TestCase):
                 leaf = {f["leaf"] for f in oracle["functions"] if f["kind"] == kind}
                 self.assertEqual(leaf, {True, False}, kind)
 
+    def test_hardening_variants_generate_expected_shapes(self):
+        for variant in ("scrambled-rtti", "no-rtti", "thunked", "aggressive-icf"):
+            with tempfile.TemporaryDirectory() as root:
+                oracle = gen.generate(Path(root), modules=3, seed=7, variant=variant)
+                self.assertEqual(oracle["variant"], variant)
+                v1 = "".join(sources(root, "v1").values())
+                if variant == "thunked":
+                    self.assertIn("sh_thunk_", v1)
+                    self.assertIn("sh_computed_jmp_0", v1)
+                    self.assertIn("sh_computed_call_0", v1)
+                    self.assertEqual(len(oracle["computed_dispatchers"]), 6)
+                elif variant == "aggressive-icf":
+                    self.assertIn("0x1337", v1)
+                for build in gen.BUILDS:
+                    for name, text in sources(root, build).items():
+                        for literal in re.findall(r'"([^"]*)"', text):
+                            self.assertIsNone(gen.TOKEN.search(literal.encode()), (variant, name, literal))
+
+    def test_scramble_rtti_bytes_is_deterministic_length_preserving_and_per_build(self):
+        sample = b"\x00\x00.?AVNode0@@\x00padding.?AUMixin0@@\x00tail"
+        out_v1, count1 = gen.scramble_rtti_bytes(sample, seed=1, build="v1")
+        out_v1_again, _ = gen.scramble_rtti_bytes(sample, seed=1, build="v1")
+        out_v2, count2 = gen.scramble_rtti_bytes(sample, seed=1, build="v2")
+        self.assertEqual(count1, 2)
+        self.assertEqual(count2, 2)
+        self.assertEqual(len(out_v1), len(sample))
+        self.assertEqual(out_v1, out_v1_again)
+        self.assertNotEqual(out_v1, out_v2)
+        self.assertIsNone(gen.RTTI_NAME.search(out_v1))
+        self.assertIsNone(gen.RTTI_NAME.search(out_v2))
+        self.assertIsNone(gen.TOKEN.search(out_v1))
+        self.assertIsNone(gen.TOKEN.search(out_v2))
+        self.assertTrue(out_v1.endswith(b"\x00tail"))
+
     @unittest.skipUnless(shutil.which("clang++"), "clang++ not installed")
     def test_sources_compile_for_an_msvc_target(self):
-        with tempfile.TemporaryDirectory() as root:
-            generate(root, modules=3)
-            for build in gen.BUILDS:
-                for p in sorted((Path(root) / "private" / "src" / build).glob("*.cpp")):
-                    proc = subprocess.run(
-                        ["clang++", "--target=x86_64-pc-windows-msvc", "-std=c++17", "-fsyntax-only", str(p)],
-                        capture_output=True, text=True, check=False,
-                    )
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
+        for variant in ("plain", "thunked", "aggressive-icf"):
+            with tempfile.TemporaryDirectory() as root:
+                gen.generate(Path(root), modules=2, seed=7, variant=variant)
+                for build in gen.BUILDS:
+                    for p in sorted((Path(root) / "private" / "src" / build).glob("*.cpp")):
+                        proc = subprocess.run(
+                            ["clang++", "--target=x86_64-pc-windows-msvc", "-std=c++17", "-fsyntax-only", str(p)],
+                            capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, (variant, proc.stderr))
 
 
 MAP_HEAD = """\
