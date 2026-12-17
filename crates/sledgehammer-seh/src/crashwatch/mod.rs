@@ -47,10 +47,11 @@ use std::ffi::CStr;
 use std::path::PathBuf;
 
 pub use shm::{
-    fit_json_array, pack_crash_report_zip, CrashAttribution, CrashBundleData, CrashSharedMemory,
-    LogRingSlot, SnapshotError, SnapshotSlot, ATTRIBUTION_NAME_BYTES, CRASH_SHM_MAGIC,
-    RING_BUFFER_CAPACITY, RING_SLOT_BYTES, SNAPSHOT_BYTES, SNAPSHOT_NAME_BYTES, SNAPSHOT_SLOTS,
-    STATUS_LABEL_BYTES, WATCHER_STATE_DEAD, WATCHER_STATE_PENDING, WATCHER_STATE_READY,
+    fit_json_array, pack_crash_report_zip, pack_crash_report_zip_with_dir, CrashAttribution,
+    CrashBundleData, CrashSharedMemory, LogRingSlot, SnapshotError, SnapshotSlot,
+    ATTRIBUTION_NAME_BYTES, CRASH_SHM_MAGIC, RING_BUFFER_CAPACITY, RING_SLOT_BYTES, SNAPSHOT_BYTES,
+    SNAPSHOT_NAME_BYTES, SNAPSHOT_SLOTS, STATUS_LABEL_BYTES, WATCHER_STATE_DEAD,
+    WATCHER_STATE_PENDING, WATCHER_STATE_READY,
 };
 
 #[cfg(windows)]

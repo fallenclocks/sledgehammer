@@ -623,15 +623,21 @@ fn read_fixed(src: &[AtomicU8], len_atomic: &AtomicU32, fallback: &str) -> Strin
 }
 
 /// Writes `crash_report_<unix ms>.zip` into `crash_dir`: `crash.dmp`, `attribution.json`,
-/// one file per snapshot, and `recent_logs.jsonl`. Returns the report's path.
+/// one file per snapshot, `recent_logs.jsonl`, and any extra plain files inside
+/// `extra_files_dir` (such as a framework's `causal.json`). Returns the report's path.
+///
+/// Reserved core entry names (`crash.dmp`, `attribution.json`, `recent_logs.jsonl`) and
+/// subdirectories inside `extra_files_dir` are skipped so a hook cannot clobber core report
+/// files.
 ///
 /// # Errors
 ///
 /// Any I/O or zip error while creating the report.
-pub fn pack_crash_report_zip(
+pub fn pack_crash_report_zip_with_dir(
     crash_dir: &Path,
     crash_dmp_bytes: &[u8],
     data: &CrashBundleData,
+    extra_files_dir: Option<&Path>,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(crash_dir)?;
     let ts_ms = SystemTime::now()
@@ -652,9 +658,34 @@ pub fn pack_crash_report_zip(
     let attr_json =
         serde_json::to_string_pretty(&data.attribution.to_json()).map_err(io::Error::other)?;
     add("attribution.json", attr_json.as_bytes())?;
+    let mut written_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (name, contents) in &data.snapshots {
-        if is_snapshot_name(name) {
+        if is_snapshot_name(name) && written_names.insert(name.clone()) {
             add(name, contents.as_bytes())?;
+        }
+    }
+
+    if let Some(dir) = extra_files_dir {
+        if dir.is_dir() {
+            let mut entries: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if is_snapshot_name(&name) && written_names.insert(name.clone()) {
+                    entries.push((name, path));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in entries {
+                let bytes = fs::read(&path)?;
+                add(&name, &bytes)?;
+            }
         }
     }
 
@@ -672,6 +703,20 @@ pub fn pack_crash_report_zip(
 
     writer.finish().map_err(io::Error::other)?;
     Ok(zip_path)
+}
+
+/// Writes `crash_report_<unix ms>.zip` into `crash_dir`: `crash.dmp`, `attribution.json`,
+/// one file per snapshot, and `recent_logs.jsonl`. Returns the report's path.
+///
+/// # Errors
+///
+/// Any I/O or zip error while creating the report.
+pub fn pack_crash_report_zip(
+    crash_dir: &Path,
+    crash_dmp_bytes: &[u8],
+    data: &CrashBundleData,
+) -> io::Result<PathBuf> {
+    pack_crash_report_zip_with_dir(crash_dir, crash_dmp_bytes, data, None)
 }
 
 #[cfg(test)]
@@ -903,6 +948,47 @@ mod tests {
         let logs = String::from_utf8(read("recent_logs.jsonl")).unwrap();
         assert_eq!(logs.lines().count(), 2);
         assert!(logs.starts_with(r#"{"msg":"boot"}"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_pack_staging_dir_adds_causal_json_without_clobbering_reserved_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sh-crashwatch-hook-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let causal_body = br#"{"schema":"fablex.causal-summary/1","suspects":[]}"#;
+        fs::write(stage.join("causal.json"), causal_body).unwrap();
+        // Attempting to clobber a reserved artifact via the staging folder must be ignored.
+        fs::write(stage.join("attribution.json"), b"spoofed").unwrap();
+
+        let shm = CrashSharedMemory::new_boxed();
+        let bundle = shm.to_bundle_data();
+        let zip_path = pack_crash_report_zip_with_dir(&dir, b"MDMP", &bundle, Some(&stage)).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut causal = Vec::new();
+        archive
+            .by_name("causal.json")
+            .unwrap()
+            .read_to_end(&mut causal)
+            .unwrap();
+        assert_eq!(causal, causal_body);
+
+        let mut attr = Vec::new();
+        archive
+            .by_name("attribution.json")
+            .unwrap()
+            .read_to_end(&mut attr)
+            .unwrap();
+        assert_ne!(attr, b"spoofed");
 
         let _ = fs::remove_dir_all(&dir);
     }
