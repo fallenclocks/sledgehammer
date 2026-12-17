@@ -61,3 +61,16 @@ Use `read-reflection` to ingest engine reflection or property-offset declaration
 * **Provenance and bounds:** verifies the forward-slash locator against the indexed inventory and checks the SHA-256 of the parsed bytes and the project's main build SHA-256. Enforces a 16 MiB input limit, at most 100,000 entries, `offset <= MAX_FIELD_OFFSET` (`0x10_0000`, 1 MiB), `size` in `1..=4096` bytes, 4,096 bytes per text field, and at most 32 path components.
 * **Fail-closed duplicate rejection:** conflicting duplicate `(class_name, field_name)` declarations reject the entire snapshot rather than picking a winner.
 * **Reconciliation with `object-graph --reflection`:** passing `--reflection reflection.json` to `object-graph` produces a `sledgehammer.reflection-reconcile/1` report classifying fields as `Matched`, `Unexercised`, `Conflict`, or `DiscoveredOnly`. Reconciliation sets `promotes_to_mutation_verified: false`: agreement between reflection metadata and P-Code recovery never promotes a hypothesis to runtime-verified.
+
+## Unity IL2CPP metadata (`read-il2cpp`)
+
+Use `read-il2cpp` to parse an unencrypted Unity IL2CPP `global-metadata.dat` file (versions `24..=31`, magic `0xFAB11BAF`) offline, optionally paired with `GameAssembly.dll`, and emit either a private `sledgehammer.il2cpp-metadata/1` report (`--out`) or a validated `sledgehammer.observations/1` document (`--out-observations`):
+
+```powershell
+& $tool read-il2cpp --metadata Game_Data\il2cpp_data\Metadata\global-metadata.dat `
+  --assembly GameAssembly.dll --out il2cpp.json --out-observations obs.json `
+  --build-exe Game.exe --locator Game_Data/il2cpp_data/Metadata/global-metadata.dat --json
+```
+
+* **Counts-only stdout:** stdout emits only aggregate counts (version, images, types, namespaces, fields, methods, properties, registration candidates). Plaintext type/field/method names and candidate RVAs are written only to `--out` / `--out-observations` and stay on the developer's machine.
+* **Fail-closed hygiene:** obfuscated, encrypted, truncated, or misaligned metadata headers fail closed immediately rather than emitting partial or guessed output.

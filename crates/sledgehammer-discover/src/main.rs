@@ -122,6 +122,12 @@ Private offline projects (share only the report's counts.json):
                                         clean-room UE4/UE5 RTTI family counts and static
                                         FNamePool/GUObjectArray/GWorld candidate anchors
                                         (prints counts only; private RVAs go to --out)
+  read-il2cpp --metadata <global-metadata.dat> [--assembly <GameAssembly.dll>]
+        [--out <il2cpp.json>] [--out-observations <obs.json> [--build-exe <game.exe>]
+        [--locator <rel/path>] [--max-records N]] [--json]
+                                        clean-room offline Unity IL2CPP metadata parser
+                                        (v24..=v31, fails closed on corrupt/obfuscated files;
+                                        prints counts only; names/RVAs go to --out)
   auto-bind --exe <game.exe> [--reflection <refl.json>] [--observations <obs.json>]
         --out <dir> [--compile-runtime] [--prologue-len N] [--json]
         [--min-label-evidence <grade>] [--include-unverified-reflection]
@@ -531,6 +537,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "unreal-scan" {
         return run_unreal_scan(rest);
+    }
+    if command == "read-il2cpp" {
+        return run_read_il2cpp(rest);
     }
     if command == "auto-bind" {
         return run_auto_bind(rest);
@@ -4051,6 +4060,130 @@ fn run_unreal_scan(args: &[String]) -> Result<ExitCode, String> {
         );
         if let Some(out) = out_path {
             println!("  out: {out} (holds private candidate RVAs: keep on your PC)");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_read_il2cpp(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::il2cpp::{
+        attach_game_assembly_scan, parse_global_metadata, MAX_METADATA_BYTES,
+    };
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for read-il2cpp: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--metadata"
+                | "--assembly"
+                | "--out"
+                | "--out-observations"
+                | "--build-exe"
+                | "--locator"
+                | "--max-records"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for read-il2cpp: {flag}"
+            ));
+        }
+    }
+
+    let meta_path = flags
+        .get("--metadata")
+        .copied()
+        .ok_or("read-il2cpp needs --metadata <global-metadata.dat>")?;
+    let meta_bytes =
+        read_private_input_with_limit(Path::new(meta_path), MAX_METADATA_BYTES as u64)?;
+    let mut report = parse_global_metadata(&meta_bytes)?;
+
+    if let Some(asm_path) = flags.get("--assembly").copied() {
+        let asm_bytes = read(asm_path)?;
+        let asm_img = image(asm_path, &asm_bytes)?;
+        attach_game_assembly_scan(&mut report, &asm_bytes, &asm_img);
+    }
+
+    let out_path = flags.get("--out").copied();
+    if let Some(out) = out_path {
+        write_pretty_json_atomic(out, &report)?;
+    }
+
+    let obs_path = flags.get("--out-observations").copied();
+    if let Some(obs_out) = obs_path {
+        let build_sha = if let Some(build_exe) = flags.get("--build-exe").copied() {
+            file_sha256(&read(build_exe)?)
+        } else if let Some(asm) = &report.assembly {
+            asm.assembly_sha256.clone()
+        } else {
+            report.metadata_sha256.clone()
+        };
+        let locator = flags
+            .get("--locator")
+            .copied()
+            .unwrap_or("il2cpp_data/Metadata/global-metadata.dat");
+        let max_records = flags.get("--max-records").map_or(Ok(60_000usize), |raw| {
+            raw.parse::<usize>()
+                .map_err(|_| "--max-records needs a positive integer".to_owned())
+        })?;
+        let obs_value = report.to_observations_value(&build_sha, locator, max_records);
+        write_pretty_json_atomic(obs_out, &obs_value)?;
+    }
+
+    let summary = report.to_summary();
+    if json {
+        print(&serde_json::json!({
+            "schema": summary.schema,
+            "metadata_sha256": summary.metadata_sha256,
+            "assembly_sha256": summary.assembly_sha256,
+            "verified": summary.verified,
+            "counts": summary.counts,
+            "out": out_path,
+            "out_observations": obs_path,
+        }))?;
+    } else {
+        let c = &summary.counts;
+        println!(
+            "read-il2cpp v{} ({} bytes): {} image(s), {} type(s), {} namespace(s), {} field(s), {} method(s), {} property(ies), assembly_candidates(code={}, meta={})",
+            c.version,
+            c.metadata_bytes,
+            c.images,
+            c.types,
+            c.namespaces,
+            c.fields,
+            c.methods,
+            c.properties,
+            c.code_registration_candidates,
+            c.metadata_registration_candidates,
+        );
+        if let Some(out) = out_path {
+            println!("  out: {out} (holds game names/RVAs: keep on your PC)");
+        }
+        if let Some(obs_out) = obs_path {
+            println!("  out-observations: {obs_out} (holds game names: keep on your PC)");
         }
     }
 

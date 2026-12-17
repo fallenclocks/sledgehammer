@@ -1,0 +1,66 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "unity-il2cpp",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "recognise": [
+    { "signal": "install_file", "suffix": "il2cpp_data/metadata/global-metadata.dat", "weight": 4 },
+    { "signal": "install_file", "suffix": "gameassembly.dll", "weight": 3 },
+    { "signal": "import", "dll": "gameassembly.dll", "weight": 2 },
+    { "signal": "install_file", "suffix": "unityplayer.dll", "weight": 2 },
+    { "signal": "install_extension", "ext": "assets", "min_files": 1, "weight": 1 }
+  ],
+  "min_recognition": 5,
+  "sources": [
+    {
+      "id": "unity-docs-il2cpp",
+      "title": "Unity Manual: IL2CPP scripting backend overview",
+      "url": "https://docs.unity3d.com/Manual/scripting-backends-il2cpp.html",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-16",
+      "note": "Public Unity documentation describing the IL2CPP ahead-of-time backend, GameAssembly.dll, and global-metadata.dat layout."
+    },
+    {
+      "id": "unity-docs-metadata",
+      "title": "Unity Manual: Managed code stripping and IL2CPP metadata",
+      "url": "https://docs.unity3d.com/Manual/managed-code-stripping.html",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-16",
+      "note": "Public Unity documentation describing IL2CPP type, field, method, and assembly metadata preservation."
+    }
+  ],
+  "hashes": [],
+  "recipes": [
+    {
+      "id": "il2cpp.static_string_registry",
+      "role": "engine_registrar",
+      "domain": "cap.core",
+      "origin": ["own"],
+      "grade": "registry_name",
+      "body": {
+        "kind": "label",
+        "select": {
+          "hashed": false,
+          "key_bits": 0,
+          "min_entries": 8,
+          "max_entries": 4096,
+          "call_sites": null
+        }
+      },
+      "note": "Labels a unique non-hashed static string registry when present (fails closed if zero or multiple fit). Use `sledgehammer-discover read-il2cpp` to parse global-metadata.dat and pair GameAssembly.dll offline."
+    }
+  ],
+  "hazards": [
+    {
+      "id": "unity-anticheat-and-obfuscation",
+      "titles": ["*"],
+      "effect": "warn",
+      "reason": "Some Unity IL2CPP titles ship anti-cheat or obfuscate global-metadata.dat. Unlisted titles automatically refuse discovery probes, and read-il2cpp fails closed on non-standard or encrypted metadata headers.",
+      "origin": "own"
+    }
+  ],
+  "titles": [],
+  "oracles": []
+}

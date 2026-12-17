@@ -92,6 +92,13 @@ No outside sources: every recipe, hash and hazard is our own.
 | The address file inside the game's own installation (`shipped-address-file`) | data_list | none | 2026-12-14 | scores our results on the owner's machine, counts only |
 | [Community map of addresses between two game builds, in trust tiers](https://github.com/spuddeh/cp2077-address-map) (`cp2077-address-map`) | permissive_code | MIT | 2026-12-14 | code may be copied with its notice |
 
+### `unity-il2cpp` (version 1, maintained in fallenclocks/sledgehammer)
+
+| Source | Lane | Licence | Read | Allowed use |
+| --- | --- | --- | --- | --- |
+| [Unity Manual: IL2CPP scripting backend overview](https://docs.unity3d.com/Manual/scripting-backends-il2cpp.html) (`unity-docs-il2cpp`) | facts | none | 2026-12-16 | cited as the source of a layout or fact; may score our results |
+| [Unity Manual: Managed code stripping and IL2CPP metadata](https://docs.unity3d.com/Manual/managed-code-stripping.html) (`unity-docs-metadata`) | facts | none | 2026-12-16 | cited as the source of a layout or fact; may score our results |
+
 ### `unreal` (version 1, maintained in fallenclocks/sledgehammer)
 
 | Source | Lane | Licence | Read | Allowed use |
