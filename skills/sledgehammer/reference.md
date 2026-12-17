@@ -55,9 +55,16 @@ Append `--help` to any subcommand for exact usage.
 | `goals inspect` | Inspect one `--rva <0x...>` (callers, callees, globals read/written, strings, vtable slots, static flow; zero raw bytes). |
 | `goals struct-slice` | Extract static field accesses for `--rva <0x...>` + `--base-reg` / `--insn-rva` or `--owner <class>` (disabled under `--redact`). |
 | `goals decompile` | Run cached, bounded Ghidra SSA P-Code extraction (`structure/2`, `-noanalysis` default, zero C output) and emit `sledgehammer.decompile-receipt/1` (`--exe`, `--rva`, optional `--goal`, `--mode targeted|auto`, `--timeout`, `--tools-dir`, `--no-cache`). |
-| `goals propose` | Attach candidate + signatures (`--auto-sig`, `--sig-string`, `--sig-file`, `--sig`) + cited evidence + `--counterevidence` (`Pending -> Lead` only). |
+| `goals propose` | Attach candidate + signatures (`--auto-sig`, `--sig-string`, `--sig-file`, `--sig`) + optional `--field-owner` / `--field-type` + cited evidence + `--counterevidence` (`Pending -> Lead` only). |
 | `goals auto-sig` | Deterministically synthesize/repair and verify signatures for `--goal <id>` or `--all-leads`. |
 | `goals verify` | Deterministically verify signatures against `--exe` (`--goal <id>` or all goals). |
+| `goals judge` | Run the deterministic 4-stage self-replication judge (`needs_more_research`, `needs_self_replication`, `high_confidence_ready`, `needs_human_judgement`) across open goals. |
+| `goals replication-log` | Log an autonomous self-replication attempt into `<project>/approvals/replications.jsonl` and print the updated judgement tier. |
+| `goals approval-request` | Queue a judged approval request into `<project>/approvals/requests.jsonl` (bounces with exit code `2` until corroborated or self-replicated; requires `--testing-suggestion` on escalation). |
+| `goals approvals` | Inspect `<project>/approvals/` queue or block with `--wait [--timeout-secs N]` until Desktop or `goals approval-decide` writes a decision. |
+| `goals approval-decide` | Maintainer-only command to decide one request or batch-approve `--all-clear` (always re-verifies every signature against `--exe`). |
+| `goals watch` | Guided live memscan, DR0–DR3 watchpoints, disk-verified `FieldInsn` + `field_spec` promotion, automatic sibling `struct_slice`, and `ObservedLive` update (`status`, `scan`, `candidates`, `write`, `arm`, `hits`, `stop`, `promote`; gated by pack hazards). |
+| `goals trace` | Guided differential action-trace discovery and pre-registered held-out confirmation (`readiness`, `rank`, `freeze`, `confirm`; `rank --attach-lead` stops at `Lead`, `confirm` upgrades on `"supported"` or attaches `Contradictory` on `"rejected"`). |
 | `goals plan` | Print a playbook-matched live verification recipe (respecting engine-pack hazards). |
 | `goals export-preview` | Read-only preview of `Approved` bindings vs. `Held` tombstones. |
 | `goals export` | Export verified portable bundle (`dist/package/` + `dev/`, optional `--sdk-rs`, `--sdk-h`, `--sign-key`, `--parent`). |
@@ -69,8 +76,8 @@ Append `--help` to any subcommand for exact usage.
 
 ## Unified MCP Server (`sledgehammer-mcp --goals-project`)
 
-Offline Discovery Mode exposes 10 narrow tools matching the shared `goals_ops` core:
-`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`.
+Offline Discovery Mode exposes 18 narrow tools matching the shared `goals_ops` + `approvals` + `goals_trace` core (and **never** exposes any approve/decide tool):
+`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `judge_goal`, `record_replication`, `request_approval`, `check_approvals`, `trace_readiness`, `trace_rank`, `trace_freeze`, `trace_confirm`, `plan_live_check`, `export_preview`.
 
 Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title).
 
@@ -87,7 +94,7 @@ Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Sessio
 
 1. The linked framework repository declares `[profiles.sync]` in `<repo>/sledgehammer.toml` (`protocol = "package-sync-v1"`, `library`, `table_path`, optional `requirements`, `branch_prefix`).
 2. **Stage 1 (`goals sync-preview`)** is strictly read-only on the framework repo:
-   - Exports a verified portable package into `<project>/sync-stage/<run>/dist/package/`.
+   - Exports a verified portable package into `<project>/sync-stage/<run>/dist/package/` (stripped: `manifest.json` + `table.shrt` only). When approved `field_offset` goals carry typed metadata (`field_spec` from `goals watch promote` or `goals propose --field-owner ... --field-type ...`), Sledgehammer also writes a developer-only `dev/field-specs.json` (`sledgehammer.field-specs/1`) and passes `--field-specs <path> --field-specs-sha256 <hex>` to the checker (omitted when no `field_offset` bindings exist for full backward compatibility).
    - Hashes `<repo>/<table_path>` before and after invoking `<checker> sync-preview --json ...`, aborting if the checker mutates the baseline.
    - Independently validates `candidate.json` (rejecting UTF-8 BOMs and digest mismatches) and writes `<project>/sync-stage/<run>/preview.json`.
 3. **Stage 2 (`goals sync-apply`)** commits locally on a new branch only:

@@ -13,8 +13,14 @@
 //! summary on stdout.
 
 use serde_json::{json, Map, Value};
-use sledgehammer_discover::naming::file_sha256;
-use sledgehammer_scan::package::{Dependency, Package, Status};
+use sledgehammer_discover::{
+    export_bundle::{FieldSpecsSidecar, FIELD_SPECS_SCHEMA},
+    naming::file_sha256,
+};
+use sledgehammer_scan::{
+    package::{Dependency, Package, Status},
+    PeImage, TargetKind,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -57,6 +63,8 @@ fn run() -> Result<String, String> {
     let mut out_candidate: Option<PathBuf> = None;
     let mut parent_manifest: Option<PathBuf> = None;
     let mut _requirements: Option<PathBuf> = None;
+    let mut field_specs_path: Option<PathBuf> = None;
+    let mut field_specs_pin: Option<String> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -65,8 +73,16 @@ fn run() -> Result<String, String> {
                 json_mode = true;
                 i += 1;
             }
-            flag @ ("--exe" | "--baseline" | "--package" | "--library" | "--manifest-sha256"
-            | "--out-candidate" | "--parent-manifest" | "--requirements") => {
+            flag @ ("--exe"
+            | "--baseline"
+            | "--package"
+            | "--library"
+            | "--manifest-sha256"
+            | "--out-candidate"
+            | "--parent-manifest"
+            | "--requirements"
+            | "--field-specs"
+            | "--field-specs-sha256") => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -79,6 +95,8 @@ fn run() -> Result<String, String> {
                     "--out-candidate" => out_candidate = Some(PathBuf::from(val)),
                     "--parent-manifest" => parent_manifest = Some(PathBuf::from(val)),
                     "--requirements" => _requirements = Some(PathBuf::from(val)),
+                    "--field-specs" => field_specs_path = Some(PathBuf::from(val)),
+                    "--field-specs-sha256" => field_specs_pin = Some(val.clone()),
                     _ => unreachable!(),
                 }
                 i += 2;
@@ -99,6 +117,29 @@ fn run() -> Result<String, String> {
 
     let exe_bytes = fs::read(&exe_path).map_err(|e| format!("read exe: {e}"))?;
     let build = file_sha256(&exe_bytes);
+    let image = PeImage::from_file_bytes(&exe_bytes).map_err(|e| format!("parse exe: {e}"))?;
+
+    let field_specs: Option<FieldSpecsSidecar> = match (field_specs_path, field_specs_pin) {
+        (Some(path), Some(pin)) => {
+            let raw = fs::read(&path).map_err(|e| format!("read field-specs: {e}"))?;
+            if file_sha256(&raw) != pin {
+                return Err("field-specs.json SHA-256 does not match --field-specs-sha256".into());
+            }
+            let parsed: FieldSpecsSidecar =
+                serde_json::from_slice(&raw).map_err(|e| format!("parse field-specs: {e}"))?;
+            if parsed.schema != FIELD_SPECS_SCHEMA
+                || parsed.library != library
+                || parsed.build != build
+            {
+                return Err(
+                    "field-specs.json schema, library, or build disagrees with sync request".into(),
+                );
+            }
+            Some(parsed)
+        }
+        (None, None) => None,
+        _ => return Err("--field-specs and --field-specs-sha256 must be provided together".into()),
+    };
 
     let baseline_bytes = fs::read(&baseline_path).map_err(|e| format!("read baseline: {e}"))?;
     let baseline_sha256 = file_sha256(&baseline_bytes);
@@ -218,13 +259,74 @@ fn run() -> Result<String, String> {
         .as_object_mut()
         .ok_or("table.ids must be an object")?;
     for sym in &manifest.symbols {
-        ids_obj.entry(sym.key.clone()).or_insert_with(|| {
-            json!({
-                "kind": sym.kind.as_str(),
-                "domain": sym.domain,
-                "contract_revision": sym.contract_revision,
-            })
-        });
+        if ids_obj.contains_key(&sym.key) {
+            continue;
+        }
+        if sym.kind == TargetKind::FieldOffset && sym.status == Status::Available {
+            let expected_offset = new_offsets
+                .get(&sym.key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("missing resolved offset for field_offset '{}'", sym.key))?;
+            let spec = field_specs
+                .as_ref()
+                .and_then(|s| s.fields.get(&sym.key))
+                .ok_or_else(|| {
+                    format!(
+                        "new field_offset '{}' requires verified --field-specs metadata",
+                        sym.key
+                    )
+                })?;
+            if spec.offset != expected_offset
+                || Some(spec.width) != sym.width
+                || spec.value_type.size() != spec.width
+                || spec.signatures.is_empty()
+            {
+                return Err(format!(
+                    "field-specs entry '{}' disagrees with package offset/width or lacks signatures",
+                    sym.key
+                ));
+            }
+            for (idx, sig) in spec.signatures.iter().enumerate() {
+                if !sig.is_field() {
+                    return Err(format!(
+                        "field-specs '{}' signature #{idx} is not a field locator",
+                        sym.key
+                    ));
+                }
+                let resolved = sig
+                    .resolve(&image)
+                    .map_err(|e| format!("field-specs '{}' signature #{idx}: {e}", sym.key))?;
+                if resolved.0 != expected_offset {
+                    return Err(format!(
+                        "field-specs '{}' signature #{idx} resolved to 0x{:X}, expected 0x{expected_offset:X}",
+                        sym.key, resolved.0
+                    ));
+                }
+            }
+            ids_obj.insert(
+                sym.key.clone(),
+                json!({
+                    "kind": sym.kind.as_str(),
+                    "domain": sym.domain,
+                    "contract_revision": sym.contract_revision,
+                    "field": {
+                        "owner": spec.owner,
+                        "type": spec.value_type.as_str(),
+                    },
+                    "signatures": spec.signatures,
+                }),
+            );
+        } else {
+            ids_obj.insert(
+                sym.key.clone(),
+                json!({
+                    "kind": sym.kind.as_str(),
+                    "domain": sym.domain,
+                    "contract_revision": sym.contract_revision,
+                }),
+            );
+        }
     }
 
     let builds_obj = root_obj

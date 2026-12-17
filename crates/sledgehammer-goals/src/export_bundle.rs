@@ -30,15 +30,58 @@ use sledgehammer_scan::{
     anchor::{Anchor, BuildEntry},
     is_valid_sha256,
     package::{Manifest, Package, PublisherPolicy, Status, Symbol, SCHEMA, TARGET},
+    rtti::undecorate_type_name,
+    sig::Signature,
     AnchorTable, PeImage, RuntimeEntry, RuntimeTable, Rva, TargetKind, MAX_FIELD_OFFSET,
     RUNTIME_TABLE_SCHEMA,
 };
 
-use crate::goals::{open_or_init_project, Goal, GoalCatalog, GoalStatus};
+use crate::goals::{
+    open_or_init_project, FieldValueType, Goal, GoalCatalog, GoalSource, GoalStatus,
+};
 use sledgehammer_index::{
     evidence::parse_field, naming::file_sha256, project::Project, shrt_writer::pack,
     watch_observation::validate_domain,
 };
+
+/// Schema identifier for the verified developer-only `dev/field-specs.json` sidecar used by
+/// `package-sync-v1` checkers for Day-1 `field_offset` declaration.
+pub const FIELD_SPECS_SCHEMA: &str = "sledgehammer.field-specs/1";
+
+/// One verified Day-1 `field_offset` specification emitted into `dev/field-specs.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedFieldSpec {
+    /// Declaring struct/class name (decorated RTTI `.?AV...@@` or readable `PlayerCharacter`).
+    pub owner: String,
+    /// Exact scalar value type (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool`, `ptr`).
+    #[serde(rename = "type")]
+    pub value_type: FieldValueType,
+    /// Byte width on Windows x64 (`1`, `2`, `4`, or `8`), matching `value_type.size()`.
+    pub width: u64,
+    /// Verified byte offset for `build` matching `table.shrt`.
+    pub offset: u32,
+    /// Verified `FieldInsn` / `FieldDisp` fallback signatures that resolve uniquely to `offset`.
+    pub signatures: Vec<Signature>,
+}
+
+/// Verified developer-only `dev/field-specs.json` sidecar (`sledgehammer.field-specs/1`).
+///
+/// Never placed in `dist/package/`. Passed to `package-sync-v1` checkers via
+/// `--field-specs <path> --field-specs-sha256 <hex>` only when approved `field_offset`
+/// bindings with typed metadata are exported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldSpecsSidecar {
+    /// Always [`FIELD_SPECS_SCHEMA`] (`"sledgehammer.field-specs/1"`).
+    pub schema: String,
+    /// Address-library namespace matching `dist/package/manifest.json`.
+    pub library: String,
+    /// Lowercase SHA-256 of the target game executable matching `dist/package/manifest.json`.
+    pub build: String,
+    /// Approved `field_offset` specifications keyed by stable symbol key.
+    pub fields: BTreeMap<String, ExportedFieldSpec>,
+}
 
 /// Options controlling [`export_goal_bundle`].
 #[derive(Debug, Clone)]
@@ -95,6 +138,10 @@ pub struct ExportReport {
     pub manifest_sha256: String,
     /// Lowercase SHA-256 of `dist/package/table.shrt`.
     pub payload_sha256: String,
+    /// Lowercase SHA-256 of developer-only `dev/field-specs.json` when approved `field_offset`
+    /// bindings with typed metadata were exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_specs_sha256: Option<String>,
     /// Optional parent manifest SHA-256 when `release > 1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_sha256: Option<String>,
@@ -331,6 +378,7 @@ pub fn export_goal_bundle(opts: &ExportOptions) -> Result<ExportReport, String> 
 
     let mut approved_goals: Vec<(&Goal, u64, u32)> = Vec::new();
     let mut held_goals: Vec<(&Goal, u64)> = Vec::new();
+    let mut exported_field_specs: BTreeMap<String, ExportedFieldSpec> = BTreeMap::new();
 
     // First emit all goals present in this catalog in deterministic sorted key order.
     for (key, goal) in &exportable_by_key {
@@ -415,6 +463,15 @@ pub fn export_goal_bundle(opts: &ExportOptions) -> Result<ExportReport, String> 
                 }
                 anchor_table.anchors.insert(key.clone(), anchor);
                 build_entry.offsets.insert(key.clone(), Rva(value));
+                if goal.kind == TargetKind::FieldOffset {
+                    let sym_owner = symbols.last().and_then(|s| s.owner.as_deref());
+                    let sym_width = symbols.last().and_then(|s| s.width);
+                    if let Some(spec) =
+                        exported_field_spec_for_goal(goal, cand, value, sym_owner, sym_width)?
+                    {
+                        exported_field_specs.insert(key.clone(), spec);
+                    }
+                }
                 approved_goals.push((goal, id, value));
             }
             GoalStatus::Held => {
@@ -617,6 +674,28 @@ pub fn export_goal_bundle(opts: &ExportOptions) -> Result<ExportReport, String> 
     write_atomic(&dev_dir.join("summary.md"), summary_md.as_bytes())?;
     let mut dev_files = vec!["dev/anchors.json".to_owned(), "dev/summary.md".to_owned()];
 
+    let field_specs_path = dev_dir.join("field-specs.json");
+    let field_specs_sha256 = if exported_field_specs.is_empty() {
+        if field_specs_path.exists() {
+            let _ = fs::remove_file(&field_specs_path);
+        }
+        None
+    } else {
+        let sidecar = FieldSpecsSidecar {
+            schema: FIELD_SPECS_SCHEMA.to_owned(),
+            library: library.clone(),
+            build: catalog.build.clone(),
+            fields: exported_field_specs,
+        };
+        let mut sidecar_bytes =
+            serde_json::to_vec_pretty(&sidecar).map_err(|e| format!("field-specs.json: {e}"))?;
+        sidecar_bytes.push(b'\n');
+        let sha = file_sha256(&sidecar_bytes);
+        write_atomic(&field_specs_path, &sidecar_bytes)?;
+        dev_files.push("dev/field-specs.json".to_owned());
+        Some(sha)
+    };
+
     if opts.include_sdk_rs {
         let sdk_rs = render_sdk_rs(
             &library,
@@ -649,6 +728,7 @@ pub fn export_goal_bundle(opts: &ExportOptions) -> Result<ExportReport, String> 
         build: catalog.build,
         manifest_sha256,
         payload_sha256,
+        field_specs_sha256,
         parent_sha256,
         signed: sig_bytes.is_some(),
         publisher_public_key_hex: pub_key_hex,
@@ -742,26 +822,144 @@ fn is_valid_package_ident(s: &str) -> bool {
         })
 }
 
+/// Sanitizes a struct/class owner name into a valid `sledgehammer-scan` package identifier
+/// (`[A-Za-z0-9._-]`, 1..=128 chars), undecorating MSVC RTTI names and preserving ASCII case
+/// so framework table owners like `PlayerCharacter` match without case loss.
+#[must_use]
+pub fn sanitize_field_owner(raw: &str) -> String {
+    let readable = undecorate_type_name(raw.trim());
+    let normalized = readable.replace("::", ".");
+    let mut segments: Vec<String> = Vec::new();
+    for seg in normalized.split('.') {
+        let mut clean = String::new();
+        let mut prev_sep = false;
+        for ch in seg.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                clean.push(ch);
+                prev_sep = false;
+            } else if !prev_sep && !clean.is_empty() {
+                clean.push('-');
+                prev_sep = true;
+            }
+        }
+        let trimmed = clean.trim_matches(|c| c == '-' || c == '_');
+        if !trimmed.is_empty() {
+            segments.push(trimmed.to_owned());
+        }
+    }
+    let joined = segments.join(".");
+    if joined.is_empty() {
+        "game".to_owned()
+    } else if joined.len() > 128 {
+        joined[..128].trim_end_matches('.').to_owned()
+    } else {
+        joined
+    }
+}
+
 fn field_metadata_for_goal(goal: &Goal) -> (Option<String>, Option<u64>) {
     if goal.kind != TargetKind::FieldOffset {
         return (None, None);
     }
+    if let Some(fs) = goal.candidate.as_ref().and_then(|c| c.field_spec.as_ref()) {
+        let clean = sanitize_field_owner(&fs.owner);
+        return (Some(clean), Some(fs.value_type.size()));
+    }
     if let Some(contract) = goal.candidate.as_ref().and_then(|c| c.contract.as_deref()) {
         if let Some((owner, _, width)) = parse_field(contract) {
             if matches!(width, 1 | 2 | 4 | 8) {
-                let clean = sanitize_library_name(owner);
+                let clean = sanitize_field_owner(owner);
                 return (Some(clean), Some(width));
             }
         }
     }
+    let source_width = match &goal.source {
+        GoalSource::FrameworkScreenValue {
+            value_type: Some(vt),
+            ..
+        } => FieldValueType::parse(vt).ok().map(FieldValueType::size),
+        _ => None,
+    };
     let owner_prefix = goal
         .id
         .split('.')
         .next()
-        .map(sanitize_library_name)
+        .map(sanitize_field_owner)
         .filter(|s| is_valid_package_ident(s))
         .unwrap_or_else(|| "game".to_owned());
-    (Some(owner_prefix), Some(4))
+    (Some(owner_prefix), Some(source_width.unwrap_or(4)))
+}
+
+fn exported_field_spec_for_goal(
+    goal: &Goal,
+    cand: &crate::goals::GoalCandidate,
+    offset: u32,
+    manifest_owner: Option<&str>,
+    manifest_width: Option<u64>,
+) -> Result<Option<ExportedFieldSpec>, String> {
+    let expected_width = manifest_width.ok_or_else(|| {
+        format!(
+            "approved field_offset goal '{}' is missing manifest width",
+            goal.id
+        )
+    })?;
+    let resolved: Option<(String, FieldValueType)> = if let Some(ref fs) = cand.field_spec {
+        if fs.value_type.size() != expected_width {
+            return Err(format!(
+                "approved field_offset goal '{}' field_spec type '{}' ({}B) disagrees with manifest width {}B",
+                goal.id,
+                fs.value_type.as_str(),
+                fs.value_type.size(),
+                expected_width
+            ));
+        }
+        Some((fs.owner.trim().to_owned(), fs.value_type))
+    } else if let GoalSource::FrameworkScreenValue {
+        value_type: Some(ref vt),
+        ..
+    } = goal.source
+    {
+        match FieldValueType::parse(vt) {
+            Ok(parsed) if parsed.size() == expected_width => {
+                let owner = cand
+                    .contract
+                    .as_deref()
+                    .and_then(parse_field)
+                    .map(|(o, _, _)| o.to_owned())
+                    .or_else(|| manifest_owner.map(str::to_owned))
+                    .unwrap_or_else(|| "game".to_owned());
+                Some((owner, parsed))
+            }
+            _ => None,
+        }
+    } else if let Some(contract) = cand.contract.as_deref() {
+        if let Some((owner, _, width)) = parse_field(contract) {
+            if width == expected_width {
+                let ty = match width {
+                    1 => Some(FieldValueType::U8),
+                    2 => Some(FieldValueType::U16),
+                    4 => Some(FieldValueType::U32),
+                    8 => Some(FieldValueType::U64),
+                    _ => None,
+                };
+                ty.map(|t| (owner.to_owned(), t))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(resolved.map(|(owner, value_type)| ExportedFieldSpec {
+        owner,
+        value_type,
+        width: value_type.size(),
+        offset,
+        signatures: cand.signatures.clone(),
+    }))
 }
 
 fn compute_contract_sha256(

@@ -139,6 +139,15 @@ If you already have the sample folder, open it with **Ctrl+O**. Try these three 
 
 Keep the sample separate from real projects. It contains no original game files for a new run.
 
+## Live HITL Approval Inbox (Step 3 Goals Board)
+
+When an external coding agent runs `sledgehammer-discover goals` or `sledgehammer-mcp --goals-project` against the open project, Sledgehammer's deterministic 4-stage self-replication judge filters requests before writing to `<project>/approvals/requests.jsonl`:
+
+- **Needs Your Decision (`K`):** Expanded cards at the top of Step 3 (**Goals Board**) — and the only items counted in the `3. Goals Board (K)` stepper badge — for goals that remain ambiguous after autonomous self-replication or require reopening a hold. Each card shows what the AI already tried (`approvals/replications.jsonl`), rival options, and plain-English testing suggestions, with 1-click **Approve**, **Hold**, **Ask AI to Check Live**, **Reject**, and **Jump to Goal** actions.
+- **Clear & Ready (`N`):** Collapsed into a single quiet bar (**"Approve All N Clear"**) for goals verified on the exact build with independent corroboration and zero conflicts.
+
+Desktop watches `<project>/approvals/` automatically in the background (~1 s metadata poll). Approving any item always re-verifies every signature against the selected executable before writing `goals.json` and appending the signed decision to `<project>/approvals/decisions.jsonl` (unblocking waiting agents immediately). Agents can never approve goals themselves.
+
 ## Reproduce offline
 
 The separate sample generator creates two synthetic disk projects under a **new** folder. It writes generated input files and reports there. Use the generated source and project folders to try an explicit resume.

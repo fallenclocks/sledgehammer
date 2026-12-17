@@ -34,7 +34,9 @@ use crate::{
     approvals::{
         record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
     },
-    goals::{EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate},
+    goals::{
+        EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
+    },
     goals_ops::GoalWorkspace,
 };
 
@@ -506,6 +508,40 @@ impl<'a> WatchClient<'a> {
                 )
             });
 
+        let field_value_type = {
+            let from_watch = FieldValueType::from_watch_value_type(ty_used);
+            if from_watch.size() == u64::from(obs.width) {
+                from_watch
+            } else if params.value_type_override.is_some() {
+                return Err(format!(
+                    "--value-type {} ({}B) disagrees with observed instruction width {}B",
+                    ty_used.as_str(),
+                    from_watch.size(),
+                    obs.width
+                ));
+            } else {
+                match obs.width {
+                    1 => FieldValueType::U8,
+                    2 => FieldValueType::U16,
+                    4 => FieldValueType::U32,
+                    8 => FieldValueType::U64,
+                    _ => from_watch,
+                }
+            }
+        };
+        let field_owner = owner_raw.clone().unwrap_or_else(|| {
+            goal.id
+                .split('.')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("game")
+                .to_owned()
+        });
+        let field_spec = GoalFieldSpec {
+            owner: field_owner,
+            value_type: field_value_type,
+        };
+
         let candidate_update = if goal.kind == TargetKind::FieldOffset {
             Some(GoalCandidate {
                 kind: TargetKind::FieldOffset,
@@ -513,6 +549,7 @@ impl<'a> WatchClient<'a> {
                 fn_rva: Some(obs.fn_rva),
                 signatures: vec![obs.signature.clone()],
                 contract,
+                field_spec: Some(field_spec),
                 icf_shared: false,
                 hook_mechanism: None,
                 verified_build: None,

@@ -37,9 +37,12 @@ use sledgehammer_scan::{
     Rva, TargetKind,
 };
 
-use sledgehammer_index::project::{self, Project};
 use sledgehammer_index::run_directions::Directions;
 use sledgehammer_index::watch_observation::{validate_domain, validate_id};
+use sledgehammer_index::{
+    project::{self, Project},
+    watch_promote::WatchValueType,
+};
 
 /// Schema identifier for serialized [`GoalCatalog`] files (`<project>/goals.json`).
 pub const GOALS_SCHEMA: &str = "sledgehammer.goals/1";
@@ -510,6 +513,118 @@ pub struct EvidenceItem {
     pub stale: bool,
 }
 
+/// Scalar value type for a `field_offset` goal, matching framework address-table contracts
+/// (for example `fablex-bridge-api::ValueType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldValueType {
+    /// Signed 8-bit integer (1 byte).
+    I8,
+    /// Unsigned 8-bit integer (1 byte).
+    U8,
+    /// Signed 16-bit integer (2 bytes).
+    I16,
+    /// Unsigned 16-bit integer (2 bytes).
+    U16,
+    /// Signed 32-bit integer (4 bytes).
+    I32,
+    /// Unsigned 32-bit integer (4 bytes).
+    U32,
+    /// Signed 64-bit integer (8 bytes).
+    I64,
+    /// Unsigned 64-bit integer (8 bytes).
+    U64,
+    /// IEEE-754 32-bit float (4 bytes).
+    F32,
+    /// IEEE-754 64-bit float (8 bytes).
+    F64,
+    /// 1-byte boolean flag (1 byte).
+    Bool,
+    /// 64-bit raw pointer (8 bytes on Windows x64).
+    Ptr,
+}
+
+impl FieldValueType {
+    /// Exact byte width on Windows x64 (`1`, `2`, `4`, or `8`).
+    #[must_use]
+    pub const fn size(self) -> u64 {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Ptr => 8,
+        }
+    }
+
+    /// Canonical lowercase snake_case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::U8 => "u8",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+            Self::I64 => "i64",
+            Self::U64 => "u64",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::Bool => "bool",
+            Self::Ptr => "ptr",
+        }
+    }
+
+    /// Parses a CLI or JSON scalar value type (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`,
+    /// `i64`, `u64`, `f32`, `f64`, `bool`, `ptr`).
+    ///
+    /// # Errors
+    /// Returns an error if `raw` is not one of the 12 supported scalar field types.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "i8" => Ok(Self::I8),
+            "u8" => Ok(Self::U8),
+            "i16" => Ok(Self::I16),
+            "u16" => Ok(Self::U16),
+            "i32" => Ok(Self::I32),
+            "u32" => Ok(Self::U32),
+            "i64" => Ok(Self::I64),
+            "u64" => Ok(Self::U64),
+            "f32" => Ok(Self::F32),
+            "f64" => Ok(Self::F64),
+            "bool" => Ok(Self::Bool),
+            "ptr" => Ok(Self::Ptr),
+            other => Err(format!(
+                "invalid field type '{other}' (expected i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr)"
+            )),
+        }
+    }
+
+    /// Converts a live watchpoint [`WatchValueType`] into its matching [`FieldValueType`].
+    #[must_use]
+    pub const fn from_watch_value_type(ty: WatchValueType) -> Self {
+        match ty {
+            WatchValueType::U8 => Self::U8,
+            WatchValueType::I16 => Self::I16,
+            WatchValueType::I32 => Self::I32,
+            WatchValueType::F32 => Self::F32,
+            WatchValueType::I64 => Self::I64,
+            WatchValueType::F64 => Self::F64,
+        }
+    }
+}
+
+/// Typed struct/class owner and scalar value type for a `field_offset` candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalFieldSpec {
+    /// Declaring struct/class name (decorated RTTI `.?AV...@@` or readable `PlayerCharacter`).
+    pub owner: String,
+    /// Exact scalar value type of the field.
+    #[serde(rename = "type")]
+    pub value_type: FieldValueType,
+}
+
 /// Technical candidate locator attached to a goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -528,6 +643,9 @@ pub struct GoalCandidate {
     /// Optional calling convention / ABI / type contract (for example `"fn(this, i32)"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
+    /// Optional typed owner class and scalar value type for `field_offset` targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_spec: Option<GoalFieldSpec>,
     /// `true` if `/OPT:ICF` folded this function body with another function.
     #[serde(default)]
     pub icf_shared: bool,
@@ -1127,6 +1245,23 @@ impl GoalCatalog {
                 if let Some(ref counter) = cand.counterevidence {
                     validate_counterevidence(counter)
                         .map_err(|e| format!("goal '{}' counterevidence: {e}", goal.id))?;
+                }
+                if let Some(ref fs) = cand.field_spec {
+                    if cand.kind != TargetKind::FieldOffset {
+                        return Err(format!(
+                            "goal '{}' cannot attach field_spec on non-field_offset kind '{}'",
+                            goal.id,
+                            cand.kind.as_str()
+                        ));
+                    }
+                    let owner = fs.owner.trim();
+                    if owner.is_empty() || owner.len() > 160 || owner.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "goal '{}' field_spec.owner must be 1..=160 printable characters",
+                            goal.id
+                        ));
+                    }
                 }
             }
 
@@ -2948,6 +3083,7 @@ mod tests {
                 fn_rva: None,
                 signatures: Vec::new(),
                 contract: None,
+                field_spec: None,
                 hook_mechanism: None,
                 icf_shared: false,
                 verified_build: None,
