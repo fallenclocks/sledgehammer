@@ -2,7 +2,7 @@
 //! Argument identities are supplied by the caller. Even a unanimous result is
 //! static evidence only, never a verified object type, layout or binding.
 use crate::cfg::{Exit, Graph};
-use iced_x86::{InstructionInfoFactory, Register};
+use iced_x86::{FlowControl, InstructionInfoFactory, OpKind, Register};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -211,6 +211,44 @@ impl Analysis {
 struct Observations {
     accesses: Vec<Access>,
     calls: BTreeSet<(u32, Context)>,
+    virtual_calls: BTreeSet<VirtualCallSite>,
+}
+
+/// One typed parameter forwarded directly to a direct callee or tail jump.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DirectArgFlow {
+    /// Call or tail-jump instruction RVA.
+    pub site_rva: u32,
+    /// Direct target function RVA.
+    pub callee_rva: u32,
+    /// Callee argument slot (`0=RCX, 1=RDX, 2=R8, 3=R9`).
+    pub callee_arg: u32,
+    /// Caller parameter identity passed in `args` that reached `callee_arg` unmodified.
+    pub owner: u32,
+}
+
+/// One indirect virtual call through an object's vtable pointer (`[obj + vtable_offset]->slots[slot]`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct VirtualCallSite {
+    /// Indirect call or tail-jump instruction RVA.
+    pub site_rva: u32,
+    /// Caller parameter identity of the receiver object.
+    pub owner: u32,
+    /// Byte offset of the vtable pointer inside the receiver object (`0` for primary vtable).
+    pub vtable_offset: u32,
+    /// Zero-based vtable slot index (`byte_offset / 8`).
+    pub slot: u32,
+}
+
+/// Summary of direct typed-argument call flows and typed virtual dispatch sites in one function.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TypedCallsReport {
+    /// Direct call or tail-jump sites passing a tracked pointer parameter unmodified.
+    pub direct_calls: Vec<DirectArgFlow>,
+    /// Indirect calls through `[owner + vtable_offset]->vtable[slot]`.
+    pub virtual_calls: Vec<VirtualCallSite>,
+    /// Non-empty if analysis hit an unresolved branch, gap, or budget cap.
+    pub issues: BTreeSet<Issue>,
 }
 
 // Keep a bounded set of distinct states instead of overwriting a join with
@@ -283,6 +321,13 @@ fn walk(
                         i.ip() as u32,
                         (target, ARGS.map(|r| state.regs.get(&r).cloned())),
                     ));
+                } else if matches!(
+                    i.flow_control(),
+                    FlowControl::IndirectCall | FlowControl::IndirectBranch
+                ) {
+                    if let Some(vcall) = classify_virtual_call(&state, i) {
+                        result.virtual_calls.insert(vcall);
+                    }
                 }
             }
             if include_addresses
@@ -404,4 +449,104 @@ pub(crate) fn analyze_inner(
         }
     }
     analysis.finish()
+}
+
+fn classify_virtual_call(state: &State, insn: &iced_x86::Instruction) -> Option<VirtualCallSite> {
+    let site_rva = insn.ip() as u32;
+    match insn.op0_kind() {
+        // `call qword ptr [rax + slot*8]` where `rax` was loaded from `[this + vtable_off]`.
+        OpKind::Memory => {
+            if let Some(Value::Pointer {
+                owner,
+                path,
+                offset,
+                ..
+            }) = transfer::address(state, insn)
+            {
+                if path.len() == 1 && path[0] >= 0 && offset >= 0 && offset % 8 == 0 {
+                    let vtable_offset = u32::try_from(path[0]).ok()?;
+                    let slot = u32::try_from(offset / 8).ok()?;
+                    return Some(VirtualCallSite {
+                        site_rva,
+                        owner,
+                        vtable_offset,
+                        slot,
+                    });
+                }
+            }
+            None
+        }
+        // `mov rax, [vptr + slot*8]; call rax` where `vptr` was loaded from `[this + vtable_off]`.
+        OpKind::Register => {
+            if let Some(Value::Pointer {
+                owner,
+                path,
+                offset: 0,
+                ..
+            }) = state.regs.get(&insn.op0_register())
+            {
+                if path.len() == 2 && path[0] >= 0 && path[1] >= 0 && path[1] % 8 == 0 {
+                    let vtable_offset = u32::try_from(path[0]).ok()?;
+                    let slot = u32::try_from(path[1] / 8).ok()?;
+                    return Some(VirtualCallSite {
+                        site_rva,
+                        owner: *owner,
+                        vtable_offset,
+                        slot,
+                    });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Walks one function CFG with caller-supplied pointer argument identities (`RCX`, `RDX`,
+/// `R8`, `R9`) and collects:
+/// 1. Direct calls / tail jumps forwarding a tracked parameter unmodified into a callee slot,
+/// 2. Indirect virtual calls `[this + vtable_offset]->slots[slot]`.
+#[must_use]
+pub fn collect_typed_calls(
+    graph: &Graph,
+    args: [Option<u32>; 4],
+    mut limits: Limits,
+) -> TypedCallsReport {
+    limits.instructions = limits.instructions.min(65536);
+    let init = args.map(|arg| {
+        arg.map(|owner| Value::Pointer {
+            owner,
+            path: vec![],
+            offset: 0,
+            defined: graph.entry,
+        })
+    });
+    let mut issues = BTreeSet::new();
+    let obs = walk(graph, init, &mut limits, &mut issues, false);
+    let mut direct_set = BTreeSet::new();
+    for (site_rva, (callee_rva, call_args)) in obs.calls {
+        for (arg_idx, val) in call_args.into_iter().enumerate() {
+            if let Some(Value::Pointer {
+                owner,
+                path,
+                offset: 0,
+                ..
+            }) = val
+            {
+                if path.is_empty() {
+                    direct_set.insert(DirectArgFlow {
+                        site_rva,
+                        callee_rva,
+                        callee_arg: arg_idx as u32,
+                        owner,
+                    });
+                }
+            }
+        }
+    }
+    TypedCallsReport {
+        direct_calls: direct_set.into_iter().collect(),
+        virtual_calls: obs.virtual_calls.into_iter().collect(),
+        issues,
+    }
 }

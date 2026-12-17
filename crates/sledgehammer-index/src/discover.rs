@@ -97,6 +97,66 @@ pub fn data_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
     out
 }
 
+/// Every UTF-16LE (`wchar_t`) string in data sections: `(rva, text)`, in RVA order.
+///
+/// Matches 2-byte aligned runs of printable ASCII-range UTF-16LE code units (plus tab,
+/// CR, LF) of [`MIN_STRING_LEN`]..=[`MAX_STRING_LEN`] characters terminated by a NUL
+/// code unit (`0x0000`). Starts at section start, right after a NUL code unit, or right
+/// after a trailing NUL byte of a preceding narrow string.
+#[must_use]
+pub fn wide_data_strings(image: &PeImage<'_>) -> Vec<(Rva, String)> {
+    let mut out = Vec::new();
+    for (section, bytes) in image.data_sections() {
+        let mut start = Some(0usize);
+        let mut text = String::new();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            let unit = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            if unit == 0 {
+                if let Some(st) = start {
+                    if (MIN_STRING_LEN..=MAX_STRING_LEN).contains(&text.len()) {
+                        out.push((Rva(section.virtual_address + st as u32), text.clone()));
+                    }
+                }
+                start = Some(i + 2);
+                text.clear();
+            } else if let Some(c) = u8::try_from(unit)
+                .ok()
+                .filter(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                if start.is_none() && (i == 0 || bytes[i - 1] == 0) {
+                    start = Some(i);
+                }
+                if start.is_some() {
+                    text.push(char::from(c));
+                }
+            } else {
+                start = None;
+                text.clear();
+            }
+            i += 2;
+        }
+    }
+    out
+}
+
+/// Every ASCII and UTF-16LE data-section string: `(rva, text, is_wide)` in RVA order.
+#[must_use]
+pub fn all_data_strings(image: &PeImage<'_>) -> Vec<(Rva, String, bool)> {
+    let mut out: Vec<(Rva, String, bool)> = data_strings(image)
+        .into_iter()
+        .map(|(rva, text)| (rva, text, false))
+        .collect();
+    let narrow_rvas: HashSet<u32> = out.iter().map(|(r, _, _)| r.0).collect();
+    for (rva, text) in wide_data_strings(image) {
+        if !narrow_rvas.contains(&rva.0) {
+            out.push((rva, text, true));
+        }
+    }
+    out.sort_by_key(|(rva, _, wide)| (rva.0, *wide));
+    out
+}
+
 /// Finds every `lea r64, [rip+disp32]` whose target is in `targets`, in one pass over
 /// the code sections. Returns target RVA -> instruction RVAs.
 #[must_use]
@@ -129,26 +189,26 @@ pub fn lea_refs_to(image: &PeImage<'_>, targets: &HashSet<u32>) -> HashMap<u32, 
     out
 }
 
-/// Lists data-section strings containing `needle` (ASCII case-insensitive), with
-/// their code references. At most `limit` strings, in RVA order.
+/// Lists data-section strings (ASCII and UTF-16LE) containing `needle` (ASCII
+/// case-insensitive), with their code references. At most `limit` strings, in RVA order.
 #[must_use]
 pub fn grep_strings(image: &PeImage<'_>, needle: &str, limit: usize) -> Vec<StringHit> {
-    let all = data_strings(image);
+    let all = all_data_strings(image);
     let needle_lower = needle.to_ascii_lowercase();
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for (_, text) in &all {
+    for (_, text, _) in &all {
         *counts.entry(text.as_str()).or_default() += 1;
     }
-    let picked: Vec<&(Rva, String)> = all
+    let picked: Vec<&(Rva, String, bool)> = all
         .iter()
-        .filter(|(_, t)| t.to_ascii_lowercase().contains(&needle_lower))
+        .filter(|(_, t, _)| t.to_ascii_lowercase().contains(&needle_lower))
         .take(limit)
         .collect();
-    let targets: HashSet<u32> = picked.iter().map(|(r, _)| r.0).collect();
+    let targets: HashSet<u32> = picked.iter().map(|(r, _, _)| r.0).collect();
     let refs = lea_refs_to(image, &targets);
     picked
         .into_iter()
-        .map(|(rva, text)| StringHit {
+        .map(|(rva, text, _)| StringHit {
             rva: *rva,
             text: text.clone(),
             unique: counts.get(text.as_str()) == Some(&1),
@@ -167,11 +227,11 @@ pub fn grep_strings(image: &PeImage<'_>, needle: &str, limit: usize) -> Vec<Stri
         .collect()
 }
 
-/// Finds the string with exactly `text` and its references (`None` if absent).
+/// Finds the string (ASCII or UTF-16LE) with exactly `text` and its references (`None` if absent).
 #[must_use]
 pub fn find_string(image: &PeImage<'_>, text: &str) -> Option<StringHit> {
-    let all = data_strings(image);
-    let matches: Vec<&(Rva, String)> = all.iter().filter(|(_, t)| t == text).collect();
+    let all = all_data_strings(image);
+    let matches: Vec<&(Rva, String, bool)> = all.iter().filter(|(_, t, _)| t == text).collect();
     let first = matches.first()?;
     let targets: HashSet<u32> = std::iter::once(first.0 .0).collect();
     let refs = lea_refs_to(image, &targets);

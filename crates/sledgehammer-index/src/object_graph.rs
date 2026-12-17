@@ -364,6 +364,40 @@ impl ClassHierarchy {
         d != b && self.ancestors(d).iter().any(|anc| anc == b)
     }
 
+    /// Returns `base` plus every known class in this hierarchy that inherits from `base`,
+    /// in deterministic canonical name order.
+    #[must_use]
+    pub fn derived_classes(&self, base: &str) -> Vec<String> {
+        let canonical = self.resolve_name(base).unwrap_or(base);
+        let mut out = BTreeSet::new();
+        if self.classes.contains_key(canonical) {
+            out.insert(canonical.to_owned());
+        }
+        for name in self.classes.keys() {
+            if self.is_derived_from(name, canonical) {
+                out.insert(name.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Resolves a virtual call on `class_name` at primary-vtable `slot` to the set of
+    /// known method RVAs across `class_name` and all of its known derived classes.
+    #[must_use]
+    pub fn resolve_virtual_slot_targets(&self, class_name: &str, slot: u32) -> BTreeSet<u32> {
+        let mut targets = BTreeSet::new();
+        for cls_name in self.derived_classes(class_name) {
+            if let Some(info) = self.classes.get(&cls_name) {
+                if let Some(&rva) = info.method_rvas.get(&slot) {
+                    if rva != 0 {
+                        targets.insert(rva);
+                    }
+                }
+            }
+        }
+        targets
+    }
+
     /// Resolves RTTI virtual method owners where a single base class in `owners` is an
     /// ancestor of every other owner in `owners` (unchanged vtable slot inheritance across
     /// one or more derived classes). Returns `Err(sorted_owners)` if unrelated or

@@ -698,3 +698,86 @@ pub fn discover_registries(
         })
         .collect()
 }
+
+/// Recovers reflected field offsets from fluent initializer [`builder_chains`] that
+/// [`discover_registries`] ignores (both direct [`ArgValue::Imm`] offsets and
+/// [`ArgValue::Code`] setter/getter bodies whose field offset is recovered via
+/// [`crate::reflection_scan::extract_accessor_offset`]).
+#[must_use]
+pub fn discover_builder_fields(
+    image: &PeImage<'_>,
+) -> Vec<crate::reflection_scan::ReflectedCluster> {
+    use crate::reflection_scan::{
+        extract_accessor_offset, ReflectedCluster, ScannedField, MAX_FIELDS_PER_CLUSTER,
+    };
+    use sledgehammer_scan::sig::MAX_FIELD_OFFSET;
+
+    let tables = find_initializer_tables(image);
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let calls = initializer_calls(image, &tables);
+    if calls.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_callee: BTreeMap<u32, Vec<ScannedField>> = BTreeMap::new();
+    let mut seen: BTreeSet<(u32, String, String, u32)> = BTreeSet::new();
+
+    for chain in builder_chains(image, &calls) {
+        for member in chain.members {
+            let (offset, size, target_kind) = match member.value {
+                ArgValue::Imm(off) if off <= u64::from(MAX_FIELD_OFFSET) => {
+                    (off as u32, None, "offset")
+                }
+                ArgValue::Code(target) => {
+                    let Some((off, size, kind)) = extract_accessor_offset(image, target) else {
+                        continue;
+                    };
+                    (off, size, kind)
+                }
+                _ => continue,
+            };
+            let key = (
+                member.callee,
+                chain.owner.clone(),
+                member.name.clone(),
+                offset,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let list = by_callee.entry(member.callee).or_default();
+            if list.len() < MAX_FIELDS_PER_CLUSTER {
+                list.push(ScannedField {
+                    class_name: Some(chain.owner.clone()),
+                    field_name: member.name,
+                    offset,
+                    size,
+                    type_tag: None,
+                    site_rva: chain.initializer,
+                    key_kind: Some("ascii".to_owned()),
+                    target_kind: Some(target_kind.to_owned()),
+                });
+            }
+        }
+    }
+
+    by_callee
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(registrar_rva, mut entries)| {
+            entries.sort_by(|a, b| {
+                a.class_name
+                    .cmp(&b.class_name)
+                    .then(a.offset.cmp(&b.offset))
+                    .then(a.field_name.cmp(&b.field_name))
+            });
+            ReflectedCluster {
+                registrar_rva,
+                kind: "builder_chain".to_owned(),
+                entries,
+            }
+        })
+        .collect()
+}

@@ -21,7 +21,10 @@ pub mod query;
 pub mod script;
 pub mod transitions;
 
-pub use format::{Event, Input, Screenshot, Trace, TraceError, TraceWriter, Window};
+pub use format::{
+    Event, Input, QpcAnchor, Screenshot, Trace, TraceError, TraceWriter, Window,
+    QPC_ANCHOR_EVENT_KIND,
+};
 pub use narration::{
     align_with_trace, extract_query_trials, parse_native_json, parse_srt, parse_transcript,
     parse_vtt, parse_whisper_json, AlignedSegment, NarrationCorrelateOptions, NarrationFunctionHit,

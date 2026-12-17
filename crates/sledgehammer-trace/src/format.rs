@@ -95,6 +95,21 @@ pub struct Event {
     pub detail: String,
 }
 
+/// Event kind carrying a monotonic performance-counter anchor (`"<qpc>:<frequency>"`)
+/// linking external `QueryPerformanceCounter` marks onto the trace's `t_ms` clock.
+pub const QPC_ANCHOR_EVENT_KIND: &str = "qpc_anchor";
+
+/// Performance-counter clock anchor captured at a known trace timestamp `t_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QpcAnchor {
+    /// Trace timestamp in milliseconds corresponding to `qpc`.
+    pub t_ms: u64,
+    /// Raw `QueryPerformanceCounter` tick count.
+    pub qpc: u64,
+    /// Counter frequency in ticks per second (`QueryPerformanceFrequency`).
+    pub frequency: u64,
+}
+
 /// A screenshot saved next to the trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screenshot {
@@ -179,6 +194,27 @@ impl Trace {
         let i = self.inputs.last().map_or(0, |i| i.t);
         let e = self.events.last().map_or(0, |e| e.t);
         w.max(i).max(e)
+    }
+
+    /// Returns the first valid [`QpcAnchor`] recorded in [`Trace::events`], if any.
+    #[must_use]
+    pub fn qpc_anchor(&self) -> Option<QpcAnchor> {
+        for ev in &self.events {
+            if ev.kind != QPC_ANCHOR_EVENT_KIND {
+                continue;
+            }
+            let (qpc_s, freq_s) = ev.detail.split_once(':')?;
+            let qpc = qpc_s.trim().parse::<u64>().ok()?;
+            let frequency = freq_s.trim().parse::<u64>().ok()?;
+            if frequency > 0 {
+                return Some(QpcAnchor {
+                    t_ms: ev.t,
+                    qpc,
+                    frequency,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -448,6 +484,15 @@ impl<W: Write> TraceWriter<W> {
         put_str(&mut self.buf, kind);
         put_str(&mut self.buf, detail);
         self.end()
+    }
+
+    /// Writes a [`QPC_ANCHOR_EVENT_KIND`] event binding `qpc` (at `frequency` Hz) to trace
+    /// timestamp `t` (ms) so external QPC action marks map onto the trace clock.
+    ///
+    /// # Errors
+    /// The writer failed.
+    pub fn qpc_anchor(&mut self, t: u64, qpc: u64, frequency: u64) -> io::Result<()> {
+        self.event(t, QPC_ANCHOR_EVENT_KIND, &format!("{qpc}:{frequency}"))
     }
 
     /// Writes a screenshot reference.

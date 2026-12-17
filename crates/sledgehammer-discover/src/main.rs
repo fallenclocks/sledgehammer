@@ -35,6 +35,11 @@ Private offline projects (share only the report's counts.json):
                                         read fingerprinted reflection metadata JSONL
   investigate --project <project> [--function <sha256+0xRVA> | --cursor <cursor>] [--limit N]
   structure --project <project> --function <sha256+0xRVA> [--depth 1|2] [--exe <path>] [--annotations <json>]
+  rtti-trust --exe <game.exe> [--against <other.exe>] [--out <trust.json>] [--json]
+                                        classify RTTI type-name trust (sledgehammer.rtti-trust/1)
+  fog --exe <game.exe> [--seeds <0xRVA,...>] [--out <fog.json>] [--json]
+                                        list computed transfers, unresolved indirect calls, and
+                                        undecodable ranges (sledgehammer.fog/1)
   rtti-targets (--exe <game.exe> | --harvest <harvest.json>) [--max-functions N]
         [--out <targets.json>] [--json]
                                         extract deterministic RTTI virtual-method seeds
@@ -115,9 +120,18 @@ Private offline projects (share only the report's counts.json):
                                         own build of it (sledgehammer.library-names/1):
                                         exact matches in one block, at archive_matched;
                                         --book offers them to the game's name book
-  scan-reflection --exe <game.exe> --out <reflection.json> [--json]
+  scan-reflection --exe <game.exe> --out <reflection.json> [--observations <obs.json>] [--predicate <name>] [--json]
                                         detect custom reflection call-site clusters and
                                         static descriptor tables (sledgehammer.reflection-scan/1)
+  propagate --project <dir> --exe <game.exe> [--package <pkg.json>] [--max-hops N] [--out <report.json>] [--json]
+                                        propagate typed seeds from approved/live goals, packages,
+                                        and vtables through call flows and virtual calls, writing
+                                        StaticAnchor leads into goals.json (never approving)
+  import-marks --marks <session.jsonl> --directions <dir.json> --trace <trace.shtrace>
+        --action <action_id> --out <plan.json> [--before-ms N] [--after-ms N]
+        [--min-per-role N] [--qpc-start N] [--json]
+                                        import sledgehammer.action-marks/1 JSONL marks onto a
+                                        trace's QPC clock and emit a differential Plan JSON
   unreal-scan (--exe <game.exe> | --harvest <harvest.json>) [--out <unreal.json>] [--json]
                                         clean-room UE4/UE5 RTTI family counts and static
                                         FNamePool/GUObjectArray/GWorld candidate anchors
@@ -496,6 +510,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     if command == "lifecycle" {
         return run_lifecycle(rest);
     }
+    if command == "rtti-trust" {
+        return run_rtti_trust(rest);
+    }
+    if command == "fog" {
+        return run_fog(rest);
+    }
     if command == "rtti-targets" {
         return run_rtti_targets(rest);
     }
@@ -561,6 +581,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "skill" {
         return run_skill(rest);
+    }
+    if command == "propagate" {
+        return run_propagate(rest);
+    }
+    if command == "import-marks" {
+        return run_import_marks(rest);
     }
     let a = parse(rest)?;
     let need = |n: usize| -> Result<(), String> {
@@ -2487,6 +2513,166 @@ fn write_pretty_json_file<T: Serialize>(out_file: &str, value: &T) -> Result<(),
     std::fs::write(out_p, bytes).map_err(|e| format!("{out_file}: {e}"))
 }
 
+fn run_rtti_trust(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_scan::rtti::{assess_rtti_trust, assess_rtti_trust_pair};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for rtti-trust: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--against" | "--out") {
+            return Err(format!("unknown flag for rtti-trust: {flag}"));
+        }
+        if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate flag for rtti-trust: {flag}"));
+        }
+    }
+    let exe_path = flags
+        .get("--exe")
+        .ok_or_else(|| "rtti-trust requires --exe <game.exe>".to_owned())?;
+    let bytes = std::fs::read(exe_path).map_err(|e| format!("cannot read {exe_path}: {e}"))?;
+    let sha = file_sha256(&bytes);
+    let image =
+        PeImage::from_file_bytes(&bytes).map_err(|e| format!("cannot parse {exe_path}: {e}"))?;
+    let classes = enumerate_classes(&image, 512);
+
+    let report = if let Some(other_path) = flags.get("--against") {
+        let other_bytes =
+            std::fs::read(other_path).map_err(|e| format!("cannot read {other_path}: {e}"))?;
+        let other_sha = file_sha256(&other_bytes);
+        let other_image = PeImage::from_file_bytes(&other_bytes)
+            .map_err(|e| format!("cannot parse {other_path}: {e}"))?;
+        let other_classes = enumerate_classes(&other_image, 512);
+        assess_rtti_trust_pair(&sha, &classes, &other_sha, &other_classes)
+    } else {
+        assess_rtti_trust(&sha, &classes)
+    };
+
+    let serialized = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("cannot serialize rtti-trust report: {e}"))?;
+    if let Some(out_path) = flags.get("--out") {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(out_path, format!("{serialized}\n"))
+            .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+    }
+    if json {
+        println!("{serialized}");
+    } else {
+        println!(
+            "rtti-trust: {:?} (descriptors={} demangle={} opaque={} roads={})",
+            report.trust,
+            report.descriptors,
+            report.names_demangle,
+            report.names_opaque,
+            report.roads_enabled.join(",")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_fog(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::{callgraph::CallGraph, fog::collect_fog};
+    use std::collections::BTreeSet;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!("unexpected positional argument for fog: {flag}"));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--seeds" | "--out") {
+            return Err(format!("unknown flag for fog: {flag}"));
+        }
+        if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate flag for fog: {flag}"));
+        }
+    }
+    let exe_path = flags
+        .get("--exe")
+        .ok_or_else(|| "fog requires --exe <game.exe>".to_owned())?;
+    let bytes = std::fs::read(exe_path).map_err(|e| format!("cannot read {exe_path}: {e}"))?;
+    let sha = file_sha256(&bytes);
+    let image =
+        PeImage::from_file_bytes(&bytes).map_err(|e| format!("cannot parse {exe_path}: {e}"))?;
+    let cg = CallGraph::build(&image);
+    let mut seeds = Vec::new();
+    if let Some(raw_seeds) = flags.get("--seeds") {
+        for tok in raw_seeds
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cleaned = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            let rva = u32::from_str_radix(cleaned, 16)
+                .map_err(|e| format!("invalid hex seed RVA '{tok}': {e}"))?;
+            seeds.push(rva);
+        }
+    }
+    let report = collect_fog(&image, &sha, &cg, &seeds, &BTreeSet::new());
+    let serialized = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("cannot serialize fog report: {e}"))?;
+    if let Some(out_path) = flags.get("--out") {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(out_path, format!("{serialized}\n"))
+            .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+    }
+    if json {
+        println!("{serialized}");
+    } else {
+        println!("{}", report.coverage_line());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_rtti_targets(args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::object_graph::{
         rtti_targets_from_harvest, rtti_targets_from_image, RttiTargetOptions,
@@ -3896,7 +4082,10 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
-    use sledgehammer_discover::reflection_scan::scan_reflection;
+    use sledgehammer_discover::dehash::words_from_observations_json;
+    use sledgehammer_discover::reflection_scan::{
+        scan_reflection, scan_reflection_with_vocabulary,
+    };
 
     if matches!(
         args.first().map(String::as_str),
@@ -3907,6 +4096,7 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut predicates: Vec<&str> = Vec::new();
     let mut json = false;
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
@@ -3923,7 +4113,13 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
             .next()
             .filter(|v| !v.is_empty() && !v.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
-        if !matches!(flag, "--exe" | "--out") || flags.insert(flag, value).is_some() {
+        if flag == "--predicate" {
+            predicates.push(value);
+            continue;
+        }
+        if !matches!(flag, "--exe" | "--out" | "--observations")
+            || flags.insert(flag, value).is_some()
+        {
             return Err(format!(
                 "unexpected or duplicate option for scan-reflection: {flag}"
             ));
@@ -3943,7 +4139,13 @@ fn run_scan_reflection(args: &[String]) -> Result<ExitCode, String> {
     let img = image(exe_path, &bytes)?;
     let sha = file_sha256(&bytes);
 
-    let report = scan_reflection(&img, &sha);
+    let report = if let Some(obs_path) = flags.get("--observations").copied() {
+        let obs_bytes = read(obs_path)?;
+        let extra_words = words_from_observations_json(&obs_bytes, &predicates)?;
+        scan_reflection_with_vocabulary(&img, &sha, &extra_words, &[])
+    } else {
+        scan_reflection(&img, &sha)
+    };
     write_pretty_json_atomic(out_path, &report)?;
 
     if json {
@@ -6320,4 +6522,242 @@ fn run_skill(args: &[String]) -> Result<ExitCode, String> {
             "skill: unsupported subcommand '{other}' (expected install, status, or print)"
         )),
     }
+}
+
+fn run_propagate(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::goals::{load_from_project, save_to_project, GoalCatalog};
+    use sledgehammer_discover::propagate::{load_package_seeds, run_propagation};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for propagate: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--project" | "--exe" | "--package" | "--max-hops" | "--out"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for propagate: {flag}"
+            ));
+        }
+    }
+
+    let project_path = flags
+        .get("--project")
+        .copied()
+        .ok_or("propagate needs --project <dir>")?;
+    let exe_path = flags
+        .get("--exe")
+        .copied()
+        .ok_or("propagate needs --exe <game.exe>")?;
+    let max_hops = match flags.get("--max-hops").copied() {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --max-hops '{raw}'"))?,
+        None => sledgehammer_discover::object_graph::DEFAULT_MAX_HOPS,
+    };
+
+    let exe_bytes = read(exe_path)?;
+    let img = image(exe_path, &exe_bytes)?;
+    let sha = file_sha256(&exe_bytes);
+
+    let extra_seeds = if let Some(pkg) = flags.get("--package").copied() {
+        load_package_seeds(std::path::Path::new(pkg), &img)?
+    } else {
+        Vec::new()
+    };
+
+    let project_dir = std::path::Path::new(project_path);
+    let mut catalog = match load_from_project(project_dir)? {
+        Some(existing) => existing,
+        None => GoalCatalog::new_empty(&sha, None)?,
+    };
+
+    let report = run_propagation(&img, &sha, &mut catalog, &extra_seeds, max_hops)?;
+    save_to_project(project_dir, &catalog)?;
+
+    if let Some(out_path) = flags.get("--out").copied() {
+        write_pretty_json_atomic(out_path, &report)?;
+    }
+
+    if json {
+        print(&serde_json::json!({
+            "schema": report.schema,
+            "exe_sha256": report.exe_sha256,
+            "verified": report.verified,
+            "max_hops": report.max_hops,
+            "seeds_count": report.seeds_count,
+            "leads_count": report.leads_count,
+            "virtual_targets_resolved": report.virtual_targets_resolved,
+            "catalog_leads_written": report.catalog_leads_written,
+            "by_hop": report.by_hop,
+        }))?;
+    } else {
+        println!(
+            "propagate {}: {} seed(s) -> {} lead(s) ({} virtual target(s), {} written to goals.json as Lead)",
+            &report.exe_sha256[..12],
+            report.seeds_count,
+            report.leads_count,
+            report.virtual_targets_resolved,
+            report.catalog_leads_written
+        );
+        for (hop, stats) in &report.by_hop {
+            println!("  hop {hop}: {} lead(s)", stats.leads);
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_import_marks(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_discover::marks::{
+        import_marks_to_plan, parse_action_marks, ImportMarksOptions,
+    };
+    use sledgehammer_discover::run_directions::Directions;
+    use sledgehammer_trace::QpcAnchor;
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!(
+                "unexpected positional argument for import-marks: {flag}"
+            ));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(
+            flag,
+            "--marks"
+                | "--directions"
+                | "--trace"
+                | "--action"
+                | "--out"
+                | "--before-ms"
+                | "--after-ms"
+                | "--min-per-role"
+                | "--qpc-start"
+        ) || flags.insert(flag, value).is_some()
+        {
+            return Err(format!(
+                "unexpected or duplicate option for import-marks: {flag}"
+            ));
+        }
+    }
+
+    let marks_path = flags
+        .get("--marks")
+        .copied()
+        .ok_or("import-marks needs --marks <session.jsonl>")?;
+    let directions_path = flags
+        .get("--directions")
+        .copied()
+        .ok_or("import-marks needs --directions <directions.json>")?;
+    let trace_path = flags
+        .get("--trace")
+        .copied()
+        .ok_or("import-marks needs --trace <trace.shtrace>")?;
+    let action_id = flags
+        .get("--action")
+        .copied()
+        .ok_or("import-marks needs --action <action_id>")?;
+    let out_path = flags
+        .get("--out")
+        .copied()
+        .ok_or("import-marks needs --out <plan.json>")?;
+
+    let marks_bytes = read(marks_path)?;
+    let marks = parse_action_marks(&marks_bytes)?;
+    let dir_bytes = read(directions_path)?;
+    let directions = Directions::parse(&dir_bytes)?;
+    let trace_bytes = read(trace_path)?;
+
+    let mut opts = ImportMarksOptions::default();
+    if let Some(raw) = flags.get("--before-ms").copied() {
+        opts.before_ms = raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --before-ms '{raw}'"))?;
+    }
+    if let Some(raw) = flags.get("--after-ms").copied() {
+        opts.after_ms = raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --after-ms '{raw}'"))?;
+    }
+    if let Some(raw) = flags.get("--min-per-role").copied() {
+        opts.min_per_role = raw
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --min-per-role '{raw}'"))?;
+    }
+    if let Some(raw) = flags.get("--qpc-start").copied() {
+        let qpc = raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --qpc-start '{raw}'"))?;
+        opts.qpc_anchor = Some(QpcAnchor {
+            t_ms: 0,
+            qpc,
+            frequency: marks.header.qpc_frequency,
+        });
+    }
+
+    let result = import_marks_to_plan(&marks, &directions, &trace_bytes, action_id, &opts)?;
+    write_pretty_json_atomic(out_path, &result.plan)?;
+
+    if json {
+        print(&serde_json::json!({
+            "action": result.action,
+            "trace_sha256": result.trace_sha256,
+            "trace_had_qpc_anchor": result.trace_had_qpc_anchor,
+            "positive_trials": result.positive_trials,
+            "negative_trials": result.negative_trials,
+            "confounder_trials": result.confounder_trials,
+            "out": out_path,
+        }))?;
+    } else {
+        println!(
+            "import-marks '{}': {} positive, {} baseline negative, {} confounder trial(s) -> {out_path}",
+            result.action,
+            result.positive_trials,
+            result.negative_trials,
+            result.confounder_trials
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
 }

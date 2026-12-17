@@ -182,13 +182,17 @@ pub struct AddressDb {
     pub counts: AddressDbCounts,
 }
 
-/// Internal cross-crate harvested address DB and call graph pair.
+/// Internal cross-crate harvested address DB, call graph, RTTI classes, and static vtables.
 #[doc(hidden)]
 pub struct HarvestedImage {
     /// Harvested address database.
     pub db: AddressDb,
     /// Harvested call graph.
     pub call_graph: CallGraph,
+    /// Enumerated RTTI classes (used for two-build RTTI trust assessment, `S-01`).
+    pub rtti_classes: Vec<sledgehammer_scan::rtti::RttiClass>,
+    /// Statically discovered vtables and auto-detected ICF methods (`S-02`).
+    pub static_vtables: crate::static_vtables::StaticVtableScan,
 }
 
 #[inline]
@@ -975,10 +979,17 @@ pub fn harvest_image_for_db(
     let func_index = FunctionIndex::from_image(image);
     let call_graph = CallGraph::build(image);
     let catalog = catalog::harvest(image);
-    let icf_rvas = locator_synth::detect_icf_shared_rvas(&catalog);
+    let static_vtables =
+        crate::static_vtables::discover_static_vtables(image, &call_graph, &func_index, None);
+    let mut icf_rvas = locator_synth::detect_icf_shared_rvas(&catalog);
+    icf_rvas.extend(static_vtables.icf_shared_rvas.iter().copied());
 
     let primary_rvas = collect_primary_rvas(image, &func_index);
-    let leaves = leaf::find(image, leaf_candidates(image, &catalog, &call_graph));
+    let mut leaf_cands = leaf_candidates(image, &catalog, &call_graph);
+    for vt in &static_vtables.vtables {
+        leaf_cands.extend(vt.slots.iter().copied());
+    }
+    let leaves = leaf::find(image, leaf_cands);
     let mut string_hashes = collect_string_hashes(&catalog, &leaves);
     let mut rtti_slot_hashes = collect_rtti_slot_hashes(&catalog, &icf_rvas);
     let mut registry_hashes = collect_registry_hashes(&catalog);
@@ -1094,7 +1105,12 @@ pub fn harvest_image_for_db(
         counts,
     };
 
-    Ok(HarvestedImage { db, call_graph })
+    Ok(HarvestedImage {
+        db,
+        call_graph,
+        rtti_classes: catalog.classes,
+        static_vtables,
+    })
 }
 
 /// Starts that a direct call, an RTTI vtable slot or a registry entry points at: the

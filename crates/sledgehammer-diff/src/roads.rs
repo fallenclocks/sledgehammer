@@ -337,6 +337,62 @@ pub(crate) fn count(
     }
 }
 
+/// Builds [`OutsideClaim`]s with [`Evidence::Structure`] from statically discovered vtable
+/// structural fingerprints across `old_image` and `new_image` (`S-02`).
+///
+/// Each claim maps an anchor ID whose baseline RVA (`old_rva_by_id`) sits at a uniquely
+/// structurally matched non-ICF vtable slot onto its partner RVA in `new_image`. Because a
+/// structural fingerprint is a single witness (`Evidence::Structure`), `roads::count` accepts
+/// it as a second independent road alongside `CodeShape`, `Strings`, or `CallGraph`.
+///
+/// # Errors
+/// Returns an error if either SHA-256 digest is invalid.
+pub fn structural_vtable_claims(
+    old_image: &PeImage<'_>,
+    old_sha256: &str,
+    new_image: &PeImage<'_>,
+    new_sha256: &str,
+    old_rva_by_id: &BTreeMap<String, Rva>,
+) -> Result<Vec<OutsideClaim>, String> {
+    use sledgehammer_index::address_db::harvest_image_for_db;
+    use sledgehammer_index::static_vtables::{
+        compute_structural_fingerprints, match_structural_vtable_slots,
+    };
+
+    let old = harvest_image_for_db(old_image, old_sha256)?;
+    let new = harvest_image_for_db(new_image, new_sha256)?;
+    let old_fps = compute_structural_fingerprints(&old.static_vtables, &old.db.functions);
+    let new_fps = compute_structural_fingerprints(&new.static_vtables, &new.db.functions);
+    let pairs =
+        match_structural_vtable_slots(&old.static_vtables, &old_fps, &new.static_vtables, &new_fps);
+
+    let mut new_by_old: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for m in pairs {
+        new_by_old
+            .entry(m.old_method_rva)
+            .or_default()
+            .push(m.new_method_rva);
+    }
+
+    let mut claims = Vec::new();
+    for (id, old_rva) in old_rva_by_id {
+        if let Some(targets) = new_by_old.get(&old_rva.0) {
+            let mut uniq = targets.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.len() == 1 {
+                claims.push(OutsideClaim {
+                    id: id.clone(),
+                    road: "static_vtable_structure".to_owned(),
+                    evidence: Evidence::Structure,
+                    rva: Rva(uniq[0]),
+                });
+            }
+        }
+    }
+    Ok(claims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

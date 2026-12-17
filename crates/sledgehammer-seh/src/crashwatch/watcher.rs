@@ -18,7 +18,9 @@
 //! TRUE`, so the host's `EXCEPTION_POINTERS` are read across the process boundary), packs
 //! the report and signals the done event.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use super::CrashBundleData;
 
 /// The watcher's command line, as the host passes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +80,45 @@ impl Args {
     }
 }
 
+/// Context passed to a pre-pack hook in [`run_with_hook`] after the minidump is captured
+/// and before `crash_report_<ts>.zip` is packed (`S-12`).
+///
+/// The hook may write additional plain files (for example `causal.json`) into
+/// [`Self::bundle_dir`]; every non-reserved file placed there is included in the zip archive.
+#[derive(Debug)]
+pub struct BundleContext<'a> {
+    /// Parsed watcher CLI arguments.
+    pub args: &'a Args,
+    /// Open Windows process `HANDLE` of the faulting host (`PROCESS_QUERY_INFORMATION |
+    /// PROCESS_VM_READ | PROCESS_SYNCHRONIZE`) as a raw pointer-sized integer (`0` off Windows).
+    pub host_process: usize,
+    /// Raw Windows SEH exception code.
+    pub exception_code: u32,
+    /// Raw faulting instruction address.
+    pub exception_address: u64,
+    /// Faulting OS thread ID.
+    pub thread_id: u32,
+    /// Extracted crash bundle data (`attribution`, `snapshots`, `recent_logs`).
+    pub bundle: &'a mut CrashBundleData,
+    /// Temporary staging folder whose extra plain files are packed into the zip archive.
+    pub bundle_dir: &'a Path,
+}
+
 /// Runs the watcher with this process's arguments and returns its exit code: `0` after
 /// the host exited or a report was written, `1` when the host's objects could not be
 /// opened, `2` for a bad command line. `prog` names the program in error messages.
 #[must_use]
 pub fn run(prog: &str) -> i32 {
+    run_with_hook(prog, |_| {})
+}
+
+/// Same as [`run`], but invokes `before_pack` with a [`BundleContext`] after writing the
+/// minidump and before packing the final `crash_report_<ts>.zip` (`S-12`).
+#[must_use]
+pub fn run_with_hook<F>(prog: &str, before_pack: F) -> i32
+where
+    F: FnOnce(&mut BundleContext<'_>),
+{
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(err) => {
@@ -92,11 +128,11 @@ pub fn run(prog: &str) -> i32 {
     };
     #[cfg(windows)]
     {
-        win::run(prog, &args)
+        win::run(prog, &args, before_pack)
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
+        let _ = (args, before_pack);
         eprintln!("{prog}: the crash watcher runs on Windows only");
         1
     }
@@ -128,9 +164,9 @@ mod win {
         PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
     };
 
-    use super::Args;
+    use super::{Args, BundleContext};
     use crate::crashwatch::{
-        pack_crash_report_zip, CrashSharedMemory, CRASH_SHM_MAGIC, WATCHER_STATE_READY,
+        pack_crash_report_zip_with_dir, CrashSharedMemory, CRASH_SHM_MAGIC, WATCHER_STATE_READY,
     };
 
     /// Closes the handles and view it holds when dropped, in reverse order of opening.
@@ -154,7 +190,10 @@ mod win {
         }
     }
 
-    pub(super) fn run(prog: &str, args: &Args) -> i32 {
+    pub(super) fn run<F>(prog: &str, args: &Args, before_pack: F) -> i32
+    where
+        F: FnOnce(&mut BundleContext<'_>),
+    {
         let mut opened = Opened::default();
 
         // SAFETY: Plain Win32 call; a null result is handled below.
@@ -233,17 +272,42 @@ mod win {
         if woke == WAIT_OBJECT_0 {
             if shm.magic.load(Ordering::Acquire) == CRASH_SHM_MAGIC {
                 let tid = shm.faulting_thread_id.load(Ordering::Acquire);
+                let exc_code = shm.exception_code.load(Ordering::Acquire);
+                let exc_addr = shm.exception_address.load(Ordering::Acquire);
                 let exc_ptrs = shm.exception_pointers_addr.load(Ordering::Acquire);
-                let bundle = shm.to_bundle_data();
+                let mut bundle = shm.to_bundle_data();
 
                 let _ = std::fs::create_dir_all(&args.crash_dir);
                 let tmp_dmp = args.crash_dir.join(format!(".tmp_crash_{}.dmp", args.pid));
                 write_minidump(host, args.pid, tid, exc_ptrs, &tmp_dmp);
                 let dmp_bytes = std::fs::read(&tmp_dmp).unwrap_or_default();
                 let _ = std::fs::remove_file(&tmp_dmp);
-                if let Err(e) = pack_crash_report_zip(&args.crash_dir, &dmp_bytes, &bundle) {
+
+                let stage_dir = args.crash_dir.join(format!(".tmp_bundle_{}", args.pid));
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = std::fs::create_dir_all(&stage_dir);
+                {
+                    let mut ctx = BundleContext {
+                        args,
+                        host_process: host as usize,
+                        exception_code: exc_code,
+                        exception_address: exc_addr,
+                        thread_id: tid,
+                        bundle: &mut bundle,
+                        bundle_dir: &stage_dir,
+                    };
+                    before_pack(&mut ctx);
+                }
+
+                if let Err(e) = pack_crash_report_zip_with_dir(
+                    &args.crash_dir,
+                    &dmp_bytes,
+                    &bundle,
+                    Some(&stage_dir),
+                ) {
                     eprintln!("{prog}: cannot write crash report: {e}");
                 }
+                let _ = std::fs::remove_dir_all(&stage_dir);
             }
             // SAFETY: Signalling the host's event, open until `opened` drops.
             unsafe { SetEvent(done) };
