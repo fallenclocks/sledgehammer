@@ -50,6 +50,39 @@ pub struct BytePattern {
     bytes: Vec<u8>,
     mask: Vec<bool>,
     anchor_idx: usize,
+    second_idx: Option<usize>,
+}
+
+/// Heuristic rarity rank for a byte in x64 machine code (higher = rarer, better anchor).
+#[inline]
+const fn x64_byte_rarity(b: u8) -> u8 {
+    match b {
+        0x00 | 0xCC | 0x90 | 0xFF | 0x48 => 0,
+        0x4C | 0x8B | 0x89 | 0xE8 | 0x0F | 0x24 | 0x44 | 0x83 | 0x85 | 0xC3 | 0x41 | 0x40
+        | 0x74 | 0x75 | 0xE9 | 0x8D | 0x33 | 0x55 | 0x57 | 0x56 | 0x53 | 0x01 | 0x02 | 0x04
+        | 0x08 | 0x10 | 0x20 => 1,
+        _ => 2,
+    }
+}
+
+/// Heuristic rarity score for a consecutive two-byte pair in x64 machine code.
+#[inline]
+const fn x64_bigram_rarity(b0: u8, b1: u8) -> u8 {
+    let base = x64_byte_rarity(b0) + x64_byte_rarity(b1);
+    match (b0, b1) {
+        (0x00, 0x00)
+        | (0xCC, 0xCC)
+        | (0x90, 0x90)
+        | (0xFF, 0xFF)
+        | (0x48, 0x8B)
+        | (0x48, 0x89)
+        | (0x48, 0x83)
+        | (0x48, 0x85)
+        | (0x48, 0x8D)
+        | (0x4C, 0x8B)
+        | (0x4C, 0x8D) => 0,
+        _ => base + 1,
+    }
 }
 
 impl BytePattern {
@@ -60,7 +93,6 @@ impl BytePattern {
     pub fn parse(pattern: &str) -> Result<Self, PatternError> {
         let mut bytes = Vec::new();
         let mut mask = Vec::new();
-        let mut first_anchor: Option<usize> = None;
 
         for token in pattern.split_ascii_whitespace() {
             if token == "?" || token == "??" {
@@ -71,9 +103,6 @@ impl BytePattern {
                     input: pattern.to_owned(),
                     reason: format!("invalid hexadecimal byte token '{token}'"),
                 })?;
-                if first_anchor.is_none() {
-                    first_anchor = Some(bytes.len());
-                }
                 bytes.push(value);
                 mask.push(true);
             } else {
@@ -93,7 +122,18 @@ impl BytePattern {
             });
         }
 
-        let Some(anchor_idx) = first_anchor else {
+        let mut best_anchor: Option<(usize, u8)> = None;
+        for (i, (&b, &m)) in bytes.iter().zip(&mask).enumerate() {
+            if !m {
+                continue;
+            }
+            let rank = x64_byte_rarity(b);
+            if best_anchor.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best_anchor = Some((i, rank));
+            }
+        }
+
+        let Some((anchor_idx, _)) = best_anchor else {
             return Err(PatternError {
                 input: pattern.to_owned(),
                 reason:
@@ -102,10 +142,22 @@ impl BytePattern {
             });
         };
 
+        let mut best_second: Option<(usize, u8)> = None;
+        for (i, (&b, &m)) in bytes.iter().zip(&mask).enumerate() {
+            if !m || i == anchor_idx {
+                continue;
+            }
+            let rank = x64_byte_rarity(b);
+            if best_second.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best_second = Some((i, rank));
+            }
+        }
+
         Ok(Self {
             bytes,
             mask,
             anchor_idx,
+            second_idx: best_second.map(|(i, _)| i),
         })
     }
 
@@ -154,6 +206,34 @@ impl BytePattern {
         true
     }
 
+    /// Returns `(offset, byte)` for this pattern's rarest concrete anchor byte.
+    #[must_use]
+    pub(crate) fn anchor(&self) -> (usize, u8) {
+        (self.anchor_idx, self.bytes[self.anchor_idx])
+    }
+
+    /// Returns `(offset, byte)` for a second concrete byte, if the pattern has at least two.
+    #[must_use]
+    pub(crate) fn second_check(&self) -> Option<(usize, u8)> {
+        self.second_idx.map(|i| (i, self.bytes[i]))
+    }
+
+    /// Returns `(offset, le_u16)` for the rarest consecutive pair of concrete bytes, if any.
+    #[must_use]
+    pub(crate) fn rarest_bigram(&self) -> Option<(usize, u16)> {
+        let mut best: Option<(usize, u16, u8)> = None;
+        for i in 0..self.bytes.len().saturating_sub(1) {
+            if self.mask[i] && self.mask[i + 1] {
+                let score = x64_bigram_rarity(self.bytes[i], self.bytes[i + 1]);
+                if best.is_none_or(|(_, _, best_score)| score > best_score) {
+                    let bigram = u16::from_le_bytes([self.bytes[i], self.bytes[i + 1]]);
+                    best = Some((i, bigram, score));
+                }
+            }
+        }
+        best.map(|(off, bigram, _)| (off, bigram))
+    }
+
     /// Scans `haystack` and returns every matching starting offset (including overlaps).
     #[must_use]
     pub fn scan(&self, haystack: &[u8]) -> Vec<usize> {
@@ -163,11 +243,17 @@ impl BytePattern {
         }
         let max_start = haystack.len() - pat_len;
         let anchor_byte = self.bytes[self.anchor_idx];
+        let search_window = &haystack[self.anchor_idx..=max_start + self.anchor_idx];
+        let second = self.second_check();
         let mut matches = Vec::new();
 
-        for start in 0..=max_start {
-            if haystack[start + self.anchor_idx] == anchor_byte && self.matches_at(haystack, start)
-            {
+        for start in memchr::memchr_iter(anchor_byte, search_window) {
+            if let Some((idx2, b2)) = second {
+                if haystack[start + idx2] != b2 {
+                    continue;
+                }
+            }
+            if self.matches_at(haystack, start) {
                 matches.push(start);
             }
         }
@@ -178,18 +264,24 @@ impl BytePattern {
     ///
     /// Unlike [`Self::scan_first`], this refuses to guess: zero matches return
     /// [`ScanError::NotFound`] and two or more matches return
-    /// [`ScanError::Ambiguous`]. Scanning stops early once a
-    /// second match proves the pattern is not unique.
+    /// [`ScanError::Ambiguous`]. Scanning stops early once enough matches prove
+    /// the pattern is not unique.
     pub fn scan_unique(&self, haystack: &[u8]) -> Result<usize, ScanError> {
         let mut found: Option<usize> = None;
         let mut extra = Vec::new();
         let pat_len = self.bytes.len();
         if haystack.len() >= pat_len {
+            let max_start = haystack.len() - pat_len;
             let anchor_byte = self.bytes[self.anchor_idx];
-            for start in 0..=(haystack.len() - pat_len) {
-                if haystack[start + self.anchor_idx] == anchor_byte
-                    && self.matches_at(haystack, start)
-                {
+            let search_window = &haystack[self.anchor_idx..=max_start + self.anchor_idx];
+            let second = self.second_check();
+            for start in memchr::memchr_iter(anchor_byte, search_window) {
+                if let Some((idx2, b2)) = second {
+                    if haystack[start + idx2] != b2 {
+                        continue;
+                    }
+                }
+                if self.matches_at(haystack, start) {
                     if found.is_none() {
                         found = Some(start);
                     } else {
@@ -224,9 +316,12 @@ impl BytePattern {
         }
         let max_start = haystack.len() - pat_len;
         let anchor_byte = self.bytes[self.anchor_idx];
+        let search_window = &haystack[self.anchor_idx..=max_start + self.anchor_idx];
+        let second = self.second_check();
 
-        (0..=max_start).find(|&start| {
-            haystack[start + self.anchor_idx] == anchor_byte && self.matches_at(haystack, start)
+        memchr::memchr_iter(anchor_byte, search_window).find(|&start| {
+            second.is_none_or(|(idx2, b2)| haystack[start + idx2] == b2)
+                && self.matches_at(haystack, start)
         })
     }
 }

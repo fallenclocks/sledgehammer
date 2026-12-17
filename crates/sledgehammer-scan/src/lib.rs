@@ -37,6 +37,7 @@
 #![deny(missing_docs)]
 
 pub mod anchor;
+pub mod batch;
 pub mod detour;
 pub mod error;
 #[cfg(feature = "address-package")]
@@ -61,6 +62,7 @@ pub use anchor::{
     classify_entry, is_valid_sha256, matches_bytes_at, Anchor, AnchorTable, BuildEntry, EntryState,
     HookPreference, TargetKind,
 };
+pub use batch::{batch_scan_unique, BatchScanStats, DEFAULT_MAX_THREADS};
 pub use detour::{decode_jump, JumpKind, PrologueJump};
 pub use error::{Error, SigError};
 pub use pattern::{BytePattern, PatternError, ScanError};
@@ -70,9 +72,10 @@ pub use pe_imports::{
     PeImportSlot, PeImportTable,
 };
 pub use resolver::{
-    missing_ids, resolve, resolve_with_holds, resolve_with_policy, scan_anchor, scan_id, CacheFile,
-    DomainLookupError, DomainQuarantine, Resolution, ResolutionHolds, ResolveFailure,
-    ResolveOptions, ResolvePolicy, Resolved, ResolvedSource,
+    missing_ids, resolve, resolve_with_holds, resolve_with_policy, resolve_with_stats, scan_anchor,
+    scan_id, CacheFile, DomainLookupError, DomainQuarantine, Resolution, ResolutionHolds,
+    ResolveFailure, ResolveOptions, ResolvePolicy, ResolveStats, Resolved, ResolvedSource,
+    VerifiedCacheFile, VERIFIED_CACHE_FORMAT,
 };
 pub use rtti::{enumerate_classes, undecorate_type_name, RttiClass, RttiVtable};
 pub use runtime_table::{RuntimeEntry, RuntimeTable, RUNTIME_TABLE_SCHEMA};

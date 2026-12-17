@@ -60,24 +60,50 @@ impl TargetKind {
     }
 
     /// Checks that `rva` is a plausible location for this kind on `image`.
+    ///
+    /// For [`TargetKind::Function`], this verifies that `rva` lies in an executable section
+    /// and, when the image's exception directory covers `rva`, that `rva` is the primary
+    /// function entry (`image.function_start(rva) == Some(rva)`). Leaf functions or images
+    /// without unwind data (`function_start == None`) still pass.
     pub fn check(self, image: &PeImage<'_>, rva: Rva) -> Result<(), String> {
         let rva64 = u64::from(rva.0);
-        let ok = match self {
-            Self::Function => image.is_code(rva64),
-            Self::Data => image.section_for(rva64).is_some(),
-            Self::Vtable => image.section_for(rva64).is_some_and(|s| !s.is_executable()),
-            Self::FieldOffset => rva.0 <= MAX_FIELD_OFFSET,
-        };
-        if ok {
-            Ok(())
-        } else {
-            let expected = match self {
-                Self::Function => "an executable section",
-                Self::Data => "any section",
-                Self::Vtable => "a data section",
-                Self::FieldOffset => "the field offset range (0..=0x100000)",
-            };
-            Err(format!("RVA {rva} is not inside {expected}"))
+        match self {
+            Self::Function => {
+                if !image.is_code(rva64) {
+                    return Err(format!("RVA {rva} is not inside an executable section"));
+                }
+                if let Some(start) = image.function_start(rva.0) {
+                    if start != rva {
+                        return Err(format!(
+                            "RVA {rva} is inside function starting at {start} (not a function start)"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::Data => {
+                if image.section_for(rva64).is_some() {
+                    Ok(())
+                } else {
+                    Err(format!("RVA {rva} is not inside any section"))
+                }
+            }
+            Self::Vtable => {
+                if image.section_for(rva64).is_some_and(|s| !s.is_executable()) {
+                    Ok(())
+                } else {
+                    Err(format!("RVA {rva} is not inside a data section"))
+                }
+            }
+            Self::FieldOffset => {
+                if rva.0 <= MAX_FIELD_OFFSET {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "RVA {rva} is not inside the field offset range (0..=0x100000)"
+                    ))
+                }
+            }
         }
     }
 }
