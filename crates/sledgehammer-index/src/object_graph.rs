@@ -364,6 +364,40 @@ impl ClassHierarchy {
         d != b && self.ancestors(d).iter().any(|anc| anc == b)
     }
 
+    /// Returns `base` plus every known class in this hierarchy that inherits from `base`,
+    /// in deterministic canonical name order.
+    #[must_use]
+    pub fn derived_classes(&self, base: &str) -> Vec<String> {
+        let canonical = self.resolve_name(base).unwrap_or(base);
+        let mut out = BTreeSet::new();
+        if self.classes.contains_key(canonical) {
+            out.insert(canonical.to_owned());
+        }
+        for name in self.classes.keys() {
+            if self.is_derived_from(name, canonical) {
+                out.insert(name.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Resolves a virtual call on `class_name` at primary-vtable `slot` to the set of
+    /// known method RVAs across `class_name` and all of its known derived classes.
+    #[must_use]
+    pub fn resolve_virtual_slot_targets(&self, class_name: &str, slot: u32) -> BTreeSet<u32> {
+        let mut targets = BTreeSet::new();
+        for cls_name in self.derived_classes(class_name) {
+            if let Some(info) = self.classes.get(&cls_name) {
+                if let Some(&rva) = info.method_rvas.get(&slot) {
+                    if rva != 0 {
+                        targets.insert(rva);
+                    }
+                }
+            }
+        }
+        targets
+    }
+
     /// Resolves RTTI virtual method owners where a single base class in `owners` is an
     /// ancestor of every other owner in `owners` (unchanged vtable slot inheritance across
     /// one or more derived classes). Returns `Err(sorted_owners)` if unrelated or
@@ -962,28 +996,45 @@ pub fn propagate_pointers(
                             continue;
                         };
                         let callee_key = (callee_rva, arg.arg_index);
-                        let Some(callee_state) = snapshot.get(&callee_key) else {
-                            continue;
-                        };
-                        if callee_state.conflicting || ever_conflicted.contains_key(&callee_key) {
-                            continue;
-                        }
-                        let Some(ref target_type) = callee_state.resolved else {
-                            continue;
-                        };
                         let caller_key = (func.entry_rva, caller_param);
-                        if ever_conflicted.contains_key(&caller_key) {
-                            continue;
+
+                        // Direction 1 (callee -> caller): typed callee parameter informs caller param.
+                        if let Some(callee_state) = snapshot.get(&callee_key) {
+                            if !callee_state.conflicting
+                                && !ever_conflicted.contains_key(&callee_key)
+                                && !ever_conflicted.contains_key(&caller_key)
+                            {
+                                if let Some(ref target_type) = callee_state.resolved {
+                                    let candidate_hop = callee_state.hop.saturating_add(1);
+                                    if candidate_hop <= max_hops {
+                                        let entry = next_propagated
+                                            .entry(caller_key)
+                                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
+                                        entry.0.insert(target_type.clone());
+                                        entry.1 = entry.1.min(candidate_hop);
+                                    }
+                                }
+                            }
                         }
-                        let candidate_hop = callee_state.hop.saturating_add(1);
-                        if candidate_hop > max_hops {
-                            continue;
+
+                        // Direction 2 (caller -> callee): typed caller argument informs direct callee param.
+                        if let Some(caller_state) = snapshot.get(&caller_key) {
+                            if !caller_state.conflicting
+                                && !ever_conflicted.contains_key(&caller_key)
+                                && !ever_conflicted.contains_key(&callee_key)
+                            {
+                                if let Some(ref source_type) = caller_state.resolved {
+                                    let candidate_hop = caller_state.hop.saturating_add(1);
+                                    if candidate_hop <= max_hops {
+                                        let entry = next_propagated
+                                            .entry(callee_key)
+                                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
+                                        entry.0.insert(source_type.clone());
+                                        entry.1 = entry.1.min(candidate_hop);
+                                    }
+                                }
+                            }
                         }
-                        let entry = next_propagated
-                            .entry(caller_key)
-                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
-                        entry.0.insert(target_type.clone());
-                        entry.1 = entry.1.min(candidate_hop);
                     }
                 }
             }

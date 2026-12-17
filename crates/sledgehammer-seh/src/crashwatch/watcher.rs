@@ -283,9 +283,7 @@ mod win {
                 let dmp_bytes = std::fs::read(&tmp_dmp).unwrap_or_default();
                 let _ = std::fs::remove_file(&tmp_dmp);
 
-                let stage_dir = args
-                    .crash_dir
-                    .join(format!(".tmp_bundle_{}", args.pid));
+                let stage_dir = args.crash_dir.join(format!(".tmp_bundle_{}", args.pid));
                 let _ = std::fs::remove_dir_all(&stage_dir);
                 let _ = std::fs::create_dir_all(&stage_dir);
                 {

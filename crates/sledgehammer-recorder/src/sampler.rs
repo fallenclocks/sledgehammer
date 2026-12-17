@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
@@ -583,6 +584,14 @@ fn run(
     let mut out = TraceWriter::new(BufWriter::new(File::create(&cfg.out)?), cfg.window_ms, &sha)?;
     let started = Instant::now();
     start_signal.set(started);
+    let (mut qpc_now, mut qpc_freq) = (0i64, 0i64);
+    // SAFETY: Stack-allocated i64 pointers are valid and non-null.
+    let qpc_ok = unsafe {
+        QueryPerformanceCounter(&mut qpc_now) != 0 && QueryPerformanceFrequency(&mut qpc_freq) != 0
+    };
+    if qpc_ok && qpc_now > 0 && qpc_freq > 0 {
+        out.qpc_anchor(0, qpc_now as u64, qpc_freq as u64)?;
+    }
     out.event(
         0,
         "record",

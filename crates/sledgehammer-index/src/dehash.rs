@@ -509,7 +509,10 @@ fn is_hex_digest_or_addr(s: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return true;
         }
@@ -916,11 +919,9 @@ mod pack_hash_tests {
                 {"id": "r3", "source": "s1", "subject": "IgnoredPredicateWord", "predicate": "other_pred", "object": "Nope", "scope": "game"}
             ]
         });
-        let obs_words = words_from_observations_json(
-            &serde_json::to_vec(&obs_json).unwrap(),
-            &["requests"],
-        )
-        .unwrap();
+        let obs_words =
+            words_from_observations_json(&serde_json::to_vec(&obs_json).unwrap(), &["requests"])
+                .unwrap();
         assert!(obs_words.contains(&"HeroHealth".to_owned()));
         assert!(obs_words.contains(&"QuestReputation".to_owned()));
         assert!(obs_words.contains(&"MerchantGold".to_owned()));
@@ -950,6 +951,9 @@ mod pack_hash_tests {
             .map(|i| format!("zxq_decoy_token_{i:04}_qkv"))
             .collect();
         let decoy_leads = search_vocabulary_in_image(&image, &decoys, &[]);
-        assert!(decoy_leads.is_empty(), "decoy vocabulary yielded false leads: {decoy_leads:?}");
+        assert!(
+            decoy_leads.is_empty(),
+            "decoy vocabulary yielded false leads: {decoy_leads:?}"
+        );
     }
 }

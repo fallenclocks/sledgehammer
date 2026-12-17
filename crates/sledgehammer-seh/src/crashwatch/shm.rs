@@ -971,7 +971,8 @@ mod tests {
 
         let shm = CrashSharedMemory::new_boxed();
         let bundle = shm.to_bundle_data();
-        let zip_path = pack_crash_report_zip_with_dir(&dir, b"MDMP", &bundle, Some(&stage)).unwrap();
+        let zip_path =
+            pack_crash_report_zip_with_dir(&dir, b"MDMP", &bundle, Some(&stage)).unwrap();
 
         let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
         let mut causal = Vec::new();

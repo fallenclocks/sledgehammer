@@ -590,8 +590,7 @@ pub fn extract_accessor_offset(
 
         if is_load {
             let dst = insn.op0_register();
-            let returns_reg =
-                matches!(dst.full_register(), Register::RAX | Register::XMM0);
+            let returns_reg = matches!(dst.full_register(), Register::RAX | Register::XMM0);
             if returns_reg {
                 if let Some(base_idx) = gpr_index(insn.memory_base()) {
                     if (this_mask & (1u16 << base_idx)) != 0 {
@@ -1366,9 +1365,7 @@ fn scan_static_table_clusters<'a>(
                     continue;
                 }
                 // Only enter at maximal run starts for this stride so each qword is visited once.
-                if q0 >= stride_q
-                    && key_at_q[q0 - stride_q].is_some()
-                    && !covered_q[q0 - stride_q]
+                if q0 >= stride_q && key_at_q[q0 - stride_q].is_some() && !covered_q[q0 - stride_q]
                 {
                     continue;
                 }
@@ -2213,7 +2210,8 @@ mod s06_tests {
             &[Algorithm::Fnv1a64],
         );
 
-        let mut recovered: BTreeMap<String, (u32, Option<String>, Option<String>)> = BTreeMap::new();
+        let mut recovered: BTreeMap<String, (u32, Option<String>, Option<String>)> =
+            BTreeMap::new();
         for cluster in &report.clusters {
             for entry in &cluster.entries {
                 recovered.insert(
@@ -2239,23 +2237,33 @@ mod s06_tests {
         );
         // Verify each new key_kind and target_kind was properly populated.
         assert_eq!(
-            recovered.get("tbl_08_f00").map(|(_, k, t)| (k.as_deref(), t.as_deref())),
+            recovered
+                .get("tbl_08_f00")
+                .map(|(_, k, t)| (k.as_deref(), t.as_deref())),
             Some((Some("utf16"), Some("offset")))
         );
         assert_eq!(
-            recovered.get("hash_set_00").map(|(_, k, t)| (k.as_deref(), t.as_deref())),
+            recovered
+                .get("hash_set_00")
+                .map(|(_, k, t)| (k.as_deref(), t.as_deref())),
             Some((Some("hash"), Some("setter")))
         );
         assert_eq!(
-            recovered.get("wide_get_00").map(|(_, k, t)| (k.as_deref(), t.as_deref())),
+            recovered
+                .get("wide_get_00")
+                .map(|(_, k, t)| (k.as_deref(), t.as_deref())),
             Some((Some("utf16"), Some("getter")))
         );
         assert_eq!(
-            recovered.get("mptr_prop_00").map(|(_, k, t)| (k.as_deref(), t.as_deref())),
+            recovered
+                .get("mptr_prop_00")
+                .map(|(_, k, t)| (k.as_deref(), t.as_deref())),
             Some((Some("ascii"), Some("member_ptr")))
         );
         assert_eq!(
-            recovered.get("bld_0_00").map(|(_, k, t)| (k.as_deref(), t.as_deref())),
+            recovered
+                .get("bld_0_00")
+                .map(|(_, k, t)| (k.as_deref(), t.as_deref())),
             Some((Some("ascii"), Some("offset")))
         );
     }

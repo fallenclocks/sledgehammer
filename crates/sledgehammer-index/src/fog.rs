@@ -109,8 +109,9 @@ impl FogEntry {
     #[must_use]
     pub const fn site_rva(&self) -> u32 {
         match *self {
-            Self::ComputedTransfer { site_rva, .. }
-            | Self::IndirectUnresolved { site_rva, .. } => site_rva,
+            Self::ComputedTransfer { site_rva, .. } | Self::IndirectUnresolved { site_rva, .. } => {
+                site_rva
+            }
             Self::UndecodableRange { start_rva, .. } => start_rva,
             Self::UnwindlessFunction { function_rva, .. } => function_rva,
         }

@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
@@ -75,9 +77,9 @@ fn single_direct_jump_target(image: &PeImage<'_>, rva: u32) -> Option<u32> {
     if !image.is_code(u64::from(rva)) {
         return None;
     }
-    let bytes = image.read(Rva(rva), 16).or_else(|| {
-        (2..16).rev().find_map(|l| image.read(Rva(rva), l))
-    })?;
+    let bytes = image
+        .read(Rva(rva), 16)
+        .or_else(|| (2..16).rev().find_map(|l| image.read(Rva(rva), l)))?;
     let mut decoder = Decoder::with_ip(64, bytes, u64::from(rva), DecoderOptions::NONE);
     if !decoder.can_decode() {
         return None;
@@ -109,9 +111,7 @@ fn single_direct_jump_target(image: &PeImage<'_>, rva: u32) -> Option<u32> {
             let mut td = Decoder::with_ip(64, tail, u64::from(after), DecoderOptions::NONE);
             while td.can_decode() {
                 let pad = td.decode();
-                if pad.is_invalid()
-                    || !matches!(pad.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop)
-                {
+                if pad.is_invalid() || !matches!(pad.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
                     return None;
                 }
             }

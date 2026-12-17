@@ -115,7 +115,9 @@ fn is_readonly_data(image: &PeImage<'_>, rva: u32) -> bool {
 fn read_code_pointer_at(image: &PeImage<'_>, rva: u32) -> Option<u32> {
     let ptr = image.read_u64(Rva(rva))?;
     let base = image.preferred_image_base();
-    let target = ptr.checked_sub(base).or_else(|| ptr.checked_sub(image.image_base()))?;
+    let target = ptr
+        .checked_sub(base)
+        .or_else(|| ptr.checked_sub(image.image_base()))?;
     let target = u32::try_from(target).ok()?;
     (target != 0 && image.is_code(u64::from(target))).then_some(target)
 }
@@ -140,7 +142,8 @@ fn is_valid_vtable_slot_target(
     let Some(bytes) = image.read(Rva(target), 8) else {
         return false;
     };
-    let mut dec = iced_x86::Decoder::with_ip(64, bytes, u64::from(target), iced_x86::DecoderOptions::NONE);
+    let mut dec =
+        iced_x86::Decoder::with_ip(64, bytes, u64::from(target), iced_x86::DecoderOptions::NONE);
     if !dec.can_decode() {
         return false;
     }
@@ -215,23 +218,27 @@ pub fn discover_static_vtables(
                         reg_rdata[dst] = target.filter(|&r| {
                             r % 8 == 0
                                 && is_readonly_data(image, r)
-                                && read_code_pointer_at(image, r)
-                                    .is_some_and(|t| is_valid_vtable_slot_target(image, t, &known_starts))
+                                && read_code_pointer_at(image, r).is_some_and(|t| {
+                                    is_valid_vtable_slot_target(image, t, &known_starts)
+                                })
                         });
                     } else {
                         reg_rdata[dst] = None;
                     }
                 }
             }
-            Mnemonic::Mov if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register => {
-                if let (Some(dst), Some(src)) = (
-                    gpr_slot(insn.op0_register()),
-                    gpr_slot(insn.op1_register()),
-                ) {
+            Mnemonic::Mov
+                if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register =>
+            {
+                if let (Some(dst), Some(src)) =
+                    (gpr_slot(insn.op0_register()), gpr_slot(insn.op1_register()))
+                {
                     reg_rdata[dst] = reg_rdata[src];
                 }
             }
-            Mnemonic::Mov if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register => {
+            Mnemonic::Mov
+                if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register =>
+            {
                 if let Some(src) = gpr_slot(insn.op1_register()) {
                     if let Some(vt_rva) = reg_rdata[src] {
                         let base = insn.memory_base().full_register();
@@ -414,9 +421,7 @@ pub fn discover_static_vtables(
         let b_anc = ancestors.get(&b);
         a_anc.is_some_and(|s| s.contains(&b))
             || b_anc.is_some_and(|s| s.contains(&a))
-            || a_anc
-                .zip(b_anc)
-                .is_some_and(|(sa, sb)| !sa.is_disjoint(sb))
+            || a_anc.zip(b_anc).is_some_and(|(sa, sb)| !sa.is_disjoint(sb))
     };
 
     let mut icf_shared_rvas = BTreeSet::new();
@@ -626,7 +631,9 @@ pub fn match_structural_vtable_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sledgehammer_scan::testing::{section_rva, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE, SCN_RDATA};
+    use sledgehammer_scan::testing::{
+        section_rva, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE, SCN_RDATA,
+    };
 
     #[test]
     fn discovers_adjacent_vtables_without_rtti_derives_base_hint_and_flags_icf_shared() {
@@ -721,11 +728,23 @@ mod tests {
         let fi = FunctionIndex::from_image(&img);
 
         let scan = discover_static_vtables(&img, &cg, &fi, None);
-        assert_eq!(scan.vtables.len(), 3, "must recover all 3 back-to-back vtables");
+        assert_eq!(
+            scan.vtables.len(),
+            3,
+            "must recover all 3 back-to-back vtables"
+        );
 
         let vb = scan.vtables.iter().find(|v| v.rva == vt_base_rva).unwrap();
-        let vd = scan.vtables.iter().find(|v| v.rva == vt_derived_rva).unwrap();
-        let vu = scan.vtables.iter().find(|v| v.rva == vt_unrelated_rva).unwrap();
+        let vd = scan
+            .vtables
+            .iter()
+            .find(|v| v.rva == vt_derived_rva)
+            .unwrap();
+        let vu = scan
+            .vtables
+            .iter()
+            .find(|v| v.rva == vt_unrelated_rva)
+            .unwrap();
         assert_eq!(vb.slots, vec![text, text + 0x10]);
         assert_eq!(vd.slots, vec![text, text + 0x20, text + 0x30]);
         assert_eq!(vu.slots, vec![text + 0x30]);
