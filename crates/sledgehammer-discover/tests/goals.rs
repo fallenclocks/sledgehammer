@@ -2607,3 +2607,224 @@ fn cli_skill_install_status_and_print_work_atomically_without_bom() {
         .unwrap()
         .contains("MiniRpg.exe"));
 }
+
+#[test]
+fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
+    use std::thread;
+    use std::time::Duration;
+
+    let pe = build_rich_autosig_pe();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    let exe_path = root.join("rich.exe");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&exe_path, &pe.bytes).unwrap();
+
+    let mut opts = Options {
+        root: root.clone(),
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe_path.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    save_to_project(&project, &catalog).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-discover");
+    let proj_s = project.to_str().unwrap();
+    let exe_s = exe_path.to_str().unwrap();
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Propose a single-signature verified Lead on `core.frame_tick` (only 1 road -> NeedsSelfReplication!).
+    let img = sledgehammer_scan::PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let sig_bytes = img.read(sledgehammer_scan::Rva(pe.fn_console), 16).unwrap();
+    let pat_str = sig_bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sig_json = json!({ "kind": "pattern", "pattern": pat_str, "offset": 0 }).to_string();
+    let _ = run_cli(&[
+        "goals",
+        "propose",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--kind",
+        "function",
+        "--rva",
+        &format!("0x{:X}", pe.fn_console),
+        "--sig",
+        &sig_json,
+        "--evidence-kind",
+        "static_anchor",
+        "--source-ref",
+        &format!("fn:0x{:08X}", pe.fn_console),
+        "--summary",
+        "Single pattern lead before self-replication",
+        "--counterevidence",
+        "Checked fn_script and fn_asset; neither matches the console tick pattern.",
+        "--json",
+    ]);
+    let _ = run_cli(&[
+        "goals",
+        "verify",
+        "--project",
+        proj_s,
+        "--exe",
+        exe_s,
+        "--goal",
+        "core.frame_tick",
+        "--json",
+    ]);
+
+    // 1. `goals judge` identifies `needs_self_replication`.
+    let judged = run_cli(&[
+        "goals",
+        "judge",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--json",
+    ]);
+    assert_eq!(
+        judged["judgements"][0]["tier"], "needs_self_replication",
+        "{judged}"
+    );
+
+    // 2. `goals approval-request` bounces with exit code 2 (does NOT pollute inbox!).
+    let bounced = Command::new(bin)
+        .args([
+            "goals",
+            "approval-request",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--summary",
+            "Trying to interrupt user before self-replication",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bounced.status.code(), Some(2), "{bounced:?}");
+    let bounced_json: Value = serde_json::from_slice(&bounced.stdout).unwrap();
+    assert_eq!(bounced_json["outcome"], "bounced");
+    assert_eq!(bounced_json["judgement"]["tier"], "needs_self_replication");
+
+    // 3. AI runs and logs a confirming self-replication -> graduates to `high_confidence_ready`!
+    let rep_log = run_cli(&[
+        "goals",
+        "replication-log",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--strategy",
+        "rival_elimination",
+        "--hypothesis",
+        "Rival helpers should not reference the frame command anchor.",
+        "--command",
+        "goals inspect --rva 0x1000",
+        "--outcome",
+        "confirmed",
+        "--summary",
+        "Confirmed sole caller chain and excluded rival helper functions.",
+        "--evidence-ref",
+        &format!("fn:0x{:08X}", pe.fn_console),
+        "--json",
+    ]);
+    assert_eq!(
+        rep_log["judgement"]["tier"], "high_confidence_ready",
+        "{rep_log}"
+    );
+
+    let queued = run_cli(&[
+        "goals",
+        "approval-request",
+        "--project",
+        proj_s,
+        "--goal",
+        "core.frame_tick",
+        "--summary",
+        "Frame tick corroborated by static anchor and rival elimination",
+        "--json",
+    ]);
+    assert_eq!(queued["outcome"], "queued");
+    assert_eq!(queued["request"]["tier"], "high_confidence_ready");
+    let req_id = queued["request"]["id"].as_str().unwrap().to_owned();
+
+    // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide --all-clear`!
+    let bin_bg = bin.to_owned();
+    let proj_bg = proj_s.to_owned();
+    let exe_bg = exe_s.to_owned();
+    let decider = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        let out = Command::new(&bin_bg)
+            .args([
+                "goals",
+                "approval-decide",
+                "--project",
+                &proj_bg,
+                "--all-clear",
+                "--exe",
+                &exe_bg,
+                "--reason",
+                "Approved clear batch on fixture build",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "batch decide failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+
+    let waited = run_cli(&[
+        "goals",
+        "approvals",
+        "--project",
+        proj_s,
+        "--request-id",
+        &req_id,
+        "--wait",
+        "--timeout-secs",
+        "10",
+        "--json",
+    ]);
+    decider.join().unwrap();
+    assert_eq!(waited["timed_out"], false, "{waited}");
+    assert_eq!(
+        waited["queue"]["decided"][0]["decision"]["decision"],
+        "approved"
+    );
+
+    // Verify `goals.json` now shows Approved and `approvals/requests.jsonl` & `decisions.jsonl` have no UTF-8 BOM.
+    let (final_cat, _) = open_or_init_project(&project).unwrap();
+    assert_eq!(
+        final_cat.get("core.frame_tick").unwrap().status,
+        sledgehammer_discover::goals::GoalStatus::Approved
+    );
+    for file in ["replications.jsonl", "requests.jsonl", "decisions.jsonl"] {
+        let raw = fs::read(project.join("approvals").join(file)).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "{file} had BOM");
+    }
+}

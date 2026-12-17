@@ -33,7 +33,7 @@ pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTE
 
 use crate::{directed, live, LiveLink, Session};
 
-/// The 10 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 14 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
@@ -43,6 +43,10 @@ pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "decompile_target",
     "propose_candidate",
     "verify_candidates",
+    "judge_goal",
+    "record_replication",
+    "request_approval",
+    "check_approvals",
     "plan_live_check",
     "export_preview",
 ];
@@ -256,10 +260,9 @@ impl GoalsServer {
     pub fn activity_tool(&self, name: &str) -> Option<Tool> {
         if self.advertises(name) {
             Some(match name {
-                "plan_live_check" => Tool::NextExperiment,
-                "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target" => {
-                    Tool::ExplainEvidence
-                }
+                "plan_live_check" | "judge_goal" => Tool::NextExperiment,
+                "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target"
+                | "check_approvals" => Tool::ExplainEvidence,
                 _ => Tool::Research,
             })
         } else {
@@ -371,7 +374,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (10 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target -> propose_candidate -> verify_candidates. Proposals only move goals to Lead; only the maintainer can Approve.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (14 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         init
@@ -409,6 +412,10 @@ impl GoalsServer {
             "decompile_target" => self.workspace.decompile_target(&args),
             "propose_candidate" => self.workspace.propose_candidate(&args),
             "verify_candidates" => self.workspace.verify_candidates(&args),
+            "judge_goal" => self.workspace.judge_goals(&args),
+            "record_replication" => self.workspace.record_replication(&args, "mcp"),
+            "request_approval" => self.workspace.request_approval(&args, "mcp"),
+            "check_approvals" => self.workspace.check_approvals(&args),
             "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
@@ -975,6 +982,99 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "judge_goal",
+            "description": "Run the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) on one goal or all open goals, returning corroboration roads, blockers, and concrete self-replication checks to execute before escalating.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string", "description": "Optional single goal ID; omit to evaluate all non-Approved goals." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "record_replication",
+            "description": "Log an autonomous self-replication or falsification attempt into <project>/approvals/replications.jsonl and return the updated deterministic judgement tier.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "strategy": {
+                        "type": "string",
+                        "enum": [
+                            "ghidra_pcode",
+                            "struct_slice",
+                            "orthogonal_signature",
+                            "rival_elimination",
+                            "live_watchpoint",
+                            "live_action_trace",
+                            "live_registry_pack",
+                            "custom_probe"
+                        ]
+                    },
+                    "hypothesis": { "type": "string", "minLength": 10, "maxLength": 400 },
+                    "command": { "type": "string", "minLength": 2, "maxLength": 300 },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["confirmed", "inconclusive", "failed", "blocked_by_hazard", "needs_live_session"]
+                    },
+                    "summary": { "type": "string", "minLength": 6, "maxLength": 600 },
+                    "evidence_refs": { "type": "array", "items": { "type": "string" } },
+                    "suggested_human_test": { "type": "string", "minLength": 10, "maxLength": 400 }
+                },
+                "required": ["goal_id", "strategy", "hypothesis", "command", "outcome", "summary"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "request_approval",
+            "description": "Submit a goal through the deterministic 4-stage judge to queue an approval request into <project>/approvals/requests.jsonl. Bounces needs_more_research and needs_self_replication without interrupting the human; queues high_confidence_ready for quiet 1-click batch approval or escalates post-replication needs_human_judgement (requiring testing_suggestions). Never approves a goal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["approve_goal", "confirm_live", "reopen_hold"] },
+                    "summary": { "type": "string", "minLength": 8, "maxLength": 600 },
+                    "counterevidence": { "type": "string", "minLength": 24, "maxLength": 600 },
+                    "rival_options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "rva": { "description": "Rival RVA or field offset (hex string or integer)." },
+                                "label": { "type": "string" },
+                                "summary": { "type": "string" }
+                            },
+                            "required": ["rva", "label", "summary"]
+                        }
+                    },
+                    "testing_suggestions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Concrete plain-English test suggestions (required when escalating to needs_human_judgement)."
+                    }
+                },
+                "required": ["goal_id", "summary"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "check_approvals",
+            "description": "Inspect the project's live HITL approval queue (<project>/approvals/requests.jsonl and decisions.jsonl) to see pending batch/decision items and maintainer decisions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pending_only": { "type": "boolean" },
+                    "request_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "plan_live_check",

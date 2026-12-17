@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod approvals;
 pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;
