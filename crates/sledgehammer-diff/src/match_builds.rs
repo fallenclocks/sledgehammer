@@ -1398,15 +1398,25 @@ pub(crate) fn match_harvested(
     old_fns.sort_unstable_by_key(|f| f.rva);
     let mut new_fns: Vec<&FunctionRecord> = new.db.functions.iter().collect();
     new_fns.sort_unstable_by_key(|f| f.rva);
-    run_matcher(
+    let trust = sledgehammer_scan::rtti::assess_rtti_trust_pair(
+        &old.db.build,
+        &old.rtti_classes,
+        &new.db.build,
+        &new.rtti_classes,
+    );
+    let held_out: &[MatchReason] = if trust.trust.allows_rtti_slot_road() {
+        &[]
+    } else {
+        &[MatchReason::ExactRttiSlot]
+    };
+    run_passes_without(
         old_fns,
         new_fns,
         Some(&old.call_graph),
         &new.call_graph,
-        old.db.build.clone(),
-        new.db.build.clone(),
-        false,
+        held_out,
     )
+    .finalize_report(old.db.build.clone(), new.db.build.clone(), false)
     .0
 }
 

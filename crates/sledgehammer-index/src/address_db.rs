@@ -182,13 +182,15 @@ pub struct AddressDb {
     pub counts: AddressDbCounts,
 }
 
-/// Internal cross-crate harvested address DB and call graph pair.
+/// Internal cross-crate harvested address DB, call graph, and RTTI classes.
 #[doc(hidden)]
 pub struct HarvestedImage {
     /// Harvested address database.
     pub db: AddressDb,
     /// Harvested call graph.
     pub call_graph: CallGraph,
+    /// Enumerated RTTI classes (used for two-build RTTI trust assessment, `S-01`).
+    pub rtti_classes: Vec<sledgehammer_scan::rtti::RttiClass>,
 }
 
 #[inline]
@@ -1094,7 +1096,11 @@ pub fn harvest_image_for_db(
         counts,
     };
 
-    Ok(HarvestedImage { db, call_graph })
+    Ok(HarvestedImage {
+        db,
+        call_graph,
+        rtti_classes: catalog.classes,
+    })
 }
 
 /// Starts that a direct call, an RTTI vtable slot or a registry entry points at: the

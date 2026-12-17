@@ -35,6 +35,8 @@ Private offline projects (share only the report's counts.json):
                                         read fingerprinted reflection metadata JSONL
   investigate --project <project> [--function <sha256+0xRVA> | --cursor <cursor>] [--limit N]
   structure --project <project> --function <sha256+0xRVA> [--depth 1|2] [--exe <path>] [--annotations <json>]
+  rtti-trust --exe <game.exe> [--against <other.exe>] [--out <trust.json>] [--json]
+                                        classify RTTI type-name trust (sledgehammer.rtti-trust/1)
   rtti-targets (--exe <game.exe> | --harvest <harvest.json>) [--max-functions N]
         [--out <targets.json>] [--json]
                                         extract deterministic RTTI virtual-method seeds
@@ -495,6 +497,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "lifecycle" {
         return run_lifecycle(rest);
+    }
+    if command == "rtti-trust" {
+        return run_rtti_trust(rest);
     }
     if command == "rtti-targets" {
         return run_rtti_targets(rest);
@@ -2485,6 +2490,85 @@ fn write_pretty_json_file<T: Serialize>(out_file: &str, value: &T) -> Result<(),
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     std::fs::write(out_p, bytes).map_err(|e| format!("{out_file}: {e}"))
+}
+
+fn run_rtti_trust(args: &[String]) -> Result<ExitCode, String> {
+    use sledgehammer_scan::rtti::{assess_rtti_trust, assess_rtti_trust_pair};
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut flags = std::collections::BTreeMap::<&str, &str>::new();
+    let mut json = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        if !flag.starts_with("--") {
+            return Err(format!("unexpected positional argument for rtti-trust: {flag}"));
+        }
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if !matches!(flag, "--exe" | "--against" | "--out") {
+            return Err(format!("unknown flag for rtti-trust: {flag}"));
+        }
+        if flags.insert(flag, value).is_some() {
+            return Err(format!("duplicate flag for rtti-trust: {flag}"));
+        }
+    }
+    let exe_path = flags
+        .get("--exe")
+        .ok_or_else(|| "rtti-trust requires --exe <game.exe>".to_owned())?;
+    let bytes = std::fs::read(exe_path).map_err(|e| format!("cannot read {exe_path}: {e}"))?;
+    let sha = file_sha256(&bytes);
+    let image = PeImage::from_file_bytes(&bytes).map_err(|e| format!("cannot parse {exe_path}: {e}"))?;
+    let classes = enumerate_classes(&image, 512);
+
+    let report = if let Some(other_path) = flags.get("--against") {
+        let other_bytes =
+            std::fs::read(other_path).map_err(|e| format!("cannot read {other_path}: {e}"))?;
+        let other_sha = file_sha256(&other_bytes);
+        let other_image = PeImage::from_file_bytes(&other_bytes)
+            .map_err(|e| format!("cannot parse {other_path}: {e}"))?;
+        let other_classes = enumerate_classes(&other_image, 512);
+        assess_rtti_trust_pair(&sha, &classes, &other_sha, &other_classes)
+    } else {
+        assess_rtti_trust(&sha, &classes)
+    };
+
+    let serialized = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("cannot serialize rtti-trust report: {e}"))?;
+    if let Some(out_path) = flags.get("--out") {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(out_path, format!("{serialized}\n"))
+            .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+    }
+    if json {
+        println!("{serialized}");
+    } else {
+        println!(
+            "rtti-trust: {:?} (descriptors={} demangle={} opaque={} roads={})",
+            report.trust,
+            report.descriptors,
+            report.names_demangle,
+            report.names_opaque,
+            report.roads_enabled.join(",")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_rtti_targets(args: &[String]) -> Result<ExitCode, String> {
