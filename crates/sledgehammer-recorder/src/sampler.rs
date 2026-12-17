@@ -589,9 +589,6 @@ fn run(
     let qpc_ok = unsafe {
         QueryPerformanceCounter(&mut qpc_now) != 0 && QueryPerformanceFrequency(&mut qpc_freq) != 0
     };
-    if qpc_ok && qpc_now > 0 && qpc_freq > 0 {
-        out.qpc_anchor(0, qpc_now as u64, qpc_freq as u64)?;
-    }
     out.event(
         0,
         "record",
@@ -603,6 +600,9 @@ fn run(
             cfg.max_depth
         ),
     )?;
+    if qpc_ok && qpc_now > 0 && qpc_freq > 0 {
+        out.qpc_anchor(0, qpc_now as u64, qpc_freq as u64)?;
+    }
 
     let words = (cfg.stack_copy + SLACK).div_ceil(16);
     let mut sampler = Sampler {

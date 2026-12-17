@@ -384,10 +384,17 @@ impl CallGraph {
         map.get(&rva).into_iter().flatten().copied()
     }
 
-    /// Functions `function` calls directly.
+    /// Functions `function` calls directly (or the collapsed target when `function` is a
+    /// single-jump direct thunk).
     #[must_use]
     pub fn callees(&self, function: Rva) -> Vec<Rva> {
-        Self::get(&self.callees, function)
+        let mut out = Self::get(&self.callees, function);
+        if out.is_empty() {
+            if let Some(&target) = self.thunk_aliases.get(&function.0) {
+                out.push(Rva(target));
+            }
+        }
+        out
     }
 
     /// Functions that call `function` directly.

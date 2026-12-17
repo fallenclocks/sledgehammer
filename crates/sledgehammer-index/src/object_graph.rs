@@ -996,45 +996,28 @@ pub fn propagate_pointers(
                             continue;
                         };
                         let callee_key = (callee_rva, arg.arg_index);
+                        let Some(callee_state) = snapshot.get(&callee_key) else {
+                            continue;
+                        };
+                        if callee_state.conflicting || ever_conflicted.contains_key(&callee_key) {
+                            continue;
+                        }
+                        let Some(ref target_type) = callee_state.resolved else {
+                            continue;
+                        };
                         let caller_key = (func.entry_rva, caller_param);
-
-                        // Direction 1 (callee -> caller): typed callee parameter informs caller param.
-                        if let Some(callee_state) = snapshot.get(&callee_key) {
-                            if !callee_state.conflicting
-                                && !ever_conflicted.contains_key(&callee_key)
-                                && !ever_conflicted.contains_key(&caller_key)
-                            {
-                                if let Some(ref target_type) = callee_state.resolved {
-                                    let candidate_hop = callee_state.hop.saturating_add(1);
-                                    if candidate_hop <= max_hops {
-                                        let entry = next_propagated
-                                            .entry(caller_key)
-                                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
-                                        entry.0.insert(target_type.clone());
-                                        entry.1 = entry.1.min(candidate_hop);
-                                    }
-                                }
-                            }
+                        if ever_conflicted.contains_key(&caller_key) {
+                            continue;
                         }
-
-                        // Direction 2 (caller -> callee): typed caller argument informs direct callee param.
-                        if let Some(caller_state) = snapshot.get(&caller_key) {
-                            if !caller_state.conflicting
-                                && !ever_conflicted.contains_key(&caller_key)
-                                && !ever_conflicted.contains_key(&callee_key)
-                            {
-                                if let Some(ref source_type) = caller_state.resolved {
-                                    let candidate_hop = caller_state.hop.saturating_add(1);
-                                    if candidate_hop <= max_hops {
-                                        let entry = next_propagated
-                                            .entry(callee_key)
-                                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
-                                        entry.0.insert(source_type.clone());
-                                        entry.1 = entry.1.min(candidate_hop);
-                                    }
-                                }
-                            }
+                        let candidate_hop = callee_state.hop.saturating_add(1);
+                        if candidate_hop > max_hops {
+                            continue;
                         }
+                        let entry = next_propagated
+                            .entry(caller_key)
+                            .or_insert_with(|| (BTreeSet::new(), candidate_hop));
+                        entry.0.insert(target_type.clone());
+                        entry.1 = entry.1.min(candidate_hop);
                     }
                 }
             }

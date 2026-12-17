@@ -30,7 +30,7 @@ fn fixture(algorithm: Algorithm) -> (Vec<Row>, Vec<Key>) {
 
 #[test]
 fn measured_support_is_independent_of_order_and_duplicate_inputs() {
-    for algorithm in [Algorithm::Joaat, Algorithm::Fnv1a64] {
+    for algorithm in [Algorithm::Joaat, Algorithm::Fnv1a64, Algorithm::Xxh3_64] {
         let (mut rows, mut keys) = fixture(algorithm);
         let report = match_keys(&rows, &keys).unwrap();
         let trial = report
@@ -43,7 +43,11 @@ fn measured_support_is_independent_of_order_and_duplicate_inputs() {
             (trial.ids, trial.outputs, trial.training, trial.held_out),
             (9, 9, 6, 3)
         );
-        assert_eq!(report.trials.len(), if algorithm.is_32() { 5 } else { 2 });
+        let expected_trials = Algorithm::ALL
+            .iter()
+            .filter(|a| a.is_32() == algorithm.is_32())
+            .count();
+        assert_eq!(report.trials.len(), expected_trials);
         assert!(report
             .trials
             .iter()
