@@ -5,59 +5,18 @@
 use serde::{Deserialize, Serialize};
 
 use sledgehammer_discover::engine_pack::recipe::{Invariant, Step};
+pub use sledgehammer_discover::watch_promote::{
+    access_form, Access, AccessForm, WatchKind, WatchSpec, PIPE_NAME, WATCH_SLOTS,
+};
 use sledgehammer_trace::script::Script;
 
 use crate::memscan::{Filter, ValueType};
 
-/// Default pipe name (without the `\\.\pipe\` prefix).
-pub const PIPE_NAME: &str = "sledgehammer-live";
-/// Hardware watchpoints a CPU has.
-pub const WATCH_SLOTS: usize = 4;
 /// Most frames kept per watchpoint hit.
 pub const HIT_FRAMES: usize = 8;
 /// Longest script one `play` request may carry: an action or a short sequence, never
 /// an unattended hour.
 pub const MAX_LIVE_PLAY_MS: u64 = 10 * 60 * 1000;
-
-/// What a watchpoint fires on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum WatchKind {
-    /// Writes only.
-    #[default]
-    Write,
-    /// Reads and writes.
-    Access,
-}
-
-/// One address to watch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchSpec {
-    /// Address in the game process, aligned to `len`.
-    pub addr: u64,
-    /// 1, 2, 4 or 8 bytes.
-    pub len: u8,
-    /// Writes or any access.
-    #[serde(default)]
-    pub kind: WatchKind,
-}
-
-impl WatchSpec {
-    /// Why the CPU cannot watch this, if it cannot.
-    #[must_use]
-    pub fn problem(&self) -> Option<String> {
-        if !matches!(self.len, 1 | 2 | 4 | 8) {
-            return Some(format!("len {} must be 1, 2, 4 or 8", self.len));
-        }
-        if self.addr == 0 || !self.addr.is_multiple_of(u64::from(self.len)) {
-            return Some(format!(
-                "address {:#x} must be non-zero and aligned to {}",
-                self.addr, self.len
-            ));
-        }
-        None
-    }
-}
 
 /// The DR7 value that arms `slots` (index = debug register 0 to 3), local enables only.
 #[must_use]
@@ -205,63 +164,6 @@ pub struct Hit {
     /// decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Access>,
-}
-
-/// How the accessing instruction addressed the watched value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessForm {
-    /// `[reg + offset]`: a field of an object (a class when `class` is set).
-    Field,
-    /// `[base + index * scale + offset]`: an element of an array (often one of several
-    /// parallel arrays, one per property, indexed by entity).
-    Array,
-    /// `[rip + d]`: a global in the game module.
-    Global,
-    /// Anything else (string instructions, absolute addresses).
-    Other,
-}
-
-/// The instruction that touched a watched value, decoded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Access {
-    /// RVA of the instruction.
-    pub insn_rva: u32,
-    /// The instruction in Intel syntax.
-    pub text: String,
-    /// The addressing form.
-    pub form: AccessForm,
-    /// Base register and its value at the first hit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<(String, u64)>,
-    /// Index register and its value at the first hit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index: Option<(String, u64)>,
-    /// Index scale (1 when there is no index).
-    pub scale: u32,
-    /// Displacement: the field offset for [`AccessForm::Field`].
-    pub offset: i64,
-    /// For [`AccessForm::Global`]: the global's RVA.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_rva: Option<u32>,
-    /// For [`AccessForm::Field`]: the object's class (decorated RTTI name), when its
-    /// first pointer is a vtable of the game module.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<String>,
-    /// That vtable's RVA.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vtable_rva: Option<u32>,
-}
-
-/// Classifies a memory operand. `base` is `None` for RIP-relative or absolute forms.
-#[must_use]
-pub fn access_form(rip_relative: bool, has_base: bool, has_index: bool) -> AccessForm {
-    match (rip_relative, has_base, has_index) {
-        (true, _, _) => AccessForm::Global,
-        (false, true, false) => AccessForm::Field,
-        (false, _, true) => AccessForm::Array,
-        _ => AccessForm::Other,
-    }
 }
 
 /// Counters of a watch.

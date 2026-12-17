@@ -465,7 +465,9 @@ impl GoalWorkspace {
         }
     }
 
-    fn label_for_rva(&self, rva: u32) -> Option<String> {
+    /// Returns the best available project label for `rva`, honoring `--redact` mode.
+    #[must_use]
+    pub fn label_for_rva(&self, rva: u32) -> Option<String> {
         if let Some(lib) = self.library_labels.get(&rva) {
             return Some(if self.redact {
                 "[middleware]".to_owned()
