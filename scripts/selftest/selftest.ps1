@@ -124,6 +124,11 @@
   first in-process harvest pass (record.harvest) finishes instead of waiting for a full
   recording session.
 
+.PARAMETER WatchOnly
+  Record scenario: lightweight live-watchpoint mode. Opens \\.\pipe\sledgehammer-live
+  (memscan + DR0..=DR3 hardware watchpoints) without starting the 1 kHz stack sampler,
+  preserving full FPS and avoiding VEH collisions in engines such as Unreal Engine 5.
+
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
   (default 5000).
@@ -158,6 +163,7 @@ param(
     [switch]$RecordAddressDb,
     [switch]$RecordLiveRegistries,
     [switch]$HarvestOnly,
+    [switch]$WatchOnly,
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$NoOpen,
@@ -175,6 +181,7 @@ $script:RecordStructureEnabled = [bool]$RecordStructure
 $script:RecordAddressDbEnabled = [bool]$RecordAddressDb
 $script:RecordLiveRegistriesEnabled = [bool]$RecordLiveRegistries
 $script:HarvestOnlyEnabled = [bool]$HarvestOnly
+$script:WatchOnlyEnabled = [bool]$WatchOnly
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
@@ -197,6 +204,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         }
         if ($script:HarvestOnlyEnabled) {
             $plan.harvest_only = $true
+        }
+        if ($script:WatchOnlyEnabled) {
+            $plan.watch_only = $true
         }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')
@@ -272,6 +282,18 @@ if ($HarvestOnly -and -not ($Scenario -contains 'record')) {
 if ($HarvestOnly -and $HarvestSeconds -eq 0) {
     Stop-WithMessage '-HarvestOnly requires -HarvestSeconds > 0.'
 }
+if ($WatchOnly -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-WatchOnly goes with -Scenario record.'
+}
+if ($WatchOnly -and $HarvestOnly) {
+    Stop-WithMessage '-WatchOnly and -HarvestOnly do not go together.'
+}
+if ($WatchOnly -and $AiSession) {
+    Stop-WithMessage '-WatchOnly and -AiSession do not go together.'
+}
+if ($WatchOnly -and $PlayScript) {
+    Stop-WithMessage '-WatchOnly and -PlayScript do not go together.'
+}
 if ($RecordAddressDb -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordAddressDb has no effect when -HarvestSeconds is 0.'
 }
@@ -341,7 +363,7 @@ if ($prof.CrashReporterHint -and ($Scenario -contains 'crash')) { Write-Warn2 $p
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Game
 $runDir = Join-Path $OutDir $runId
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery; AiSession = [bool]$AiSession; HarvestOnly = [bool]$HarvestOnly }
+$ctx = @{ Profile = $prof; ExePath = $exePath; SteamRoot = $steamRoot; Paths = $paths; Bins = $bins; RunDir = $runDir; RecordMinutes = $RecordMinutes; PlayScript = $PlayScript; PlayStartNow = [bool]$PlayStartNow; HarvestSeconds = $HarvestSeconds; HarvestEvery = $HarvestEvery; AiSession = [bool]$AiSession; HarvestOnly = [bool]$HarvestOnly; WatchOnly = [bool]$WatchOnly }
 $rows = @()
 try {
     foreach ($sc in $Scenario) {

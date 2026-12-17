@@ -30,12 +30,12 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
-    PAGE_WRITECOPY,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -291,9 +291,12 @@ fn query(addr: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 
 impl ProcessMemory {
     fn writable(&self, mbi: &MEMORY_BASIC_INFORMATION) -> bool {
+        // Skip guard, no-access, uncached, and write-combined pages (such as DX12 GPU
+        // upload buffers): CPU reads from PAGE_WRITECOMBINE bypass caches and stall at
+        // ~10 MB/s, and gameplay structs never reside in GPU upload memory.
         mbi.State == MEM_COMMIT
             && mbi.Protect & WRITABLE != 0
-            && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+            && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0
             && (mbi.Type == MEM_PRIVATE
                 || (mbi.Type == MEM_IMAGE && mbi.AllocationBase as u64 == self.module.0))
     }
@@ -456,17 +459,24 @@ fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
         ValueType::F32 => (value as f32).to_le_bytes().to_vec(),
         ValueType::F64 => value.to_le_bytes().to_vec(),
     };
-    let (src, len) = (bytes.as_ptr(), bytes.len());
-    let status = sledgehammer_seh::guarded(c"sledgehammer_recorder", c"live_write", -1, || {
-        // SAFETY: A committed, writable page of game data per the query above; a race is
-        // caught by the guard. `src` is our own buffer of `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src, addr as *mut u8, len) };
-        0
-    });
-    if status == 0 {
+    let mut written = 0usize;
+    // SAFETY: `bytes` is valid for `bytes.len()` readable bytes; the kernel checks the
+    // destination range and fails the call cleanly rather than faulting into an engine VEH.
+    let ok = unsafe {
+        WriteProcessMemory(
+            GetCurrentProcess(),
+            addr as *mut std::ffi::c_void,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &raw mut written,
+        )
+    };
+    if ok != 0 && written == bytes.len() {
         Ok(())
     } else {
-        Err(format!("writing {addr:#x} faulted"))
+        Err(format!(
+            "writing {addr:#x} failed (kernel rejected address)"
+        ))
     }
 }
 

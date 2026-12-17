@@ -465,6 +465,22 @@ impl TestCore {
             }
             Err(e) => self.case(RECORD_LIVE, Status::Fail, &format!("could not start: {e}")),
         }
+        if self.plan.watch_only {
+            if self.live.is_some() {
+                self.case(
+                    RECORD_STARTED,
+                    Status::Pass,
+                    "watch-only mode: opened live watchpoint pipe; skipped 1 kHz stack sampler",
+                );
+            } else {
+                self.case(
+                    RECORD_STARTED,
+                    Status::Fail,
+                    "watch-only mode: live watchpoint pipe failed to start",
+                );
+            }
+            return;
+        }
         let mut cfg = RecorderConfig::new(out.clone(), exe);
         cfg.window_ms = self.plan.record_window_ms;
         cfg.exe_sha256 = self.exe_sha256.clone();
@@ -695,6 +711,11 @@ impl TestCore {
                 Status::Skip,
                 "harvest-only mode: 1 kHz stack sampler disabled".to_string(),
             )
+        } else if self.plan.watch_only {
+            (
+                Status::Skip,
+                "watch-only mode: 1 kHz stack sampler disabled".to_string(),
+            )
         } else {
             match &self.recorder {
                 Some(r) => {
@@ -711,6 +732,14 @@ impl TestCore {
                 RECORD_SCRIPT,
                 Status::Skip,
                 "harvest-only mode: no play script",
+            );
+            return;
+        }
+        if self.plan.watch_only {
+            self.case(
+                RECORD_SCRIPT,
+                Status::Skip,
+                "watch-only mode: no play script",
             );
             return;
         }

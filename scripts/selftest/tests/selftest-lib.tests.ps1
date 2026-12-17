@@ -428,6 +428,25 @@ Assert-That (@($rows | Where-Object { $_.id -eq 'record.harvest_file' -and $_.st
 $rowsMissing = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'wm_close'; Lines = $harvestOnlyLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @(); HarvestSeconds = 15; HarvestOnly = $true })
 Assert-That ((Get-RunVerdict $rowsMissing) -eq 'FAIL') 'a harvest-only run without a harvest file fails'
 
+$watchOnlyLines = Lines @(
+    '{"type":"run_start","scenario":"record","cases":["plan.read","record.started","present.frames","record.sampling","record.script"],"nonce":"n"}',
+    '{"type":"case","id":"plan.read","status":"PASS","detail":"record","nonce":"n"}',
+    '{"type":"case","id":"record.live","status":"PASS","detail":"\\\\.\\pipe\\sledgehammer-live open","nonce":"n"}',
+    '{"type":"case","id":"record.started","status":"PASS","detail":"watch-only mode","nonce":"n"}',
+    '{"type":"case","id":"present.frames","status":"PASS","detail":"600 ticks","nonce":"n"}',
+    '{"type":"case","id":"record.sampling","status":"SKIP","detail":"watch-only mode","nonce":"n"}',
+    '{"type":"case","id":"record.script","status":"SKIP","detail":"watch-only mode","nonce":"n"}',
+    '{"type":"done","frame":600,"nonce":"n"}',
+    '{"type":"shutdown","frame":600,"nonce":"n"}'
+)
+$rowsWatch = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'already exited'; Lines = $watchOnlyLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @(); HarvestSeconds = 0; HarvestOnly = $false; WatchOnly = $true })
+Assert-That ((Get-RunVerdict $rowsWatch) -eq 'PASS') 'a watch-only run without a trace passes when record.live passed'
+Assert-That (@($rowsWatch | Where-Object { $_.id -eq 'record.file' -and $_.status -eq 'SKIP' }).Count -eq 1) 'watch-only skips record.file'
+Assert-That (@($rowsWatch | Where-Object { $_.id -eq 'record.live' -and $_.status -eq 'PASS' }).Count -eq 1) 'watch-only reports record.live pass'
+$rowsWatchMissingLive = Get-LaunchRows ([pscustomobject]@{ Scenario = 'record'; Outcome = 'done'; ExitCode = 0; Note = ''; Close = 'already exited'; Lines = $harvestOnlyLines; CrashCheck = $null; Dir = 'd'; Traces = @(); Harvests = @(); HarvestSeconds = 0; HarvestOnly = $false; WatchOnly = $true })
+Assert-That ((Get-RunVerdict $rowsWatchMissingLive) -eq 'FAIL') 'a watch-only run without record.live fails'
+Assert-That (@($rowsWatchMissingLive | Where-Object { $_.id -eq 'record.live' -and $_.status -eq 'FAIL' }).Count -eq 1) 'watch-only flags missing record.live as FAIL'
+
 Write-Host ''
 Write-Host "$($script:count - $script:failures) of $($script:count) passed"
 if ($script:failures -gt 0) { exit 1 }

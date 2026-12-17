@@ -47,6 +47,12 @@
   (harvest_image + optional structure/address-db/live-registries) and closes the game
   automatically so you can feed the output straight into `sledgehammer-discover run --harvest`.
 
+.PARAMETER WatchOnly
+  Lightweight live-watchpoint mode: opens \\.\pipe\sledgehammer-live for `goals watch`
+  memory scanning and DR0..=DR3 hardware watchpoints without starting the 1 kHz stack
+  sampler, keeping full FPS and avoiding VEH collisions in Unreal Engine 5. Defaults
+  -HarvestSeconds to 0 unless explicitly set.
+
 .PARAMETER EnginePack
   Optional engine pack JSON to check hazards against before launching (in addition to
   all packs under packs\*.json).
@@ -98,6 +104,7 @@ param(
     [switch]$RecordAddressDb = $true,
     [switch]$RecordLiveRegistries = $true,
     [switch]$HarvestOnly,
+    [switch]$WatchOnly,
     [string]$EnginePack = '',
     [string]$Title = '',
     [ValidateRange(1, 50000)]
@@ -129,6 +136,7 @@ if (-not $Exe -and -not $Game -and -not $GameProfile) {
 $resolvedExe = ''
 $gameDir = ''
 $exeRel = ''
+$identifyRoot = ''
 if ($Exe) {
     if (-not (Test-Path -LiteralPath $Exe)) {
         throw "Executable not found: $Exe"
@@ -153,6 +161,19 @@ if ($Exe) {
     } else {
         $gameDir = $parent
         $exeRel = $leaf
+    }
+
+    $identifyRoot = $gameDir
+    if ($resolvedExe -imatch '[\\/]Binaries[\\/]Win64[\\/][^\\/]+$') {
+        $projDir = Split-Path -Parent (Split-Path -Parent $parent)
+        $installCandidate = if ($projDir) { Split-Path -Parent $projDir } else { '' }
+        if ($projDir -and (Test-Path -LiteralPath (Join-Path $projDir 'Engine'))) {
+            $identifyRoot = $projDir
+        } elseif ($installCandidate -and (Test-Path -LiteralPath (Join-Path $installCandidate 'Engine'))) {
+            $identifyRoot = $installCandidate
+        } elseif ($projDir) {
+            $identifyRoot = $projDir
+        }
     }
 }
 
@@ -189,8 +210,8 @@ if ($resolvedExe) {
         foreach ($pf in $packFiles) {
             $idArgs += @('--pack', $pf)
         }
-        if ($gameDir) {
-            $idArgs += @('--install', $gameDir)
+        if ($identifyRoot) {
+            $idArgs += @('--install', $identifyRoot)
         }
         if ($Title) {
             $idArgs += @('--title', $Title)
@@ -221,6 +242,17 @@ if ($resolvedExe) {
     }
 }
 
+if ($HarvestOnly -and $WatchOnly) {
+    throw '-HarvestOnly and -WatchOnly do not go together.'
+}
+if ($WatchOnly) {
+    if (-not $PSBoundParameters.ContainsKey('HarvestSeconds')) {
+        $HarvestSeconds = 0
+    }
+    if (-not $PSBoundParameters.ContainsKey('HarvestEvery')) {
+        $HarvestEvery = 0
+    }
+}
 if ($HarvestOnly) {
     if (-not $PSBoundParameters.ContainsKey('Duration')) {
         $Duration = 300
@@ -269,10 +301,11 @@ if ($GameProfile) { $params.GameProfile = $GameProfile } else { $params.Game = $
 if ($gameDir) { $params.GameDir = $gameDir }
 if ($exeRel) { $params.ExeRel = $exeRel }
 if ($BinDir) { $params.BinDir = $BinDir }
-if ([bool]$RecordStructure) { $params.RecordStructure = $true }
-if ([bool]$RecordAddressDb) { $params.RecordAddressDb = $true }
-if ([bool]$RecordLiveRegistries) { $params.RecordLiveRegistries = $true }
+if ([bool]$RecordStructure -and $HarvestSeconds -gt 0) { $params.RecordStructure = $true }
+if ([bool]$RecordAddressDb -and $HarvestSeconds -gt 0) { $params.RecordAddressDb = $true }
+if ([bool]$RecordLiveRegistries -and $HarvestSeconds -gt 0) { $params.RecordLiveRegistries = $true }
 if ([bool]$HarvestOnly) { $params.HarvestOnly = $true }
+if ([bool]$WatchOnly) { $params.WatchOnly = $true }
 if ([bool]$RecordAudio) { $params.RecordAudio = $true }
 if ($PlayScript) { $params.PlayScript = $PlayScript }
 if ([bool]$PlayStartNow) { $params.PlayStartNow = $true }
@@ -359,21 +392,32 @@ if ($newRun -and $newRun.Count -gt 0) {
 
     Write-Host ''
     Write-Host '==> Offline next steps' -ForegroundColor Cyan
-    $hybridCmd = "`"$discoverExe`" run $rootArg --out $projectOutArg --exe $exeArg --exe-only --harvest $harvestArg"
-    if ($liveRegArg) { $hybridCmd += " --live-registries $liveRegArg" }
-    if ($EnginePack) { $hybridCmd += " --engine-pack `"$EnginePack`"" }
-    if (-not $HarvestOnly) { $hybridCmd += " --recordings `"$runDir`"" }
-    Write-Host '  0. Index in Hybrid Dump-First Offline Mode (using the verified single-boot harvest):'
-    Write-Host "     $hybridCmd"
-    if ($wavFile -or $audioSidecar -or [bool]$RecordAudio) {
-        Write-Host '  1. Transcribe narration audio offline (e.g. whisper) and align with trace:'
-        Write-Host "     whisper $wavArg --model small --output_format json --output_dir `"$recordDir`""
-        Write-Host "     `"$discoverExe`" narration-align --trace $traceArg --transcript $transcriptArg --audio-sync $audioArg --audio-wav $wavArg --out-json $alignedJsonArg --out-html $alignedHtmlArg"
+    if ($WatchOnly -and -not $harvestFile) {
+        Write-Host '  0. Judge live-promoted watchpoint goals and queue high-confidence approvals:'
+        Write-Host "     `"$discoverExe`" goals judge --project <project-dir>"
+        Write-Host "     `"$discoverExe`" goals approval-request --project <project-dir> --goal <goal-id> --summary `"Verified live watchpoint field`""
+        Write-Host '  1. Review in Sledgehammer Desktop (Step 3 Approval Inbox) or via CLI:'
+        Write-Host "     `"$discoverExe`" goals approvals --project <project-dir>"
+        Write-Host "     `"$discoverExe`" goals approval-decide --project <project-dir> --all-clear --reason `"Reviewed live evidence`" --exe $exeArg"
+        Write-Host '  2. Export verified public package & field specs:'
+        Write-Host "     `"$discoverExe`" goals export --project <project-dir> --exe $exeArg --out <export-dir>"
+    } else {
+        $hybridCmd = "`"$discoverExe`" run $rootArg --out $projectOutArg --exe $exeArg --exe-only --harvest $harvestArg"
+        if ($liveRegArg) { $hybridCmd += " --live-registries $liveRegArg" }
+        if ($EnginePack) { $hybridCmd += " --engine-pack `"$EnginePack`"" }
+        if (-not $HarvestOnly -and -not $WatchOnly) { $hybridCmd += " --recordings `"$runDir`"" }
+        Write-Host '  0. Index in Hybrid Dump-First Offline Mode (using the verified single-boot harvest):'
+        Write-Host "     $hybridCmd"
+        if ($wavFile -or $audioSidecar -or [bool]$RecordAudio) {
+            Write-Host '  1. Transcribe narration audio offline (e.g. whisper) and align with trace:'
+            Write-Host "     whisper $wavArg --model small --output_format json --output_dir `"$recordDir`""
+            Write-Host "     `"$discoverExe`" narration-align --trace $traceArg --transcript $transcriptArg --audio-sync $audioArg --audio-wav $wavArg --out-json $alignedJsonArg --out-html $alignedHtmlArg"
+        }
+        Write-Host '  2. Build RTTI object graph & struct hypotheses from the live structure batch:'
+        Write-Host "     `"$discoverExe`" object-graph --structure $structArg --exe $exeArg --harvest $harvestArg --out $graphOutArg"
+        Write-Host '  3. Synthesize draft bindings (including promoted watchpoint observations):'
+        Write-Host "     `"$discoverExe`" auto-bind --exe $exeArg --observations $watchpointsArg --out $autoBindOutArg --compile-runtime"
     }
-    Write-Host '  2. Build RTTI object graph & struct hypotheses from the live structure batch:'
-    Write-Host "     `"$discoverExe`" object-graph --structure $structArg --exe $exeArg --harvest $harvestArg --out $graphOutArg"
-    Write-Host '  3. Synthesize draft bindings (including promoted watchpoint observations):'
-    Write-Host "     `"$discoverExe`" auto-bind --exe $exeArg --observations $watchpointsArg --out $autoBindOutArg --compile-runtime"
     Write-Host ''
 }
 

@@ -170,6 +170,12 @@ pub struct Plan {
     /// pipe server, avoiding VEH collisions in engines such as Unreal Engine 5.
     #[serde(default)]
     pub harvest_only: bool,
+    /// Record scenario: lightweight live-watchpoint mode. Opens `\\.\pipe\sledgehammer-live`
+    /// (`memscan` + `DR0..=DR3` hardware watchpoints) without starting the 1 kHz
+    /// thread-suspending stack sampler, keeping full FPS and avoiding VEH collisions in
+    /// engines such as Unreal Engine 5.
+    #[serde(default)]
+    pub watch_only: bool,
     /// Record scenario: capture synchronized microphone narration audio beside the trace.
     #[serde(default)]
     pub record_audio: bool,
@@ -221,6 +227,7 @@ impl Default for Plan {
             record_address_db: false,
             record_live_registries: false,
             harvest_only: false,
+            watch_only: false,
             record_audio: false,
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
@@ -350,6 +357,28 @@ impl Plan {
                 ));
             }
         }
+        if self.watch_only {
+            if self.scenario != Scenario::Record {
+                return Err(PlanError::Invalid(
+                    "watch_only is only for the record scenario",
+                ));
+            }
+            if self.harvest_only {
+                return Err(PlanError::Invalid(
+                    "watch_only and harvest_only do not go together",
+                ));
+            }
+            if self.ai_session {
+                return Err(PlanError::Invalid(
+                    "watch_only and ai_session do not go together",
+                ));
+            }
+            if self.play_script.is_some() {
+                return Err(PlanError::Invalid(
+                    "watch_only and play_script do not go together",
+                ));
+            }
+        }
         if self.refuse_discovery_probes && self.scenario == Scenario::Record {
             return Err(PlanError::Invalid(
                 "an engine-pack hazard refuses discovery probes in this game, so it has no record scenario",
@@ -466,6 +495,10 @@ mod tests {
             r#"{"scenario":"record","ai_session":true,"record_seconds":20000}"#,
             r#"{"scenario":"record","ai_session":true,"record_seconds":600,"play_script":"play.json"}"#,
             r#"{"scenario":"record","ai_session":true,"record_seconds":600,"refuse_discovery_probes":true}"#,
+            r#"{"scenario":"full","watch_only":true}"#,
+            r#"{"scenario":"record","watch_only":true,"harvest_only":true}"#,
+            r#"{"scenario":"record","watch_only":true,"ai_session":true,"record_seconds":600}"#,
+            r#"{"scenario":"record","watch_only":true,"play_script":"play.json"}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
@@ -513,6 +546,12 @@ mod tests {
                 .harvest_only
         );
         assert!(!Plan::default().harvest_only);
+        assert!(
+            Plan::parse(r#"{"scenario":"record","watch_only":true}"#)
+                .unwrap()
+                .watch_only
+        );
+        assert!(!Plan::default().watch_only);
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);
         assert_eq!(plan.record_audio_sample_rate, 48_000);
