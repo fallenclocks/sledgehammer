@@ -368,11 +368,6 @@ impl Plan {
                     "watch_only and harvest_only do not go together",
                 ));
             }
-            if self.ai_session {
-                return Err(PlanError::Invalid(
-                    "watch_only and ai_session do not go together",
-                ));
-            }
             if self.play_script.is_some() {
                 return Err(PlanError::Invalid(
                     "watch_only and play_script do not go together",
@@ -497,7 +492,7 @@ mod tests {
             r#"{"scenario":"record","ai_session":true,"record_seconds":600,"refuse_discovery_probes":true}"#,
             r#"{"scenario":"full","watch_only":true}"#,
             r#"{"scenario":"record","watch_only":true,"harvest_only":true}"#,
-            r#"{"scenario":"record","watch_only":true,"ai_session":true,"record_seconds":600}"#,
+            r#"{"scenario":"record","watch_only":true,"ai_session":true}"#,
             r#"{"scenario":"record","watch_only":true,"play_script":"play.json"}"#,
             "not json",
         ] {
@@ -551,6 +546,11 @@ mod tests {
                 .unwrap()
                 .watch_only
         );
+        let watch_ai = Plan::parse(
+            r#"{"scenario":"record","watch_only":true,"ai_session":true,"record_seconds":600}"#,
+        )
+        .unwrap();
+        assert!(watch_ai.watch_only && watch_ai.ai_session);
         assert!(!Plan::default().watch_only);
         assert_eq!(plan.record_structure_max_functions, 2500);
         assert!(plan.record_audio);

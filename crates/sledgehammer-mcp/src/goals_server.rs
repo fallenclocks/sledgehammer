@@ -35,7 +35,7 @@ use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, TargetKind};
 
 pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTED_PRIVACY_NOTICE};
 
-use crate::{directed, live, LiveLink, Session};
+use crate::{ai_session, directed, live, LiveLink, Session};
 
 /// The 18 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
@@ -80,6 +80,14 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "session_act",
     "session_score",
     "session_end",
+];
+
+/// AI-session visual & input tools added when `--live` and `--free-play` are both active.
+pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
+    "live_screenshot",
+    "live_play",
+    "live_play_status",
+    "live_end",
 ];
 
 const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
@@ -290,6 +298,11 @@ impl GoalsServer {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
             }
+            if self.live_session.as_ref().is_some_and(|s| s.free_play)
+                && FREE_PLAY_TOOL_NAMES.contains(&name)
+            {
+                return true;
+            }
             if self
                 .live_session
                 .as_ref()
@@ -326,6 +339,14 @@ impl GoalsServer {
                                     );
                                 }
                             }
+                            list.push(tool);
+                        }
+                    }
+                }
+                if session.free_play {
+                    for tool in ai_session::tools(true) {
+                        let name = tool["name"].as_str().unwrap_or("");
+                        if FREE_PLAY_TOOL_NAMES.contains(&name) {
                             list.push(tool);
                         }
                     }
@@ -467,6 +488,10 @@ impl GoalsServer {
             "live_hits" => session.live_hits()?,
             "live_registries" => session.live_registries(args)?,
             "live_pack_run" => session.live_pack_run(args)?,
+            "live_screenshot" => session.live_screenshot(args)?,
+            "live_play" => session.live_play(args)?,
+            "live_play_status" => session.live_play_status(args)?,
+            "live_end" => session.live_end()?,
             "session_brief" => session.session_brief(args)?,
             "session_look" => session.session_look(args)?,
             "session_confirm" => session.session_confirm(args)?,

@@ -928,6 +928,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
                 $harvestCase = @($mine | Where-Object { $_.type -eq 'case' -and $_.id -eq 'record.harvest' }) | Select-Object -Last 1
                 if (-not $recordNoticeShown) {
                     if ($harvestOnly) { Write-Host "    single-boot harvest: waiting for record.harvest to finish; the game closes automatically afterwards." }
+                    elseif ($watchOnly -and $aiSession) { Write-Host "    watch-only AI session: \\.\pipe\sledgehammer-live is open (1 kHz stack sampler disabled). Get into the game and leave it in front. The AI plays, takes pictures, scans memory, and arms watchpoints through the live link. Press Pause in the game to hold its input, and Pause again to release it. Stops when the AI ends the session, or after $recordMinutes min." }
                     elseif ($watchOnly) { Write-Host "    watch-only live session: \\.\pipe\sledgehammer-live is open (1 kHz stack sampler disabled). Run 'sledgehammer-discover goals watch ...' in another terminal, then close the game when finished (stops automatically after $recordMinutes min)." }
                     elseif ($aiSession) { Write-Host (Get-AiSessionNotice $recordMinutes) }
                     elseif ($ctx.PlayScript -and $ctx.PlayStartNow) { Write-Host "    playing the script while recording; leave the game in focus. The game closes when it ends." }

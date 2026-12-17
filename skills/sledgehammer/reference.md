@@ -79,7 +79,7 @@ Append `--help` to any subcommand for exact usage.
 Offline Discovery Mode exposes 18 narrow tools matching the shared `goals_ops` + `approvals` + `goals_trace` core (and **never** exposes any approve/decide tool):
 `goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `judge_goal`, `record_replication`, `request_approval`, `check_approvals`, `trace_readiness`, `trace_rank`, `trace_freeze`, `trace_confirm`, `plan_live_check`, `export_preview`.
 
-Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title).
+Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title). Adding `--free-play` alongside `--live` (for a session launched with `-AiSession` or `-WatchOnly -AiSession`) also exposes `live_screenshot`, `live_play`, `live_play_status`, and `live_end` (strictly locked to the focused game window, with `Pause` holding/releasing AI input).
 
 ## Evidence Kinds & Cached `goals decompile` Receipts
 
@@ -108,8 +108,8 @@ When a target executable is packed/opaque on disk (`identify` reports `code.read
 - **Capture (single boot, no 1 kHz stack sampler):**
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -HarvestOnly [-EnginePack "<pack.json>"]`
 - **Live watchpoints (full-FPS, no 1 kHz stack sampler):**
-  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -WatchOnly [-EnginePack "<pack.json>"]`
-  Opens `\\.\pipe\sledgehammer-live` for `goals watch status -> scan -> candidates -> arm -> hits -> stop -> promote` without starting the 1 kHz stack sampler (`goals watch stop` disarms `DR0..=DR3` while preserving captured hits for `promote`).
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1 -Exe "<game.exe>" -WatchOnly [-AiSession] [-EnginePack "<pack.json>"]`
+  Opens `\\.\pipe\sledgehammer-live` for `goals watch status -> scan -> candidates -> arm -> hits -> stop -> promote` without starting the 1 kHz stack sampler (`goals watch stop` disarms `DR0..=DR3` while preserving captured hits for `promote`). Add `-AiSession` (with `sledgehammer-mcp --goals-project <dir> --live --exe <game.exe> --free-play`) to let an AI agent inspect game-window screenshots, replay short input scripts, scan memory, and arm watchpoints hands-free with `Pause` as the hold/release kill switch.
 - **Index offline:**
   `sledgehammer-discover run "<install>" --exe "<game.exe>" --exe-only --out "<project>" --harvest "<harvest.json>" [--live-registries "<live-registries.json>"] [--engine-pack "<pack.json>" [--title "<id>"]] --json`
 - **Hazard gating (fail-closed):** `refuse_all` blocks all runs; `refuse_discovery_probes` (and unlisted titles of a recognizing pack) blocks harvesting and `--harvest` / `--live-registries` while keeping disk-only runs available. Harvest catalog facts are merged before checking hazards so packed EXEs cannot evade recognition.

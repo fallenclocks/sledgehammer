@@ -463,3 +463,40 @@ fn the_server_says_its_tool_list_can_change() {
         "{init}"
     );
 }
+
+#[test]
+fn watch_only_ai_session_ends_cleanly_without_a_trace_and_explains_live_trace() {
+    let fx = call_graph_game();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let watch_only_status = json!({
+        "input": true,
+        "held": false,
+        "trace": Value::Null,
+        "watch_only": true,
+        "t_ms": 1200,
+        "plays": 0,
+        "screenshots": 0,
+        "playing": false,
+        "ended": false,
+    });
+    let game = fake_game(&mut s, &sha(&fx.file), watch_only_status);
+    s.allow_free_play();
+
+    // No 1 kHz trace is recorded in watch-only mode: live_trace explains why cleanly.
+    let why = refused(&mut s, "live_trace", json!({}));
+    assert!(why.contains("watch-only"), "{why}");
+
+    // live_play and live_end both work cleanly without a .shtrace file.
+    let played = ok(
+        &mut s,
+        "live_play",
+        json!({ "script": { "steps": [{ "press": "SPACE" }, { "wait_ms": 100 }] } }),
+    );
+    assert_eq!(played["completed"], true, "{played}");
+
+    let ended = ok(&mut s, "live_end", json!({}));
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert_eq!(ended["watch_only"], true, "{ended}");
+    assert!(ended["trace"].is_null(), "{ended}");
+    assert_eq!(game.asked("end"), [json!({ "cmd": "end" })]);
+}

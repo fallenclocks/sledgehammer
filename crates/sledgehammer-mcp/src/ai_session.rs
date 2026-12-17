@@ -205,19 +205,31 @@ impl Session {
         self.play_status_within(wait).map(with_next)
     }
 
-    /// The trace file of the running AI session, as the game names it.
-    pub(crate) fn live_trace_path(&mut self) -> Result<String, String> {
+    /// Active AI session status object and optional trace path (`None` in watch-only mode).
+    fn live_session_trace_path(&mut self) -> Result<Option<String>, String> {
         let status = self.live_status()?;
         let session = status
             .get("session")
             .filter(|s| s.is_object())
             .ok_or(NOT_A_SESSION)?;
+        if session.get("watch_only").and_then(Value::as_bool) == Some(true)
+            || session.get("trace").is_some_and(Value::is_null)
+        {
+            return Ok(None);
+        }
         session
             .get("trace")
             .and_then(Value::as_str)
             .filter(|p| p.to_ascii_lowercase().ends_with(".shtrace"))
-            .map(str::to_owned)
+            .map(|p| Some(p.to_owned()))
             .ok_or_else(|| "the game did not name its trace file".to_owned())
+    }
+
+    /// The trace file of the running AI session, as the game names it.
+    pub(crate) fn live_trace_path(&mut self) -> Result<String, String> {
+        self.live_session_trace_path()?.ok_or_else(|| {
+            "this AI session is running in watch-only mode (no 1 kHz stack trace is being recorded); use live_screenshot, live_play, live_scan, and live_watch instead".to_owned()
+        })
     }
 
     pub(crate) fn load_live_trace(&mut self, path: &str) -> Result<Value, String> {
@@ -237,20 +249,29 @@ impl Session {
     }
 
     pub(crate) fn live_end(&mut self) -> Result<Value, String> {
-        // Before the end, while the game still says where its trace is.
-        let path = self.live_trace_path()?;
+        // Before the end, while the game still reports whether a trace is attached.
+        let path = self.live_session_trace_path()?;
         self.ask(&json!({ "cmd": "end" }))?;
         // A directed session closes its journal with it.
         self.directed_ended();
-        // The recorder writes its last window on the game's next frame; then the
-        // harness closes the game and moves the file to its run folder.
-        std::thread::sleep(END_GRACE);
-        let trace = self.load_live_trace(&path).ok();
-        Ok(json!({
-            "ended": true,
-            "trace": trace,
-            "next": "the session is over: the developer's harness closes the game and copies the trace and the pictures to its run folder. The trace_* tools still read what was loaded here",
-        }))
+        if let Some(trace_path) = path {
+            // The recorder writes its last window on the game's next frame; then the
+            // harness closes the game and moves the file to its run folder.
+            std::thread::sleep(END_GRACE);
+            let trace = self.load_live_trace(&trace_path).ok();
+            Ok(json!({
+                "ended": true,
+                "trace": trace,
+                "next": "the session is over: the developer's harness closes the game and copies the trace and the pictures to its run folder. The trace_* tools still read what was loaded here",
+            }))
+        } else {
+            Ok(json!({
+                "ended": true,
+                "trace": Value::Null,
+                "watch_only": true,
+                "next": "the watch-only AI session is over: the developer's harness closes the game and copies the pictures to its run folder",
+            }))
+        }
     }
 }
 

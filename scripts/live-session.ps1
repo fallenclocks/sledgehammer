@@ -51,7 +51,15 @@
   Lightweight live-watchpoint mode: opens \\.\pipe\sledgehammer-live for `goals watch`
   memory scanning and DR0..=DR3 hardware watchpoints without starting the 1 kHz stack
   sampler, keeping full FPS and avoiding VEH collisions in Unreal Engine 5. Defaults
-  -HarvestSeconds to 0 unless explicitly set.
+  -HarvestSeconds to 0 unless explicitly set. Can be combined with -AiSession so an AI
+  agent can take screenshots, drive in-game inputs, scan memory, and arm watchpoints
+  without starting the stack sampler.
+
+.PARAMETER AiSession
+  Forward -AiSession to selftest.ps1 so an AI client (via sledgehammer-mcp --live
+  --free-play or --directions) may inspect screenshots, replay short input scripts,
+  and end the session cleanly. Pause holds or releases AI input. Not with -HarvestOnly
+  or -PlayScript.
 
 .PARAMETER EnginePack
   Optional engine pack JSON to check hazards against before launching (in addition to
@@ -105,6 +113,7 @@ param(
     [switch]$RecordLiveRegistries = $true,
     [switch]$HarvestOnly,
     [switch]$WatchOnly,
+    [switch]$AiSession,
     [string]$EnginePack = '',
     [string]$Title = '',
     [ValidateRange(1, 50000)]
@@ -245,6 +254,12 @@ if ($resolvedExe) {
 if ($HarvestOnly -and $WatchOnly) {
     throw '-HarvestOnly and -WatchOnly do not go together.'
 }
+if ($AiSession -and $HarvestOnly) {
+    throw '-AiSession and -HarvestOnly do not go together.'
+}
+if ($AiSession -and $PlayScript) {
+    throw '-AiSession and -PlayScript do not go together.'
+}
 if ($WatchOnly) {
     if (-not $PSBoundParameters.ContainsKey('HarvestSeconds')) {
         $HarvestSeconds = 0
@@ -306,6 +321,7 @@ if ([bool]$RecordAddressDb -and $HarvestSeconds -gt 0) { $params.RecordAddressDb
 if ([bool]$RecordLiveRegistries -and $HarvestSeconds -gt 0) { $params.RecordLiveRegistries = $true }
 if ([bool]$HarvestOnly) { $params.HarvestOnly = $true }
 if ([bool]$WatchOnly) { $params.WatchOnly = $true }
+if ([bool]$AiSession) { $params.AiSession = $true }
 if ([bool]$RecordAudio) { $params.RecordAudio = $true }
 if ($PlayScript) { $params.PlayScript = $PlayScript }
 if ([bool]$PlayStartNow) { $params.PlayStartNow = $true }
