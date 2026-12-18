@@ -21,7 +21,7 @@ The separate two-build ledger benchmark tests how to investigate a failure. On t
 2. Use [the offline project](OFFLINE-INDEX.md) to gather evidence. Record the state change, an alternative explanation and a result that would refute the prediction. Freeze choices before collecting an independent test. Save contrary results alongside supporting observations.
 3. Have a maintainer verify the selection, role, owner, type, lifetime and contract. Use [the reviewed compiler](ADDRESS-PACKAGES.md) to pin the review, migration and previous release. Keep the old package for installations on the old build.
 4. Run the requirements check for each client against the exact executable. For distribution, verify the signature using a separately trusted publisher key and the expected release history. A missing required dependency disables that feature. Never retry a signature failure as an unsigned release.
-5. In Fable-EXT, use `fablex addrlib preview-package` with the original baseline, bundle, selection, independent decisions and verified manifest digest. Supply the immediate parent manifest after the first release. The command checks every available contract again. An existing hold can continue without a new selection when the parent table and both manifests agree. Reopening needs a fresh decision naming the parent digest. A new ID is held on older builds. Standalone `preview-review` still requires complete approval. Neither command edits the active table.
+5. In Fable-EXT, run `fablex sync-preview` with the current baseline table, the exact executable, the package and its verified manifest digest. Supply the immediate parent manifest after the first release. It verifies the manifest, executable and `.shrt` payload, holds new IDs on older builds (`min_reader: 2`), writes the candidate table only to `--out-candidate` and prints a `sledgehammer.sync-preview/1` summary. It never edits the baseline. Desktop runs the same command during a sync. A local offline review without a package goes through `fablex addrlib preview-review` instead, which still requires complete approval.
 6. Roll back only to a previously trusted package for the exact installed module, subject to the host's revision policy. If no such package is available, keep the affected feature disabled. Do not substitute another build's table.
 
 ## Compare the host's candidate with the release
@@ -29,19 +29,15 @@ The separate two-build ledger benchmark tests how to investigate a failure. On t
 From the private folder for build C, use the previous approved table as `baseline.json`. Supply the digest from the independently verified release. Use [PowerShell 7.4 or newer for byte-preserving redirection](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection#redirecting-output-from-native-commands).
 
 ```powershell
-$files = @('--table', 'baseline.json', '--exe', 'sample.exe',
-           '--bundle', 'bundle.json', '--selection', 'selection.json', '--review', 'review.json',
-           '--package', 'package', '--library', 'demo.health', '--manifest-sha256', $verifiedDigest,
-           '--parent-manifest', '../B/package/manifest.json')
-fablex addrlib preview-package @files --summary > framework.json
+fablex sync-preview --json --exe sample.exe --baseline baseline.json `
+  --package package --library demo.health --manifest-sha256 $verifiedDigest `
+  --parent-manifest ../B/package/manifest.json --out-candidate candidate.json > framework.json
 if ($LASTEXITCODE) { throw 'Framework refused the preview' }
-fablex addrlib preview-package @files > candidate.json
-if ($LASTEXITCODE) { throw 'Framework refused the candidate' }
 $preview = Get-Content -Raw framework.json | ConvertFrom-Json
 if ((Get-FileHash candidate.json).Hash -ne $preview.candidate_sha256) { throw 'Candidate changed' }
 ```
 
-Open the current project in [Desktop](DESKTOP.md). In **Compatibility**, select the current package, the client's requirements, the previous package and `framework.json`. The summary is advisory. It carries the candidate digest and the framework's own keys, kinds and availability. It omits addresses, signatures and reviewer notes. Keep both files private. The release and the host table have separate revision numbers.
+Open the current project in [Desktop](DESKTOP.md) and compare `framework.json` with the package in **Compatibility**. Its **Framework preview** input reads a `sledgehammer.framework-preview/1` file, which Fable-EXT does not write yet; until it does, read the `sledgehammer.sync-preview/1` summary directly. The summary is advisory. It carries the candidate digest and the framework's own keys, kinds and availability. It omits addresses, signatures and reviewer notes. Keep both files private. The release and the host table have separate revision numbers.
 
 ## Score an independent answer file
 
@@ -80,7 +76,7 @@ Exit 0 means all available symbols have matching answers and all required depend
 
 ## Real-build readiness
 
-The Fable directions currently contain four unscripted requests. Opening the pause menu, closing it, selecting an entry and changing equipment have no verified action sequences yet. The single idle action cannot demonstrate any of these outcomes. The [framework's directions](https://github.com/fallenclocks/fable-ext/blob/e4f24596f3eff18a122283784c8a3e81c345f7b6/run-directions/README.md) describe what still needs confirmation. Only use permitted, owned single-player builds after the framework's checks pass.
+The Fable directions currently hold eight actions with no input yet (`idle` and seven first-hour drafts such as buying an item, taking damage and opening the inventory) and ten wishes: the pause menu opening, closing and selecting an entry, changing equipment, and six drafts paired with the first-hour actions. None has a verified action sequence until the game is out, so no session can demonstrate an outcome yet. The [framework's directions](https://github.com/fallenclocks/fable-ext/blob/e4f24596f3eff18a122283784c8a3e81c345f7b6/run-directions/README.md) describe what still needs confirmation. Only use permitted, owned single-player builds after the framework's checks pass.
 
 Use the following read-only check from the Sledgehammer checkout with a sibling Fable-EXT checkout.
 
