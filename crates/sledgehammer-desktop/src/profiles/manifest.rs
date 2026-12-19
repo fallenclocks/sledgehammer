@@ -2,7 +2,7 @@
 use super::{Profile, SyncConfig, MANIFEST};
 use sledgehammer_discover::{
     engine_pack::Pack, naming::file_sha256, offline::read_private_input_with_limit as read,
-    run_directions::Directions,
+    policy::AutopilotPolicy, run_directions::Directions,
 };
 use std::{
     collections::BTreeSet,
@@ -27,6 +27,7 @@ const PROFILE_KEYS: &[&str] = &[
     "check",
     "required_checks",
     "sync",
+    "autopilot",
 ];
 const SYNC_KEYS: &[&str] = &[
     "protocol",
@@ -246,6 +247,47 @@ fn parse_sync(item: &Item) -> Result<SyncConfig, String> {
     })
 }
 
+/// Checks `[profiles.autopilot]` (the Autopilot policy) with the same strict reader the CLI
+/// and the Autopilot use: unknown keys, wrong types and values out of range are errors.
+fn check_autopilot(item: &Item) -> Result<AutopilotPolicy, String> {
+    let table = item
+        .as_table()
+        .cloned()
+        .or_else(|| item.as_inline_table().cloned().map(InlineTable::into_table))
+        .ok_or("Expected [profiles.autopilot] to be a table.")?;
+    let mut object = serde_json::Map::new();
+    for (key, value) in table.iter() {
+        let value = value
+            .as_value()
+            .ok_or_else(|| format!("Unsupported [profiles.autopilot] value for {key}."))
+            .and_then(policy_json)?;
+        object.insert(key.to_owned(), value);
+    }
+    AutopilotPolicy::from_section(&serde_json::Value::Object(object))
+        .map_err(|e| format!("Invalid [profiles.autopilot]: {e}"))
+}
+
+fn policy_json(value: &toml_edit::Value) -> Result<serde_json::Value, String> {
+    use toml_edit::Value as V;
+    Ok(match value {
+        V::String(s) => serde_json::Value::String(s.value().clone()),
+        V::Integer(i) => serde_json::Value::from(*i.value()),
+        V::Float(f) => serde_json::Number::from_f64(*f.value())
+            .map(serde_json::Value::Number)
+            .ok_or("Expected a finite number in [profiles.autopilot].")?,
+        V::Boolean(b) => serde_json::Value::Bool(*b.value()),
+        V::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(policy_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        V::Datetime(_) | V::InlineTable(_) => {
+            return Err("Unsupported value in [profiles.autopilot].".into())
+        }
+    })
+}
+
 fn capability(t: &Table, key: &str, version: &str) -> Result<bool, String> {
     match optional(t, key)? {
         None => Ok(false),
@@ -295,6 +337,7 @@ fn profile(base: &Profile, t: &Table) -> Result<Profile, String> {
         return Err("Invalid or reserved required_checks key, or missing check protocol.".into());
     }
     p.sync = t.get("sync").map(parse_sync).transpose()?;
+    t.get("autopilot").map(check_autopilot).transpose()?;
     match (optional(t, "directions")?, optional(t, "engine_pack")?) {
         (None, None) if !p.check => {}
         (Some(d), Some(pack)) => {

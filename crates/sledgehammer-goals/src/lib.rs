@@ -1,6 +1,6 @@
 //! Developer-only Goal Catalogs (`sledgehammer.goals/1`), shared offline goal
-//! operations (`goals_ops`), evidence attestation (`attest`), and portable address-library
-//! export bundles (`export_bundle`).
+//! operations (`goals_ops`), evidence attestation (`attest`), the Autopilot approval policy
+//! (`policy`), and portable address-library export bundles (`export_bundle`).
 //!
 //! Never linked into a player/framework download (`ships = "developer"`).
 //! Re-exported through `sledgehammer-discover` for backward-compatible callers.
@@ -14,5 +14,6 @@ pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;
 pub mod live_watch;
+pub mod policy;
 pub mod skill;
 pub mod sync;
