@@ -513,6 +513,90 @@ What the tests here cannot show: the real screens model reading real menus right
 3. Red Dead Redemption 2, Story Mode, with the mission whose framework profile holds the RDR2 run directions (leave `--directions` out): the same for its listed menus. A Red Dead Online menu or prompt should name `online_mode` or `online_prompt` under `hazards`.
 4. A wrong state with `agreed: true` is the failure that matters: keep the pictures (outside the repository) and report the state, the confidence and the model.
 
+## Live recipes
+
+**Status:** built and tested on Linux against a simulated game, with the fake `claude` and the fake launcher; no recipe has run in a real game yet ([on the owner's PC](#a-value-in-cyberpunk-2077-with-the-owner-watching)). The dummy host and its CI step come in a later order.
+
+A live recipe is a value hunt written as steps: read the value on screen, scan memory for it, change it with a listed action, read it again, narrow the scan by the change, watch the writes, promote the instruction that wrote it, and confirm that instruction in a fresh game process. `recipe_starter` writes one from the run directions, the model may change it, and `run_recipe` runs it in the live session. Both tools are offered in an Autopilot run with live tools and run directions. `recipe_starter` reads only the directions. `run_recipe` is a live tool, so the fence's live verdict and the live gate apply to it: it needs a session started with `live_session_start`.
+
+**The format** is `sledgehammer.live-recipe/1`. It is strict: an unknown field or step kind is an error, and nothing runs.
+
+```json
+{
+  "schema": "sledgehammer.live-recipe/1",
+  "goal": "player.money",
+  "session": { "screen": "shop" },
+  "steps": [
+    { "do": "read_screen", "value": "player.money", "as": "v0" },
+    { "do": "memscan", "filter": "exact", "value": "$v0", "type": "i32" },
+    { "do": "narrow", "until_at_most": 4, "max_rounds": 6, "each_round": [
+      { "do": "action", "id": "spend" },
+      { "do": "read_screen", "value": "player.money", "as": "v1" },
+      { "do": "memscan", "filter": "decreased_by", "value": 20 }
+    ]},
+    { "do": "watch", "kind": "write", "seconds": 20, "during": [
+      { "do": "action", "id": "spend" },
+      { "do": "read_screen", "value": "player.money", "as": "v2" }
+    ]},
+    { "do": "promote", "to": "field_insn" },
+    { "do": "confirm_in_fresh_session" }
+  ]
+}
+```
+
+`goal` names a goal in the project's `goals.json`; a directions value is imported as one. `session.screen` is the directions state the recipe works from. Every pass, the first and each confirmation, starts with a read of the screen. Until a screen is known in that game process, the read waits up to `[live] boot_seconds` for one. Then a `goto` moves to `session.screen`. Loading a save (`session.save`) is a later order: today a recipe starts from the game as the session finds it.
+
+| Step | Fields | What it does |
+| --- | --- | --- |
+| `goto` | `state` | Takes the fewest listed actions to the state, along the directions' `from` and `to`. It never uses an action a `never` rule names, or one that ends in `?`. Reads the screen after each move, and stops when the screen disagrees with the directions. |
+| `read_screen` | `value`, `as` | An agreed double read of the screen. The number goes into the variable `as`. |
+| `memscan` | `filter`, `value`, `type`; `min` and `max` for `range` | Calls `live_scan`. With `type` it starts a new scan (`exact`, `range` or `any`). Without one it narrows the scan (`exact`, `changed`, `unchanged`, `increased`, `decreased`, `increased_by` or `decreased_by`). A `_by` filter without a value takes the change on screen since the last scan. |
+| `action` | `id`, `repeats` | Sends a listed action through `session_act`, so the screen gate, the `never` rules, the limits and the session journal apply. Then it reads the screen and confirms the state the reads agree on. |
+| `narrow` | `until_at_most`, `max_rounds`, `each_round` | Repeats its steps (`goto`, `read_screen`, `memscan`, `action`) until `live_candidates` holds at most `until_at_most` addresses. An empty scan, or running out of rounds, fails the step. |
+| `watch` | `kind` (`write` or `access`), `seconds`, `during` | Arms hardware watchpoints on the addresses left in the scan. At most four: more fails, and says to narrow further. Runs `during` (`goto`, `read_screen`, `action`) and calls `live_hits` after each read; each read is one round. Then waits up to `seconds` for a hit. |
+| `promote` | `to` (`field_insn`), `insn_rva` | Picks the instruction whose writes equalled the number on screen in every round of the watch. Exactly one may qualify; otherwise `insn_rva` must name one that did. Then calls `live_promote_watchpoint` with the goal's ID, which records a FieldInsn locator with evidence attested `tool:mcp-watch-promote`, and disarms the watch. |
+| `confirm_in_fresh_session` | none | Ends the session and starts a new one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, then runs the steps again up to the `watch`. The promoted instruction must write the value again as the same `[object + offset]`. A match writes a `LiveWatchpoint` replication attested `tool:mcp-live-recipe-confirm`. A mismatch writes nothing and fails the step. |
+
+The read after an input also asks for the values the recipe has already read on the screen that input leads to. So a `read_screen` step right after an action takes its number from that read, and costs no read of its own. A screen that does not show the value is read without it, because a value asked for and not shown keeps two reads from agreeing.
+
+A value (`value`, `min`, `max`) is a number, a variable (`$v0`), or the difference or sum of two variables (`$v0-$v1`, `$v0+$v1`). Nothing else is accepted, and a variable must be read before it is used. A recipe has one `watch`, one `promote` after it, and its confirmations after the `promote`. Limits: 64 steps once rounds, repeats and the confirmations' second runs are counted out; 12 rounds per `narrow`; 120 seconds per `watch`; 3 confirmations; 64 KiB per recipe.
+
+**`recipe_starter`** (`goal`) builds the hunt for a goal whose ID is a directions `values[].id`. It takes the first `changes` entry whose action is listed, is named by no `never` rule, and whose `op` is a scan filter. `session.screen` is that action's `from`; for `*` it is the directions' `start`. The type comes from the value's `type` (`i32` by default). The narrowing scan is the change's `op`, with `by` as its value when there is one; without `by` the runner uses the difference of two reads. Each round and the watch go back to `from` first when the action leads elsewhere. A goal with no matching value, or a value with no usable change, gets the reason, and the model writes its own recipe. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, in place of its prose steps. Other goals and other modes keep the prose.
+
+**`run_recipe`** (`recipe`) checks the recipe, its goal and the directions before anything is sent. A recipe that names an action a `never` rule names is refused at that step, before any input. A recipe that names an address in an opaque range is refused whole by the fence, which reads every argument, nested ones included. The runner then makes each call through the same path as the model's own calls: the stop rules, the fence, the live gate, the screen gate, and the directed session's checks and limits. Whatever refuses a call there refuses the step. `run_recipe` blocks until the recipe ends or a step fails or is refused. It answers with `outcome` (`done`, `failed` or `refused`), `why` naming the step, the step log (what each step found: states, numbers on screen, candidate counts, the writers' RVAs and offsets), `promoted`, `confirmations`, and `result_file`. A recipe that fails or is refused is an error to the model, with the same answer as its text. A watch still armed when a recipe stops is disarmed.
+
+**Journal.** Each call the runner makes is a `recipe_step` line pair at stage `live`, with the tool's name, the goal, and digests of the arguments and the answer. The note is only the status word, or `refused by the <rule>`, never a tool's text, because that may hold an address. A step the screen gate refuses ends `failed`, as the model's own call would, and counts as a miss. The whole run is a `recipe` line pair at stage `live`: `started` with a digest of the recipe; then `done`, `failed` or `refused` with a digest of the answer and a note such as `failed at step 5 (promote)`. The model's own call is a `tool_call` line at stage S6, as always. The journal holds no address and no number read from the screen. `read_screen`'s own lines and helper calls are journaled as in [Reading the screen](#reading-the-screen).
+
+**Private data.** The result file `<run>/recipes/<goal>-<n>.json` (`sledgehammer.live-recipe-result/1`) holds the recipe as run, each step's outcome, the addresses each watch armed, the promoted instruction and the confirmations. Heap addresses are per-build data, so both schemas, `live-recipe` and `live-recipe-result`, are on the content guard's and the push check's per-build lists, and the file's own schema comes first in it. The model's answer never holds an address or memory contents. `live_promote_watchpoint` still writes its observation file under `.sledgehammer-local/`, as it does for the model's own calls.
+
+### Tested here
+
+`cargo test -p sledgehammer-autopilot --lib recipe` covers the format (unknown fields and step kinds, values, limits, order, variables read before use), the starter, routes and `never` actions. `cargo test -p sledgehammer-mcp --test recipe` runs recipes through the goals server in an Autopilot run against the simulated game in `crates/sledgehammer-mcp/tests/common/sim_game.rs`, which later orders reuse. The game is in-process behind the live link and answers with the recorder's reply shapes. Its memory is a heap buffer scanned by the recorder's own scanner. It holds the money, decoys with the same number, values that change in other ways, and optionally a display copy written by a second instruction. Each launch of the fake launcher is a new process, with a new pid and new heap addresses but the same instruction RVAs. Its pictures are five vertical bands: the screen's colour, then the value's four digits as greys. The fake `claude` reads them as the screens helper, and the generated EXE has the writers' instructions with `.pdata`, plus a packed section the fence keeps tools out of. The tests cover:
+
+- the starter, `plan_live_check`'s `recipe`, and recipes that never start;
+- a full hunt: the session, a `goto` of two moves, the scan narrowed to one address, the watch, the promotion (a FieldInsn locator and its tool-attested evidence), and the confirmation in a second process (the owner's second yes, a new pid and heap, the same RVA, a `LiveWatchpoint` replication attested `tool:`);
+- the step log and the result file, and a journal with digests and no addresses or numbers;
+- a display copy that makes `promote` ambiguous until the recipe names `insn_rva`;
+- a `never` action refused before any input;
+- a writer in packed code refused by the fence at the promote step, and a recipe that names it refused whole;
+- the screen gate refusing the first move from an unknown boot screen;
+- `run_recipe` without a live session.
+
+### A value in Cyberpunk 2077, with the owner watching
+
+Only the owner's PC shows a recipe finding a real value. The Cyberpunk 2077 directions this repository ships list no `values` yet, and none of their actions is listed as changing one; their `never` rules forbid buying, selling, crafting, upgrading and dropping anything in a menu, and spending attribute or perk points. So the owner adds, from what they see in their own game:
+
+1. A `values` entry for the value, for example:
+
+   ```json
+   { "id": "player.<value>", "shown": "<where the screen shows it, in the owner's words>", "type": "i32",
+     "changes": [{ "action": "<an action of these directions>", "op": "<decreased_by, increased_by, decreased, increased or changed>", "by": <the amount, for a _by op only> }] }
+   ```
+
+2. When no listed action changes it, the action that does, with `from`, `to`, `steps` and `settle_ms`. It must be one no `never` rule forbids, or the starter skips it.
+
+Then, with a mission whose consent is `ask`, on a quiet save, with the owner at the PC: import the directions into the project so the value is a goal, and start the run. The lead model calls `recipe_starter` (or `plan_live_check`) for the goal, then `run_recipe`, and the owner answers both consent questions. Check that `promoted.insn_rva` names one instruction, that the confirmation says `matched: true`, and that the goal has the evidence and the replication. If two writers qualify (a display copy, for example), the model names the right one with `insn_rva` and runs the recipe again. Keep the result file private, as the run folder is.
+
 ## End-to-end tests
 
 `cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint (a semantic road); two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
