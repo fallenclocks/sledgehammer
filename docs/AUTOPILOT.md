@@ -290,6 +290,12 @@ The fixture is a generated game (no real game data) with nine goals from the `ja
 
 `score` reads the run's report, the project's goals and the key, and writes `sledgehammer.autopilot-score/1`. Every approval the model made counts, including one that waits for the owner's batch. An approval is `right` when the goal's candidate is the key's answer, and `wrong` when the key has no answer for the goal, another address, or no candidate (a goal the key does not list also counts as wrong). The table compares, per run: approvals and wrong approvals (with the rate, and how many of the wrong ones the report flagged; one that was not flagged is the worst result), goals reached of the four that have an answer, goals without an answer that it held, spend, time and tool calls. One run per model is a small sample: repeat each a few times before the default changes, and read `report.md` for the reasons behind any wrong approval.
 
+## From Desktop
+
+Desktop (see its [Autopilot section](DESKTOP.md#autopilot)) reads a run folder and shows it: what the model is doing now, goals by state, spend against the cap, the live session with its newest picture, and the model's approvals with their evidence. It writes only what the owner asks for, by a click: the `pause` and `stop` flags (as `pause` and `stop` do, with the note `by person:owner from Desktop`; a stopped run is never resumed) and `consent-answer.json` (`sledgehammer.autopilot-consent-answer/1`, the request's ID, `yes` or `no`, `person:owner` and the time). It answers only a request that is open: never an expired one, never twice, never on its own. Desktop does not link the Autopilot crate; it reads the files as JSON and ignores what it does not know. The Desktop zip carries `sledgehammer-autopilot.exe`.
+
+Tested here: the file reading (a journal read in pieces, bounds, refused picture folders, links) and the whole view in Desktop's own workspace, with run folders written by the tests. Only the owner's PC can show the view next to a live run: a real consent request from the session driver, the self-test's real pictures, and the look of the card in a real window. Times are shown in UTC; Desktop has no local-time source without a new dependency.
+
 ## MCP autopilot mode
 
 `sledgehammer-mcp --goals-project <project> --autopilot <run folder>` serves a run's model session. The server:
