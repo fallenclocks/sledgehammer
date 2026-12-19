@@ -103,7 +103,7 @@ impl GameLink for SessionLink<'_> {
 
 /// Runs `f` with the run's context, its driver and a link to the game (none without a
 /// live session).
-fn with_driver<T>(
+pub(crate) fn with_driver<T>(
     mode: &mut AutopilotMode,
     session: Option<&mut Session>,
     f: impl FnOnce(
@@ -252,7 +252,8 @@ pub(crate) fn gate(
     mut session: Option<&mut Session>,
     name: &str,
 ) -> Option<String> {
-    if is_session_tool(name) {
+    // The harvest starts its own session, so it needs none up (it refuses when one is).
+    if is_session_tool(name) || name == sledgehammer_autopilot::harvest::HARVEST_TOOL {
         return None;
     }
     let up = with_driver(mode, session.as_deref_mut(), |ctx, driver, link| {

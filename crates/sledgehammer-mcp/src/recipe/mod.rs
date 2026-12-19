@@ -22,7 +22,8 @@ mod runner;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::recipe::{
-    starter, Problem, Recipe, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
+    harvest_starter, starter, Problem, Recipe, HARVEST_WHEN, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS,
+    MAX_WATCHED, MAX_WATCH_SECONDS,
 };
 
 use crate::autopilot::Ran;
@@ -36,13 +37,13 @@ pub(crate) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "recipe_starter",
-            "description": "The starter live recipe (sledgehammer.live-recipe/1) for a value goal, from the run directions' value with that ID: read the value on screen, scan for it, change it with the first listed action that changes it (from the state that action starts in), narrow by the change the directions give, watch the writes, promote the writing instruction, confirm it in a fresh game process. Read-only, sends nothing to the game. Change what the game needs (another action, more rounds, insn_rva when two writers qualify), then run it with run_recipe. A goal the directions list no value for gets the reason instead: write your own recipe.",
+            "description": "The starter live recipe (sledgehammer.live-recipe/1). With kind harvest (and no goal): the one-step recipe of a live harvest, for a build whose names and registries are built when the game starts (recon's thin_catalog share is low); the answer says when to use it; never for a build with opaque code. Otherwise, for a value goal, from the run directions' value with that ID: read the value on screen, scan for it, change it with the first listed action that changes it (from the state that action starts in), narrow by the change the directions give, watch the writes, promote the writing instruction, confirm it in a fresh game process. Read-only, sends nothing to the game. Change what the game needs (another action, more rounds, insn_rva when two writers qualify), then run it with run_recipe. A goal the directions list no value for gets the reason instead: write your own recipe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "string", "description": "The goal ID, which is also the directions value's ID (for example player.money)" }
+                    "goal": { "type": "string", "description": "The goal ID, which is also the directions value's ID (for example player.money)" },
+                    "kind": { "type": "string", "enum": ["harvest"], "description": "harvest: the starter of a live harvest, which takes no goal" }
                 },
-                "required": ["goal"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
@@ -86,6 +87,9 @@ impl GoalsServer {
                     .into(),
             );
         }
+        if args.get("kind").is_some() {
+            return self.harvest_starter(args);
+        }
         only_key(args, "goal", "recipe_starter")?;
         let goal = args
             .get("goal")
@@ -104,6 +108,34 @@ impl GoalsServer {
             "recipe": recipe,
             "steps_counted_out": recipe.expanded_len(),
             "next": "change the recipe where the game needs it, then run_recipe with it in a live session",
+        }))
+    }
+
+    /// `recipe_starter` with `kind: "harvest"`: the one-step harvest recipe, and when to
+    /// use it.
+    fn harvest_starter(&self, args: &Value) -> Result<Value, String> {
+        if let Some(k) = args
+            .as_object()
+            .and_then(|m| m.keys().find(|k| !matches!(k.as_str(), "kind")))
+        {
+            return Err(format!("recipe_starter with kind harvest takes no {k}"));
+        }
+        if args.get("kind").and_then(Value::as_str) != Some("harvest") {
+            return Err("kind must be harvest (or leave it out and give a goal)".into());
+        }
+        let d = self
+            .live_session
+            .as_ref()
+            .and_then(|s| s.directions())
+            .ok_or("recipe_starter needs the run directions (--directions)")?;
+        let recipe = harvest_starter(d);
+        let recon = self.autopilot.as_ref().map(|m| m.thin_catalog_json());
+        Ok(json!({
+            "kind": "harvest",
+            "recipe": recipe,
+            "when": HARVEST_WHEN,
+            "thin_catalog": recon,
+            "next": "run_recipe with it needs no live session up: the harvest starts its own, with the owner's consent",
         }))
     }
 
@@ -175,7 +207,8 @@ impl GoalsServer {
         let raw = args.get("recipe").ok_or("recipe is required")?;
         let recipe = Recipe::from_value(raw)?;
         self.workspace.reload_goals()?;
-        if self.workspace.catalog_mut().get(&recipe.goal).is_none() {
+        // A recipe of harvest steps hunts no goal of the project.
+        if !recipe.is_harvest() && self.workspace.catalog_mut().get(&recipe.goal).is_none() {
             return Err(format!(
                 "goal {} is not in goals.json: a recipe hunts a goal of the project",
                 recipe.goal

@@ -342,6 +342,9 @@ impl GoalsServer {
         if crate::recipe::RECIPE_TOOL_NAMES.contains(&name) {
             return self.recipes_offered();
         }
+        if crate::harvest_tool::HARVEST_TOOL_NAMES.contains(&name) {
+            return self.offers_live_sessions();
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -372,6 +375,7 @@ impl GoalsServer {
         }
         if self.offers_live_sessions() {
             list.extend(crate::live_driver::tools());
+            list.push(crate::harvest_tool::tool());
         }
         if self.is_live_active() {
             if let Some(session) = &self.live_session {
