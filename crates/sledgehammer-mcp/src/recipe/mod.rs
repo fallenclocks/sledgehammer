@@ -21,9 +21,14 @@
 mod runner;
 
 use serde_json::{json, Value};
+use sledgehammer_autopilot::action_hunt::{matching_wish, MAX_TRIALS, MIN_TRIALS};
 use sledgehammer_autopilot::recipe::{
-    starter, Problem, Recipe, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
+    starter, starter_action, ActionStarter, Problem, Recipe, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS,
+    MAX_WATCHED, MAX_WATCH_SECONDS,
 };
+use sledgehammer_discover::goals::Goal;
+use sledgehammer_discover::run_directions::Directions;
+use sledgehammer_scan::TargetKind;
 
 use crate::autopilot::Ran;
 use crate::goals_server::GoalsServer;
@@ -36,11 +41,11 @@ pub(crate) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "recipe_starter",
-            "description": "The starter live recipe (sledgehammer.live-recipe/1) for a value goal, from the run directions' value with that ID: read the value on screen, scan for it, change it with the first listed action that changes it (from the state that action starts in), narrow by the change the directions give, watch the writes, promote the writing instruction, confirm it in a fresh game process. Read-only, sends nothing to the game. Change what the game needs (another action, more rounds, insn_rva when two writers qualify), then run it with run_recipe. A goal the directions list no value for gets the reason instead: write your own recipe.",
+            "description": "The starter live recipe (sledgehammer.live-recipe/1) for a goal. A value goal (the run directions' value with that ID): read the value on screen, scan for it, change it with the first listed action that changes it (from the state that action starts in), narrow by the change the directions give, watch the writes, promote the writing instruction, confirm it in a fresh game process. An action goal (a function goal that a wish of the directions names, by its ID or else by the goal's domain; matched says which): the action hunt, the wish's trials interleaved with its idle negative and competing actions, rank the functions, freeze the top candidate against the strongest rival, held-out trials in a fresh game process, confirm with trace_confirm. Read-only, sends nothing to the game. Change what the game needs (another action, more rounds or repeats, insn_rva when two writers qualify, candidate_rva or rival_rva), then run it with run_recipe. A goal with no starter gets the reason instead: write your own recipe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "string", "description": "The goal ID, which is also the directions value's ID (for example player.money)" }
+                    "goal": { "type": "string", "description": "The goal ID: a directions value's ID (for example player.money), or a goal a wish names (for example ui.map.open)" }
                 },
                 "required": ["goal"],
                 "additionalProperties": false
@@ -49,11 +54,11 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "run_recipe",
-            "description": format!("Run a live recipe (sledgehammer.live-recipe/1) in the live session that is up, step by step through the same fence, gates, directed-session checks and journal as your own calls: goto (the fewest listed actions, never one a never rule names, the screen read after each move), read_screen (an agreed double read into a variable), memscan (with type: a new scan; without: narrow), action, narrow (until the scan holds at most until_at_most addresses), watch (at most {MAX_WATCHED} addresses, during runs while it is armed), promote (the instruction that wrote the value on screen in every round of the watch, or insn_rva), confirm_in_fresh_session (end the session, start a new one with the owner's consent where the mission asks, run the steps up to the watch again, check the same instruction writes the value). Values: a number, $v0, $v0-$v1 or $v0+$v1. Limits: {MAX_STEPS} steps once rounds, repeats and confirmations are counted out; {MAX_ROUNDS} rounds per narrow; {MAX_WATCH_SECONDS} seconds per watch; {MAX_CONFIRMS} confirmations. Blocks until the recipe ends, or a step fails or is refused; answers what each step found (never memory contents), the promoted instruction, the confirmations and the private result file's name."),
+            "description": format!("Run a live recipe (sledgehammer.live-recipe/1) in the live session that is up, step by step through the same fence, gates, directed-session checks and journal as your own calls: goto (the fewest listed actions, never one a never rule names, the screen read after each move), read_screen (an agreed double read into a variable), memscan (with type: a new scan; without: narrow), action, narrow (until the scan holds at most until_at_most addresses), watch (at most {MAX_WATCHED} addresses, during runs while it is armed), promote (the instruction that wrote the value on screen in every round of the watch, or insn_rva), confirm_in_fresh_session (end the session, start a new one with the owner's consent where the mission asks, run the steps up to the watch again, check the same instruction writes the value). Values: a number, $v0, $v0-$v1 or $v0+$v1. Or an action hunt: trials (the directed plan for one wish: its action, idle negative and competing actions, each sent, read and confirmed; only counted trials are used), rank (the session's trace kept as the training recording, labelled at the markers, ranked with trace_rank; the top candidate and the strongest rival), freeze (trace_freeze, candidate_rva and rival_rva to name others), held_out (a fresh session with the owner's consent where the mission asks, the trials again, a recording of their own), confirm (trace_confirm; passes only on supported). Repeats {MIN_TRIALS} to {MAX_TRIALS}. Limits: {MAX_STEPS} steps once rounds, repeats and confirmations are counted out; {MAX_ROUNDS} rounds per narrow; {MAX_WATCH_SECONDS} seconds per watch; {MAX_CONFIRMS} confirmations. Blocks until the recipe ends, or a step fails or is refused; answers what each step found (never memory contents), the promoted instruction, the confirmations and the private result file's name."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "recipe": { "type": "object", "description": "The recipe. recipe_starter gives one for a value goal" }
+                    "recipe": { "type": "object", "description": "The recipe. recipe_starter gives one for a value goal or an action goal" }
                 },
                 "required": ["recipe"],
                 "additionalProperties": false
@@ -98,6 +103,17 @@ impl GoalsServer {
             .as_ref()
             .and_then(|s| s.directions())
             .ok_or("recipe_starter needs the run directions (--directions)")?;
+        if !d.values.iter().any(|v| v.id == goal) {
+            // AP-14: a goal a wish names gets the action hunt.
+            self.workspace.reload_goals()?;
+            let found = self.workspace.catalog_mut().get(goal).cloned();
+            let value = starter(goal, d).err().unwrap_or_default();
+            return match found.map(|g| action_starter(&g, d)) {
+                Some(Some(Ok(s))) => Ok(action_answer(goal, &s)),
+                Some(Some(Err(why))) => Err(format!("{why}. As a value: {value}")),
+                _ => Err(value),
+            };
+        }
         let recipe = starter(goal, d)?;
         Ok(json!({
             "goal": goal,
@@ -108,9 +124,9 @@ impl GoalsServer {
     }
 
     /// The starter recipe `plan_live_check` adds in an Autopilot run, for a goal a
-    /// directions value matches (F2): under `recipe`, in place of the prose steps. Other
-    /// goals and other modes keep the prose.
-    pub(crate) fn plan_with_recipe(&self, mut plan: Value) -> Value {
+    /// directions value matches (F2), or a goal a wish names (AP-14's action hunt): under
+    /// `recipe`, in place of the prose steps. Other goals and other modes keep the prose.
+    pub(crate) fn plan_with_recipe(&mut self, mut plan: Value) -> Value {
         if self.autopilot.is_none() || !self.recipes_offered() {
             return plan;
         }
@@ -125,6 +141,21 @@ impl GoalsServer {
             return plan;
         };
         if !d.values.iter().any(|v| v.id == goal) {
+            let found = self.workspace.catalog_mut().get(&goal).cloned();
+            match found.and_then(|g| action_starter(&g, d)) {
+                Some(Ok(s)) => {
+                    if let Some(p) = plan.get_mut("plan").and_then(Value::as_object_mut) {
+                        p.remove("steps");
+                    }
+                    plan["recipe"] = json!(s.recipe);
+                    plan["recipe_matched"] = json!(s.matched);
+                    plan["next"] = json!(
+                        "run_recipe runs this action hunt in a live session; change it first where the game needs it"
+                    );
+                }
+                Some(Err(why)) => plan["recipe_note"] = json!(why),
+                None => {}
+            }
             return plan;
         }
         match starter(&goal, d) {
@@ -175,10 +206,17 @@ impl GoalsServer {
         let raw = args.get("recipe").ok_or("recipe is required")?;
         let recipe = Recipe::from_value(raw)?;
         self.workspace.reload_goals()?;
-        if self.workspace.catalog_mut().get(&recipe.goal).is_none() {
+        let Some(goal) = self.workspace.catalog_mut().get(&recipe.goal) else {
             return Err(format!(
                 "goal {} is not in goals.json: a recipe hunts a goal of the project",
                 recipe.goal
+            ));
+        };
+        if recipe.hunts_action() && goal.kind != TargetKind::Function {
+            return Err(format!(
+                "goal {} is a {} goal, and an action hunt finds a function: hunt a function goal",
+                recipe.goal,
+                goal.kind.as_str()
             ));
         }
         let d = self
@@ -194,4 +232,35 @@ impl GoalsServer {
         };
         Ok((recipe, d, refused))
     }
+}
+
+/// The starter action hunt for `goal`: `None` when no wish of the directions names it, the
+/// reason when one does and there is no hunt for it.
+fn action_starter(goal: &Goal, d: &Directions) -> Option<Result<ActionStarter, String>> {
+    match matching_wish(goal, d) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(starter_action(goal, d)),
+        Err(why) => Some(Err(why)),
+    }
+}
+
+/// `recipe_starter`'s answer for an action goal.
+fn action_answer(goal: &str, s: &ActionStarter) -> Value {
+    let mut out = json!({
+        "goal": goal,
+        "hunt": "action",
+        "matched": s.matched,
+        "wish": s.wish,
+        "action": s.action,
+        "negative": s.negative,
+        "competing": s.competing,
+        "repeats": s.repeats,
+        "recipe": s.recipe,
+        "steps_counted_out": s.recipe.expanded_len(),
+        "next": "change the recipe where the game needs it, then run_recipe with it in a live session: the held-out trials start a fresh session, so the owner may be asked twice",
+    });
+    if let Some(note) = &s.note {
+        out["note"] = json!(note);
+    }
+    out
 }

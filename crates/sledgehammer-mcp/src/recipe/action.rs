@@ -1,0 +1,851 @@
+//! The action hunt's steps in the recipe runner (AP-14): `trials`, `rank`, `freeze`,
+//! `held_out` and `confirm`. The format and the starter are
+//! [`sledgehammer_autopilot::action_hunt`]; the trace experiment is the one that exists
+//! (`trace_rank`, `trace_freeze`, `trace_confirm`), called through the runner's checked
+//! path like every other call of a recipe.
+//!
+//! The recordings the trace tools read sit in the live session's output folder, the one
+//! AP-11's session record names (`selftest_out`, relative to the run folder); the model
+//! never passes a path. `rank` reads the session's trace as the recorder has written it
+//! (the file `live_status` names, read as the AI session's `live_trace` reads it), waits
+//! until it reaches past the last trial, keeps a copy in that folder as the training
+//! recording, and labels the directed session's counted trials at their markers.
+//! `held_out` ends the session and starts a fresh one (the owner's consent again where the
+//! mission asks): `trace_confirm` checks only digests and label membership, so it would
+//! take a later copy of the training session's growing trace, which still holds the
+//! training trials. The held-out trials get a game process and a recording of their own;
+//! the copy of it and a copy of the training recording go to the new session's folder,
+//! and `confirm` reads them there.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use sledgehammer_autopilot::action_hunt::{
+    criteria, prediction, role_of, AFTER_MS, BEFORE_MS, DEFAULT_RANK_LIMIT, FILE_PREFIX, MIN_TRIALS,
+};
+use sledgehammer_autopilot::recipe::{Recipe, Step};
+use sledgehammer_autopilot::rundir::{write_atomic, write_json_atomic};
+use sledgehammer_autopilot::screen::UNKNOWN;
+use sledgehammer_discover::goals_ops::parse_rva_value;
+use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_discover::run_directions::{Wish, UNKNOWN_STATE};
+use sledgehammer_trace::Trace;
+
+use super::{Runner, Stop};
+use crate::directed::marker_times;
+use crate::LEAD_MS;
+
+/// How many times `rank` and `held_out` read the trace for one that reaches past the last
+/// trial, and the wait between two reads.
+const TRACE_LOOKS: u32 = 20;
+const TRACE_WAIT: Duration = Duration::from_millis(500);
+/// Rival candidates `session_score` is asked for when the ranking holds one function.
+const RIVAL_LIMIT: u32 = 20;
+
+/// What the hunt keeps from one step to the next.
+#[derive(Debug, Default)]
+pub(super) struct Hunt {
+    wish: Option<Wish>,
+    train: Option<Recording>,
+    plan: Option<Value>,
+    candidate: Option<u32>,
+    rival: Option<u32>,
+    frozen: Option<Value>,
+    test: Option<Recording>,
+}
+
+/// A recording the trace tools read: a copy of a session's trace in that session's output
+/// folder, and the labels of its counted trials.
+#[derive(Debug, Clone)]
+struct Recording {
+    /// The folder, and its name in the run folder.
+    dir: PathBuf,
+    rel: String,
+    /// What this hunt's files in the folder are called: `action-hunt-<goal>-<n>`.
+    stem: String,
+    /// The copy's file name and SHA-256.
+    file: String,
+    sha256: String,
+    labels: Vec<Value>,
+}
+
+impl Recording {
+    fn found(&self) -> Value {
+        json!({
+            "folder": self.rel,
+            "file": self.file,
+            "trace_sha256": self.sha256,
+            "labels": by_action(&self.labels),
+        })
+    }
+}
+
+/// A trace experiment as a file, its own schema first.
+#[derive(Serialize)]
+struct ExperimentFile<'a> {
+    schema: &'a Value,
+    commitment: &'a Value,
+    frozen: &'a Value,
+    test: &'a Value,
+    labels: &'a Value,
+}
+
+impl<'a> ExperimentFile<'a> {
+    fn of(v: &'a Value) -> Self {
+        let get = |k: &str| v.get(k).unwrap_or(&Value::Null);
+        Self {
+            schema: get("schema"),
+            commitment: get("commitment"),
+            frozen: get("frozen"),
+            test: get("test"),
+            labels: get("labels"),
+        }
+    }
+}
+
+fn hex(rva: u32) -> String {
+    format!("{rva:#x}")
+}
+
+/// Labels per action (the cohort).
+fn by_action(labels: &[Value]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for l in labels {
+        if let Some(a) = l.get("cohort").and_then(Value::as_str) {
+            *out.entry(a.to_owned()).or_default() += 1;
+        }
+    }
+    out
+}
+
+/// The wish's action and its controls, in that order.
+fn hunted(w: &Wish) -> Vec<String> {
+    w.action
+        .iter()
+        .chain(&w.negative)
+        .chain(&w.competing)
+        .cloned()
+        .collect()
+}
+
+/// A path as a tool argument takes it.
+fn arg_path(p: &Path) -> Result<String, Stop> {
+    p.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Stop::failed(format!("{} is not a UTF-8 path", p.display())))
+}
+
+/// `action-hunt-<goal>-<n>` for the first `n` whose files are not in `dir` yet.
+fn free_stem(dir: &Path, goal: &str) -> Result<String, Stop> {
+    let goal: String = goal
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    for n in 1..10_000u32 {
+        let stem = format!("{FILE_PREFIX}-{goal}-{n}");
+        let taken = [
+            "train.shtrace",
+            "test.shtrace",
+            "experiment.json",
+            "confirm.json",
+        ]
+        .iter()
+        .any(|end| std::fs::symlink_metadata(dir.join(format!("{stem}-{end}"))).is_ok());
+        if !taken {
+            return Ok(stem);
+        }
+    }
+    Err(Stop::failed(format!(
+        "{}: too many action hunts for {goal}",
+        dir.display()
+    )))
+}
+
+/// What the answer says next, for a recipe that hunts an action.
+pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
+    if !recipe.hunts_action() {
+        return None;
+    }
+    match word {
+        "done" if recipe.steps.iter().any(|s| matches!(s, Step::Confirm {})) => Some(
+            "the goal has held-out action-trace evidence (LiveDifferential) and a LiveActionTrace replication; judge_goal shows where it stands",
+        ),
+        "done" => Some(
+            "the hunt stopped where the recipe ends: freeze, held_out and confirm test the candidate on held-out trials",
+        ),
+        "failed" => Some(
+            "change the recipe where it stopped (more repeats, another wish, candidate_rva or rival_rva) and run it again; a candidate trace_confirm rejected keeps its contradicting evidence",
+        ),
+        _ => None,
+    }
+}
+
+impl Runner<'_> {
+    /// One step of the action hunt; what it found goes to the step log.
+    pub(super) fn hunt_step(&mut self, path: &str, s: &Step) -> Result<(), Stop> {
+        let found = match s {
+            Step::Trials { wish, repeats } => self.trials(wish, *repeats)?,
+            Step::Rank { limit } => self.rank(limit.unwrap_or(DEFAULT_RANK_LIMIT))?,
+            Step::Freeze {
+                candidate_rva,
+                rival_rva,
+            } => self.freeze(candidate_rva.map(|r| r.0), rival_rva.map(|r| r.0))?,
+            Step::HeldOut { repeats } => self.held_out(*repeats)?,
+            Step::Confirm {} => match self.confirm_hunt() {
+                Ok(found) => found,
+                Err((found, stop)) => {
+                    if !found.is_null() {
+                        self.note(path, s, found);
+                    }
+                    return Err(stop);
+                }
+            },
+            _ => return Err(Stop::failed("not a step of the action hunt")),
+        };
+        self.note(path, s, found);
+        Ok(())
+    }
+
+    /// `trials`: the directed plan's trials for one wish.
+    fn trials(&mut self, wish: &str, repeats: Option<u32>) -> Result<Value, Stop> {
+        let w = self
+            .d
+            .wish(wish)
+            .cloned()
+            .ok_or_else(|| Stop::failed(format!("{wish} is not a wish of the directions")))?;
+        let repeats = repeats.unwrap_or(w.repeats);
+        let found = self.run_trials(&w, repeats)?;
+        self.hunt.wish = Some(w);
+        Ok(found)
+    }
+
+    /// Plans the wish's trials in the directed session and runs them in plan order, as
+    /// `session_next` gives them: each action through `session_act`, then an agreed read
+    /// of the screen and `session_confirm` (the runner's `act`). Stops at the first screen
+    /// that is not where the directions say. Answers what the directed session counted.
+    fn run_trials(&mut self, w: &Wish, repeats: u32) -> Result<Value, Stop> {
+        let brief = self.call(
+            "session_brief",
+            &json!({ "wishes": [w.id], "repeats": repeats }),
+        )?;
+        if let Some(e) = brief.pointer("/plan/error").and_then(Value::as_str) {
+            return Err(Stop::failed(format!(
+                "the directed session cannot plan the trials: {e}"
+            )));
+        }
+        let planned = brief
+            .pointer("/plan/trials")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // A planned trial may take a move there, one back and a few tries.
+        let budget = planned.saturating_mul(6).saturating_add(10);
+        let mut sent = 0u64;
+        let progress = loop {
+            let n = self.call("session_next", &json!({}))?;
+            let next = n.get("next").cloned().unwrap_or(Value::Null);
+            let what = next
+                .get("do")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match what.as_str() {
+                "session_act" => {
+                    if sent >= budget {
+                        return Err(Stop::failed(format!(
+                            "the plan of {planned} trials took {sent} actions and is not done: nothing more is sent"
+                        )));
+                    }
+                    let id = next
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let a = self.d.action(id).cloned().ok_or_else(|| {
+                        Stop::failed(format!(
+                            "the directed session asked for {id:?}, which is not an action of the directions"
+                        ))
+                    })?;
+                    let read = self.act(&a)?;
+                    sent += 1;
+                    if a.to != UNKNOWN_STATE && read.state != a.to {
+                        return Err(Stop::failed(format!(
+                            "after {} the screen shows {}, and the directions say {}: nothing more is sent",
+                            a.id, read.state, a.to
+                        )));
+                    }
+                }
+                "session_look" | "session_confirm" => {
+                    if what == "session_look" {
+                        // A play still running, or a picture missing: the look waits for
+                        // the play and takes the picture.
+                        self.call("session_look", &json!({ "wait_s": 10 }))?;
+                    }
+                    let read = self.read(0, &[])?;
+                    if !read.agreed {
+                        let _ = self.call("session_confirm", &json!({ "state": UNKNOWN }));
+                        self.believed = None;
+                        return Err(Stop::failed(format!(
+                            "the screen reads did not agree ({}): nothing more is sent",
+                            read.why
+                        )));
+                    }
+                    self.call("session_confirm", &json!({ "state": read.state }))?;
+                    self.believed = Some(read.state);
+                }
+                "session_score" | "session_end" | "nothing" => {
+                    break n.get("progress").cloned().unwrap_or(Value::Null);
+                }
+                _ => {
+                    let why = next
+                        .get("why")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason given");
+                    return Err(Stop::failed(format!(
+                        "the directed session says {what}: {why}"
+                    )));
+                }
+            }
+        };
+        let p = progress
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p.get("wish").and_then(Value::as_str) == Some(w.id.as_str()))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut counted = BTreeMap::new();
+        for (i, a) in hunted(w).into_iter().enumerate() {
+            let n = if i == 0 {
+                p.get("counted")
+            } else {
+                p.get("controls")
+                    .and_then(|c| c.get(&a))
+                    .and_then(|c| c.get("counted"))
+            };
+            counted.insert(a, n.and_then(Value::as_u64).unwrap_or(0));
+        }
+        let short: Vec<String> = counted
+            .iter()
+            .filter(|(_, n)| **n < u64::from(MIN_TRIALS))
+            .map(|(a, n)| format!("{a}: {n}"))
+            .collect();
+        if !short.is_empty() {
+            return Err(Stop::failed(format!(
+                "the directed session counted too few trials ({}): the comparison needs at least {MIN_TRIALS} of each",
+                short.join(", ")
+            )));
+        }
+        Ok(json!({
+            "wish": w.id,
+            "action": w.action,
+            "negative": w.negative,
+            "competing": w.competing,
+            "repeats": repeats,
+            "counted": counted,
+            "actions_sent": sent,
+        }))
+    }
+
+    /// `rank`: the training recording, its labels and `trace_rank`. The top candidate and
+    /// the strongest rival go into the variables `candidate` and `rival`: the second ranked
+    /// function, or else the best other function `session_score` lists for the wish.
+    fn rank(&mut self, limit: u32) -> Result<Value, Stop> {
+        let w = self
+            .hunt
+            .wish
+            .clone()
+            .ok_or_else(|| Stop::failed("no trials ran: a trials step comes first"))?;
+        let goal = self.recipe.goal.clone();
+        let train = self.record(&w, "train")?;
+        let plan = json!({
+            "schema": 1,
+            "exe_sha256": self.server.workspace.build(),
+            "criteria": criteria(),
+            "train": [train.sha256],
+            "labels": train.labels,
+        });
+        let r = self.call(
+            "trace_rank",
+            &json!({
+                "goal_id": goal,
+                "recordings_dir": arg_path(&train.dir)?,
+                "plan": plan,
+                "limit": limit,
+            }),
+        )?;
+        let diff = r.get("differential").cloned().unwrap_or(Value::Null);
+        let verdict = diff
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("no verdict")
+            .to_owned();
+        let rows = diff
+            .get("candidates")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let rva_of = |row: &Value| {
+            row.get("rva")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let candidate = rows
+            .first()
+            .and_then(rva_of)
+            .filter(|_| verdict == "ranked");
+        let Some(candidate) = candidate else {
+            let reasons: Vec<&str> = diff
+                .get("reasons")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            return Err(Stop::failed(format!(
+                "trace_rank found {verdict}{} on the training trials: no function ran after {} that did not run after its controls as well",
+                if reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", reasons.join(", "))
+                },
+                w.action.as_deref().unwrap_or("the action")
+            )));
+        };
+        let (rival, from) = match rows.get(1).and_then(rva_of) {
+            Some(r) => (r, "ranking"),
+            None => (self.strongest_other(&w, candidate)?, "session_score"),
+        };
+        self.vars.insert("candidate".into(), f64::from(candidate));
+        self.vars.insert("rival".into(), f64::from(rival));
+        let found = json!({
+            "recording": train.found(),
+            "verdict": verdict,
+            "ranked": rows
+                .iter()
+                .take(5)
+                .map(|row| json!({
+                    "rva": rva_of(row).map(hex),
+                    "score": row.get("score"),
+                    "label": row.get("label"),
+                }))
+                .collect::<Vec<_>>(),
+            "candidate_rva": hex(candidate),
+            "rival_rva": hex(rival),
+            "rival_from": from,
+        });
+        self.hunt.train = Some(train);
+        self.hunt.plan = Some(plan);
+        self.hunt.candidate = Some(candidate);
+        self.hunt.rival = Some(rival);
+        Ok(found)
+    }
+
+    /// The best function after the wish's action other than `candidate`, as the directed
+    /// session scores the same trials (functions below the ranking's threshold included).
+    fn strongest_other(&mut self, w: &Wish, candidate: u32) -> Result<u32, Stop> {
+        let r = self.call(
+            "session_score",
+            &json!({ "wish": w.id, "before_ms": BEFORE_MS, "after_ms": AFTER_MS, "limit": RIVAL_LIMIT }),
+        )?;
+        r.get("wishes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| x.get("wish").and_then(Value::as_str) == Some(w.id.as_str()))
+            .flat_map(|x| x.get("functions").and_then(Value::as_array).into_iter().flatten())
+            .filter_map(|f| f.get("rva").and_then(parse_rva_value))
+            .find(|&rva| rva != candidate && rva != 0)
+            .ok_or_else(|| {
+                Stop::failed(
+                    "no other function ran after the action in the training trials, so there is no rival to test the candidate against: name one with freeze's rival_rva",
+                )
+            })
+    }
+
+    /// `freeze`: the candidate against the rival, committed over the training trials.
+    fn freeze(&mut self, candidate: Option<u32>, rival: Option<u32>) -> Result<Value, Stop> {
+        let w = self
+            .hunt
+            .wish
+            .clone()
+            .ok_or_else(|| Stop::failed("no trials ran: a trials step comes first"))?;
+        let (Some(train), Some(plan)) = (self.hunt.train.clone(), self.hunt.plan.clone()) else {
+            return Err(Stop::failed(
+                "there is no training recording: rank comes first",
+            ));
+        };
+        let candidate = candidate
+            .or(self.hunt.candidate)
+            .ok_or_else(|| Stop::failed("no candidate: rank found none"))?;
+        let rival = rival
+            .or(self.hunt.rival)
+            .ok_or_else(|| Stop::failed("no rival: rank found none, and the step names none"))?;
+        if candidate == rival {
+            return Err(Stop::failed(
+                "the candidate and the rival are the same function: name another one with candidate_rva or rival_rva",
+            ));
+        }
+        let goal = self.recipe.goal.clone();
+        let (hypothesis, alternative, falsifier) = prediction(&w, candidate, rival);
+        let r = self.call(
+            "trace_freeze",
+            &json!({
+                "goal_id": goal,
+                "recordings_dir": arg_path(&train.dir)?,
+                "proposal": {
+                    "hypothesis": hypothesis,
+                    "alternative": alternative,
+                    "falsifier": falsifier,
+                    "candidate_rva": candidate,
+                    "rival_rva": rival,
+                    "training": plan,
+                },
+            }),
+        )?;
+        let frozen = r
+            .get("frozen")
+            .filter(|f| f.get("commitment").is_some_and(Value::is_string))
+            .cloned()
+            .ok_or_else(|| Stop::failed("trace_freeze gave no frozen experiment"))?;
+        let file = format!("{}-experiment.json", train.stem);
+        write_json_atomic(&train.dir.join(&file), &ExperimentFile::of(&frozen))
+            .map_err(Stop::failed)?;
+        self.vars.insert("candidate".into(), f64::from(candidate));
+        self.vars.insert("rival".into(), f64::from(rival));
+        self.hunt.candidate = Some(candidate);
+        self.hunt.rival = Some(rival);
+        let known = frozen
+            .pointer("/frozen/known_traces")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let found = json!({
+            "commitment": frozen["commitment"],
+            "candidate_rva": hex(candidate),
+            "rival_rva": hex(rival),
+            "training": train.found(),
+            "known_traces": known,
+            "experiment_file": format!("{}/{file}", train.rel),
+        });
+        self.hunt.frozen = Some(frozen);
+        Ok(found)
+    }
+
+    /// `held_out`: a fresh live session, the wish's trials again, and their recording.
+    fn held_out(&mut self, repeats: u32) -> Result<Value, Stop> {
+        let w = self
+            .hunt
+            .wish
+            .clone()
+            .ok_or_else(|| Stop::failed("no trials ran: a trials step comes first"))?;
+        let (Some(train), Some(frozen)) = (self.hunt.train.clone(), self.hunt.frozen.clone())
+        else {
+            return Err(Stop::failed("nothing is frozen: freeze comes first"));
+        };
+        let goal = self.recipe.goal.clone();
+        let action = w.action.clone().unwrap_or_default();
+        let status = self.call("live_session_status", &json!({}))?;
+        if status.get("up").and_then(Value::as_bool) != Some(true) {
+            return Err(Stop::failed("no live session is up"));
+        }
+        let kind = status
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("trace")
+            .to_owned();
+        let old_pid = self.pid()?;
+        self.call(
+            "live_session_end",
+            &json!({ "reason": format!("action hunt for {goal}: the held-out trials run in a fresh game process with a recording of their own") }),
+        )?;
+        let up = self.call(
+            "live_session_start",
+            &json!({
+                "kind": kind,
+                "reason": format!("action hunt for {goal}: held-out trials of {action} in a fresh game process, recorded apart from the training trials the prediction was frozen on"),
+            }),
+        )?;
+        // A new game process: nothing the runner knew of the old one holds.
+        self.believed = None;
+        self.fresh = None;
+        self.known = false;
+        self.watch = None;
+        self.seen.clear();
+        self.at_scan.clear();
+        self.hunted = None;
+        let new_pid = self.pid()?;
+        if new_pid == old_pid {
+            return Err(Stop::failed(format!(
+                "the new session reached the same game process (pid {new_pid}): held-out trials need a fresh one"
+            )));
+        }
+        self.pass += 1;
+        self.begin_pass()?;
+        let trials = self.run_trials(&w, repeats)?;
+        let test = self.record(&w, "test")?;
+        if test.dir == train.dir {
+            return Err(Stop::failed(
+                "the fresh session writes to the training session's folder: the held-out recording needs a folder of its own",
+            ));
+        }
+        let known = frozen
+            .pointer("/frozen/known_traces")
+            .and_then(Value::as_array)
+            .is_some_and(|k| k.iter().any(|d| d.as_str() == Some(test.sha256.as_str())));
+        if known || test.sha256 == train.sha256 {
+            return Err(Stop::failed(
+                "the held-out recording is one the prediction already knew",
+            ));
+        }
+        // The comparison reads the training recording beside the held-out one.
+        let bytes = std::fs::read(train.dir.join(&train.file))
+            .map_err(|e| Stop::failed(format!("{}/{}: {e}", train.rel, train.file)))?;
+        if file_sha256(&bytes) != train.sha256 {
+            return Err(Stop::failed(
+                "the training recording changed after the freeze: nothing is confirmed",
+            ));
+        }
+        let copy = format!("{}-train.shtrace", test.stem);
+        write_atomic(&test.dir.join(&copy), &bytes).map_err(Stop::failed)?;
+        let found = json!({
+            "session": up.get("session"),
+            "new_process": true,
+            "trials": trials,
+            "recording": test.found(),
+            "training_copy": format!("{}/{copy}", test.rel),
+        });
+        self.hunt.test = Some(test);
+        Ok(found)
+    }
+
+    /// `confirm`: `trace_confirm` on the held-out recording. Only `supported` passes; what
+    /// it found is noted either way.
+    fn confirm_hunt(&mut self) -> Result<Value, (Value, Stop)> {
+        let bare = |s: Stop| (Value::Null, s);
+        let (Some(frozen), Some(test)) = (self.hunt.frozen.clone(), self.hunt.test.clone()) else {
+            return Err(bare(Stop::failed(
+                "there are no held-out trials: held_out comes first",
+            )));
+        };
+        let goal = self.recipe.goal.clone();
+        let mut experiment = frozen;
+        experiment["test"] = json!([test.sha256]);
+        experiment["labels"] = json!(test.labels);
+        let file = format!("{}-confirm.json", test.stem);
+        write_json_atomic(&test.dir.join(&file), &ExperimentFile::of(&experiment))
+            .map_err(|e| bare(Stop::failed(e)))?;
+        let r = self
+            .call(
+                "trace_confirm",
+                &json!({
+                    "goal_id": goal,
+                    "recordings_dir": arg_path(&test.dir).map_err(bare)?,
+                    "plan": experiment,
+                }),
+            )
+            .map_err(bare)?;
+        let verdict = r
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("no verdict")
+            .to_owned();
+        let eval = r.get("evaluation").cloned().unwrap_or(Value::Null);
+        let reasons: Vec<String> = eval
+            .get("reasons")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let rva = |k: &str| r.get(k).and_then(parse_rva_value).map(hex);
+        let found = json!({
+            "verdict": verdict,
+            "goal_status": r.get("status"),
+            "replication": r.get("replication_id"),
+            "candidate_rva": rva("candidate_rva"),
+            "rival_rva": rva("rival_rva"),
+            "test": {
+                "candidate_score": eval.pointer("/test/candidate/score"),
+                "rival_score": eval.pointer("/test/rival/score"),
+                "margin": eval.pointer("/test/margin"),
+                "trials": eval.pointer("/test/trials"),
+            },
+            "reasons": reasons,
+            "experiment_file": format!("{}/{file}", test.rel),
+        });
+        if verdict == "supported" {
+            return Ok(found);
+        }
+        let why = format!(
+            "trace_confirm found {verdict} on the held-out trials{}: the goal was not promoted",
+            if reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", reasons.join(", "))
+            }
+        );
+        Err((found, Stop::failed(why)))
+    }
+
+    /// The session's trace as a recording of this hunt in the session's output folder
+    /// (`<stem>-<what>.shtrace`), labelled with the wish's counted trials.
+    fn record(&mut self, w: &Wish, what: &str) -> Result<Recording, Stop> {
+        let (dir, rel) = self.session_out()?;
+        let (bytes, trace) = self.trace_now()?;
+        let sha256 = file_sha256(&bytes);
+        let labels = self.labels(w, &trace, &sha256)?;
+        let stem = free_stem(&dir, &self.recipe.goal)?;
+        let file = format!("{stem}-{what}.shtrace");
+        write_atomic(&dir.join(&file), &bytes).map_err(Stop::failed)?;
+        Ok(Recording {
+            dir,
+            rel,
+            stem,
+            file,
+            sha256,
+            labels,
+        })
+    }
+
+    /// The live session's output folder, as AP-11's session record names it
+    /// (`selftest_out`, relative to the run folder), and that name.
+    fn session_out(&mut self) -> Result<(PathBuf, String), Stop> {
+        let st = self.call("live_session_status", &json!({}))?;
+        if st.get("up").and_then(Value::as_bool) != Some(true) {
+            return Err(Stop::failed("no live session is up"));
+        }
+        let rel = st
+            .get("selftest_out")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Stop::failed(
+                    "this live session has no output folder of its own (it was attached to a running game), and the action hunt keeps its recordings in the folder the session record names: start a session the self-test or the mission's launcher starts",
+                )
+            })?
+            .to_owned();
+        if rel.is_empty()
+            || Path::new(&rel)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(Stop::failed(format!(
+                "the session record names {rel:?} as its output folder, which is no folder inside the run folder"
+            )));
+        }
+        let run = self
+            .server
+            .autopilot
+            .as_ref()
+            .map(|m| m.run_path().to_path_buf())
+            .ok_or_else(|| Stop::failed("autopilot mode ended"))?;
+        let dir = run.join(&rel);
+        std::fs::create_dir_all(&dir).map_err(|e| Stop::failed(format!("{rel}: {e}")))?;
+        Ok((dir, rel.replace('\\', "/")))
+    }
+
+    /// The session's trace as the recorder has written it, read once it reaches past the
+    /// last counted trial's window: its bytes, and what they hold. The file is the one
+    /// `live_status` names; each look asks the game again.
+    fn trace_now(&mut self) -> Result<(Vec<u8>, Trace), Stop> {
+        let need = self
+            .directed_trials()?
+            .iter()
+            .filter(|t| t.counted && !t.voided)
+            .map(|t| t.t_ms + LEAD_MS + AFTER_MS)
+            .max()
+            .unwrap_or(0);
+        for look in 0..TRACE_LOOKS {
+            if look > 0 {
+                self.sleep(TRACE_WAIT);
+            }
+            let st = self.call("live_status", &json!({}))?;
+            let path = st
+                .pointer("/session/trace")
+                .and_then(Value::as_str)
+                .filter(|p| p.to_ascii_lowercase().ends_with(".shtrace"))
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    Stop::failed(
+                        "the game names no trace file: the action hunt needs a live session that records a trace (kind trace)",
+                    )
+                })?;
+            // The recorder shares the file for reading; a record cut off at its end is
+            // left out until the next read.
+            let read = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| Trace::read(&b).map(|t| (b, t)).map_err(|e| e.to_string()));
+            let (bytes, trace) =
+                read.map_err(|e| Stop::failed(format!("the session's trace cannot be read: {e}")))?;
+            let end = trace
+                .windows
+                .last()
+                .map_or(0, |w| w.t + u64::from(trace.window_ms));
+            if end >= need {
+                return Ok((bytes, trace));
+            }
+        }
+        Err(Stop::failed(
+            "the recorder has not written past the last trial yet: the trace ends before its window closes",
+        ))
+    }
+
+    /// Every action the directed session sent so far.
+    fn directed_trials(&self) -> Result<Vec<crate::directed::TrialRecord>, Stop> {
+        self.server
+            .live_session
+            .as_ref()
+            .and_then(|s| s.directed_trials())
+            .map(<[_]>::to_vec)
+            .ok_or_else(|| Stop::failed("the live session has no directed session"))
+    }
+
+    /// The labels of the wish's counted trials in `trace` (the recording `sha256`): each at
+    /// its marker, its action as the cohort, its role by the wish. Every action of the
+    /// wish needs at least [`MIN_TRIALS`] of them.
+    fn labels(&self, w: &Wish, trace: &Trace, sha256: &str) -> Result<Vec<Value>, Stop> {
+        let trials = self.directed_trials()?;
+        let times = marker_times(trace, &trials);
+        let mut labels = Vec::new();
+        for (t, at) in trials.iter().zip(times) {
+            if !t.counted || t.voided {
+                continue;
+            }
+            let (Some(role), Some(t_ms)) = (role_of(w, &t.action), at) else {
+                continue;
+            };
+            labels.push(json!({
+                "trace": sha256,
+                "t_ms": t_ms,
+                "role": role,
+                "cohort": t.action,
+                "source": "independent_marker",
+                "uncertainty_ms": 0,
+            }));
+        }
+        let have = by_action(&labels);
+        let short: Vec<String> = hunted(w)
+            .into_iter()
+            .filter_map(|a| {
+                let n = have.get(&a).copied().unwrap_or(0);
+                (u64::try_from(n).unwrap_or(u64::MAX) < u64::from(MIN_TRIALS))
+                    .then(|| format!("{a}: {n}"))
+            })
+            .collect();
+        if !short.is_empty() {
+            return Err(Stop::failed(format!(
+                "the trace holds the markers of too few counted trials ({}): the comparison needs at least {MIN_TRIALS} of each",
+                short.join(", ")
+            )));
+        }
+        Ok(labels)
+    }
+}

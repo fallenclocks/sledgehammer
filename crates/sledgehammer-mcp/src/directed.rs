@@ -257,7 +257,7 @@ fn trial_script(d: &Directions, a: &Action, n: usize) -> Result<(Script, u64, bo
 
 /// When each trial's marker was written, by the trace: the `script` event with the
 /// action's ID between the start of the trial's play and the start of the next one.
-fn marker_times(trace: &Trace, trials: &[TrialRecord]) -> Vec<Option<u64>> {
+pub(crate) fn marker_times(trace: &Trace, trials: &[TrialRecord]) -> Vec<Option<u64>> {
     trials
         .iter()
         .enumerate()
@@ -1000,6 +1000,14 @@ impl Session {
     /// The run directions bound to this session, if any (`read_screen` reads by them).
     pub(crate) fn directions(&self) -> Option<&Directions> {
         self.directed.as_ref().map(|dir| &dir.d)
+    }
+
+    /// Every action of the directed session so far, as its journal holds it (the action
+    /// hunt of a live recipe labels its recordings with the counted ones).
+    pub(crate) fn directed_trials(&self) -> Option<&[TrialRecord]> {
+        self.directed
+            .as_ref()
+            .map(|dir| dir.journal.trials.as_slice())
     }
 
     /// Why `read_screen` may not take its pictures now: a trial's play has not ended,

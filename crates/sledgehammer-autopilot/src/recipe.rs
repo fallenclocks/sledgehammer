@@ -25,13 +25,18 @@
 //! * `confirm_in_fresh_session {}`: a new game process, the steps up to the watch again,
 //!   and the same instruction writing the value as `[object + offset]` again.
 //!
+//! The action hunt (AP-14, [`crate::action_hunt`]) adds `trials {wish, repeats?}`,
+//! `rank {limit?}`, `freeze {candidate_rva?, rival_rva?}`, `held_out {repeats}` and
+//! `confirm {}`: a recipe hunts a value or an action, never both.
+//!
 //! A value is a number, a variable (`$v0`), or the difference or sum of two variables
 //! (`$v0-$v1`, `$v0+$v1`); nothing else. Limits: [`MAX_STEPS`] steps once rounds, repeats
 //! and the confirmations' second runs are counted out, [`MAX_ROUNDS`] rounds per `narrow`,
 //! [`MAX_WATCH_SECONDS`] per `watch`, [`MAX_CONFIRMS`] confirmations per recipe.
 //!
-//! [`starter`] builds the value hunt for a value the run directions list. Plain logic: no
-//! MCP types and no game here; the runner is `sledgehammer-mcp`'s `recipe` module.
+//! [`starter`] builds the value hunt for a value the run directions list, and
+//! [`starter_action`] the action hunt for a goal a wish names. Plain logic: no MCP types
+//! and no game here; the runner is `sledgehammer-mcp`'s `recipe` module.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -40,6 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sledgehammer_discover::goals_ops::parse_rva_value;
 use sledgehammer_discover::run_directions::{Action, Directions, ANY_STATE, UNKNOWN_STATE};
+
+pub use crate::action_hunt::{starter_action, ActionStarter, FnRva};
 
 /// Schema of a recipe.
 pub const RECIPE_SCHEMA: &str = "sledgehammer.live-recipe/1";
@@ -476,6 +483,36 @@ pub enum Step {
     },
     /// A new game process, the steps up to the watch again, the same writer.
     ConfirmInFreshSession {},
+    /// The action hunt ([`crate::action_hunt`]): the directed plan's trials for one wish.
+    Trials {
+        /// The wish of the run directions.
+        wish: String,
+        /// Trials of each role (default: the wish's own repeats).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u32>,
+    },
+    /// The action hunt: the training recording, labelled and ranked with `trace_rank`.
+    Rank {
+        /// How many ranked functions to ask for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// The action hunt: the candidate against the rival, frozen with `trace_freeze`.
+    Freeze {
+        /// The candidate, when not the ranked one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_rva: Option<FnRva>,
+        /// The rival, when not the ranked one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rival_rva: Option<FnRva>,
+    },
+    /// The action hunt: new trials after the freeze, in a fresh session of their own.
+    HeldOut {
+        /// Trials of each role.
+        repeats: u32,
+    },
+    /// The action hunt: `trace_confirm` on the held-out trials.
+    Confirm {},
 }
 
 impl Step {
@@ -491,6 +528,11 @@ impl Step {
             Self::Watch { .. } => "watch",
             Self::Promote { .. } => "promote",
             Self::ConfirmInFreshSession {} => "confirm_in_fresh_session",
+            Self::Trials { .. } => "trials",
+            Self::Rank { .. } => "rank",
+            Self::Freeze { .. } => "freeze",
+            Self::HeldOut { .. } => "held_out",
+            Self::Confirm {} => "confirm",
         }
     }
 
@@ -510,6 +552,13 @@ impl Step {
                 .saturating_mul(weight_of(each_round))
                 .saturating_add(1),
             Self::Watch { during, .. } => weight_of(during).saturating_add(1),
+            // Each repeat is a round of the plan; a trials step without repeats takes the
+            // wish's, counted here at the most it may be.
+            Self::Trials { repeats, .. } => {
+                usize::try_from(repeats.unwrap_or(crate::action_hunt::MAX_TRIALS))
+                    .unwrap_or(usize::MAX)
+            }
+            Self::HeldOut { repeats } => usize::try_from(*repeats).unwrap_or(usize::MAX),
             _ => 1,
         }
     }
@@ -573,6 +622,7 @@ struct Flow {
     promote: bool,
     confirms: usize,
     vars: BTreeSet<String>,
+    hunt: crate::action_hunt::Flow,
 }
 
 impl Flow {
@@ -633,6 +683,7 @@ impl Recipe {
         if self.steps.is_empty() {
             return Err("a recipe has at least one step".into());
         }
+        crate::action_hunt::check_kinds(&self.steps)?;
         let mut flow = Flow::default();
         for (i, s) in self.steps.iter().enumerate() {
             let path = (i + 1).to_string();
@@ -841,6 +892,11 @@ impl Recipe {
                     ));
                 }
             }
+            Step::Trials { .. }
+            | Step::Rank { .. }
+            | Step::Freeze { .. }
+            | Step::HeldOut { .. }
+            | Step::Confirm {} => crate::action_hunt::check_step(&here(), s, &mut flow.hunt)?,
         }
         Ok(())
     }
@@ -955,6 +1011,9 @@ impl Recipe {
                             at(&path, s)
                         )));
                     }
+                }
+                Step::Trials { wish, repeats } => {
+                    crate::action_hunt::check_trials_with(&at(&path, s), wish, *repeats, d, &never)?
                 }
                 _ => {}
             }

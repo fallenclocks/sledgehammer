@@ -46,6 +46,8 @@
 //! * [`recipe`] is the live recipe format (`sledgehammer.live-recipe/1`): a value hunt as
 //!   steps the model can change, checked against the run directions, and the starter
 //!   recipe for a value the directions list. The MCP server's `run_recipe` runs them.
+//!   [`action_hunt`] adds the action hunt's steps (trials with the idle and rival actions,
+//!   rank, freeze, held-out trials, confirm) and the starter for a goal a wish names.
 //! * [`report`] builds a run's report from its folder and the project: `report.json`
 //!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
 //!   It compares the goals with `goals-at-start.json`
@@ -73,6 +75,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod action_hunt;
 pub mod backend;
 pub mod cli;
 pub mod consent;

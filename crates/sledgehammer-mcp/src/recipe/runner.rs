@@ -9,6 +9,9 @@
 //! so a `read_screen` step right after an input takes its number from it; a screen that
 //! does not show a value is read without values, since a value asked for and not shown
 //! keeps two reads from agreeing.
+//!
+//! The action hunt's steps (`trials`, `rank`, `freeze`, `held_out`, `confirm`) are in
+//! `action.rs` beside this file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,6 +34,10 @@ use sledgehammer_discover::run_directions::{Action, Directions, UNKNOWN_STATE};
 
 use crate::autopilot::{error_result, is_error, ok_result, Line, Ran};
 use crate::goals_server::GoalsServer;
+
+// The action hunt's steps (AP-14), in a file of their own beside this one.
+#[path = "action.rs"]
+mod action;
 
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
@@ -265,6 +272,7 @@ struct Runner<'s> {
     confirmations: Vec<Value>,
     pass: u32,
     boot: u64,
+    hunt: action::Hunt,
 }
 
 /// Runs `recipe` (checked against `d`; `refused` is the up-front refusal of an action a
@@ -317,6 +325,7 @@ pub(super) fn run(
         confirmations: Vec::new(),
         pass: 1,
         boot,
+        hunt: action::Hunt::default(),
     };
     let t0 = sledgehammer_autopilot::now_ms();
     let outcome = match refused {
@@ -526,6 +535,11 @@ impl Runner<'_> {
                 self.note(path, s, found.clone());
                 self.confirmations.push(found);
             }
+            Step::Trials { .. }
+            | Step::Rank { .. }
+            | Step::Freeze { .. }
+            | Step::HeldOut { .. }
+            | Step::Confirm {} => self.hunt_step(path, s)?,
         }
         Ok(())
     }
@@ -1140,6 +1154,9 @@ impl Runner<'_> {
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",
         });
+        if let Some(next) = action::next_words(&self.recipe, word) {
+            answer["next"] = json!(next);
+        }
         let note = match &at {
             Some(at) => format!("{word} at {at}"),
             None => word.to_owned(),
