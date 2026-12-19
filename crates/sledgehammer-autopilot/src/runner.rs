@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::mission::Effort;
+
 /// The name the Sledgehammer MCP server has in the config we write.
 pub const MCP_SERVER_NAME: &str = "sledgehammer";
 /// The tool allow rule that lets every tool of that server run, and nothing else.
@@ -61,7 +63,12 @@ pub fn lockdown_args() -> Vec<String> {
 
 /// The argument list of a lead session. The prompt goes in on stdin.
 #[must_use]
-pub fn lead_args(model: &str, mcp_config: &Path, budget_usd: Option<f64>) -> Vec<String> {
+pub fn lead_args(
+    model: &str,
+    effort: Option<Effort>,
+    mcp_config: &Path,
+    budget_usd: Option<f64>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -69,11 +76,17 @@ pub fn lead_args(model: &str, mcp_config: &Path, budget_usd: Option<f64>) -> Vec
         "--verbose".into(),
         "--model".into(),
         model.to_owned(),
+    ];
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort.as_str().into());
+    }
+    args.extend([
         "--mcp-config".into(),
         mcp_config.display().to_string(),
         "--allowedTools".into(),
         ALLOWED_TOOLS.into(),
-    ];
+    ]);
     args.extend(lockdown_args());
     if let Some(usd) = budget_usd {
         args.push("--max-budget-usd".into());
@@ -653,7 +666,8 @@ mod tests {
 
     #[test]
     fn lead_args_hold_every_lockdown_flag() {
-        let args = lead_args("m", Path::new("mcp.json"), None);
+        let args = lead_args("m", None, Path::new("mcp.json"), None);
+        assert!(!args.iter().any(|a| a == "--effort"));
         for flag in [
             "-p",
             "--verbose",
@@ -664,8 +678,11 @@ mod tests {
         }
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(!args.iter().any(|a| a == "--max-budget-usd"));
-        let capped = lead_args("m", Path::new("mcp.json"), Some(1.5));
+        let capped = lead_args("m", None, Path::new("mcp.json"), Some(1.5));
         let i = capped.iter().position(|a| a == "--max-budget-usd").unwrap();
         assert_eq!(capped[i + 1], "1.5000");
+        let effort = lead_args("m", Some(Effort::Low), Path::new("mcp.json"), None);
+        let i = effort.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(effort[i + 1], "low");
     }
 }

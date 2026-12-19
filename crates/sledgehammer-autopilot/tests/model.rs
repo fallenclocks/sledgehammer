@@ -431,6 +431,7 @@ fn the_none_backend_runs_no_model() {
     let report = b.lead_session(&sledgehammer_autopilot::backend::LeadRequest {
         prompt: String::new(),
         model: "m".into(),
+        effort: None,
         budget_usd: None,
         timeout: Duration::from_secs(1),
     });
@@ -643,4 +644,24 @@ fn a_missing_claude_stops_the_run_with_a_clear_reason() {
     let run = new_run(&w);
     let reason = stopped_reason(run.drive().unwrap());
     assert!(reason.contains("not on PATH"), "{reason}");
+}
+
+#[test]
+fn the_missions_effort_reaches_the_lead_command_line_and_a_missing_one_does_not() {
+    let w = world("effort = \"low\"", "");
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    script(&dir, 0, &ok_result(0.1), 0);
+    assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+    let args = args_of(&dir, 0);
+    let i = args.iter().position(|a| a == "--effort").expect("--effort");
+    assert_eq!(args[i + 1], "low");
+    assert_eq!(args.iter().filter(|a| *a == "--effort").count(), 1);
+
+    let w = world("", "");
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    script(&dir, 0, &ok_result(0.1), 0);
+    assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+    assert!(!args_of(&dir, 0).iter().any(|a| a == "--effort"));
 }

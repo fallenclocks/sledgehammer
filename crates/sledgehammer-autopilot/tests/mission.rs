@@ -165,3 +165,26 @@ fn the_model_runner_keys_have_defaults_and_limits() {
         assert!(parse(bad).is_err(), "accepted {bad}");
     }
 }
+
+#[test]
+fn effort_is_optional_and_only_the_five_levels_parse() {
+    assert_eq!(parse("").unwrap().model.effort, None);
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        let m = parse(&format!("[model]\neffort = \"{level}\"\n")).unwrap();
+        assert_eq!(m.model.effort.unwrap().as_str(), level);
+        let copy = m.to_toml().unwrap();
+        assert!(copy.contains(&format!("effort = \"{level}\"")), "{copy}");
+        assert_eq!(
+            Mission::parse(copy.as_bytes(), &std::env::temp_dir()).unwrap(),
+            m
+        );
+    }
+    for bad in [
+        "[model]\neffort = \"\"\n",
+        "[model]\neffort = \"Low\"\n",
+        "[model]\neffort = \"ultra\"\n",
+        "[model]\neffort = 3\n",
+    ] {
+        assert!(parse(bad).is_err(), "accepted {bad}");
+    }
+}

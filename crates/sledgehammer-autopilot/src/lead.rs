@@ -165,6 +165,7 @@ pub fn drive(run: &Run) -> Result<Option<RunEnd>, String> {
         let report = backend.lead_session(&LeadRequest {
             prompt,
             model,
+            effort: run.mission().model.effort,
             budget_usd,
             timeout,
         });
