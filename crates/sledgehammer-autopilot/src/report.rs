@@ -129,12 +129,14 @@ pub fn write_goals_at_start(dir: &RunDir, catalog: Option<&GoalCatalog>) -> Resu
 /// wrote one.
 ///
 /// # Errors
-/// The file exists and cannot be read, is not [`GOALS_AT_START_SCHEMA`], or names another
-/// run.
+/// The file cannot be looked up or read (only a missing file means an older run), is not
+/// [`GOALS_AT_START_SCHEMA`], or names another run.
 pub fn read_goals_at_start(dir: &RunDir) -> Result<Option<GoalsAtStart>, String> {
     let path = dir.path().join(GOALS_AT_START_FILE);
-    if path.symlink_metadata().is_err() {
-        return Ok(None);
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{GOALS_AT_START_FILE}: {e}")),
     }
     let bytes = read_limited(&path, MAX_GOALS_AT_START_BYTES)?;
     let snapshot: GoalsAtStart =
