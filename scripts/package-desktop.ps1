@@ -38,7 +38,7 @@ if ((Test-Path -LiteralPath $final) -or (Test-Path -LiteralPath $zip)) {
 Push-Location -LiteralPath $root
 try {
     if (!$SkipBuild) {
-        cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp
+        cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp -p sledgehammer-autopilot
         if ($LASTEXITCODE) { throw 'Release build failed.' }
         # The Desktop is a workspace of its own. Share the target directory with the rest.
         cargo build --release --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir (Join-Path $root 'target')
@@ -59,7 +59,7 @@ try {
     $notices = @(Get-ChildItem -LiteralPath $fonts -File -Filter '*.txt')
     if ($notices.Count -lt 4) { throw 'Missing font notices.' }
     New-Item -ItemType Directory -Path $dest | Out-Null
-    foreach ($tool in 'desktop','discover','mcp') {
+    foreach ($tool in 'desktop','discover','mcp','autopilot') {
         Copy-Item -LiteralPath (Join-Path $ReleaseDir "sledgehammer-$tool.exe") -Destination $dest
     }
     foreach ($file in 'LICENSE-APACHE','LICENSE-MIT','THIRD-PARTY.md') {
