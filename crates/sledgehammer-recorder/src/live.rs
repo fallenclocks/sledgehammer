@@ -480,6 +480,26 @@ fn walk(
     Ok(json!({ "columns": rows.columns, "rows": rows.rows, "unreadable_bytes": unreadable }))
 }
 
+/// One value at `addr`, from the same data `write_value` may change.
+fn read_value(addr: u64, ty: ValueType) -> Result<f64, String> {
+    let mem = ProcessMemory {
+        module: main_module(),
+    };
+    let Some(mbi) = query(addr) else {
+        return Err(format!("{addr:#x} is not mapped"));
+    };
+    if !mem.writable(&mbi) {
+        return Err(format!("{addr:#x} is not writable game data"));
+    }
+    let mut b = [0u8; 8];
+    if !mem.read(addr, &mut b[..ty.size()]) {
+        return Err(format!(
+            "reading {addr:#x} failed (kernel rejected address)"
+        ));
+    }
+    Ok(ty.decode(&b))
+}
+
 fn write_value(addr: u64, ty: ValueType, value: f64) -> Result<(), String> {
     let mem = ProcessMemory {
         module: main_module(),
@@ -606,6 +626,7 @@ impl State {
                     .collect();
                 Ok(json!({ "total": s.len(), "items": list }))
             }
+            Request::Read { addr, ty } => Ok(json!({ "value": read_value(addr, ty)? })),
             Request::Write { addr, ty, value } => {
                 write_value(addr, ty, value)?;
                 Ok(json!({ "written": value }))

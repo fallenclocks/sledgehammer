@@ -66,6 +66,16 @@ pub(crate) struct ScreenGate {
     hazard: Option<String>,
     /// Helper calls made, for their IDs.
     calls: u64,
+    /// While a mutation check holds a test value in the game, a hazard a read sees does
+    /// not end the session yet: the check restores the value first and then settles the
+    /// hazard ([`GoalsServer::settle_deferred_hazard`]).
+    pub(crate) defer_hazard: bool,
+    /// The hazards a read saw while [`Self::defer_hazard`] held, not yet settled.
+    pub(crate) deferred: Vec<String>,
+    /// `live_write` is no tool of this server. The mutation check opens it for the one call
+    /// that writes its test value, so the write goes through the checked path (halt, fence,
+    /// live gate, journal) like every call of a recipe.
+    pub(crate) write_open: bool,
 }
 
 /// The tool's definition; `wait_for_known_s` goes up to `boot_seconds`.
@@ -378,7 +388,14 @@ impl GoalsServer {
             }
         }
         let hazards = verdict.hazards.clone();
-        if !hazards.is_empty() {
+        if !hazards.is_empty() && self.screen.defer_hazard {
+            for h in hazards {
+                if !self.screen.deferred.contains(&h) {
+                    self.screen.deferred.push(h);
+                }
+            }
+            out["next"] = json!("a hazard is on screen: the mutation check restores its value, then the live session ends and the run stops");
+        } else if !hazards.is_empty() {
             // The session ends and the latch holds even when the journal cannot be
             // written.
             let journaled: Result<Vec<Entry>, String> = hazards
@@ -426,6 +443,24 @@ impl GoalsServer {
         // The latest picture also goes to the model, as an image.
         out["jpeg_base64"] = json!(waited.last.latest.jpeg_base64);
         Ok(out)
+    }
+
+    /// Settles the hazards a read saw while a mutation check held its test value: the
+    /// `hazard` lines are journaled and the live session ends, as `read_screen` does when
+    /// it sees one. `None` when no hazard was deferred.
+    pub(crate) fn settle_deferred_hazard(&mut self) -> Option<Value> {
+        if self.screen.deferred.is_empty() {
+            return None;
+        }
+        let hazards = std::mem::take(&mut self.screen.deferred);
+        for h in &hazards {
+            let _ = self.screen_journal(
+                NewEntry::new(LIVE_STAGE, HAZARD_STEP, Status::Done)
+                    .tool(TOOL)
+                    .note(format!("read_screen saw {h} on screen")),
+            );
+        }
+        Some(self.end_live_after_hazard(&hazards))
     }
 
     /// Ends the live session after a hazard on screen and refuses every later live tool

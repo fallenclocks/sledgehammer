@@ -79,6 +79,15 @@ pub enum Request {
         /// The new value.
         value: f64,
     },
+    /// Reads one value at one address, with the checks of `write` (mapped, writable game
+    /// data): the mutation check reads a value before it writes one and again after it
+    /// restores it.
+    Read {
+        /// Address.
+        addr: u64,
+        /// What it is stored as.
+        ty: ValueType,
+    },
     /// Arms hardware watchpoints on every game thread (replacing any) and clears hits.
     Watch {
         /// At most four.

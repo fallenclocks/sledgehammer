@@ -344,7 +344,7 @@ A question is `<run>/consent-request.json` (`sledgehammer.autopilot-consent-requ
 
 ### Session records
 
-`<run>/live/session-<n>.json` (`sledgehammer.autopilot-live-session/1`) is written once the backup is done and again at the launch, when the link answers and at the end: `n`, `kind`, `consent` (`basis`, `request_id`, `answer`, `by`), `preflight` (every finding), `backup` (`id` or null, and why), `launcher` (`kind` `selftest`, `program` or `attach`, and its `command` with absolute paths masked), `selftest_out` (the launcher's output folder relative to the run folder, where the recorder writes its pictures; null on attach), `launch_conditions`, `started_ms`, `link_up_ms`, `ended_ms`, `end_reason` (`ended`, `time_limit`, `crash`, `boot_timeout`, `wrong_build`, `launch_failed`, `harvest_finished`, `interrupted`, `server_closed`, `hazard` (`read_screen` saw a hazard on screen), `foreign_input` or `input_guard_unavailable`: see [the user-input guard](#the-user-input-guard)), `crashed`, and `reason` (masked), `end_note`, `exit_code` and `game_pid`. The newest record is the current session. A start refused before the backup writes no record; its refusal is in the journal.
+`<run>/live/session-<n>.json` (`sledgehammer.autopilot-live-session/1`) is written once the backup is done and again at the launch, when the link answers and at the end: `n`, `kind`, `consent` (`basis`, `request_id`, `answer`, `by`), `preflight` (every finding), `backup` (`id` or null, and why), `launcher` (`kind` `selftest`, `program` or `attach`, and its `command` with absolute paths masked), `selftest_out` (the launcher's output folder relative to the run folder, where the recorder writes its pictures; null on attach), `launch_conditions`, `started_ms`, `link_up_ms`, `ended_ms`, `end_reason` (`ended`, `time_limit`, `crash`, `boot_timeout`, `wrong_build`, `launch_failed`, `harvest_finished`, `interrupted`, `server_closed`, `hazard` (`read_screen` saw a hazard on screen), `foreign_input` or `input_guard_unavailable`: see [the user-input guard](#the-user-input-guard); `restore_failed`: a [mutation check](#mutation-check) could not put its value back), `crashed`, and `reason` (masked), `end_note`, `exit_code` and `game_pid`. The newest record is the current session. A start refused before the backup writes no record; its refusal is in the journal.
 
 ### Save backups
 
@@ -708,6 +708,51 @@ Only the owner's PC shows a real harvest. Pick a readable Unreal Engine 5 build 
 3. Check that `anchor_search` and `function_inspect` now show names (with `redact` off), and that `<run>/harvests/<sha-prefix>.json` exists in the run folder only.
 4. Take a second harvest and check that it merges (`earlier_harvests_merged` 1) and that nothing it found before is gone.
 5. On a packed build the call must be refused with the protected-code rule and the game must not start.
+
+## Mutation check
+
+**Status:** built and tested on Linux against the simulated game. The recorder's `read` request is Windows-only code that CI compiles and its self-test runs; nothing has been written to a real game yet ([on the owner's PC](#the-mutation-check-on-the-owners-pc)). The dummy host and its CI step come in a later order.
+
+A scan finds addresses that held the number on screen. The mutation check asks whether one of them *is* the value: it writes a test value there, sees the screen show it, and puts the original back. It is the recipe step `mutate` (`sledgehammer.live-recipe/1`, so it is offered wherever `run_recipe` is):
+
+```json
+{ "do": "mutate" }
+{ "do": "mutate", "addr": "0x2000001130", "test": 99, "type": "i32" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `addr` | Hex address. Without it, the one address the scan holds; two or more fail the step and say to narrow. With it, the address must be one this game process's scan or watch listed (up to 200 scan addresses are read); any other address is refused before the first request to the game. |
+| `test` | The value to write: a number or a variable (`$v0+$v1`). Default: the original plus 7, or minus 7 at the top of the type's range. It must be inside the type's range, whole for an integer type, and different from the original once stored. |
+| `type` | What the address holds. Default: the type of the last scan. |
+
+A recipe needs a `read_screen` step before `mutate` (it compares with the value that step read), and a `memscan` with a type before it unless `addr` is named. At most three per recipe; not inside `narrow` or `watch`.
+
+**In order:** (1) the recorder reads the value at the address (`read {addr, ty}`: only mapped, writable game data, the same check as `write`; the model has no read or write tool for it) and an agreed `read_screen` reads the number on screen; they must be equal, or nothing is written. (2) `live_write` writes the test value. It is no tool of this server: the step opens it for this one call, so the write goes through the same path as every recipe call (stop rules, fence, live gate, journal). (3) `read_screen` is repeated, a second apart, up to five times until it shows the test value. (4) The original is written back and read back, and the screen is read until it shows the original. The step passes when the screen showed the test value and everything was restored; it then records a confirmed `live_mutation` replication attested `tool:mcp-live-mutation`, a semantic observed road (it checks that the address holds what the screen shows, which a scan alone does not).
+
+**Restored every time.** Once the test value may be in the game, every way out of the step restores the original first. The restore goes through the game's own link, not the checked path, because the checked path refuses once the run is paused or stopped and ends the session on a hazard or a latched guard. It reads the address (nothing to do if the original is back), else writes it, up to three tries, and reads it back; a restore counts only when the read-back is the original. Then the step ends the way it was going to:
+
+| What happened | After the restore |
+| --- | --- |
+| The screen disagrees or never shows the test value, a read of the screen fails, the write failed | the step fails (`never_showed`, `failed`); the session stays up |
+| The run is paused or stopped (the next checked call is refused) | the step is refused (`refused`) |
+| A hazard shows on screen | the read reports it without ending the session; once the original is back, the `hazard` line is journaled and the session ends as `read_screen` ends it (`hazard`) |
+| The user-input guard latched (asked of the game before every read) | `live_session_status` runs, which ends the session and pauses the run as always (`input_guard`) |
+| The screen does not show the original again | the step fails; the value is back in memory |
+
+**A restore that fails** (the game is gone, the write is refused, the read-back is not the original) journals `restore_failed` and a `hazard` line (stage `live`), ends the session (`end_reason` `restore_failed`), and the run stops on the hazard. The answer says that the test value may be left in the game, and that a game which saved while it was set keeps it in that save: restore the run's save backup with `sledgehammer-autopilot saves restore --backup <id>` (`saves list` shows them; see [Save backups](#save-backups)). A backup is taken before every launch when `save_backup` is on, which is why the check belongs in a session that has one.
+
+**Journal and private data.** `mutation_check` lines (stage `live`): `started` with a digest of the step, then `done` (note `passed`) or `failed` or `refused` with a digest of the outcome and one of `passed`, `refused`, `failed`, `read_failed`, `disagreed`, `bad_test_value`, `never_showed`, `hazard`, `input_guard`, `restore_failed`. No value and no address is journaled; the calls inside are `recipe_step` lines as for any recipe. The recipe's private result file records, under `addresses`, the address, the type, the original, the number on screen before, the test value, whether it was written and restored, and the restore error if any. The model's answer says only what happened in words.
+
+**Evidence.** `ReplicationStrategy::LiveMutation` (`live_mutation`) is classed `semantic_observed` when tool-attested, `asserted` otherwise, and has a row in the road error-rate table with no measurement yet. Records written before it existed load unchanged.
+
+### Tested here
+
+`cargo test -p sledgehammer-mcp --test mutation` runs the check against the simulated game, which now answers `read`, keeps the user-input guard when the mission asks for it, and can misbehave after the first write (`Trouble`): a screen that ignores writes, an error dialog, a latched guard, the stop flag, no pictures, a failing `read`, refused writes, a game that is gone. In each case the test looks at the money afterwards. Covered: a pass (the test value, then the original, written and read back; the replication attested `tool:` and a `semantic_observed` road in `judge_goal`; no value and no address in the journal; the private record); a named address and test value; an address the session did not find refused before any request to the game; several addresses; and restore after each way out above, with the restore reaching the game before the session's `end`. A refused restore stops the run (`restore_failed`, a hazard line, the session record's end reason, the next call refused) and leaves the test value, as it says. `cargo test -p sledgehammer-autopilot --lib recipe` covers the step's format; `cargo test -p sledgehammer-recorder --test protocol` the request.
+
+### The mutation check on the owner's PC
+
+Only a real game shows that the recorder's `read` and `write` agree with what the screen draws. With a mission whose consent is `ask`, `save_backup` on and a quiet save, run a value hunt that narrows to one address (`until_at_most: 1`) and add `{ "do": "mutate" }` after it. Check that the money on screen moved by seven and came back, that the replication is in the goal's roads, and that `saves list` shows the backup. A game that keeps a display copy shows the test value too, and passes: the check says the screen follows the address, not that this address is the one the game itself reads. Pair it with the watch and `promote` for that.
 
 ## End-to-end tests
 

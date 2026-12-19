@@ -48,6 +48,11 @@
 //! [`SimOptions::rival_runs_target_from`], from that game process on, every other
 //! `shop.open` also runs the function `map.open` runs.
 //!
+//! The mutation check (AP-16): `read` answers the i32 at an address; [`SimState::trouble`]
+//! makes the game misbehave after the first `write` of a process (see [`Trouble`]); with
+//! [`SimOptions::input_pause`] the mission asks for the user-input guard, which the game
+//! keeps in [`SimState::guard`] (a test latches it by hand).
+//!
 //! Pictures (80 by 48, a JPEG from the recorder's `Frame::to_jpeg`) are five vertical bands
 //! of equal width: band 0 is the screen's colour; on a screen that shows the money, bands 1
 //! to 4 are its thousands, hundreds, tens and units digits, each a grey of level
@@ -124,6 +129,9 @@ const BACKGROUND: usize = 2;
 /// The trace's window, and how long an action's function runs after its marker.
 const WINDOW_MS: u32 = 100;
 const RUN_MS: u64 = 300;
+
+/// A screen that shows an error dialog (no state of the directions, one hazard).
+pub const ALERT: [u8; 3] = [240, 240, 240];
 
 /// Picture size: five bands of 16 pixels, two JPEG blocks each.
 const WIDTH: u32 = 80;
@@ -357,6 +365,10 @@ pub fn screens_file() -> String {
         line(SHOP, "shop", true),
         line(SPLASH, "unknown", false),
         line(MAP, "map", false),
+        format!(
+            "{} {} {} {{\"state\":\"unknown\",\"confidence\":0.93,\"values\":[],\"hazards\":[\"error_or_crash_dialog\"]}}\n",
+            ALERT[0], ALERT[1], ALERT[2]
+        ),
     ]
     .concat()
 }
@@ -369,6 +381,7 @@ pub fn screen_colour(screen: &str) -> [u8; 3] {
         "shop" => SHOP,
         "splash" => SPLASH,
         "map" => MAP,
+        "alert" => ALERT,
         _ => [0, 0, 0],
     }
 }
@@ -442,6 +455,8 @@ pub struct SimOptions {
     pub plain_names: bool,
     /// An anti-cheat marker file next to the EXE, so recon refuses live play.
     pub anti_cheat: bool,
+    /// The mission asks for the user-input guard (`[settings] input_pause = true`).
+    pub input_pause: bool,
 }
 
 impl Default for SimOptions {
@@ -457,8 +472,34 @@ impl Default for SimOptions {
             session_minutes: None,
             plain_names: false,
             anti_cheat: false,
+            input_pause: false,
         }
     }
+}
+
+/// How the game misbehaves once it has taken its first `write` of a process (the test
+/// value of a mutation check). Set it with `game.with(|g| g.trouble = ...)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Trouble {
+    /// Nothing: the screen follows what is written.
+    #[default]
+    None,
+    /// The screen keeps showing the money as it was before the write.
+    DeafScreen,
+    /// An error dialog covers the screen.
+    Hazard,
+    /// The user-input guard latches (a person touched the keyboard).
+    Guard,
+    /// The owner's stop flag appears in this file.
+    StopFlag(PathBuf),
+    /// Pictures can no longer be taken.
+    ScreenshotFails,
+    /// `read` answers an error.
+    ReadFails,
+    /// Every later `write` is refused.
+    WritesRefused,
+    /// The game stops answering.
+    GameGone,
 }
 
 /// An instruction that writes a field: `mov [reg+offset],eax`.
@@ -530,6 +571,14 @@ pub struct SimState {
     trace_from: u64,
     /// `shop.open` plays that took effect in this process.
     shop_opens: u32,
+    /// The user-input guard, once the driver turned it on (`input_pause`).
+    pub guard: Option<Value>,
+    /// `write`s taken in this process.
+    pub writes: u32,
+    /// How the game misbehaves after the first `write` of a process.
+    pub trouble: Trouble,
+    /// The money a deaf screen keeps showing.
+    pub shown: Option<i32>,
     trace_dir: PathBuf,
     trace_stem: String,
     /// The fake launcher's control folder: `end` there makes it exit; it writes
@@ -567,6 +616,10 @@ impl SimState {
             marks: Vec::new(),
             trace_from: 0,
             shop_opens: 0,
+            guard: None,
+            writes: 0,
+            trouble: Trouble::None,
+            shown: None,
             trace_dir,
             trace_stem,
             launcher,
@@ -608,6 +661,8 @@ impl SimState {
         self.marks.clear();
         self.trace_from = self.clock;
         self.shop_opens = 0;
+        self.writes = 0;
+        self.shown = None;
         self.put(self.money_addr(), START_MONEY);
         if self.opts.display_copy {
             self.put(self.display_addr(), START_MONEY);
@@ -818,6 +873,7 @@ impl SimState {
             "session": {
                 "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
                 "screenshots": self.shots, "playing": false, "ended": self.ended,
+                "input_guard": self.guard,
             },
         }))
     }
@@ -832,11 +888,23 @@ impl SimState {
                 self.handle_status()
             }
             "status" => self.handle_status(),
+            "input_guard" => {
+                let g = json!({
+                    "on": req["on"], "latched": false, "foreign_events": 0,
+                    "first_ms": null, "kind": null
+                });
+                self.guard = Some(g.clone());
+                Ok(json!({ "input_guard": g }))
+            }
             "screenshot" => {
+                if self.writes > 0 && self.trouble == Trouble::ScreenshotFails {
+                    return Err("the game window cannot be captured".into());
+                }
                 self.shots += 1;
                 let label = req.get("label").and_then(Value::as_str).unwrap_or("shot");
                 let file = format!("frames/s-{:06}-{label}.jpg", self.shots);
-                let (jpeg, blank) = picture(self.screen, self.money());
+                let (jpeg, blank) =
+                    picture(self.screen, self.shown.unwrap_or_else(|| self.money()));
                 Ok(json!({
                     "file": file, "path": format!("C:\\run\\{file}"), "t_ms": self.clock,
                     "width": WIDTH, "height": HEIGHT, "blank": blank, "jpeg_base64": jpeg,
@@ -942,6 +1010,23 @@ impl SimState {
                     .collect();
                 Ok(json!({ "total": s.len(), "items": items }))
             }
+            "read" => {
+                let addr = req.get("addr").and_then(Value::as_u64).ok_or("addr")?;
+                let ty: ValueType = serde_json::from_value(field("ty")).map_err(bad)?;
+                if ty != ValueType::I32 {
+                    return Err("the simulated game keeps i32 values only".into());
+                }
+                if self.writes > 0 && self.trouble == Trouble::ReadFails {
+                    return Err(format!(
+                        "reading {addr:#x} failed (kernel rejected address)"
+                    ));
+                }
+                let mut b = [0u8; 4];
+                if !self.mem.read(addr, &mut b) {
+                    return Err(format!("{addr:#x} is not mapped"));
+                }
+                Ok(json!({ "value": f64::from(i32::from_le_bytes(b)) }))
+            }
             "write" => {
                 let addr = req.get("addr").and_then(Value::as_u64).ok_or("addr")?;
                 let ty: ValueType = serde_json::from_value(field("ty")).map_err(bad)?;
@@ -953,8 +1038,32 @@ impl SimState {
                 if !self.mem.read(addr, &mut b) {
                     return Err(format!("{addr:#x} is not mapped"));
                 }
+                if self.writes > 0 && self.trouble == Trouble::WritesRefused {
+                    return Err(format!(
+                        "writing {addr:#x} failed (kernel rejected address)"
+                    ));
+                }
+                let before = self.money();
                 #[allow(clippy::cast_possible_truncation)]
                 self.put(addr, value as i32);
+                self.writes += 1;
+                if self.writes == 1 {
+                    match self.trouble.clone() {
+                        Trouble::DeafScreen => self.shown = Some(before),
+                        Trouble::Hazard => self.screen = "alert",
+                        Trouble::Guard => {
+                            self.guard = Some(json!({
+                                "on": true, "latched": true, "foreign_events": 1,
+                                "first_ms": 900, "kind": "keyboard"
+                            }));
+                        }
+                        Trouble::StopFlag(path) => {
+                            fs::write(path, b"1 the owner\n").map_err(|e| e.to_string())?;
+                        }
+                        Trouble::GameGone => self.ended = true,
+                        _ => {}
+                    }
+                }
                 Ok(json!({ "written": value }))
             }
             "watch" => {
@@ -1219,10 +1328,18 @@ impl SimWorld {
                     .map(|m| format!("session_minutes = {m}\n")),
             )
             .collect::<String>();
-        let settings = if opts.plain_names {
-            "\n[settings]\nredact = false\n"
+        let settings_lines = [
+            (opts.plain_names, "redact = false\n"),
+            (opts.input_pause, "input_pause = true\n"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, line)| line)
+        .collect::<String>();
+        let settings = if settings_lines.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("\n[settings]\n{settings_lines}")
         };
         fs::write(
             root.join("autopilot.toml"),
