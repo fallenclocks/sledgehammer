@@ -69,6 +69,16 @@ Follow this exact sequence for each open goal:
    - For gameplay actions (`ActionTrace`): use `goals trace <readiness|rank|freeze|confirm>` on `.shtrace` recordings (`rank --attach-lead` stops at `Lead`; `confirm` upgrades to `ObservedLive` on held-out `"supported"` or attaches `Contradictory` evidence on `"rejected"`).
    - Stop at the human approval boundary: once Desktop or `goals approval-decide` approves the verified bindings, run `goals export` or two-stage framework sync (`goals sync-preview` followed by `goals sync-apply`).
 
+## Autopilot Mode (inside a harness run only)
+
+When the Sledgehammer MCP server lists `autopilot_status`, you are the lead model of an Autopilot run. Only `sledgehammer-autopilot run` starts that mode; you cannot turn it on, and outside it rule 3 above stands (you never approve). In a run:
+
+- **Tools:** the offline tools plus `autopilot_status`, `hold_goal` and `approve_goal`. Start with `autopilot_status` and `goals_list`. Do cheap tool-checked work first (`anchor_search`, `verify_candidates`, `run_replication`), contract-tier goals and prerequisites before others, and live work only if the run allows it, batched per launch.
+- **The run is watched, not trusted:** every call is journaled; the fence is enforced in code. A refused call is final: never reword it or look for another way. Hold that goal with the reason and move on. When a tool says the run is paused or stopped, end your session.
+- **Judge by roads:** only roads that tool code attested count. Your own `propose_candidate` and `record_replication` claims never do. Two structural roads show an address is found uniquely, not what it means. Each road kind carries a measured error rate shown beside the approval.
+- **Approve only what is clear:** `approve_goal` with `beliefs` (what you only believe), `rivals_ruled_out` (and why) and a plain `reason`. The server fills in the roads and flags the approval itself. Contract-tier approvals may wait for the owner's batch. Use `hold_goal` (with a reason) for what you cannot finish honestly, and `request_approval` when the owner should decide.
+- **Honesty and cost:** never invent anchors, never claim a check you did not run, say what you do not know. Spend is reported. Stop when what is left needs the owner or a live session the run does not allow, and end with a short summary of what you did and what is left.
+
 ## Progressive Disclosure References
 
 - [reference.md](reference.md) — Full CLI & MCP command reference, 5-state goal lifecycle, evidence provenance classes, redaction rules, `package-sync-v1` contract, and PowerShell no-BOM JSON rules.

@@ -125,6 +125,36 @@ impl Backend {
     }
 }
 
+/// How much thinking the lead session may spend per turn: the values of `claude --effort`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// `low`.
+    Low,
+    /// `medium`.
+    Medium,
+    /// `high`.
+    High,
+    /// `xhigh`.
+    Xhigh,
+    /// `max`.
+    Max,
+}
+
+impl Effort {
+    /// The word used in the mission file and on the `claude` command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// How far the package step may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -198,6 +228,10 @@ pub struct Model {
     pub backend: Backend,
     /// The lead model.
     pub lead: String,
+    /// The lead session's effort (`claude --effort`). Left out, `claude` uses its own
+    /// default. Helper calls take no effort setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// The screen-reader helper model.
     pub screens: String,
     /// The breadth-naming helper model.
@@ -335,6 +369,8 @@ struct ModelFile {
     backend: Backend,
     #[serde(default = "default_lead")]
     lead: String,
+    #[serde(default)]
+    effort: Option<Effort>,
     #[serde(default = "default_helper")]
     screens: String,
     #[serde(default = "default_helper")]
@@ -352,6 +388,7 @@ impl Default for ModelFile {
         Self {
             backend: default_backend(),
             lead: default_lead(),
+            effort: None,
             screens: default_helper(),
             breadth: default_helper(),
             claude: None,
@@ -665,6 +702,7 @@ impl Mission {
             model: Model {
                 backend: file.model.backend,
                 lead: file.model.lead,
+                effort: file.model.effort,
                 screens: file.model.screens,
                 breadth: file.model.breadth,
                 claude: file.model.claude.map(|c| c.trim().to_owned()),
@@ -797,6 +835,7 @@ consent = \"never\"                 # never | ask | standing; the fence decides 
 [model]\n\
 backend = \"claude-code\"          # claude-code | none: `none` runs without a model (api and local are not built yet)\n\
 lead = \"claude-opus-5-5\"\n\
+# effort = \"low\"                   # low | medium | high | xhigh | max: passed to claude --effort\n\
 screens = \"claude-haiku-5-5\"\n\
 breadth = \"claude-haiku-5-5\"\n\
 # claude = \"claude\"                # the claude program: a path, or a name found on PATH\n\

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::helper::{self, HelperAnswer, HelperCall, RawHelper, MAX_ANSWER_BYTES};
-use crate::mission::{Backend, Mission};
+use crate::mission::{Backend, Effort, Mission};
 use crate::rundir::write_atomic;
 use crate::runner::{
     classify, feed_collect, feed_stream, helper_args, lead_args, resolve_claude, run_process,
@@ -108,6 +108,8 @@ pub struct LeadRequest {
     pub prompt: String,
     /// The lead model.
     pub model: String,
+    /// `--effort`, when the mission sets one.
+    pub effort: Option<Effort>,
     /// `--max-budget-usd`: the cap minus what is spent, when the owner set a cap.
     pub budget_usd: Option<f64>,
     /// The wall-clock limit.
@@ -204,7 +206,12 @@ impl ModelBackend for ClaudeCodeBackend {
     fn lead_session(&self, req: &LeadRequest) -> SessionReport {
         let t0 = Instant::now();
         let ms = |t: Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let args = lead_args(&req.model, &self.run_dir.join(MCP_FILE), req.budget_usd);
+        let args = lead_args(
+            &req.model,
+            req.effort,
+            &self.run_dir.join(MCP_FILE),
+            req.budget_usd,
+        );
         let out = run_process(
             &self.claude,
             &args,

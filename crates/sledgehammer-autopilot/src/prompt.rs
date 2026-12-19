@@ -7,8 +7,8 @@
 //! text for every session of every run, and a refused session is followed by a session
 //! with this same text, never a reworded one.
 //!
-//! The starting prompt here is a placeholder; the lead-model setup work order replaces
-//! it with the real one.
+//! The starting prompt is written in `prompts/lead.md`. The server crate's tests check
+//! that it names every tool the server advertises in autopilot mode.
 
 use std::fmt::Write as _;
 
@@ -16,19 +16,9 @@ use sledgehammer_discover::goals::{GoalCatalog, GoalStatus};
 
 use crate::journal::{Entry, Status, Summary, RUN_STAGE};
 
-/// The placeholder starting prompt. The same for every session.
-pub const STARTING_PROMPT: &str = "\
-You are the lead model of a Sledgehammer Autopilot run on one single-player game. \
-Your tools are the Sledgehammer MCP tools; you have no shell, no file access and no web.\n\
-\n\
-Work through the goal catalogue: check each goal with the tools, record what you find, \
-approve only what the evidence supports, and hold a goal you cannot finish honestly, with \
-the reason. Cheap deterministic work first; contract-tier goals and prerequisites first; \
-live work batched per launch. You may ignore this order.\n\
-\n\
-Every tool call is journaled and fenced. When a tool says the run is paused or stopped, \
-end your session. When you are done, or there is nothing more you can do honestly, end \
-your session with a short account of what you did and what is left.\n";
+/// The starting prompt. The same for every session of every run. The text is prose in
+/// `prompts/lead.md`, so it can be reviewed as such.
+pub const STARTING_PROMPT: &str = include_str!("../prompts/lead.md");
 
 /// Goals listed by ID in each part of the summary before it says "and N more".
 const LIST_LIMIT: usize = 20;
