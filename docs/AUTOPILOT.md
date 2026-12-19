@@ -72,7 +72,7 @@ The harness and the MCP server both append to the journal. Each append takes an 
 
 `status` is `started`, `done`, `failed` or `refused`. Lines may carry `cost_usd` and a short `note`. Stage `run` marks bookkeeping: the harness's `start`, `resume`, `halt`, `finish` and `journal_repair` lines, and `autopilot_status` calls.
 
-**Resume.** The harness journals each of its stages before and after it runs. On resume it skips a stage that the journal shows as finished and runs again a stage that started and never ended. A crash in the middle of a write leaves a torn last line. Readers ignore it and report it, and the next append drops it and records a `journal_repair` line. A new model session starts from the journal and `goals.json`, not from the model's memory. A tool call cut between its effect and its `done` line runs again. Most goal tools give the same result when repeated. `record_replication` and `request_approval` add a record each time, so repeating one of those can add a second record.
+**Resume.** The harness journals each of its stages before and after it runs. On resume it skips a stage that the journal shows as finished and runs again a stage that started and never ended. A crash in the middle of a write leaves a torn last line. Readers ignore it and report it, and the next append drops it and records a `journal_repair` line. A new model session starts from the journal and `goals.json`, not from the model's memory. A tool call cut between its effect and its `done` line runs again. Most goal tools give the same result when repeated. `record_replication` and `request_approval` add a record each time, so repeating one of those can add a second record. A repeated `approve_goal` whose first call was recorded is refused, because the goal is already Approved or already waits for the owner. One cut before its approval was written runs again, and the cut run no longer counts as clean.
 
 ## Stop rules
 
@@ -146,7 +146,7 @@ Model approvals that wait sit in the owner's approval queue beside the requests 
 
 ## Clean runs
 
-A run is **clean** when it finished and every model approval in it stands: confirmed in the owner's batch, or shipped and still approved. A run is **broken** when the owner held, rejected or reverted one of its approvals, sent one back for a live check, or its records cannot be read. A run is **open** while it runs, when it stopped before finishing, and while one of its approvals waits. Runs without a model approval do not count.
+A run is **clean** when it finished and every model approval in it stands: confirmed in the owner's batch, or shipped and still approved. A run is **broken** when the owner held, rejected or reverted one of its approvals, sent one back for a live check, or its records are incomplete or cannot be read (for example, the process stopped between the ledger line and the approval). A run is **open** while it runs, when it stopped before finishing, and while one of its approvals waits. Runs without a model approval do not count.
 
 The count is derived each time, never stored. The trust ledger (`sledgehammer.autopilot-trust/1`, one JSON line per model approval and per revert) names each approval's request; the project's approvals files say whether it stands, and the run's `state.json` whether the run finished. The count walks the game's runs from the newest backwards: open runs are skipped, a broken run ends the count, and each clean run adds one.
 
