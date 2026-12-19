@@ -47,14 +47,22 @@
 //!   creates the run.
 //! * [`fixture`] and [`score`] are the lead-model comparison: a generated game with an
 //!   answer key, and a scorer that reads a finished run's approvals against the key.
+//! * [`live_session`] is the live session driver, the only path from a run to a running
+//!   game: the live verdict, [`consent`] (`never`, `ask`, `standing` with quiet hours and
+//!   a supervised pass), the [`preflight`] just before the launch, the [`saves`] backup,
+//!   the [`launch`] (the self-test or the owner's program, or an attach), and the wait
+//!   for the game's live link. It writes `live/session-<n>.json`
+//!   (`sledgehammer.autopilot-live-session/1`); the MCP server's `live_session_*` tools
+//!   drive it.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
-//!   `pause`, `stop`, `report`, `trust`, `revert`, `calibrate`, `fixture`, `score`);
-//!   `sledgehammer-discover autopilot ...`
+//!   `pause`, `stop`, `report`, `trust`, `revert`, `consent`, `supervised`, `saves`,
+//!   `calibrate`, `fixture`, `score`); `sledgehammer-discover autopilot ...`
 //!   forwards to it.
 //!
-//! Nothing here launches a game. Only the `claude-code` backend starts `claude`, and only
-//! when a run asks for it; tests use a fake one. Run folders hold private project
-//! facts and stay on the developer's machine.
+//! Only the session driver launches a game, and only through the fence's live verdict,
+//! the owner's consent and the preflight; tests use a fake launcher. Only the
+//! `claude-code` backend starts `claude`, and only when a run asks for it; tests use a
+//! fake one. Run folders hold private project facts and stay on the developer's machine.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -69,6 +77,7 @@ pub mod helper;
 pub mod journal;
 pub mod launch;
 pub mod lead;
+pub mod live_session;
 pub mod mission;
 pub mod playbook;
 pub mod policy;

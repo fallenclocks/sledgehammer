@@ -420,6 +420,98 @@ pub struct ReconBrief {
     pub live: Value,
 }
 
+/// One live session of the run, from `live/session-<n>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSessionRow {
+    /// The session's number.
+    pub session: u32,
+    /// `trace`, `watch`, `harvest` or `attach`.
+    pub kind: String,
+    /// The consent basis (`ask`, `standing`, ...).
+    pub consent_basis: String,
+    /// Who said yes, when someone was asked.
+    pub answered_by: Option<String>,
+    /// From the launch to the end, milliseconds, once it ended.
+    pub duration_ms: Option<u64>,
+    /// Why it ended; `None` while it runs.
+    pub end_reason: Option<String>,
+    /// The game exited before the session's end was sent.
+    pub crashed: bool,
+}
+
+/// A consent request still in the run folder: open, or expired without an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentRequestRow {
+    /// The request.
+    pub id: String,
+    /// The game.
+    pub game: String,
+    /// The session's kind.
+    pub kind: String,
+    /// Why it is asked.
+    pub basis: String,
+    /// It lapsed.
+    pub expired: bool,
+}
+
+/// The run's live play: its sessions and any consent request left open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSection {
+    /// Every session, in order.
+    pub sessions: Vec<LiveSessionRow>,
+    /// The consent request in the run folder, if one is there.
+    pub consent_request: Option<ConsentRequestRow>,
+    /// Why the records could not be read, when they could not.
+    pub error: Option<String>,
+}
+
+/// The live section, when the run has a session record or a consent request.
+fn live_section(dir: &RunDir, now_ms: u64) -> Option<LiveSection> {
+    let (sessions, records_error) = match crate::live_session::read_records(dir) {
+        Ok(records) => (
+            records
+                .into_iter()
+                .map(|r| LiveSessionRow {
+                    session: r.n,
+                    kind: r.kind.as_str().to_owned(),
+                    consent_basis: r.consent.basis.as_str().to_owned(),
+                    answered_by: r.consent.by.clone(),
+                    duration_ms: r
+                        .ended_ms
+                        .zip(r.started_ms)
+                        .map(|(e, s)| e.saturating_sub(s)),
+                    end_reason: r.end_reason.clone(),
+                    crashed: r.crashed,
+                })
+                .collect(),
+            None,
+        ),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let (consent_request, request_error) = match crate::consent::read_request(dir) {
+        Ok(r) => (
+            r.map(|r| ConsentRequestRow {
+                expired: now_ms >= r.expires_ms,
+                id: r.id,
+                game: r.game,
+                kind: r.kind.as_str().to_owned(),
+                basis: r.basis.as_str().to_owned(),
+            }),
+            None,
+        ),
+        Err(e) => (None, Some(e)),
+    };
+    let error = match (records_error, request_error) {
+        (None, None) => None,
+        (a, b) => Some(a.into_iter().chain(b).collect::<Vec<_>>().join("; ")),
+    };
+    (!sessions.is_empty() || consent_request.is_some() || error.is_some()).then_some(LiveSection {
+        sessions,
+        consent_request,
+        error,
+    })
+}
+
 /// The whole run report. `report.json` is this value; `report.md` renders it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -461,6 +553,9 @@ pub struct Report {
     pub recon: Option<ReconBrief>,
     /// The deterministic first pass's goal counts, when it ran.
     pub first_pass: Option<Value>,
+    /// Live sessions and consent requests, when the run had any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveSection>,
 }
 
 /// The name of a value as its JSON string (for enums with a serde name).
@@ -883,6 +978,7 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.get("counts").cloned());
+    let live = live_section(dir, crate::now_ms());
 
     // The top of the Markdown: what happened and what needs the owner.
     let mut what_happened = vec![format!(
@@ -912,6 +1008,28 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
             .map_or_else(String::new, |c| format!(" of a ${c:.2} cap"))
     ));
     let mut needs_owner = Vec::new();
+    if let Some(live) = &live {
+        if !live.sessions.is_empty() {
+            let crashed = live.sessions.iter().filter(|s| s.crashed).count();
+            what_happened.push(format!(
+                "{} live session(s) ran; {crashed} crashed.",
+                live.sessions.len()
+            ));
+        }
+        if let Some(r) = &live.consent_request {
+            needs_owner.push(if r.expired {
+                format!(
+                    "Consent request {} to start {} expired unanswered.",
+                    r.id, r.game
+                )
+            } else {
+                format!(
+                    "Consent request {} waits for your answer: sledgehammer-autopilot consent --yes or --no.",
+                    r.id
+                )
+            });
+        }
+    }
     for a in approvals.iter().filter(|a| a.flagged) {
         needs_owner.push(format!(
             "Check {}: {} ({}).",
@@ -987,6 +1105,7 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         clean_runs_error,
         recon,
         first_pass,
+        live,
     };
     mask(report, names)
 }
@@ -1296,6 +1415,49 @@ pub fn to_markdown(report: &Report) -> String {
         (None, None) => out.push_str("- Not available.\n\n"),
     }
 
+    if let Some(live) = &report.live {
+        out.push_str("## Live sessions\n\n");
+        if live.sessions.is_empty() {
+            out.push_str("No live session started.\n\n");
+        } else {
+            let rows: Vec<Vec<String>> = live
+                .sessions
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.session.to_string(),
+                        s.kind.clone(),
+                        match &s.answered_by {
+                            Some(by) => format!("{} (yes: {by})", s.consent_basis),
+                            None => s.consent_basis.clone(),
+                        },
+                        s.duration_ms
+                            .map_or_else(|| "-".to_owned(), |ms| format!("{} min", ms / 60_000)),
+                        s.end_reason.clone().unwrap_or_else(|| "running".to_owned()),
+                        if s.crashed { "yes" } else { "no" }.to_owned(),
+                    ]
+                })
+                .collect();
+            table(
+                &mut out,
+                &["Session", "Kind", "Consent", "Duration", "End", "Crash"],
+                &rows,
+            );
+        }
+        if let Some(r) = &live.consent_request {
+            out.push_str(&format!(
+                "- Consent request {} ({} {}, basis: {}): {}\n\n",
+                r.id,
+                r.kind,
+                r.game,
+                r.basis,
+                if r.expired { "expired" } else { "open" }
+            ));
+        }
+        if let Some(e) = &live.error {
+            out.push_str(&format!("- The live records cannot be read: {e}\n\n"));
+        }
+    }
     if let Some(recon) = &report.recon {
         out.push_str("## Recon\n\n");
         if let Some(title) = recon.title.as_str() {

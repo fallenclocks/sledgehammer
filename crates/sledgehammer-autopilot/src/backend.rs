@@ -46,6 +46,10 @@ pub struct McpSpec {
     pub packs: Vec<PathBuf>,
     /// Whether the server redacts its output (`--redact`).
     pub redact: bool,
+    /// Live play, when the fence's live verdict allows it and consent is not `never`:
+    /// `--live --free-play`, the run directions and the pack they name
+    /// ([`crate::live_session::mcp_live`]).
+    pub live: Option<crate::live_session::McpLive>,
 }
 
 impl McpSpec {
@@ -69,6 +73,18 @@ impl McpSpec {
         }
         if self.redact {
             args.push("--redact".into());
+        }
+        if let Some(live) = &self.live {
+            args.push("--live".into());
+            args.push("--free-play".into());
+            for pack in live.packs.iter().filter(|p| !self.packs.contains(p)) {
+                args.push("--pack".into());
+                args.push(path(pack));
+            }
+            if let Some(directions) = &live.directions {
+                args.push("--directions".into());
+                args.push(path(directions));
+            }
         }
         args.push("--autopilot".into());
         args.push(path(&self.run_dir));
@@ -353,6 +369,7 @@ pub fn for_mission(
     tools_dir: &Path,
     run_dir: &Path,
     packs: Vec<PathBuf>,
+    live: Option<crate::live_session::McpLive>,
 ) -> Result<Box<dyn ModelBackend>, String> {
     match mission.model.backend {
         Backend::None => Ok(Box::new(NoneBackend)),
@@ -367,6 +384,7 @@ pub fn for_mission(
                 install: mission.install_root(),
                 packs,
                 redact: mission.settings.redact,
+                live,
             };
             Ok(Box::new(ClaudeCodeBackend::new(claude, mcp)?))
         }

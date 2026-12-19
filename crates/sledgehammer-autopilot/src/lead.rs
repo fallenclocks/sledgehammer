@@ -57,11 +57,19 @@ fn run_pack_files(run: &Run) -> Vec<std::path::PathBuf> {
 /// # Errors
 /// See [`for_mission`].
 pub fn backend_of(run: &Run) -> Result<Box<dyn ModelBackend>, String> {
+    let packs = run_pack_files(run);
+    // Live play only when the run's recon allows it and the mission's consent is not
+    // never; without a readable recon there is none.
+    let live = match run.recon() {
+        Ok(recon) => crate::live_session::mcp_live(run.dir(), run.mission(), &recon, &packs)?,
+        Err(_) => None,
+    };
     for_mission(
         run.mission(),
         run.tools_dir(),
         run.dir().path(),
-        run_pack_files(run),
+        packs,
+        live,
     )
 }
 

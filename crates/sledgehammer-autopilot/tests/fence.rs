@@ -594,11 +594,12 @@ fn the_content_check_keeps_the_scripts_lists() {
 #[test]
 fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
     use sledgehammer_autopilot::{
-        cli, consent, fixture, playbook, policy, recon, report, saves, score, trust,
+        cli, consent, fixture, live_session, playbook, policy, recon, report, saves, score, trust,
     };
     for schema in [
         consent::CONSENT_REQUEST_SCHEMA,
         consent::CONSENT_ANSWER_SCHEMA,
+        live_session::LIVE_SESSION_SCHEMA,
         saves::SAVE_BACKUP_SCHEMA,
         recon::RECON_SCHEMA,
         report::REPORT_SCHEMA,

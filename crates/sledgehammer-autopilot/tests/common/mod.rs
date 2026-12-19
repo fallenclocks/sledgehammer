@@ -304,6 +304,37 @@ pub fn fake_claude() -> &'static Path {
     exe
 }
 
+/// Builds `tests/fixtures/fake_launcher.rs` once per test process and returns the
+/// program: a launcher that starts no game and obeys control files instead.
+pub fn fake_launcher() -> &'static Path {
+    use std::sync::OnceLock;
+    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    let (_, exe) = BUILT.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "fake-launcher.exe"
+        } else {
+            "fake-launcher"
+        };
+        let exe = dir.path().join(name);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_launcher.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(rustc)
+            .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("run rustc");
+        assert!(
+            out.status.success(),
+            "building the fake launcher failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (dir, exe)
+    });
+    exe
+}
+
 /// `[model]` mission lines that run the fake `claude`, plus `more` model lines.
 pub fn fake_model(more: &str) -> String {
     format!(
