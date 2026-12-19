@@ -92,7 +92,7 @@ pub fn check_image(b64: &str) -> Result<(), String> {
         ));
     }
     let body = b64.trim_end_matches('=');
-    if b64.len() % 4 != 0
+    if !b64.len().is_multiple_of(4)
         || b64.len() - body.len() > 2
         || !body
             .bytes()

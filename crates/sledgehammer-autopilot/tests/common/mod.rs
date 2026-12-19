@@ -436,7 +436,7 @@ pub fn flat_jpeg(rgb: [u8; 3]) -> Vec<u8> {
             put(0, 1);
         }
     }
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push(true);
     }
     for byte in bits.chunks(8) {
