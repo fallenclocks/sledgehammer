@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Local project viewer and explicit offline runner. Examples are independent of project input.
+mod autopilot;
 mod data;
 mod demo;
 mod framework;

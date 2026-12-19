@@ -2,6 +2,7 @@ mod activity;
 mod ai_bar;
 mod approvals;
 mod art;
+mod autopilot;
 mod browse;
 mod check;
 mod goals;
@@ -20,7 +21,7 @@ pub(crate) use home::primary;
 use reader::{Reply, Work};
 pub(crate) use review::path_input;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
 };
 
@@ -310,6 +311,7 @@ pub struct Desktop {
     frames: usize,
     monitor: activity::Monitor,
     approvals: approvals::ApprovalInbox,
+    autopilot: autopilot::Panel,
     guided: goals::GuidedState,
     advanced_inspector: bool,
 }
@@ -363,6 +365,7 @@ impl Desktop {
             frames: 0,
             monitor: activity::Monitor::new(ctx),
             approvals: approvals::ApprovalInbox::new(ctx),
+            autopilot: autopilot::Panel::new(ctx),
             guided: goals::GuidedState::default(),
             advanced_inspector,
         };
@@ -453,6 +456,13 @@ impl Desktop {
                     }
                 }
                 section(ui, "INSPECTOR");
+                if self.autopilot.visible && nav(ui, false, "Autopilot") {
+                    if self.snapshot.is_none() {
+                        self.open(self.request.root.clone());
+                    } else {
+                        self.switch(View::Autopilot);
+                    }
+                }
                 if nav(ui, false, "Advanced Inspector") {
                     self.hide_patch();
                     self.runner.visible = false;
@@ -466,7 +476,7 @@ impl Desktop {
             let check = self.snapshot.as_ref().and_then(check_profile).is_some();
             let diagnostics = profile.is_none_or(|p| p.diagnostics);
             for (group, views) in [
-                ("PROJECT", &[View::Overview][..]),
+                ("PROJECT", &[View::Overview, View::Autopilot][..]),
                 (
                     "EXPLORE",
                     &[View::Search, View::Investigate, View::Evidence],
@@ -479,7 +489,10 @@ impl Desktop {
             ] {
                 section(ui, group);
                 for &view in views {
-                    if (view == View::Check && !check) || (view == View::Doctor && !diagnostics) {
+                    if (view == View::Check && !check)
+                        || (view == View::Doctor && !diagnostics)
+                        || (view == View::Autopilot && !self.autopilot.visible)
+                    {
                         continue;
                     }
                     let Some((_, title)) = View::ALL.iter().find(|(v, _)| *v == view) else {
@@ -702,6 +715,10 @@ impl Desktop {
             if self.synthetic {
                 eyebrow(ui, "ILLUSTRATION   /   SYNTHETIC PROJECT");
             }
+            if !self.synthetic && self.autopilot_ask(ui) {
+                self.switch(View::Autopilot);
+                return;
+            }
             let Some(snapshot) = self.snapshot.as_mut() else {
                 muted(
                     ui,
@@ -806,8 +823,13 @@ impl Desktop {
         let current_view = self.request.view;
         match current_view {
             View::Assistant => return self.assistant(ui),
+            View::Autopilot => return self.autopilot_view(ui),
             View::Check => return self.framework_check(ui),
             View::Overview => {
+                if self.autopilot_ask(ui) {
+                    self.switch(View::Autopilot);
+                    return;
+                }
                 if let Some(view) =
                     project::overview(ui, self.snapshot.as_ref().unwrap(), &self.request.root)
                 {
@@ -839,6 +861,8 @@ impl eframe::App for Desktop {
         let approval_root =
             (self.local && !self.synthetic && !self.runner.busy() && self.snapshot.is_some())
                 .then_some(self.request.root.as_path());
+        let open = self.autopilot_open();
+        self.autopilot.poll(ctx, approval_root, open);
         if let Some(fresh_goals) = self.approvals.poll(ctx, approval_root) {
             if let Some(snap) = self.snapshot.as_mut() {
                 snap.goals = Some(fresh_goals);
@@ -4143,5 +4167,10 @@ print(json.dumps({
             .find(|d| d.request.id == hard_req_id)
             .expect("hard request decided");
         assert_eq!(hard_dec.decision.decision, ApprovalDecision::NeedsLiveCheck);
+    }
+
+    /// The Autopilot view's tests share this module's harness.
+    mod autopilot_ui {
+        include!("ui/autopilot_tests.rs");
     }
 }

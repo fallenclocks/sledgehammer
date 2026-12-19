@@ -33,10 +33,11 @@ pub enum View {
     Check,
     Behavior,
     Assistant,
+    Autopilot,
 }
 
 impl View {
-    pub const ALL: [(Self, &'static str); 11] = [
+    pub const ALL: [(Self, &'static str); 12] = [
         (Self::Overview, "Overview"),
         (Self::Evidence, "Evidence"),
         (Self::Search, "Name search"),
@@ -48,6 +49,7 @@ impl View {
         (Self::Check, "Framework check"),
         (Self::Behavior, "Patch evidence"),
         (Self::Assistant, "Assistant setup"),
+        (Self::Autopilot, "Autopilot"),
     ];
     pub fn prompt(self) -> Option<&'static str> {
         match self {
@@ -697,7 +699,8 @@ pub fn load_cancellable(
         View::Package | View::Doctor | View::Behavior | View::Assistant => {
             crate::imports::load(q, &p, result.activity.as_ref())?
         }
-        View::Overview => grid::overview(q, &p),
+        // The Autopilot view reads its own files; its page is never shown.
+        View::Overview | View::Autopilot => grid::overview(q, &p),
         View::Jobs => grid::jobs(q)?,
         View::Search => grid::search(q, &p, cache)?,
         View::Evidence => grid::evidence_page(q, &p)?,

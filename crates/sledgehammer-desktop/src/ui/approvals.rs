@@ -42,7 +42,7 @@ fn claimed_meaning_marker(ui: &mut Ui) {
 
 /// The marker on a request the Autopilot's model approved (`sledgehammer.model-approval/1`),
 /// and its hover text: who, the run, the tier, the flags and the model's own words.
-fn model_approval_text(req: &ApprovalRequest) -> Option<(String, String)> {
+pub(super) fn model_approval_text(req: &ApprovalRequest) -> Option<(String, String)> {
     let a = req.model_approval.as_ref()?;
     let flags = if a.flags.is_empty() {
         "none".to_owned()
@@ -283,6 +283,31 @@ impl ApprovalInbox {
                 self.error = Some(err);
             }
         }
+    }
+
+    /// The approvals one Autopilot run's model made, from the queue: `(goal, marker, hover
+    /// text, decided)`, with the marker text of the inbox itself.
+    pub(super) fn model_approvals_of(&self, run_id: &str) -> Vec<(String, String, String, bool)> {
+        let Some(queue) = self.queue.as_ref() else {
+            return Vec::new();
+        };
+        let open = queue
+            .pending_needs_decision
+            .iter()
+            .chain(&queue.pending_clear)
+            .map(|r| (r, false));
+        let decided = queue.decided.iter().map(|d| (&d.request, true));
+        open.chain(decided)
+            .filter(|(r, _)| {
+                r.model_approval
+                    .as_ref()
+                    .is_some_and(|a| a.run_id == run_id)
+            })
+            .filter_map(|(r, done)| {
+                let (marker, hint) = model_approval_text(r)?;
+                Some((r.goal_id.clone(), marker, hint, done))
+            })
+            .collect()
     }
 
     /// Number of escalated requests that genuinely require individual human judgement.
@@ -741,5 +766,41 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("The helper only clears buffers."), "{hint}");
+    }
+
+    #[test]
+    fn the_runs_model_approvals_are_picked_from_the_queue_by_run_id() {
+        let model = |id: &str, run: &str| {
+            let mut raw = serde_json::to_value(request(Some(false))).unwrap();
+            raw["id"] = serde_json::json!(id);
+            raw["model_approval"] = serde_json::json!({
+                "schema": "sledgehammer.model-approval/1", "run_id": run, "game": "profile:x",
+                "tier": "contract", "decision": "approved", "decided_by": "model:m",
+                "judge_tier": "high_confidence_ready", "roads": [], "semantic_road_checked": false,
+                "beliefs": ["b"], "rivals_ruled_out": ["r"], "reason": "because",
+                "flags": [], "clean_runs": 1, "contract_after_clean_runs": 3,
+                "waits_for_owner": false
+            });
+            raw
+        };
+        let queue = serde_json::json!({
+            "build": "0f".repeat(32),
+            "counts": serde_json::to_value(sledgehammer_discover::approvals::ApprovalQueueCounts::default()).unwrap(),
+            "pending_clear": [model("a", "run-1"), model("b", "run-2"), serde_json::to_value(request(None)).unwrap()],
+            "pending_needs_decision": [],
+            "stale_requests": [model("c", "run-1")],
+            "decided": [],
+            "replications": [],
+        });
+        let mut inbox = ApprovalInbox::new(&Context::default());
+        assert!(inbox.model_approvals_of("run-1").is_empty());
+        inbox.queue = Some(serde_json::from_value(queue).unwrap());
+        let mine = inbox.model_approvals_of("run-1");
+        assert_eq!(mine.len(), 1, "stale requests and other runs are left out");
+        assert_eq!(mine[0].0, "core.frame_tick");
+        assert_eq!(mine[0].1, "Approved by model:m");
+        assert!(!mine[0].3);
+        assert_eq!(inbox.model_approvals_of("run-2").len(), 1);
+        assert!(inbox.model_approvals_of("run-3").is_empty());
     }
 }
