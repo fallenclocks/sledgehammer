@@ -3815,3 +3815,129 @@ table_path = "data/addrlib/minirpg-ids.json"
         0x48
     );
 }
+
+/// `goals hold` on a goal the Autopilot's model approved takes the approval back with the
+/// owner's dated `held` decision, as Desktop's goal view does, so the queue shows it and the
+/// game's clean runs reset at its time.
+#[test]
+fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
+    use sledgehammer_discover::approvals::{ApprovalDecision, DECISIONS_FILE};
+    use sledgehammer_discover::attest::tool_names;
+    use sledgehammer_discover::goals_ops::synthesize_candidate_signatures;
+    use sledgehammer_discover::model_approval::{
+        model_approval_states, record_model_approval, ModelApprovalInput, ModelApprovalStanding,
+    };
+    use sledgehammer_discover::policy::{AutopilotPolicy, RoadErrorRates};
+    use sledgehammer_discover::project::{self, IndexOptions};
+
+    const GOAL: &str = "core.frame_tick";
+    let tmp = tempfile::tempdir().unwrap();
+    let game = sledgehammer_scan::testing::sample_game(0, false, false);
+    let exe = game.builder.build_file();
+    let game_root = tmp.path().join("game");
+    fs::create_dir_all(&game_root).unwrap();
+    let exe_path = game_root.join("Game.exe");
+    fs::write(&exe_path, &exe).unwrap();
+    let project_dir = tmp.path().join("project");
+    project::index(
+        &game_root,
+        &project_dir,
+        &IndexOptions {
+            exe: Some(exe_path),
+            exe_only: true,
+            ..IndexOptions::default()
+        },
+    )
+    .unwrap();
+    let build = file_sha256(&exe);
+    let fn_rva = game.expected[0].1;
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let (mut catalog, _) = open_or_init_project(&project_dir).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    let signatures =
+        synthesize_candidate_signatures(&img, None, TargetKind::Function, fn_rva, None, &[], &[])
+            .unwrap();
+    catalog
+        .propose_lead(
+            GOAL,
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(fn_rva),
+                fn_rva: None,
+                signatures,
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked the neighbouring helper, which only clears buffers.".into(),
+                ),
+            },
+            vec![EvidenceItem {
+                id: "ev-watch".into(),
+                kind: EvidenceKind::LiveWatchpoint,
+                stance: EvidenceStance::Supporting,
+                summary: "A promoted watchpoint saw it".into(),
+                source_ref: format!("fn:0x{fn_rva:08X}"),
+                build: build.clone(),
+                project_revision: None,
+                target_value: Some(fn_rva),
+                stale: false,
+                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+            }],
+        )
+        .unwrap();
+    assert!(catalog.verify_goal(GOAL, &img, &build).unwrap().ok);
+    save_to_project(&project_dir, &catalog).unwrap();
+
+    let model = Attestation::model("claude-opus-5-5").unwrap();
+    let beliefs = vec!["It runs once per frame near the present boundary.".to_owned()];
+    let rivals = vec!["The helper next to it only clears buffers.".to_owned()];
+    let (approval, _) = record_model_approval(
+        &project_dir,
+        &ModelApprovalInput {
+            goal_id: GOAL,
+            tier: None,
+            beliefs: &beliefs,
+            rivals_ruled_out: &rivals,
+            reason: "A promoted watchpoint and the signatures agree.",
+            model: &model,
+            run_id: "run-1",
+            game: "profile:mini-rpg",
+            policy: &AutopilotPolicy::default(),
+            clean_runs: 3,
+            breadth_wrong_rate: None,
+            road_error_rates: &RoadErrorRates::new(),
+        },
+        Some((&img, build.as_str())),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert!(approval.decision.is_some(), "the approval ships");
+
+    let hold = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .args(["goals", "hold", "--project"])
+        .arg(&project_dir)
+        .args(["--goal", GOAL, "--reason", "It is the menu tick.", "--json"])
+        .output()
+        .unwrap();
+    assert!(hold.status.success(), "{hold:?}");
+    let stderr = String::from_utf8_lossy(&hold.stderr);
+    assert!(
+        stderr.contains("took back the model's approval"),
+        "{stderr}"
+    );
+
+    let (catalog, _) = open_or_init_project(&project_dir).unwrap();
+    assert_eq!(catalog.get(GOAL).unwrap().status, GoalStatus::Held);
+    let states = model_approval_states(&project_dir).unwrap();
+    assert_eq!(states[0].standing, ModelApprovalStanding::Overturned);
+    let held = states[0].decisions.last().unwrap();
+    assert_eq!(held.request_id, approval.request.id);
+    assert_eq!(held.decision, ApprovalDecision::Held);
+    assert_eq!(held.decided_by, "cli");
+    let lines = fs::read_to_string(project_dir.join("approvals").join(DECISIONS_FILE)).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+}

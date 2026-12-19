@@ -1,6 +1,7 @@
 //! Clean runs, derived from the trust ledger and the records it points at: contract-tier
 //! approvals wait for the owner's batch until the game has three clean runs, the fourth
-//! run's contract approval ships, and the owner's revert resets the count.
+//! run's contract approval ships, and the owner's revert, hold or rejection of a model
+//! approval resets the count.
 //!
 //! The project is generated: the scan crate's sample game, indexed offline, with leads that
 //! tool code checked (a promoted watchpoint) on several goals.
@@ -20,7 +21,9 @@ use sledgehammer_discover::goals::{
     GoalCandidate, GoalStatus, StarterPackId,
 };
 use sledgehammer_discover::goals_ops::synthesize_candidate_signatures;
-use sledgehammer_discover::model_approval::{record_model_approval, ModelApprovalInput};
+use sledgehammer_discover::model_approval::{
+    hold_goal_as_owner, model_approval_states, record_model_approval, ModelApprovalInput,
+};
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::policy::{AutopilotPolicy, RoadErrorRates};
 use sledgehammer_discover::project::{self, IndexOptions};
@@ -340,7 +343,7 @@ fn open_and_broken_runs() {
     let r2 = start(&p, "run-2");
     assert!(approve(&p, "run-2", GOALS[1]));
     end(&r2, RunStatus::Finished);
-    let states = sledgehammer_discover::model_approval::model_approval_states(&p.project).unwrap();
+    let states = model_approval_states(&p.project).unwrap();
     let run2_request = states
         .iter()
         .find(|s| s.request.goal_id == GOALS[1])
@@ -364,8 +367,9 @@ fn open_and_broken_runs() {
     assert_eq!(verdict("run-1"), RunVerdict::Open);
     assert_eq!(verdict("run-2"), RunVerdict::Clean);
 
-    // The owner rejects run 1's approval: run 1 is broken. It ended before run 2, so the
-    // count still holds run 2.
+    // The owner rejects run 1's approval: run 1 is broken, and the rejection resets the
+    // count as a revert would. Run 2 ended after run 1, but it was created before the
+    // rejection, so it no longer counts.
     let run1_request = states
         .iter()
         .find(|s| s.request.goal_id == GOALS[0])
@@ -373,7 +377,7 @@ fn open_and_broken_runs() {
         .request
         .id
         .clone();
-    decide_approval_request(
+    let (rejected, _) = decide_approval_request(
         &p.project,
         &run1_request,
         ApprovalDecision::Rejected,
@@ -384,7 +388,9 @@ fn open_and_broken_runs() {
     )
     .unwrap();
     let trust = trust::clean_runs(&p.ledger, GAME).unwrap();
-    assert_eq!(trust.clean_runs, 1);
+    assert_eq!(trust.clean_runs, 0);
+    assert_eq!(trust.reset_ms, Some(rejected.decided_ms));
+    assert_eq!(trust.last_revert_ms, None);
     assert_eq!(
         trust
             .runs
@@ -400,19 +406,26 @@ fn open_and_broken_runs() {
     assert!(approve(&p, "run-3", GOALS[2]));
     end(&r3, RunStatus::Stopped);
     assert_eq!(batch(&p), 1);
-    assert_eq!(count(&p), 1);
+    assert_eq!(count(&p), 0);
 
-    // Run 4's approval is confirmed, then the owner holds the goal from Desktop: broken,
-    // and it is the newest run, so the count drops to zero.
+    // Run 4's approval is confirmed: run 4 started after the rejection, so it counts. Then
+    // a hold that leaves no decision (the model's own hold, or an edit by hand) takes the
+    // goal back: run 4 is broken, and it is the newest run, so the count drops to zero.
     let r4 = start(&p, "run-4");
     assert!(approve(&p, "run-4", GOALS[3]));
     end(&r4, RunStatus::Finished);
     assert_eq!(batch(&p), 1);
-    assert_eq!(count(&p), 2);
+    assert_eq!(count(&p), 1);
     let (mut catalog, _) = open_or_init_project(&p.project).unwrap();
-    catalog.hold_goal(GOALS[3], "held from Desktop").unwrap();
+    catalog
+        .hold_goal(GOALS[3], "held without a decision")
+        .unwrap();
     save_to_project(&p.project, &catalog).unwrap();
     assert_eq!(count(&p), 0);
+    assert_eq!(
+        trust::clean_runs(&p.ledger, GAME).unwrap().reset_ms,
+        Some(rejected.decided_ms)
+    );
 
     // Another game's lines in a shared ledger do not count, and a torn last line is skipped
     // when read and dropped by the next append.
@@ -457,6 +470,90 @@ fn open_and_broken_runs() {
     );
     fs::write(&p.ledger, bad).unwrap();
     assert!(trust::clean_runs(&p.ledger, GAME).is_err());
+}
+
+#[test]
+fn the_owners_hold_or_rejection_resets_the_count_like_a_revert() {
+    let p = proj();
+    let img = PeImage::from_file_bytes(&p.exe).unwrap();
+    let request_of = |goal: &str| {
+        model_approval_states(&p.project)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|s| s.request.goal_id == goal)
+            .unwrap()
+            .request
+            .id
+    };
+    let decide = |goal: &str, decision: ApprovalDecision| {
+        let exe = (decision == ApprovalDecision::Approved).then_some((&img, p.build.as_str()));
+        let (record, _) = decide_approval_request(
+            &p.project,
+            &request_of(goal),
+            decision,
+            "the owner's call",
+            false,
+            exe,
+            "desktop",
+        )
+        .unwrap();
+        record
+    };
+    let run = |id: &str, goal: &str| {
+        let dir = start(&p, id);
+        assert!(approve(&p, id, goal), "run {id} waits");
+        end(&dir, RunStatus::Finished);
+        decide(goal, ApprovalDecision::Approved);
+    };
+
+    // Run 1 finishes with its approval waiting. Run 2 finishes and the owner confirms its
+    // approval: one clean run.
+    let r1 = start(&p, "run-1");
+    assert!(approve(&p, "run-1", GOALS[0]));
+    end(&r1, RunStatus::Finished);
+    run("run-2", GOALS[1]);
+    assert_eq!(count(&p), 1);
+
+    // The owner holds run 1's approval in the queue. Run 1 ended before run 2, yet the hold
+    // resets the count as a revert would: run 2 was created before it and no longer counts.
+    let held = decide(GOALS[0], ApprovalDecision::Held);
+    let trust = trust::clean_runs(&p.ledger, GAME).unwrap();
+    assert_eq!(trust.clean_runs, 0);
+    assert_eq!(trust.reset_ms, Some(held.decided_ms));
+    assert_eq!(trust.last_revert_ms, None);
+
+    // Runs 3 to 5 start after the hold, so they count.
+    for (i, goal) in GOALS[2..5].iter().enumerate() {
+        run(&format!("run-{}", i + 3), goal);
+    }
+    assert_eq!(count(&p), 3);
+
+    // The owner holds run 4's goal from Desktop's goal view (or `goals hold`): the hold
+    // takes back the confirmed model approval with a dated decision, and the count resets
+    // again, though run 5 ended after run 4.
+    let (mut catalog, _) = open_or_init_project(&p.project).unwrap();
+    let taken = hold_goal_as_owner(
+        &p.project,
+        &mut catalog,
+        GOALS[3],
+        "It is the menu tick.",
+        "desktop",
+    )
+    .unwrap()
+    .expect("the hold takes back the model's approval");
+    assert_eq!(taken.request_id, request_of(GOALS[3]));
+    assert_eq!(status(&p, GOALS[3]), GoalStatus::Held);
+    let trust = trust::clean_runs(&p.ledger, GAME).unwrap();
+    assert_eq!(trust.clean_runs, 0);
+    assert_eq!(trust.reset_ms, Some(taken.decided_ms));
+    let verdict = |id: &str| trust.runs.iter().find(|r| r.run_id == id).unwrap().verdict;
+    assert_eq!(verdict("run-4"), RunVerdict::Broken);
+    assert_eq!(verdict("run-5"), RunVerdict::Clean);
+
+    // A run that starts after the hold counts.
+    run("run-6", GOALS[5]);
+    assert_eq!(count(&p), 1);
 }
 
 #[test]

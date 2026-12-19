@@ -5271,7 +5271,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals approve --project <dir> --exe <game.exe> --goal <id> --reason <text> [--acknowledge-hold] [--json]"
         }
         Some("hold") => {
-            "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
+            "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]\n\nOn a goal the Autopilot's model approved, or asked to approve, the hold also records the owner's `held` decision on that approval."
         }
         _ => {
             "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  watch           Guided live memscan, hardware watchpoints, FieldInsn promotion & struct slicing\n  trace           Guided differential action-trace readiness, training rank, freeze & held-out confirm\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
@@ -5565,8 +5565,20 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         "hold" => {
             let id = goal_id.ok_or("goals hold: requires --goal <id>")?;
             let why = reason.ok_or("goals hold: requires --reason <text>")?;
-            catalog.hold_goal(id, why)?;
-            save_to_project(project_dir, &catalog)?;
+            // A hold of a goal the model approved, or asked to approve, is also the owner's
+            // decision on that approval, dated in the queue.
+            if let Some(decision) = sledgehammer_discover::model_approval::hold_goal_as_owner(
+                project_dir,
+                &mut catalog,
+                id,
+                why,
+                "cli",
+            )? {
+                eprintln!(
+                    "goals hold: took back the model's approval of '{id}' (request {})",
+                    decision.request_id
+                );
+            }
         }
         other => {
             return Err(format!(

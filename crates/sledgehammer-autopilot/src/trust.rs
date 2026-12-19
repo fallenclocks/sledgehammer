@@ -20,8 +20,12 @@
 //! no line and do not count.
 //!
 //! The count walks the game's runs from the newest end backwards: open runs are skipped, a
-//! broken run ends the count, and each clean run adds one. A revert resets the count to
-//! zero: runs created before the newest revert no longer count.
+//! broken run ends the count, and each clean run adds one. The owner's revert resets the
+//! count to zero, and so does every other decision of the owner that takes back a model
+//! approval of the game (a hold, a rejection or a live check, from the queue, Desktop's goal
+//! view or `goals hold`), at the time of that decision: runs created at or before the
+//! newest one no longer count. A hold that left no decision (the model's own, or one
+//! written by hand) breaks its run where it stands.
 //!
 //! The game is the mission's framework profile (`profile:<id>`), else the project
 //! (`project:<digest of its folder>`). A patch-day project of the same game names the same
@@ -33,7 +37,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_discover::approvals::ApprovalRequest;
+use sledgehammer_discover::approvals::{ApprovalDecision, ApprovalRequest};
 use sledgehammer_discover::attest::{Attestation, AttestationForm};
 use sledgehammer_discover::model_approval::{
     model_approval_states, ModelApprovalStanding, ModelApprovalState,
@@ -354,6 +358,11 @@ pub struct GameTrust {
     /// When the owner last reverted a model approval of this game.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_revert_ms: Option<u64>,
+    /// When the count last reset: the newest of the owner's reverts and the owner's other
+    /// decisions that took back a model approval of this game (a hold, a rejection or a
+    /// live check). Runs created at or before it do not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_ms: Option<u64>,
     /// Every run of the game with a model approval, newest end first.
     pub runs: Vec<RunTrust>,
 }
@@ -383,6 +392,7 @@ pub fn clean_runs(ledger: &Path, game: &str) -> Result<GameTrust, String> {
 
     let mut projects: BTreeMap<PathBuf, Result<BTreeMap<String, ModelApprovalState>, String>> =
         BTreeMap::new();
+    let mut reset_ms = last_revert_ms;
     let mut runs: Vec<RunTrust> = by_run
         .into_iter()
         .map(|((project, run_id), approvals)| {
@@ -393,6 +403,14 @@ pub fn clean_runs(ledger: &Path, game: &str) -> Result<GameTrust, String> {
                         .collect()
                 })
             });
+            if let Ok(states) = states {
+                let taken_back = approvals
+                    .iter()
+                    .filter_map(|e| states.get(&e.request_id))
+                    .filter_map(owner_took_back_ms)
+                    .max();
+                reset_ms = reset_ms.max(taken_back);
+            }
             judge_run(project, run_id, &approvals, states)
         })
         .collect();
@@ -404,7 +422,7 @@ pub fn clean_runs(ledger: &Path, game: &str) -> Result<GameTrust, String> {
 
     let mut count = 0u32;
     for run in &runs {
-        if last_revert_ms.is_some_and(|t| run.created_ms <= t) {
+        if reset_ms.is_some_and(|t| run.created_ms <= t) {
             continue;
         }
         match run.verdict {
@@ -417,8 +435,21 @@ pub fn clean_runs(ledger: &Path, game: &str) -> Result<GameTrust, String> {
         game: game.to_owned(),
         clean_runs: count,
         last_revert_ms,
+        reset_ms,
         runs,
     })
+}
+
+/// When the owner took back a model approval: its newest decision that is not `approved`
+/// (a hold, a rejection, a live check, or a revert's `held`). Only the owner writes one:
+/// the approvals code refuses a `model:` decider for them.
+fn owner_took_back_ms(state: &ModelApprovalState) -> Option<u64> {
+    state
+        .decisions
+        .iter()
+        .filter(|d| d.decision != ApprovalDecision::Approved)
+        .map(|d| d.decided_ms)
+        .max()
 }
 
 fn judge_run(

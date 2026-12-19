@@ -71,7 +71,7 @@ Append `--help` to any subcommand for exact usage.
 | `goals sync-preview` | Stage 1 read-only linked framework sync preview (`package-sync-v1`), writing `<project>/sync-stage/<run>/preview.json`. |
 | `goals sync-apply` | Stage 2 branch-only local commit of a verified `--preview <preview.json>` (never touches `main`, never pushes). |
 | `goals approve` | Maintainer-only approval (`--exe`, `--goal`, `--reason`, optional `--acknowledge-hold`). |
-| `goals hold` | Put a goal on Hold with `--reason`. |
+| `goals hold` | Put a goal on Hold with `--reason`. On a goal the Autopilot's model approved or asked to approve, also records the owner's `held` decision on that approval. |
 | `goals agent-prompt` | Print a ready-to-paste zero-config prompt for coding agents. |
 
 ## Unified MCP Server (`sledgehammer-mcp --goals-project`)

@@ -608,6 +608,72 @@ pub fn check_run_may_hold(project_dir: &Path, goal_id: &str, run_id: &str) -> Re
     }
 }
 
+/// The owner holds `goal_id` from outside the approval queue (Desktop's goal view,
+/// `goals hold`): the goal is Held with the owner's reason and `catalog` is saved to the
+/// project.
+///
+/// When the goal carries a model approval on the project's build that waits for the owner
+/// or stands, the hold takes it back, so the owner's `held` decision is appended for that
+/// approval's request as well, as the queue's own Hold would: the hold is dated, the queue
+/// shows it, the approval no longer stands on any build, and the Autopilot's clean runs
+/// reset at its time, as they do for a revert. The decision is written first: if the hold
+/// cannot be saved, the approval already reads as taken back. Returns that decision, if any.
+///
+/// # Errors
+/// `decided_by` is empty, longer than 64 characters or a `model:` label, the reason is
+/// empty, the goal is unknown, or a file cannot be read or written.
+pub fn hold_goal_as_owner(
+    project_dir: &Path,
+    catalog: &mut GoalCatalog,
+    goal_id: &str,
+    reason: &str,
+    decided_by: &str,
+) -> Result<Option<ApprovalDecisionRecord>, String> {
+    let project_canon = check_plain_dir(project_dir)?;
+    let decided_by = clean_text(decided_by, 1, 64, "decided_by")?;
+    if is_model_label(&decided_by) {
+        return Err(format!(
+            "decided_by '{decided_by}' claims a model's decision: the owner's hold is recorded under the owner's label"
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("hold requires a non-empty reason".into());
+    }
+    if catalog.get(goal_id).is_none() {
+        return Err(format!("unknown goal '{goal_id}'"));
+    }
+    let taken_back = states_in(&project_canon, catalog)?
+        .into_iter()
+        .rev()
+        .find(|s| {
+            s.request.goal_id == goal_id
+                && s.request.build == catalog.build
+                && (s.standing.stands() || s.standing == ModelApprovalStanding::Waiting)
+        });
+    let decision = match taken_back {
+        Some(state) => {
+            let record = ApprovalDecisionRecord {
+                schema: DECISION_SCHEMA.to_owned(),
+                request_id: state.request.id.clone(),
+                goal_id: goal_id.to_owned(),
+                build: catalog.build.clone(),
+                decided_ms: now_ms(),
+                decision: ApprovalDecision::Held,
+                reason: reason.to_owned(),
+                acknowledge_hold: false,
+                decided_by,
+            };
+            append_jsonl_record(&project_canon, DECISIONS_FILE, &record)?;
+            Some(record)
+        }
+        None => None,
+    };
+    catalog.hold_goal(goal_id, reason)?;
+    save_to_project(&project_canon, catalog)?;
+    Ok(decision)
+}
+
 /// The owner reverts the model's approval of `goal_id`: the goal leaves Approved and is
 /// Held with the owner's reason (`Reverted by the owner (person:<label>): <reason>`), and a
 /// `held` decision by the owner is appended for the model's request, so every reader of the

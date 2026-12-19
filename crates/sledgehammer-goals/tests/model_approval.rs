@@ -20,8 +20,9 @@ use sledgehammer_goals::goals::{
 };
 use sledgehammer_goals::goals_ops::synthesize_candidate_signatures;
 use sledgehammer_goals::model_approval::{
-    check_run_may_hold, model_approval_states, record_model_approval, revert_model_approval,
-    ModelApprovalInput, ModelApprovalOutcome, ModelApprovalStanding, MODEL_APPROVAL_SCHEMA,
+    check_run_may_hold, hold_goal_as_owner, model_approval_states, record_model_approval,
+    revert_model_approval, ModelApprovalInput, ModelApprovalOutcome, ModelApprovalStanding,
+    MODEL_APPROVAL_SCHEMA,
 };
 use sledgehammer_goals::policy::{ApprovalFlag, ApprovalTier, AutopilotPolicy, RoadErrorRates};
 use sledgehammer_index::naming::file_sha256;
@@ -720,6 +721,74 @@ fn an_owner_hold_elsewhere_overturns_the_approval_on_its_build() {
         model_approval_states(&w.project).unwrap()[0].standing,
         ModelApprovalStanding::Overturned
     );
+}
+
+#[test]
+fn an_owners_hold_takes_back_a_model_approval_with_a_dated_decision() {
+    let hold = |w: &World, by: &str| {
+        let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+        hold_goal_as_owner(&w.project, &mut catalog, GOAL, "It is the menu tick.", by)
+    };
+
+    // A model approval that shipped: the hold is the owner's `held` decision on it.
+    let w = world();
+    semantic_lead(&w);
+    let shipped = approve(&w, &Ask::default()).unwrap();
+    let before = lines(&w, DECISIONS_FILE);
+    let err = hold(&w, "Model:claude").unwrap_err();
+    assert!(err.contains("model"), "{err}");
+    assert_eq!(lines(&w, DECISIONS_FILE), before);
+    assert_eq!(status(&w), GoalStatus::Approved);
+    let decision = hold(&w, "desktop")
+        .unwrap()
+        .expect("the hold takes the approval back");
+    assert_eq!(decision.request_id, shipped.request.id);
+    assert_eq!(decision.decision, ApprovalDecision::Held);
+    assert_eq!(decision.decided_by, "desktop");
+    assert_eq!(decision.reason, "It is the menu tick.");
+    assert_eq!(status(&w), GoalStatus::Held);
+    let states = model_approval_states(&w.project).unwrap();
+    assert_eq!(states[0].standing, ModelApprovalStanding::Overturned);
+    assert_eq!(states[0].decisions.len(), 2);
+    let queue = load_approval_queue(&w.project).unwrap();
+    assert_eq!(queue.decided[0].decision, decision);
+    // Holding it again takes nothing more back.
+    assert_eq!(hold(&w, "desktop").unwrap(), None);
+    assert_eq!(lines(&w, DECISIONS_FILE), before + 1);
+
+    // One that waits for the owner's batch: the hold decides it, as the queue's Hold would.
+    let w = world();
+    semantic_lead(&w);
+    let waiting = approve(
+        &w,
+        &Ask {
+            clean_runs: 0,
+            ..Ask::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(status(&w), GoalStatus::Lead);
+    let decision = hold(&w, "cli")
+        .unwrap()
+        .expect("the hold decides the waiting approval");
+    assert_eq!(decision.request_id, waiting.request.id);
+    assert_eq!(status(&w), GoalStatus::Held);
+    assert_eq!(
+        model_approval_states(&w.project).unwrap()[0].standing,
+        ModelApprovalStanding::Overturned
+    );
+    let queue = load_approval_queue(&w.project).unwrap();
+    assert_eq!(
+        queue.pending_clear.len() + queue.pending_needs_decision.len(),
+        0
+    );
+
+    // A goal without a model approval is only held.
+    let w = world();
+    semantic_lead(&w);
+    assert_eq!(hold(&w, "desktop").unwrap(), None);
+    assert_eq!(status(&w), GoalStatus::Held);
+    assert_eq!(lines(&w, DECISIONS_FILE), 0);
 }
 
 fn fixture(name: &str) -> PathBuf {

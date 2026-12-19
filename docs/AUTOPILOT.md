@@ -340,6 +340,8 @@ A run is **clean** when it finished and every model approval in it stands: confi
 
 The count is derived each time, never stored. The trust ledger (`sledgehammer.autopilot-trust/1`, one JSON line per model approval and per revert) names each approval's request; the project's approvals files say whether it stands, and the run's `state.json` whether the run finished. The count walks the game's runs from the newest backwards: open runs are skipped, a broken run ends the count, and each clean run adds one.
 
+The owner's revert resets the count to zero, and so does every other decision of the owner that takes back a model approval of the game: a hold, a rejection or a live check in the approval queue, or a hold from Desktop's goal view or `goals hold` (both record the owner's `held` decision on the model's request when they hold a goal the model approved or asked to approve). Each resets at the time of its decision: runs created at or before the newest one no longer count, even ones that ended after the run it broke. `trust` shows the time as `reset_ms`. A hold that left no decision (the model's own hold of its own approval, or an edit by hand) only breaks its run where it stands.
+
 Clean runs count per game: the mission's framework profile (`profile:<id>`), or without a profile the project (`project:<digest of its folder>`). A patch-day project of the same game shares the count by naming the same profile and the same `trust_ledger` file. `trust` prints the count with each run and why it counts as it does.
 
 ## The owner's revert

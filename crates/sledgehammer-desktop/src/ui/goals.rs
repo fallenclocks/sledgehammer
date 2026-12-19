@@ -19,6 +19,7 @@ use sledgehammer_discover::{
         GoalCatalog, GoalSource, GoalStatus, StarterPackId,
     },
     goals_ops::synthesize_candidate_signatures,
+    model_approval::hold_goal_as_owner,
     naming::file_sha256,
     project::Project,
 };
@@ -1381,16 +1382,21 @@ impl GuidedState {
 
     fn run_hold(&mut self, root: &Path, snapshot: &mut Snapshot, goal_id: &str) {
         if let Some(catalog) = snapshot.goals.as_mut() {
-            match catalog.hold_goal(goal_id, self.hold_reason.trim()) {
-                Ok(_) => match save_to_project(root, catalog) {
-                    Ok(()) => {
-                        self.hold_reason.clear();
-                        self.acknowledge_hold = false;
-                        self.last_sync_preview = None;
-                        self.feedback = Some(Ok(format!("Marked '{goal_id}' as Held.")));
-                    }
-                    Err(e) => self.feedback = Some(Err(e)),
-                },
+            // A hold of a goal the model approved, or asked to approve, is also the owner's
+            // decision on that approval, dated in the queue.
+            match hold_goal_as_owner(root, catalog, goal_id, self.hold_reason.trim(), "desktop") {
+                Ok(decision) => {
+                    self.hold_reason.clear();
+                    self.acknowledge_hold = false;
+                    self.last_sync_preview = None;
+                    self.feedback = Some(Ok(match decision {
+                        Some(d) => format!(
+                            "Marked '{goal_id}' as Held and took back the model's approval (request {}).",
+                            d.request_id
+                        ),
+                        None => format!("Marked '{goal_id}' as Held."),
+                    }));
+                }
                 Err(e) => self.feedback = Some(Err(e)),
             }
         }
