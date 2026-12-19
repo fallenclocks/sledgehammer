@@ -185,21 +185,24 @@ mod tests {
         }
     }
 
-    /// A relative move of zero distance.
+    /// A relative move of one unit right, then one back. A move of zero distance never
+    /// reaches a low-level hook (CI showed it), so the test moves the pointer a little.
     fn mouse(extra: usize) {
-        send(INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: extra,
+        for dx in [1, -1] {
+            send(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: extra,
+                    },
                 },
-            },
-        });
+            });
+        }
     }
 
     fn latched_within(guard: &InputGuard, wait: Duration) -> bool {

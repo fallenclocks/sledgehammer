@@ -214,7 +214,24 @@ pub fn expand(
     if text.contains(['{', '}']) || !looks_absolute(&text) {
         return Err(format!("{entry:?} does not expand to an absolute path"));
     }
-    Ok(PathBuf::from(text))
+    Ok(PathBuf::from(verbatim_separators(text)))
+}
+
+/// Windows passes a verbatim path (`\\?\`, as `canonicalize` gives) to the file
+/// system as it is, so a `/` in it is no separator: the parts a mission writes with
+/// `/` after such a folder get backslashes. Any other path is left as it is.
+fn verbatim_separators(text: String) -> String {
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => format!(r"\\?\{}", rest.replace('/', "\\")),
+        None => text,
+    }
+}
+
+/// `base` joined with a manifest's `/`-separated relative path, one part at a time, so
+/// the result has the platform's separators (a verbatim Windows base takes no `/`).
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |p, part| p.join(part))
 }
 
 /// One save folder of the mission, as found now.
@@ -527,7 +544,7 @@ pub fn backup(
             .map_err(|e| failed(format!("{}: {e}", target.display())))?;
         let mut copied = Vec::with_capacity(files.len());
         for f in files {
-            let to = target.join(&f.rel);
+            let to = join_rel(&target, &f.rel);
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| failed(format!("{}: {e}", parent.display())))?;
@@ -665,7 +682,8 @@ fn safe_rel(rel: &str) -> Result<PathBuf, String> {
             "the manifest names {rel:?}, which is not a plain relative path"
         ));
     }
-    Ok(p.to_path_buf())
+    // Rebuilt part by part, with the platform's separators.
+    Ok(p.components().map(Component::as_os_str).collect())
 }
 
 /// What a restore did.
@@ -809,6 +827,31 @@ mod tests {
             "APPDATA" => Some(r"C:\Users\player\AppData\Roaming".into()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn slashes_after_a_verbatim_folder_become_backslashes() {
+        // `canonicalize` on Windows gives `\\?\` paths, in which `/` is no separator.
+        let folders = KnownFolders {
+            documents: Some(PathBuf::from(r"\\?\C:\Users\player\Documents")),
+            ..KnownFolders::from_env(&env, None)
+        };
+        let game = Path::new(r"D:\Games\Game");
+        let saves = expand("{Documents}/Game/Saves", &folders, &env, game).unwrap();
+        assert_eq!(
+            saves,
+            PathBuf::from(r"\\?\C:\Users\player\Documents\Game\Saves")
+        );
+        // Any other path is left as the mission wrote it.
+        let plain = expand(r"D:\Games\Game/Saves", &folders, &env, game).unwrap();
+        assert_eq!(plain, PathBuf::from(r"D:\Games\Game/Saves"));
+        // A manifest's relative path is joined part by part.
+        let joined = join_rel(Path::new("base"), "a/b/c.sav");
+        assert_eq!(joined, Path::new("base").join("a").join("b").join("c.sav"));
+        assert_eq!(
+            safe_rel("a/b/c.sav").unwrap(),
+            Path::new("a").join("b").join("c.sav")
+        );
     }
 
     #[test]
