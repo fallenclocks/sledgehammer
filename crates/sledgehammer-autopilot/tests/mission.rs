@@ -1,6 +1,6 @@
 //! The mission file is strict: unknown keys, bad words and placeholders are errors.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sledgehammer_autopilot::mission::{
     template, Backend, Consent, GoalSource, Mission, SyncMode, MISSION_SCHEMA,
@@ -8,16 +8,21 @@ use sledgehammer_autopilot::mission::{
 
 const BASE: &str = "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = \"game/Game.exe\"\nproject = \"project\"\n";
 
+/// An absolute folder on every platform (nothing is created there).
+fn base() -> PathBuf {
+    std::env::temp_dir().join("mission-tests").join("base")
+}
+
 fn parse(extra: &str) -> Result<Mission, String> {
-    Mission::parse(format!("{BASE}{extra}").as_bytes(), Path::new("/base"))
+    Mission::parse(format!("{BASE}{extra}").as_bytes(), &base())
 }
 
 #[test]
 fn defaults_are_the_safe_ones() {
     let m = parse("").unwrap();
     assert_eq!(m.schema, MISSION_SCHEMA);
-    assert_eq!(m.game.exe, Path::new("/base/game/Game.exe"));
-    assert_eq!(m.game.project, Path::new("/base/project"));
+    assert_eq!(m.game.exe, base().join("game").join("Game.exe"));
+    assert_eq!(m.game.project, base().join("project"));
     assert_eq!(m.live.consent, Consent::Never);
     assert_eq!(m.model.backend, Backend::None);
     assert!(m.settings.model_usd.abs() < f64::EPSILON);
@@ -31,7 +36,7 @@ fn defaults_are_the_safe_ones() {
         vec![GoalSource::StarterPack, GoalSource::EnginePack]
     );
     assert_eq!(m.goals.starter_packs, vec!["core_framework".to_owned()]);
-    assert_eq!(m.install_root(), Path::new("/base/game"));
+    assert_eq!(m.install_root(), base().join("game"));
 }
 
 #[test]
@@ -45,7 +50,8 @@ fn every_section_parses() {
          [package]\nsync = \"apply-local\"\npush_branch = true\n",
     )
     .unwrap();
-    assert_eq!(m.game.framework.as_deref(), Some(Path::new("/fw")));
+    let fw = base().parent().unwrap().join("fw");
+    assert_eq!(m.game.framework.as_deref(), Some(fw.as_path()));
     assert_eq!(m.live.consent, Consent::Standing);
     assert_eq!(m.model.backend, Backend::ClaudeCode);
     assert!((m.settings.model_usd - 12.5).abs() < f64::EPSILON);
@@ -54,7 +60,7 @@ fn every_section_parses() {
 
     // The run's copy parses back to the same mission.
     let copy = m.to_toml().unwrap();
-    let back = Mission::parse(copy.as_bytes(), Path::new("/elsewhere")).unwrap();
+    let back = Mission::parse(copy.as_bytes(), &std::env::temp_dir()).unwrap();
     assert_eq!(back, m);
 }
 
@@ -105,28 +111,28 @@ fn strictness() {
     }
     let wrong_schema =
         "schema = \"sledgehammer.autopilot-mission/2\"\n[game]\nexe = \"a.exe\"\nproject = \"p\"\n";
-    assert!(Mission::parse(wrong_schema.as_bytes(), Path::new("/b")).is_err());
+    assert!(Mission::parse(wrong_schema.as_bytes(), &base()).is_err());
     let mut bom = vec![0xEF, 0xBB, 0xBF];
     bom.extend_from_slice(BASE.as_bytes());
-    assert!(Mission::parse(&bom, Path::new("/b")).is_err());
-    assert!(Mission::parse(b"not toml at all [", Path::new("/b")).is_err());
+    assert!(Mission::parse(&bom, &base()).is_err());
+    assert!(Mission::parse(b"not toml at all [", &base()).is_err());
     let missing = "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = \"a.exe\"\n";
-    assert!(Mission::parse(missing.as_bytes(), Path::new("/b")).is_err());
+    assert!(Mission::parse(missing.as_bytes(), &base()).is_err());
 }
 
 #[test]
 fn the_template_is_refused_until_its_placeholders_are_filled() {
     let blank = template(None, None, None, None);
-    let err = Mission::parse(blank.as_bytes(), Path::new("/b")).unwrap_err();
+    let err = Mission::parse(blank.as_bytes(), &base()).unwrap_err();
     assert!(err.contains("placeholder"), "{err}");
 
     let filled = template(Some("C:/Games/X/x.exe"), Some("D:/sh/x"), None, None);
-    let m = Mission::parse(filled.as_bytes(), Path::new("/b")).unwrap();
+    let m = Mission::parse(filled.as_bytes(), &base()).unwrap();
     assert_eq!(m.model.backend, Backend::None);
     assert_eq!(m.live.consent, Consent::Never);
 
     let with_framework = template(Some("x.exe"), Some("p"), Some("../fw"), Some("main"));
-    let m = Mission::parse(with_framework.as_bytes(), Path::new("/b")).unwrap();
+    let m = Mission::parse(with_framework.as_bytes(), &base()).unwrap();
     assert_eq!(m.game.profile.as_deref(), Some("main"));
     assert!(m.goals.sources.contains(&GoalSource::FrameworkWish));
 }
