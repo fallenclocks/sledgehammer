@@ -545,6 +545,66 @@ fn stopped_run_with_a_refusal_and_a_hold_matches_its_snapshot() {
     snapshot("stopped_refusal_hold", &json_value, &md);
 }
 
+/// A run cut after a `hold_goal` call started and before it ended: the call may have run,
+/// and the resumed session does not hold the goal again. The report counts the cut call
+/// when its goal is held now, and only then.
+#[test]
+fn a_hold_cut_before_its_ending_counts_when_the_goal_is_held() {
+    let w = leads_world();
+    let reason = "Two functions share this body; no tool can tell them apart.";
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    catalog.hold_goal(SEMANTIC_B, reason).unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+    let d = new_run(&w, "run-d", RunStatus::Finished, 21_000, None);
+    // Cut after the start: the goal is held, so the call ran.
+    line(
+        &d,
+        "S4",
+        "tool_call",
+        Status::Started,
+        Some(SEMANTIC_B),
+        Some("hold_goal"),
+        None,
+        None,
+    );
+    // Cut after the start: the goal is not held, so the call never ran.
+    line(
+        &d,
+        "S4",
+        "tool_call",
+        Status::Started,
+        Some(SEMANTIC_C),
+        Some("hold_goal"),
+        None,
+        None,
+    );
+    // Ended in failure: it held nothing.
+    for status in [Status::Started, Status::Failed] {
+        line(
+            &d,
+            "S4",
+            "tool_call",
+            status,
+            Some(STATIC_ONLY),
+            Some("hold_goal"),
+            None,
+            None,
+        );
+    }
+    let (json_value, md) = written(&d, &[]);
+    let held = json_value["owner"]["held_goals"].as_array().unwrap();
+    assert_eq!(
+        held,
+        &vec![json!({ "goal": SEMANTIC_B, "reason": reason })],
+        "{json_value:#}"
+    );
+    assert_eq!(
+        json_value["goals"]["changed"],
+        json!([{ "goal": SEMANTIC_B, "now": "held", "by": "held" }])
+    );
+    assert!(md.contains(reason), "{md}");
+}
+
 #[test]
 fn no_absolute_path_appears_in_either_output() {
     let (w, b, d) = approvals_world();
