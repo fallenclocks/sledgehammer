@@ -11,11 +11,11 @@ use sledgehammer_discover::attest::{parse_untrusted, AttestationForm, CLI_DEFAUL
 use sledgehammer_discover::model_approval::{revert_model_approval, revertable_model_approval};
 
 use crate::harness::{resumable_run, Run, RunOptions, HALT_STEP};
+use crate::helper::user_names;
 use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
 use crate::mission::{self, Backend, Mission, MISSION_FILE};
 use crate::playbook;
 use crate::policy::{run_policy, RunPolicy};
-use crate::helper::user_names;
 use crate::recon::{self, MIN_FREE_BYTES};
 use crate::report;
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};

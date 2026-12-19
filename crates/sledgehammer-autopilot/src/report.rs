@@ -18,8 +18,8 @@ use sledgehammer_discover::goals::{load_from_project, Goal, GoalCatalog, GoalSta
 use sledgehammer_discover::model_approval::{model_approval_states, ModelApprovalState};
 
 use crate::helper::redact_value;
-use crate::lead::REFUSAL_HOLD_STEP;
 use crate::journal::{self, Entry, Status, Summary, RUN_STAGE};
+use crate::lead::REFUSAL_HOLD_STEP;
 use crate::mission::Mission;
 use crate::playbook::FIRST_PASS_FILE;
 use crate::policy::read_run_policy;
@@ -455,8 +455,8 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
     let read = journal::read(&dir.journal_path())?;
     let summary = Summary::of(&read);
     let entries = read.entries;
-    let mission = Mission::load(&dir.mission_path())
-        .map_err(|e| format!("the run's mission copy: {e}"))?;
+    let mission =
+        Mission::load(&dir.mission_path()).map_err(|e| format!("the run's mission copy: {e}"))?;
     let project = mission.game.project.clone();
     let run_id = dir.id().to_owned();
 
@@ -684,16 +684,23 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         ));
     }
     for goal in &owner.approvals_waiting {
-        needs_owner.push(format!("Confirm or reject the model's approval of {goal} in the owner's batch."));
+        needs_owner.push(format!(
+            "Confirm or reject the model's approval of {goal} in the owner's batch."
+        ));
     }
     for goal in &owner.approvals_overturned {
-        needs_owner.push(format!("{goal}: the model's approval was overturned or is incomplete."));
+        needs_owner.push(format!(
+            "{goal}: the model's approval was overturned or is incomplete."
+        ));
     }
     for h in &held {
         needs_owner.push(format!(
-            "Decide on {}: held{}.",
+            "Decide on {}: held.{}",
             h.goal,
-            h.reason.as_ref().map_or_else(String::new, |r| format!(" ({r})"))
+            h.reason.as_ref().map_or_else(String::new, |r| format!(
+                " Reason: {}",
+                r.trim_end_matches('.')
+            ) + "."),
         ));
     }
     if state.status == RunStatus::Stopped {
@@ -761,7 +768,11 @@ fn table(out: &mut String, headers: &[&str], rows: &[Vec<String>]) {
     out.push_str(&format!("| {} |\n", headers.join(" | ")));
     out.push_str(&format!(
         "| {} |\n",
-        headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+        headers
+            .iter()
+            .map(|_| "---")
+            .collect::<Vec<_>>()
+            .join(" | ")
     ));
     for row in rows {
         let cells: Vec<String> = row.iter().map(|c| cell(c)).collect();
@@ -866,7 +877,11 @@ pub fn to_markdown(report: &Report) -> String {
                                 "{} ({}, {})",
                                 r.road,
                                 r.class,
-                                if r.tool_checked { "tool-checked" } else { "asserted" }
+                                if r.tool_checked {
+                                    "tool-checked"
+                                } else {
+                                    "asserted"
+                                }
                             )
                         })
                         .collect::<Vec<_>>()
@@ -883,7 +898,11 @@ pub fn to_markdown(report: &Report) -> String {
                 };
                 vec![
                     a.goal_id.clone(),
-                    if a.flagged { "FLAGGED".to_owned() } else { "ok".to_owned() },
+                    if a.flagged {
+                        "FLAGGED".to_owned()
+                    } else {
+                        "ok".to_owned()
+                    },
                     a.tier.clone(),
                     a.standing.clone(),
                     a.judge_tier.clone(),
@@ -895,7 +914,9 @@ pub fn to_markdown(report: &Report) -> String {
             .collect();
         table(
             &mut out,
-            &["Goal", "Flag", "Tier", "Standing", "Judge", "Roads", "Flags", "Reason"],
+            &[
+                "Goal", "Flag", "Tier", "Standing", "Judge", "Roads", "Flags", "Reason",
+            ],
             &rows,
         );
         for a in &report.approvals {
@@ -905,7 +926,9 @@ pub fn to_markdown(report: &Report) -> String {
             out.push_str(&format!(
                 "- Waits for the owner: {}{}\n",
                 if a.waits_for_owner { "yes" } else { "no" },
-                a.wait_reason.as_ref().map_or_else(String::new, |w| format!(" ({w})"))
+                a.wait_reason
+                    .as_ref()
+                    .map_or_else(String::new, |w| format!(" ({w})"))
             ));
             out.push_str(&format!("- Clean runs when approved: {}\n", a.clean_runs));
             if !a.beliefs.is_empty() {
@@ -1021,17 +1044,44 @@ pub fn to_markdown(report: &Report) -> String {
         if let Some(title) = recon.title.as_str() {
             out.push_str(&format!("- Title: {title}\n"));
         }
-        out.push_str(&format!("- Live verdict: {}\n", recon.live));
+        let allowed = recon.live.get("allowed").and_then(Value::as_bool);
+        out.push_str(&format!(
+            "- Live play allowed: {}\n",
+            match allowed {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            }
+        ));
+        if let Some(refusals) = recon.live.get("refusals").and_then(Value::as_array) {
+            for r in refusals {
+                let reason = r
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(no reason)");
+                out.push_str(&format!("- Live refused: {reason}\n"));
+            }
+        }
         if let Some(warnings) = recon.warnings.as_array() {
             for w in warnings {
-                out.push_str(&format!("- Warning: {}\n", w.as_str().unwrap_or("(not text)")));
+                out.push_str(&format!(
+                    "- Warning: {}\n",
+                    w.as_str().unwrap_or("(not text)")
+                ));
             }
         }
         out.push('\n');
     }
     if let Some(counts) = &report.first_pass {
         out.push_str("## First pass\n\n");
-        out.push_str(&format!("- Goal counts: {counts}\n\n"));
+        let by_status: BTreeMap<String, usize> = counts
+            .get("by_status")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- Goals at its end: {}\n\n",
+            counts_text(&by_status)
+        ));
     }
     out.push_str("## Stages\n\n");
     let rows: Vec<Vec<String>> = report
@@ -1047,7 +1097,11 @@ pub fn to_markdown(report: &Report) -> String {
             ]
         })
         .collect();
-    table(&mut out, &["Stage", "Started", "Done", "Failed", "Refused"], &rows);
+    table(
+        &mut out,
+        &["Stage", "Started", "Done", "Failed", "Refused"],
+        &rows,
+    );
     out.push_str("The timings and step durations are in report.json.\n");
     out
 }
@@ -1062,9 +1116,6 @@ pub fn write(dir: &RunDir, names: &[String]) -> Result<Report, String> {
     let mut json_text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     json_text.push('\n');
     write_atomic(&dir.path().join(REPORT_JSON), json_text.as_bytes())?;
-    write_atomic(
-        &dir.path().join(REPORT_MD),
-        to_markdown(&report).as_bytes(),
-    )?;
+    write_atomic(&dir.path().join(REPORT_MD), to_markdown(&report).as_bytes())?;
     Ok(report)
 }
