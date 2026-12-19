@@ -1,0 +1,71 @@
+//! Autopilot: one command that takes a game from an unknown EXE to a checked address
+//! package, with a model leading the run inside a thin harness. Developer-only: never
+//! linked into a framework download.
+//!
+//! This crate is the harness. It keeps the journal, the resume point and the spend
+//! report, applies the owner's stop rules, and holds the fence: the few rules that live
+//! in code at the tool layer, where no prompt can talk them away.
+//!
+//! * [`mission`] parses the mission file `autopilot.toml`
+//!   (`sledgehammer.autopilot-mission/1`): the EXE, the project, the framework, goal
+//!   sources, live consent, the model backend and the owner's settings. Strict:
+//!   unknown keys and sections are errors.
+//! * [`rundir`] lays out one run under `<project>/autopilot/runs/<run-id>/`: the mission
+//!   copy, `recon.json`, `state.json`, `journal.jsonl`, the `pause` and `stop` flags,
+//!   and the `latest` pointer. JSON files are written atomically.
+//! * [`journal`] is the append-only record of every step and tool call, shared by the
+//!   harness and the MCP server under an exclusive file lock. It tolerates one torn
+//!   last line and answers what a resume needs: open steps, spend, misses, crashes.
+//! * [`stop`] decides when the harness stops or pauses: the owner's cap, a hazard, two
+//!   crashes, five misses in a row, the `stop` and `pause` flags.
+//! * [`recon`] is stage S0 (preflight) and S1 (recon with the game closed): engine
+//!   packs and their hazards, code that cannot be read on disk, anti-cheat and store
+//!   files, and the live verdict (`sledgehammer.autopilot-recon/1`).
+//! * [`fence`] holds the rules of the fence that live in the harness and the tool
+//!   layer: single player only, protected code stays closed, and no game data in a
+//!   public push ([`fence::content_check`]).
+//! * [`harness`] drives a run through its stages and resumes one from its journal.
+//! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
+//!   `pause`, `stop`, `report`); `sledgehammer-discover autopilot ...` forwards to it.
+//!
+//! Nothing here launches a game or calls a model. Run folders hold private project
+//! facts and stay on the developer's machine.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod cli;
+pub mod fence;
+pub mod harness;
+pub mod journal;
+pub mod mission;
+pub mod recon;
+pub mod rundir;
+pub mod stop;
+
+/// The playbook stage a tool's work belongs to, for the journal (section 5.3 of the
+/// design: S4 offline solve, S5 live plan, S6 live run, S7 confirm, S8 decide, S9
+/// package). The model may take the stages in any order; this only labels the record.
+#[must_use]
+pub fn stage_for_tool(tool: &str) -> &'static str {
+    match tool {
+        "plan_live_check" => "S5",
+        "trace_confirm" => "S7",
+        "request_approval" | "check_approvals" | "hold_goal" => "S8",
+        "export_preview" => "S9",
+        "autopilot_status" => journal::RUN_STAGE,
+        t if t.starts_with("live_") || t.starts_with("session_") => "S6",
+        _ => "S4",
+    }
+}
+
+/// Current UTC time in epoch milliseconds.
+#[must_use]
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
