@@ -11,9 +11,15 @@
 //!   and `stop` flags and the stop rules (an error that tells the model to end its
 //!   session), then the fence, runs the tool, and journals `done`, `failed` or
 //!   `refused` with digests of the call's input and output;
-//! * adds `autopilot_status` and `hold_goal`.
+//! * adds `autopilot_status`, `hold_goal` and `approve_goal`.
 //!
-//! Outside this mode the server behaves exactly as before.
+//! `approve_goal` is the only way a model approves a goal. The server signs the approval as
+//! the mission's lead model (`model:<id>`), follows the run's policy (`policy.json`, see
+//! [`sledgehammer_autopilot::policy`]), counts the game's clean runs from the trust ledger
+//! ([`sledgehammer_autopilot::trust`]) and writes the ledger line before the approval.
+//!
+//! Outside this mode the server behaves exactly as before: no `approve_goal`, and agents
+//! cannot approve.
 
 use std::path::Path;
 use std::time::Instant;
@@ -24,19 +30,50 @@ use sledgehammer_autopilot::journal::{
     hash_value, CrashAt, Entry, Follower, Journal, NewEntry, Status, TOOL_CALL_STEP,
 };
 use sledgehammer_autopilot::mission::{normalize, Mission};
+use sledgehammer_autopilot::policy::{
+    measured_road_error_ppm, read_run_policy, run_policy, run_policy_path, RunPolicy,
+};
 use sledgehammer_autopilot::recon::{read_recon, ReconReport};
 use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
 use sledgehammer_autopilot::stage_for_tool;
 use sledgehammer_autopilot::stop::{self, Halt, StopInputs, MAX_CRASHES, MAX_MISSES};
-use sledgehammer_scan::TargetKind;
+use sledgehammer_autopilot::trust::{self, TrustEvent};
+use sledgehammer_discover::attest::Attestation;
+use sledgehammer_discover::model_approval::{
+    record_model_approval, ModelApprovalInput, MAX_MODEL_NOTES, MODEL_NOTE_CHARS,
+    MODEL_REASON_CHARS,
+};
+use sledgehammer_discover::policy::ApprovalTier;
+use sledgehammer_scan::{PeImage, TargetKind};
 
 use crate::goals_server::{GoalsConfig, GoalsServer};
 
 /// The tools only autopilot mode adds.
-pub const AUTOPILOT_TOOL_NAMES: &[&str] = &["autopilot_status", "hold_goal"];
+pub const AUTOPILOT_TOOL_NAMES: &[&str] = &["autopilot_status", "hold_goal", "approve_goal"];
 
 /// Longest `hold_goal` reason, in characters.
 const MAX_HOLD_REASON: usize = 600;
+
+/// The arguments `approve_goal` takes.
+const APPROVE_KEYS: [&str; 5] = ["goal_id", "tier", "beliefs", "rivals_ruled_out", "reason"];
+
+/// What the server tells the model about approvals in autopilot mode, in place of the
+/// offline note that agents cannot approve.
+const APPROVAL_NOTE: &str = "In this run you may approve a goal with approve_goal, as the run's lead model and under the run's policy: the server re-judges the goal, keeps only tool-checked roads as evidence, flags what is missing, and refuses tiers the policy leaves to the owner, Held goals and goals with active contradictions. Contract-tier approvals wait for the owner's batch until this game has enough clean runs, and the owner may revert any model approval.";
+
+/// The offline note that [`APPROVAL_NOTE`] replaces.
+const OWNER_ONLY_NOTE: &str =
+    "Agents cannot approve; only the maintainer approves via Desktop or CLI.";
+
+/// The server's instructions text for an autopilot run, from the offline text `extra`.
+#[must_use]
+pub(crate) fn approval_instructions(extra: &str) -> String {
+    if extra.contains(OWNER_ONLY_NOTE) {
+        extra.replace(OWNER_ONLY_NOTE, APPROVAL_NOTE)
+    } else {
+        format!("{extra} {APPROVAL_NOTE}")
+    }
+}
 
 /// One Autopilot run, as the goals server sees it.
 #[derive(Debug)]
@@ -150,6 +187,35 @@ impl AutopilotMode {
         }))
     }
 
+    /// The run's policy: its `policy.json`, or, for a run started before runs kept one, the
+    /// policy its mission copy gives.
+    fn policy(&self) -> Result<RunPolicy, String> {
+        if std::fs::symlink_metadata(run_policy_path(&self.run)).is_ok() {
+            read_run_policy(&self.run)
+        } else {
+            run_policy(&self.mission)
+        }
+    }
+
+    /// What `autopilot_status` says about model approvals in this run.
+    fn approvals(&self) -> Value {
+        let found = self.policy().and_then(|p| {
+            trust::clean_runs(&p.trust_ledger, &p.game)
+                .map(|t| (p, t.clean_runs))
+                .map_err(|e| format!("trust ledger: {e}"))
+        });
+        match found {
+            Ok((p, clean_runs)) => json!({
+                "model_may_approve": p.effective.model_may_approve,
+                "game": p.game,
+                "clean_runs": clean_runs,
+                "contract_after_clean_runs": p.effective.contract_after_clean_runs,
+                "contract_waits_for_owner": clean_runs < p.effective.contract_after_clean_runs,
+            }),
+            Err(e) => json!({ "error": e, "note": "approve_goal is refused until this is fixed" }),
+        }
+    }
+
     fn status(&mut self) -> Result<Value, String> {
         let halt = self.halt()?;
         let summary = self.follower.summary();
@@ -172,6 +238,7 @@ impl AutopilotMode {
             "flags": self.run.flags(),
             "journal": { "lines": summary.entries, "open_steps": summary.open_steps().len() },
             "fence": self.fence.summary(),
+            "approvals": self.approvals(),
         }))
     }
 }
@@ -200,7 +267,93 @@ pub fn tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": false }
         }),
+        json!({
+            "name": "approve_goal",
+            "description": "Approve a goal as the run's lead model, under the run's policy (see autopilot_status.approvals). The server re-judges the goal and records the approval with its tool-checked roads and flags (no tool-checked semantic road; judge below high_confidence_ready; a road kind whose measured error is above the ceiling) next to your beliefs, the rivals you ruled out and your reason; you cannot attest roads yourself. Refused for a tier the policy leaves to the owner, a Held goal, a goal with active contradictory evidence, and a goal the judge still bounces (more research or a self-replication first). Contract-tier approvals wait for the owner's batch until this game has enough clean runs; an approval that does not wait approves the goal exactly as the owner's would, with every signature re-verified on the EXE. The owner may revert any model approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["contract", "breadth", "patch_carry"],
+                        "description": "The goal's tier, when you name one; the server derives it and refuses a looser one."
+                    },
+                    "beliefs": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": MODEL_NOTE_CHARS.0, "maxLength": MODEL_NOTE_CHARS.1 },
+                        "minItems": 1,
+                        "maxItems": MAX_MODEL_NOTES,
+                        "description": "What you believe the goal's target does, one short sentence each."
+                    },
+                    "rivals_ruled_out": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": MODEL_NOTE_CHARS.0, "maxLength": MODEL_NOTE_CHARS.1 },
+                        "minItems": 1,
+                        "maxItems": MAX_MODEL_NOTES,
+                        "description": "The rival candidates you ruled out, and how."
+                    },
+                    "reason": { "type": "string", "minLength": MODEL_REASON_CHARS.0, "maxLength": MODEL_REASON_CHARS.1 }
+                },
+                "required": ["goal_id", "beliefs", "rivals_ruled_out", "reason"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }),
     ]
+}
+
+/// `approve_goal`'s arguments, checked.
+struct ApproveArgs {
+    goal_id: String,
+    tier: Option<ApprovalTier>,
+    beliefs: Vec<String>,
+    rivals_ruled_out: Vec<String>,
+    reason: String,
+}
+
+impl ApproveArgs {
+    /// Checks the arguments' shape; the approval checks their content.
+    fn parse(args: &Value) -> Result<Self, String> {
+        let map = args.as_object().ok_or("arguments must be an object")?;
+        if let Some(key) = map.keys().find(|k| !APPROVE_KEYS.contains(&k.as_str())) {
+            return Err(format!(
+                "unknown argument '{key}'; approve_goal takes {}",
+                APPROVE_KEYS.join(", ")
+            ));
+        }
+        let text = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key} (non-empty string) is required"))
+        };
+        let notes = |key: &str| -> Result<Vec<String>, String> {
+            map.get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("{key} (array of strings) is required"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("{key} holds strings only"))
+                })
+                .collect()
+        };
+        let tier = match map.get("tier") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(ApprovalTier::parse(s)?),
+            Some(_) => return Err("tier must be contract, breadth or patch_carry".into()),
+        };
+        Ok(Self {
+            goal_id: text("goal_id")?,
+            tier,
+            beliefs: notes("beliefs")?,
+            rivals_ruled_out: notes("rivals_ruled_out")?,
+            reason: text("reason")?,
+        })
+    }
 }
 
 fn error_result(text: &str) -> Value {
@@ -328,6 +481,10 @@ impl GoalsServer {
                 Ok(v) => ok_result(v),
                 Err(e) => error_result(&e),
             },
+            "approve_goal" => match self.approve_goal(&args) {
+                Ok(v) => ok_result(v),
+                Err(e) => error_result(&e),
+            },
             _ => self.run_tool(params),
         };
         let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -391,5 +548,100 @@ impl GoalsServer {
         self.workspace.catalog_mut().hold_goal(id, reason)?;
         self.workspace.save_goals()?;
         Ok(json!({ "goal_id": id, "status": "held", "hold_reason": reason }))
+    }
+
+    /// `approve_goal`: the model's approval, under the run's policy.
+    ///
+    /// The approval is signed as the mission's lead model; the clean runs come from the
+    /// trust ledger, whose line is written before the approval. An approval that does not
+    /// wait for the owner needs the game's EXE (fail closed).
+    fn approve_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let args = ApproveArgs::parse(args)?;
+        let mode = self
+            .autopilot
+            .as_ref()
+            .ok_or("approve_goal exists only in an Autopilot run")?;
+        let policy = mode.policy().map_err(|e| {
+            format!("the run's policy cannot be read, so nothing was approved: {e}")
+        })?;
+        let model = Attestation::model(&mode.mission.model.lead).map_err(|e| {
+            format!(
+                "the mission's lead model cannot sign an approval, so nothing was approved: {e}"
+            )
+        })?;
+        let trust = trust::clean_runs(&policy.trust_ledger, &policy.game).map_err(|e| {
+            format!("the trust ledger cannot be read, so nothing was approved: {e}")
+        })?;
+        let run_id = mode.run.id().to_owned();
+        let project = self.workspace.project_dir().to_path_buf();
+        let rates = measured_road_error_ppm();
+        let input = ModelApprovalInput {
+            goal_id: &args.goal_id,
+            tier: args.tier,
+            beliefs: &args.beliefs,
+            rivals_ruled_out: &args.rivals_ruled_out,
+            reason: &args.reason,
+            model: &model,
+            run_id: &run_id,
+            game: &policy.game,
+            policy: &policy.effective,
+            clean_runs: trust.clean_runs,
+            breadth_wrong_rate: None,
+            road_error_rates: &rates,
+        };
+        let image = self
+            .workspace
+            .exe_bytes()
+            .map(PeImage::from_file_bytes)
+            .transpose()
+            .map_err(|e| format!("the game's EXE cannot be read: {e}"))?;
+        let build = self.workspace.build();
+        let ledger = &policy.trust_ledger;
+        let (outcome, _) = record_model_approval(
+            &project,
+            &input,
+            image.as_ref().map(|img| (img, build)),
+            &mut |request| trust::append(ledger, &TrustEvent::approval(&project, request)?),
+        )?;
+        drop(image);
+        self.workspace.reload_goals()?;
+
+        let approval = outcome
+            .request
+            .model_approval
+            .as_ref()
+            .ok_or("the approval was recorded without its model approval")?;
+        let roads: Vec<Value> = approval
+            .roads
+            .iter()
+            .map(|r| {
+                json!({
+                    "road": r.road,
+                    "class": r.class,
+                    "attested_by": r.attested_by.as_ref().map(ToString::to_string),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "goal_id": outcome.request.goal_id,
+            "request_id": outcome.request.id,
+            "status": if approval.waits_for_owner { "waiting_for_owner" } else { "approved" },
+            "tier": approval.tier,
+            "decided_by": approval.decided_by.to_string(),
+            "judge_tier": approval.judge_tier,
+            "semantic_road_checked": approval.semantic_road_checked,
+            "roads": roads,
+            "flags": approval.flags,
+            "waits_for_owner": approval.waits_for_owner,
+            "wait_reason": approval.wait_reason,
+            "game": approval.game,
+            "clean_runs": approval.clean_runs,
+            "contract_after_clean_runs": approval.contract_after_clean_runs,
+            "note": if approval.waits_for_owner {
+                "nothing is approved yet: the request waits in the owner's queue, marked as yours with its evidence"
+            } else {
+                "approved as the owner's approval would be; the owner may revert it"
+            },
+        }))
     }
 }
