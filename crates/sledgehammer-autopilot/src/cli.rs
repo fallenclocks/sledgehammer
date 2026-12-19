@@ -1,0 +1,619 @@
+//! The `sledgehammer-autopilot` command. `sledgehammer-discover autopilot ...` forwards
+//! here with the same arguments and exit code.
+//!
+//! Every command but `init` prints JSON on stdout. Exit codes: 0 done, 1 error, 2 the
+//! run paused or stopped (or, for `plan`, would stop at preflight or recon).
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use sledgehammer_discover::attest::{parse_untrusted, AttestationForm, CLI_DEFAULT_PERSON};
+use sledgehammer_discover::model_approval::{revert_model_approval, revertable_model_approval};
+
+use crate::harness::{resumable_run, Run, RunOptions, HALT_STEP};
+use crate::helper::user_names;
+use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
+use crate::mission::{self, Backend, Mission, MISSION_FILE};
+use crate::playbook;
+use crate::policy::{run_policy, RunPolicy};
+use crate::recon::{self, MIN_FREE_BYTES};
+use crate::report;
+use crate::roads;
+use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
+use crate::score;
+use crate::stop::{self, StopInputs};
+use crate::trust::{self, TrustEvent};
+
+/// Schema identifier of `plan`'s output.
+pub const PLAN_SCHEMA: &str = "sledgehammer.autopilot-plan/1";
+pub use crate::report::REPORT_SCHEMA;
+
+/// Usage text.
+pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
+
+commands:
+  init    [--mission <file>] [--exe <game.exe>] [--project <dir>] [--framework <dir>]
+          [--profile <id>] [--force]
+          write a commented mission file (backend claude-code, live consent never)
+  plan    [--mission <file>] [--pack <pack.json>]...
+          preflight and recon only: what a run would do and whether it may go live;
+          writes nothing and changes no goal
+  run     [--mission <file>] [--new | --run <id>] [--pack <pack.json>]...
+          resume the newest paused or interrupted run, or start a new one
+  status  [--mission <file>] [--run <id>]
+  pause   [--mission <file>] [--run <id>]
+  stop    [--mission <file>] [--run <id>]
+  report  [--mission <file>] [--run <id>] [--json]
+          the run's report: report.md (or report.json with --json), written into the run folder
+  trust   [--mission <file>]
+          the run's policy and the game's clean runs, derived from the trust ledger
+  revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
+          the owner reverts the model's approval of a goal: the goal is held, the revert
+          is recorded, and the game's clean runs reset to zero
+  calibrate [--out <file>] [--check]
+          measure the road error rates on generated fixtures and print the table
+          (sledgehammer.road-calibration/1); --out writes it, --check exits 1 when the
+          committed table is stale
+  calibrate --rates [--mission <file>]
+          the rates approve_goal shows: the committed table, merged with the local table
+          the mission names in [game] road_calibration
+  fixture --out <dir> [--lead <model>] [--effort <level>]
+          write the generated fixture mission (a game with known answers, its project and
+          autopilot.toml) and its answer key into a new folder; for the lead comparison
+  score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
+          score a finished run's approvals against the fixture's answer key: wrong
+          approvals, how many were flagged, goals reached, spend and time
+  score   --compare <score.json> --compare <score.json> [...]
+          two or more saved scores side by side, as a Markdown table
+
+The mission file defaults to ./autopilot.toml. --run picks a run by ID; the default
+is the newest. Exit codes: 0 done, 1 error, 2 the run paused or stopped.";
+
+/// Runs the command line `args` (without the program name) and returns the exit code.
+///
+/// # Errors
+/// Bad arguments, an invalid mission, or a run that cannot be read or written.
+pub fn run(args: &[String]) -> Result<i32, String> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err(USAGE.to_owned());
+    };
+    match command.as_str() {
+        "init" => init(rest),
+        "plan" => plan(rest),
+        "run" => run_command(rest),
+        "status" => status(rest),
+        "pause" => flag_command(rest, Flag::Pause),
+        "stop" => flag_command(rest, Flag::Stop),
+        "report" => report(rest),
+        "trust" => trust_command(rest),
+        "revert" => revert(rest),
+        "calibrate" => calibrate(rest),
+        "fixture" => fixture_command(rest),
+        "score" => score_command(rest),
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
+    }
+}
+
+/// Parsed options.
+#[derive(Debug, Default)]
+struct Opts {
+    mission: Option<PathBuf>,
+    exe: Option<String>,
+    project: Option<String>,
+    framework: Option<String>,
+    profile: Option<String>,
+    packs: Vec<PathBuf>,
+    run: Option<String>,
+    new: bool,
+    force: bool,
+    goal: Option<String>,
+    reason: Option<String>,
+    by: Option<String>,
+    out: Option<PathBuf>,
+    check: bool,
+    rates: bool,
+    json: bool,
+    key: Option<PathBuf>,
+    lead: Option<String>,
+    effort: Option<String>,
+    compare: Vec<PathBuf>,
+}
+
+/// Parses `args`, allowing only the flags in `allowed`.
+fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let flag = arg.as_str();
+        if !allowed.contains(&flag) {
+            return Err(format!("unexpected argument {arg:?}\n\n{USAGE}"));
+        }
+        let mut value = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--mission" => o.mission = Some(PathBuf::from(value()?)),
+            "--exe" => o.exe = Some(value()?),
+            "--project" => o.project = Some(value()?),
+            "--framework" => o.framework = Some(value()?),
+            "--profile" => o.profile = Some(value()?),
+            "--pack" => o.packs.push(PathBuf::from(value()?)),
+            "--run" => o.run = Some(value()?),
+            "--new" => o.new = true,
+            "--force" => o.force = true,
+            "--goal" => o.goal = Some(value()?),
+            "--reason" => o.reason = Some(value()?),
+            "--by" => o.by = Some(value()?),
+            "--out" => o.out = Some(PathBuf::from(value()?)),
+            "--check" => o.check = true,
+            "--rates" => o.rates = true,
+            "--json" => o.json = true,
+            "--key" => o.key = Some(PathBuf::from(value()?)),
+            "--lead" => o.lead = Some(value()?),
+            "--effort" => o.effort = Some(value()?),
+            "--compare" => o.compare.push(PathBuf::from(value()?)),
+            _ => return Err(format!("unexpected argument {arg:?}")),
+        }
+    }
+    if o.new && o.run.is_some() {
+        return Err("--new and --run cannot go together".into());
+    }
+    Ok(o)
+}
+
+fn mission_path(o: &Opts) -> PathBuf {
+    o.mission
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(MISSION_FILE))
+}
+
+fn tools_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "this program has no folder".to_owned())
+}
+
+fn print(value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn init(args: &[String]) -> Result<i32, String> {
+    let o = parse(
+        args,
+        &[
+            "--mission",
+            "--exe",
+            "--project",
+            "--framework",
+            "--profile",
+            "--force",
+        ],
+    )?;
+    let path = mission_path(&o);
+    if path.exists() && !o.force {
+        return Err(format!(
+            "{} exists; pass --force to replace it",
+            path.display()
+        ));
+    }
+    let text = mission::template(
+        o.exe.as_deref(),
+        o.project.as_deref(),
+        o.framework.as_deref(),
+        o.profile.as_deref(),
+    );
+    write_atomic(&path, text.as_bytes())?;
+    println!(
+        "wrote {}: fill in what is still in <angle brackets>, then run sledgehammer-autopilot plan",
+        path.display()
+    );
+    Ok(0)
+}
+
+fn mission_brief(m: &Mission) -> Value {
+    json!({
+        "exe_name": m.exe_name(),
+        "backend": m.model.backend.as_str(),
+        "lead": m.model.lead,
+        "consent": m.live.consent.as_str(),
+        "cap_usd": m.settings.model_usd,
+        "goal_sources": m.goals.sources,
+        "starter_packs": m.goals.starter_packs,
+        "redact": m.settings.redact,
+    })
+}
+
+fn work_line(backend: Backend) -> &'static str {
+    match backend {
+        Backend::None => {
+            "S2-S4: the deterministic first pass (index, load goals, the offline tools per goal, the judge; see first_pass)"
+        }
+        Backend::ClaudeCode => {
+            "S2-S4: the deterministic first pass (see first_pass), then the lead model's session (claude -p) through the MCP server, at most [model] max_sessions sessions; nothing runs in plan"
+        }
+        Backend::Api | Backend::Local => "nothing: this backend is not built yet",
+    }
+}
+
+/// The policy as `plan` and `trust` show it, with the game's clean runs.
+fn policy_brief(policy: &RunPolicy) -> Value {
+    let trust = trust::clean_runs(&policy.trust_ledger, &policy.game);
+    json!({
+        "source": policy.source,
+        "framework_id": policy.framework_id,
+        "profile_id": policy.profile_id,
+        "stricter": policy.stricter,
+        "effective": policy.effective,
+        "game": policy.game,
+        "clean_runs": trust.as_ref().map(|t| t.clean_runs).ok(),
+        "clean_runs_error": trust.as_ref().err(),
+        "contract_waits_for_owner": trust.as_ref().map_or(true, |t| t.clean_runs < policy.effective.contract_after_clean_runs),
+    })
+}
+
+fn plan(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--pack"])?;
+    let mission = Mission::load(&mission_path(&o))?;
+    let policy = run_policy(&mission)?;
+    let pre = recon::preflight(&mission, &tools_dir()?, MIN_FREE_BYTES);
+    let packs = recon::load_packs(&mission, &o.packs)?;
+    let recon = recon::recon(&mission, &packs);
+    let resume = resumable_run(&mission.game.project)?;
+    let start = resume.as_ref().map_or_else(
+        || "start a new run".to_owned(),
+        |d| format!("resume run {} (with its own mission copy)", d.id()),
+    );
+    let (recon_value, live) = match &recon {
+        Ok(r) => (
+            serde_json::to_value(r).map_err(|e| e.to_string())?,
+            serde_json::to_value(&r.live).map_err(|e| e.to_string())?,
+        ),
+        Err(e) => (
+            json!({ "error": e }),
+            json!({ "allowed": false, "refusals": [{"rule": "recon_failed", "reason": e}] }),
+        ),
+    };
+    let ok = pre.ok && recon.is_ok() && recon.as_ref().is_ok_and(|r| r.refuses_all().is_none());
+    print(&json!({
+        "schema": PLAN_SCHEMA,
+        "mission": mission_brief(&mission),
+        "preflight": pre,
+        "recon": recon_value,
+        "live": live,
+        "policy": policy_brief(&policy),
+        "run_would": [
+            start,
+            "S0: preflight",
+            "S1: recon with the game closed",
+            work_line(mission.model.backend),
+            "finish",
+        ],
+        "first_pass": if matches!(mission.model.backend, Backend::None | Backend::ClaudeCode) {
+            playbook::plan(&mission, recon.as_ref().ok())
+        } else {
+            Value::Null
+        },
+        "changes": "none: plan writes no file and changes no goal",
+        "ok": ok,
+    }))?;
+    Ok(if ok { 0 } else { 2 })
+}
+
+fn run_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--pack", "--new", "--run"])?;
+    let mission = Mission::load(&mission_path(&o))?;
+    let mut opts = RunOptions::new(tools_dir()?);
+    let project = mission.game.project.clone();
+    let existing = match &o.run {
+        Some(id) => Some(RunDir::open_id(&project, id)?),
+        None if !o.new => resumable_run(&project)?,
+        None => None,
+    };
+    let (run, resumed) = match existing {
+        Some(dir) => {
+            if !o.packs.is_empty() {
+                return Err(format!(
+                    "run {} keeps the packs it started with; pass --new to start a run with --pack",
+                    dir.id()
+                ));
+            }
+            (Run::open(dir, &opts)?, true)
+        }
+        None => {
+            if !mission.model.backend.is_built() {
+                return Err(format!(
+                    "the {} backend is not built yet; set [model] backend to none or claude-code",
+                    mission.model.backend.as_str()
+                ));
+            }
+            opts.extra_packs.clone_from(&o.packs);
+            (Run::create(&mission, &opts)?, false)
+        }
+    };
+    let end = run.drive()?;
+    let summary = run.summary()?;
+    print(&json!({
+        "run_id": run.dir().id(),
+        "run_dir": run.dir().path(),
+        "resumed": resumed,
+        "end": end,
+        "spend_usd": summary.cost_usd(),
+        "journal": summary.to_json(),
+        "note": if resumed { "a resumed run keeps its own mission copy; edits to the mission file apply to the next new run (--new)" } else { "" },
+    }))?;
+    Ok(end.exit_code())
+}
+
+fn pick_run(o: &Opts) -> Result<(Mission, RunDir), String> {
+    let mission = Mission::load(&mission_path(o))?;
+    let dir = match &o.run {
+        Some(id) => RunDir::open_id(&mission.game.project, id)?,
+        None => RunDir::latest(&mission.game.project)?.ok_or_else(|| {
+            "this mission has no run yet; start one with sledgehammer-autopilot run".to_owned()
+        })?,
+    };
+    Ok((mission, dir))
+}
+
+fn status(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--run"])?;
+    let (mission, dir) = pick_run(&o)?;
+    let state = dir.read_state()?;
+    let summary = Summary::of(&journal::read(&dir.journal_path())?);
+    let recon = recon::read_recon(&dir.recon_path()).ok();
+    let run_mission = Mission::load(&dir.mission_path()).unwrap_or(mission);
+    let flags = dir.flags();
+    let halt = stop::check(&StopInputs {
+        cap_usd: run_mission.settings.model_usd,
+        summary: &summary,
+        flags,
+        recon_hazard: recon.as_ref().and_then(|r| r.refuses_all()),
+    });
+    let driven = dir.try_lock()?.is_none();
+    print(&json!({
+        "run_id": dir.id(),
+        "status": state.status.as_str(),
+        "stage": state.stage,
+        "reason": state.reason,
+        "driver_running": driven,
+        "flags": flags,
+        "spend_usd": summary.cost_usd(),
+        "cap_usd": run_mission.settings.model_usd,
+        "would_halt": halt.map(|h| h.to_json()),
+        "live": recon.as_ref().map(|r| &r.live),
+        "journal": summary.to_json(),
+    }))?;
+    Ok(0)
+}
+
+fn flag_command(args: &[String], flag: Flag) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--run"])?;
+    let (_, dir) = pick_run(&o)?;
+    let mut state = dir.read_state()?;
+    if !state.status.resumable() {
+        return Err(format!(
+            "run {} is already {}",
+            dir.id(),
+            state.status.as_str()
+        ));
+    }
+    let (word, status, reason) = match flag {
+        Flag::Pause => ("pause", RunStatus::Paused, "the owner paused the run"),
+        Flag::Stop => ("stop", RunStatus::Stopped, "the owner stopped the run"),
+    };
+    dir.set_flag(
+        flag,
+        &format!("set by the owner with sledgehammer-autopilot {word}"),
+    )?;
+    // With no process driving the run, record the halt now; a driving process records
+    // it at its next check, and the MCP server refuses every call from now on.
+    let driven = match dir.try_lock()? {
+        Some(_lock) => {
+            journal::Journal::new(dir.journal_path())
+                .append(NewEntry::new(RUN_STAGE, HALT_STEP, Status::Done).note(reason))?;
+            let now = crate::now_ms();
+            state.status = status;
+            state.reason = Some(reason.to_owned());
+            state.updated_ms = now;
+            if status == RunStatus::Stopped {
+                state.finished_ms = Some(now);
+            }
+            dir.write_state(&state)?;
+            false
+        }
+        None => true,
+    };
+    print(&json!({
+        "run_id": dir.id(),
+        "flag": word,
+        "driver_running": driven,
+        "status": if driven { "the driving process halts at its next check" } else { status.as_str() },
+    }))?;
+    Ok(0)
+}
+
+fn trust_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission"])?;
+    let mission = Mission::load(&mission_path(&o))?;
+    let policy = run_policy(&mission)?;
+    let game = trust::clean_runs(&policy.trust_ledger, &policy.game)?;
+    print(&json!({
+        "policy": policy_brief(&policy),
+        "trust": game,
+    }))?;
+    Ok(0)
+}
+
+fn calibrate(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--out", "--check", "--rates", "--mission"])?;
+    if o.rates {
+        if o.out.is_some() || o.check {
+            return Err("--rates cannot go with --out or --check".into());
+        }
+        let local = match &o.mission {
+            Some(path) => Mission::load(path)?.game.road_calibration,
+            None => None,
+        };
+        let committed = roads::RoadTable::committed()?;
+        let local_table = local
+            .as_deref()
+            .map(roads::RoadTable::load_local)
+            .transpose()?;
+        let rows = committed.merged(local_table.as_ref());
+        print(&json!({
+            "schema": roads::ROAD_CALIBRATION_SCHEMA,
+            "local_table": local,
+            "rates_ppm": roads::rates_of(&rows),
+            "sources": roads::describe(&rows),
+        }))?;
+        return Ok(0);
+    }
+    if o.mission.is_some() {
+        return Err("--mission goes with --rates only".into());
+    }
+    let table = roads::build_table()?;
+    let text = roads::table_json(&table)?;
+    if o.check {
+        let committed = roads::RoadTable::committed()?;
+        if committed != table {
+            eprintln!(
+                "the committed road calibration table is stale: rerun `sledgehammer-autopilot calibrate --out crates/sledgehammer-autopilot/calibration/roads.json`"
+            );
+            return Ok(1);
+        }
+    }
+    match &o.out {
+        Some(path) => write_atomic(path, text.as_bytes())?,
+        None if !o.check => print!("{text}"),
+        None => {}
+    }
+    Ok(0)
+}
+
+fn fixture_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--out", "--lead", "--effort"])?;
+    let out = o
+        .out
+        .ok_or_else(|| "fixture needs --out <folder>".to_owned())?;
+    let lead = o.lead.as_deref().unwrap_or("claude-opus-5-5");
+    let fixture = crate::fixture::build(&out, lead, o.effort.as_deref())?;
+    print(&json!({
+        "schema": crate::fixture::FIXTURE_KEY_SCHEMA,
+        "folder": fixture.root,
+        "mission": fixture.mission,
+        "answer_key": fixture.key,
+        "lead": lead,
+        "effort": o.effort,
+        "next": "sledgehammer-autopilot run --mission <the mission>, then sledgehammer-autopilot score --key <the answer key> --mission <the mission>",
+    }))?;
+    Ok(0)
+}
+
+fn score_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(
+        args,
+        &[
+            "--key",
+            "--mission",
+            "--run",
+            "--out",
+            "--json",
+            "--compare",
+        ],
+    )?;
+    if !o.compare.is_empty() {
+        if o.key.is_some() || o.mission.is_some() || o.run.is_some() || o.out.is_some() {
+            return Err("--compare goes with score files only".into());
+        }
+        if o.compare.len() < 2 {
+            return Err("--compare needs two or more score files".into());
+        }
+        let scores: Result<Vec<_>, String> = o.compare.iter().map(|p| score::load(p)).collect();
+        print!("{}", score::compare(&scores?));
+        return Ok(0);
+    }
+    let key = o
+        .key
+        .clone()
+        .ok_or_else(|| "score needs --key <answer-key.json>".to_owned())?;
+    let (_, dir) = pick_run(&o)?;
+    let s = score::score_run(&dir, &key, &user_names())?;
+    if let Some(path) = &o.out {
+        let mut text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+        text.push('\n');
+        write_atomic(path, text.as_bytes())?;
+    }
+    if o.json {
+        print(&serde_json::to_value(&s).map_err(|e| e.to_string())?)?;
+    } else {
+        print!("{}", score::to_markdown(&s));
+    }
+    Ok(0)
+}
+
+fn revert(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--goal", "--reason", "--by"])?;
+    let goal = o.goal.as_deref().ok_or("revert needs --goal <id>")?;
+    let reason = o
+        .reason
+        .as_deref()
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .ok_or("revert needs --reason <text>")?;
+    if reason.chars().count() < 3 || reason.chars().count() > 600 {
+        return Err("--reason must be 3 to 600 characters".into());
+    }
+    let by = parse_untrusted(o.by.as_deref().unwrap_or(CLI_DEFAULT_PERSON))
+        .map_err(|e| format!("--by refused: {e}"))?;
+    if by.form() != AttestationForm::Person {
+        return Err(format!(
+            "--by refused: a revert is the owner's decision, recorded as person:<label>, not '{by}'"
+        ));
+    }
+    let mission = Mission::load(&mission_path(&o))?;
+    let project = &mission.game.project;
+    let ledger = mission
+        .game
+        .trust_ledger
+        .clone()
+        .unwrap_or_else(|| trust::default_ledger(project));
+    // The ledger line comes first: if anything after it fails, the count is already reset.
+    let state = revertable_model_approval(project, goal)?;
+    trust::append(&ledger, &TrustEvent::revert(project, &state, &by, &reason))?;
+    let (done, _) = revert_model_approval(project, goal, &reason, &by)?;
+    let game = trust::clean_runs(&ledger, &done.game)?;
+    print(&json!({
+        "goal_id": done.goal_id,
+        "request_id": done.request_id,
+        "run_id": done.run_id,
+        "status": "held",
+        "reverted_by": by,
+        "reason": reason,
+        "game": done.game,
+        "clean_runs": game.clean_runs,
+        "note": "the goal is held with your reason; reopen it with goals approval-request --kind reopen_hold",
+    }))?;
+    Ok(0)
+}
+
+fn report(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--run", "--json"])?;
+    let (_, dir) = pick_run(&o)?;
+    // User names are masked in both outputs: report.md is for a person to read or share.
+    let names = user_names();
+    let built = report::write(&dir, &names)?;
+    if o.json {
+        print(&serde_json::to_value(&built).map_err(|e| e.to_string())?)?;
+    } else {
+        print!("{}", report::to_markdown(&built));
+    }
+    Ok(0)
+}

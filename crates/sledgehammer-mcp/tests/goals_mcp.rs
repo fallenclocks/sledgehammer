@@ -1237,6 +1237,332 @@ fn decompile_target_advertised_and_fails_closed_without_exe_or_toolchain() {
 }
 
 #[test]
+fn mcp_records_client_claims_as_agent_and_refuses_tool_auto_and_model_labels() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    assert_eq!(server.agent_attestation().to_string(), "agent:mcp");
+    // A client name that leaves nothing usable keeps `agent:mcp`.
+    rpc(
+        &mut server,
+        "initialize",
+        json!({ "clientInfo": { "name": "  ::  ", "version": "1" } }),
+    );
+    assert_eq!(server.agent_attestation().to_string(), "agent:mcp");
+    rpc(
+        &mut server,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "Claude Code", "version": "1" } }),
+    );
+    assert_eq!(server.agent_attestation().to_string(), "agent:claude-code");
+
+    let source_ref = format!("fn:0x{:08X}", tp.fn_map_open);
+    let proposal = |evidence_extra: Value, top_extra: Value| -> Value {
+        let mut evidence = json!({
+            "kind": "static_anchor",
+            "summary": "Sole function referencing OpenWorldMapDialog",
+            "source_ref": source_ref,
+        });
+        for (k, v) in evidence_extra.as_object().unwrap() {
+            evidence[k] = v.clone();
+        }
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "counterevidence": "Checked fn_player_update; it only manipulates health offsets, not map UI.",
+            "evidence": [evidence],
+        });
+        for (k, v) in top_extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let evidence_count = |tp: &TestProject| {
+        load_from_project(&tp.project_dir)
+            .unwrap()
+            .unwrap()
+            .get("ui.map.open")
+            .unwrap()
+            .evidence
+            .len()
+    };
+
+    // A proposal can never claim a tool check, a model approval, or someone else's word.
+    for (evidence_extra, top_extra, expected) in [
+        (
+            json!({ "attested_by": "tool:goals-decompile@0.0.0" }),
+            json!({}),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": " AUTO:decompile" }),
+            json!({}),
+            "claims a tool check",
+        ),
+        (
+            json!({}),
+            json!({ "attested_by": "model:claude-opus-5-5" }),
+            "claims a model approval",
+        ),
+        (
+            json!({}),
+            json!({ "recorded_by": "Tool : goals-verify@1" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": "person:owner" }),
+            json!({}),
+            "does not match the caller",
+        ),
+    ] {
+        let refused = call_raw(
+            &mut server,
+            "propose_candidate",
+            proposal(evidence_extra, top_extra),
+        );
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(evidence_count(&tp), 0);
+
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        proposal(json!({}), json!({})),
+    );
+    let goal = load_from_project(&tp.project_dir)
+        .unwrap()
+        .unwrap()
+        .get("ui.map.open")
+        .unwrap()
+        .clone();
+    assert_eq!(goal.evidence.len(), 1);
+    assert_eq!(
+        goal.evidence[0].attested_by.as_ref().unwrap().to_string(),
+        "agent:claude-code"
+    );
+
+    // A logged replication can never claim a tool check or a model approval.
+    let replication = |extra: Value| -> Value {
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "strategy": "rival_elimination",
+            "hypothesis": "Only ui.map.open should be invoked when pressing the map toggle key.",
+            "command": format!("function_inspect 0x{:X}", tp.fn_map_open),
+            "outcome": "confirmed",
+            "summary": "Rival helper never references the map dialog string.",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let replications_path = tp.project_dir.join("approvals").join("replications.jsonl");
+    let logged_before = fs::read_to_string(&replications_path).unwrap_or_default();
+    for (extra, expected) in [
+        (
+            json!({ "attested_by": "tool:goals-verify@0.0.0" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "recorded_by": "auto:decompile" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "recorded_by": "\tTOOL:goals-decompile@legacy " }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": "model:claude-opus-5-5" }),
+            "claims a model approval",
+        ),
+        (
+            json!({ "attested_by": "MoDeL : x" }),
+            "claims a model approval",
+        ),
+        (
+            json!({ "attested_by": "person:owner" }),
+            "does not match the caller",
+        ),
+        (
+            json!({ "attested_by": "owner" }),
+            "does not match the caller",
+        ),
+        (json!({ "attested_by": 7 }), "must be a string label"),
+    ] {
+        let refused = call_raw(&mut server, "record_replication", replication(extra));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(
+        fs::read_to_string(&replications_path).unwrap_or_default(),
+        logged_before
+    );
+
+    // The client's own label is accepted, and the attempt stays an asserted road.
+    for extra in [json!({}), json!({ "attested_by": "agent:claude-code" })] {
+        let logged = call_ok(&mut server, "record_replication", replication(extra));
+        assert_eq!(
+            logged["attempt"]["attested_by"], "agent:claude-code",
+            "{logged}"
+        );
+        assert_eq!(
+            logged["attempt"]["recorded_by"], "agent:claude-code",
+            "{logged}"
+        );
+        let judgement = &logged["judgement"];
+        assert_ne!(judgement["tier"], "high_confidence_ready", "{logged}");
+        assert!(judgement["asserted_roads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replication:rival_elimination")));
+        assert!(!judgement["corroboration_roads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replication:rival_elimination")));
+    }
+}
+
+/// What the end-to-end malformed model found: a proposal whose address was not an RVA went
+/// through with the address dropped, evidence fields of any size were stored, and a request
+/// naming another signer went through as if unsigned. Each is refused now, and nothing is
+/// written.
+#[test]
+fn mcp_refuses_mistyped_addresses_oversized_evidence_and_foreign_request_labels() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    let source_ref = format!("fn:0x{:08X}", tp.fn_map_open);
+    let proposal = |evidence_extra: Value, top_extra: Value| -> Value {
+        let mut evidence = json!({
+            "kind": "static_anchor",
+            "summary": "Sole function referencing OpenWorldMapDialog",
+            "source_ref": source_ref,
+        });
+        for (k, v) in evidence_extra.as_object().unwrap() {
+            evidence[k] = v.clone();
+        }
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "counterevidence": "Checked fn_player_update; it only manipulates health offsets, not map UI.",
+            "evidence": [evidence],
+        });
+        for (k, v) in top_extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let goals_path = tp.project_dir.join("goals.json");
+    let goals_before = fs::read(&goals_path).unwrap();
+    for (evidence_extra, top_extra, expected) in [
+        (
+            json!({}),
+            json!({ "rva": { "hex": format!("0x{:X}", tp.fn_map_open) } }),
+            "rva must be a hex RVA",
+        ),
+        (
+            json!({}),
+            json!({ "rva": "map-open" }),
+            "rva must be a hex RVA",
+        ),
+        (
+            json!({}),
+            json!({ "fn_rva": [1] }),
+            "fn_rva must be a hex RVA",
+        ),
+        (
+            json!({ "id": "i".repeat(65) }),
+            json!({}),
+            "evidence[0] id is too long (65 chars, maximum 64)",
+        ),
+        (
+            json!({ "source_ref": "r".repeat(161) }),
+            json!({}),
+            "evidence[0] source_ref is too long (161 chars, maximum 160)",
+        ),
+        (
+            json!({ "summary": "s".repeat(601) }),
+            json!({}),
+            "evidence[0] summary is too long (601 chars, maximum 600)",
+        ),
+    ] {
+        let refused = call_raw(
+            &mut server,
+            "propose_candidate",
+            proposal(evidence_extra, top_extra),
+        );
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(fs::read(&goals_path).unwrap(), goals_before);
+
+    // At the limits, and with an explicit null address, the proposal is taken.
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        proposal(
+            json!({ "id": "i".repeat(64), "source_ref": "r".repeat(160), "summary": "s".repeat(600) }),
+            json!({ "fn_rva": null }),
+        ),
+    );
+    let goal = load_from_project(&tp.project_dir)
+        .unwrap()
+        .unwrap()
+        .get("ui.map.open")
+        .unwrap()
+        .clone();
+    assert_eq!(goal.candidate.unwrap().rva, Some(tp.fn_map_open));
+    assert_eq!(goal.evidence.len(), 1);
+
+    // A request is signed by the surface that sends it: an argument naming another signer
+    // is refused, not dropped, and nothing is queued.
+    let requests_path = tp.project_dir.join("approvals").join("requests.jsonl");
+    let queued_before = fs::read_to_string(&requests_path).unwrap_or_default();
+    let request = |extra: Value| -> Value {
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "summary": "The map toggle opens the world map dialog.",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    for extra in [
+        json!({ "requested_by": "model:claude-opus-5-5" }),
+        json!({ "requested_by": "person:owner" }),
+        json!({ "attested_by": "tool:goals-verify@0.0.0" }),
+        json!({ "recorded_by": "agent:someone-else" }),
+        json!({ "requested_by": 7 }),
+    ] {
+        let refused = call_raw(&mut server, "request_approval", request(extra));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("does not match the caller"),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&requests_path).unwrap_or_default(),
+        queued_before
+    );
+    // The caller's own label goes on to the judge.
+    let judged = call_ok(
+        &mut server,
+        "request_approval",
+        request(json!({ "requested_by": "mcp" })),
+    );
+    assert!(judged.is_object(), "{judged}");
+}
+
+#[test]
 fn mcp_hitl_judge_self_replication_and_approval_boundary() {
     let tp = build_test_project();
     let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
@@ -1626,4 +1952,127 @@ fn goals_server_live_free_play_exposes_screenshot_play_and_watch_only_end() {
     assert_eq!(ended["ended"], true, "{ended}");
     assert_eq!(ended["watch_only"], true, "{ended}");
     assert!(ended["trace"].is_null(), "{ended}");
+}
+
+#[test]
+fn run_replication_records_a_tool_checked_attempt_and_an_agent_cannot_write_one() {
+    let tp = build_test_project();
+    {
+        let (mut catalog, _) = open_or_init_project(&tp.project_dir).unwrap();
+        catalog
+            .add_custom_goal(
+                Some("player.mana"),
+                "Player Mana",
+                "A dword field of the player",
+                Some("cap.player"),
+                Some(sledgehammer_scan::TargetKind::FieldOffset),
+            )
+            .unwrap();
+        save_to_project(&tp.project_dir, &catalog).unwrap();
+    }
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    assert!(OFFLINE_TOOL_NAMES.contains(&"run_replication"));
+    assert!(server.advertises("run_replication"));
+
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "player.mana",
+            "kind": "field_offset",
+            "rva": "0x134",
+            "fn_rva": format!("0x{:X}", tp.fn_player_update),
+            "field_owner": "Player",
+            "field_type": "u32",
+            "signatures": [],
+            "counterevidence": "Checked fn_map_open; it touches no player field at all.",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "The player update function stores a dword at +0x134",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_player_update)
+            }]
+        }),
+    );
+
+    // The tool runs the slice and writes the record: the caller names the strategy only.
+    let out = call_ok(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "player.mana", "strategy": "struct_slice" }),
+    );
+    let report = &out["report"];
+    assert_eq!(report["recorded"], true, "{out}");
+    assert_eq!(report["outcome"], "confirmed", "{out}");
+    assert!(
+        report["attested_by"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool:goals-replicate-struct-slice@"),
+        "{out}"
+    );
+    assert!(out["judgement"]["corroboration_roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "replication:struct_slice"));
+    let on_disk = sledgehammer_discover::approvals::read_replications(&tp.project_dir).unwrap();
+    assert_eq!(on_disk.len(), 1);
+    assert!(on_disk[0].attested_by.as_ref().unwrap().is_tool());
+
+    // It takes no result and no label from the caller; extra arguments are refused or ignored,
+    // never recorded.
+    let bad = call_raw(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "player.mana", "strategy": "live_watchpoint" }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    let unknown = call_raw(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "no.such.goal", "strategy": "struct_slice" }),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+
+    // An agent that logs the same strategy by hand is recorded as its own claim, and it cannot
+    // pass off a tool label for it.
+    let claim = |attested: Option<&str>| {
+        let mut args = json!({
+            "goal_id": "player.mana",
+            "strategy": "rival_elimination",
+            "hypothesis": "The rival function never stores at this offset.",
+            "command": "agent notes",
+            "outcome": "confirmed",
+            "summary": "I looked at the rival and it does not store at this offset.",
+        });
+        if let Some(a) = attested {
+            args["attested_by"] = json!(a);
+        }
+        args
+    };
+    for label in [
+        "tool:goals-replicate-rivals@0.0.0",
+        "tool:goals-replicate-struct-slice@0.0.0",
+    ] {
+        let refused = call_raw(&mut server, "record_replication", claim(Some(label)));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("claims a tool check"),
+            "{refused}"
+        );
+    }
+    let logged = call_ok(&mut server, "record_replication", claim(None));
+    assert_eq!(logged["attempt"]["attested_by"], "agent:mcp");
+    let roads: Vec<&str> = logged["judgement"]["corroboration_roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !roads.contains(&"replication:rival_elimination"),
+        "{roads:?}"
+    );
 }

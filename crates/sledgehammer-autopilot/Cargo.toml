@@ -1,0 +1,33 @@
+[package]
+name = "sledgehammer-autopilot"
+description = "Developer-only Autopilot harness: the mission file, run folders, the journal and resume point, stop rules, recon with the code-protection check, and the fence a model's run cannot talk its way past."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sledgehammer]
+ships = "developer"
+
+[[bin]]
+name = "sledgehammer-autopilot"
+path = "src/main.rs"
+
+[dependencies]
+sledgehammer-discover = { path = "../sledgehammer-discover" }
+sledgehammer-gate = { path = "../sledgehammer-gate" }
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+fs4 = "1.1.1"
+# Strict mission parsing: serde with deny_unknown_fields. 1.2 builds on Rust 1.85.
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
+
+[dev-dependencies]
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
+
+[lints]
+workspace = true

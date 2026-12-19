@@ -55,11 +55,11 @@ Append `--help` to any subcommand for exact usage.
 | `goals inspect` | Inspect one `--rva <0x...>` (callers, callees, globals read/written, strings, vtable slots, static flow; zero raw bytes). |
 | `goals struct-slice` | Extract static field accesses for `--rva <0x...>` + `--base-reg` / `--insn-rva` or `--owner <class>` (disabled under `--redact`). |
 | `goals decompile` | Run cached, bounded Ghidra SSA P-Code extraction (`structure/2`, `-noanalysis` default, zero C output) and emit `sledgehammer.decompile-receipt/1` (`--exe`, `--rva`, optional `--goal`, `--mode targeted|auto`, `--timeout`, `--tools-dir`, `--no-cache`). |
-| `goals propose` | Attach candidate + signatures (`--auto-sig`, `--sig-string`, `--sig-file`, `--sig`) + optional `--field-owner` / `--field-type` + cited evidence + `--counterevidence` (`Pending -> Lead` only). |
+| `goals propose` | Attach candidate + signatures (`--auto-sig`, `--sig-string`, `--sig-file`, `--sig`) + optional `--field-owner` / `--field-type` + cited evidence + `--counterevidence` (`Pending -> Lead` only). The evidence is recorded as the caller's claim: `--by agent:<name>` for an agent, `person:cli` by default. |
 | `goals auto-sig` | Deterministically synthesize/repair and verify signatures for `--goal <id>` or `--all-leads`. |
 | `goals verify` | Deterministically verify signatures against `--exe` (`--goal <id>` or all goals). |
-| `goals judge` | Run the deterministic 4-stage self-replication judge (`needs_more_research`, `needs_self_replication`, `high_confidence_ready`, `needs_human_judgement`) across open goals. |
-| `goals replication-log` | Log an autonomous self-replication attempt into `<project>/approvals/replications.jsonl` and print the updated judgement tier. |
+| `goals judge` | Run the deterministic 4-stage self-replication judge (`needs_more_research`, `needs_self_replication`, `high_confidence_ready`, `needs_human_judgement`) across open goals. Lists attested roads (`corroboration_roads`, checked by tool code; only these count) apart from `asserted_roads` (an agent's or a person's claim), and says whether a tool-checked semantic road supports the goal's meaning (`semantic_road_checked`). |
+| `goals replication-log` | Log an autonomous self-replication attempt into `<project>/approvals/replications.jsonl` and print the updated judgement tier. The attempt is recorded as the caller's claim (`attested_by`): `--by agent:<name>` for an agent, `--by <label>` for `person:<label>`, `person:cli` by default. It is listed as an asserted road and never counts toward `high_confidence_ready`. `tool:`, `auto:` and `model:` labels are refused. |
 | `goals approval-request` | Queue a judged approval request into `<project>/approvals/requests.jsonl` (bounces with exit code `2` until corroborated or self-replicated; requires `--testing-suggestion` on escalation). |
 | `goals approvals` | Inspect `<project>/approvals/` queue or block with `--wait [--timeout-secs N]` until Desktop or `goals approval-decide` writes a decision. |
 | `goals approval-decide` | Maintainer-only command to decide one request or batch-approve `--all-clear` (always re-verifies every signature against `--exe`). |
@@ -71,15 +71,29 @@ Append `--help` to any subcommand for exact usage.
 | `goals sync-preview` | Stage 1 read-only linked framework sync preview (`package-sync-v1`), writing `<project>/sync-stage/<run>/preview.json`. |
 | `goals sync-apply` | Stage 2 branch-only local commit of a verified `--preview <preview.json>` (never touches `main`, never pushes). |
 | `goals approve` | Maintainer-only approval (`--exe`, `--goal`, `--reason`, optional `--acknowledge-hold`). |
-| `goals hold` | Put a goal on Hold with `--reason`. |
+| `goals hold` | Put a goal on Hold with `--reason`. On a goal the Autopilot's model approved or asked to approve, also records the owner's `held` decision on that approval. |
 | `goals agent-prompt` | Print a ready-to-paste zero-config prompt for coding agents. |
 
 ## Unified MCP Server (`sledgehammer-mcp --goals-project`)
 
-Offline Discovery Mode exposes 18 narrow tools matching the shared `goals_ops` + `approvals` + `goals_trace` core (and **never** exposes any approve/decide tool):
-`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `judge_goal`, `record_replication`, `request_approval`, `check_approvals`, `trace_readiness`, `trace_rank`, `trace_freeze`, `trace_confirm`, `plan_live_check`, `export_preview`.
+Offline Discovery Mode exposes 19 narrow tools matching the shared `goals_ops` + `approvals` + `goals_trace` core (and **never** exposes any approve/decide tool):
+`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `judge_goal`, `record_replication`, `run_replication`, `request_approval`, `check_approvals`, `trace_readiness`, `trace_rank`, `trace_freeze`, `trace_confirm`, `plan_live_check`, `export_preview`.
+
+**Tool-run replications (`run_replication`).** `record_replication` records only your claim (`agent:<client>`), which the judge lists but never counts. `run_replication` (`goal_id`, `strategy`, optional `rivals`, each an object `{ "rva": "0x..." }`) runs the check itself on the project and the exact EXE (it needs `--exe`) and records it as `tool:<name>@<version>`, so it counts as a structural road beside a semantic one. You choose the strategy; the tool decides the outcome. `struct_slice`: the field offset and width match the slice of its writer and owner class; fails on no access, another width or an overlapping field. `orthogonal_signature`: two signature families of different kinds each verify uniquely and land on the candidate; fails when one is not unique or lands elsewhere. `rival_elimination`: each rival lacks an anchor the goal states; fails when a rival has them all; inconclusive when there is nothing to compare. `ghidra_pcode`: cached P-Code where a toolchain exists. A strategy that cannot run says "not available" and records nothing.
 
 Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title). Adding `--free-play` alongside `--live` (for a session launched with `-AiSession` or `-WatchOnly -AiSession`) also exposes `live_screenshot`, `live_play`, `live_play_status`, and `live_end` (strictly locked to the focused game window, with `Pause` holding/releasing AI input).
+
+## Autopilot Mode (`sledgehammer-mcp --goals-project <dir> --autopilot <run-dir>`)
+
+Only the Autopilot harness (`sledgehammer-autopilot run`, developer tool) starts the server in this mode; there is no flag for an agent to turn it on. The run folder holds the mission, the policy and the journal. Every call is journaled and fenced (single player only, protected code closed, no game data pushed, honest evidence, refusals respected), and a refused call is final. Besides the offline tools above it adds three:
+
+- `autopilot_status` (read-only): the run, its stage, spend and the owner's cap, stop counters, the fence, and under `approvals` what the model may approve now, the game's clean runs and whether a contract-tier approval would wait.
+- `hold_goal` (`goal_id`, `reason`): holds a goal the run cannot finish honestly. A held goal stays out of exports until the owner reopens it, and the reason appears in the run report.
+- `approve_goal` (`goal_id`, `beliefs`, `rivals_ruled_out`, `reason`, optional `tier`): the run's lead model approves a goal under the run's policy. The server re-judges the goal, keeps only roads that tool code attested, flags the approval (no tool-checked semantic road, a judge tier below `high_confidence_ready`, a road kind whose measured error rate is above the ceiling) and writes the record as `model:<id>` with the model's beliefs, the rivals it ruled out and its reason. It refuses a tier the policy leaves to the owner, a Held goal, a goal with active contradictory evidence and a goal the judge still bounces. Contract-tier approvals wait for the owner's batch until the game has enough clean runs; the owner may revert any model approval. An approval that does not wait approves the goal as the owner's would, with every signature re-verified on the EXE.
+
+**Judging evidence.** Roads: semantic self-describing (registry name, RTTI class and slot, engine pack recipe) and semantic observed (live watchpoint tied to a value on screen, held-out action trace, mutation check) count as tool-checked; structural (two signature families, decompile consistency, struct slice) counts only beside a semantic road; asserted (a proposer's anchor, your own `record_replication`) never counts. Two structural roads show an address is found uniquely, not what it means. Each road kind carries a measured error rate, shown beside every approval that uses it. Use `run_replication` and `verify_candidates` to produce roads that count; never claim a check that no tool ran.
+
+**Outside a run** the skill's rules above stay as they are: an agent never approves; only the owner runs `goals approve` or `goals approval-decide`.
 
 ## Evidence Kinds & Cached `goals decompile` Receipts
 
@@ -89,6 +103,8 @@ Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Sessio
   - Runs Ghidra headless with `-noanalysis` (`targeted` mode) by default and enforces `c_output: false` (zero decompiler C text).
   - Caches per-function hypotheses under `<project>/structure/v2/<cache_key>.json` tracked in `<project>/ledger.json`. Warm hits return `cache_hit: true`, `executed: false`, and an identical `receipt_sha256` without re-invoking Ghidra.
   - Emits only a project-relative `cache_path` (no absolute host paths) and masks type/callee labels when `--redact` is active.
+  - With `--goal`, attaches the receipt and logs a P-Code replication attempt naming the decompiled function (`checked_rva`) only when that function is the goal's candidate or the function holding its field-offset candidate.
+- **Roads count for the candidate they checked.** A replication attempt logged before the goal had a candidate counts for none, and a field goal's roads count for the pair (offset, `fn_rva`) they were checked on: re-proposing the same offset in another function leaves the old roads on record but uncounted. Attempts written before these fields existed load unchanged; a P-Code attempt that names no decompiled function no longer counts (the `pcode:` evidence item the same decompile attached still counts for the function it names), and a field-goal attempt that names no function counts only while the candidate names none either.
 
 ## Linked Framework Sync (`package-sync-v1`)
 

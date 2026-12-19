@@ -3123,6 +3123,9 @@ mode="Second"
                     project_revision: None,
                     target_value: Some(0x1040),
                     stale: false,
+                    attested_by: Some(
+                        sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap(),
+                    ),
                 }],
             )
             .unwrap();
@@ -3363,6 +3366,9 @@ mode="Second"
                     project_revision: None,
                     target_value: Some(fn_rva),
                     stale: false,
+                    attested_by: Some(
+                        sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap(),
+                    ),
                 }],
             )
             .unwrap();
@@ -3517,6 +3523,10 @@ mode="Second"
                         project_revision: None,
                         target_value: Some(rva),
                         stale: false,
+                        attested_by: Some(
+                            sledgehammer_discover::attest::Attestation::agent("test-agent")
+                                .unwrap(),
+                        ),
                     }],
                 )
                 .unwrap();
@@ -3671,6 +3681,9 @@ mode="Second"
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
+                attested_by: Some(
+                    sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap(),
+                ),
             }],
         )
         .unwrap();
@@ -3864,6 +3877,7 @@ print(json.dumps({
                 ApprovalDecision, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
                 ReplicationStrategy, SubmitApprovalRequest,
             },
+            attest::Attestation,
             goals::{
                 open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance,
                 GoalCandidate, GoalStatus,
@@ -3938,6 +3952,7 @@ print(json.dumps({
                     project_revision: None,
                     target_value: Some(rva),
                     stale: false,
+                    attested_by: Some(sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap()),
                 }],
             )
             .unwrap();
@@ -3945,21 +3960,28 @@ print(json.dumps({
         }
         save_to_project(&root, &cat).unwrap();
 
-        record_replication_attempt(
-            &root,
-            NewReplicationAttempt {
-                goal_id: goal_clear.clone(),
-                strategy: ReplicationStrategy::RivalElimination,
-                hypothesis: "Rival functions do not share this call path.".into(),
-                command: format!("goals inspect --rva 0x{fn_rva_1:X}"),
-                outcome: ReplicationOutcome::Confirmed,
-                summary: "Confirmed unique caller hierarchy and excluded rival.".into(),
-                evidence_refs: vec![format!("fn:0x{fn_rva_1:08X}")],
-                suggested_human_test: None,
-                recorded_by: "cli".into(),
-            },
-        )
-        .unwrap();
+        // Two tool-run structural checks corroborate the address (only tool-checked roads
+        // count), but nothing tool-checked supports what the goal means.
+        for (strategy, tool) in [
+            (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
+            (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
+        ] {
+            record_replication_attempt(
+                &root,
+                NewReplicationAttempt {
+                    goal_id: goal_clear.clone(),
+                    strategy,
+                    hypothesis: "Rival functions do not share this call path.".into(),
+                    command: format!("goals inspect --rva 0x{fn_rva_1:X}"),
+                    outcome: ReplicationOutcome::Confirmed,
+                    summary: "Confirmed unique caller hierarchy and excluded rival.".into(),
+                    evidence_refs: vec![format!("fn:0x{fn_rva_1:08X}")],
+                    suggested_human_test: None,
+                    attested_by: Attestation::tool(tool, "1.0.0").unwrap(),
+                },
+            )
+            .unwrap();
+        }
         submit_approval_request(
             &root,
             SubmitApprovalRequest {
@@ -3988,7 +4010,7 @@ print(json.dumps({
                 suggested_human_test: Some(
                     "Trigger the action in-game and run a 30s action trace to confirm.".into(),
                 ),
-                recorded_by: "mcp".into(),
+                attested_by: Attestation::agent("mcp").unwrap(),
             },
         )
         .unwrap();
@@ -4065,12 +4087,29 @@ print(json.dumps({
         find(&tree, "Suggested tests");
         find(&tree, "Clear & Ready (1) -- corroborated & verified");
         find(&tree, "Approve All 1 Clear");
+        // Both goals rest on structural roads only: their meaning is marked as claimed, on the
+        // collapsed Clear & Ready bar and on the decision card.
+        find(&tree, "1 with meaning only claimed");
+        find(&tree, "Meaning only claimed");
+        find(&tree, "  - [rival_elimination -> inconclusive; an agent's claim (agent:mcp)] Indirect virtual dispatch could not distinguish two callers statically.");
         assert!(
             !tree.nodes.iter().any(|(_, n)| n
                 .label()
                 .is_some_and(|l| l.contains('✓') || l.contains('⏸'))),
             "Inbox UI must use pure ASCII glyphs"
         );
+        h.app.approvals.show_clear_details = true;
+        let tree = h.sized_frame(vec![], size);
+        let claimed_markers = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label().or(n.value()) == Some("Meaning only claimed"))
+            .count();
+        assert!(
+            claimed_markers >= 2,
+            "expected the marker on the decision card and in the Clear details, got {claimed_markers}"
+        );
+        h.app.approvals.show_clear_details = false;
 
         // 1. Click "Approve All 1 Clear" -> approves `goal_clear` on EXE and writes decisions.jsonl!
         click_sized(&mut h, "Approve All 1 Clear");

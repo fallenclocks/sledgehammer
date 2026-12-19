@@ -41,6 +41,7 @@ use sledgehammer_index::{
 use sledgehammer_scan::is_valid_sha256;
 
 use crate::export_bundle::{export_goal_bundle, ExportOptions, ExportReport};
+use crate::policy::AutopilotPolicy;
 
 /// Protocol identifier required in `[profiles.sync].protocol` and checker JSON output.
 pub const SYNC_PROTOCOL: &str = "package-sync-v1";
@@ -102,6 +103,7 @@ const PROFILE_KEYS: &[&str] = &[
     "check",
     "required_checks",
     "sync",
+    "autopilot",
 ];
 const SYNC_KEYS: &[&str] = &[
     "protocol",
@@ -362,6 +364,146 @@ pub fn parse_framework_sync_profile_bytes(
     bytes: &[u8],
     profile_id: Option<&str>,
 ) -> Result<SyncProfile, String> {
+    let manifest = validate_framework_manifest(bytes)?;
+    let sync_profiles: Vec<SyncProfile> = manifest
+        .profiles
+        .into_iter()
+        .filter_map(|p| {
+            p.sync.map(|sync| SyncProfile {
+                framework_id: manifest.framework_id.clone(),
+                framework_name: manifest.framework_name.clone(),
+                profile_id: p.id,
+                title: p.title,
+                exe: p.exe,
+                sync,
+            })
+        })
+        .collect();
+
+    if let Some(want) = profile_id {
+        let want = want.trim();
+        sync_profiles
+            .into_iter()
+            .find(|p| p.profile_id == want)
+            .ok_or_else(|| {
+                format!(
+                    "{FRAMEWORK_MANIFEST}: profile {want:?} not found or does not declare [profiles.sync]."
+                )
+            })
+    } else {
+        match sync_profiles.len() {
+            0 => Err(format!(
+                "{FRAMEWORK_MANIFEST}: no [[profiles]] entry declares [profiles.sync]."
+            )),
+            1 => Ok(sync_profiles.into_iter().next().expect("checked len == 1")),
+            _ => {
+                let ids: Vec<&str> = sync_profiles
+                    .iter()
+                    .map(|p| p.profile_id.as_str())
+                    .collect();
+                Err(format!(
+                    "{FRAMEWORK_MANIFEST}: multiple sync-enabled profiles found ({}); pass --profile <id>.",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// The Autopilot policy a framework commits for one of its profiles (`[profiles.autopilot]`,
+/// schema [`crate::policy::AUTOPILOT_POLICY_SCHEMA`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameworkAutopilotPolicy {
+    /// The framework's `id`.
+    pub framework_id: String,
+    /// The profile the policy belongs to; `None` when the manifest has no profile to name.
+    pub profile_id: Option<String>,
+    /// `true` when the profile declares `[profiles.autopilot]`; `false` when the policy is
+    /// [`AutopilotPolicy::default`] because it does not.
+    pub declared: bool,
+    /// The policy.
+    pub policy: AutopilotPolicy,
+}
+
+/// Reads and strictly validates `<checkout_root>/sledgehammer.toml` (the same checks as
+/// [`load_framework_sync_profile`]) and returns one profile's Autopilot policy.
+///
+/// A profile without `[profiles.autopilot]` gets [`AutopilotPolicy::default`]. With
+/// `profile_id` set, that profile must exist. Without it, the manifest must have one profile,
+/// or no profile may declare the section.
+///
+/// # Errors
+/// Any manifest error, an invalid `[profiles.autopilot]` on any profile (unknown keys
+/// included), an unknown `profile_id`, or several profiles to choose from without one.
+pub fn load_framework_autopilot_policy(
+    checkout_root: &Path,
+    profile_id: Option<&str>,
+) -> Result<FrameworkAutopilotPolicy, String> {
+    let checkout_canon = check_plain_dir(checkout_root)?;
+    let bytes = read_bounded_plain(
+        &checkout_canon,
+        Path::new(FRAMEWORK_MANIFEST),
+        MAX_MANIFEST_BYTES,
+        FRAMEWORK_MANIFEST,
+    )?;
+    parse_framework_autopilot_policy_bytes(&bytes, profile_id)
+}
+
+/// Parses raw `sledgehammer.toml` bytes and returns one profile's Autopilot policy.
+///
+/// # Errors
+/// Same errors as [`load_framework_autopilot_policy`].
+pub fn parse_framework_autopilot_policy_bytes(
+    bytes: &[u8],
+    profile_id: Option<&str>,
+) -> Result<FrameworkAutopilotPolicy, String> {
+    let manifest = validate_framework_manifest(bytes)?;
+    let chosen = if let Some(want) = profile_id {
+        let want = want.trim();
+        let found = manifest.profiles.into_iter().find(|p| p.id == want);
+        Some(found.ok_or_else(|| {
+            format!("{FRAMEWORK_MANIFEST}: no [[profiles]] entry has id {want:?}.")
+        })?)
+    } else if manifest.profiles.len() <= 1 {
+        manifest.profiles.into_iter().next()
+    } else if manifest.profiles.iter().all(|p| p.autopilot.is_none()) {
+        None
+    } else {
+        let ids: Vec<&str> = manifest.profiles.iter().map(|p| p.id.as_str()).collect();
+        return Err(format!(
+            "{FRAMEWORK_MANIFEST}: several profiles ({}) and at least one declares [profiles.autopilot]; name the profile.",
+            ids.join(", ")
+        ));
+    };
+    let (profile_id, autopilot) = match chosen {
+        Some(p) => (Some(p.id), p.autopilot),
+        None => (None, None),
+    };
+    Ok(FrameworkAutopilotPolicy {
+        framework_id: manifest.framework_id,
+        profile_id,
+        declared: autopilot.is_some(),
+        policy: autopilot.unwrap_or_default(),
+    })
+}
+
+struct ValidatedProfile {
+    id: String,
+    title: String,
+    exe: String,
+    sync: Option<SyncConfig>,
+    autopilot: Option<AutopilotPolicy>,
+}
+
+struct ValidatedManifest {
+    framework_id: String,
+    framework_name: String,
+    profiles: Vec<ValidatedProfile>,
+}
+
+/// Every check the framework manifest gets, whichever part of it a caller reads.
+fn validate_framework_manifest(bytes: &[u8]) -> Result<ValidatedManifest, String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(format!(
             "{FRAMEWORK_MANIFEST} starts with a UTF-8 BOM (EF BB BF). Re-save as UTF-8 without BOM."
@@ -385,7 +527,7 @@ pub fn parse_framework_sync_profile_bytes(
     let framework_id = req_slug(&doc.root, "id")?;
     let framework_name = req_line(&doc.root, "name")?;
 
-    let mut sync_profiles: Vec<SyncProfile> = Vec::new();
+    let mut profiles: Vec<ValidatedProfile> = Vec::new();
     let mut all_ids: Vec<String> = Vec::new();
     for (idx, prof) in doc.profiles.iter().enumerate() {
         for key in prof.fields.keys() {
@@ -426,7 +568,7 @@ pub fn parse_framework_sync_profile_bytes(
             (None, None) => None,
         };
 
-        if let Some(sync_fields) = sync_map {
+        let sync = if let Some(sync_fields) = sync_map {
             for key in sync_fields.keys() {
                 if !SYNC_KEYS.contains(&key.as_str()) {
                     return Err(format!(
@@ -448,45 +590,44 @@ pub fn parse_framework_sync_profile_bytes(
                 branch_prefix,
             };
             validate_sync_config(&sync)?;
-            sync_profiles.push(SyncProfile {
-                framework_id: framework_id.clone(),
-                framework_name: framework_name.clone(),
-                profile_id: pid,
-                title,
-                exe: exe_name,
-                sync,
-            });
-        }
+            Some(sync)
+        } else {
+            None
+        };
+
+        let autopilot = match (&prof.autopilot_section, prof.fields.get("autopilot")) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "{FRAMEWORK_MANIFEST}: profile {pid:?} defines both [profiles.autopilot] and inline autopilot."
+                ));
+            }
+            (Some(map), None) | (None, Some(TomlVal::InlineTable(map))) => Some(
+                AutopilotPolicy::from_section(&toml_table_to_json(map)).map_err(|e| {
+                    format!("{FRAMEWORK_MANIFEST}: [profiles.autopilot] on profile {pid:?}: {e}")
+                })?,
+            ),
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{FRAMEWORK_MANIFEST}: profile {pid:?} `autopilot` must be a table."
+                ));
+            }
+            (None, None) => None,
+        };
+
+        profiles.push(ValidatedProfile {
+            id: pid,
+            title,
+            exe: exe_name,
+            sync,
+            autopilot,
+        });
     }
 
-    if let Some(want) = profile_id {
-        let want = want.trim();
-        sync_profiles
-            .into_iter()
-            .find(|p| p.profile_id == want)
-            .ok_or_else(|| {
-                format!(
-                    "{FRAMEWORK_MANIFEST}: profile {want:?} not found or does not declare [profiles.sync]."
-                )
-            })
-    } else {
-        match sync_profiles.len() {
-            0 => Err(format!(
-                "{FRAMEWORK_MANIFEST}: no [[profiles]] entry declares [profiles.sync]."
-            )),
-            1 => Ok(sync_profiles.into_iter().next().expect("checked len == 1")),
-            _ => {
-                let ids: Vec<&str> = sync_profiles
-                    .iter()
-                    .map(|p| p.profile_id.as_str())
-                    .collect();
-                Err(format!(
-                    "{FRAMEWORK_MANIFEST}: multiple sync-enabled profiles found ({}); pass --profile <id>.",
-                    ids.join(", ")
-                ))
-            }
-        }
-    }
+    Ok(ValidatedManifest {
+        framework_id,
+        framework_name,
+        profiles,
+    })
 }
 
 /// Resolves the framework sync checker executable for CLI usage without searching arbitrary `PATH`
@@ -1586,8 +1727,10 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 enum TomlVal {
     Str(String),
     Int(i64),
-    Bool,
-    Array,
+    /// Only inside `[profiles.autopilot]` (and an inline `autopilot = { ... }`).
+    Float(f64),
+    Bool(bool),
+    Array(Vec<TomlVal>),
     InlineTable(BTreeMap<String, TomlVal>),
 }
 
@@ -1595,6 +1738,7 @@ enum TomlVal {
 struct ParsedProfile {
     fields: BTreeMap<String, TomlVal>,
     sync_section: Option<BTreeMap<String, TomlVal>>,
+    autopilot_section: Option<BTreeMap<String, TomlVal>>,
 }
 
 #[derive(Default)]
@@ -1607,6 +1751,27 @@ enum Section {
     Root,
     Profile,
     ProfileSync,
+    ProfileAutopilot,
+}
+
+/// Converts a parsed table to JSON for typed, strict deserialization.
+fn toml_table_to_json(map: &BTreeMap<String, TomlVal>) -> Value {
+    Value::Object(
+        map.iter()
+            .map(|(k, v)| (k.clone(), toml_to_json(v)))
+            .collect(),
+    )
+}
+
+fn toml_to_json(val: &TomlVal) -> Value {
+    match val {
+        TomlVal::Str(s) => Value::String(s.clone()),
+        TomlVal::Int(i) => Value::from(*i),
+        TomlVal::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        TomlVal::Bool(b) => Value::Bool(*b),
+        TomlVal::Array(items) => Value::Array(items.iter().map(toml_to_json).collect()),
+        TomlVal::InlineTable(map) => toml_table_to_json(map),
+    }
 }
 
 fn req_line(map: &BTreeMap<String, TomlVal>, key: &str) -> Result<String, String> {
@@ -1685,6 +1850,21 @@ fn parse_manifest_toml(input: &str) -> Result<ParsedManifest, String> {
                 section = Section::ProfileSync;
                 continue;
             }
+            if name == "profiles.autopilot" {
+                let Some(last) = out.profiles.last_mut() else {
+                    return Err(format!(
+                        "{FRAMEWORK_MANIFEST}: [profiles.autopilot] must follow a [[profiles]] section."
+                    ));
+                };
+                if last.autopilot_section.is_some() {
+                    return Err(format!(
+                        "{FRAMEWORK_MANIFEST}: duplicate [profiles.autopilot] on the same profile."
+                    ));
+                }
+                last.autopilot_section = Some(BTreeMap::new());
+                section = Section::ProfileAutopilot;
+                continue;
+            }
             return Err(format!(
                 "{FRAMEWORK_MANIFEST}: unsupported section [{name}]."
             ));
@@ -1717,7 +1897,13 @@ fn parse_manifest_toml(input: &str) -> Result<ParsedManifest, String> {
             }
         }
 
-        let val = parse_toml_value(&rhs)?;
+        // Floats appear only in the Autopilot policy (`breadth_wrong_rate_ceiling`).
+        let floats = match section {
+            Section::ProfileAutopilot => true,
+            Section::Profile => key == "autopilot",
+            Section::Root | Section::ProfileSync => false,
+        };
+        let val = parse_toml_value(&rhs, floats)?;
         let target_map = match section {
             Section::Root => &mut out.root,
             Section::Profile => &mut out.profiles.last_mut().expect("profile active").fields,
@@ -1728,6 +1914,13 @@ fn parse_manifest_toml(input: &str) -> Result<ParsedManifest, String> {
                 .sync_section
                 .as_mut()
                 .expect("sync section active"),
+            Section::ProfileAutopilot => out
+                .profiles
+                .last_mut()
+                .expect("profile active")
+                .autopilot_section
+                .as_mut()
+                .expect("autopilot section active"),
         };
         if target_map.insert(key.to_owned(), val).is_some() {
             return Err(format!("{FRAMEWORK_MANIFEST}: duplicate key {key:?}."));
@@ -1801,7 +1994,7 @@ fn delimiters_balanced(raw: &str) -> bool {
     !in_double && !in_single && brackets <= 0 && braces <= 0
 }
 
-fn parse_toml_value(raw: &str) -> Result<TomlVal, String> {
+fn parse_toml_value(raw: &str, floats: bool) -> Result<TomlVal, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(format!("{FRAMEWORK_MANIFEST}: empty TOML value."));
@@ -1818,19 +2011,20 @@ fn parse_toml_value(raw: &str) -> Result<TomlVal, String> {
         ));
     }
     if s == "true" || s == "false" {
-        return Ok(TomlVal::Bool);
+        return Ok(TomlVal::Bool(s == "true"));
     }
     if s.starts_with('[') && s.ends_with(']') {
         let inner = s[1..s.len() - 1].trim();
+        let mut items = Vec::new();
         if !inner.is_empty() {
             for part in split_top_level_commas(inner)? {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
-                    let _ = parse_toml_value(trimmed)?;
+                    items.push(parse_toml_value(trimmed, floats)?);
                 }
             }
         }
-        return Ok(TomlVal::Array);
+        return Ok(TomlVal::Array(items));
     }
     if s.starts_with('{') && s.ends_with('}') {
         let inner = s[1..s.len() - 1].trim();
@@ -1845,7 +2039,10 @@ fn parse_toml_value(raw: &str) -> Result<TomlVal, String> {
                     format!("{FRAMEWORK_MANIFEST}: malformed inline table entry {trimmed:?}.")
                 })?;
                 let key = k.trim();
-                if map.insert(key.to_owned(), parse_toml_value(v)?).is_some() {
+                if map
+                    .insert(key.to_owned(), parse_toml_value(v, floats)?)
+                    .is_some()
+                {
                     return Err(format!(
                         "{FRAMEWORK_MANIFEST}: duplicate inline table key {key:?}."
                     ));
@@ -1854,10 +2051,47 @@ fn parse_toml_value(raw: &str) -> Result<TomlVal, String> {
         }
         return Ok(TomlVal::InlineTable(map));
     }
+    if floats {
+        if let Some(f) = parse_toml_float(s) {
+            return Ok(TomlVal::Float(f));
+        }
+    }
     s.replace('_', "")
         .parse::<i64>()
         .map(TomlVal::Int)
         .map_err(|_| format!("{FRAMEWORK_MANIFEST}: unsupported TOML value {s:?}."))
+}
+
+/// A finite TOML float with a fraction or an exponent (`0.01`, `1e-3`, `-2.5E2`); `None`
+/// for anything else, integers included.
+fn parse_toml_float(s: &str) -> Option<f64> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exponent) = match digits.find(['e', 'E']) {
+        Some(at) => (&digits[..at], Some(&digits[at + 1..])),
+        None => (digits, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let number = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+            && part.as_bytes()[0].is_ascii_digit()
+            && part.as_bytes()[part.len() - 1].is_ascii_digit()
+            && !part.contains("__")
+    };
+    let exponent_ok = exponent.is_none_or(|e| number(e.strip_prefix(['+', '-']).unwrap_or(e)));
+    if frac_part.is_none() && exponent.is_none() {
+        return None;
+    }
+    if !number(int_part) || !frac_part.is_none_or(number) || !exponent_ok {
+        return None;
+    }
+    s.replace('_', "")
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
 }
 
 fn parse_double_quoted(raw: &str) -> Result<String, String> {
@@ -2026,6 +2260,222 @@ table_path = "data/beta.json"
         let beta = parse_framework_sync_profile_bytes(toml.as_bytes(), Some("beta")).unwrap();
         assert_eq!(beta.sync.library, "multi.beta");
         assert_eq!(beta.sync.branch_prefix, "sledgehammer");
+    }
+
+    const AUTOPILOT_MANIFEST: &str = r#"
+schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+
+[profiles.sync]
+protocol = "package-sync-v1"
+library = "minirpg.core"
+table_path = "data/addrlib/minirpg-ids.json"
+
+[profiles.autopilot]
+schema = "sledgehammer.autopilot-policy/1"
+model_may_approve = ["breadth", "patch_carry"] # contract stays with the owner
+contract_after_clean_runs = 4
+carry_on_patch = "off"
+flag_without_semantic_road = true
+max_road_error_ppm = 1_000
+breadth_wrong_rate_ceiling = 0.005
+consent_ceiling = "ask"
+"#;
+
+    #[test]
+    fn autopilot_section_keeps_the_sync_profile_and_parses_strictly() {
+        use crate::policy::{ApprovalTier, CarryOnPatch, ConsentCeiling};
+
+        // The sync profile is unchanged by the new section.
+        let sync = parse_framework_sync_profile_bytes(AUTOPILOT_MANIFEST.as_bytes(), None).unwrap();
+        assert_eq!(sync.profile_id, "mini-rpg");
+        assert_eq!(sync.sync.library, "minirpg.core");
+
+        let got =
+            parse_framework_autopilot_policy_bytes(AUTOPILOT_MANIFEST.as_bytes(), None).unwrap();
+        assert_eq!(got.framework_id, "mini-ext");
+        assert_eq!(got.profile_id.as_deref(), Some("mini-rpg"));
+        assert!(got.declared);
+        assert_eq!(
+            got.policy.model_may_approve,
+            vec![ApprovalTier::Breadth, ApprovalTier::PatchCarry]
+        );
+        assert_eq!(got.policy.contract_after_clean_runs, 4);
+        assert_eq!(got.policy.carry_on_patch, CarryOnPatch::Off);
+        assert_eq!(got.policy.max_road_error_ppm, 1_000);
+        assert!((got.policy.breadth_wrong_rate_ceiling - 0.005).abs() < 1e-12);
+        assert_eq!(got.policy.consent_ceiling, ConsentCeiling::Ask);
+
+        // The section may come before [profiles.sync], or inline.
+        let reordered = AUTOPILOT_MANIFEST
+            .split_once("[profiles.sync]")
+            .map(|(head, tail)| {
+                let (sync_part, autopilot_part) = tail.split_once("[profiles.autopilot]").unwrap();
+                format!("{head}[profiles.autopilot]{autopilot_part}\n[profiles.sync]{sync_part}")
+            })
+            .unwrap();
+        assert_eq!(
+            parse_framework_autopilot_policy_bytes(reordered.as_bytes(), None).unwrap(),
+            got
+        );
+        parse_framework_sync_profile_bytes(reordered.as_bytes(), None).unwrap();
+        let inline = r#"
+schema = 1
+id = "mini-ext"
+name = "Mini EXT"
+
+[[profiles]]
+id = "mini-rpg"
+title = "Mini RPG"
+exe = "MiniRpg.exe"
+autopilot = { schema = "sledgehammer.autopilot-policy/1", model_may_approve = ["breadth"],
+              breadth_wrong_rate_ceiling = 0.02 }
+sync = { protocol = "package-sync-v1", library = "minirpg.core", table_path = "data/ids.json" }
+"#;
+        let inline_policy = parse_framework_autopilot_policy_bytes(inline.as_bytes(), None)
+            .unwrap()
+            .policy;
+        assert_eq!(inline_policy.model_may_approve, vec![ApprovalTier::Breadth]);
+        assert_eq!(inline_policy.contract_after_clean_runs, 3);
+        parse_framework_sync_profile_bytes(inline.as_bytes(), None).unwrap();
+
+        // Unknown keys inside the section fail both readers.
+        let unknown = format!("{AUTOPILOT_MANIFEST}model_may_approve_all = true\n");
+        for err in [
+            parse_framework_sync_profile_bytes(unknown.as_bytes(), None).unwrap_err(),
+            parse_framework_autopilot_policy_bytes(unknown.as_bytes(), None).unwrap_err(),
+        ] {
+            assert!(err.contains("[profiles.autopilot]"), "{err}");
+            assert!(err.contains("model_may_approve_all"), "{err}");
+        }
+        for (bad, why) in [
+            (
+                AUTOPILOT_MANIFEST.replace("schema = \"sledgehammer.autopilot-policy/1\"\n", ""),
+                "schema",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace("\"off\"", "\"three_roads\""),
+                "three_roads",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace("0.005", "1.5"),
+                "breadth_wrong_rate_ceiling",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace("0.005", "nan"),
+                "unsupported TOML value",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace("\"patch_carry\"]", "\"patch_carry\", \"breadth\"]"),
+                "twice",
+            ),
+            (
+                format!("{AUTOPILOT_MANIFEST}\n[profiles.autopilot]\nschema = \"x\"\n"),
+                "duplicate [profiles.autopilot]",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace(
+                    "exe = \"MiniRpg.exe\"",
+                    "exe = \"MiniRpg.exe\"\nautopilot = {}",
+                ),
+                "both [profiles.autopilot] and inline",
+            ),
+            (
+                AUTOPILOT_MANIFEST.replace(
+                    "exe = \"MiniRpg.exe\"",
+                    "exe = \"MiniRpg.exe\"\ntheme = 1.5",
+                ),
+                "unsupported TOML value",
+            ),
+            (
+                "schema = 1\nid = \"x\"\nname = \"X\"\n[profiles.autopilot]\n".to_owned(),
+                "must follow a [[profiles]]",
+            ),
+        ] {
+            let err = parse_framework_autopilot_policy_bytes(bad.as_bytes(), None).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+            assert!(parse_framework_sync_profile_bytes(bad.as_bytes(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn a_profile_without_the_section_gets_the_default_policy() {
+        let old = r#"
+schema = 1
+id = "multi-ext"
+name = "Multi EXT"
+
+[[profiles]]
+id = "alpha"
+title = "Alpha"
+exe = "Alpha.exe"
+sync = { protocol = "package-sync-v1", library = "multi.alpha", table_path = "data/alpha.json" }
+
+[[profiles]]
+id = "beta"
+title = "Beta"
+exe = "Beta.exe"
+"#;
+        // An old manifest: no profile declares the section, so every profile has the defaults.
+        let got = parse_framework_autopilot_policy_bytes(old.as_bytes(), None).unwrap();
+        assert!(!got.declared);
+        assert_eq!(got.profile_id, None);
+        assert_eq!(got.policy, AutopilotPolicy::default());
+        let beta = parse_framework_autopilot_policy_bytes(old.as_bytes(), Some("beta")).unwrap();
+        assert_eq!(beta.profile_id.as_deref(), Some("beta"));
+        assert!(!beta.declared);
+        assert!(
+            parse_framework_autopilot_policy_bytes(old.as_bytes(), Some("gamma"))
+                .unwrap_err()
+                .contains("gamma")
+        );
+        assert_eq!(
+            parse_framework_sync_profile_bytes(old.as_bytes(), None)
+                .unwrap()
+                .profile_id,
+            "alpha"
+        );
+
+        // Once one profile declares it, a caller must name the profile.
+        let declared = format!(
+            "{old}[profiles.autopilot]\nschema = \"sledgehammer.autopilot-policy/1\"\ncontract_after_clean_runs = 5\n"
+        );
+        let err = parse_framework_autopilot_policy_bytes(declared.as_bytes(), None).unwrap_err();
+        assert!(err.contains("name the profile"), "{err}");
+        let beta =
+            parse_framework_autopilot_policy_bytes(declared.as_bytes(), Some("beta")).unwrap();
+        assert!(beta.declared);
+        assert_eq!(beta.policy.contract_after_clean_runs, 5);
+        let alpha =
+            parse_framework_autopilot_policy_bytes(declared.as_bytes(), Some("alpha")).unwrap();
+        assert!(!alpha.declared);
+        assert_eq!(alpha.policy.contract_after_clean_runs, 3);
+    }
+
+    #[test]
+    fn toml_floats_need_digits_on_both_sides() {
+        for (raw, want) in [
+            ("0.01", Some(0.01)),
+            ("1e-3", Some(0.001)),
+            ("-2.5E2", Some(-250.0)),
+            ("+1_000.5", Some(1000.5)),
+            ("1", None),
+            ("1.", None),
+            (".5", None),
+            ("1__0.5", None),
+            ("inf", None),
+            ("nan", None),
+            ("1e400", None),
+            ("1.0.0", None),
+        ] {
+            assert_eq!(parse_toml_float(raw), want, "{raw}");
+        }
     }
 
     #[test]

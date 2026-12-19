@@ -285,6 +285,9 @@ mod tests {
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
+                attested_by: Some(
+                    sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap(),
+                ),
             }],
         )
         .unwrap();

@@ -1,0 +1,214 @@
+{
+  "approvals": [],
+  "clean_runs": {
+    "clean_runs": 0,
+    "game": "project:DIGEST",
+    "runs": []
+  },
+  "clean_runs_error": null,
+  "counts": {
+    "consecutive_misses": 0,
+    "crashes": 0,
+    "hazards": [],
+    "misses": 0,
+    "refused_calls": 0,
+    "repairs": 0,
+    "resumes": 0,
+    "tool_calls": 0
+  },
+  "first_pass": {
+    "blocked": 0,
+    "by_playbook": {
+      "action_trace": 1,
+      "registry_mine": 3,
+      "static_api": 3,
+      "value_watchpoint": 2
+    },
+    "by_source": {
+      "starter_pack": 9
+    },
+    "by_status": {
+      "pending": 9
+    },
+    "exportable_approved": 0,
+    "exportable_held": 0,
+    "stale": 0,
+    "total": 9,
+    "with_conflicts": 0
+  },
+  "goals": {
+    "at_end": {
+      "pending": 9
+    },
+    "at_start": {},
+    "changed": [
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.asset_loader",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.camera_transform",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.frame_tick",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.local_player",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.pause_menu",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.save_load",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.console_registrar",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.reflection_table",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.script_registry",
+        "now": "pending"
+      }
+    ],
+    "start_recorded": true,
+    "still_open": [
+      "jackpot.reflection_table",
+      "jackpot.script_registry",
+      "jackpot.console_registrar",
+      "core.frame_tick",
+      "core.asset_loader",
+      "core.save_load",
+      "core.pause_menu",
+      "core.local_player",
+      "core.camera_transform"
+    ],
+    "total": 9
+  },
+  "mission": {
+    "backend": "none",
+    "cap_usd": null,
+    "consent": "never",
+    "exe_name": "Game.exe",
+    "lead": "claude-opus-5-5",
+    "redact": true
+  },
+  "needs_owner": [],
+  "owner": {
+    "approvals_overturned": [],
+    "approvals_waiting": [],
+    "held_goals": [],
+    "refusals": [],
+    "run_end": "finished"
+  },
+  "reason": "the run reached its end",
+  "recon": {
+    "live": {
+      "allowed": false,
+      "conditions": [
+        "gate_preflight",
+        "no_online_flags"
+      ],
+      "refusals": [
+        {
+          "reason": "the mission's live consent is never, so the owner starts the game",
+          "rule": "consent_never"
+        }
+      ]
+    },
+    "packs_applied": [],
+    "title": null,
+    "warnings": [
+      "no engine pack recognises this game, so its hazards are unknown"
+    ]
+  },
+  "run_id": "run-none",
+  "schema": "sledgehammer.autopilot-report/2",
+  "spend": {
+    "cap_usd": null,
+    "lines": [],
+    "total_usd": 0.0
+  },
+  "stage": "S4",
+  "stages": [
+    {
+      "done": 1,
+      "failed": 0,
+      "refused": 0,
+      "stage": "S0",
+      "started": 1,
+      "step_ms": 0
+    },
+    {
+      "done": 1,
+      "failed": 0,
+      "refused": 0,
+      "stage": "S1",
+      "started": 1,
+      "step_ms": 0
+    },
+    {
+      "done": 2,
+      "failed": 0,
+      "refused": 0,
+      "stage": "S2",
+      "started": 2,
+      "step_ms": 0
+    },
+    {
+      "done": 1,
+      "failed": 0,
+      "refused": 0,
+      "stage": "S3",
+      "started": 1,
+      "step_ms": 0
+    },
+    {
+      "done": 9,
+      "failed": 0,
+      "refused": 0,
+      "stage": "S4",
+      "started": 9,
+      "step_ms": 0
+    }
+  ],
+  "status": "finished",
+  "timings": {
+    "created_ms": 0,
+    "duration_ms": 0,
+    "finished_ms": 0,
+    "step_ms": 0,
+    "updated_ms": 0
+  },
+  "what_happened": [
+    "Run run-none finished, at stage S4.",
+    "9 goal(s) changed in this run; 9 still open.",
+    "Spend $0.00."
+  ]
+}

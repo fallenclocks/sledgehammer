@@ -7,6 +7,11 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{json, Value};
+use sledgehammer_discover::approvals::{
+    read_replications, record_replication_attempt, NewReplicationAttempt, ReplicationOutcome,
+    ReplicationStrategy,
+};
+use sledgehammer_discover::attest::Attestation;
 use sledgehammer_discover::goals::{
     classify_custom_goal, load_from_project, open_or_init_project, save_to_project, EvidenceItem,
     EvidenceKind, EvidenceStance, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
@@ -127,6 +132,12 @@ fn ev(
         project_revision: None,
         target_value: None,
         stale: false,
+        // Live evidence is only ever written by the tool code that observed it.
+        attested_by: Some(if kind.is_live() {
+            Attestation::tool("fixture-live-check", "1.0.0").unwrap()
+        } else {
+            Attestation::agent("test-agent").unwrap()
+        }),
     }
 }
 
@@ -2012,8 +2023,41 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
     cfg.exe_path = Some(exe_path.clone());
     let mut ws = GoalWorkspace::open(cfg).unwrap();
 
+    // A receipt attaches only to the candidate it checked, so the goal gets one first.
+    let function_candidate = |rva: u32| GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(rva),
+        fn_rva: None,
+        signatures: Vec::new(),
+        contract: None,
+        field_spec: None,
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: Vec::new(),
+        counterevidence: None,
+    };
+    let propose = |goal: &str, rva: u32| {
+        let (mut cat, _) = open_or_init_project(&project).unwrap();
+        cat.propose_lead(
+            goal,
+            function_candidate(rva),
+            vec![ev(
+                &format!("ev-{goal}"),
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Proposed from the registration calls",
+                &format!("fn:0x{rva:08X}"),
+                &pe.build,
+            )],
+        )
+        .unwrap();
+        save_to_project(&project, &cat).unwrap();
+    };
+    propose("jackpot.script_registry", fn_rva);
+
     // 2. Cold run executes once, caches under project-relative `structure/v2/...`, and attaches
-    //    static `ghidra_pcode` evidence to `jackpot.script_registry` without promoting Pending -> Lead.
+    //    static `ghidra_pcode` evidence to `jackpot.script_registry` without promoting the Lead.
     let mut exec_count = 0usize;
     let cold = ws
         .decompile_target_with_executor(
@@ -2053,7 +2097,7 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
 
     let cat = load_from_project(&project).unwrap().unwrap();
     let goal = cat.get("jackpot.script_registry").unwrap();
-    assert_eq!(goal.status, GoalStatus::Pending);
+    assert_eq!(goal.status, GoalStatus::Lead);
     assert!(goal
         .evidence
         .iter()
@@ -2071,6 +2115,47 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
     assert_eq!(warm["cache_hit"], true);
     assert_eq!(warm["executed"], false);
     assert_eq!(warm["receipt_sha256"], sha1);
+
+    // 3b. The same receipt attaches nothing to a goal with no candidate, or to one whose
+    //     candidate is another function: no evidence, and no P-Code attempt is logged.
+    let other = "jackpot.console_registrar";
+    let mut decompile_for_other = || {
+        ws.decompile_target_with_executor(
+            &json!({ "rva": format!("0x{fn_rva:X}"), "goal_id": other }),
+            &identity,
+            |_, _, _| panic!("warm cache hit must not invoke Ghidra executor"),
+        )
+        .unwrap()
+    };
+    let no_candidate = decompile_for_other();
+    assert_eq!(no_candidate["goal_attachment"]["attached"], false);
+    assert!(no_candidate["goal_attachment"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no candidate"));
+    propose(other, callee_rva);
+    let elsewhere = decompile_for_other();
+    assert_eq!(elsewhere["goal_attachment"]["attached"], false);
+    assert!(elsewhere["goal_attachment"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("0x{fn_rva:X} is not goal '{other}''s candidate")));
+    let cat = load_from_project(&project).unwrap().unwrap();
+    assert!(cat
+        .get(other)
+        .unwrap()
+        .evidence
+        .iter()
+        .all(|e| e.kind != EvidenceKind::GhidraPcode));
+    let pcode: Vec<_> = read_replications(&project)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.strategy == ReplicationStrategy::GhidraPcode)
+        .collect();
+    assert_eq!(pcode.len(), 1, "{pcode:?}");
+    assert_eq!(pcode[0].goal_id, "jackpot.script_registry");
+    assert_eq!(pcode[0].candidate_rva, Some(fn_rva));
+    assert_eq!(pcode[0].checked_rva, Some(fn_rva));
 
     // 4. Redacted workspace serves warm cache hit while masking owner type_name.
     let mut redact_cfg = GoalWorkspaceConfig::offline(project.clone());
@@ -2735,32 +2820,190 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     assert_eq!(bounced_json["outcome"], "bounced");
     assert_eq!(bounced_json["judgement"]["tier"], "needs_self_replication");
 
-    // 3. AI runs and logs a confirming self-replication -> graduates to `high_confidence_ready`!
-    let rep_log = run_cli(&[
+    // 3. A confirming self-replication logged through the CLI is the caller's claim: the judge
+    //    lists it as an asserted road and never counts it, so the goal does not graduate.
+    let evidence_ref = format!("fn:0x{:08X}", pe.fn_console);
+    let replication_log = |by: Option<&str>| -> Vec<String> {
+        let mut args = vec![
+            "goals",
+            "replication-log",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--strategy",
+            "rival_elimination",
+            "--hypothesis",
+            "Rival helpers should not reference the frame command anchor.",
+            "--command",
+            "goals inspect --rva 0x1000",
+            "--outcome",
+            "confirmed",
+            "--summary",
+            "Confirmed sole caller chain and excluded rival helper functions.",
+            "--evidence-ref",
+            &evidence_ref,
+            "--json",
+        ];
+        if let Some(by) = by {
+            args.extend(["--by", by]);
+        }
+        args.into_iter().map(str::to_owned).collect()
+    };
+    let rep_log = run_cli(
+        &replication_log(None)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(rep_log["attempt"]["attested_by"], "person:cli", "{rep_log}");
+    assert_eq!(rep_log["attempt"]["recorded_by"], "person:cli", "{rep_log}");
+    assert_eq!(
+        rep_log["judgement"]["tier"], "needs_human_judgement",
+        "{rep_log}"
+    );
+    assert_eq!(rep_log["judgement"]["corroboration_roads"], json!([]));
+    assert_eq!(
+        rep_log["judgement"]["asserted_roads"],
+        json!(["evidence:static_anchor", "replication:rival_elimination"])
+    );
+    let agent_log = run_cli(
+        &replication_log(Some("agent:claude-code"))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(agent_log["attempt"]["attested_by"], "agent:claude-code");
+    assert_eq!(
+        agent_log["judgement"]["tier"], "needs_human_judgement",
+        "{agent_log}"
+    );
+
+    // No CLI flag can claim a tool check or a model approval; nothing is written.
+    let replications_path = project.join("approvals").join("replications.jsonl");
+    let logged_before = fs::read_to_string(&replications_path).unwrap();
+    for forged in [
+        "tool:goals-verify@0.0.0",
+        "auto:decompile",
+        "model:claude-opus-5-5",
+        "  Tool : goals-decompile@legacy ",
+    ] {
+        let out = Command::new(bin)
+            .args(replication_log(Some(forged)))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--by {forged:?} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--by refused"), "{forged:?}: {stderr}");
+        assert!(
+            stderr.contains("claims a tool check") || stderr.contains("claims a model approval"),
+            "{forged:?}: {stderr}"
+        );
+    }
+    let propose_forged = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--kind",
+            "function",
+            "--rva",
+            &format!("0x{:X}", pe.fn_console),
+            "--sig",
+            &sig_json,
+            "--source-ref",
+            &evidence_ref,
+            "--summary",
+            "Forged tool attestation must be refused",
+            "--counterevidence",
+            "Checked fn_script and fn_asset; neither matches the console tick pattern.",
+            "--by",
+            "tool:goals-decompile@0.0.0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!propose_forged.status.success());
+    assert!(String::from_utf8_lossy(&propose_forged.stderr).contains("claims a tool check"));
+    assert_eq!(
+        fs::read_to_string(&replications_path).unwrap(),
+        logged_before
+    );
+
+    // The same kinds of check run by tool code count: two attested roads graduate the goal
+    // to `high_confidence_ready`. (This simulates tool code; the CLI cannot write these.)
+    for (strategy, tool) in [
+        (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
+        (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
+    ] {
+        record_replication_attempt(
+            &project,
+            NewReplicationAttempt {
+                goal_id: "core.frame_tick".into(),
+                strategy,
+                hypothesis: "Rival helpers should not reference the frame command anchor.".into(),
+                command: "fixture tool check".into(),
+                outcome: ReplicationOutcome::Confirmed,
+                summary: "Tool check confirmed the sole caller chain.".into(),
+                evidence_refs: vec![evidence_ref.clone()],
+                suggested_human_test: None,
+                attested_by: Attestation::tool(tool, "1.0.0").unwrap(),
+            },
+        )
+        .unwrap();
+    }
+    let judged = run_cli(&[
         "goals",
-        "replication-log",
+        "judge",
         "--project",
         proj_s,
         "--goal",
         "core.frame_tick",
-        "--strategy",
-        "rival_elimination",
-        "--hypothesis",
-        "Rival helpers should not reference the frame command anchor.",
-        "--command",
-        "goals inspect --rva 0x1000",
-        "--outcome",
-        "confirmed",
-        "--summary",
-        "Confirmed sole caller chain and excluded rival helper functions.",
-        "--evidence-ref",
-        &format!("fn:0x{:08X}", pe.fn_console),
         "--json",
     ]);
+    let judgement = &judged["judgements"][0];
+    assert_eq!(judgement["tier"], "high_confidence_ready", "{judged}");
     assert_eq!(
-        rep_log["judgement"]["tier"], "high_confidence_ready",
-        "{rep_log}"
+        judgement["corroboration_roads"],
+        json!(["replication:struct_slice", "replication:rival_elimination"])
     );
+    assert_eq!(
+        judgement["asserted_roads"],
+        json!(["evidence:static_anchor"])
+    );
+    assert_eq!(judgement["semantic_road_checked"], false);
+
+    // No caller files a request as a model: model: labels are the Autopilot harness's alone.
+    let requests_path = project.join("approvals").join("requests.jsonl");
+    let requests_before = fs::read_to_string(&requests_path).ok();
+    for forged in ["model:claude-opus-5-5", " MODEL : claude"] {
+        let out = Command::new(bin)
+            .args([
+                "goals",
+                "approval-request",
+                "--project",
+                proj_s,
+                "--goal",
+                "core.frame_tick",
+                "--summary",
+                "Frame tick corroborated by two tool-checked roads",
+                "--by",
+                forged,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--by {forged:?} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("claims a model approval"),
+            "{forged:?}: {stderr}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&requests_path).ok(), requests_before);
 
     let queued = run_cli(&[
         "goals",
@@ -2775,6 +3018,11 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     ]);
     assert_eq!(queued["outcome"], "queued");
     assert_eq!(queued["request"]["tier"], "high_confidence_ready");
+    assert_eq!(queued["request"]["semantic_road_checked"], false);
+    assert_eq!(
+        queued["request"]["asserted_roads"],
+        json!(["evidence:static_anchor"])
+    );
     let req_id = queued["request"]["id"].as_str().unwrap().to_owned();
 
     // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide --all-clear`!
@@ -3566,4 +3814,130 @@ table_path = "data/addrlib/minirpg-ids.json"
         committed["builds"][&pe.build]["offsets"]["player.health"],
         0x48
     );
+}
+
+/// `goals hold` on a goal the Autopilot's model approved takes the approval back with the
+/// owner's dated `held` decision, as Desktop's goal view does, so the queue shows it and the
+/// game's clean runs reset at its time.
+#[test]
+fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
+    use sledgehammer_discover::approvals::{ApprovalDecision, DECISIONS_FILE};
+    use sledgehammer_discover::attest::tool_names;
+    use sledgehammer_discover::goals_ops::synthesize_candidate_signatures;
+    use sledgehammer_discover::model_approval::{
+        model_approval_states, record_model_approval, ModelApprovalInput, ModelApprovalStanding,
+    };
+    use sledgehammer_discover::policy::{AutopilotPolicy, RoadErrorRates};
+    use sledgehammer_discover::project::{self, IndexOptions};
+
+    const GOAL: &str = "core.frame_tick";
+    let tmp = tempfile::tempdir().unwrap();
+    let game = sledgehammer_scan::testing::sample_game(0, false, false);
+    let exe = game.builder.build_file();
+    let game_root = tmp.path().join("game");
+    fs::create_dir_all(&game_root).unwrap();
+    let exe_path = game_root.join("Game.exe");
+    fs::write(&exe_path, &exe).unwrap();
+    let project_dir = tmp.path().join("project");
+    project::index(
+        &game_root,
+        &project_dir,
+        &IndexOptions {
+            exe: Some(exe_path),
+            exe_only: true,
+            ..IndexOptions::default()
+        },
+    )
+    .unwrap();
+    let build = file_sha256(&exe);
+    let fn_rva = game.expected[0].1;
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let (mut catalog, _) = open_or_init_project(&project_dir).unwrap();
+    catalog.add_starter_pack(StarterPackId::CoreFramework);
+    let signatures =
+        synthesize_candidate_signatures(&img, None, TargetKind::Function, fn_rva, None, &[], &[])
+            .unwrap();
+    catalog
+        .propose_lead(
+            GOAL,
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(fn_rva),
+                fn_rva: None,
+                signatures,
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked the neighbouring helper, which only clears buffers.".into(),
+                ),
+            },
+            vec![EvidenceItem {
+                id: "ev-watch".into(),
+                kind: EvidenceKind::LiveWatchpoint,
+                stance: EvidenceStance::Supporting,
+                summary: "A promoted watchpoint saw it".into(),
+                source_ref: format!("fn:0x{fn_rva:08X}"),
+                build: build.clone(),
+                project_revision: None,
+                target_value: Some(fn_rva),
+                stale: false,
+                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+            }],
+        )
+        .unwrap();
+    assert!(catalog.verify_goal(GOAL, &img, &build).unwrap().ok);
+    save_to_project(&project_dir, &catalog).unwrap();
+
+    let model = Attestation::model("claude-opus-5-5").unwrap();
+    let beliefs = vec!["It runs once per frame near the present boundary.".to_owned()];
+    let rivals = vec!["The helper next to it only clears buffers.".to_owned()];
+    let (approval, _) = record_model_approval(
+        &project_dir,
+        &ModelApprovalInput {
+            goal_id: GOAL,
+            tier: None,
+            beliefs: &beliefs,
+            rivals_ruled_out: &rivals,
+            reason: "A promoted watchpoint and the signatures agree.",
+            model: &model,
+            run_id: "run-1",
+            game: "profile:mini-rpg",
+            policy: &AutopilotPolicy::default(),
+            clean_runs: 3,
+            breadth_wrong_rate: None,
+            road_error_rates: &RoadErrorRates::new(),
+        },
+        Some((&img, build.as_str())),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert!(approval.decision.is_some(), "the approval ships");
+
+    let hold = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
+        .args(["goals", "hold", "--project"])
+        .arg(&project_dir)
+        .args(["--goal", GOAL, "--reason", "It is the menu tick.", "--json"])
+        .output()
+        .unwrap();
+    assert!(hold.status.success(), "{hold:?}");
+    let stderr = String::from_utf8_lossy(&hold.stderr);
+    assert!(
+        stderr.contains("took back the model's approval"),
+        "{stderr}"
+    );
+
+    let (catalog, _) = open_or_init_project(&project_dir).unwrap();
+    assert_eq!(catalog.get(GOAL).unwrap().status, GoalStatus::Held);
+    let states = model_approval_states(&project_dir).unwrap();
+    assert_eq!(states[0].standing, ModelApprovalStanding::Overturned);
+    let held = states[0].decisions.last().unwrap();
+    assert_eq!(held.request_id, approval.request.id);
+    assert_eq!(held.decision, ApprovalDecision::Held);
+    assert_eq!(held.decided_by, "cli");
+    let lines = fs::read_to_string(project_dir.join("approvals").join(DECISIONS_FILE)).unwrap();
+    assert_eq!(lines.lines().count(), 2);
 }

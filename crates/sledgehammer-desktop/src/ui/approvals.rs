@@ -17,6 +17,7 @@ use sledgehammer_discover::{
         load_approval_queue, queue_fingerprint, ApprovalDecision, ApprovalQueueSnapshot,
         ApprovalRequest, QueueFingerprint,
     },
+    attest::describe,
     goals::{open_or_init_project, GoalCatalog, GoalStatus},
 };
 
@@ -24,6 +25,56 @@ use super::{muted, primary, project_input, semibold, ACCENT, DIM, INK, LINE, TEA
 
 const POLL_RATE: Duration = Duration::from_millis(950);
 const DEFAULT_BATCH_REASON: &str = "Approved verified Clear & Ready goals";
+/// Marker on a request whose meaning no tool-checked semantic road supports.
+const CLAIMED_MEANING: &str = "Meaning only claimed";
+const CLAIMED_MEANING_HINT: &str = "No tool-checked semantic road (live watchpoint, held-out action trace, registry or engine pack) supports what this goal means. Tool checks found the address; that it means what the goal says rests on the AI's claim.";
+
+/// `true` when no tool-checked semantic road supported the request's meaning when it was
+/// queued. Requests queued before attestation existed say nothing, so they count as claimed.
+fn meaning_only_claimed(req: &ApprovalRequest) -> bool {
+    req.semantic_road_checked != Some(true)
+}
+
+fn claimed_meaning_marker(ui: &mut Ui) {
+    ui.label(RichText::new(CLAIMED_MEANING).strong().color(WARNING))
+        .on_hover_text(CLAIMED_MEANING_HINT);
+}
+
+/// The marker on a request the Autopilot's model approved (`sledgehammer.model-approval/1`),
+/// and its hover text: who, the run, the tier, the flags and the model's own words.
+fn model_approval_text(req: &ApprovalRequest) -> Option<(String, String)> {
+    let a = req.model_approval.as_ref()?;
+    let flags = if a.flags.is_empty() {
+        "none".to_owned()
+    } else {
+        a.flags
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let marker = if a.waits_for_owner {
+        format!("Model approval by {}, waits for you", a.decided_by)
+    } else {
+        format!("Approved by {}", a.decided_by)
+    };
+    let hint = format!(
+        "The Autopilot's lead model approved this goal in run {} ({} tier). Flags: {flags}. Beliefs: {} Rivals ruled out: {} Reason: {}",
+        a.run_id,
+        a.tier,
+        a.beliefs.join(" "),
+        a.rivals_ruled_out.join(" "),
+        a.reason
+    );
+    Some((marker, hint))
+}
+
+fn model_approval_marker(ui: &mut Ui, req: &ApprovalRequest) {
+    if let Some((marker, hint)) = model_approval_text(req) {
+        ui.label(RichText::new(marker).strong().color(TEAL))
+            .on_hover_text(hint);
+    }
+}
 
 struct PollJob {
     generation: u64,
@@ -326,6 +377,11 @@ impl ApprovalInbox {
                 .inner_margin(12)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    let claimed = queue
+                        .pending_clear
+                        .iter()
+                        .filter(|req| meaning_only_claimed(req))
+                        .count();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
@@ -334,6 +390,14 @@ impl ApprovalInbox {
                             .font(semibold(ui, 15.))
                             .color(ACCENT),
                         );
+                        if claimed > 0 {
+                            ui.label(
+                                RichText::new(format!("{claimed} with meaning only claimed"))
+                                    .strong()
+                                    .color(WARNING),
+                            )
+                            .on_hover_text(CLAIMED_MEANING_HINT);
+                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -350,7 +414,7 @@ impl ApprovalInbox {
                     });
                     muted(
                         ui,
-                        "Every item below passed multi-road or live corroboration with zero conflicts. Approving re-verifies all signatures against the selected EXE before writing goals.json.",
+                        "Every item below passed tool-checked multi-road or live corroboration with zero conflicts. Approving re-verifies all signatures against the selected EXE before writing goals.json.",
                     );
                     ui.horizontal_wrapped(|ui| {
                         let lbl = ui.label("Batch approval note");
@@ -405,6 +469,10 @@ impl ApprovalInbox {
                                         req.corroboration_roads.join(", ")
                                     ),
                                 );
+                                if meaning_only_claimed(req) {
+                                    claimed_meaning_marker(ui);
+                                }
+                                model_approval_marker(ui, req);
                                 if ui.small_button("Inspect Goal").clicked() {
                                     action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
                                 }
@@ -456,6 +524,10 @@ impl ApprovalInbox {
                             req.id
                         ),
                     );
+                    if meaning_only_claimed(req) {
+                        claimed_meaning_marker(ui);
+                    }
+                    model_approval_marker(ui, req);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Jump to Goal").clicked() {
                             action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
@@ -490,9 +562,10 @@ impl ApprovalInbox {
                     );
                     for rep in &req.replications_tried {
                         ui.label(format!(
-                            "  - [{} -> {}] {}",
+                            "  - [{} -> {}; {}] {}",
                             rep.strategy.as_str(),
                             rep.outcome.as_str(),
+                            describe(rep.attestation().as_ref()),
                             rep.summary
                         ));
                     }
@@ -593,5 +666,80 @@ impl ApprovalInbox {
             });
 
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(semantic_road_checked: Option<bool>) -> ApprovalRequest {
+        let mut raw = serde_json::json!({
+            "schema": "sledgehammer.approval-request/1",
+            "id": "req-1-1",
+            "created_ms": 1,
+            "goal_id": "core.frame_tick",
+            "goal_title": "Frame tick",
+            "goal_kind": "function",
+            "build": "0f".repeat(32),
+            "kind": "approve_goal",
+            "tier": "high_confidence_ready",
+            "signatures_count": 1,
+            "verified_on_build": true,
+            "summary": "Fixture request",
+            "counterevidence": "Checked the rival helper; it never calls present.",
+            "requested_by": "cli",
+        });
+        if let Some(checked) = semantic_road_checked {
+            raw["semantic_road_checked"] = serde_json::json!(checked);
+        }
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn only_a_tool_checked_semantic_road_clears_the_claimed_meaning_marker() {
+        assert!(!meaning_only_claimed(&request(Some(true))));
+        assert!(meaning_only_claimed(&request(Some(false))));
+        // Queued before attestation existed: nothing says the meaning was checked.
+        assert!(meaning_only_claimed(&request(None)));
+        assert!(CLAIMED_MEANING.is_ascii() && CLAIMED_MEANING_HINT.is_ascii());
+    }
+
+    #[test]
+    fn a_model_approval_is_marked_with_its_flags_and_words() {
+        assert!(model_approval_text(&request(Some(true))).is_none());
+        let mut raw = serde_json::to_value(request(Some(false))).unwrap();
+        raw["requested_by"] = serde_json::json!("model:claude-opus-5-5");
+        raw["model_approval"] = serde_json::json!({
+            "schema": "sledgehammer.model-approval/1",
+            "run_id": "run-1",
+            "game": "profile:mini-rpg",
+            "tier": "contract",
+            "decision": "approved",
+            "decided_by": "model:claude-opus-5-5",
+            "judge_tier": "high_confidence_ready",
+            "roads": [],
+            "semantic_road_checked": false,
+            "beliefs": ["It runs once per frame."],
+            "rivals_ruled_out": ["The helper only clears buffers."],
+            "reason": "The roads agree on one function.",
+            "flags": ["no_tool_checked_semantic_road"],
+            "clean_runs": 1,
+            "contract_after_clean_runs": 3,
+            "waits_for_owner": true,
+            "wait_reason": "contract-tier approvals wait for the owner's batch until this game has 3 clean runs; it has 1"
+        });
+        let req: ApprovalRequest = serde_json::from_value(raw).unwrap();
+        let (marker, hint) = model_approval_text(&req).unwrap();
+        assert_eq!(
+            marker,
+            "Model approval by model:claude-opus-5-5, waits for you"
+        );
+        assert!(hint.contains("run run-1 (contract tier)"), "{hint}");
+        assert!(
+            hint.contains("Flags: no_tool_checked_semantic_road."),
+            "{hint}"
+        );
+        assert!(hint.contains("The helper only clears buffers."), "{hint}");
     }
 }

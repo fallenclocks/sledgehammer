@@ -17,11 +17,15 @@
 //!      has been attempted yet on the current build. Refused on submission with runnable
 //!      replication steps so the AI tries to prove or falsify the target itself first.
 //!    * [`JudgementTier::HighConfidenceReady`] — verified on build, zero conflicts/staleness/ICF
-//!      ambiguity, non-trivial counterevidence, and corroborated by live evidence OR 2+ independent
-//!      roads. Queued quietly for 1-click batch approval in Desktop (`Approve All N Clear`).
+//!      ambiguity, non-trivial counterevidence, and corroborated by tool-checked live evidence OR
+//!      2+ independent attested roads. Queued quietly for 1-click batch approval in Desktop
+//!      (`Approve All N Clear`).
 //!    * [`JudgementTier::NeedsHumanJudgement`] — allowed only after self-replication failed, stayed
 //!      inconclusive, hit an irreconcilable conflict/ICF/hold choice, or needs manual live play.
 //!      Requires concrete `testing_suggestions` and snapshots `replications_tried`.
+//!
+//!    Only roads that tool code checked (`attested_by` `tool:`, see [`crate::attest`]) count.
+//!    Roads that rest on an agent's or a person's claim are listed apart as asserted roads.
 //! 3. **Hard trust boundary:** Approving any request (single or batch) ALWAYS re-verifies every
 //!    signature against the exact `--exe` PE image via [`GoalCatalog::approve_goal`] before
 //!    writing `goals.json` and appending to `decisions.jsonl`.
@@ -43,10 +47,15 @@ use sledgehammer_index::{
 };
 use sledgehammer_scan::{is_valid_sha256, sig::Signature, PeImage, TargetKind};
 
-use crate::goals::{
-    open_or_init_project, save_to_project, validate_counterevidence, EvidenceKind, EvidenceStance,
-    Goal, GoalCatalog, GoalStatus, Playbook,
+use crate::attest::{
+    describe, evidence_attestation, evidence_road_class, replication_attestation,
+    replication_road_class, tool_names, Attestation, AttestationForm, RoadClass,
 };
+use crate::goals::{
+    open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
+    EvidenceStance, Goal, GoalCatalog, GoalStatus, Playbook,
+};
+use crate::model_approval::{self, ModelApproval};
 
 /// Subdirectory inside a private Sledgehammer project holding the HITL JSONL files.
 pub const APPROVALS_DIR: &str = "approvals";
@@ -68,7 +77,7 @@ const MAX_JSONL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JSONL_RECORDS: usize = 4_096;
 const MAX_EVIDENCE_REFS: usize = 32;
 const MAX_RIVAL_OPTIONS: usize = 8;
-const MAX_TESTING_SUGGESTIONS: usize = 8;
+pub(crate) const MAX_TESTING_SUGGESTIONS: usize = 8;
 const MAX_WAIT_SECS: u64 = 3_600;
 const WAIT_POLL_MS: u64 = 150;
 
@@ -200,6 +209,17 @@ pub struct ReplicationAttempt {
     /// Active candidate RVA or field offset when the attempt ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_rva: Option<u32>,
+    /// The active candidate's containing function (`fn_rva`) when the attempt ran. With
+    /// `candidate_rva` it names the pair (offset, function) a field goal's attempt checked.
+    /// Absent when the candidate named no function, and on attempts written before this field
+    /// existed (see [`judge_goal`] for how those count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_fn_rva: Option<u32>,
+    /// The function the tool examined, for a check of one function (a P-Code decompile).
+    /// Written only when it is the candidate's RVA or `fn_rva`; absent on other strategies and
+    /// on attempts written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_rva: Option<u32>,
     /// Strategy executed.
     pub strategy: ReplicationStrategy,
     /// Falsifiable prediction the agent tested.
@@ -216,8 +236,25 @@ pub struct ReplicationAttempt {
     /// Optional plain-English test suggestion for the human if escalation becomes needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_human_test: Option<String>,
-    /// Who recorded the attempt (`cli`, `mcp`, `auto:decompile`, `auto:auto_sig`, etc.).
+    /// Who recorded the attempt. Attempts written since attestation repeat `attested_by` here;
+    /// older ones hold a free-text recorder label (`cli`, `mcp`, `auto:decompile`, ...), which
+    /// the judge reads only through the legacy mapping in [`crate::attest`].
     pub recorded_by: String,
+    /// Who checked the attempt: `tool:<name>@<version>` when the code path that ran it logged
+    /// it, `agent:<backend>` for a model's claim, `person:<label>` for a person's word. Absent
+    /// only on attempts written before attestation (see
+    /// [`crate::attest::replication_attestation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_by: Option<Attestation>,
+}
+
+impl ReplicationAttempt {
+    /// Who checked this attempt: `attested_by`, or the legacy mapping for an attempt written
+    /// before attestation (`None`: unattested, so asserted).
+    #[must_use]
+    pub fn attestation(&self) -> Option<Attestation> {
+        crate::attest::replication_attestation(self)
+    }
 }
 
 /// Input parameters for logging a new [`ReplicationAttempt`].
@@ -239,8 +276,10 @@ pub struct NewReplicationAttempt {
     pub evidence_refs: Vec<String>,
     /// Optional plain-English test suggestion for human escalation.
     pub suggested_human_test: Option<String>,
-    /// Recorder label (`cli`, `mcp`, `auto:decompile`, etc.).
-    pub recorded_by: String,
+    /// Who checked the attempt. Tool code passes [`Attestation::tool`] with its own name;
+    /// a CLI or MCP caller's label comes from [`crate::attest::parse_untrusted`] or the
+    /// surface's own `person:` / `agent:` label, never `tool:`. `model:` is refused.
+    pub attested_by: Attestation,
 }
 
 /// Deterministic 4-stage readiness tier computed from actual on-disk goal & replication facts.
@@ -254,8 +293,9 @@ pub enum JudgementTier {
     /// no self-replication attempt has been tried on this build yet. Bounced back to the AI
     /// with concrete replication checks to run itself first.
     NeedsSelfReplication,
-    /// Independently verified, conflict-free, and corroborated by live evidence or 2+ independent
-    /// roads. Queued quietly for 1-click batch approval in Desktop (`Approve All N Clear`).
+    /// Independently verified, conflict-free, and corroborated by tool-checked live evidence or
+    /// 2+ independent attested (tool-checked) roads. Queued quietly for 1-click batch approval
+    /// in Desktop (`Approve All N Clear`).
     HighConfidenceReady,
     /// Self-replication failed, stayed inconclusive, hit an irreconcilable conflict/ICF/hold
     /// decision, or requires live gameplay the AI cannot run unattended. Highlighted for individual
@@ -287,6 +327,23 @@ pub struct SuggestedReplication {
     pub command_hint: String,
 }
 
+/// One corroboration road the judge found, with its class and who checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedRoad {
+    /// Road key as listed in [`GoalJudgement::corroboration_roads`] or
+    /// [`GoalJudgement::asserted_roads`] (`evidence:<kind>`,
+    /// `orthogonal_signatures:<families>`, `replication:<strategy>`).
+    pub road: String,
+    /// Road class ([`RoadClass`]): semantic, structural, or asserted.
+    pub class: RoadClass,
+    /// Who checked the strongest record behind the road (`None`: a legacy record without
+    /// attestation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_by: Option<Attestation>,
+    /// `true` when tool code checked the road, so the judge counts it.
+    pub tool_checked: bool,
+}
+
 /// Deterministic judgement report for one goal (read-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalJudgement {
@@ -299,8 +356,20 @@ pub struct GoalJudgement {
     /// Active candidate RVA or field offset, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_rva: Option<u32>,
-    /// Independent corroboration roads verified on this build.
+    /// Attested roads: independent corroboration that tool code checked on this build. Only
+    /// these count toward [`JudgementTier::HighConfidenceReady`] and the two-road rule.
     pub corroboration_roads: Vec<String>,
+    /// Asserted roads: support that rests only on a claim (`agent:`, `person:`, or a record
+    /// without attestation). Shown as context, never counted.
+    #[serde(default)]
+    pub asserted_roads: Vec<String>,
+    /// Every road with its class and attestation.
+    #[serde(default)]
+    pub roads: Vec<JudgedRoad>,
+    /// `true` when a tool-checked semantic road supports what the goal means. `false` means
+    /// its meaning is only claimed: structural roads find the address, not what it means.
+    #[serde(default)]
+    pub semantic_road_checked: bool,
     /// Concrete gaps or ambiguity reasons preventing `HighConfidenceReady`.
     pub blockers: Vec<String>,
     /// Number of current-build replication attempts already logged for this goal/candidate.
@@ -400,9 +469,17 @@ pub struct ApprovalRequest {
     pub summary: String,
     /// Non-trivial counterevidence / rival check recorded on the candidate.
     pub counterevidence: String,
-    /// Independent corroboration roads verified by the deterministic judge.
+    /// Attested roads (checked by tool code) the deterministic judge counted when queued.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corroboration_roads: Vec<String>,
+    /// Asserted roads (only claimed) the judge listed as context when queued.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asserted_roads: Vec<String>,
+    /// `Some(true)` when a tool-checked semantic road supported the goal's meaning when
+    /// queued, `Some(false)` when its meaning was only claimed, `None` for requests queued
+    /// before attestation existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_road_checked: Option<bool>,
     /// Cited project source references (`fn:0x...`, `structure_v2:0x...`, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
@@ -415,8 +492,14 @@ pub struct ApprovalRequest {
     /// Concrete plain-English testing suggestions (required for `NeedsHumanJudgement`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub testing_suggestions: Vec<String>,
-    /// Who submitted the request (`cli`, `mcp`, etc.).
+    /// Who submitted the request (`cli`, `mcp`, etc.). For a model approval it is the
+    /// model's `model:<id>` label, the same as `model_approval.decided_by`.
     pub requested_by: String,
+    /// Set when the Autopilot's model approved the goal: the model approval with its evidence
+    /// ([`crate::model_approval`], `sledgehammer.model-approval/1`). Requests without it
+    /// (every request written before it existed) are ordinary requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_approval: Option<ModelApproval>,
 }
 
 /// Input parameters for submitting a new approval request.
@@ -653,6 +736,9 @@ pub fn queue_fingerprint(project_dir: &Path) -> Result<QueueFingerprint, String>
 ///
 /// Never trusts AI self-reported confidence: computes corroboration roads, blockers,
 /// logged replications, and concrete next checks directly from `catalog` and `replications`.
+/// Each road is classified by [`crate::attest`]: only tool-checked roads count toward
+/// [`JudgementTier::HighConfidenceReady`] and the two-road rule; asserted roads (an agent's or
+/// a person's claim, or an unattested legacy record) are listed apart as context.
 #[must_use]
 pub fn judge_goal(
     catalog: &GoalCatalog,
@@ -662,26 +748,23 @@ pub fn judge_goal(
     let assess = catalog.assess(goal);
     let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
 
-    // Filter replications belonging to this goal on the current build (and matching active RVA if both set).
+    // The replications made on this build for the goal's current candidate.
     let relevant_reps: Vec<&ReplicationAttempt> = replications
         .iter()
-        .filter(|r| {
-            r.goal_id == goal.id
-                && r.build == catalog.build
-                && match (r.candidate_rva, cand_rva) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
+        .filter(|r| replication_is_for_candidate(goal, &catalog.build, r))
         .collect();
 
-    let mut corroboration_roads = Vec::new();
     let mut blockers = Vec::new();
     let mut suggested_replications = Vec::new();
     let mut testing_suggestions = Vec::new();
 
-    // 1. Collect verified, non-stale corroboration roads for the active candidate.
+    // 1. Collect non-stale corroboration roads for the active candidate, each with who checked
+    //    it. Only tool-checked roads count; asserted ones stay visible as context.
+    //    Contradictions count whoever recorded them (fail closed).
+    let mut roads = RoadList::default();
     let mut supporting_kinds: BTreeSet<EvidenceKind> = BTreeSet::new();
+    let mut evidence_roads: BTreeMap<EvidenceKind, (RoadClass, Option<Attestation>)> =
+        BTreeMap::new();
     let mut active_contradictions = 0usize;
     let mut has_live_supporting = false;
 
@@ -689,34 +772,39 @@ pub fn judge_goal(
         if ev.stale || ev.build != catalog.build {
             continue;
         }
-        let matches_candidate = match (ev.target_value, cand_rva) {
-            (Some(ev_val), Some(c_val)) => ev_val == c_val,
-            _ => true,
-        };
-        if !matches_candidate {
+        if !evidence_is_for_candidate(goal, ev) {
             continue;
         }
         match ev.stance {
             EvidenceStance::Supporting => {
                 supporting_kinds.insert(ev.kind);
-                if ev.kind.is_live() {
+                // An AI proposal is the hypothesis itself, never a road.
+                if ev.kind == EvidenceKind::AiProposal {
+                    continue;
+                }
+                let attested_by = evidence_attestation(ev);
+                let class = evidence_road_class(ev.kind, attested_by.as_ref());
+                if ev.kind.is_live() && class.is_tool_checked() {
                     has_live_supporting = true;
                 }
+                keep_stronger(evidence_roads.entry(ev.kind), class, attested_by);
             }
             EvidenceStance::Contradictory => {
                 active_contradictions += 1;
             }
         }
     }
-
-    for kind in &supporting_kinds {
-        if *kind != EvidenceKind::AiProposal {
-            corroboration_roads.push(format!("evidence:{}", evidence_kind_word(*kind)));
-        }
+    for (kind, (class, attested_by)) in evidence_roads {
+        roads.add(
+            format!("evidence:{}", evidence_kind_word(kind)),
+            class,
+            attested_by,
+        );
     }
 
-    // Orthogonal verified signature families on the candidate.
+    // Orthogonal signature families on the candidate, verified by `verify_goal` on this build.
     let mut sig_families: BTreeSet<&'static str> = BTreeSet::new();
+    let mut signature_road = None;
     if assess.locator_verified_on_build {
         if let Some(cand) = &goal.candidate {
             for sig in &cand.signatures {
@@ -725,17 +813,30 @@ pub fn judge_goal(
         }
         if sig_families.len() >= 2 {
             let joined = sig_families.iter().copied().collect::<Vec<_>>().join("+");
-            corroboration_roads.push(format!("orthogonal_signatures:{joined}"));
+            let key = format!("orthogonal_signatures:{joined}");
+            let verifier = Attestation::tool(tool_names::VERIFY, env!("CARGO_PKG_VERSION")).ok();
+            let class =
+                replication_road_class(ReplicationStrategy::OrthogonalSignature, verifier.as_ref());
+            roads.add(key.clone(), class, verifier);
+            signature_road = Some(key);
         }
     }
 
-    // Confirmed non-duplicate self-replication attempts add corroboration.
-    let mut confirmed_rep_strategies: BTreeSet<ReplicationStrategy> = BTreeSet::new();
+    // Confirmed self-replication attempts add roads; the same check already counted as an
+    // evidence or signature road counts once, as the stronger of the two.
+    let mut confirmed_reps: BTreeMap<ReplicationStrategy, (RoadClass, Option<Attestation>)> =
+        BTreeMap::new();
+    let mut tool_tried: BTreeSet<ReplicationStrategy> = BTreeSet::new();
     let mut has_failed_or_inconclusive_rep = false;
     for rep in &relevant_reps {
+        let attested_by = replication_attestation(rep);
+        let class = replication_road_class(rep.strategy, attested_by.as_ref());
+        if class.is_tool_checked() {
+            tool_tried.insert(rep.strategy);
+        }
         match rep.outcome {
             ReplicationOutcome::Confirmed => {
-                confirmed_rep_strategies.insert(rep.strategy);
+                keep_stronger(confirmed_reps.entry(rep.strategy), class, attested_by);
             }
             ReplicationOutcome::Inconclusive
             | ReplicationOutcome::Failed
@@ -750,24 +851,39 @@ pub fn judge_goal(
             }
         }
     }
-    for strat in &confirmed_rep_strategies {
-        let already_counted_by_evidence = matches!(
-            strat,
-            ReplicationStrategy::GhidraPcode if supporting_kinds.contains(&EvidenceKind::GhidraPcode)
-        ) || matches!(
-            strat,
-            ReplicationStrategy::LiveWatchpoint if supporting_kinds.contains(&EvidenceKind::LiveWatchpoint)
-        ) || matches!(
-            strat,
-            ReplicationStrategy::LiveActionTrace if supporting_kinds.contains(&EvidenceKind::LiveDifferential)
-        ) || matches!(
-            strat,
-            ReplicationStrategy::OrthogonalSignature if sig_families.len() >= 2
-        );
-        if !already_counted_by_evidence {
-            corroboration_roads.push(format!("replication:{}", strat.as_str()));
+    for (strat, (class, attested_by)) in confirmed_reps {
+        let twin = match strat {
+            ReplicationStrategy::GhidraPcode => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::GhidraPcode)
+            )),
+            ReplicationStrategy::LiveWatchpoint => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::LiveWatchpoint)
+            )),
+            ReplicationStrategy::LiveActionTrace => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::LiveDifferential)
+            )),
+            ReplicationStrategy::OrthogonalSignature => signature_road.clone(),
+            _ => None,
+        };
+        match twin.filter(|key| roads.contains(key)) {
+            Some(key) => roads.merge(&key, class, attested_by),
+            None => roads.add(
+                format!("replication:{}", strat.as_str()),
+                class,
+                attested_by,
+            ),
         }
     }
+
+    let corroboration_roads = roads.keys(true);
+    let asserted_roads = roads.keys(false);
+    let semantic_road_checked = roads
+        .entries
+        .iter()
+        .any(|r| r.tool_checked && r.class.is_semantic());
 
     // 2. Check Stage-1 basic homework requirements (`NeedsMoreResearch`).
     let mut basic_homework_missing = false;
@@ -842,23 +958,56 @@ pub fn judge_goal(
 
     let strongly_corroborated = has_live_supporting || corroboration_roads.len() >= 2;
     if !strongly_corroborated && !basic_homework_missing {
-        blockers.push(format!(
-            "Only {} independent corroboration road ({}) — run a self-replication check before escalating.",
+        let mut blocker = format!(
+            "Only {} attested corroboration road ({}) — run a tool-checked self-replication check before escalating.",
             corroboration_roads.len(),
             if corroboration_roads.is_empty() {
                 "none".to_owned()
             } else {
                 corroboration_roads.join(", ")
             }
-        ));
+        );
+        let claimed: Vec<String> = roads
+            .entries
+            .iter()
+            .filter(|r| !r.tool_checked)
+            .map(|r| format!("{} is {}", r.road, describe(r.attested_by.as_ref())))
+            .collect();
+        if !claimed.is_empty() {
+            blocker.push_str(&format!(
+                " Asserted roads are context only and never count: {}.",
+                claimed.join("; ")
+            ));
+        }
+        blockers.push(blocker);
     }
 
     // 4. Populate concrete runnable self-replication suggestions & fallback human test ideas.
     let rva_hex = cand_rva
         .map(|r| format!("0x{r:X}"))
         .unwrap_or_else(|| "<0xRVA>".to_owned());
-    let tried_strategies: BTreeSet<ReplicationStrategy> =
-        relevant_reps.iter().map(|r| r.strategy).collect();
+    // Strategies that tool code runs today (decompile, auto-sig, watch promote, trace confirm)
+    // count as tried only when tool code logged them; an agent's claim keeps the tool
+    // suggestion open. The others count as tried once anyone logged them.
+    let mut tried_strategies: BTreeSet<ReplicationStrategy> = relevant_reps
+        .iter()
+        .map(|r| r.strategy)
+        .filter(|s| {
+            !matches!(
+                s,
+                ReplicationStrategy::GhidraPcode
+                    | ReplicationStrategy::OrthogonalSignature
+                    | ReplicationStrategy::LiveWatchpoint
+                    | ReplicationStrategy::LiveActionTrace
+            )
+        })
+        .collect();
+    tried_strategies.extend(tool_tried.iter().copied());
+    let pcode_tool_checked = roads.entries.iter().any(|r| {
+        r.tool_checked
+            && (r.road == format!("evidence:{}", evidence_kind_word(EvidenceKind::GhidraPcode))
+                || r.road == format!("replication:{}", ReplicationStrategy::GhidraPcode.as_str()))
+    });
 
     if (!assess.locator_verified_on_build || sig_families.len() < 2)
         && !tried_strategies.contains(&ReplicationStrategy::OrthogonalSignature)
@@ -873,7 +1022,7 @@ pub fn judge_goal(
         });
     }
     if goal.kind == TargetKind::Function
-        && !supporting_kinds.contains(&EvidenceKind::GhidraPcode)
+        && !pcode_tool_checked
         && !tried_strategies.contains(&ReplicationStrategy::GhidraPcode)
     {
         suggested_replications.push(SuggestedReplication {
@@ -980,6 +1129,9 @@ pub fn judge_goal(
         tier,
         candidate_rva: cand_rva,
         corroboration_roads,
+        asserted_roads,
+        roads: roads.entries,
+        semantic_road_checked,
         blockers,
         replications_logged: relevant_reps.len(),
         suggested_replications,
@@ -1020,16 +1172,57 @@ pub fn record_replication_attempt(
     project_dir: &Path,
     input: NewReplicationAttempt,
 ) -> Result<ReplicationAttempt, String> {
+    record_attempt(project_dir, input, None)
+}
+
+/// Logs a tool-run attempt that examined one function (a P-Code decompile), like
+/// [`record_replication_attempt`], and records that function as `checked_rva`.
+///
+/// # Errors
+/// Same as [`record_replication_attempt`], and refuses when the goal has no candidate or
+/// `checked_rva` is not a function a check of that candidate examines (see
+/// [`is_candidate_function`]): a check of another function is no road for this candidate.
+pub fn record_checked_replication_attempt(
+    project_dir: &Path,
+    input: NewReplicationAttempt,
+    checked_rva: u32,
+) -> Result<ReplicationAttempt, String> {
+    record_attempt(project_dir, input, Some(checked_rva))
+}
+
+/// Whether a check of the function at `rva` checks `goal`'s current candidate: `rva` is the
+/// candidate itself (a function, data or vtable candidate) or the function that holds a
+/// field-offset candidate (`fn_rva`). A goal without a candidate has none to check.
+#[must_use]
+pub fn is_candidate_function(goal: &Goal, rva: u32) -> bool {
+    goal.candidate.as_ref().is_some_and(|c| {
+        (c.kind != TargetKind::FieldOffset && c.rva == Some(rva)) || c.fn_rva == Some(rva)
+    })
+}
+
+fn record_attempt(
+    project_dir: &Path,
+    input: NewReplicationAttempt,
+    checked_rva: Option<u32>,
+) -> Result<ReplicationAttempt, String> {
     let project_canon = check_plain_dir(project_dir)?;
     let (catalog, _) = open_or_init_project(&project_canon)?;
     let goal = catalog
         .get(&input.goal_id)
         .ok_or_else(|| format!("unknown goal '{}'", input.goal_id))?;
+    if let Some(rva) = checked_rva {
+        if !is_candidate_function(goal, rva) {
+            return Err(format!(
+                "goal '{}': 0x{rva:X} is not its candidate or the candidate's function, so a check of it is not recorded for this goal",
+                goal.id
+            ));
+        }
+    }
 
     let hypothesis = clean_text(&input.hypothesis, 10, 400, "hypothesis")?;
     let command = clean_text(&input.command, 2, 300, "command")?;
     let summary = clean_text(&input.summary, 6, 600, "summary")?;
-    let recorded_by = clean_text(&input.recorded_by, 1, 64, "recorded_by")?;
+    check_replication_attestation(&input.attested_by)?;
 
     if input.evidence_refs.len() > MAX_EVIDENCE_REFS {
         return Err(format!(
@@ -1059,6 +1252,8 @@ pub fn record_replication_attempt(
         build: catalog.build.clone(),
         project_revision: catalog.project_revision.clone(),
         candidate_rva: goal.candidate.as_ref().and_then(|c| c.rva),
+        candidate_fn_rva: goal.candidate.as_ref().and_then(|c| c.fn_rva),
+        checked_rva,
         strategy: input.strategy,
         hypothesis,
         command,
@@ -1066,7 +1261,8 @@ pub fn record_replication_attempt(
         summary,
         evidence_refs,
         suggested_human_test,
-        recorded_by,
+        recorded_by: input.attested_by.to_string(),
+        attested_by: Some(input.attested_by),
     };
 
     append_jsonl_record(&project_canon, REPLICATIONS_FILE, &attempt)?;
@@ -1098,6 +1294,7 @@ pub fn submit_approval_request(
 
     let summary = clean_text(&input.summary, 8, 600, "summary")?;
     let requested_by = clean_text(&input.requested_by, 1, 64, "requested_by")?;
+    refuse_model_label(&requested_by, "requested_by")?;
 
     let replications = read_replications(&project_canon)?;
     let mut judgement = judge_goal(&catalog, goal, &replications);
@@ -1167,17 +1364,7 @@ pub fn submit_approval_request(
     }
 
     let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
-    let replications_tried: Vec<ReplicationAttempt> = replications
-        .into_iter()
-        .filter(|r| {
-            r.goal_id == goal.id
-                && r.build == catalog.build
-                && match (r.candidate_rva, cand_rva) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
-        .collect();
+    let replications_tried = replications_for(goal, &catalog.build, replications);
 
     // Collect testing suggestions from caller + logged replication attempts.
     let mut testing_suggestions = Vec::new();
@@ -1229,21 +1416,12 @@ pub fn submit_approval_request(
         });
     }
 
-    let evidence_refs: Vec<String> = goal
-        .evidence
-        .iter()
-        .filter(|ev| !ev.stale && ev.build == catalog.build)
-        .map(|ev| ev.source_ref.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(MAX_EVIDENCE_REFS)
-        .collect();
+    let evidence_refs = evidence_refs_of(goal, &catalog.build);
 
-    let now = now_ms();
-    let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (id, now) = next_request_id();
     let request = ApprovalRequest {
         schema: REQUEST_SCHEMA.to_owned(),
-        id: format!("req-{now}-{seq}"),
+        id,
         created_ms: now,
         goal_id: goal.id.clone(),
         goal_title: goal.title.clone(),
@@ -1258,11 +1436,14 @@ pub fn submit_approval_request(
         summary,
         counterevidence,
         corroboration_roads: judgement.corroboration_roads.clone(),
+        asserted_roads: judgement.asserted_roads.clone(),
+        semantic_road_checked: Some(judgement.semantic_road_checked),
         evidence_refs,
         rival_options,
         replications_tried,
         testing_suggestions,
         requested_by,
+        model_approval: None,
     };
 
     append_jsonl_record(&project_canon, REQUESTS_FILE, &request)?;
@@ -1372,6 +1553,7 @@ pub fn decide_approval_request(
     let project_canon = check_plain_dir(project_dir)?;
     let reason = clean_text(reason, 3, 600, "reason")?;
     let decided_by = clean_text(decided_by, 1, 64, "decided_by")?;
+    refuse_model_label(&decided_by, "decided_by")?;
 
     let snapshot = load_approval_queue(&project_canon)?;
     if snapshot.decided.iter().any(|d| d.request.id == request_id) {
@@ -1461,6 +1643,7 @@ pub fn batch_approve_clear(
     let project_canon = check_plain_dir(project_dir)?;
     let reason = clean_text(reason, 3, 600, "reason")?;
     let decided_by = clean_text(decided_by, 1, 64, "decided_by")?;
+    refuse_model_label(&decided_by, "decided_by")?;
 
     let snapshot = load_approval_queue(&project_canon)?;
     let (mut catalog, _) = open_or_init_project(&project_canon)?;
@@ -1587,11 +1770,25 @@ pub fn read_replications(project_dir: &Path) -> Result<Vec<ReplicationAttempt>, 
                 row.id
             ));
         }
+        if let Some(attested) = &row.attested_by {
+            check_replication_attestation(attested)
+                .map_err(|e| format!("replication attempt '{}': {e}", row.id))?;
+        }
     }
     Ok(rows)
 }
 
-fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
+/// A replication says who checked it; `model:` labels are reserved for approval decisions.
+fn check_replication_attestation(attested: &Attestation) -> Result<(), String> {
+    if attested.form() == AttestationForm::Model {
+        return Err(format!(
+            "attested_by '{attested}' is a model approval label; a replication is attested tool:, agent: or person:"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
     let rows: Vec<ApprovalRequest> = read_jsonl_records(project_dir, REQUESTS_FILE)?;
     for row in &rows {
         if row.schema != REQUEST_SCHEMA || !is_valid_sha256(&row.build) {
@@ -1600,11 +1797,128 @@ fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
                 row.id
             ));
         }
+        model_approval::check_request(row)
+            .map_err(|e| format!("approval request '{}': {e}", row.id))?;
     }
     Ok(rows)
 }
 
-fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, String> {
+/// Refuses a caller-supplied `requested_by` or `decided_by` label that claims a model's
+/// approval (`model:` in any letter case, spacing or padding): only
+/// [`model_approval::record_model_approval`], which the Autopilot harness calls, writes one.
+fn refuse_model_label(label: &str, what: &str) -> Result<(), String> {
+    if model_approval::is_model_label(label) {
+        return Err(format!(
+            "{what} '{label}' claims a model approval: model: labels are written only by the Autopilot harness (approve_goal), never by a caller"
+        ));
+    }
+    Ok(())
+}
+
+/// The next approval request ID (`req-<ms>-<seq>`) and its time.
+pub(crate) fn next_request_id() -> (String, u64) {
+    let now = now_ms();
+    let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+    (format!("req-{now}-{seq}"), now)
+}
+
+/// The current-build source references a request about `goal` cites.
+pub(crate) fn evidence_refs_of(goal: &Goal, build: &str) -> Vec<String> {
+    goal.evidence
+        .iter()
+        .filter(|ev| !ev.stale && ev.build == build)
+        .map(|ev| ev.source_ref.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(MAX_EVIDENCE_REFS)
+        .collect()
+}
+
+/// The replication attempts on `build` that belong to `goal` and its current candidate.
+pub(crate) fn replications_for(
+    goal: &Goal,
+    build: &str,
+    replications: Vec<ReplicationAttempt>,
+) -> Vec<ReplicationAttempt> {
+    replications
+        .into_iter()
+        .filter(|r| replication_is_for_candidate(goal, build, r))
+        .collect()
+}
+
+/// Whether `rep` was made on `build` for `goal`'s current candidate: the attempts the judge
+/// reads and an approval request lists.
+///
+/// While the goal has no candidate RVA, every attempt on its build is listed (none can make
+/// it ready). Once it has one, an attempt counts only when it ran against that candidate:
+/// * its `candidate_rva` is the candidate's, so an attempt logged before the goal had any
+///   candidate counts for none;
+/// * on a field goal its `candidate_fn_rva` is the candidate's `fn_rva`, because the attempt
+///   checked the pair (offset, function). An attempt written before the pair was recorded
+///   counts only while the candidate names no function;
+/// * a function it checked (`checked_rva`) is the candidate or the candidate's function
+///   ([`is_candidate_function`]). A tool-checked P-Code attempt that names no checked function
+///   (every one written before `checked_rva` existed) does not count: it may have decompiled
+///   any function. The P-Code evidence item that the same decompile attached still counts for
+///   the function it names.
+fn replication_is_for_candidate(goal: &Goal, build: &str, rep: &ReplicationAttempt) -> bool {
+    if rep.goal_id != goal.id || rep.build != build {
+        return false;
+    }
+    let Some(cand) = goal.candidate.as_ref() else {
+        return true;
+    };
+    let Some(cand_rva) = cand.rva else {
+        return true;
+    };
+    if rep.candidate_rva != Some(cand_rva) {
+        return false;
+    }
+    if cand.kind == TargetKind::FieldOffset && rep.candidate_fn_rva != cand.fn_rva {
+        return false;
+    }
+    match rep.checked_rva {
+        Some(checked) => is_candidate_function(goal, checked),
+        None => {
+            rep.strategy != ReplicationStrategy::GhidraPcode
+                || !replication_attestation(rep).is_some_and(|a| a.is_tool())
+        }
+    }
+}
+
+/// Whether evidence item `ev` is about `goal`'s current candidate. An item that names a target
+/// value counts only for the candidate with that RVA or offset. On a field goal, a supporting
+/// item that cites the function it was observed in (`fn:0x<rva>`, or a watchpoint's
+/// `watchpoint:fn:0x<rva>@0x<insn>`) also needs that function to be the candidate's `fn_rva`:
+/// the same offset in another function is another field. Contradictions match on the target
+/// value alone, so they keep counting.
+fn evidence_is_for_candidate(goal: &Goal, ev: &EvidenceItem) -> bool {
+    let Some(cand) = goal.candidate.as_ref() else {
+        return true;
+    };
+    let Some(cand_rva) = cand.rva else {
+        return true;
+    };
+    if ev.target_value.is_some_and(|v| v != cand_rva) {
+        return false;
+    }
+    if cand.kind != TargetKind::FieldOffset || ev.stance != EvidenceStance::Supporting {
+        return true;
+    }
+    cited_function(&ev.source_ref).is_none_or(|f| cand.fn_rva == Some(f))
+}
+
+/// The function a source reference cites: `fn:0x<rva>` or `watchpoint:fn:0x<rva>@0x<insn>`.
+fn cited_function(source_ref: &str) -> Option<u32> {
+    let rest = source_ref
+        .strip_prefix("watchpoint:")
+        .unwrap_or(source_ref)
+        .strip_prefix("fn:0x")?;
+    let hex = rest.split_once('@').map_or(rest, |(f, _)| f);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub(crate) fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, String> {
     let rows: Vec<ApprovalDecisionRecord> = read_jsonl_records(project_dir, DECISIONS_FILE)?;
     for row in &rows {
         if row.schema != DECISION_SCHEMA || !is_valid_sha256(&row.build) {
@@ -1615,6 +1929,69 @@ fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, Str
         }
     }
     Ok(rows)
+}
+
+/// Ordered roads of one judgement, one entry per road key.
+#[derive(Default)]
+struct RoadList {
+    entries: Vec<JudgedRoad>,
+}
+
+impl RoadList {
+    fn contains(&self, key: &str) -> bool {
+        self.entries.iter().any(|r| r.road == key)
+    }
+
+    fn add(&mut self, road: String, class: RoadClass, attested_by: Option<Attestation>) {
+        if self.contains(&road) {
+            self.merge(&road, class, attested_by);
+            return;
+        }
+        self.entries.push(JudgedRoad {
+            road,
+            class,
+            attested_by,
+            tool_checked: class.is_tool_checked(),
+        });
+    }
+
+    /// Folds another record of the same check into `key`, keeping the stronger one.
+    fn merge(&mut self, key: &str, class: RoadClass, attested_by: Option<Attestation>) {
+        if let Some(entry) = self.entries.iter_mut().find(|r| r.road == key) {
+            if class.is_tool_checked() && !entry.tool_checked {
+                entry.class = class;
+                entry.attested_by = attested_by;
+                entry.tool_checked = true;
+            }
+        }
+    }
+
+    fn keys(&self, tool_checked: bool) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|r| r.tool_checked == tool_checked)
+            .map(|r| r.road.clone())
+            .collect()
+    }
+}
+
+/// Keeps the stronger of two records of the same road: a tool-checked one beats a claim.
+fn keep_stronger<K: Ord>(
+    slot: std::collections::btree_map::Entry<'_, K, (RoadClass, Option<Attestation>)>,
+    class: RoadClass,
+    attested_by: Option<Attestation>,
+) {
+    use std::collections::btree_map::Entry;
+    match slot {
+        Entry::Vacant(v) => {
+            v.insert((class, attested_by));
+        }
+        Entry::Occupied(mut o) => {
+            if class.is_tool_checked() && !o.get().0.is_tool_checked() {
+                o.insert((class, attested_by));
+            }
+        }
+    }
 }
 
 fn evidence_kind_word(kind: EvidenceKind) -> &'static str {
@@ -1640,7 +2017,7 @@ fn signature_family(sig: &Signature) -> &'static str {
     }
 }
 
-fn clean_text(
+pub(crate) fn clean_text(
     raw: &str,
     min_chars: usize,
     max_chars: usize,
@@ -1687,7 +2064,7 @@ fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn check_plain_dir(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn check_plain_dir(path: &Path) -> Result<PathBuf, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
     if is_link_or_reparse(&meta) || !meta.is_dir() {
@@ -1779,7 +2156,7 @@ fn read_jsonl_records<T: for<'de> Deserialize<'de>>(
     Ok(out)
 }
 
-fn append_jsonl_record<T: Serialize>(
+pub(crate) fn append_jsonl_record<T: Serialize>(
     project_canon: &Path,
     filename: &str,
     record: &T,
@@ -1936,6 +2313,7 @@ mod tests {
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
+                attested_by: Some(Attestation::agent("test-agent").unwrap()),
             }],
         )
         .unwrap();
@@ -1971,24 +2349,30 @@ mod tests {
             .pending_needs_decision
             .is_empty());
 
-        // Stage 3: AI runs and logs a confirming self-replication -> graduates to HighConfidenceReady!
-        record_replication_attempt(
-            &proj,
-            NewReplicationAttempt {
-                goal_id: "core.frame_tick".into(),
-                strategy: ReplicationStrategy::RivalElimination,
-                hypothesis:
-                    "If 0x1000 is the frame tick, rival 0x1080 will not call swapchain present."
-                        .into(),
-                command: format!("goals inspect --rva 0x{fn_rva:X}"),
-                outcome: ReplicationOutcome::Confirmed,
-                summary: "Confirmed direct call chain and excluded rival buffer init.".into(),
-                evidence_refs: vec![format!("fn:0x{fn_rva:08X}")],
-                suggested_human_test: None,
-                recorded_by: "cli".into(),
-            },
-        )
-        .unwrap();
+        // Stage 3: tool code runs two confirming self-replication checks -> graduates to
+        // HighConfidenceReady (the agent's own anchor stays an asserted road).
+        for (strategy, tool) in [
+            (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
+            (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
+        ] {
+            record_replication_attempt(
+                &proj,
+                NewReplicationAttempt {
+                    goal_id: "core.frame_tick".into(),
+                    strategy,
+                    hypothesis:
+                        "If 0x1000 is the frame tick, rival 0x1080 will not call swapchain present."
+                            .into(),
+                    command: format!("goals inspect --rva 0x{fn_rva:X}"),
+                    outcome: ReplicationOutcome::Confirmed,
+                    summary: "Confirmed direct call chain and excluded rival buffer init.".into(),
+                    evidence_refs: vec![format!("fn:0x{fn_rva:08X}")],
+                    suggested_human_test: None,
+                    attested_by: Attestation::tool(tool, "1.0.0").unwrap(),
+                },
+            )
+            .unwrap();
+        }
 
         let queued = submit_approval_request(
             &proj,
@@ -2012,7 +2396,13 @@ mod tests {
                 assert!(!deduplicated);
                 assert_eq!(judgement.tier, JudgementTier::HighConfidenceReady);
                 assert_eq!(request.tier, JudgementTier::HighConfidenceReady);
-                assert_eq!(request.replications_tried.len(), 1);
+                assert_eq!(request.replications_tried.len(), 2);
+                assert_eq!(
+                    request.corroboration_roads,
+                    vec!["replication:struct_slice", "replication:rival_elimination"]
+                );
+                assert_eq!(request.asserted_roads, vec!["evidence:static_anchor"]);
+                assert_eq!(request.semantic_road_checked, Some(false));
                 request.id
             }
             SubmitApprovalOutcome::Bounced { reason, .. } => {
@@ -2111,6 +2501,7 @@ mod tests {
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
+                attested_by: Some(Attestation::agent("mcp").unwrap()),
             }],
         )
         .unwrap();
@@ -2134,7 +2525,7 @@ mod tests {
                     .into(),
                 evidence_refs: vec![format!("fn:0x{fn_rva:08X}")],
                 suggested_human_test: None,
-                recorded_by: "mcp".into(),
+                attested_by: Attestation::agent("mcp").unwrap(),
             },
         )
         .unwrap();
@@ -2244,6 +2635,10 @@ mod tests {
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
+                attested_by: Some(
+                    Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION"))
+                        .unwrap(),
+                ),
             }],
         )
         .unwrap();
@@ -2291,5 +2686,509 @@ mod tests {
         assert!(load_approval_queue(&proj)
             .unwrap_err()
             .contains("UTF-8 BOM"));
+    }
+
+    fn fixture_evidence(
+        id: &str,
+        kind: EvidenceKind,
+        source_ref: String,
+        build: &str,
+        rva: u32,
+        attested_by: Attestation,
+    ) -> EvidenceItem {
+        EvidenceItem {
+            id: id.into(),
+            kind,
+            stance: EvidenceStance::Supporting,
+            summary: "Fixture evidence for the attestation judge tests".into(),
+            source_ref,
+            build: build.into(),
+            project_revision: None,
+            target_value: Some(rva),
+            stale: false,
+            attested_by: Some(attested_by),
+        }
+    }
+
+    fn fixture_lead(cat: &mut GoalCatalog, exe: &[u8], fn_rva: u32, evidence: Vec<EvidenceItem>) {
+        cat.propose_lead(
+            "core.frame_tick",
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(fn_rva),
+                fn_rva: None,
+                signatures: vec![single_pattern_sig(exe, fn_rva)],
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked neighboring render helper 0x1080 which only initializes buffers."
+                        .into(),
+                ),
+            },
+            evidence,
+        )
+        .unwrap();
+    }
+
+    fn rival_elimination(fn_rva: u32, attested_by: Attestation) -> NewReplicationAttempt {
+        NewReplicationAttempt {
+            goal_id: "core.frame_tick".into(),
+            strategy: ReplicationStrategy::RivalElimination,
+            hypothesis: "If this is the frame tick, rival 0x1080 will not call swapchain present."
+                .into(),
+            command: format!("goals inspect --rva 0x{fn_rva:X}"),
+            outcome: ReplicationOutcome::Confirmed,
+            summary: "Confirmed direct call chain and excluded rival buffer init.".into(),
+            evidence_refs: vec![format!("fn:0x{fn_rva:08X}")],
+            suggested_human_test: None,
+            attested_by,
+        }
+    }
+
+    fn judge_frame_tick(proj: &Path) -> GoalJudgement {
+        let (cat, _) = open_or_init_project(proj).unwrap();
+        let replications = read_replications(proj).unwrap();
+        judge_goal(&cat, cat.get("core.frame_tick").unwrap(), &replications)
+    }
+
+    #[test]
+    fn agent_logged_replication_no_longer_lifts_a_goal_but_the_same_tool_run_check_does() {
+        let (_tmp, proj, exe, build, fn_rva) = sample_project();
+        let img = PeImage::from_file_bytes(&exe).unwrap();
+        let (mut cat, _) = open_or_init_project(&proj).unwrap();
+        fixture_lead(
+            &mut cat,
+            &exe,
+            fn_rva,
+            vec![
+                fixture_evidence(
+                    "prop-1",
+                    EvidenceKind::StaticAnchor,
+                    format!("fn:0x{fn_rva:08X}"),
+                    &build,
+                    fn_rva,
+                    Attestation::agent("mcp").unwrap(),
+                ),
+                fixture_evidence(
+                    &format!("pcode:0x{fn_rva:08X}"),
+                    EvidenceKind::GhidraPcode,
+                    format!("structure_v2:0x{fn_rva:08X}"),
+                    &build,
+                    fn_rva,
+                    Attestation::tool(tool_names::DECOMPILE, env!("CARGO_PKG_VERSION")).unwrap(),
+                ),
+            ],
+        );
+        assert!(cat.verify_goal("core.frame_tick", &img, &build).unwrap().ok);
+        save_to_project(&proj, &cat).unwrap();
+
+        let before = judge_frame_tick(&proj);
+        assert_eq!(before.tier, JudgementTier::NeedsSelfReplication);
+        assert_eq!(before.corroboration_roads, vec!["evidence:ghidra_pcode"]);
+        assert_eq!(before.asserted_roads, vec!["evidence:static_anchor"]);
+
+        // The check logged by an agent and by a person: listed as asserted, never counted.
+        record_replication_attempt(
+            &proj,
+            rival_elimination(fn_rva, Attestation::agent("mcp").unwrap()),
+        )
+        .unwrap();
+        record_replication_attempt(
+            &proj,
+            rival_elimination(fn_rva, Attestation::person("cli").unwrap()),
+        )
+        .unwrap();
+        let claimed = judge_frame_tick(&proj);
+        assert_eq!(claimed.tier, JudgementTier::NeedsHumanJudgement);
+        assert_eq!(claimed.corroboration_roads, vec!["evidence:ghidra_pcode"]);
+        assert_eq!(
+            claimed.asserted_roads,
+            vec!["evidence:static_anchor", "replication:rival_elimination"]
+        );
+        assert!(!claimed.semantic_road_checked);
+        let road = claimed
+            .roads
+            .iter()
+            .find(|r| r.road == "replication:rival_elimination")
+            .unwrap();
+        assert_eq!(road.class, RoadClass::Asserted);
+        assert!(!road.tool_checked);
+        assert_eq!(road.attested_by.as_ref().unwrap().to_string(), "agent:mcp");
+        assert!(
+            claimed
+                .blockers
+                .iter()
+                .any(|b| b.contains("Only 1 attested")
+                    && b.contains("replication:rival_elimination is an agent's claim (agent:mcp)")),
+            "{:?}",
+            claimed.blockers
+        );
+
+        // The same check run by tool code counts: two attested roads lift the goal.
+        record_replication_attempt(
+            &proj,
+            rival_elimination(
+                fn_rva,
+                Attestation::tool("fixture-rival-check", "1.0.0").unwrap(),
+            ),
+        )
+        .unwrap();
+        let attested = judge_frame_tick(&proj);
+        assert_eq!(attested.tier, JudgementTier::HighConfidenceReady);
+        assert_eq!(
+            attested.corroboration_roads,
+            vec!["evidence:ghidra_pcode", "replication:rival_elimination"]
+        );
+        assert_eq!(attested.asserted_roads, vec!["evidence:static_anchor"]);
+        let road = attested
+            .roads
+            .iter()
+            .find(|r| r.road == "replication:rival_elimination")
+            .unwrap();
+        assert_eq!(road.class, RoadClass::Structural);
+        assert!(road.tool_checked);
+        assert_eq!(
+            road.attested_by.as_ref().unwrap().to_string(),
+            "tool:fixture-rival-check@1.0.0"
+        );
+        // Both roads are structural: the address is checked, its meaning is only claimed.
+        assert!(!attested.semantic_road_checked);
+        assert_eq!(attested.replications_logged, 3);
+    }
+
+    #[test]
+    fn only_tool_checked_live_evidence_counts_as_live_and_as_a_semantic_road() {
+        let (_tmp, proj, exe, build, fn_rva) = sample_project();
+        let img = PeImage::from_file_bytes(&exe).unwrap();
+        let (mut cat, _) = open_or_init_project(&proj).unwrap();
+        let anchor = fixture_evidence(
+            "prop-1",
+            EvidenceKind::StaticAnchor,
+            format!("fn:0x{fn_rva:08X}"),
+            &build,
+            fn_rva,
+            Attestation::agent("codex").unwrap(),
+        );
+        fixture_lead(&mut cat, &exe, fn_rva, vec![anchor]);
+        let claimed_live = fixture_evidence(
+            "live-claim",
+            EvidenceKind::LiveDifferential,
+            format!("fn:0x{fn_rva:08X}"),
+            &build,
+            fn_rva,
+            Attestation::agent("codex").unwrap(),
+        );
+        cat.record_live_observation("core.frame_tick", None, claimed_live)
+            .unwrap();
+        assert!(cat.verify_goal("core.frame_tick", &img, &build).unwrap().ok);
+        save_to_project(&proj, &cat).unwrap();
+
+        let claimed = judge_frame_tick(&proj);
+        assert_eq!(claimed.tier, JudgementTier::NeedsSelfReplication);
+        assert!(claimed.corroboration_roads.is_empty());
+        assert_eq!(
+            claimed.asserted_roads,
+            vec!["evidence:static_anchor", "evidence:live_differential"]
+        );
+        assert!(!claimed.semantic_road_checked);
+
+        let (mut cat, _) = open_or_init_project(&proj).unwrap();
+        let observed = fixture_evidence(
+            &format!("trace-heldout:core.frame_tick:0x{fn_rva:X}"),
+            EvidenceKind::LiveDifferential,
+            format!("fn:0x{fn_rva:08X}"),
+            &build,
+            fn_rva,
+            Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION")).unwrap(),
+        );
+        cat.record_live_observation("core.frame_tick", None, observed)
+            .unwrap();
+        save_to_project(&proj, &cat).unwrap();
+        let live = judge_frame_tick(&proj);
+        assert_eq!(live.tier, JudgementTier::HighConfidenceReady);
+        assert_eq!(live.corroboration_roads, vec!["evidence:live_differential"]);
+        assert_eq!(live.asserted_roads, vec!["evidence:static_anchor"]);
+        assert!(live.semantic_road_checked);
+        let road = &live.roads[1];
+        assert_eq!(road.class, RoadClass::SemanticObserved);
+        assert!(road.attested_by.as_ref().unwrap().is_tool());
+    }
+
+    #[test]
+    fn replications_refuse_model_labels_and_unparseable_attestations() {
+        let (_tmp, proj, _exe, _build, fn_rva) = sample_project();
+        let err = record_replication_attempt(
+            &proj,
+            rival_elimination(fn_rva, Attestation::model("claude-opus-5-5").unwrap()),
+        )
+        .unwrap_err();
+        assert!(err.contains("model approval label"), "{err}");
+        assert!(read_replications(&proj).unwrap().is_empty());
+
+        let written = record_replication_attempt(
+            &proj,
+            rival_elimination(fn_rva, Attestation::person("owner").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(written.recorded_by, "person:owner");
+        assert_eq!(
+            written.attested_by.as_ref().unwrap().to_string(),
+            "person:owner"
+        );
+
+        let path = proj.join(APPROVALS_DIR).join(REPLICATIONS_FILE);
+        let good = fs::read_to_string(&path).unwrap();
+        for bad in [
+            "model:claude-opus-5-5",
+            "auto:decompile",
+            " tool:goals-decompile@0.0.0",
+            "TOOL:x@1",
+            "robot:x",
+        ] {
+            let forged = good.replace(
+                "\"attested_by\":\"person:owner\"",
+                &format!("\"attested_by\":\"{bad}\""),
+            );
+            assert_ne!(forged, good);
+            fs::write(&path, forged).unwrap();
+            assert!(read_replications(&proj).is_err(), "{bad} must not load");
+        }
+        fs::write(&path, good).unwrap();
+        assert_eq!(read_replications(&proj).unwrap().len(), 1);
+    }
+
+    const BUILD: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn bare_candidate(kind: TargetKind, rva: u32, fn_rva: Option<u32>) -> GoalCandidate {
+        GoalCandidate {
+            kind,
+            rva: Some(rva),
+            fn_rva,
+            signatures: Vec::new(),
+            contract: None,
+            field_spec: None,
+            icf_shared: false,
+            hook_mechanism: None,
+            verified_build: None,
+            verification_errors: Vec::new(),
+            counterevidence: None,
+        }
+    }
+
+    fn agent_anchor(id: &str, target: u32) -> EvidenceItem {
+        EvidenceItem {
+            id: id.into(),
+            kind: EvidenceKind::StaticAnchor,
+            stance: EvidenceStance::Supporting,
+            summary: "The proposer's own anchor".into(),
+            source_ref: "string:fixture".into(),
+            build: BUILD.into(),
+            project_revision: None,
+            target_value: Some(target),
+            stale: false,
+            attested_by: Some(Attestation::agent("test-agent").unwrap()),
+        }
+    }
+
+    fn logged(
+        goal_id: &str,
+        strategy: ReplicationStrategy,
+        candidate_rva: Option<u32>,
+        attested_by: Option<Attestation>,
+        recorded_by: &str,
+    ) -> ReplicationAttempt {
+        ReplicationAttempt {
+            schema: REPLICATION_SCHEMA.into(),
+            id: format!("rep-1-{}", strategy.as_str()),
+            created_ms: 1,
+            goal_id: goal_id.into(),
+            build: BUILD.into(),
+            project_revision: None,
+            candidate_rva,
+            candidate_fn_rva: None,
+            checked_rva: None,
+            strategy,
+            hypothesis: "fixture hypothesis text".into(),
+            command: "fixture command".into(),
+            outcome: ReplicationOutcome::Confirmed,
+            summary: "fixture summary".into(),
+            evidence_refs: Vec::new(),
+            suggested_human_test: None,
+            recorded_by: recorded_by.into(),
+            attested_by,
+        }
+    }
+
+    fn tool_logged(
+        goal_id: &str,
+        strategy: ReplicationStrategy,
+        candidate_rva: Option<u32>,
+    ) -> ReplicationAttempt {
+        let tool = Attestation::tool("fixture-check", "1.0.0").unwrap();
+        logged(
+            goal_id,
+            strategy,
+            candidate_rva,
+            Some(tool.clone()),
+            &tool.to_string(),
+        )
+    }
+
+    #[test]
+    fn only_attempts_that_checked_the_current_candidate_count() {
+        let mut cat = GoalCatalog::new_empty(BUILD, None).unwrap();
+        cat.add_custom_goal(
+            Some("fx.tick"),
+            "Tick",
+            "The tick",
+            None,
+            Some(TargetKind::Function),
+        )
+        .unwrap();
+        let goal_id = "fx.tick";
+        let rows = vec![
+            // Logged before the goal had any candidate.
+            tool_logged(goal_id, ReplicationStrategy::StructSlice, None),
+            // A decompile of another function, logged against the candidate.
+            ReplicationAttempt {
+                checked_rva: Some(0x2000),
+                ..tool_logged(goal_id, ReplicationStrategy::GhidraPcode, Some(0x1000))
+            },
+            // A P-Code attempt written before attempts named the function they decompiled.
+            logged(
+                goal_id,
+                ReplicationStrategy::GhidraPcode,
+                Some(0x1000),
+                None,
+                "auto:decompile",
+            ),
+            // These two checked the candidate.
+            tool_logged(goal_id, ReplicationStrategy::RivalElimination, Some(0x1000)),
+            ReplicationAttempt {
+                id: "rep-2-ghidra_pcode".into(),
+                checked_rva: Some(0x1000),
+                ..tool_logged(goal_id, ReplicationStrategy::GhidraPcode, Some(0x1000))
+            },
+        ];
+        // Before the goal has a candidate every attempt is listed, and none makes it ready.
+        let before = judge_goal(&cat, cat.get(goal_id).unwrap(), &rows);
+        assert_eq!(before.tier, JudgementTier::NeedsMoreResearch);
+
+        cat.propose_lead(
+            goal_id,
+            bare_candidate(TargetKind::Function, 0x1000, None),
+            vec![agent_anchor("ev-anchor", 0x1000)],
+        )
+        .unwrap();
+        let goal = cat.get(goal_id).unwrap();
+        let judged = judge_goal(&cat, goal, &rows);
+        assert_eq!(
+            judged.corroboration_roads,
+            vec!["replication:ghidra_pcode", "replication:rival_elimination"]
+        );
+        let listed: Vec<String> = replications_for(goal, BUILD, rows.clone())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["rep-1-rival_elimination", "rep-2-ghidra_pcode"]
+        );
+
+        // A decompile is recorded only for a function the candidate is about.
+        assert!(is_candidate_function(goal, 0x1000));
+        assert!(!is_candidate_function(goal, 0x2000));
+    }
+
+    #[test]
+    fn a_field_goals_roads_belong_to_its_offset_and_function() {
+        let mut cat = GoalCatalog::new_empty(BUILD, None).unwrap();
+        cat.add_custom_goal(
+            Some("fx.money"),
+            "Money",
+            "The money field",
+            None,
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+        let goal_id = "fx.money";
+        let watch = EvidenceItem {
+            id: "wp:fx.money:0x1010".into(),
+            kind: EvidenceKind::LiveWatchpoint,
+            stance: EvidenceStance::Supporting,
+            summary: "Hardware watchpoint hit at 0x1010 (fn 0x1000, offset +0x28).".into(),
+            source_ref: "watchpoint:fn:0x00001000@0x1010".into(),
+            build: BUILD.into(),
+            project_revision: None,
+            target_value: Some(0x28),
+            stale: false,
+            attested_by: Some(Attestation::tool("fixture-watch", "1.0.0").unwrap()),
+        };
+        cat.record_live_observation(
+            goal_id,
+            Some(bare_candidate(TargetKind::FieldOffset, 0x28, Some(0x1000))),
+            watch,
+        )
+        .unwrap();
+        let rows = vec![
+            ReplicationAttempt {
+                candidate_fn_rva: Some(0x1000),
+                ..tool_logged(goal_id, ReplicationStrategy::StructSlice, Some(0x28))
+            },
+            // Written before attempts named the candidate's function.
+            tool_logged(goal_id, ReplicationStrategy::RivalElimination, Some(0x28)),
+        ];
+        let judged = judge_goal(&cat, cat.get(goal_id).unwrap(), &rows);
+        assert_eq!(
+            judged.corroboration_roads,
+            vec!["evidence:live_watchpoint", "replication:struct_slice"]
+        );
+
+        // The same offset in another function is another field: the old roads stay on record
+        // but no longer count.
+        cat.propose_lead(
+            goal_id,
+            bare_candidate(TargetKind::FieldOffset, 0x28, Some(0x2000)),
+            vec![agent_anchor("ev-other-writer", 0x28)],
+        )
+        .unwrap();
+        let goal = cat.get(goal_id).unwrap();
+        assert_eq!(goal.candidate.as_ref().unwrap().fn_rva, Some(0x2000));
+        let judged = judge_goal(&cat, goal, &rows);
+        assert!(
+            judged.corroboration_roads.is_empty(),
+            "{:?}",
+            judged.corroboration_roads
+        );
+        assert!(replications_for(goal, BUILD, rows.clone()).is_empty());
+
+        // A contradiction still counts whichever function it cites.
+        let mut contradicted = cat.clone();
+        contradicted
+            .record_static_evidence(
+                goal_id,
+                EvidenceItem {
+                    id: "conflict-x".into(),
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Contradictory,
+                    summary: "Competing proposal disagrees with this location.".into(),
+                    source_ref: "fn:0x00003000".into(),
+                    build: BUILD.into(),
+                    project_revision: None,
+                    target_value: Some(0x28),
+                    stale: false,
+                    attested_by: Some(Attestation::tool("fixture-check", "1.0.0").unwrap()),
+                },
+            )
+            .unwrap();
+        let judged = judge_goal(&contradicted, contradicted.get(goal_id).unwrap(), &rows);
+        assert!(judged
+            .blockers
+            .iter()
+            .any(|b| b.contains("1 active contradictory evidence")));
     }
 }

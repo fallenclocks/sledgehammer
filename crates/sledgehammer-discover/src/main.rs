@@ -220,6 +220,10 @@ Private offline projects (share only the report's counts.json):
                                         approval-decide, watch, trace, plan, export-preview,
                                         export, sync-preview, sync-apply, agent-prompt,
                                         approve, hold (use `goals --help`)
+  autopilot <init|plan|run|status|pause|stop|report> [...]
+                                        run sledgehammer-autopilot (next to this program)
+                                        with the same arguments and exit code: the
+                                        Autopilot harness (use `autopilot --help`)
   skill <install|status|print> [--target claude|codex|antigravity|agents] [--dir <path>]
         [--global] [--force] [--file SKILL.md|reference.md|examples.md] [--json]
                                         install or inspect the bundled Sledgehammer Agent
@@ -407,6 +411,33 @@ fn print<T: Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
+/// `autopilot ...`: runs `sledgehammer-autopilot` from this program's folder with the
+/// same arguments and returns its exit code.
+fn run_autopilot(rest: &[String]) -> ExitCode {
+    let name = format!("sledgehammer-autopilot{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)));
+    let Some(sibling) = sibling.filter(|p| p.is_file()) else {
+        eprintln!(
+            "error: {name} is not next to sledgehammer-discover; build it with `cargo build -p sledgehammer-autopilot` (it is a developer tool and ships with no framework)"
+        );
+        return ExitCode::from(1);
+    };
+    match std::process::Command::new(&sibling).args(rest).status() {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ),
+        Err(e) => {
+            eprintln!("error: {}: {e}", sibling.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let Some((command, rest)) = args.split_first() else {
         println!("{USAGE}");
@@ -471,6 +502,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "goals" {
         return run_goals(rest);
+    }
+    if command == "autopilot" {
+        return Ok(run_autopilot(rest));
     }
     if command == "analyze" {
         return analyze(rest);
@@ -5183,10 +5217,10 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals struct-slice --project <dir> [--rva <0x...>] [--owner <class>] [--base-reg 0..15] [--insn-rva <0x...>] [--exe <game.exe>] [--limit N] [--redact] [--json]"
         }
         Some("decompile") => {
-            "Usage: sledgehammer-discover goals decompile --project <dir> --exe <game.exe> --rva <0x...> [--goal <id>] [--mode targeted|auto] [--timeout <secs>] [--tools-dir <dir>] [--no-cache] [--redact] [--json]\n\nRuns cached, bounded Ghidra SSA P-Code extraction (`sledgehammer.structure/2`, `-noanalysis` by default, zero C output) and emits a clean-room `sledgehammer.decompile-receipt/1` receipt. When `--goal <id>` is provided and extraction succeeds, attaches a static `ghidra_pcode` citation to that goal."
+            "Usage: sledgehammer-discover goals decompile --project <dir> --exe <game.exe> --rva <0x...> [--goal <id>] [--mode targeted|auto] [--timeout <secs>] [--tools-dir <dir>] [--no-cache] [--redact] [--json]\n\nRuns cached, bounded Ghidra SSA P-Code extraction (`sledgehammer.structure/2`, `-noanalysis` by default, zero C output) and emits a clean-room `sledgehammer.decompile-receipt/1` receipt. When `--goal <id>` is provided, extraction succeeds and the RVA is that goal's candidate (or the function holding its field-offset candidate), attaches a static `ghidra_pcode` citation to that goal and logs a P-Code replication attempt naming the function."
         }
         Some("propose") => {
-            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--field-owner <class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ghidra_pcode|ai_proposal|engine_pack_disk]) [--json]\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
+            "Usage: sledgehammer-discover goals propose --project <dir> --goal <id> --rva <0x...> [--kind function|data|vtable|field_offset] [--fn-rva <0x...>] [--field-owner <class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] [--exe <game.exe>] [--auto-sig] [--sig-string <exact_string>]... [--sig-file <path.json>]... [--sig <json>]... [--signatures <json_array>] [--contract <text>] [--icf-shared] [--hook <mech>] --counterevidence <rival_or_falsification_check> (--evidence <json_array> | --source-ref <ref> --summary <text> [--evidence-kind static_anchor|ghidra_pcode|ai_proposal|engine_pack_disk]) [--by <label>] [--json]\n\nThe cited evidence is recorded as the caller's claim: `person:cli` by default, `person:<label>` for a bare `--by <label>`, or `--by agent:<name>` for a coding agent. `tool:`, `auto:` and `model:` labels are refused.\n\nPowerShell tip: prefer `--exe <game.exe> --auto-sig` (or `--sig-string` / `--sig-file`) to avoid shell quote mangling."
         }
         Some("auto-sig") => {
             "Usage: sledgehammer-discover goals auto-sig --project <dir> --exe <game.exe> (--goal <id> | --all-leads) [--json]\n\nDeterministically synthesizes or repairs verified fallback signatures (repaired StringRef offsets, unique function patterns, RTTI vtable slots, RIP-relative data/vtable patterns, and unambiguous FieldInsn locators) and runs verification immediately."
@@ -5195,10 +5229,10 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals verify --project <dir> --exe <game.exe> [--goal <id>] [--json]"
         }
         Some("judge") => {
-            "Usage: sledgehammer-discover goals judge --project <dir> [--goal <id>] [--json]\n\nRuns the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) and lists concrete self-replication steps."
+            "Usage: sledgehammer-discover goals judge --project <dir> [--goal <id>] [--json]\n\nRuns the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) and lists concrete self-replication steps. Only attested roads (checked by tool code) count toward high_confidence_ready; asserted roads (an agent's or a person's claim) are listed apart as context."
         }
         Some("replication-log") => {
-            "Usage: sledgehammer-discover goals replication-log --project <dir> --goal <id> --strategy <ghidra_pcode|struct_slice|orthogonal_signature|rival_elimination|live_watchpoint|live_action_trace|live_registry_pack|custom_probe> --hypothesis <text> --command <text> --outcome <confirmed|inconclusive|failed|blocked_by_hazard|needs_live_session> --summary <text> [--evidence-ref <ref>]... [--testing-suggestion <text>] [--json]\n\nRecords an autonomous self-replication attempt in `<project>/approvals/replications.jsonl` and returns the updated judgement tier."
+            "Usage: sledgehammer-discover goals replication-log --project <dir> --goal <id> --strategy <ghidra_pcode|struct_slice|orthogonal_signature|rival_elimination|live_watchpoint|live_action_trace|live_registry_pack|custom_probe> --hypothesis <text> --command <text> --outcome <confirmed|inconclusive|failed|blocked_by_hazard|needs_live_session> --summary <text> [--evidence-ref <ref>]... [--testing-suggestion <text>] [--by <label>] [--json]\n\nRecords an autonomous self-replication attempt in `<project>/approvals/replications.jsonl` and returns the updated judgement tier. The attempt is recorded as the caller's claim (`person:cli` by default, `person:<label>` for a bare `--by <label>`, `--by agent:<name>` for a coding agent): the judge lists it as an asserted road and never counts it toward high_confidence_ready. `tool:`, `auto:` and `model:` labels are refused; only tool code that ran a check writes a tool-attested attempt."
         }
         Some("approval-request") => {
             "Usage: sledgehammer-discover goals approval-request --project <dir> --goal <id> [--kind approve_goal|confirm_live|reopen_hold] --summary <text> [--counterevidence <text>] [--rival <0xRVA:label:summary>]... [--testing-suggestion <text>]... [--json]\n\nRuns the deterministic 4-stage judge before queueing into `<project>/approvals/requests.jsonl`. Bounces `needs_more_research` and `needs_self_replication` (exit 2) so only `high_confidence_ready` (batch) or post-replication `needs_human_judgement` items reach Desktop."
@@ -5237,7 +5271,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals approve --project <dir> --exe <game.exe> --goal <id> --reason <text> [--acknowledge-hold] [--json]"
         }
         Some("hold") => {
-            "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]"
+            "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]\n\nOn a goal the Autopilot's model approved, or asked to approve, the hold also records the owner's `held` decision on that approval."
         }
         _ => {
             "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  watch           Guided live memscan, hardware watchpoints, FieldInsn promotion & struct slicing\n  trace           Guided differential action-trace readiness, training rank, freeze & held-out confirm\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
@@ -5531,8 +5565,20 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         "hold" => {
             let id = goal_id.ok_or("goals hold: requires --goal <id>")?;
             let why = reason.ok_or("goals hold: requires --reason <text>")?;
-            catalog.hold_goal(id, why)?;
-            save_to_project(project_dir, &catalog)?;
+            // A hold of a goal the model approved, or asked to approve, is also the owner's
+            // decision on that approval, dated in the queue.
+            if let Some(decision) = sledgehammer_discover::model_approval::hold_goal_as_owner(
+                project_dir,
+                &mut catalog,
+                id,
+                why,
+                "cli",
+            )? {
+                eprintln!(
+                    "goals hold: took back the model's approval of '{id}' (request {})",
+                    decision.request_id
+                );
+            }
         }
         other => {
             return Err(format!(
@@ -5906,6 +5952,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     use std::path::PathBuf;
 
     use serde_json::{json, Value};
+    use sledgehammer_discover::attest::{parse_untrusted, Attestation, CLI_DEFAULT_PERSON};
     use sledgehammer_discover::goals_ops::{
         render_agent_prompt, GoalWorkspace, GoalWorkspaceConfig,
     };
@@ -5947,6 +5994,8 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut tools_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut cli_bin: Option<String> = None;
+    // Who `goals propose` records the cited evidence as: `person:cli` unless `--by` says.
+    let mut caller: Option<Attestation> = None;
     let mut json_flag = false;
 
     let mut i = 0;
@@ -5964,6 +6013,16 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 exe_path = Some(PathBuf::from(
                     rest.get(i).ok_or("goals: --exe needs a file path")?,
                 ));
+            }
+            "--by" => {
+                i += 1;
+                let raw = rest.get(i).ok_or(
+                    "goals: --by needs a label (a bare label for a person, or agent:<name>)",
+                )?;
+                caller = Some(
+                    parse_untrusted(raw)
+                        .map_err(|e| format!("goals {subcmd}: --by refused: {e}"))?,
+                );
             }
             "--redact" => redact = true,
             "--pack" => {
@@ -6315,7 +6374,11 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
             if repair_string_refs {
                 payload["repair_string_refs"] = json!(true);
             }
-            ws.propose_candidate(&payload)?
+            let caller = match caller {
+                Some(caller) => caller,
+                None => Attestation::person(CLI_DEFAULT_PERSON)?,
+            };
+            ws.propose_candidate(&payload, &caller)?
         }
         "auto-sig" => {
             if all_leads {

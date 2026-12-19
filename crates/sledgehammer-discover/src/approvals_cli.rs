@@ -9,13 +9,41 @@ use sledgehammer_discover::{
     approvals::{
         batch_approve_clear, decide_approval_request, judge_catalog, load_approval_queue,
         read_replications, record_replication_attempt, submit_approval_request, wait_for_decisions,
-        ApprovalDecision, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
-        ReplicationStrategy, RivalOption, SubmitApprovalOutcome, SubmitApprovalRequest,
+        ApprovalDecision, ApprovalRequest, ApprovalRequestKind, NewReplicationAttempt,
+        ReplicationOutcome, ReplicationStrategy, RivalOption, SubmitApprovalOutcome,
+        SubmitApprovalRequest,
     },
+    attest::{describe, parse_untrusted, Attestation, CLI_DEFAULT_PERSON},
     goals::open_or_init_project,
     naming::file_sha256,
 };
 use sledgehammer_scan::PeImage;
+
+/// The line under a request that the Autopilot's model approved: who, the tier, the run,
+/// whether it waits for the owner, and its flags.
+fn model_line(req: &ApprovalRequest) -> Option<String> {
+    let a = req.model_approval.as_ref()?;
+    let flags = if a.flags.is_empty() {
+        "none".to_owned()
+    } else {
+        a.flags
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(format!(
+        "      model approval by {} ({} tier, run {}{}); flags: {flags}",
+        a.decided_by,
+        a.tier,
+        a.run_id,
+        if a.waits_for_owner {
+            ", waits for your batch"
+        } else {
+            ""
+        }
+    ))
+}
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
@@ -112,12 +140,18 @@ pub(crate) fn run_goals_judge(rest: &[String]) -> Result<ExitCode, String> {
                 .candidate_rva
                 .map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}"));
             println!(
-                "  [{:<21}] {:<28} rva={:<10} roads={} reps={}",
+                "  [{:<21}] {:<28} rva={:<10} roads={} asserted={} reps={}{}",
                 j.tier.as_str(),
                 j.goal_id,
                 rva,
                 j.corroboration_roads.len(),
+                j.asserted_roads.len(),
                 j.replications_logged,
+                if j.semantic_road_checked {
+                    ""
+                } else {
+                    "  (meaning only claimed)"
+                },
             );
             for b in &j.blockers {
                 println!("      blocker: {b}");
@@ -144,7 +178,8 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
     let mut summary: Option<String> = None;
     let mut evidence_refs: Vec<String> = Vec::new();
     let mut suggested_human_test: Option<String> = None;
-    let mut recorded_by = "cli".to_owned();
+    // A logged attempt is the caller's claim: `person:cli` unless `--by` names someone else.
+    let mut attested_by = Attestation::person(CLI_DEFAULT_PERSON)?;
     let mut json_flag = false;
 
     let mut i = 0;
@@ -221,10 +256,11 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
             }
             "--by" => {
                 i += 1;
-                recorded_by = rest
+                let raw = rest
                     .get(i)
-                    .ok_or("goals replication-log: --by needs a label")?
-                    .clone();
+                    .ok_or("goals replication-log: --by needs a label (a bare label for a person, or agent:<name>)")?;
+                attested_by = parse_untrusted(raw)
+                    .map_err(|e| format!("goals replication-log: --by refused: {e}"))?;
             }
             "--json" => json_flag = true,
             other => return Err(format!("goals replication-log: unknown option '{other}'")),
@@ -251,7 +287,7 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
             summary,
             evidence_refs,
             suggested_human_test,
-            recorded_by,
+            attested_by,
         },
     )?;
 
@@ -267,11 +303,12 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
         }))?;
     } else {
         println!(
-            "Logged replication '{}' for '{}' ({} -> {})",
+            "Logged replication '{}' for '{}' ({} -> {}) as {}: the judge lists it as an asserted road and never counts it",
             attempt.id,
             attempt.goal_id,
             attempt.strategy.as_str(),
-            attempt.outcome.as_str()
+            attempt.outcome.as_str(),
+            describe(attempt.attestation().as_ref())
         );
         if let Some(j) = judgement {
             println!("  updated tier: {}", j.tier.as_str());
@@ -501,28 +538,43 @@ pub(crate) fn run_goals_approvals(rest: &[String]) -> Result<ExitCode, String> {
                     .map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}")),
                 req.replications_tried.len()
             );
+            if let Some(line) = model_line(req) {
+                println!("{line}");
+            }
             for hint in &req.testing_suggestions {
                 println!("      test: {hint}");
             }
         }
         for req in &snap.pending_clear {
             println!(
-                "  [CLEAR & READY ] {}  goal={}  rva={}  roads={}",
+                "  [CLEAR & READY ] {}  goal={}  rva={}  roads={}{}",
                 req.id,
                 req.goal_id,
                 req.candidate_rva
                     .map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}")),
-                req.corroboration_roads.join(", ")
+                req.corroboration_roads.join(", "),
+                if req.semantic_road_checked == Some(true) {
+                    ""
+                } else {
+                    "  (meaning only claimed)"
+                }
             );
+            if let Some(line) = model_line(req) {
+                println!("{line}");
+            }
         }
         for res in snap.decided.iter().take(10) {
             println!(
-                "  [DECIDED:{:<16}] {}  goal={}  reason={}",
+                "  [DECIDED:{:<16}] {}  goal={}  by={}  reason={}",
                 res.decision.decision.as_str(),
                 res.request.id,
                 res.request.goal_id,
+                res.decision.decided_by,
                 res.decision.reason
             );
+            if let Some(line) = model_line(&res.request) {
+                println!("{line}");
+            }
         }
     }
 

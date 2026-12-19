@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sledgehammer_goals::attest::{tool_names, Attestation};
 use sledgehammer_goals::goals::{
     EvidenceItem, EvidenceKind, EvidenceStance, Goal, GoalCandidate, GoalCatalog, GoalSource,
     GoalStatus, Playbook,
@@ -874,7 +875,9 @@ pub fn run_propagation(
     leads.sort();
 
     // Write leads into `GoalCatalog` strictly as `GoalStatus::Lead` with `EvidenceKind::StaticAnchor`.
-    let catalog_leads_written = apply_leads_to_catalog(catalog, &exe_lower, &leads);
+    // This code path propagated the types, so it attests the anchors it writes.
+    let attested_by = Attestation::tool(tool_names::PROPAGATE, env!("CARGO_PKG_VERSION"))?;
+    let catalog_leads_written = apply_leads_to_catalog(catalog, &exe_lower, &leads, &attested_by);
 
     let mut by_hop: BTreeMap<u32, HopStats> = BTreeMap::new();
     for lead in &leads {
@@ -926,6 +929,7 @@ fn apply_leads_to_catalog(
     catalog: &mut GoalCatalog,
     exe_sha256: &str,
     leads: &[PropagatedLead],
+    attested_by: &Attestation,
 ) -> usize {
     // Group leads by function RVA (keeping the earliest hop per function).
     let mut best_by_fn: BTreeMap<u32, Vec<&PropagatedLead>> = BTreeMap::new();
@@ -963,6 +967,7 @@ fn apply_leads_to_catalog(
             project_revision: catalog.project_revision.clone(),
             target_value: Some(fn_rva),
             stale: false,
+            attested_by: Some(attested_by.clone()),
         };
 
         // Never alter an already-Approved, ObservedLive, or Held goal.

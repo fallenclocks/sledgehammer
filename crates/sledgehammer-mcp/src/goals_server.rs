@@ -15,12 +15,17 @@
 //!    any attached engine pack declares `refuse_discovery_probes` for the title.
 //!    Promoting a hardware watchpoint automatically records `Observed Live` evidence on
 //!    the matching goal and runs static `struct_slice` fan-out to surface sibling fields.
+//! 3. **Autopilot mode (`--autopilot <run-dir>`):** the same tools inside an Autopilot
+//!    run: every call is journaled and checked against the run's flags, stop rules and
+//!    fence, plus `autopilot_status`, `hold_goal` and `approve_goal` (see [`crate::autopilot`]).
 
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
+use sledgehammer_autopilot::journal::CrashAt;
 use sledgehammer_discover::{
     activity::{Client, Scope, Tool},
+    attest::{tool_names, Attestation, MCP_DEFAULT_AGENT},
     goals::{
         EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
     },
@@ -35,9 +40,10 @@ use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, TargetKind};
 
 pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTED_PRIVACY_NOTICE};
 
+use crate::autopilot::{self, AutopilotMode, AUTOPILOT_TOOL_NAMES};
 use crate::{ai_session, directed, live, LiveLink, Session};
 
-/// The 18 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 19 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
@@ -49,6 +55,7 @@ pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "verify_candidates",
     "judge_goal",
     "record_replication",
+    "run_replication",
     "request_approval",
     "check_approvals",
     "trace_readiness",
@@ -90,7 +97,7 @@ pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
     "live_end",
 ];
 
-const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
+const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--autopilot <run-dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
 
 /// Configuration for launching a [`GoalsServer`].
 #[derive(Debug, Clone)]
@@ -119,6 +126,8 @@ pub struct GoalsConfig {
     pub free_play: bool,
     /// Optional Desktop activity client label (`--desktop-activity`).
     pub activity_client: Option<Client>,
+    /// Optional Autopilot run folder (`--autopilot`): journal and fence every call.
+    pub autopilot: Option<PathBuf>,
 }
 
 impl GoalsConfig {
@@ -138,16 +147,21 @@ impl GoalsConfig {
             install: None,
             free_play: false,
             activity_client: None,
+            autopilot: None,
         }
     }
 }
 
 /// Unified Goal-Driven MCP server backed by a verified Sledgehammer project.
 pub struct GoalsServer {
-    workspace: GoalWorkspace,
+    pub(crate) workspace: GoalWorkspace,
     live_requested: bool,
     activity_client: Option<Client>,
     live_session: Option<Session>,
+    /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
+    /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
+    agent: Attestation,
+    pub(crate) autopilot: Option<AutopilotMode>,
 }
 
 impl GoalsServer {
@@ -158,6 +172,14 @@ impl GoalsServer {
     /// Returns an error if the project cannot be opened, `--exe` mismatches the project build,
     /// or `--live` is requested without `--exe`.
     pub fn open(config: GoalsConfig) -> Result<Self, String> {
+        let autopilot = match &config.autopilot {
+            Some(run_dir) => Some(AutopilotMode::open(run_dir, &config.project_dir)?),
+            None => None,
+        };
+        let mut config = config;
+        if let Some(mode) = &autopilot {
+            mode.configure(&mut config);
+        }
         if let Some(ref dir) = config.directions {
             if is_forbidden_answer_key_path(dir) {
                 return Err(format!(
@@ -224,7 +246,16 @@ impl GoalsServer {
             live_requested: config.live,
             activity_client: config.activity_client,
             live_session,
+            agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
+            autopilot,
         })
+    }
+
+    /// Who this client's own records are attested as (`agent:<client>`, `agent:mcp` before
+    /// `initialize` names the client). A client can never record a `tool:` attestation.
+    #[must_use]
+    pub fn agent_attestation(&self) -> &Attestation {
+        &self.agent
     }
 
     /// Replaces the live-link transport on the inner live session (for deterministic tests).
@@ -280,7 +311,9 @@ impl GoalsServer {
                     Tool::NextExperiment
                 }
                 "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target"
-                | "check_approvals" | "trace_rank" | "trace_confirm" => Tool::ExplainEvidence,
+                | "run_replication" | "check_approvals" | "trace_rank" | "trace_confirm" => {
+                    Tool::ExplainEvidence
+                }
                 _ => Tool::Research,
             })
         } else {
@@ -292,6 +325,9 @@ impl GoalsServer {
     #[must_use]
     pub fn advertises(&self, name: &str) -> bool {
         if OFFLINE_TOOL_NAMES.contains(&name) {
+            return true;
+        }
+        if self.autopilot.is_some() && AUTOPILOT_TOOL_NAMES.contains(&name) {
             return true;
         }
         if self.is_live_active() {
@@ -319,6 +355,9 @@ impl GoalsServer {
     #[must_use]
     pub fn tools(&self) -> Value {
         let mut list = offline_tools(self.workspace.redact());
+        if self.autopilot.is_some() {
+            list.extend(autopilot::tools());
+        }
         if self.is_live_active() {
             if let Some(session) = &self.live_session {
                 if let Value::Array(live_all) = live::tools(true) {
@@ -365,7 +404,12 @@ impl GoalsServer {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let result = match method {
-            "initialize" => Ok(self.initialize(&params)),
+            "initialize" => {
+                if let Some(agent) = agent_from_client_info(&params) {
+                    self.agent = agent;
+                }
+                Ok(self.initialize(&params))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => Ok(self.call(&params)),
@@ -405,13 +449,28 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (19 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> run_replication (tool-checked) / record_replication (your claim) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
+        if let Some(mode) = &self.autopilot {
+            init["serverInfo"]["autopilot"] = mode.server_info();
+            init["instructions"] = json!(format!(
+                "Autopilot run: every tool call is journaled and checked against the owner's flags, the stop rules and the fence; when a call says the run is paused or stopped, end your session. {} {notice}",
+                autopilot::approval_instructions(extra)
+            ));
+        }
         init
     }
 
     fn call(&mut self, params: &Value) -> Value {
+        if self.autopilot.is_some() {
+            return self.autopilot_call(params);
+        }
+        self.run_tool(params)
+    }
+
+    /// Runs one tool call (the server's behaviour outside autopilot mode).
+    pub(crate) fn run_tool(&mut self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
@@ -441,10 +500,11 @@ impl GoalsServer {
             "function_inspect" => self.workspace.function_inspect(&args),
             "struct_slice" => self.workspace.struct_slice(&args),
             "decompile_target" => self.workspace.decompile_target(&args),
-            "propose_candidate" => self.workspace.propose_candidate(&args),
+            "propose_candidate" => self.workspace.propose_candidate(&args, &self.agent),
             "verify_candidates" => self.workspace.verify_candidates(&args),
             "judge_goal" => self.workspace.judge_goals(&args),
-            "record_replication" => self.workspace.record_replication(&args, "mcp"),
+            "record_replication" => self.workspace.record_replication(&args, &self.agent),
+            "run_replication" => self.workspace.run_replication_tool(&args),
             "request_approval" => self.workspace.request_approval(&args, "mcp"),
             "check_approvals" => self.workspace.check_approvals(&args),
             "trace_readiness" => self.tool_trace_readiness(&args),
@@ -616,6 +676,10 @@ impl GoalsServer {
                     promoted["fn_rva"].as_str().unwrap_or("?"),
                     offset_bytes.unwrap_or(0),
                 );
+                // This code path promoted the recorded hit, so it attests the evidence and the
+                // replication it logs.
+                let attested_by =
+                    Attestation::tool(tool_names::MCP_WATCH_PROMOTE, env!("CARGO_PKG_VERSION"))?;
                 let ev_item = EvidenceItem {
                     id: format!(
                         "wp:{}:0x{:X}",
@@ -634,6 +698,7 @@ impl GoalsServer {
                     project_revision: Some(revision),
                     target_value: offset_bytes,
                     stale: false,
+                    attested_by: Some(attested_by.clone()),
                 };
                 match self.workspace.catalog_mut().record_live_observation(
                     &goal_id,
@@ -670,7 +735,7 @@ impl GoalsServer {
                                     insn_rva.unwrap_or(0)
                                 )],
                                 suggested_human_test: None,
-                                recorded_by: "auto:mcp_watch_promote".into(),
+                                attested_by,
                             },
                         );
                         Some(json!({
@@ -865,6 +930,10 @@ impl GoalsServer {
 /// Returns `Ok(Some(server))` to start serving JSON-RPC on stdio, or `Ok(None)` when
 /// `--describe` or `--client-config` printed its output and exited cleanly.
 ///
+/// `--autopilot-crash-at <line>[:torn]` is a test seam left out of the usage text: with
+/// `--autopilot`, the run journal of this process dies at that line, as if the process
+/// did ([`GoalsServer::set_autopilot_crash_at`]). The end-to-end tests cut a run with it.
+///
 /// # Errors
 /// Fails closed on invalid arguments, forbidden answer-key paths, or project mismatches.
 pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
@@ -873,6 +942,7 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     let mut describe = false;
     let mut client_config: Option<String> = None;
     let mut activity_label: Option<String> = None;
+    let mut crash_at: Option<CrashAt> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -918,6 +988,19 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
                     rest.get(i).ok_or("--install needs a directory path")?,
                 ));
             }
+            "--autopilot" => {
+                i += 1;
+                config.autopilot = Some(PathBuf::from(
+                    rest.get(i).ok_or("--autopilot needs a run folder")?,
+                ));
+            }
+            "--autopilot-crash-at" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("--autopilot-crash-at needs <line>[:torn]")?;
+                crash_at = Some(parse_crash_at(raw)?);
+            }
             "--desktop-activity" => {
                 i += 1;
                 let label = rest
@@ -950,8 +1033,12 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     if config.free_play && !config.live {
         return Err("--free-play requires --live".into());
     }
+    if crash_at.is_some() && config.autopilot.is_none() {
+        return Err("--autopilot-crash-at goes with --autopilot".into());
+    }
 
-    let server = GoalsServer::open(config.clone())?;
+    let mut server = GoalsServer::open(config.clone())?;
+    server.set_autopilot_crash_at(crash_at);
 
     if describe {
         println!("{}", server.initialize(&Value::Null)["serverInfo"]);
@@ -1016,6 +1103,11 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
             cli_args.push("--install".into());
             cli_args.push(abs.display().to_string());
         }
+        if let Some(ref run_dir) = config.autopilot {
+            let abs = run_dir.canonicalize().unwrap_or_else(|_| run_dir.clone());
+            cli_args.push("--autopilot".into());
+            cli_args.push(abs.display().to_string());
+        }
         if let Some(ref label) = activity_label {
             if label != &client {
                 return Err("--desktop-activity label must match --client-config client".into());
@@ -1045,7 +1137,45 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
         return Ok(None);
     }
 
+    server.lock_autopilot_run()?;
     Ok(Some(server))
+}
+
+/// Parses `--autopilot-crash-at`: a journal line number, then `:torn` when half of that
+/// line reaches the file.
+fn parse_crash_at(raw: &str) -> Result<CrashAt, String> {
+    let (line, torn) = match raw.strip_suffix(":torn") {
+        Some(line) => (line, true),
+        None => (raw, false),
+    };
+    let seq = line
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("--autopilot-crash-at needs <line>[:torn], not '{raw}'"))?;
+    Ok(CrashAt { seq, torn })
+}
+
+/// `agent:<client>` from an MCP `initialize` request's `clientInfo.name`: ASCII letters and
+/// digits lowercased, `.` and `_` kept, every other run of characters turned into one `-`, at
+/// most 48 characters. `None` when the name is missing or nothing usable is left, so the
+/// server keeps `agent:mcp`.
+fn agent_from_client_info(params: &Value) -> Option<Attestation> {
+    let raw = params.pointer("/clientInfo/name").and_then(Value::as_str)?;
+    let mut name = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c.to_ascii_lowercase());
+        } else if name.is_empty() {
+            continue;
+        } else if matches!(c, '.' | '_') {
+            name.push(c);
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let name: String = name.chars().take(48).collect();
+    Attestation::agent(name.trim_end_matches('-')).ok()
 }
 
 fn offline_tools(redact: bool) -> Vec<Value> {
@@ -1130,12 +1260,12 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "decompile_target",
-            "description": format!("Run cached, bounded Ghidra SSA P-Code extraction (sledgehammer.structure/2, -noanalysis targeted mode by default, zero C output) for one function RVA and return a clean-room sledgehammer.decompile-receipt/1 evidence receipt. Optionally attaches a static ghidra_pcode citation to goal_id.{context_note}"),
+            "description": format!("Run cached, bounded Ghidra SSA P-Code extraction (sledgehammer.structure/2, -noanalysis targeted mode by default, zero C output) for one function RVA and return a clean-room sledgehammer.decompile-receipt/1 evidence receipt. Optionally attaches a static ghidra_pcode citation to goal_id when the RVA is that goal's candidate or the function holding its field-offset candidate.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "rva": { "description": "Function entry RVA as hex string (0x14200) or integer." },
-                    "goal_id": { "type": "string", "description": "Optional goal ID to attach a static ghidra_pcode citation when extraction succeeds." },
+                    "goal_id": { "type": "string", "description": "Optional goal ID to attach a static ghidra_pcode citation when extraction succeeds and the RVA is that goal's candidate (or the function holding its field-offset candidate); otherwise nothing is attached and goal_attachment says why." },
                     "analysis_mode": { "type": "string", "enum": ["targeted", "auto"], "description": "Default 'targeted' (-noanalysis); use 'auto' only when targeted misses a control-flow boundary." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
                     "use_cache": { "type": "boolean", "description": "Reuse cached <project>/structure/v2/ entries (default true)." },
@@ -1148,7 +1278,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "propose_candidate",
-            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
+            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). Cited evidence is recorded as your claim (agent:<client>), an asserted road until tool code checks it. Evidence is added, never replaced: an evidence id already on the goal is refused. When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1203,7 +1333,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "judge_goal",
-            "description": "Run the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) on one goal or all open goals, returning corroboration roads, blockers, and concrete self-replication checks to execute before escalating.",
+            "description": "Run the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) on one goal or all open goals, returning attested corroboration roads (checked by tool code; only these count), asserted roads (agent or person claims, listed as context), whether a tool-checked semantic road supports the goal's meaning, blockers, and concrete self-replication checks to execute before escalating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1215,7 +1345,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "record_replication",
-            "description": "Log an autonomous self-replication or falsification attempt into <project>/approvals/replications.jsonl and return the updated deterministic judgement tier.",
+            "description": "Log an autonomous self-replication or falsification attempt into <project>/approvals/replications.jsonl and return the updated deterministic judgement tier. The attempt is recorded as your claim (agent:<client>): judge_goal lists it as an asserted road and never counts it toward high_confidence_ready. Only checks that tool code runs (decompile_target, verify_candidates, trace_confirm, live_promote_watchpoint) add attested roads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1247,6 +1377,34 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "run_replication",
+            "description": "Run an offline replication check yourself on the goal's candidate and the exact EXE (requires --exe), and record it attested tool:<name>@<version>, so it counts as a tool-checked structural road. You pick the strategy; the tool decides and records the outcome (confirmed, failed or inconclusive) and never takes a result from you. struct_slice: the field's offset and width match the slice of its owner (fails on no access, another width or an overlapping field). orthogonal_signature: two signature families of different kinds each verify uniquely and land on the candidate. rival_elimination: each rival (yours, the open approval request's, or found sharing a caller, callee, string or global) lacks an anchor the goal states; fails when a rival has them all. ghidra_pcode: cached P-Code where a toolchain exists. A strategy that cannot run says 'not available' and records nothing. Structural roads count only beside a semantic road.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["struct_slice", "orthogonal_signature", "rival_elimination", "ghidra_pcode"]
+                    },
+                    "rivals": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "description": "Optional rival function RVAs for rival_elimination.",
+                        "items": {
+                            "type": "object",
+                            "properties": { "rva": { "type": ["string", "integer"] } },
+                            "required": ["rva"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["goal_id", "strategy"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "request_approval",

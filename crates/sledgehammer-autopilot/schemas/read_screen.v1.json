@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "properties": {
+    "state": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+    "values": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "value": { "type": ["number", "string"] },
+          "unit": { "type": "string", "maxLength": 32 }
+        },
+        "required": ["name", "value", "unit"],
+        "additionalProperties": false
+      }
+    },
+    "hazards": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "enum": ["online_prompt", "login_required", "anti_cheat_notice", "crash_dialog", "update_prompt", "other"]
+      }
+    }
+  },
+  "required": ["state", "confidence", "values", "hazards"],
+  "additionalProperties": false
+}
