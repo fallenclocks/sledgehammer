@@ -126,7 +126,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
-                eprintln!("       sledgehammer-mcp --goals-project <dir> [--exe <game.exe>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]");
+                eprintln!("       sledgehammer-mcp --goals-project <dir> [--exe <game.exe>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--autopilot <run-dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --assistant-project <dir> [--pin <digest> [--desktop-activity codex|claude|antigravity|local-check]] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --research-only [--desktop-activity codex|claude|antigravity] --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");
                 return ExitCode::SUCCESS;

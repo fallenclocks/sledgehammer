@@ -64,6 +64,14 @@ impl Halt {
         matches!(self, Self::Pause)
     }
 
+    /// The rule and its fields, plus `reason` in words: `{"rule": "pause", "reason": ...}`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        v["reason"] = serde_json::Value::String(self.reason());
+        v
+    }
+
     /// The reason in words.
     #[must_use]
     pub fn reason(&self) -> String {

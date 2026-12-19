@@ -48,6 +48,7 @@
 
 mod ai_session;
 pub mod assistant;
+pub mod autopilot;
 mod directed;
 mod evidence;
 pub mod goals_server;

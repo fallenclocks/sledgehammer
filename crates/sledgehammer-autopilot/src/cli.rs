@@ -310,7 +310,7 @@ fn status(args: &[String]) -> Result<i32, String> {
         "flags": flags,
         "spend_usd": summary.cost_usd(),
         "cap_usd": run_mission.settings.model_usd,
-        "would_halt": halt.map(|h| json!({ "rule": h, "reason": h.reason() })),
+        "would_halt": halt.map(|h| h.to_json()),
         "live": recon.as_ref().map(|r| &r.live),
         "journal": summary.to_json(),
     }))?;
