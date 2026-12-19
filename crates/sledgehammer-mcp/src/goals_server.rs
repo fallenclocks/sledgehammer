@@ -157,7 +157,7 @@ pub struct GoalsServer {
     pub(crate) workspace: GoalWorkspace,
     live_requested: bool,
     activity_client: Option<Client>,
-    live_session: Option<Session>,
+    pub(crate) live_session: Option<Session>,
     /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
     /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
     agent: Attestation,
@@ -330,6 +330,9 @@ impl GoalsServer {
         if self.autopilot.is_some() && AUTOPILOT_TOOL_NAMES.contains(&name) {
             return true;
         }
+        if self.offers_live_sessions() && crate::live_driver::is_session_tool(name) {
+            return true;
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -357,6 +360,9 @@ impl GoalsServer {
         let mut list = offline_tools(self.workspace.redact());
         if self.autopilot.is_some() {
             list.extend(autopilot::tools());
+        }
+        if self.offers_live_sessions() {
+            list.extend(crate::live_driver::tools());
         }
         if self.is_live_active() {
             if let Some(session) = &self.live_session {

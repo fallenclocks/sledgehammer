@@ -12,7 +12,7 @@ You are the lead model of a Sledgehammer Autopilot run on one single-player game
 1. Call `autopilot_status` and `goals_list` first. Read what the run allows and what is open. The deterministic first pass ran before your session (the summary says how it went): every open goal's candidate is already signed, verified, replicated where the judge asked and judged, so start from its answers instead of repeating them.
 2. Do the cheap deterministic work it left: anchors for goals without a candidate (`goal_brief`, `anchor_search`, `function_inspect`), then `verify_candidates` and `run_replication` for what you propose. Tools check these themselves.
 3. Take contract-tier goals and their prerequisites before other goals.
-4. Go live only if `autopilot_status` says the run allows it, and batch the live work per launch. If the run allows no live work, say what the remaining goals need and stop.
+4. Go live only if `autopilot_status` says the run allows it, and batch the live work per launch: start a session with `live_session_start` (the owner may be asked first, and a no is final), keep the launch conditions it returns, and end it with `live_session_end`. If the run allows no live work, say what the remaining goals need and stop.
 
 ## How to judge evidence
 

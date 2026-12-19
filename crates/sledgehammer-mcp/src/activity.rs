@@ -43,7 +43,7 @@ pub(super) fn goals(mut server: GoalsServer) -> ExitCode {
         .flatten()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    observe(
+    let code = observe(
         scope,
         |name| {
             advertised.contains(name).then_some(match name {
@@ -53,7 +53,10 @@ pub(super) fn goals(mut server: GoalsServer) -> ExitCode {
             })
         },
         |msg| server.handle(msg),
-    )
+    );
+    // The client is gone: a live session still up is ended, not left running.
+    server.shutdown_live();
+    code
 }
 
 fn observe(

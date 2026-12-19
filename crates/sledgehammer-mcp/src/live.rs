@@ -401,6 +401,14 @@ impl Session {
         self.ask(&json!({ "cmd": "status" }))
     }
 
+    /// One request on the live link as it is, without the build check: the Autopilot
+    /// session driver checks the build itself while the game boots. The next live tool
+    /// checks the build again.
+    pub(crate) fn link_request(&mut self, req: &Value) -> Result<Value, String> {
+        self.live.checked = None;
+        (self.live.link)(req)
+    }
+
     pub(crate) fn live_scan(&mut self, args: &Value) -> Result<Value, String> {
         let filter = filter_arg(args)?;
         let req = match type_arg(args)? {

@@ -11,7 +11,10 @@
 //!   and `stop` flags and the stop rules (an error that tells the model to end its
 //!   session), then the fence, runs the tool, and journals `done`, `failed` or
 //!   `refused` with digests of the call's input and output;
-//! * adds `autopilot_status`, `hold_goal` and `approve_goal`.
+//! * adds `autopilot_status`, `hold_goal` and `approve_goal`;
+//! * when the fence allows live play, adds the live session tools
+//!   (`crate::live_driver`), and refuses every other live tool until a session started
+//!   through them is up.
 //!
 //! `approve_goal` is the only way a model approves a goal. The server signs the approval as
 //! the mission's lead model (`model:<id>`), follows the run's policy (`policy.json`, see
@@ -29,6 +32,7 @@ use sledgehammer_autopilot::fence::{Fence, ToolCall, FIELD_OFFSET_TOOL, GOAL_COD
 use sledgehammer_autopilot::journal::{
     hash_value, CrashAt, Entry, Follower, Journal, NewEntry, Status, TOOL_CALL_STEP,
 };
+use sledgehammer_autopilot::live_session::{LiveDriver, LiveError, LiveWorld, RunContext};
 use sledgehammer_autopilot::mission::{normalize, Mission};
 use sledgehammer_autopilot::policy::{
     measured_road_error_ppm_for, read_run_policy, run_policy, run_policy_path, RunPolicy,
@@ -89,6 +93,8 @@ pub struct AutopilotMode {
     /// The run's MCP server lock, once [`Self::lock_run`] took it; held until the process
     /// ends.
     server_lock: Option<RunLock>,
+    /// The live session driver.
+    live: LiveDriver,
 }
 
 impl AutopilotMode {
@@ -141,7 +147,26 @@ impl AutopilotMode {
             recon,
             fence,
             server_lock: None,
+            live: LiveDriver::new(LiveWorld::system()),
         })
+    }
+
+    /// The run's context and its live session driver.
+    pub(crate) fn live_parts(&mut self) -> (RunContext<'_>, &mut LiveDriver) {
+        (
+            RunContext {
+                dir: &self.run,
+                mission: &self.mission,
+                recon: &self.recon,
+                journal: &self.journal,
+            },
+            &mut self.live,
+        )
+    }
+
+    /// Replaces the live session driver's world (tests).
+    pub(crate) fn set_live_world(&mut self, world: LiveWorld) {
+        self.live = LiveDriver::new(world);
     }
 
     /// Takes the run's MCP server lock ([`MCP_LOCK_FILE`]) for the rest of this process's
@@ -167,6 +192,11 @@ impl AutopilotMode {
                 )
             })?;
         self.server_lock = Some(lock);
+        // A live session whose server died is marked interrupted before this one serves.
+        let (ctx, driver) = self.live_parts();
+        driver
+            .recover(&ctx)
+            .map_err(|e| format!("--autopilot: live sessions: {e}"))?;
         Ok(())
     }
 
@@ -206,6 +236,11 @@ impl AutopilotMode {
             "live_allowed": self.fence.live_allowed(),
             "live_refused_because": self.fence.live().refused_because(),
             "journal": "every tool call is journaled; when a call says the run is paused or stopped, end the session",
+            "live_sessions": if self.fence.live_allowed() {
+                "live tools work only while a session started with live_session_start is up"
+            } else {
+                "no live play in this run"
+            },
         })
     }
 
@@ -511,6 +546,7 @@ impl GoalsServer {
             .filter(|g| !g.is_empty() && g.len() <= 200 && !g.chars().any(char::is_control))
             .map(str::to_owned);
         let stored = self.stored_fence(&name, &args);
+        let live_offered = self.offers_live_sessions();
         let Some(mode) = self.autopilot.as_mut() else {
             return self.run_tool(params);
         };
@@ -592,6 +628,13 @@ impl GoalsServer {
             if let Err(refusal) = checked {
                 return Self::refuse(mode, &started, &refusal.to_string());
             }
+            if is_live_tool(&name) {
+                if let Some(text) =
+                    crate::live_driver::gate(mode, self.live_session.as_mut(), &name)
+                {
+                    return Self::refuse(mode, &started, &text);
+                }
+            }
         }
 
         let t0 = Instant::now();
@@ -608,7 +651,24 @@ impl GoalsServer {
                 Ok(v) => ok_result(v),
                 Err(e) => error_result(&e),
             },
-            _ => self.run_tool(params),
+            n if crate::live_driver::is_session_tool(n) => {
+                match crate::live_driver::call(
+                    mode,
+                    self.live_session.as_mut(),
+                    n,
+                    &args,
+                    live_offered,
+                ) {
+                    Ok(v) => ok_result(v),
+                    Err(LiveError::Refused(text)) => return Self::refuse(mode, &started, &text),
+                    Err(LiveError::Failed(text)) => error_result(&text),
+                }
+            }
+            _ => {
+                let result = self.run_tool(params);
+                self.follow_game_end(&name, &result);
+                result
+            }
         };
         let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         let failed = result.get("isError").and_then(Value::as_bool) == Some(true);
