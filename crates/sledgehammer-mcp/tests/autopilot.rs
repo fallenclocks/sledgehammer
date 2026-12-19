@@ -24,7 +24,8 @@ use sledgehammer_autopilot::stage_for_tool;
 use sledgehammer_autopilot::trust;
 use sledgehammer_discover::approvals::{
     batch_approve_clear, load_approval_queue, record_replication_attempt, NewReplicationAttempt,
-    ReplicationOutcome, ReplicationStrategy, APPROVALS_DIR, DECISIONS_FILE, REQUESTS_FILE,
+    ReplicationOutcome, ReplicationStrategy, APPROVALS_DIR, DECISIONS_FILE, REPLICATIONS_FILE,
+    REQUESTS_FILE,
 };
 use sledgehammer_discover::attest::{tool_names, Attestation};
 use sledgehammer_discover::goals::{
@@ -632,6 +633,72 @@ fn the_fence_refuses_at_the_tool_layer_and_the_journal_says_so() {
     assert_eq!(lines[before + 5].stage, "S6");
     // A refusal is not a miss.
     assert_eq!(run.summary().unwrap().consecutive_misses, 0);
+}
+
+#[test]
+fn run_replication_is_journaled_and_fenced_by_the_goals_own_addresses() {
+    let (_tmp, root, fx, run, mut s) = session("[settings]\nredact = false\n");
+    let project = root.join("project");
+    // A lead whose function lies in the packed section: the call names only the goal.
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    let rva = fx.packed_rva + 0x10;
+    catalog
+        .propose_lead(
+            "ui.map.open",
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(rva),
+                fn_rva: None,
+                signatures: Vec::new(),
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.".into(),
+                ),
+            },
+            vec![EvidenceItem {
+                id: "ev-seed".into(),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: "Seen where the goal says it is".into(),
+                source_ref: format!("fn:0x{rva:08X}"),
+                build: file_sha256(&exe),
+                project_revision: None,
+                target_value: Some(rva),
+                stale: false,
+                attested_by: Some(Attestation::agent("test-agent").unwrap()),
+            }],
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+    let before = journal_lines(&run).len();
+
+    let r = call(
+        &mut s,
+        "run_replication",
+        &json!({ "goal_id": "ui.map.open", "strategy": "rival_elimination" }),
+    );
+    assert!(is_error(&r));
+    assert!(text(&r).contains("protected_code"), "{r}");
+    let lines = journal_lines(&run);
+    let new: Vec<(Option<String>, Status)> = lines[before..]
+        .iter()
+        .map(|e| (e.tool.clone(), e.status))
+        .collect();
+    assert_eq!(
+        new,
+        vec![
+            (Some("run_replication".into()), Status::Started),
+            (Some("run_replication".into()), Status::Refused),
+        ]
+    );
+    assert_eq!(lines[before + 1].goal.as_deref(), Some("ui.map.open"));
+    assert!(!project.join(APPROVALS_DIR).join(REPLICATIONS_FILE).exists());
 }
 
 #[test]

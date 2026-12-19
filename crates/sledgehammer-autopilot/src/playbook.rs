@@ -24,7 +24,9 @@
 //!   3. `verify`: every candidate's signatures must resolve to its RVA, uniquely.
 //!   4. `decompile`: only where a cached Ghidra toolchain exists, the goal is a verified
 //!      function lead without Ghidra evidence, and the fence allows.
-//!   5. the tool-run replications hook ([`tool_run_replications`]): AP-07 lands here.
+//!   5. the tool-run replications ([`tool_run_replications`]): the struct slice, the
+//!      orthogonal-signature check and the rival elimination, each only when the judge
+//!      suggests it, each a step of its own (see `docs/AUTOPILOT.md`).
 //!   6. `judge`: the deterministic readiness judge.
 //!
 //! Every step is journaled `started` and then `done`, `failed` or `refused`, with the
@@ -725,6 +727,18 @@ fn has_ghidra_evidence(goal: &Goal) -> bool {
     })
 }
 
+/// The plan's one line for the tool-run replications (which of them run depends on what
+/// the judge suggests when the pass gets there).
+const REPLICATIONS_PLAN_STEP: &str = "replications";
+
+fn replications_decision(goal: &Goal) -> Decision {
+    if candidate_rva(goal).is_some() {
+        Decision::Run
+    } else {
+        Decision::Skip("no candidate to replicate")
+    }
+}
+
 fn judge_decision(goal: &Goal) -> Decision {
     if goal.candidate.is_some() {
         Decision::Run
@@ -755,21 +769,122 @@ fn fence_refusal(fence: &Fence, goal: &Goal) -> Option<String> {
         .map(|r| r.to_string())
 }
 
-/// The hook for tool-run replications (work order AP-07). It runs after the
-/// deterministic tools and before the judge, once per open goal that has a candidate,
-/// so the judge sees what the replications record. It does nothing yet.
+/// S4: the tool-run struct slice (`run_replication`).
+pub const REPLICATE_STRUCT_SLICE_STEP: &str = "replicate_struct_slice";
+/// S4: the tool-run orthogonal-signature check (`run_replication`).
+pub const REPLICATE_SIGNATURES_STEP: &str = "replicate_signatures";
+/// S4: the tool-run rival elimination (`run_replication`).
+pub const REPLICATE_RIVALS_STEP: &str = "replicate_rivals";
+
+/// The tool-run replication strategies in the fixed order the first pass runs them: the
+/// step, the strategy and the tool name that attests it. P-Code is not here: the
+/// `decompile` step already runs it where a Ghidra toolchain exists.
+const REPLICATIONS: [(&str, ReplicationStrategy, &str); 3] = [
+    (
+        REPLICATE_STRUCT_SLICE_STEP,
+        ReplicationStrategy::StructSlice,
+        tool_names::REPLICATE_STRUCT_SLICE,
+    ),
+    (
+        REPLICATE_SIGNATURES_STEP,
+        ReplicationStrategy::OrthogonalSignature,
+        tool_names::REPLICATE_SIGNATURES,
+    ),
+    (
+        REPLICATE_RIVALS_STEP,
+        ReplicationStrategy::RivalElimination,
+        tool_names::REPLICATE_RIVALS,
+    ),
+];
+
+/// Whether a tool already recorded this strategy for this candidate on this build.
+fn has_tool_attempt(
+    replications: &[ReplicationAttempt],
+    goal: &str,
+    build: &str,
+    rva: Option<u32>,
+    strategy: ReplicationStrategy,
+    tool: &str,
+) -> bool {
+    replications.iter().any(|r| {
+        r.goal_id == goal
+            && r.build == build
+            && r.strategy == strategy
+            && r.candidate_rva == rva
+            && r.attested_by.as_ref().is_some_and(|a| a.name() == tool)
+    })
+}
+
+/// The tool-run replications. It runs after the deterministic tools and before the
+/// judge, once per open goal that has a candidate, so the judge sees what the
+/// replications record.
 ///
-/// A replication written here must go through
-/// [`sledgehammer_discover::approvals::record_replication_attempt`] with a `tool:`
-/// attestation, and journal itself as a step of its own.
+/// It asks the judge which replications the goal still needs, and runs the offline ones
+/// it suggests (struct slice, orthogonal signature, rival elimination) in that fixed
+/// order. Each is `ws.run_replication`, which writes the attempt through
+/// `record_replication_attempt` with a `tool:` attestation, and each is a journaled step
+/// of its own: skipped on resume when the journal shows it done with the same inputs. A
+/// strategy that cannot run on the goal records nothing and the step says why. The result
+/// of a replication is the tool's: this function never writes one.
 ///
 /// # Errors
-/// Reserved for the replication tools.
-pub fn tool_run_replications(
-    _run: &Run,
-    _ws: &mut GoalWorkspace,
-    _goal: &str,
-) -> Result<(), String> {
+/// Only a run journal that cannot be written; a tool that cannot run is a `failed` step.
+pub fn tool_run_replications(run: &Run, ws: &mut GoalWorkspace, goal: &str) -> Result<(), String> {
+    let build = ws.build().to_owned();
+    let current = snapshot(ws, goal)?;
+    if candidate_rva(&current).is_none() {
+        return Ok(());
+    }
+    let judged = ws.judge_goals(&json!({ "goal_id": goal }))?;
+    let suggested: Vec<String> = judged["judgements"][0]["suggested_replications"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["strategy"].as_str().map(str::to_owned))
+        .collect();
+    for (step, strategy, tool) in REPLICATIONS {
+        let cut = interrupted(run, step, goal)?;
+        if !suggested.iter().any(|s| s == strategy.as_str()) && !cut {
+            continue;
+        }
+        let current = snapshot(ws, goal)?;
+        let rva = candidate_rva(&current);
+        let prior = has_tool_attempt(
+            &read_replications(project_of(run))?,
+            goal,
+            &build,
+            rva,
+            strategy,
+            tool,
+        );
+        if prior && !cut {
+            continue;
+        }
+        run_step(
+            run,
+            "S4",
+            step,
+            Some(goal),
+            &goal_inputs(&current, &build, step),
+            || {
+                if prior {
+                    return Ok(StepResult::done(
+                        json!({ "recorded": true }),
+                        "the replication had run before the step was cut",
+                    ));
+                }
+                let report = ws.run_replication(goal, strategy, &[])?;
+                Ok(StepResult::done(
+                    json!({ "recorded": report.recorded, "outcome": report.outcome }),
+                    format!(
+                        "{}: {}",
+                        report.outcome.map_or("not available", |o| o.as_str()),
+                        report.summary
+                    ),
+                ))
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -1088,7 +1203,7 @@ fn solve_goal(
         }
     }
 
-    // The hook for tool-run replications (AP-07).
+    // The tool-run replications the judge suggests.
     tool_run_replications(run, ws, id)?;
 
     // judge.
@@ -1288,6 +1403,7 @@ pub fn plan(mission: &Mission, recon: Option<&ReconReport>) -> Value {
                 planned(AUTO_SIG_STEP, auto_sig_decision(goal, verified, &ctx)),
                 planned(VERIFY_STEP, verify_decision(goal)),
                 planned(DECOMPILE_STEP, decompile_decision(goal, verified, &ctx)),
+                planned(REPLICATIONS_PLAN_STEP, replications_decision(goal)),
                 planned(JUDGE_STEP, judge_decision(goal)),
             ])
         };
@@ -1312,6 +1428,6 @@ fn stage_lines() -> Vec<&'static str> {
     vec![
         "S2 index: index the EXE, or reuse the project of the same build",
         "S3 goals: load wishes, table keys, screen values and starter packs (idempotent)",
-        "S4 per open goal: anchors (no candidate), auto-sig, verify, decompile (cached toolchain only), tool-run replications (AP-07, not built), judge",
+        "S4 per open goal: anchors (no candidate), auto-sig, verify, decompile (cached toolchain only), tool-run replications (struct slice, orthogonal signature, rival elimination: the ones the judge suggests), judge",
     ]
 }

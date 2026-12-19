@@ -42,7 +42,7 @@ pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTE
 use crate::autopilot::{self, AutopilotMode, AUTOPILOT_TOOL_NAMES};
 use crate::{ai_session, directed, live, LiveLink, Session};
 
-/// The 18 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 19 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
@@ -54,6 +54,7 @@ pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "verify_candidates",
     "judge_goal",
     "record_replication",
+    "run_replication",
     "request_approval",
     "check_approvals",
     "trace_readiness",
@@ -309,7 +310,9 @@ impl GoalsServer {
                     Tool::NextExperiment
                 }
                 "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target"
-                | "check_approvals" | "trace_rank" | "trace_confirm" => Tool::ExplainEvidence,
+                | "run_replication" | "check_approvals" | "trace_rank" | "trace_confirm" => {
+                    Tool::ExplainEvidence
+                }
                 _ => Tool::Research,
             })
         } else {
@@ -445,7 +448,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (19 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> run_replication (tool-checked) / record_replication (your claim) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         if let Some(mode) = &self.autopilot {
@@ -500,6 +503,7 @@ impl GoalsServer {
             "verify_candidates" => self.workspace.verify_candidates(&args),
             "judge_goal" => self.workspace.judge_goals(&args),
             "record_replication" => self.workspace.record_replication(&args, &self.agent),
+            "run_replication" => self.workspace.run_replication_tool(&args),
             "request_approval" => self.workspace.request_approval(&args, "mcp"),
             "check_approvals" => self.workspace.check_approvals(&args),
             "trace_readiness" => self.tool_trace_readiness(&args),
@@ -1340,6 +1344,34 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "run_replication",
+            "description": "Run an offline replication check yourself on the goal's candidate and the exact EXE (requires --exe), and record it attested tool:<name>@<version>, so it counts as a tool-checked structural road. You pick the strategy; the tool decides and records the outcome (confirmed, failed or inconclusive) and never takes a result from you. struct_slice: the field's offset and width match the slice of its owner (fails on no access, another width or an overlapping field). orthogonal_signature: two signature families of different kinds each verify uniquely and land on the candidate. rival_elimination: each rival (yours, the open approval request's, or found sharing a caller, callee, string or global) lacks an anchor the goal states; fails when a rival has them all. ghidra_pcode: cached P-Code where a toolchain exists. A strategy that cannot run says 'not available' and records nothing. Structural roads count only beside a semantic road.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["struct_slice", "orthogonal_signature", "rival_elimination", "ghidra_pcode"]
+                    },
+                    "rivals": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "description": "Optional rival function RVAs for rival_elimination.",
+                        "items": {
+                            "type": "object",
+                            "properties": { "rva": { "type": ["string", "integer"] } },
+                            "required": ["rva"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["goal_id", "strategy"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "request_approval",

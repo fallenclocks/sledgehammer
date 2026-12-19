@@ -1817,3 +1817,126 @@ fn goals_server_live_free_play_exposes_screenshot_play_and_watch_only_end() {
     assert_eq!(ended["watch_only"], true, "{ended}");
     assert!(ended["trace"].is_null(), "{ended}");
 }
+
+#[test]
+fn run_replication_records_a_tool_checked_attempt_and_an_agent_cannot_write_one() {
+    let tp = build_test_project();
+    {
+        let (mut catalog, _) = open_or_init_project(&tp.project_dir).unwrap();
+        catalog
+            .add_custom_goal(
+                Some("player.mana"),
+                "Player Mana",
+                "A dword field of the player",
+                Some("cap.player"),
+                Some(sledgehammer_scan::TargetKind::FieldOffset),
+            )
+            .unwrap();
+        save_to_project(&tp.project_dir, &catalog).unwrap();
+    }
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    assert!(OFFLINE_TOOL_NAMES.contains(&"run_replication"));
+    assert!(server.advertises("run_replication"));
+
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        json!({
+            "goal_id": "player.mana",
+            "kind": "field_offset",
+            "rva": "0x134",
+            "fn_rva": format!("0x{:X}", tp.fn_player_update),
+            "field_owner": "Player",
+            "field_type": "u32",
+            "signatures": [],
+            "counterevidence": "Checked fn_map_open; it touches no player field at all.",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "The player update function stores a dword at +0x134",
+                "source_ref": format!("fn:0x{:08X}", tp.fn_player_update)
+            }]
+        }),
+    );
+
+    // The tool runs the slice and writes the record: the caller names the strategy only.
+    let out = call_ok(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "player.mana", "strategy": "struct_slice" }),
+    );
+    let report = &out["report"];
+    assert_eq!(report["recorded"], true, "{out}");
+    assert_eq!(report["outcome"], "confirmed", "{out}");
+    assert!(
+        report["attested_by"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool:goals-replicate-struct-slice@"),
+        "{out}"
+    );
+    assert!(out["judgement"]["corroboration_roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "replication:struct_slice"));
+    let on_disk = sledgehammer_discover::approvals::read_replications(&tp.project_dir).unwrap();
+    assert_eq!(on_disk.len(), 1);
+    assert!(on_disk[0].attested_by.as_ref().unwrap().is_tool());
+
+    // It takes no result and no label from the caller; extra arguments are refused or ignored,
+    // never recorded.
+    let bad = call_raw(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "player.mana", "strategy": "live_watchpoint" }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    let unknown = call_raw(
+        &mut server,
+        "run_replication",
+        json!({ "goal_id": "no.such.goal", "strategy": "struct_slice" }),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+
+    // An agent that logs the same strategy by hand is recorded as its own claim, and it cannot
+    // pass off a tool label for it.
+    let claim = |attested: Option<&str>| {
+        let mut args = json!({
+            "goal_id": "player.mana",
+            "strategy": "rival_elimination",
+            "hypothesis": "The rival function never stores at this offset.",
+            "command": "agent notes",
+            "outcome": "confirmed",
+            "summary": "I looked at the rival and it does not store at this offset.",
+        });
+        if let Some(a) = attested {
+            args["attested_by"] = json!(a);
+        }
+        args
+    };
+    for label in [
+        "tool:goals-replicate-rivals@0.0.0",
+        "tool:goals-replicate-struct-slice@0.0.0",
+    ] {
+        let refused = call_raw(&mut server, "record_replication", claim(Some(label)));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("claims a tool check"),
+            "{refused}"
+        );
+    }
+    let logged = call_ok(&mut server, "record_replication", claim(None));
+    assert_eq!(logged["attempt"]["attested_by"], "agent:mcp");
+    let roads: Vec<&str> = logged["judgement"]["corroboration_roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !roads.contains(&"replication:rival_elimination"),
+        "{roads:?}"
+    );
+}
