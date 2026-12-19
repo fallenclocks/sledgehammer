@@ -43,6 +43,9 @@
 //! * [`screen`] reads the game's screen: the screens helper's input, the double read
 //!   that alone may call a screen known, the wait for a known screen while the game
 //!   boots, and the owner's `read-screen` check (`sledgehammer.autopilot-read-screen/1`).
+//! * [`recipe`] is the live recipe format (`sledgehammer.live-recipe/1`): a value hunt as
+//!   steps the model can change, checked against the run directions, and the starter
+//!   recipe for a value the directions list. The MCP server's `run_recipe` runs them.
 //! * [`report`] builds a run's report from its folder and the project: `report.json`
 //!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
 //!   It compares the goals with `goals-at-start.json`
@@ -86,6 +89,7 @@ pub mod playbook;
 pub mod policy;
 pub mod preflight;
 pub mod prompt;
+pub mod recipe;
 pub mod recon;
 pub mod report;
 pub mod roads;
@@ -103,11 +107,11 @@ pub mod trust;
 #[must_use]
 pub fn stage_for_tool(tool: &str) -> &'static str {
     match tool {
-        "plan_live_check" => "S5",
+        "plan_live_check" | "recipe_starter" => "S5",
         "trace_confirm" => "S7",
         "request_approval" | "check_approvals" | "hold_goal" | "approve_goal" => "S8",
         "export_preview" => "S9",
-        "read_screen" => "S6",
+        "read_screen" | "run_recipe" => "S6",
         "autopilot_status" => journal::RUN_STAGE,
         t if t.starts_with("live_") || t.starts_with("session_") => "S6",
         _ => "S4",

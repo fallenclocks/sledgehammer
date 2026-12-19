@@ -594,7 +594,8 @@ fn the_content_check_keeps_the_scripts_lists() {
 #[test]
 fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
     use sledgehammer_autopilot::{
-        cli, consent, fixture, live_session, playbook, policy, recon, report, saves, score, trust,
+        cli, consent, fixture, live_session, playbook, policy, recipe, recon, report, saves, score,
+        trust,
     };
     for schema in [
         consent::CONSENT_REQUEST_SCHEMA,
@@ -610,6 +611,8 @@ fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
         fixture::FIXTURE_KEY_SCHEMA,
         score::SCORE_SCHEMA,
         cli::PLAN_SCHEMA,
+        recipe::RECIPE_SCHEMA,
+        recipe::RECIPE_RESULT_SCHEMA,
     ] {
         let kind = schema
             .strip_prefix("sledgehammer.")
