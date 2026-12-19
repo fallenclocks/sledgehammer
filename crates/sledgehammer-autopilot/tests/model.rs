@@ -15,11 +15,11 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{ModelBackend, NoneBackend, EMPTY_MCP_FILE, MCP_FILE};
 use sledgehammer_autopilot::harness::{Run, RunEnd, RunOptions, LEAD_SESSION_STEP};
 use sledgehammer_autopilot::helper::{HelperCall, Outcome, READ_SCREEN_SCHEMA};
-use sledgehammer_autopilot::journal::{self, Entry, Status};
+use sledgehammer_autopilot::journal::{self, CrashAt, Entry, Status};
 use sledgehammer_autopilot::lead::{backend_of, call_helper, REFUSAL_HOLD_STEP};
 use sledgehammer_autopilot::prompt::STARTING_PROMPT;
 use sledgehammer_autopilot::recon::mcp_server_file;
-use sledgehammer_autopilot::rundir::RunStatus;
+use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
 use sledgehammer_discover::goals::{open_or_init_project, save_to_project, GoalStatus};
 use sledgehammer_discover::offline::{run as run_offline, Options as OfflineOptions};
 
@@ -364,6 +364,71 @@ fn a_refusal_holds_the_goal_and_the_next_session_gets_the_same_prompt() {
     assert!(second.contains("ui.map.open: the model refused"));
     assert!(second.contains("lead session 2"));
     assert_eq!(args_of(&dir, 0), args_of(&dir, 1));
+}
+
+#[test]
+fn a_hold_lost_between_the_refusal_and_the_hold_is_redone_on_resume() {
+    let refusing_run = |w: &World| {
+        index_project(w);
+        let run = new_run(w);
+        let dir = run.dir().path().to_path_buf();
+        script_journal(&dir, 0, &tool_call("ui.map.open"));
+        script(&dir, 0, REFUSAL, 0);
+        script(&dir, 1, &ok_result(0.1), 0);
+        run
+    };
+    // Where the hold's journal line falls, from a run that is not cut.
+    let hold_seq = {
+        let w = world("", "");
+        let run = refusing_run(&w);
+        assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+        entries(&run)
+            .iter()
+            .find(|e| e.step == REFUSAL_HOLD_STEP)
+            .unwrap()
+            .seq
+    };
+
+    let w = world("", "");
+    let mut run = refusing_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    let goals_file = w.project.join("goals.json");
+    let goals_before = fs::read(&goals_file).unwrap();
+    run.set_crash_at(Some(CrashAt {
+        seq: hold_seq,
+        torn: false,
+    }));
+    assert!(run.drive().unwrap_err().contains("simulated crash"));
+    drop(run);
+    // The process died after the `refused` line and before the hold reached goals.json.
+    fs::write(&goals_file, &goals_before).unwrap();
+
+    let run = Run::open(RunDir::open(&dir).unwrap(), &opts(&w.root)).unwrap();
+    assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let goal = catalog.get("ui.map.open").unwrap();
+    assert_eq!(goal.status, GoalStatus::Held);
+    let refused = lead_lines(&run)[0].clone();
+    assert_eq!(refused.status, Status::Refused);
+    assert!(goal
+        .hold_reason
+        .as_deref()
+        .unwrap()
+        .contains(&format!("journal line {}", refused.seq)));
+
+    // One hold, journaled before the next session starts; that session sees the held goal.
+    let all = entries(&run);
+    let holds: Vec<&Entry> = all.iter().filter(|e| e.step == REFUSAL_HOLD_STEP).collect();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].status, Status::Refused);
+    assert_eq!(holds[0].goal.as_deref(), Some("ui.map.open"));
+    let second_start = all
+        .iter()
+        .filter(|e| e.step == LEAD_SESSION_STEP && e.status == Status::Started)
+        .nth(1)
+        .unwrap();
+    assert!(holds[0].seq < second_start.seq);
+    assert!(stdin_of(&dir, 1).contains("ui.map.open: the model refused"));
 }
 
 #[test]

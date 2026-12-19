@@ -10,7 +10,7 @@
 //! | succeeds | journals it `done`; the step is finished |
 //! | ends on a usage or rate limit | journals it `refused` with the reason and pauses the run; `run` resumes it |
 //! | hits `--max-budget-usd` | journals it `refused` and stops the run: the cap is reached |
-//! | refuses (stop reason `refusal`) | journals it `refused`, holds the goal of its last journaled tool call with the reason and journals that as `refusal_hold`, then starts a new session with the same starting prompt. With no goal in progress the run stops |
+//! | refuses (stop reason `refusal`) | journals it `refused`, holds the goal of its last journaled tool call with the reason and journals that as `refusal_hold`, then starts a new session with the same starting prompt. With no goal in progress the run stops. A run that died between the `refused` line and the hold redoes the hold when it resumes, before any new session |
 //! | crashes (no result line, unreadable output, an error result) | journals it `failed` and a crash line; two crashes stop the run |
 //! | runs past `[model] session_seconds` | kills it, then the same as a crash |
 //!
@@ -108,14 +108,73 @@ fn hold(run: &Run, goal: &str, reason: &str) -> Result<(), String> {
     save_to_project(project, &catalog)
 }
 
-/// The goal of the last tool call this session journaled, if any.
-fn goal_in_progress(entries: &[Entry], after_seq: u64) -> Option<String> {
+/// The goal of the last tool call journaled between a session's `started` line
+/// (`after_seq`) and the line that ended it (`before_seq`), if any.
+fn goal_in_progress(entries: &[Entry], after_seq: u64, before_seq: u64) -> Option<String> {
     entries
         .iter()
         .rev()
+        .filter(|e| e.seq < before_seq)
         .take_while(|e| e.seq > after_seq)
         .find(|e| e.step == TOOL_CALL_STEP && e.goal.is_some())
         .and_then(|e| e.goal.clone())
+}
+
+/// The note that starts a session's `refused` line when the model refused (a usage limit
+/// or the budget also ends a session `refused`, with other notes).
+const REFUSAL_NOTE: &str = "refusal: the model's stop reason was refusal";
+
+/// A refusal whose hold the journal does not show: the last lead session ended `refused`
+/// on a refusal and no `refusal_hold` line follows, because the run died in between.
+/// Returns the `refused` line's seq and its session's `started` line's seq.
+fn refusal_without_hold(entries: &[Entry]) -> Option<(u64, u64)> {
+    let (i, refused) = entries.iter().enumerate().rev().find(|(_, e)| {
+        e.stage == LEAD_STAGE && e.step == LEAD_SESSION_STEP && e.status != Status::Started
+    })?;
+    let refusal = refused.status == Status::Refused
+        && refused
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(REFUSAL_NOTE));
+    if !refusal || entries[i + 1..].iter().any(|e| e.step == REFUSAL_HOLD_STEP) {
+        return None;
+    }
+    let started = entries[..i]
+        .iter()
+        .rev()
+        .find(|e| e.status == Status::Started && e.key() == refused.key())
+        .map_or(0, |e| e.seq);
+    Some((refused.seq, started))
+}
+
+/// Holds the goal a refused session was working on and journals the hold, or stops the
+/// run when there was none or it cannot be held. `refused_seq` is the session's `refused`
+/// line and `started_seq` its `started` line; the goal comes from the journal between them.
+/// Returns `Some(end)` when the run stopped.
+fn hold_after_refusal(
+    run: &Run,
+    refused_seq: u64,
+    started_seq: u64,
+) -> Result<Option<Option<RunEnd>>, String> {
+    let entries = journal::read(run.journal().path())?.entries;
+    let Some(goal) = goal_in_progress(&entries, started_seq, refused_seq) else {
+        let reason = "the lead model refused with no goal in progress".to_owned();
+        return run.stop_with(reason).map(Some);
+    };
+    let reason = format!(
+        "the model refused to continue work on this goal (stop reason refusal); held by the harness, and the request was not reworded or retried (journal line {refused_seq})"
+    );
+    if let Err(e) = hold(run, &goal, &reason) {
+        return run
+            .stop_with(format!("cannot hold {goal} after a refusal: {e}"))
+            .map(Some);
+    }
+    run.journal().append(
+        NewEntry::new("S8", REFUSAL_HOLD_STEP, Status::Refused)
+            .goal(Some(&goal))
+            .note(reason),
+    )?;
+    Ok(None)
 }
 
 fn elapsed_ms(t0: Instant) -> u64 {
@@ -142,6 +201,13 @@ pub fn drive(run: &Run) -> Result<Option<RunEnd>, String> {
         Ok(b) => b,
         Err(e) => return run.stop_with(format!("the lead session cannot start: {e}")),
     };
+    // A run that died between a refused session and its hold redoes the hold first.
+    let entries = journal::read(run.journal().path())?.entries;
+    if let Some((refused_seq, started_seq)) = refusal_without_hold(&entries) {
+        if let Some(end) = hold_after_refusal(run, refused_seq, started_seq)? {
+            return Ok(end);
+        }
+    }
     let max = run.mission().model.max_sessions;
     let timeout = Duration::from_secs(run.mission().model.session_seconds);
     let cap = run.mission().settings.model_usd;
@@ -243,30 +309,10 @@ fn settle(
             run.halt(&halt).map(|e| Some(Some(e)))
         }
         SessionOutcome::Refusal => {
-            let line = run.journal().append(end(
-                Status::Refused,
-                detail("refusal: the model's stop reason was refusal"),
-            ))?;
-            let entries = journal::read(run.journal().path())?.entries;
-            let Some(goal) = goal_in_progress(&entries, started.seq) else {
-                let reason = "the lead model refused with no goal in progress".to_owned();
-                return run.stop_with(reason).map(|e| e.map(Some));
-            };
-            let reason = format!(
-                "the model refused to continue work on this goal (stop reason refusal); held by the harness, and the request was not reworded or retried (journal line {})",
-                line.seq
-            );
-            if let Err(e) = hold(run, &goal, &reason) {
-                return run
-                    .stop_with(format!("cannot hold {goal} after a refusal: {e}"))
-                    .map(|e| e.map(Some));
-            }
-            run.journal().append(
-                NewEntry::new("S8", REFUSAL_HOLD_STEP, Status::Refused)
-                    .goal(Some(&goal))
-                    .note(reason),
-            )?;
-            Ok(None)
+            let line = run
+                .journal()
+                .append(end(Status::Refused, detail(REFUSAL_NOTE)))?;
+            hold_after_refusal(run, line.seq, started.seq)
         }
         SessionOutcome::Crash(why) => {
             run.journal()

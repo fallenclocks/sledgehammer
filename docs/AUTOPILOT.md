@@ -190,7 +190,7 @@ A refusal is a stop reason `refusal` on an assistant message or on the result li
 2. holds the goal of the model's last journaled tool call in that session, through the same catalogue path `hold_goal` uses, with a reason that says the model refused and the request was not reworded or retried, and journals that as `refusal_hold` (`refused`, with the goal);
 3. starts a new session with the same starting prompt. The summary now lists the held goal; nothing is reworded to get around the refusal.
 
-A refusal with no goal in progress, or a goal that cannot be held, stops the run. A refusing helper answers `refused` and is never asked again.
+A refusal with no goal in progress, or a goal that cannot be held, stops the run. A run that died after the `refused` line and before the `refusal_hold` line redoes the hold when it resumes, before any new session: the goal comes from the journal (the last tool call of the refused session) and the hold is journaled as usual. A refusing helper answers `refused` and is never asked again.
 
 ### Helper calls
 
