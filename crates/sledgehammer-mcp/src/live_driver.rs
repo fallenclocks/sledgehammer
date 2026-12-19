@@ -18,7 +18,7 @@
 use serde_json::{json, Value};
 use sledgehammer_autopilot::launch::SessionKind;
 use sledgehammer_autopilot::live_session::{
-    end_reason, GameLink, LiveDriver, LiveError, LiveWorld, NoLink,
+    end_reason, ForeignInput, GameLink, LiveDriver, LiveError, LiveWorld, NoLink,
 };
 
 use crate::autopilot::AutopilotMode;
@@ -151,10 +151,46 @@ fn check_keys(args: &Value, allowed: &[&str], tool: &str) -> Result<(), LiveErro
     Ok(())
 }
 
+/// What a latched user-input guard did, for the model: the session is over and the run is
+/// paused, and the trial in progress (a directed session's, or a `live_play` script) is
+/// void.
+fn foreign_input_text(trip: &ForeignInput, voided: Option<String>) -> String {
+    let void = match (voided, trip.playing) {
+        (Some(line), _) => format!(" {line}."),
+        (None, true) => {
+            " The live_play script that was running is void: do not use its trace or its result."
+                .to_owned()
+        }
+        (None, false) => String::new(),
+    };
+    format!(
+        "foreign input: the owner touched the controls ({} input that Autopilot did not send). The live session was ended and the run is paused.{void} End your session now; the owner resumes the run with sledgehammer-autopilot run or Desktop's Resume",
+        trip.kind
+    )
+}
+
+/// Asks the game whether the user-input guard latched ([`LiveDriver::check_input_guard`]).
+/// When it did: the trial in progress is voided, and the text for the model comes back.
+fn guard_text(
+    mode: &mut AutopilotMode,
+    mut session: Option<&mut Session>,
+) -> Result<Option<(ForeignInput, String)>, LiveError> {
+    let trip = with_driver(mode, session.as_deref_mut(), |ctx, driver, link| {
+        driver.check_input_guard(ctx, link)
+    })?;
+    Ok(trip.map(|trip| {
+        let voided = session
+            .as_deref_mut()
+            .and_then(Session::directed_void_foreign_input);
+        let text = foreign_input_text(&trip, voided);
+        (trip, text)
+    }))
+}
+
 /// One live session tool call. `offered` is whether this server offers them.
 pub(crate) fn call(
     mode: &mut AutopilotMode,
-    session: Option<&mut Session>,
+    mut session: Option<&mut Session>,
     name: &str,
     args: &Value,
     offered: bool,
@@ -179,6 +215,15 @@ pub(crate) fn call(
         }
         "live_session_status" => {
             check_keys(args, &[], name)?;
+            if let Some((trip, text)) = guard_text(mode, session.as_deref_mut())? {
+                return Ok(json!({
+                    "up": false,
+                    "end_reason": end_reason::FOREIGN_INPUT,
+                    "foreign_input": { "kind": trip.kind, "first_ms": trip.first_ms, "events": trip.foreign_events },
+                    "ended": trip.ended,
+                    "next": text,
+                }));
+            }
             with_driver(mode, session, |ctx, driver, link| driver.status(ctx, link))
         }
         "live_session_end" => {
@@ -199,18 +244,28 @@ pub(crate) fn call(
 /// is noticed here.
 pub(crate) fn gate(
     mode: &mut AutopilotMode,
-    session: Option<&mut Session>,
+    mut session: Option<&mut Session>,
     name: &str,
 ) -> Option<String> {
     if is_session_tool(name) {
         return None;
     }
-    let up = with_driver(mode, session, |ctx, driver, link| driver.poll(ctx, link));
+    let up = with_driver(mode, session.as_deref_mut(), |ctx, driver, link| {
+        driver.poll(ctx, link)
+    });
     match up {
-        Ok(true) => None,
-        Ok(false) => Some(format!(
-            "{name} needs a live session: none is up. Start one with live_session_start (the owner's consent and the preflight come first)"
-        )),
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(format!(
+                "{name} needs a live session: none is up. Start one with live_session_start (the owner's consent and the preflight come first)"
+            ))
+        }
+        Err(e) => return Some(format!("{name} refused: {e}")),
+    }
+    // With `[settings] input_pause` the user-input guard is looked at on every live call.
+    match guard_text(mode, session) {
+        Ok(None) => None,
+        Ok(Some((_, text))) => Some(format!("{name} refused: {text}")),
         Err(e) => Some(format!("{name} refused: {e}")),
     }
 }

@@ -211,6 +211,10 @@ struct State {
     gone_after_shots: Option<u64>,
     /// The fake launcher's control folder: `end` there makes it exit.
     launcher: PathBuf,
+    /// The user-input guard, once the driver turned it on (`input_pause`).
+    guard: Option<Value>,
+    /// A `live_play` script is running (what `status` says).
+    playing: bool,
 }
 
 #[derive(Clone)]
@@ -248,7 +252,8 @@ impl Game {
                     "ok": true, "pid": w.pid, "module_base": "0x140000000", "exe_sha256": w.exe_sha,
                     "session": {
                         "input": true, "held": false, "trace": w.trace, "t_ms": w.clock,
-                        "screenshots": w.shots, "playing": false, "ended": w.ended,
+                        "screenshots": w.shots, "playing": w.playing, "ended": w.ended,
+                        "input_guard": w.guard,
                     },
                 }));
             }
@@ -293,6 +298,14 @@ impl Game {
                     })
                 }
                 "play_status" => w.last_play.clone(),
+                "input_guard" => {
+                    let g = json!({
+                        "on": req["on"], "latched": false, "foreign_events": 0,
+                        "first_ms": null, "kind": null
+                    });
+                    w.guard = Some(g.clone());
+                    json!({ "ok": true, "input_guard": g })
+                }
                 "end" => {
                     w.ended = true;
                     fs::create_dir_all(&w.launcher).unwrap();
@@ -501,6 +514,8 @@ fn world_with(tag: &str, model: &str, directions: bool) -> Fx {
         trace: root.join(format!("{stem}.shtrace")).display().to_string(),
         gone_after_shots: None,
         launcher: game_dir.join("fake-launcher"),
+        guard: None,
+        playing: false,
     })));
     let g = game.clone();
     server.set_live_link(Box::new(move |req: &Value| g.answer(req)));
@@ -831,4 +846,147 @@ fn read_screen_needs_a_model_and_run_directions() {
         assert!(why.contains(said), "{args}: {why}");
     }
     assert!(!fx.game.cmds().contains(&"screenshot".to_owned()));
+}
+
+// ---- the user-input guard (`[settings] input_pause`) ----
+
+/// The model line of a mission whose owner asked for the user-input guard.
+fn guarded_model() -> String {
+    format!(
+        "backend = \"claude-code\"\nclaude = {:?}\n\n[settings]\ninput_pause = true",
+        fake_claude().to_str().unwrap()
+    )
+}
+
+/// The session journal the directed session wrote for this test, as JSON.
+fn session_journal(fx: &Fx) -> Value {
+    let prefix = &fx._journal.0;
+    let path = fs::read_dir(".sledgehammer-local")
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .expect("the session journal")
+        .path();
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn foreign_input_voids_the_trial_ends_the_session_and_pauses_the_run() {
+    let mut fx = world_with("guard", &guarded_model(), true);
+    // The driver turned the guard on before any picture or input.
+    let cmds = fx.game.cmds();
+    assert_eq!(
+        cmds.iter().filter(|c| *c == "input_guard").count(),
+        1,
+        "{cmds:?}"
+    );
+    assert!(!fx.game.input_sent());
+    assert!(fx.game.with(|w| w.guard.clone()).unwrap()["on"] == json!(true));
+
+    fx.ok("read_screen", &json!({}));
+    fx.ok("session_confirm", &json!({ "state": "title" }));
+    let acted = fx.ok("session_act", &json!({ "action": "continue" }));
+    assert_eq!(acted["trial"], 0, "{acted}");
+    // Nobody touched anything: the live tools keep working.
+    fx.ok("live_status", &json!({}));
+    assert!(!fx.run_dir().join("pause").exists());
+
+    // A person touches the keyboard while the trial awaits its verdict.
+    fx.game.with(|w| {
+        w.guard = Some(json!({
+            "on": true, "latched": true, "foreign_events": 2, "first_ms": 4200, "kind": "keyboard"
+        }));
+    });
+    let plays = fx.game.cmds().iter().filter(|c| *c == "play").count();
+    let why = fx.refused("session_look", &json!({}));
+    assert!(
+        why.contains("foreign input: the owner touched the controls"),
+        "{why}"
+    );
+    assert!(
+        why.contains("trial 0 (continue)") && why.contains("void"),
+        "{why}"
+    );
+    assert!(why.contains("keyboard"), "{why}");
+    // Nothing else was sent, the session is over, and no key or position is named.
+    assert_eq!(
+        fx.game.cmds().iter().filter(|c| *c == "play").count(),
+        plays
+    );
+    assert!(fx.game.cmds().contains(&"end".to_owned()));
+    assert!(fx.game.with(|w| w.ended));
+
+    // The directed trial is void in its journal, and left out of the counted ones.
+    let j = session_journal(&fx);
+    assert_eq!(j["trials"][0]["voided"], true, "{j}");
+    assert_eq!(j["trials"][0]["counted"], false, "{j}");
+
+    // The run journal: a foreign_input line, the session end, no hazard.
+    let lines = fx.journal();
+    let foreign: Vec<_> = lines.iter().filter(|e| e.step == "foreign_input").collect();
+    assert_eq!(foreign.len(), 1);
+    assert_eq!(foreign[0].stage, "live");
+    let note = foreign[0].note.as_deref().unwrap();
+    assert!(
+        note.contains("keyboard") && note.contains("4200 ms"),
+        "{note}"
+    );
+    assert!(lines.iter().any(|e| e.step == "session_end"
+        && e.note
+            .as_deref()
+            .is_some_and(|n| n.contains("foreign_input"))));
+    assert!(!lines.iter().any(|e| e.step == HAZARD_STEP));
+
+    // The run is paused with the owner-facing note, so the lead ends its session.
+    let flag = fs::read_to_string(fx.run_dir().join("pause")).unwrap();
+    assert!(
+        flag.contains("foreign input: the owner touched the controls"),
+        "{flag}"
+    );
+    let why = fx.refused("live_status", &json!({}));
+    assert!(why.contains("paused"), "{why}");
+    let records = sledgehammer_autopilot::live_session::read_records(fx.run.dir()).unwrap();
+    assert_eq!(records[0].end_reason.as_deref(), Some("foreign_input"));
+}
+
+#[test]
+fn foreign_input_during_a_live_play_script_says_it_is_void() {
+    let mut fx = world_with("guard-play", &guarded_model(), true);
+    fx.ok("read_screen", &json!({}));
+    let peek = json!({ "script": { "name": "peek", "steps": [{ "marker": "peek" }, { "press": "M" }, { "wait_ms": 200 }] } });
+    fx.ok("live_play", &peek);
+    fx.game.with(|w| {
+        w.playing = true;
+        w.guard = Some(json!({
+            "on": true, "latched": true, "foreign_events": 1, "first_ms": 90, "kind": "mouse"
+        }));
+    });
+    // live_session_status sees it too, and answers with the end.
+    let st = fx.ok("live_session_status", &json!({}));
+    assert_eq!(st["up"], false, "{st}");
+    assert_eq!(st["end_reason"], "foreign_input", "{st}");
+    assert_eq!(st["foreign_input"]["kind"], "mouse", "{st}");
+    assert!(
+        st["next"]
+            .as_str()
+            .unwrap()
+            .contains("live_play script that was running is void"),
+        "{st}"
+    );
+    assert!(fx.run_dir().join("pause").exists());
+    assert_eq!(fx.game.cmds().iter().filter(|c| *c == "end").count(), 1);
+}
+
+#[test]
+fn without_input_pause_a_latched_guard_is_not_looked_at() {
+    let mut fx = world("no-guard");
+    assert!(!fx.game.cmds().contains(&"input_guard".to_owned()));
+    fx.game.with(|w| {
+        w.guard = Some(json!({
+            "on": true, "latched": true, "foreign_events": 9, "first_ms": 1, "kind": "mouse"
+        }));
+    });
+    fx.ok("live_status", &json!({}));
+    assert!(!fx.run_dir().join("pause").exists());
+    assert!(!fx.journal().iter().any(|e| e.step == "foreign_input"));
 }
