@@ -749,24 +749,7 @@ fn judge_decision(goal: &Goal) -> Decision {
 
 /// The fence's answer for the RVAs a goal's tools would touch.
 fn fence_refusal(fence: &Fence, goal: &Goal) -> Option<String> {
-    let cand = goal.candidate.as_ref()?;
-    let mut args = serde_json::Map::new();
-    if let Some(rva) = cand.rva {
-        args.insert("rva".into(), json!(format!("0x{rva:X}")));
-    }
-    if let Some(rva) = cand.fn_rva {
-        args.insert("fn_rva".into(), json!(format!("0x{rva:X}")));
-    }
-    let args = Value::Object(args);
-    fence
-        .check(&ToolCall {
-            tool: "first_pass",
-            args: &args,
-            live: false,
-            rva_is_offset: cand.kind == TargetKind::FieldOffset,
-        })
-        .err()
-        .map(|r| r.to_string())
+    fence.check_goal(goal).err().map(|r| r.to_string())
 }
 
 /// S4: the tool-run struct slice (`run_replication`).

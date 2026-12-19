@@ -18,7 +18,9 @@ use serde_json::Value;
 use sledgehammer_discover::engine_pack::identify::{HazardVerdict, IdentifyReport};
 use sledgehammer_discover::engine_pack::pack::Role;
 use sledgehammer_discover::engine_pack::Pack;
+use sledgehammer_discover::goals::Goal;
 use sledgehammer_discover::goals_ops::{is_forbidden_answer_key_path, parse_rva_value};
+use sledgehammer_scan::TargetKind;
 
 use crate::mission::{normalize, Consent, Mission};
 use crate::recon::{InstallScan, ReconReport, RvaRange};
@@ -357,14 +359,46 @@ pub struct ToolCall<'a> {
     pub args: &'a Value,
     /// The tool reads or drives the running game (a live, session or free-play tool).
     pub live: bool,
-    /// The call's `rva` arguments are field offsets (a `field_offset` goal), not RVAs.
+    /// The call's top-level `rva` is a field offset, not an RVA. The fence honours it only
+    /// for [`FIELD_OFFSET_TOOL`], and callers set it only from the goal's stored kind in
+    /// `goals.json`, never from the call's own arguments. Every other RVA argument, nested
+    /// ones included, is fenced.
     pub rva_is_offset: bool,
 }
+
+/// The one tool whose top-level `rva` may be a field offset: `propose_candidate`, for a goal
+/// whose stored kind is `field_offset`.
+pub const FIELD_OFFSET_TOOL: &str = "propose_candidate";
+
+/// Tools that read code at a goal's address. Besides their arguments, the fence checks the
+/// stored candidate of the goal they name (reloaded from `goals.json`, see
+/// [`Fence::check_goal`]); `verify_candidates` with no goal verifies every goal with a
+/// candidate, so all of those are checked. Tools that only read a goal's status
+/// (`goals_list`, `goal_brief`, `judge_goal`, `autopilot_status`) are not on this list.
+pub const GOAL_CODE_TOOLS: [&str; 7] = [
+    "decompile_target",
+    "function_inspect",
+    "struct_slice",
+    "verify_candidates",
+    "run_replication",
+    "propose_candidate",
+    "approve_goal",
+];
 
 /// Argument names that carry an RVA: `rva` and every name ending in `_rva`.
 #[must_use]
 pub fn is_rva_key(key: &str) -> bool {
     key == "rva" || key.ends_with("_rva")
+}
+
+/// Argument names that carry a list of RVAs: `rivals`, `rvas` and every name ending in
+/// `_rivals` or `_rvas`. A bare string or number in such a list is fenced as an RVA
+/// (objects in it carry their own `rva`).
+#[must_use]
+pub fn is_rva_list_key(key: &str) -> bool {
+    ["rivals", "rvas"]
+        .iter()
+        .any(|n| key == *n || key.ends_with(&format!("_{n}")))
 }
 
 /// Argument names that carry a file or folder path.
@@ -440,26 +474,58 @@ impl Fence {
                 ),
             });
         }
-        self.walk(call, call.args)
+        self.walk(call, call.args, true)
     }
 
-    fn walk(&self, call: &ToolCall<'_>, value: &Value) -> Result<(), FenceRefusal> {
+    /// Checks the stored addresses of a goal whose code a tool reads: its candidate's
+    /// address, unless the goal and its candidate are both a field offset, and the
+    /// candidate's function. A goal with no candidate passes.
+    ///
+    /// # Errors
+    /// The protected-code rule, when one of them lies inside an opaque range.
+    pub fn check_goal(&self, goal: &Goal) -> Result<(), FenceRefusal> {
+        let Some(cand) = goal.candidate.as_ref() else {
+            return Ok(());
+        };
+        let offset = goal.kind == TargetKind::FieldOffset && cand.kind == TargetKind::FieldOffset;
+        if let Some(rva) = cand.rva.filter(|_| !offset) {
+            self.check_rva(&format!("goal {}'s candidate", goal.id), &rva.into())?;
+        }
+        if let Some(rva) = cand.fn_rva {
+            self.check_rva(
+                &format!("goal {}'s candidate function", goal.id),
+                &rva.into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn walk(&self, call: &ToolCall<'_>, value: &Value, top: bool) -> Result<(), FenceRefusal> {
         match value {
             Value::Object(map) => {
                 for (key, v) in map {
-                    if is_rva_key(key) && !(key == "rva" && call.rva_is_offset) {
+                    let offset =
+                        top && key == "rva" && call.rva_is_offset && call.tool == FIELD_OFFSET_TOOL;
+                    if is_rva_key(key) && !offset {
                         self.check_rva(key, v)?;
+                    }
+                    if is_rva_list_key(key) {
+                        for item in v.as_array().into_iter().flatten() {
+                            if !item.is_object() {
+                                self.check_rva(key, item)?;
+                            }
+                        }
                     }
                     if is_path_key(key) {
                         if let Some(s) = v.as_str() {
                             self.check_path(key, s)?;
                         }
                     }
-                    self.walk(call, v)?;
+                    self.walk(call, v, false)?;
                 }
                 Ok(())
             }
-            Value::Array(items) => items.iter().try_for_each(|v| self.walk(call, v)),
+            Value::Array(items) => items.iter().try_for_each(|v| self.walk(call, v, false)),
             _ => Ok(()),
         }
     }

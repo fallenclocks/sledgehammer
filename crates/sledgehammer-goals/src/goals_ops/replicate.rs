@@ -223,8 +223,11 @@ impl GoalWorkspace {
     /// (`[{ "rva": "0x..." }]`). Returns the report and the goal's judgement after it.
     ///
     /// # Errors
-    /// Same as [`Self::run_replication`], and for malformed arguments.
+    /// Same as [`Self::run_replication`], and for malformed arguments: a rival must be an
+    /// object with exactly one key, `rva`, so every address the tool reads sits where the
+    /// Autopilot fence looks for one.
     pub fn run_replication_tool(&mut self, args: &Value) -> Result<Value, String> {
+        const RIVAL_SHAPE: &str = "rivals entries must be { \"rva\": \"0x...\" } objects";
         let goal_id = super::str_arg(args, "goal_id")?.to_owned();
         let strategy = ReplicationStrategy::parse(super::str_arg(args, "strategy")?)?;
         let mut rivals = Vec::new();
@@ -232,11 +235,12 @@ impl GoalWorkspace {
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) => {
                 for item in items {
-                    let raw = item.get("rva").unwrap_or(item);
-                    rivals.push(
-                        parse_rva_value(raw)
-                            .ok_or("rivals entries must be { \"rva\": \"0x...\" } objects")?,
-                    );
+                    let entry = item
+                        .as_object()
+                        .filter(|o| o.len() == 1)
+                        .and_then(|o| o.get("rva"))
+                        .ok_or(RIVAL_SHAPE)?;
+                    rivals.push(parse_rva_value(entry).ok_or(RIVAL_SHAPE)?);
                 }
             }
             Some(_) => return Err("rivals must be an array of { \"rva\": \"0x...\" }".into()),

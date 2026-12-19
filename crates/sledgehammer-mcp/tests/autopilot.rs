@@ -706,6 +706,291 @@ fn run_replication_is_journaled_and_fenced_by_the_goals_own_addresses() {
     assert!(!project.join(APPROVALS_DIR).join(REPLICATIONS_FILE).exists());
 }
 
+/// Gives `goal` a lead at `rva` (and `fn_rva`), as an earlier session or the owner could
+/// have left it in `goals.json`.
+fn seed_candidate(root: &Path, goal: &str, kind: TargetKind, rva: u32, fn_rva: Option<u32>) {
+    let project = root.join("project");
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .propose_lead(
+            goal,
+            GoalCandidate {
+                kind,
+                rva: Some(rva),
+                fn_rva,
+                signatures: Vec::new(),
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.".into(),
+                ),
+            },
+            vec![EvidenceItem {
+                id: "ev-seed".into(),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: "Seen where the goal says it is".into(),
+                source_ref: format!("fn:0x{:08X}", fn_rva.unwrap_or(rva)),
+                build: file_sha256(&exe),
+                project_revision: None,
+                target_value: Some(rva),
+                stale: false,
+                attested_by: Some(Attestation::agent("test-agent").unwrap()),
+            }],
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+}
+
+/// Adds the field goal `player.money`, as the RPG starter pack has.
+fn add_field_goal(root: &Path) {
+    let project = root.join("project");
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .add_custom_goal(
+            Some("player.money"),
+            "Money",
+            "The player's money field",
+            None,
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+}
+
+fn refused_by_fence(r: &Value) -> bool {
+    is_error(r) && text(r).contains("fence refused") && text(r).contains("protected_code")
+}
+
+#[test]
+fn the_model_cannot_turn_an_rva_into_a_field_offset() {
+    let (_tmp, root, fx, run, mut s) = session("[settings]\nredact = false\n");
+    add_field_goal(&root);
+    let packed = format!("0x{:X}", fx.packed_rva + 0x40);
+    let map = format!("0x{:X}", fx.fn_map_open);
+    let calls = [
+        (
+            "function_inspect",
+            json!({ "rva": packed, "kind": "field" }),
+        ),
+        (
+            "function_inspect",
+            json!({ "rva": packed, "kind": "field_offset" }),
+        ),
+        (
+            "function_inspect",
+            json!({ "rva": packed, "goal_id": "player.money" }),
+        ),
+        (
+            "decompile_target",
+            json!({ "rva": packed, "kind": "field" }),
+        ),
+        (
+            "decompile_target",
+            json!({ "rva": packed, "goal_id": "player.money" }),
+        ),
+        (
+            "struct_slice",
+            json!({ "function_rva": packed, "goal_id": "player.money", "kind": "field" }),
+        ),
+        (
+            "request_approval",
+            json!({
+                "goal_id": "player.money", "summary": "The money field, ready for the owner.",
+                "rival_options": [{ "rva": packed, "label": "rival", "summary": "a rival" }]
+            }),
+        ),
+        // Only the goal's stored kind makes `rva` an offset: this goal is a function.
+        (
+            "propose_candidate",
+            json!({
+                "goal_id": "ui.map.open", "kind": "field_offset", "rva": packed,
+                "counterevidence": "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.",
+                "evidence": [{ "kind": "static_anchor", "summary": "here", "source_ref": format!("fn:{packed}") }]
+            }),
+        ),
+    ];
+    for (tool, args) in &calls {
+        let r = call(&mut s, tool, args);
+        assert!(refused_by_fence(&r), "{tool} {args}: {r}");
+    }
+
+    // A field goal's own offset is not an RVA when the model proposes it, but its writer
+    // function is.
+    let offset = json!({
+        "goal_id": "player.money", "rva": packed, "fn_rva": map,
+        "counterevidence": "Checked the duplicate functions at 0x1280 and 0x12C0; neither writes the field.",
+        "evidence": [{ "kind": "static_anchor", "summary": "here", "source_ref": format!("fn:{map}") }]
+    });
+    let r = call(&mut s, "propose_candidate", &offset);
+    assert!(!is_error(&r), "{r}");
+    let mut writer_packed = offset.clone();
+    writer_packed["fn_rva"] = json!(packed);
+    writer_packed["rva"] = json!("0x40");
+    assert!(refused_by_fence(&call(
+        &mut s,
+        "propose_candidate",
+        &writer_packed
+    )));
+    // Tools that name the field goal are fenced by its writer function, not by its offset.
+    let r = call(
+        &mut s,
+        "function_inspect",
+        &json!({ "rva": map, "goal_id": "player.money" }),
+    );
+    assert!(!is_error(&r), "{r}");
+
+    let refused = journal_lines(&run)
+        .iter()
+        .filter(|e| e.status == Status::Refused)
+        .count();
+    assert_eq!(refused, calls.len() + 1);
+    assert!(!root
+        .join("project")
+        .join(APPROVALS_DIR)
+        .join(REQUESTS_FILE)
+        .exists());
+}
+
+#[test]
+fn rivals_are_fenced_wherever_the_tool_reads_them() {
+    let (_tmp, root, fx, _run, mut s) = session("[settings]\nredact = false\n");
+    seed_leads(&root, &fx, &["ui.map.open"], false);
+    let project = root.join("project");
+    let replications = || {
+        fs::read_to_string(project.join(APPROVALS_DIR).join(REPLICATIONS_FILE))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = replications();
+    let packed = fx.packed_rva + 0x40;
+    for rivals in [
+        json!([format!("0x{packed:X}")]),
+        json!([packed]),
+        json!([{ "rva": format!("0x{packed:X}") }]),
+    ] {
+        let args =
+            json!({ "goal_id": "ui.map.open", "strategy": "rival_elimination", "rivals": rivals });
+        let r = call(&mut s, "run_replication", &args);
+        assert!(refused_by_fence(&r), "{args}: {r}");
+    }
+    assert_eq!(replications(), before);
+
+    // The tool itself takes rivals only as objects, outside a run too.
+    let mut plain = GoalsServer::open({
+        let mut cfg = GoalsConfig::offline(project.clone());
+        cfg.exe_path = Some(root.join("game").join(EXE));
+        cfg
+    })
+    .unwrap();
+    let helper = format!("0x{:X}", fx.fn_map_open + 0x60);
+    let r = call(
+        &mut plain,
+        "run_replication",
+        &json!({ "goal_id": "ui.map.open", "strategy": "rival_elimination", "rivals": [helper] }),
+    );
+    assert!(is_error(&r), "{r}");
+    assert!(text(&r).contains("objects"), "{r}");
+    assert_eq!(replications(), before);
+}
+
+#[test]
+fn tools_that_read_code_at_a_goal_are_fenced_by_its_stored_addresses() {
+    let (_tmp, root, fx, _run, mut s) = session("[settings]\nredact = false\n");
+    add_field_goal(&root);
+    let packed = fx.packed_rva + 0x40;
+    let map = format!("0x{:X}", fx.fn_map_open);
+    // A function lead inside the packed section, and a field whose writer lies there.
+    seed_candidate(&root, "ui.map.open", TargetKind::Function, packed, None);
+    seed_candidate(
+        &root,
+        "player.money",
+        TargetKind::FieldOffset,
+        0x40,
+        Some(packed),
+    );
+    let evidence =
+        json!([{ "kind": "static_anchor", "summary": "here", "source_ref": format!("fn:{map}") }]);
+    for goal in ["ui.map.open", "player.money"] {
+        for (tool, args) in [
+            ("decompile_target", json!({ "rva": map, "goal_id": goal })),
+            ("function_inspect", json!({ "rva": map, "goal_id": goal })),
+            (
+                "struct_slice",
+                json!({ "function_rva": map, "goal_id": goal }),
+            ),
+            ("verify_candidates", json!({ "goal_id": goal })),
+            (
+                "run_replication",
+                json!({ "goal_id": goal, "strategy": "orthogonal_signature" }),
+            ),
+            (
+                "propose_candidate",
+                json!({
+                    "goal_id": goal, "rva": map,
+                    "counterevidence": "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.",
+                    "evidence": evidence
+                }),
+            ),
+            ("approve_goal", approve_args(goal)),
+        ] {
+            let r = call(&mut s, tool, &args);
+            assert!(refused_by_fence(&r), "{tool} {goal}: {r}");
+        }
+        // Reading a goal's status stays allowed.
+        for (tool, args) in [
+            ("goals_list", json!({})),
+            ("goal_brief", json!({ "goal_id": goal })),
+            ("judge_goal", json!({ "goal_id": goal })),
+            ("autopilot_status", json!({})),
+        ] {
+            let r = call(&mut s, tool, &args);
+            assert!(!is_error(&r), "{tool} {goal}: {r}");
+        }
+    }
+    // Verifying every goal at once touches the packed lead too.
+    assert!(refused_by_fence(&call(
+        &mut s,
+        "verify_candidates",
+        &json!({})
+    )));
+
+    // The addresses come from goals.json as it is now, not as the server opened it.
+    seed_candidate(
+        &root,
+        "core.frame_tick",
+        TargetKind::Function,
+        fx.fn_map_open,
+        None,
+    );
+    let r = call(
+        &mut s,
+        "function_inspect",
+        &json!({ "rva": map, "goal_id": "core.frame_tick" }),
+    );
+    assert!(!is_error(&r), "{r}");
+    let (mut catalog, _) = open_or_init_project(&root.join("project")).unwrap();
+    catalog
+        .get_mut("core.frame_tick")
+        .unwrap()
+        .candidate
+        .as_mut()
+        .unwrap()
+        .rva = Some(packed);
+    save_to_project(&root.join("project"), &catalog).unwrap();
+    assert!(refused_by_fence(&call(
+        &mut s,
+        "function_inspect",
+        &json!({ "rva": map, "goal_id": "core.frame_tick" }),
+    )));
+}
+
 #[test]
 fn pause_and_stop_flags_end_the_session() {
     let (_tmp, _root, _fx, run, mut s) = session("");

@@ -25,7 +25,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use sledgehammer_autopilot::fence::{Fence, ToolCall};
+use sledgehammer_autopilot::fence::{Fence, ToolCall, FIELD_OFFSET_TOOL, GOAL_CODE_TOOLS};
 use sledgehammer_autopilot::journal::{
     hash_value, CrashAt, Entry, Follower, Journal, NewEntry, Status, TOOL_CALL_STEP,
 };
@@ -38,7 +38,9 @@ use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
 use sledgehammer_autopilot::stage_for_tool;
 use sledgehammer_autopilot::stop::{self, Halt, StopInputs, MAX_CRASHES, MAX_MISSES};
 use sledgehammer_autopilot::trust::{self, TrustEvent};
+use sledgehammer_discover::approvals::load_approval_queue;
 use sledgehammer_discover::attest::Attestation;
+use sledgehammer_discover::goals::Goal;
 use sledgehammer_discover::model_approval::{
     record_model_approval, ModelApprovalInput, MAX_MODEL_NOTES, MODEL_NOTE_CHARS,
     MODEL_REASON_CHARS,
@@ -368,6 +370,17 @@ fn is_live_tool(name: &str) -> bool {
     name.starts_with("live_") || name.starts_with("session_")
 }
 
+/// What the fence reads from the project for one call (see `GoalsServer::stored_fence`).
+#[derive(Debug, Default)]
+struct StoredFence {
+    /// The call's top-level `rva` is a field offset.
+    rva_is_offset: bool,
+    /// The goals whose stored addresses the tool reads.
+    goals: Vec<Goal>,
+    /// The rivals the named goal's open approval requests list.
+    rivals: Vec<u32>,
+}
+
 impl GoalsServer {
     /// A test seam: this server's journal dies at a line, as if its process did.
     #[doc(hidden)]
@@ -377,43 +390,57 @@ impl GoalsServer {
         }
     }
 
-    /// Whether `rva` arguments of this call are field offsets: the call names a field
-    /// kind, or names no kind and its goal is a field-offset goal.
-    fn rva_is_offset(&mut self, args: &Value, goal: Option<&str>) -> bool {
-        let kind = args
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(|k| k.trim().to_ascii_lowercase());
-        match kind.as_deref() {
-            Some("field_offset" | "field") => true,
-            Some("function" | "fn" | "data" | "global" | "vtable") => false,
-            _ => goal.is_some_and(|id| {
-                self.workspace
-                    .catalog_mut()
-                    .get(id)
-                    .is_some_and(|g| g.kind == TargetKind::FieldOffset)
-            }),
+    /// What the fence needs from `goals.json` for one call, reloaded now: the goal may have
+    /// changed since the server opened (the harness and the owner write `goals.json` too),
+    /// and an old candidate must not decide the fence. Nothing here comes from the call's
+    /// own arguments but the goal it names.
+    ///
+    /// For a tool on [`GOAL_CODE_TOOLS`]: whether the call's top-level `rva` is a field
+    /// offset (only `propose_candidate` on a goal stored as `field_offset`), and the goals
+    /// whose stored addresses the fence checks (the named goal; for `verify_candidates`
+    /// with no goal, every goal with a candidate). For `run_replication`, also the rivals
+    /// the named goal's approval requests list, which the rival check reads.
+    fn stored_fence(&mut self, tool: &str, args: &Value) -> Result<StoredFence, String> {
+        let mut out = StoredFence::default();
+        if !GOAL_CODE_TOOLS.contains(&tool) {
+            return Ok(out);
         }
-    }
-
-    /// The RVAs a goal's tools would touch, as fence arguments: its candidate's address
-    /// (unless that is a field offset) and its function.
-    fn goal_rvas(&mut self, goal: Option<&str>) -> Option<Value> {
-        // The goal may have changed since the server opened (the harness and the owner
-        // write `goals.json` too), and an old candidate must not decide the fence.
-        self.workspace.reload_goals().ok()?;
-        let g = self.workspace.catalog_mut().get(goal?)?;
-        let cand = g.candidate.as_ref()?;
-        let mut out = serde_json::Map::new();
-        if cand.kind != TargetKind::FieldOffset {
-            if let Some(rva) = cand.rva {
-                out.insert("goal_rva".into(), json!(format!("0x{rva:X}")));
+        self.workspace.reload_goals().map_err(|e| {
+            format!("goals.json cannot be read, so the fence cannot check this call: {e}")
+        })?;
+        let named = args.get("goal_id").and_then(Value::as_str).map(str::trim);
+        let catalog = self.workspace.catalog_mut();
+        out.goals = match named {
+            Some(id) => catalog.get(id).cloned().into_iter().collect(),
+            None if tool == "verify_candidates" => catalog
+                .goals
+                .iter()
+                .filter(|g| g.candidate.is_some())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        out.rva_is_offset = tool == FIELD_OFFSET_TOOL
+            && named.is_some()
+            && out
+                .goals
+                .first()
+                .is_some_and(|g| g.kind == TargetKind::FieldOffset);
+        if tool == "run_replication" {
+            if let Some(goal) = out.goals.first() {
+                let queue = load_approval_queue(self.workspace.project_dir()).map_err(|e| {
+                    format!("the approval queue cannot be read, so the fence cannot check this call: {e}")
+                })?;
+                out.rivals = queue
+                    .pending_clear
+                    .iter()
+                    .chain(&queue.pending_needs_decision)
+                    .filter(|r| r.goal_id == goal.id)
+                    .flat_map(|r| r.rival_options.iter().map(|o| o.rva))
+                    .collect();
             }
         }
-        if let Some(rva) = cand.fn_rva {
-            out.insert("goal_fn_rva".into(), json!(format!("0x{rva:X}")));
-        }
-        Some(Value::Object(out))
+        Ok(out)
     }
 
     /// `tools/call` in autopilot mode.
@@ -432,12 +459,7 @@ impl GoalsServer {
             .and_then(Value::as_str)
             .filter(|g| !g.is_empty() && g.len() <= 200 && !g.chars().any(char::is_control))
             .map(str::to_owned);
-        let rva_is_offset = self.rva_is_offset(&args, goal.as_deref());
-        let goal_rvas = if name == "run_replication" {
-            self.goal_rvas(goal.as_deref())
-        } else {
-            None
-        };
+        let stored = self.stored_fence(&name, &args);
         let Some(mode) = self.autopilot.as_mut() else {
             return self.run_tool(params);
         };
@@ -485,25 +507,38 @@ impl GoalsServer {
                 );
                 return Self::refuse(mode, &started, &text);
             }
-            // `run_replication` names a goal, not an address: the fence looks at the
-            // goal's own function RVAs as well, so it never works inside an opaque range.
-            let fenced = goal_rvas.as_ref().map_or_else(
-                || args.clone(),
-                |extra| {
-                    let mut merged = args.clone();
-                    if let (Some(m), Some(e)) = (merged.as_object_mut(), extra.as_object()) {
-                        m.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
-                    }
-                    merged
-                },
-            );
+            // The arguments, then what the tool reads from the project: the stored
+            // addresses of the goals whose code it reads, and the rivals it takes from the
+            // goal's approval requests. A tool that names a goal, not an address, never
+            // works inside an opaque range either.
+            let stored = match stored {
+                Ok(s) => s,
+                Err(e) => return Self::refuse(mode, &started, &e),
+            };
             let call = ToolCall {
                 tool: &name,
-                args: &fenced,
+                args: &args,
                 live: is_live_tool(&name),
-                rva_is_offset,
+                rva_is_offset: stored.rva_is_offset,
             };
-            if let Err(refusal) = mode.fence.check(&call) {
+            let rivals = json!({ "approval_request_rivals": stored.rivals });
+            let checked = mode
+                .fence
+                .check(&call)
+                .and_then(|()| {
+                    stored
+                        .goals
+                        .iter()
+                        .try_for_each(|g| mode.fence.check_goal(g))
+                })
+                .and_then(|()| {
+                    mode.fence.check(&ToolCall {
+                        args: &rivals,
+                        rva_is_offset: false,
+                        ..call
+                    })
+                });
+            if let Err(refusal) = checked {
                 return Self::refuse(mode, &started, &refusal.to_string());
             }
         }

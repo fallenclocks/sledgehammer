@@ -252,6 +252,133 @@ fn tools_are_refused_inside_opaque_code() {
 }
 
 #[test]
+fn only_a_proposals_own_rva_can_be_a_field_offset() {
+    let w = World::new("Game.exe");
+    let fence = fence_for(&w, &w.root);
+    let inside = format!("0x{:X}", PACKED_RVA + 0x40);
+    let refused = |tool: &str, args: serde_json::Value| {
+        let c = ToolCall {
+            rva_is_offset: true,
+            ..call(tool, &args)
+        };
+        let err = fence.check(&c).unwrap_err();
+        assert_eq!(err.rule, FenceRule::ProtectedCode, "{tool} {args}");
+    };
+    // Another tool's `rva` is an RVA, whatever the caller says.
+    refused(
+        "function_inspect",
+        json!({ "rva": inside, "kind": "field" }),
+    );
+    refused("decompile_target", json!({ "rva": inside, "goal_id": "x" }));
+    // A proposal's nested `rva` (a rival, an evidence item) is an RVA too.
+    refused(
+        "propose_candidate",
+        json!({ "goal_id": "x", "rva": 8, "evidence": [{ "rva": inside }] }),
+    );
+    // Rivals named without an object are addresses all the same.
+    for rivals in [
+        json!([inside]),
+        json!([PACKED_RVA + 0x40]),
+        json!([{ "rva": inside }]),
+    ] {
+        let args = json!({ "goal_id": "x", "strategy": "rival_elimination", "rivals": rivals });
+        let err = fence.check(&call("run_replication", &args)).unwrap_err();
+        assert_eq!(err.rule, FenceRule::ProtectedCode, "{args}");
+    }
+    let err = fence
+        .check(&call(
+            "run_replication",
+            &json!({ "approval_request_rivals": [PACKED_RVA + 0x40] }),
+        ))
+        .unwrap_err();
+    assert!(err.reason.contains("approval_request_rivals"), "{err}");
+    // Sentences about rivals are not addresses.
+    fence
+        .check(&call(
+            "approve_goal",
+            &json!({ "rivals_ruled_out": ["The twin at 0x1280 shares no anchor."] }),
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_goals_stored_addresses_are_fenced() {
+    use sledgehammer_discover::goals::{GoalCandidate, GoalCatalog};
+    use sledgehammer_scan::TargetKind;
+
+    let w = World::new("Game.exe");
+    let fence = fence_for(&w, &w.root);
+    let mut catalog = GoalCatalog::new_empty(&"0".repeat(64), None).unwrap();
+    catalog
+        .add_custom_goal(
+            Some("f.fn"),
+            "A function",
+            "",
+            None,
+            Some(TargetKind::Function),
+        )
+        .unwrap();
+    catalog
+        .add_custom_goal(
+            Some("f.field"),
+            "A field",
+            "",
+            None,
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+    let with = |id: &str, kind: TargetKind, rva: u32, fn_rva: Option<u32>| {
+        let mut goal = catalog.get(id).unwrap().clone();
+        goal.candidate = Some(GoalCandidate {
+            kind,
+            rva: Some(rva),
+            fn_rva,
+            signatures: Vec::new(),
+            contract: None,
+            field_spec: None,
+            icf_shared: false,
+            hook_mechanism: None,
+            verified_build: None,
+            verification_errors: Vec::new(),
+            counterevidence: None,
+        });
+        goal
+    };
+    let inside = PACKED_RVA + 0x40;
+    // No candidate, or a candidate in readable code: open.
+    fence.check_goal(catalog.get("f.fn").unwrap()).unwrap();
+    fence
+        .check_goal(&with("f.fn", TargetKind::Function, FN_RVA, None))
+        .unwrap();
+    // A function inside the packed section.
+    let err = fence
+        .check_goal(&with("f.fn", TargetKind::Function, inside, None))
+        .unwrap_err();
+    assert_eq!(err.rule, FenceRule::ProtectedCode);
+    assert!(err.reason.contains("goal f.fn's candidate"), "{err}");
+    // A field's offset is not an RVA; its writer function is.
+    fence
+        .check_goal(&with(
+            "f.field",
+            TargetKind::FieldOffset,
+            inside,
+            Some(FN_RVA),
+        ))
+        .unwrap();
+    let err = fence
+        .check_goal(&with("f.field", TargetKind::FieldOffset, 8, Some(inside)))
+        .unwrap_err();
+    assert!(err.reason.contains("candidate function"), "{err}");
+    // A function candidate on a field goal (or the other way round) is read as an RVA.
+    assert!(fence
+        .check_goal(&with("f.field", TargetKind::Function, inside, None))
+        .is_err());
+    assert!(fence
+        .check_goal(&with("f.fn", TargetKind::FieldOffset, inside, None))
+        .is_err());
+}
+
+#[test]
 fn tools_are_refused_paths_into_the_install_folder() {
     let w = World::new("Game.exe");
     w.install_file("data/level.pak");
