@@ -310,10 +310,8 @@ pub fn spawn(program: &Path, args: &[String], cwd: &Path, log: &Path) -> Result<
     let err = out
         .try_clone()
         .map_err(|e| format!("{}: {e}", log.display()))?;
-    let mut command = Command::new(program);
+    let mut command = launch_command(program, args, cwd);
     command
-        .args(args)
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
@@ -335,6 +333,20 @@ pub fn spawn(program: &Path, args: &[String], cwd: &Path, log: &Path) -> Result<
         .map_err(|e| format!("cannot start {}: {e}", program.display()))
 }
 
+/// The launcher's command line and environment. `PSModulePath` is left out: PowerShell 7
+/// puts its own module folders first in it, and a Windows PowerShell 5.1 started with
+/// that value (Autopilot run from a PowerShell 7 window, or from CI's `pwsh`) cannot load
+/// its own modules, so `selftest.ps1` stops at its first `Import-PowerShellDataFile`.
+/// Without the variable each PowerShell builds its own default.
+fn launch_command(program: &Path, args: &[String], cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("PSModulePath");
+    command
+}
+
 /// Ends `child` with every process it started ([`crate::runner`]'s tree kill).
 pub fn end_tree(child: &mut Child) {
     crate::runner::kill_tree(child);
@@ -343,6 +355,21 @@ pub fn end_tree(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launcher_gets_no_powershell_module_path() {
+        let command = launch_command(
+            Path::new("powershell.exe"),
+            &["-NoProfile".into()],
+            Path::new("."),
+        );
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k.to_str() == Some("PSModulePath") && v.is_none()),
+            "{envs:?}"
+        );
+    }
 
     fn req<'a>(kind: SessionKind, root: &'a Path, out: &'a Path) -> LaunchRequest<'a> {
         LaunchRequest {
