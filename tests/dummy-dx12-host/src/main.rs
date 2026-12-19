@@ -33,9 +33,10 @@
 //! clears it as five vertical bands of 128 pixels, the screen colour (30, 180, 60) and
 //! then the money's four digits as greys of level `digit * 25 + 10`; SPACE spends 20
 //! when there is at least 20, and for 300 ms after a spend every frame runs
-//! `spend_effect`. At start the host prints `money <n> at 0x<address>` and
-//! `spend effect at rva 0x<rva>`, and `money <old> -> <new>` whenever the value a frame
-//! draws is not the last frame's.
+//! `spend_effect`; E (a look) changes nothing, and for 300 ms after it every frame runs
+//! `look_effect`. At start the host prints `money <n> at 0x<address>`,
+//! `spend effect at rva 0x<rva>` and `look effect at rva 0x<rva>`, and
+//! `money <old> -> <new>` whenever the value a frame draws is not the last frame's.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
 //! it is loaded at startup.
 //!
@@ -258,7 +259,8 @@ mod host {
     }
 
     /// With `--money`, before the first frame: where the money lives, and where
-    /// `spend_effect` is in the EXE (its address less the module's base).
+    /// `spend_effect` and `look_effect` are in the EXE (their addresses less the
+    /// module's base).
     fn print_money_start(money: &AtomicI32) -> Result<(), String> {
         // SAFETY: A null name returns the EXE's own module handle; nothing is freed.
         let base = unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -268,11 +270,16 @@ mod host {
         let rva = effect
             .checked_sub(base)
             .ok_or("spend_effect lies below the EXE's base")?;
+        let look = (crate::money::look_effect as fn() -> u64) as usize;
+        let look_rva = look
+            .checked_sub(base)
+            .ok_or("look_effect lies below the EXE's base")?;
         let start =
             crate::money::start_line(money.load(Ordering::Acquire), money.as_ptr() as usize);
         let mut out = std::io::stdout();
         let _ = out.write_all(start.as_bytes());
         let _ = out.write_all(crate::money::effect_line(rva).as_bytes());
+        let _ = out.write_all(crate::money::look_effect_line(look_rva).as_bytes());
         Ok(())
     }
 

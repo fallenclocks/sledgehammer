@@ -13,9 +13,12 @@
 //! - SPACE spends [`SPEND`] when the money holds at least that ([`spend`]). For
 //!   [`EFFECT_FOR`] after a spend every frame calls [`spend_effect`] ([`SpendEffect`]),
 //!   so a stack sampler sees a function that runs after each spend and never at idle.
-//! - The host prints where the money is and where `spend_effect` is ([`start_line`],
-//!   [`effect_line`]), and a line whenever the value a frame draws differs from the
-//!   last frame's ([`change_line`]).
+//! - E (look) changes nothing, but for [`EFFECT_FOR`] after it every frame calls
+//!   [`look_effect`], a function of its own: the action hunt's competing action, whose
+//!   function must not be taken for the spend's.
+//! - The host prints where the money is and where `spend_effect` and `look_effect` are
+//!   ([`start_line`], [`effect_line`], [`look_effect_line`]), and a line whenever the
+//!   value a frame draws differs from the last frame's ([`change_line`]).
 //!
 //! The heap allocation is the only plain `i32` copy of the money that follows it: the
 //! frames keep the last value drawn inverted, and the lines are built as text without
@@ -109,22 +112,22 @@ pub const fn band_rect(band: usize) -> [i32; 4] {
     [left, 0, left + BAND_WIDTH, HEIGHT]
 }
 
-/// When frames call [`spend_effect`]: from the first frame that sees a spend until
-/// [`EFFECT_FOR`] after it. A spend in that time starts it again.
+/// When frames call an effect: from the first frame that sees a new press (a spend for
+/// [`spend_effect`], a look for [`look_effect`]) until [`EFFECT_FOR`] after it. A press
+/// in that time starts it again.
 #[derive(Debug, Default)]
 pub struct SpendEffect {
-    /// The spends counted so far, as the window procedure counts them.
+    /// The presses counted so far, as the window procedure counts them.
     seen: u64,
     /// Until when frames call it.
     until: Option<Instant>,
 }
 
 impl SpendEffect {
-    /// Whether the frame at `now` calls [`spend_effect`], given the count of spends so
-    /// far.
-    pub fn frame(&mut self, spends: u64, now: Instant) -> bool {
-        if spends != self.seen {
-            self.seen = spends;
+    /// Whether the frame at `now` calls the effect, given the count of presses so far.
+    pub fn frame(&mut self, presses: u64, now: Instant) -> bool {
+        if presses != self.seen {
+            self.seen = presses;
             self.until = now.checked_add(EFFECT_FOR);
         }
         match self.until {
@@ -144,6 +147,7 @@ pub struct MoneyFrames {
     /// the only plain copy of the money that follows it.
     last_inverted: i32,
     effect: SpendEffect,
+    look: SpendEffect,
 }
 
 /// One frame with `--money`.
@@ -155,6 +159,8 @@ pub struct Frame {
     pub line: Option<Line>,
     /// Whether this frame calls [`spend_effect`].
     pub effect: bool,
+    /// Whether this frame calls [`look_effect`].
+    pub look: bool,
 }
 
 impl MoneyFrames {
@@ -163,14 +169,17 @@ impl MoneyFrames {
         Self {
             last_inverted: !start,
             effect: SpendEffect::default(),
+            look: SpendEffect::default(),
         }
     }
 
     /// One frame: reads the money from its heap allocation, and says how to draw it,
-    /// whether to print a change line and whether to call [`spend_effect`]. `spends` is
-    /// the count of spends so far, `now` the frame's time.
-    pub fn frame(&mut self, money: &AtomicI32, spends: u64, now: Instant) -> Frame {
+    /// whether to print a change line and whether to call [`spend_effect`] and
+    /// [`look_effect`]. `spends` and `looks` are the counts of spends and looks so far,
+    /// `now` the frame's time.
+    pub fn frame(&mut self, money: &AtomicI32, spends: u64, looks: u64, now: Instant) -> Frame {
         let effect = self.effect.frame(spends, now);
+        let look = self.look.frame(looks, now);
         let drawn = money.load(Ordering::Acquire);
         let last = !self.last_inverted;
         self.last_inverted = !drawn;
@@ -178,6 +187,7 @@ impl MoneyFrames {
             colours: band_colours(drawn),
             line: (drawn != last).then(|| change_line(last, drawn)),
             effect,
+            look,
         }
     }
 }
@@ -283,6 +293,15 @@ pub fn effect_line(rva: usize) -> Line {
         .push(b"\n")
 }
 
+/// `dummy-dx12-host: look effect at rva 0x<rva>`: where [`look_effect`] is in the EXE.
+pub fn look_effect_line(rva: usize) -> Line {
+    Line::new()
+        .push(PREFIX.as_bytes())
+        .push(b"look effect at rva ")
+        .hex(rva as u64)
+        .push(b"\n")
+}
+
 /// `dummy-dx12-host: money <old> -> <new>`: the value a frame draws is not the last
 /// frame's (a spend, a test value written from outside, or its restore).
 pub fn change_line(old: i32, new: i32) -> Line {
@@ -307,6 +326,21 @@ pub fn spend_effect() -> u64 {
     while start.elapsed() < EFFECT_WORK {
         for _ in 0..EFFECT_BATCH {
             x = std::hint::black_box(x.rotate_left(5) ^ x.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        }
+    }
+    x
+}
+
+/// The work the host does for [`EFFECT_FOR`] after a look (E): the same amount as
+/// [`spend_effect`], in a function of its own with other arithmetic, so the linker
+/// cannot fold the two into one and a sampler tells them apart.
+#[inline(never)]
+pub fn look_effect() -> u64 {
+    let start = Instant::now();
+    let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+    while start.elapsed() < EFFECT_WORK {
+        for _ in 0..EFFECT_BATCH {
+            x = std::hint::black_box(x.rotate_right(11).wrapping_add(x ^ 0xA076_1D64_78BD_642F));
         }
     }
     x
@@ -452,36 +486,36 @@ mod tests {
         let money = AtomicI32::new(4321);
         let mut frames = MoneyFrames::new(4321);
 
-        let first = frames.frame(&money, 0, at(0));
+        let first = frames.frame(&money, 0, 0, at(0));
         assert_eq!(first.line, None);
         assert!(!first.effect);
         assert_eq!(first.colours, band_colours(4321));
 
         // A spend: the money drops in the window procedure, the next frame draws it.
         assert!(spend(&money));
-        let spent = frames.frame(&money, 1, at(16));
+        let spent = frames.frame(&money, 1, 0, at(16));
         assert_eq!(
             spent.line.map(|l| l.as_str().to_owned()).as_deref(),
             Some("dummy-dx12-host: money 4321 -> 4301\n")
         );
         assert!(spent.effect);
         assert_eq!(spent.colours, band_colours(4301));
-        let next = frames.frame(&money, 1, at(32));
+        let next = frames.frame(&money, 1, 0, at(32));
         assert_eq!((next.line, next.effect), (None, true));
 
         // The mutation check's test value, then its restore.
         money.store(4308, Ordering::Release);
         let line = |f: Frame| f.line.map(|l| l.as_str().to_owned());
         assert_eq!(
-            line(frames.frame(&money, 1, at(1000))).as_deref(),
+            line(frames.frame(&money, 1, 0, at(1000))).as_deref(),
             Some("dummy-dx12-host: money 4301 -> 4308\n")
         );
         money.store(4301, Ordering::Release);
         assert_eq!(
-            line(frames.frame(&money, 1, at(1016))).as_deref(),
+            line(frames.frame(&money, 1, 0, at(1016))).as_deref(),
             Some("dummy-dx12-host: money 4308 -> 4301\n")
         );
-        assert_eq!(line(frames.frame(&money, 1, at(1032))), None);
+        assert_eq!(line(frames.frame(&money, 1, 0, at(1032))), None);
 
         // The last value drawn is kept inverted: no plain copy of the money.
         assert_eq!(frames.last_inverted, !4301);
@@ -492,7 +526,7 @@ mod tests {
     fn a_change_before_the_first_frame_is_printed_too() {
         let money = AtomicI32::new(4301);
         let mut frames = MoneyFrames::new(4321);
-        let frame = frames.frame(&money, 1, Instant::now());
+        let frame = frames.frame(&money, 1, 0, Instant::now());
         assert_eq!(
             frame.line.map(|l| l.as_str().to_owned()).as_deref(),
             Some("dummy-dx12-host: money 4321 -> 4301\n")
@@ -553,6 +587,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_look_runs_its_own_effect_and_leaves_the_money() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let money = AtomicI32::new(4321);
+        let mut frames = MoneyFrames::new(4321);
+        let idle = frames.frame(&money, 0, 0, at(0));
+        assert!(!idle.look && !idle.effect);
+        // A look: its effect runs for 300 ms, the spend's does not, the money stays.
+        for ms in [16, 150, 299] {
+            let f = frames.frame(&money, 0, 1, at(ms));
+            assert!(f.look && !f.effect, "at {ms} ms");
+            assert_eq!(f.line, None);
+            assert_eq!(f.colours, band_colours(4321));
+        }
+        assert!(!frames.frame(&money, 0, 1, at(400)).look);
+        // A spend during no look runs the spend's effect alone.
+        let f = frames.frame(&money, 1, 1, at(1000));
+        assert!(f.effect && !f.look);
+    }
+
+    #[test]
+    fn the_look_effect_is_a_function_of_its_own_and_works_for_about_3_ms() {
+        assert_ne!(
+            spend_effect as fn() -> u64 as usize,
+            look_effect as fn() -> u64 as usize
+        );
+        assert_eq!(
+            look_effect_line(0x1a2b).as_str(),
+            "dummy-dx12-host: look effect at rva 0x1a2b\n"
+        );
+        let start = Instant::now();
+        std::hint::black_box(look_effect());
+        let took = start.elapsed();
+        assert!(took >= EFFECT_WORK, "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]

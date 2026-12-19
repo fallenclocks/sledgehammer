@@ -6,9 +6,10 @@
 # --money 4321 gives the run a value with known answers (tests/dummy-dx12-host/src/money.rs):
 # the money lives in one heap allocation; the window's client area is 640 x 360 and shows
 # the screen colour (30, 180, 60), then the money's four digits as grey bands; SPACE
-# spends 20, and for 300 ms after a spend every frame runs spend_effect. The host prints
-# where the money lives, spend_effect's RVA and every change of the drawn money; the
-# harness keeps those lines in the session's record\stdout.txt.
+# spends 20, and for 300 ms after a spend every frame runs spend_effect; E (a look, the
+# action hunt's competing action) changes nothing and runs look_effect for 300 ms. The
+# host prints where the money lives, the two effects' RVAs and every change of the drawn
+# money; the harness keeps those lines in the session's record\stdout.txt.
 #
 # What bounds what. The session driver passes -Scenario record and -RecordMinutes
 # <[live] session_minutes>; trace sessions add -AiSession, watch sessions -AiSession

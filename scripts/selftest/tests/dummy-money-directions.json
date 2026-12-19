@@ -4,7 +4,7 @@
   "version": 1,
   "maintained_in": "fallenclocks/sledgehammer",
   "game": { "pack": "", "title": "dummy-dx12-host", "exe": "dummy-dx12-host.exe" },
-  "mode": "The dummy host started with --money 4321, presenting frames in its own window, as CI runs it for the Autopilot live run. It has no menus and no modes; every launch starts with 4321.",
+  "mode": "The dummy host started with --money 4321, presenting frames in its own window, as CI runs it for the Autopilot live run. It has no menus and no modes; every launch starts with 4321. SPACE spends and E looks; no other key does anything.",
   "never": [],
   "limits": { "max_minutes": 10, "max_actions": 200 },
   "states": [
@@ -30,14 +30,23 @@
       "steps": [],
       "settle_ms": 300,
       "note": "The matched negative: the same wait with no input."
+    },
+    {
+      "id": "look",
+      "from": "hud",
+      "to": "hud",
+      "steps": [{ "press": "E" }],
+      "settle_ms": 300,
+      "note": "E changes nothing on screen, but the host runs a function of its own for 300 ms after it: the competing action, whose function must not be taken for the spend's."
     }
   ],
   "wishes": [
     {
       "id": "host.spend",
       "action": "spend",
-      "repeats": 4,
+      "repeats": 5,
       "negative": "idle",
+      "competing": ["look"],
       "note": "The code the host runs after each spend, and never at idle."
     }
   ],

@@ -73,9 +73,16 @@ static MONEY: OnceLock<&'static AtomicI32> = OnceLock::new();
 /// frame that sees the count move starts the spend effect.
 static SPENDS: AtomicU64 = AtomicU64::new(0);
 
+/// With `--money`: the looks (E) so far. The window procedure counts them; the first
+/// frame that sees the count move starts the look effect.
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+
 /// The virtual-key code of SPACE (`VK_SPACE`; the `windows` crate keeps it under a
 /// feature the host needs for nothing else).
 const VK_SPACE: usize = 0x20;
+
+/// The virtual-key code of E: a look, the action hunt's competing action.
+const VK_E: usize = 0x45;
 
 /// The window's style, for `CreateWindowExW` and for `AdjustWindowRectEx`, which sizes
 /// the window around a client area.
@@ -499,9 +506,12 @@ impl MoneyBands {
         let view = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start.ptr + index as usize * self.rtv_step,
         };
-        let frame = self
-            .frames
-            .frame(self.money, SPENDS.load(Ordering::Acquire), Instant::now());
+        let frame = self.frames.frame(
+            self.money,
+            SPENDS.load(Ordering::Acquire),
+            LOOKS.load(Ordering::Acquire),
+            Instant::now(),
+        );
         unsafe {
             list.ResourceBarrier(&[transition(
                 buffer,
@@ -593,6 +603,17 @@ fn after_money_frame(frame: &Frame) {
     if frame.effect {
         std::hint::black_box(crate::money::spend_effect());
     }
+    if frame.look {
+        std::hint::black_box(crate::money::look_effect());
+    }
+}
+
+/// E with `--money`: counts a look for the frames, which run the look effect. Atomics
+/// only, as for SPACE.
+fn look_on_e() {
+    if MONEY.get().is_some() {
+        LOOKS.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// SPACE with `--money`: spends through the rule in `money.rs`, and counts the spend
@@ -627,6 +648,10 @@ unsafe extern "system" fn host_wnd_proc(
         // The first WM_KEYDOWN of a press of SPACE spends (with --money).
         if wparam.0 == VK_SPACE {
             spend_on_space();
+        }
+        // And of E, a look (with --money).
+        if wparam.0 == VK_E {
+            look_on_e();
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
