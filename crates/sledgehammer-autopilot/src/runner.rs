@@ -289,7 +289,7 @@ pub fn run_process<S: Send + 'static>(
 /// tree from the child, so it runs while the child is still there); on Unix the child leads
 /// its own process group ([`run_process`]) and the group gets `SIGKILL` through the `kill`
 /// command. The child is then killed directly too, in case the tree kill could not run.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     let pid = child.id().to_string();
     #[cfg(windows)]
     let mut tree = {

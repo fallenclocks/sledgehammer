@@ -30,6 +30,13 @@
 //! The game is the mission's framework profile (`profile:<id>`), else the project
 //! (`project:<digest of its folder>`). A patch-day project of the same game names the same
 //! profile and the same ledger file to share the count.
+//!
+//! The ledger also keeps the owner's **supervised runs** (`supervised` lines, written by
+//! `sledgehammer-autopilot supervised --pass|--fail`): a run in which the owner watched at
+//! least one live session they said yes to. Standing consent launches without asking only
+//! once the game's newest supervised run passed ([`supervised_pass`]); a later failed one
+//! takes that back. They are keyed by game like the rest, count no clean run, and the
+//! owner's revert leaves them alone.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -80,6 +87,18 @@ pub enum TrustEventKind {
     Approval,
     /// The owner reverted a model approval.
     Revert,
+    /// The owner's verdict on a supervised run with live play.
+    Supervised,
+}
+
+/// The owner's verdict on a supervised run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisedVerdict {
+    /// The live play went as it should.
+    Pass,
+    /// It did not.
+    Fail,
 }
 
 /// One line of the trust ledger.
@@ -94,13 +113,18 @@ pub struct TrustEvent {
     pub at_ms: u64,
     /// The game ([`game_key`]).
     pub game: String,
-    /// The project whose approvals files hold the approval.
+    /// The project whose approvals files hold the approval (the run's project, for a
+    /// supervised line).
     pub project: PathBuf,
-    /// The goal.
+    /// The goal (empty on a supervised line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub goal_id: String,
-    /// The build the model approved.
+    /// The build the model approved (empty on a supervised line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
-    /// The model approval's request in `<project>/approvals/requests.jsonl`.
+    /// The model approval's request in `<project>/approvals/requests.jsonl` (empty on a
+    /// supervised line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub request_id: String,
     /// The run that approved (approval lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,11 +135,14 @@ pub struct TrustEvent {
     /// Whether the approval waits for the owner (approval lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for_owner: Option<bool>,
-    /// `model:<id>` for an approval, `person:<label>` for a revert.
+    /// `model:<id>` for an approval, `person:<label>` for a revert or a supervised run.
     pub by: Attestation,
-    /// The owner's reason (revert lines).
+    /// The owner's reason (revert lines), or note (supervised lines, optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The owner's verdict (supervised lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<SupervisedVerdict>,
 }
 
 impl TrustEvent {
@@ -142,6 +169,7 @@ impl TrustEvent {
             waits_for_owner: Some(a.waits_for_owner),
             by: a.decided_by.clone(),
             reason: None,
+            verdict: None,
         })
     }
 
@@ -167,12 +195,60 @@ impl TrustEvent {
             waits_for_owner: None,
             by: by.clone(),
             reason: Some(reason.to_owned()),
+            verdict: None,
+        }
+    }
+
+    /// The owner's verdict on supervised run `run_id` of `game`.
+    #[must_use]
+    pub fn supervised(
+        game: &str,
+        project: &Path,
+        run_id: &str,
+        verdict: SupervisedVerdict,
+        by: &Attestation,
+        note: Option<&str>,
+    ) -> Self {
+        Self {
+            schema: TRUST_SCHEMA.to_owned(),
+            event: TrustEventKind::Supervised,
+            at_ms: crate::now_ms(),
+            game: game.to_owned(),
+            project: project.to_path_buf(),
+            goal_id: String::new(),
+            build: String::new(),
+            request_id: String::new(),
+            run_id: Some(run_id.to_owned()),
+            tier: None,
+            waits_for_owner: None,
+            by: by.clone(),
+            reason: note.map(str::to_owned),
+            verdict: Some(verdict),
         }
     }
 
     fn check(&self) -> Result<(), String> {
         if self.schema != TRUST_SCHEMA {
             return Err(format!("schema must be {TRUST_SCHEMA:?}"));
+        }
+        if self.event == TrustEventKind::Supervised {
+            let ok = !self.game.trim().is_empty()
+                && self.goal_id.is_empty()
+                && self.build.is_empty()
+                && self.request_id.is_empty()
+                && self.run_id.as_deref().is_some_and(|r| !r.is_empty())
+                && self.tier.is_none()
+                && self.waits_for_owner.is_none()
+                && self.verdict.is_some()
+                && self.by.form() == AttestationForm::Person;
+            return if ok {
+                Ok(())
+            } else {
+                Err("a supervised line has a game, a run_id and a verdict, by person:<label>, and no goal".into())
+            };
+        }
+        if self.verdict.is_some() {
+            return Err("only a supervised line has a verdict".into());
         }
         if self.game.trim().is_empty() || self.goal_id.is_empty() || self.request_id.is_empty() {
             return Err("game, goal_id and request_id are required".into());
@@ -198,6 +274,7 @@ impl TrustEvent {
             TrustEventKind::Revert => {
                 return Err("a revert line has a reason, by person:<label>".into())
             }
+            TrustEventKind::Supervised => {}
         }
         Ok(())
     }
@@ -387,6 +464,8 @@ pub fn clean_runs(ledger: &Path, game: &str) -> Result<GameTrust, String> {
                 ))
                 .or_default()
                 .push(event),
+            // The owner's supervised runs count no clean run.
+            TrustEventKind::Supervised => {}
         }
     }
 
@@ -535,4 +614,28 @@ fn judge_run(
     run.verdict = verdict;
     run.why = why;
     run
+}
+
+/// The game's supervised-run lines, oldest first.
+///
+/// # Errors
+/// The ledger cannot be read or holds an invalid line.
+pub fn supervised_runs(ledger: &Path, game: &str) -> Result<Vec<TrustEvent>, String> {
+    Ok(read(ledger)?
+        .into_iter()
+        .filter(|e| e.event == TrustEventKind::Supervised && e.game == game)
+        .collect())
+}
+
+/// Whether standing consent may launch `game` unasked: the newest supervised run of the
+/// game passed. A later failed run takes it back; none at all is no.
+///
+/// # Errors
+/// The ledger cannot be read or holds an invalid line.
+pub fn supervised_pass(ledger: &Path, game: &str) -> Result<bool, String> {
+    Ok(supervised_runs(ledger, game)?
+        .iter()
+        .max_by_key(|e| e.at_ms)
+        .and_then(|e| e.verdict)
+        == Some(SupervisedVerdict::Pass))
 }

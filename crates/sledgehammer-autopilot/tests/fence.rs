@@ -35,8 +35,9 @@ fn rules(r: &ReconReport) -> Vec<LiveRule> {
     r.live.refusals.iter().map(|x| x.rule).collect()
 }
 
+/// Consent ask, with a way to start the game and a save folder, as a mission needs them.
 fn ask() -> &'static str {
-    "[live]\nconsent = \"ask\"\n"
+    "[live]\nconsent = \"ask\"\nlauncher = \"launch.exe\"\nsave_dirs = [\"{Documents}/Saves\"]\n"
 }
 
 #[test]
@@ -592,8 +593,13 @@ fn the_content_check_keeps_the_scripts_lists() {
 /// in the fence and in CI's script; only the mission and the run state are not.
 #[test]
 fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
-    use sledgehammer_autopilot::{cli, fixture, playbook, policy, recon, report, score, trust};
+    use sledgehammer_autopilot::{
+        cli, consent, fixture, playbook, policy, recon, report, saves, score, trust,
+    };
     for schema in [
+        consent::CONSENT_REQUEST_SCHEMA,
+        consent::CONSENT_ANSWER_SCHEMA,
+        saves::SAVE_BACKUP_SCHEMA,
         recon::RECON_SCHEMA,
         report::REPORT_SCHEMA,
         report::GOALS_AT_START_SCHEMA,

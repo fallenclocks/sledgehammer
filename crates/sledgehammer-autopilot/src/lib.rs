@@ -61,21 +61,25 @@
 
 pub mod backend;
 pub mod cli;
+pub mod consent;
 pub mod fence;
 pub mod fixture;
 pub mod harness;
 pub mod helper;
 pub mod journal;
+pub mod launch;
 pub mod lead;
 pub mod mission;
 pub mod playbook;
 pub mod policy;
+pub mod preflight;
 pub mod prompt;
 pub mod recon;
 pub mod report;
 pub mod roads;
 pub mod rundir;
 pub mod runner;
+pub mod saves;
 pub mod score;
 pub mod stop;
 pub mod trust;

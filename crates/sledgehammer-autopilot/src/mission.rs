@@ -29,6 +29,20 @@ pub const MAX_SESSION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_SESSIONS: u32 = 1000;
 /// Largest mission file accepted, in bytes.
 pub const MAX_MISSION_BYTES: u64 = 64 * 1024;
+/// Most `[live] session_minutes`: the self-test's own limit (`-RecordMinutes`).
+pub const MAX_SESSION_MINUTES: u32 = 240;
+/// Longest `[live] ask_wait_seconds`: one day.
+pub const MAX_ASK_WAIT_SECONDS: u64 = 24 * 60 * 60;
+/// Longest `[live] boot_seconds`: one hour.
+pub const MAX_BOOT_SECONDS: u64 = 60 * 60;
+/// Most `[live] save_dirs`.
+pub const MAX_SAVE_DIRS: usize = 16;
+/// The self-test's own game profiles (`selftest.ps1 -Game <id>`).
+pub const SELFTEST_GAMES: [&str; 3] = ["cyberpunk", "rdr2", "dummy"];
+/// The placeholders a `[live] save_dirs` entry may hold, as the self-test expands them
+/// (`selftest-lib.ps1`, `Resolve-SaveDirs`).
+pub const SAVE_DIR_PLACEHOLDERS: [&str; 4] =
+    ["{Documents}", "{LocalAppData}", "{SavedGames}", "{GameDir}"];
 
 /// Folder names that hold a game's EXE below its install root (`bin/x64`,
 /// `Binaries/Win64`). The default install root walks up past them.
@@ -209,7 +223,8 @@ pub struct Goals {
     pub breadth: bool,
 }
 
-/// `[live]`: consent for live play.
+/// `[live]`: consent for live play, and how the session driver
+/// ([`crate::live_session`]) launches the game.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Live {
@@ -218,6 +233,45 @@ pub struct Live {
     /// When `standing` consent may launch the game, `HH:MM-HH:MM` local time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_hours: Option<String>,
+    /// The self-test bundle: a folder with `selftest.ps1` and `bin\`. The driver starts
+    /// the game through it ([`crate::launch::SelfTestLauncher`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selftest: Option<PathBuf>,
+    /// The self-test's game profile: one of [`SELFTEST_GAMES`], or the absolute path of
+    /// a `.psd1` profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_profile: Option<String>,
+    /// A program that starts the game in place of the self-test
+    /// ([`crate::launch::ProgramLauncher`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<PathBuf>,
+    /// The run directions the MCP server binds (`--directions`). Left out, the
+    /// framework profile's run directions are used when it has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directions: Option<PathBuf>,
+    /// The game's save folders, backed up before every launch. An entry may start with
+    /// one of [`SAVE_DIR_PLACEHOLDERS`] or hold `%VAR%`; those are expanded when the
+    /// backup runs. Any other relative entry was resolved against the mission's folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub save_dirs: Vec<String>,
+    /// Longest live session, in minutes (the self-test's `-RecordMinutes`).
+    #[serde(default = "default_session_minutes")]
+    pub session_minutes: u32,
+    /// How long a consent request waits for the owner's answer, in seconds.
+    #[serde(default = "default_ask_wait_seconds")]
+    pub ask_wait_seconds: u64,
+    /// How long the driver waits for the game's live link after a launch, in seconds.
+    #[serde(default = "default_boot_seconds")]
+    pub boot_seconds: u64,
+}
+
+impl Live {
+    /// Whether this mission may ever launch or attach to the game: consent is not
+    /// `never`. The fence decides whether this run may.
+    #[must_use]
+    pub fn may_launch(&self) -> bool {
+        self.consent != Consent::Never
+    }
 }
 
 /// `[model]`: the backend and its models.
@@ -351,6 +405,22 @@ struct LiveFile {
     consent: Consent,
     #[serde(default)]
     quiet_hours: Option<String>,
+    #[serde(default)]
+    selftest: Option<String>,
+    #[serde(default)]
+    game_profile: Option<String>,
+    #[serde(default)]
+    launcher: Option<String>,
+    #[serde(default)]
+    directions: Option<String>,
+    #[serde(default)]
+    save_dirs: Vec<String>,
+    #[serde(default = "default_session_minutes")]
+    session_minutes: u32,
+    #[serde(default = "default_ask_wait_seconds")]
+    ask_wait_seconds: u64,
+    #[serde(default = "default_boot_seconds")]
+    boot_seconds: u64,
 }
 
 impl Default for LiveFile {
@@ -358,6 +428,14 @@ impl Default for LiveFile {
         Self {
             consent: Consent::Never,
             quiet_hours: None,
+            selftest: None,
+            game_profile: None,
+            launcher: None,
+            directions: None,
+            save_dirs: Vec::new(),
+            session_minutes: default_session_minutes(),
+            ask_wait_seconds: default_ask_wait_seconds(),
+            boot_seconds: default_boot_seconds(),
         }
     }
 }
@@ -444,6 +522,21 @@ const fn default_consent() -> Consent {
     Consent::Never
 }
 
+/// Twenty minutes: the self-test's own default recording.
+const fn default_session_minutes() -> u32 {
+    20
+}
+
+/// Ten minutes for the owner to answer a consent request.
+const fn default_ask_wait_seconds() -> u64 {
+    600
+}
+
+/// Five minutes from launch to the live link: RDR2's launcher alone takes a minute.
+const fn default_boot_seconds() -> u64 {
+    300
+}
+
 /// No model unless the mission names one: a run without a backend spends nothing.
 const fn default_backend() -> Backend {
     Backend::None
@@ -515,7 +608,9 @@ impl Mission {
     /// # Errors
     /// A byte-order mark, invalid TOML, unknown keys or sections, wrong types, unknown
     /// enum words, placeholder or empty paths, a negative or non-finite cap, malformed
-    /// quiet hours, `standing` consent without quiet hours, framework goal sources or a
+    /// quiet hours, `standing` consent without quiet hours, `ask` or `standing` consent
+    /// without `[live] selftest` or `launcher` (or with both), `save_backup` without
+    /// `[live] save_dirs`, a `[live]` number out of range, framework goal sources or a
     /// profile without a framework, unknown starter packs, or a `[policy]` value out of
     /// range. Whether `[policy]` loosens the framework's policy is checked when a run
     /// starts ([`crate::policy::run_policy`]).
@@ -629,12 +724,7 @@ impl Mission {
             }
         }
 
-        if let Some(q) = &file.live.quiet_hours {
-            check_quiet_hours(q)?;
-        }
-        if file.live.consent == Consent::Standing && file.live.quiet_hours.is_none() {
-            return Err("[live] consent \"standing\" needs quiet_hours (HH:MM-HH:MM)".into());
-        }
+        let live = live_section(file.live, &base, file.settings.save_backup)?;
 
         for (key, value) in [
             ("lead", &file.model.lead),
@@ -695,10 +785,7 @@ impl Mission {
                 starter_packs,
                 breadth: file.goals.breadth,
             },
-            live: Live {
-                consent: file.live.consent,
-                quiet_hours: file.live.quiet_hours,
-            },
+            live,
             model: Model {
                 backend: file.model.backend,
                 lead: file.model.lead,
@@ -735,6 +822,9 @@ impl Mission {
             .chain(self.game.install.iter())
             .chain(self.game.trust_ledger.iter())
             .chain(self.game.road_calibration.iter())
+            .chain(self.live.selftest.iter())
+            .chain(self.live.launcher.iter())
+            .chain(self.live.directions.iter())
         {
             if p.to_str().is_none() {
                 return Err(format!("path {} is not valid UTF-8", p.display()));
@@ -831,6 +921,19 @@ breadth = false\n\
 [live]\n\
 consent = \"never\"                 # never | ask | standing; the fence decides what it allows\n\
 # quiet_hours = \"01:00-07:00\"      # needed for standing consent\n\
+# How the session driver starts the game (ask and standing need one of the two):\n\
+# selftest = \"<self-test folder>\"  # the folder with selftest.ps1 and bin\\\n\
+# game_profile = \"rdr2\"            # cyberpunk | rdr2 | dummy, or the path of your .psd1 profile\n\
+# launcher = \"<program>\"           # instead of selftest; called with --exe --kind --minutes --out\n\
+# directions = \"<directions.json>\" # run directions for the MCP server; default: the framework profile's\n\
+# The game's save folders, backed up before every launch (needed while save_backup = true).\n\
+# {{Documents}}, {{LocalAppData}}, {{SavedGames}}, {{GameDir}} and %VAR% expand. Guesses, not checked\n\
+# here: look in the folder before you rely on it.\n\
+# Cyberpunk 2077:        save_dirs = [\"{{SavedGames}}\\\\CD Projekt Red\\\\Cyberpunk 2077\"]\n\
+# Red Dead Redemption 2: save_dirs = [\"{{Documents}}\\\\Rockstar Games\\\\Red Dead Redemption 2\\\\Profiles\"]\n\
+# session_minutes = 20             # longest live session, 1 to 240\n\
+# ask_wait_seconds = 600           # how long a consent request waits for your answer\n\
+# boot_seconds = 300               # how long to wait for the game's live link after a launch\n\
 \n\
 [model]\n\
 backend = \"claude-code\"          # claude-code | none: `none` runs without a model (api and local are not built yet)\n\
@@ -883,6 +986,188 @@ fn slug_ok(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// `[live]` as written, checked: paths resolved against `base`, placeholders refused,
+/// numbers in range, and what consent `ask` or `standing` needs (a way to start the
+/// game, and save folders when `save_backup` is on). Fails closed: every message says
+/// what to write.
+fn live_section(file: LiveFile, base: &Path, save_backup: bool) -> Result<Live, String> {
+    if let Some(q) = &file.quiet_hours {
+        check_quiet_hours(q)?;
+    }
+    if file.consent == Consent::Standing && file.quiet_hours.is_none() {
+        return Err("[live] consent \"standing\" needs quiet_hours (HH:MM-HH:MM)".into());
+    }
+    let path = |key: &str, raw: &str| -> Result<PathBuf, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(format!("[live] {key} is empty"));
+        }
+        if raw.contains('<') || raw.contains('>') {
+            return Err(format!(
+                "[live] {key} = {raw:?} still holds a placeholder: replace it with the real path"
+            ));
+        }
+        Ok(normalize(&base.join(raw)))
+    };
+    let selftest = file
+        .selftest
+        .as_deref()
+        .map(|p| path("selftest", p))
+        .transpose()?;
+    let launcher = file
+        .launcher
+        .as_deref()
+        .map(|p| path("launcher", p))
+        .transpose()?;
+    let directions = file
+        .directions
+        .as_deref()
+        .map(|p| path("directions", p))
+        .transpose()?;
+    let game_profile = match file.game_profile.as_deref().map(str::trim) {
+        None => None,
+        Some(id) if SELFTEST_GAMES.contains(&id) => Some(id.to_owned()),
+        Some(p) if p.to_ascii_lowercase().ends_with(".psd1") => {
+            let resolved = path("game_profile", p)?;
+            Some(
+                resolved
+                    .to_str()
+                    .ok_or_else(|| "[live] game_profile is not valid UTF-8".to_owned())?
+                    .to_owned(),
+            )
+        }
+        Some(other) => {
+            return Err(format!(
+                "[live] game_profile {other:?} must be {} or the path of a .psd1 profile",
+                SELFTEST_GAMES.join(", ")
+            ))
+        }
+    };
+    if selftest.is_some() && launcher.is_some() {
+        return Err(
+            "[live] give selftest or launcher, not both: the driver starts the game one way".into(),
+        );
+    }
+    if selftest.is_some() && game_profile.is_none() {
+        return Err(format!(
+            "[live] selftest needs game_profile: {}, or the path of your .psd1 profile",
+            SELFTEST_GAMES.join(", ")
+        ));
+    }
+    if file.save_dirs.len() > MAX_SAVE_DIRS {
+        return Err(format!(
+            "[live] save_dirs lists more than {MAX_SAVE_DIRS} folders"
+        ));
+    }
+    let mut save_dirs = Vec::with_capacity(file.save_dirs.len());
+    for raw in &file.save_dirs {
+        let dir = save_dir_entry(raw, base)?;
+        if save_dirs.contains(&dir) {
+            return Err(format!("[live] save_dirs lists {raw:?} twice"));
+        }
+        save_dirs.push(dir);
+    }
+    if !(1..=MAX_SESSION_MINUTES).contains(&file.session_minutes) {
+        return Err(format!(
+            "[live] session_minutes must be 1 to {MAX_SESSION_MINUTES}, found {}",
+            file.session_minutes
+        ));
+    }
+    if !(1..=MAX_ASK_WAIT_SECONDS).contains(&file.ask_wait_seconds) {
+        return Err(format!(
+            "[live] ask_wait_seconds must be 1 to {MAX_ASK_WAIT_SECONDS}, found {}",
+            file.ask_wait_seconds
+        ));
+    }
+    if !(1..=MAX_BOOT_SECONDS).contains(&file.boot_seconds) {
+        return Err(format!(
+            "[live] boot_seconds must be 1 to {MAX_BOOT_SECONDS}, found {}",
+            file.boot_seconds
+        ));
+    }
+    if file.consent != Consent::Never {
+        let word = file.consent.as_str();
+        if selftest.is_none() && launcher.is_none() {
+            return Err(format!(
+                "[live] consent \"{word}\" needs a way to start the game: selftest = \"<self-test folder>\" with game_profile, or launcher = \"<program>\""
+            ));
+        }
+        if save_backup && save_dirs.is_empty() {
+            return Err(format!(
+                "[live] consent \"{word}\" with [settings] save_backup = true needs save_dirs, the game's save folders, for example save_dirs = [\"{{Documents}}\\\\My Games\\\\<game>\\\\Saves\"]; or set save_backup = false"
+            ));
+        }
+    }
+    Ok(Live {
+        consent: file.consent,
+        quiet_hours: file.quiet_hours,
+        selftest,
+        game_profile,
+        launcher,
+        directions,
+        save_dirs,
+        session_minutes: file.session_minutes,
+        ask_wait_seconds: file.ask_wait_seconds,
+        boot_seconds: file.boot_seconds,
+    })
+}
+
+/// Whether `s` is an absolute path on Windows or here: `C:\`, `\\server`, or rooted.
+#[must_use]
+pub fn looks_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || s.starts_with("\\\\")
+        || Path::new(s).is_absolute()
+}
+
+/// One `[live] save_dirs` entry, checked: no placeholder in angle brackets and no `TODO`,
+/// only the known `{...}` placeholders, and a plain relative path resolved against
+/// `base`. An entry that starts with a placeholder, holds `%VAR%` or is absolute stays as
+/// given; [`crate::saves`] expands it when the backup runs.
+fn save_dir_entry(raw: &str, base: &Path) -> Result<String, String> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return Err("[live] save_dirs holds an empty entry".into());
+    }
+    if entry.contains('<') || entry.contains('>') || entry.to_ascii_uppercase().starts_with("TODO")
+    {
+        return Err(format!(
+            "[live] save_dirs entry {entry:?} still holds a placeholder: replace it with the game's save folder"
+        ));
+    }
+    if entry.chars().any(char::is_control) {
+        return Err(format!(
+            "[live] save_dirs entry {entry:?} holds a control character"
+        ));
+    }
+    let mut rest = entry;
+    while let Some(open) = rest.find(['{', '}']) {
+        let tail = &rest[open..];
+        match SAVE_DIR_PLACEHOLDERS.iter().find(|p| tail.starts_with(**p)) {
+            Some(p) => rest = &tail[p.len()..],
+            None => {
+                return Err(format!(
+                    "[live] save_dirs entry {entry:?}: the only placeholders are {}",
+                    SAVE_DIR_PLACEHOLDERS.join(", ")
+                ))
+            }
+        }
+    }
+    if entry.starts_with('{') || entry.contains('%') || looks_absolute(entry) {
+        return Ok(entry.to_owned());
+    }
+    if entry.contains('{') {
+        return Err(format!(
+            "[live] save_dirs entry {entry:?}: a placeholder must start the entry"
+        ));
+    }
+    normalize(&base.join(entry))
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("[live] save_dirs entry {entry:?} is not valid UTF-8"))
 }
 
 /// Checks `HH:MM-HH:MM` (24-hour clock, the two ends different).
