@@ -25,6 +25,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use sledgehammer_autopilot::mission::Effort;
 use sledgehammer_autopilot::runner::lead_args;
 
 use crate::world::{Fixture, LIVE_GOAL, MAP_GOAL, MAP_STRING, PACKED_GOAL, TWIN_GOAL};
@@ -120,6 +121,7 @@ pub fn main() -> ExitCode {
 /// What the argument list says.
 struct Args {
     model: String,
+    effort: Option<Effort>,
     mcp_config: PathBuf,
     budget: Option<f64>,
 }
@@ -132,6 +134,13 @@ impl Args {
                 .and_then(|i| args.get(i + 1))
         };
         let model = value("--model").ok_or("no --model")?.clone();
+        let effort = match value("--effort") {
+            Some(v) => Some(
+                serde_json::from_value::<Effort>(json!(v))
+                    .map_err(|e| format!("--effort {v}: {e}"))?,
+            ),
+            None => None,
+        };
         let mcp_config = PathBuf::from(value("--mcp-config").ok_or("no --mcp-config")?);
         let budget = match value("--max-budget-usd") {
             Some(v) => Some(
@@ -142,6 +151,7 @@ impl Args {
         };
         Ok(Self {
             model,
+            effort,
             mcp_config,
             budget,
         })
@@ -153,7 +163,7 @@ fn run() -> Result<ExitCode, String> {
     let args = Args::parse(&argv)?;
     // The argument list must be the harness's lead-session list, flag for flag: the
     // lock-down flags are part of what this test proves.
-    let want = lead_args(&args.model, &args.mcp_config, args.budget);
+    let want = lead_args(&args.model, args.effort, &args.mcp_config, args.budget);
     if argv != want {
         return Err(format!(
             "unexpected argument list {argv:?}; a lead session passes {want:?}"
