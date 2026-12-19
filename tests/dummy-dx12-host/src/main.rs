@@ -4,7 +4,8 @@
 //! hook, SEH and swapchain code can be tested on a hosted runner with no real game.
 //!
 //! Modes (`--mode`):
-//! - `present`: target self-check, then presents `--frames` frames (default 8).
+//! - `present`: target self-check, then presents `--frames` frames (default 8); with
+//!   `--money`, every frame draws the money (below).
 //! - `hdr-resize`: presents through SDR -> HDR10 -> scRGB -> SDR swapchain resizes.
 //! - `hook`: loads `--plugin` (the hook fixture), checks the hooked results while
 //!   presenting, unloads it and checks the targets are restored.
@@ -26,6 +27,15 @@
 //! of its window. A shown window that is asked to close ends the run normally.
 //! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
 //! `--plugin-first` loads it before them, like a proxy loaded at startup.
+//! `--money <n>` (0 to 9999, `--mode present` only) gives the Autopilot live run in CI
+//! something to find, with known answers (see `money.rs`): the money lives in a heap
+//! allocation of its own; the window's client area is 640 by 360, and every frame
+//! clears it as five vertical bands of 128 pixels, the screen colour (30, 180, 60) and
+//! then the money's four digits as greys of level `digit * 25 + 10`; SPACE spends 20
+//! when there is at least 20, and for 300 ms after a spend every frame runs
+//! `spend_effect`. At start the host prints `money <n> at 0x<address>` and
+//! `spend effect at rva 0x<rva>`, and `money <old> -> <new>` whenever the value a frame
+//! draws is not the last frame's.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
 //! it is loaded at startup.
 //!
@@ -39,6 +49,7 @@ mod crash;
 mod dx12;
 #[cfg(windows)]
 mod lifecycle;
+mod money;
 #[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
@@ -86,6 +97,8 @@ struct Args {
     save_every: u64,
     log_every: u64,
     show: bool,
+    /// `--money <n>`: the money the host starts with (`--mode present` only).
+    money: Option<i32>,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -98,6 +111,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut save_every = 0u64;
     let mut log_every = 0u64;
     let mut show = false;
+    let mut money = None;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let (key, inline) = match flag.split_once('=') {
@@ -145,6 +159,16 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     log_every = n;
                 }
             }
+            "--money" => {
+                let v = value()?;
+                let max = crate::money::MAX_MONEY;
+                money = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|n| (0..=max).contains(n))
+                        .ok_or_else(|| format!("--money needs 0 to {max}, got '{v}'"))?,
+                );
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -154,6 +178,11 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }
     if plugin_first && plugin.is_none() {
         return Err("--plugin-first needs --plugin <dll>".into());
+    }
+    // The bands need the swapchain's buffers, which the other modes resize or leave
+    // to a plugin's checks.
+    if money.is_some() && mode != Mode::Present {
+        return Err("--money goes with --mode present only".into());
     }
     Ok(Args {
         mode,
@@ -165,6 +194,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         save_every,
         log_every,
         show,
+        money,
     })
 }
 
@@ -172,7 +202,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
 mod host {
     #![allow(unsafe_code)]
 
-    use windows::core::{w, HSTRING};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -222,6 +255,25 @@ mod host {
             }
             Err(e) => Err(format!("expected module {name} to be loaded: {e}")),
         }
+    }
+
+    /// With `--money`, before the first frame: where the money lives, and where
+    /// `spend_effect` is in the EXE (its address less the module's base).
+    fn print_money_start(money: &AtomicI32) -> Result<(), String> {
+        // SAFETY: A null name returns the EXE's own module handle; nothing is freed.
+        let base = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map_err(|e| format!("GetModuleHandleW(EXE) failed: {e}"))?
+            .0 as usize;
+        let effect = (crate::money::spend_effect as fn() -> u64) as usize;
+        let rva = effect
+            .checked_sub(base)
+            .ok_or("spend_effect lies below the EXE's base")?;
+        let start =
+            crate::money::start_line(money.load(Ordering::Acquire), money.as_ptr() as usize);
+        let mut out = std::io::stdout();
+        let _ = out.write_all(start.as_bytes());
+        let _ = out.write_all(crate::money::effect_line(rva).as_bytes());
+        Ok(())
     }
 
     fn present(
@@ -276,7 +328,12 @@ mod host {
 
         let load = || args.plugin.as_deref().map(Plugin::load).transpose();
         let early = if args.plugin_first { load()? } else { None };
-        let mut dx12 = WarpDx12Harness::create()?;
+        // --money: a heap allocation of its own, which the frames and SPACE share.
+        let money = args.money.map(crate::money::leak);
+        let mut dx12 = WarpDx12Harness::create(money)?;
+        if let Some(money) = money {
+            print_money_start(money)?;
+        }
         if args.show {
             let in_front = dx12.show();
             println!("dummy-dx12-host: window shown, in front: {in_front}");
@@ -441,6 +498,54 @@ mod tests {
         );
         assert!(parse_args(argv("--mode present --frame-ms 5000")).is_err());
         assert!(parse_args(argv("--mode present --frame-ms x")).is_err());
+    }
+
+    #[test]
+    fn money_is_four_digits() {
+        assert_eq!(parse_args(argv("--mode present")).unwrap().money, None);
+        for (flag, want) in [
+            ("--money 4321", 4321),
+            ("--money=0", 0),
+            ("--money 9999", 9999),
+            ("--money 20", 20),
+        ] {
+            let a = parse_args(argv(&format!("--mode present {flag}"))).unwrap();
+            assert_eq!(a.money, Some(want), "{flag}");
+        }
+        // The Autopilot profile's arguments (scripts/selftest/tests/dummy-autopilot.psd1).
+        let a = parse_args(argv(
+            "--mode present --frames 60000 --frame-ms 10 --show --money 4321",
+        ))
+        .unwrap();
+        assert_eq!(
+            (a.mode, a.frames, a.frame_ms, a.show, a.money),
+            (Mode::Present, 60000, 10, true, Some(4321))
+        );
+        for bad in [
+            "--money 10000",
+            "--money -1",
+            "--money x",
+            "--money 4.5",
+            "--money=",
+            "--money",
+        ] {
+            let err = parse_args(argv(&format!("--mode present {bad}"))).unwrap_err();
+            assert!(err.contains("--money"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn money_goes_with_present_only() {
+        for mode in [
+            "--mode hdr-resize",
+            "--mode rtti",
+            "--mode hook --plugin h.dll",
+            "--mode seh-crash --plugin f.dll",
+        ] {
+            let err = parse_args(argv(&format!("{mode} --money 4321"))).unwrap_err();
+            assert_eq!(err, "--money goes with --mode present only", "{mode}");
+        }
+        assert!(parse_args(argv("--mode present --money 4321 --plugin p.dll")).is_ok());
     }
 
     #[test]
