@@ -164,3 +164,103 @@ pub fn hazard(id: &str, titles: &str, effect: &str) -> String {
         r#"{{"id":"{id}","titles":[{titles}],"effect":"{effect}","reason":"fixture hazard {id}","origin":"own"}}"#
     )
 }
+
+// ---- the fake `claude` ----
+
+/// Builds `tests/fixtures/fake_claude.rs` once per test process and returns the
+/// program. It plays back scripts ([`script`]); it never talks to a model.
+pub fn fake_claude() -> &'static Path {
+    use std::sync::OnceLock;
+    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    let (_, exe) = BUILT.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "fake-claude.exe"
+        } else {
+            "fake-claude"
+        };
+        let exe = dir.path().join(name);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(rustc)
+            .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("run rustc");
+        assert!(
+            out.status.success(),
+            "building the fake claude failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (dir, exe)
+    });
+    exe
+}
+
+/// `[model]` mission lines that run the fake `claude`, plus `more` model lines.
+pub fn fake_model(more: &str) -> String {
+    format!(
+        "[model]\nbackend = \"claude-code\"\nclaude = {:?}\n{more}\n",
+        fake_claude().to_str().unwrap()
+    )
+}
+
+/// The folder a run's fake `claude` reads its script from and writes its record to.
+pub fn script_dir(run_dir: &Path) -> PathBuf {
+    let dir = run_dir.join("fake-claude");
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Scripts invocation `n`: it prints `out` and exits with `exit`.
+pub fn script(run_dir: &Path, n: usize, out: &str, exit: i32) {
+    let dir = script_dir(run_dir);
+    fs::write(dir.join(format!("{n}.out")), out).unwrap();
+    fs::write(dir.join(format!("{n}.exit")), exit.to_string()).unwrap();
+}
+
+/// Makes invocation `n` sleep before it answers.
+pub fn script_sleep(run_dir: &Path, n: usize, ms: u64) {
+    fs::write(
+        script_dir(run_dir).join(format!("{n}.sleep_ms")),
+        ms.to_string(),
+    )
+    .unwrap();
+}
+
+/// Makes invocation `n` append journal lines as the MCP server would (`{seq}` is filled in).
+pub fn script_journal(run_dir: &Path, n: usize, lines: &str) {
+    fs::write(script_dir(run_dir).join(format!("{n}.append")), lines).unwrap();
+}
+
+/// The arguments invocation `n` was started with.
+pub fn args_of(run_dir: &Path, n: usize) -> Vec<String> {
+    fs::read_to_string(script_dir(run_dir).join(format!("{n}.args")))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What invocation `n` read on stdin.
+pub fn stdin_of(run_dir: &Path, n: usize) -> String {
+    fs::read_to_string(script_dir(run_dir).join(format!("{n}.stdin"))).unwrap()
+}
+
+/// How many times the fake `claude` ran in this run.
+pub fn invocations(run_dir: &Path) -> usize {
+    fs::read_dir(script_dir(run_dir))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".args"))
+        .count()
+}
+
+/// A `result` line of a successful session.
+pub fn ok_result(cost: f64) -> String {
+    format!(
+        "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\"}}\n\
+         {{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"session_id\":\"sess-1\",\"num_turns\":12,\"total_cost_usd\":{cost}}}\n"
+    )
+}

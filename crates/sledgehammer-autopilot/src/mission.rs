@@ -19,6 +19,10 @@ use sledgehammer_discover::goals::StarterPackId;
 pub const MISSION_SCHEMA: &str = "sledgehammer.autopilot-mission/1";
 /// Default file name of a mission.
 pub const MISSION_FILE: &str = "autopilot.toml";
+/// Longest `[model] session_seconds`: one week.
+pub const MAX_SESSION_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Most `[model] max_sessions`.
+pub const MAX_SESSIONS: u32 = 1000;
 /// Largest mission file accepted, in bytes.
 pub const MAX_MISSION_BYTES: u64 = 64 * 1024;
 
@@ -184,6 +188,15 @@ pub struct Model {
     pub screens: String,
     /// The breadth-naming helper model.
     pub breadth: String,
+    /// The `claude` program of the `claude-code` backend: a path, or a bare name looked
+    /// up on `PATH` (`.exe` and `.cmd` included on Windows). `claude` when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<String>,
+    /// Wall-clock limit of one lead session, in seconds. The session is killed past it
+    /// and counts as a crash.
+    pub session_seconds: u64,
+    /// Most lead sessions one run may start, so a loop cannot run forever.
+    pub max_sessions: u32,
 }
 
 /// `[settings]`: the owner's settings. The fence does not depend on any of them.
@@ -303,6 +316,12 @@ struct ModelFile {
     screens: String,
     #[serde(default = "default_helper")]
     breadth: String,
+    #[serde(default)]
+    claude: Option<String>,
+    #[serde(default = "default_session_seconds")]
+    session_seconds: u64,
+    #[serde(default = "default_max_sessions")]
+    max_sessions: u32,
 }
 
 impl Default for ModelFile {
@@ -312,6 +331,9 @@ impl Default for ModelFile {
             lead: default_lead(),
             screens: default_helper(),
             breadth: default_helper(),
+            claude: None,
+            session_seconds: default_session_seconds(),
+            max_sessions: default_max_sessions(),
         }
     }
 }
@@ -373,6 +395,17 @@ fn default_lead() -> String {
 
 fn default_helper() -> String {
     "claude-haiku-5-5".into()
+}
+
+/// Eight hours: long enough for a thorough lead session, short enough that a hung one
+/// is noticed.
+const fn default_session_seconds() -> u64 {
+    8 * 60 * 60
+}
+
+/// Lead sessions one run may start: refusals and crashes each cost one.
+const fn default_max_sessions() -> u32 {
+    40
 }
 
 const fn default_sync() -> SyncMode {
@@ -544,6 +577,24 @@ impl Mission {
             }
         }
 
+        if let Some(claude) = &file.model.claude {
+            if claude.trim().is_empty() || claude.chars().any(char::is_control) {
+                return Err("[model] claude must be a program name or path".into());
+            }
+        }
+        if !(1..=MAX_SESSION_SECONDS).contains(&file.model.session_seconds) {
+            return Err(format!(
+                "[model] session_seconds must be 1 to {MAX_SESSION_SECONDS}, found {}",
+                file.model.session_seconds
+            ));
+        }
+        if !(1..=MAX_SESSIONS).contains(&file.model.max_sessions) {
+            return Err(format!(
+                "[model] max_sessions must be 1 to {MAX_SESSIONS}, found {}",
+                file.model.max_sessions
+            ));
+        }
+
         let cap = file.settings.model_usd;
         if !cap.is_finite() || cap < 0.0 {
             return Err(format!(
@@ -574,6 +625,9 @@ impl Mission {
                 lead: file.model.lead,
                 screens: file.model.screens,
                 breadth: file.model.breadth,
+                claude: file.model.claude.map(|c| c.trim().to_owned()),
+                session_seconds: file.model.session_seconds,
+                max_sessions: file.model.max_sessions,
             },
             settings: Settings {
                 model_usd: cap,
@@ -694,10 +748,13 @@ consent = \"never\"                 # never | ask | standing; the fence decides 
 # quiet_hours = \"01:00-07:00\"      # needed for standing consent\n\
 \n\
 [model]\n\
-backend = \"none\"                  # none | claude-code (api and local are not built yet)\n\
+backend = \"claude-code\"          # claude-code | none: `none` runs without a model (api and local are not built yet)\n\
 lead = \"claude-opus-5-5\"\n\
 screens = \"claude-haiku-5-5\"\n\
 breadth = \"claude-haiku-5-5\"\n\
+# claude = \"claude\"                # the claude program: a path, or a name found on PATH\n\
+# session_seconds = 28800          # wall-clock limit of one lead session (a crash when it runs out)\n\
+# max_sessions = 40                # lead sessions one run may start\n\
 \n\
 [settings]\n\
 model_usd = 0                      # spending cap per run; 0 = no cap, spend is always reported\n\

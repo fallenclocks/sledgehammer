@@ -25,22 +25,31 @@
 //!   layer: single player only, protected code stays closed, and no game data in a
 //!   public push ([`fence::content_check`]).
 //! * [`harness`] drives a run through its stages and resumes one from its journal.
+//! * [`backend`], [`runner`], [`lead`], [`prompt`] and [`helper`] are the model runner:
+//!   the `none` and `claude-code` backends, the lead session and its outcomes, the
+//!   starting prompt with its journal-built summary, and checked helper calls.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
 //!   `pause`, `stop`, `report`); `sledgehammer-discover autopilot ...` forwards to it.
 //!
-//! Nothing here launches a game or calls a model. Run folders hold private project
+//! Nothing here launches a game. Only the `claude-code` backend starts `claude`, and only
+//! when a run asks for it; tests use a fake one. Run folders hold private project
 //! facts and stay on the developer's machine.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod backend;
 pub mod cli;
 pub mod fence;
 pub mod harness;
+pub mod helper;
 pub mod journal;
+pub mod lead;
 pub mod mission;
+pub mod prompt;
 pub mod recon;
 pub mod rundir;
+pub mod runner;
 pub mod stop;
 
 /// The playbook stage a tool's work belongs to, for the journal (section 5.3 of the

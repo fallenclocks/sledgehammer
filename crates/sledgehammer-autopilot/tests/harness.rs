@@ -134,7 +134,7 @@ fn a_failed_preflight_stops_the_run() {
 #[test]
 fn a_model_backend_needs_the_mcp_server_next_to_the_harness() {
     let w = World::new("Game.exe");
-    w.write_mission("[model]\nbackend = \"claude-code\"\n");
+    w.write_mission(&common::fake_model(""));
     let tools = w.root.join("tools");
     fs::create_dir_all(&tools).unwrap();
     let run = Run::create(&w.mission(), &opts(&tools)).unwrap();
@@ -146,6 +146,7 @@ fn a_model_backend_needs_the_mcp_server_next_to_the_harness() {
 
     fs::write(tools.join(mcp_server_file()), b"").unwrap();
     let run = Run::create(&w.mission(), &opts(&tools)).unwrap();
+    common::script(run.dir().path(), 0, &common::ok_result(0.5), 0);
     assert_eq!(run.drive().unwrap(), RunEnd::Finished);
     assert!(summary(&run).finished("S4", LEAD_SESSION_STEP, Status::Done));
 }
