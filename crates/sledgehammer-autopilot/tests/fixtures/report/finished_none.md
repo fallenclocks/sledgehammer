@@ -5,7 +5,7 @@
 ## What happened
 
 - Run run-none finished, at stage S4.
-- 0 goal(s) changed in this run; 9 still open.
+- 9 goal(s) changed in this run; 9 still open.
 - Spend $0.00.
 
 ## What needs the owner
@@ -20,9 +20,21 @@
 ## Goals
 
 - Catalogue: 9 goals
-- At start: pending 9
+- At start: none
 - At end: pending 9
 - Still open: jackpot.reflection_table, jackpot.script_registry, jackpot.console_registrar, core.frame_tick, core.asset_loader, core.save_load, core.pause_menu, core.local_player, core.camera_transform
+
+| Goal | State at start | Done by the run | State now |
+| --- | --- | --- | --- |
+| core.asset_loader | missing | added | pending |
+| core.camera_transform | missing | added | pending |
+| core.frame_tick | missing | added | pending |
+| core.local_player | missing | added | pending |
+| core.pause_menu | missing | added | pending |
+| core.save_load | missing | added | pending |
+| jackpot.console_registrar | missing | added | pending |
+| jackpot.reflection_table | missing | added | pending |
+| jackpot.script_registry | missing | added | pending |
 
 ## Model approvals
 

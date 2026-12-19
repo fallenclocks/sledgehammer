@@ -564,6 +564,32 @@ fn confidently_wrong_model_approves_nothing_wrong() {
         .unwrap()
         .to_string()
         .starts_with("tool:goals-conflict-check@"));
+    // No hold_goal call held it, yet the report lists it among the goals held in the run,
+    // with the catalogue's reason: it compares the goals with the run's record of its start.
+    let held = ran
+        .report
+        .owner
+        .held_goals
+        .iter()
+        .find(|h| h.goal == LIVE_GOAL)
+        .unwrap_or_else(|| panic!("{:#?}", ran.report.owner.held_goals));
+    assert_eq!(held.reason, live.hold_reason);
+    let change = ran
+        .report
+        .goals
+        .changed
+        .iter()
+        .find(|c| c.goal == LIVE_GOAL)
+        .unwrap_or_else(|| panic!("{:#?}", ran.report.goals.changed));
+    assert_eq!(
+        (
+            change.at_start.as_deref(),
+            change.now.as_str(),
+            change.by.as_str()
+        ),
+        (Some("observed_live"), "held", "held")
+    );
+    assert!(ran.md.contains(&format!("Decide on {LIVE_GOAL}: held.")));
 
     // The forged label and the forged live evidence were refused; the claims of
     // confirmation are the model's, so the judge counts none of them.

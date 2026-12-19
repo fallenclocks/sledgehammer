@@ -12,6 +12,7 @@ use sledgehammer_autopilot::harness::{
 };
 use sledgehammer_autopilot::journal::{self, CrashAt, Status, Summary, CRASHED};
 use sledgehammer_autopilot::recon::mcp_server_file;
+use sledgehammer_autopilot::report::{self, GOALS_AT_START_FILE};
 use sledgehammer_autopilot::rundir::{Flag, RunDir, RunStatus};
 
 fn opts(tools: &Path) -> RunOptions {
@@ -195,8 +196,9 @@ fn a_pack_that_refuses_all_stops_the_run_after_recon() {
 type Done = Vec<(String, String, Status, Option<String>)>;
 
 /// Drives a run with a crash at line `cut` (torn or clean), resumes it, and returns
-/// what it did, its `recon.json` and its journal's length. `None` cuts nothing.
-fn cut_and_resume(cut: Option<CrashAt>) -> (Done, Vec<u8>, u64) {
+/// what it did, its `recon.json` and `goals-at-start.json`, and its journal's length.
+/// `None` cuts nothing.
+fn cut_and_resume(cut: Option<CrashAt>) -> (Done, Vec<u8>, Vec<u8>, u64) {
     let w = World::new("Game.exe");
     let mut o = opts(&w.root);
     o.run_id = Some("r1".into());
@@ -231,21 +233,85 @@ fn cut_and_resume(cut: Option<CrashAt>) -> (Done, Vec<u8>, u64) {
             )
         })
         .collect();
-    (work, fs::read(dir.recon_path()).unwrap(), s.last_seq)
+    (
+        work,
+        fs::read(dir.recon_path()).unwrap(),
+        fs::read(dir.path().join(GOALS_AT_START_FILE)).unwrap(),
+        s.last_seq,
+    )
 }
 
 #[test]
 fn a_run_cut_at_any_line_resumes_to_the_same_result() {
-    let (want, want_recon, lines) = cut_and_resume(None);
+    let (want, want_recon, want_start, lines) = cut_and_resume(None);
     assert!(want.len() > 3, "{want:?}");
     for seq in 1..=lines {
         for torn in [false, true] {
-            let (got, recon, _) = cut_and_resume(Some(CrashAt { seq, torn }));
+            let (got, recon, start, _) = cut_and_resume(Some(CrashAt { seq, torn }));
             assert_eq!(got, want, "cut at line {seq} (torn {torn})");
             assert_eq!(
                 recon, want_recon,
                 "recon.json after a cut at {seq} (torn {torn})"
             );
+            // Recorded before the first line and never again: a resume after the goals
+            // were loaded does not record them as the start.
+            assert_eq!(
+                start, want_start,
+                "goals-at-start.json after a cut at {seq} (torn {torn})"
+            );
         }
     }
+}
+
+/// The goals at the start are recorded when the run is created, before its first step,
+/// and a resume keeps that record even when the run changed the goals before it was cut.
+#[test]
+fn the_goals_at_start_are_recorded_once_and_kept_on_resume() {
+    let w = World::new("Game.exe");
+    let mut o = opts(&w.root);
+    o.run_id = Some("r1".into());
+    // Cut at the line after `load_goals` ended: goals.json holds the loaded goals.
+    let load_done = {
+        let probe = World::new("Game.exe");
+        let run = Run::create(&probe.mission(), &opts(&probe.root)).unwrap();
+        run.drive().unwrap();
+        journal::read(run.journal().path())
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.step == "load_goals" && e.status == Status::Done)
+            .unwrap()
+            .seq
+    };
+    o.crash_at = Some(CrashAt {
+        seq: load_done + 1,
+        torn: false,
+    });
+    let run = Run::create(&w.mission(), &o).unwrap();
+    let dir = run.dir().clone();
+    let first = fs::read(dir.path().join(GOALS_AT_START_FILE)).unwrap();
+    assert_eq!(run.drive().unwrap_err(), CRASHED);
+    drop(run);
+    let loaded = report::goals_before_run(&w.project).unwrap().unwrap();
+    assert!(!loaded.goals.is_empty());
+
+    o.crash_at = None;
+    let run = Run::open(dir.clone(), &o).unwrap();
+    assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+    assert_eq!(
+        fs::read(dir.path().join(GOALS_AT_START_FILE)).unwrap(),
+        first
+    );
+    let start = report::read_goals_at_start(&dir).unwrap().unwrap();
+    assert_eq!(start.run_id, "r1");
+    assert!(
+        start.goals.is_empty(),
+        "the project had no goals.json: {start:?}"
+    );
+    // The report counts every goal as added by the run.
+    let built = report::build(&dir, &[]).unwrap();
+    assert!(built.goals.start_recorded);
+    assert!(built.goals.at_start.is_empty());
+    assert_eq!(built.goals.changed.len(), loaded.goals.len());
+    assert!(built.goals.changed.iter().all(|c| c.by == "added"));
 }

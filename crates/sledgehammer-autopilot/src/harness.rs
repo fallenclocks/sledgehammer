@@ -123,13 +123,15 @@ pub struct Run {
 }
 
 impl Run {
-    /// Creates a new run of `mission`: the run folder, the mission copy, the run's policy
-    /// (`policy.json`), `state.json`, the extra packs and the journal's first line.
+    /// Creates a new run of `mission`: the run folder, the goal states before the run
+    /// (`goals-at-start.json`, [`crate::report::write_goals_at_start`]), the mission copy,
+    /// the run's policy (`policy.json`), `state.json`, the extra packs and the journal's
+    /// first line.
     ///
     /// # Errors
     /// The mission's policy loosens the framework's or its consent exceeds the policy's
-    /// ceiling ([`crate::policy::run_policy`]), the run folder cannot be made, a pack does
-    /// not check, or a file cannot be written.
+    /// ceiling ([`crate::policy::run_policy`]), the project's `goals.json` cannot be read,
+    /// the run folder cannot be made, a pack does not check, or a file cannot be written.
     pub fn create(mission: &Mission, opts: &RunOptions) -> Result<Self, String> {
         let mut packs = Vec::new();
         for file in &opts.extra_packs {
@@ -143,10 +145,14 @@ impl Run {
         }
         let mission_toml = mission.to_toml()?;
         let policy = crate::policy::run_policy(mission)?;
+        // The goals as they stand before the run's first step. The report compares the end
+        // with them; a resumed run keeps this first record.
+        let goals_at_start = crate::report::goals_before_run(&mission.game.project)?;
         let dir = RunDir::create(&mission.game.project, opts.run_id.as_deref())?;
         let lock = dir
             .try_lock()?
             .ok_or_else(|| format!("run {} is locked by another process", dir.id()))?;
+        crate::report::write_goals_at_start(&dir, goals_at_start.as_ref())?;
         if !packs.is_empty() {
             let packs_dir = dir.path().join(PACKS_DIR);
             std::fs::create_dir(&packs_dir).map_err(|e| format!("{}: {e}", packs_dir.display()))?;

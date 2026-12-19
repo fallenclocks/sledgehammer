@@ -24,17 +24,18 @@
       "pending": 6
     },
     "at_start": {
-      "lead": 3,
-      "open_at_start": 1,
+      "lead": 4,
       "pending": 6
     },
     "changed": [
       {
+        "at_start": "lead",
         "by": "held",
         "goal": "core.save_load",
         "now": "held"
       }
     ],
+    "start_recorded": true,
     "still_open": [
       "jackpot.reflection_table",
       "jackpot.script_registry",

@@ -40,10 +40,64 @@
     "at_end": {
       "pending": 9
     },
-    "at_start": {
-      "pending": 9
-    },
-    "changed": [],
+    "at_start": {},
+    "changed": [
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.asset_loader",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.camera_transform",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.frame_tick",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.local_player",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.pause_menu",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "core.save_load",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.console_registrar",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.reflection_table",
+        "now": "pending"
+      },
+      {
+        "at_start": "missing",
+        "by": "added",
+        "goal": "jackpot.script_registry",
+        "now": "pending"
+      }
+    ],
+    "start_recorded": true,
     "still_open": [
       "jackpot.reflection_table",
       "jackpot.script_registry",
@@ -154,7 +208,7 @@
   },
   "what_happened": [
     "Run run-none finished, at stage S4.",
-    "0 goal(s) changed in this run; 9 still open.",
+    "9 goal(s) changed in this run; 9 still open.",
     "Spend $0.00."
   ]
 }

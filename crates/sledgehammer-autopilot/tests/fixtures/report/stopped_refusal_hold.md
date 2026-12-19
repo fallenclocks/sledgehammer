@@ -25,13 +25,13 @@
 ## Goals
 
 - Catalogue: 10 goals
-- At start: lead 3, open_at_start 1, pending 6
+- At start: lead 4, pending 6
 - At end: held 1, lead 3, pending 6
 - Still open: jackpot.reflection_table, jackpot.script_registry, jackpot.console_registrar, core.frame_tick, core.asset_loader, core.pause_menu, core.local_player, core.camera_transform, custom.fifth
 
-| Goal | Done by the run | State now |
-| --- | --- | --- |
-| core.save_load | held | held |
+| Goal | State at start | Done by the run | State now |
+| --- | --- | --- | --- |
+| core.save_load | lead | held | held |
 
 ## Model approvals
 

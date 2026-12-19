@@ -42,6 +42,9 @@
 //!   starting prompt with its journal-built summary, and checked helper calls.
 //! * [`report`] builds a run's report from its folder and the project: `report.json`
 //!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
+//!   It compares the goals with `goals-at-start.json`
+//!   (`sledgehammer.autopilot-goals-at-start/1`), which the harness writes once when it
+//!   creates the run.
 //! * [`fixture`] and [`score`] are the lead-model comparison: a generated game with an
 //!   answer key, and a scorer that reads a finished run's approvals against the key.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,

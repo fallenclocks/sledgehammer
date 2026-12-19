@@ -72,6 +72,7 @@
       "pending": 6
     },
     "changed": [],
+    "start_recorded": true,
     "still_open": [
       "jackpot.reflection_table",
       "jackpot.script_registry",

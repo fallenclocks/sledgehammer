@@ -3,6 +3,7 @@
 //! | File | What it holds |
 //! | --- | --- |
 //! | `mission.toml` | The mission as it was at run start, paths absolute ([`crate::mission`]). The MCP server reads this copy. |
+//! | `goals-at-start.json` | The goal states when the run was created (`sledgehammer.autopilot-goals-at-start/1`, [`crate::report::write_goals_at_start`]); written once, kept on resume. |
 //! | `recon.json` | Stage S1's report (`sledgehammer.autopilot-recon/1`, [`crate::recon`]). |
 //! | `state.json` | Status, stage, reason and times (`sledgehammer.autopilot-state/1`). |
 //! | `journal.jsonl` | Every step and tool call ([`crate::journal`]). |

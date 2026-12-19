@@ -177,8 +177,9 @@ fn approve(
     (outcome.request.id, waits)
 }
 
-/// Creates run `id` in `w` with a copy of the mission and its run policy, and the given
-/// state. Times are fixed, so the state holds no clock.
+/// Creates run `id` in `w` with the goal states as they are now (as the harness records
+/// them), a copy of the mission and its run policy, and the given state. Times are fixed,
+/// so the state holds no clock.
 fn new_run(
     w: &World,
     id: &str,
@@ -187,6 +188,8 @@ fn new_run(
     reason: Option<&str>,
 ) -> RunDir {
     let dir = RunDir::create(&w.project, Some(id)).unwrap();
+    let goals = report::goals_before_run(&w.project).unwrap();
+    report::write_goals_at_start(&dir, goals.as_ref()).unwrap();
     fs::copy(&w.mission_path, dir.mission_path()).unwrap();
     write_run_policy(&dir, &run_policy(&w.mission()).unwrap()).unwrap();
     let finished = matches!(status, RunStatus::Finished | RunStatus::Stopped);
@@ -423,6 +426,15 @@ fn finished_none_run_matches_its_snapshot() {
     assert_eq!(json_value["schema"], REPORT_SCHEMA);
     assert_eq!(json_value["status"], "finished");
     assert!(json_value["first_pass"].is_object(), "{json_value}");
+    // The project had no goals.json when the run was created: the run added every goal.
+    let goals = &json_value["goals"];
+    assert_eq!(goals["start_recorded"], true);
+    assert_eq!(goals["at_start"], json!({}));
+    let changed = goals["changed"].as_array().unwrap();
+    assert_eq!(changed.len(), goals["total"].as_u64().unwrap() as usize);
+    assert!(changed
+        .iter()
+        .all(|c| c["at_start"] == "missing" && c["by"] == "added"));
     snapshot("finished_none", &json_value, &md);
 }
 
@@ -459,7 +471,14 @@ fn paused_run_matches_its_snapshot() {
 #[test]
 fn stopped_run_with_a_refusal_and_a_hold_matches_its_snapshot() {
     let w = leads_world();
-    // The owner held a goal in the catalogue, as hold_goal does.
+    let c = new_run(
+        &w,
+        "run-c",
+        RunStatus::Stopped,
+        11_000,
+        Some("the spending cap was reached"),
+    );
+    // The run held a goal in the catalogue, as hold_goal does.
     let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
     catalog
         .hold_goal(
@@ -468,13 +487,6 @@ fn stopped_run_with_a_refusal_and_a_hold_matches_its_snapshot() {
         )
         .unwrap();
     save_to_project(&w.project, &catalog).unwrap();
-    let c = new_run(
-        &w,
-        "run-c",
-        RunStatus::Stopped,
-        11_000,
-        Some("the spending cap was reached"),
-    );
     line(
         &c,
         "S4",
@@ -552,10 +564,10 @@ fn stopped_run_with_a_refusal_and_a_hold_matches_its_snapshot() {
 fn a_hold_cut_before_its_ending_counts_when_the_goal_is_held() {
     let w = leads_world();
     let reason = "Two functions share this body; no tool can tell them apart.";
+    let d = new_run(&w, "run-d", RunStatus::Finished, 21_000, None);
     let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
     catalog.hold_goal(SEMANTIC_B, reason).unwrap();
     save_to_project(&w.project, &catalog).unwrap();
-    let d = new_run(&w, "run-d", RunStatus::Finished, 21_000, None);
     // Cut after the start: the goal is held, so the call ran.
     line(
         &d,
@@ -600,9 +612,185 @@ fn a_hold_cut_before_its_ending_counts_when_the_goal_is_held() {
     );
     assert_eq!(
         json_value["goals"]["changed"],
-        json!([{ "goal": SEMANTIC_B, "now": "held", "by": "held" }])
+        json!([{ "goal": SEMANTIC_B, "at_start": "lead", "now": "held", "by": "held" }])
     );
     assert!(md.contains(reason), "{md}");
+}
+
+/// The conflict check of `propose_candidate` holds a goal on its own: no `hold_goal` call
+/// and no refusal hold is journaled. The report finds the hold by comparing the goals with
+/// the run's record of its start, and lists the goal with the catalogue's reason.
+#[test]
+fn a_goal_the_conflict_check_held_is_among_the_held_goals_with_its_reason() {
+    let w = leads_world();
+    let exe = fs::read(&w.exe).unwrap();
+    let build = file_sha256(&exe);
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    // A live session observed the goal before the run.
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    catalog
+        .record_live_observation(
+            SEMANTIC_A,
+            None,
+            EvidenceItem {
+                id: "ev-live".into(),
+                kind: EvidenceKind::LiveWatchpoint,
+                stance: EvidenceStance::Supporting,
+                summary: "The watchpoint fired once per frame.".into(),
+                source_ref: format!("fn:0x{FN_RVA:08X}"),
+                build: build.clone(),
+                project_revision: None,
+                target_value: Some(FN_RVA),
+                stale: false,
+                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+            },
+        )
+        .unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+    let r = new_run(&w, "run-x", RunStatus::Finished, 31_000, None);
+
+    // In the run the model proposes a rival address; the conflict check holds the goal.
+    line(
+        &r,
+        "S4",
+        "tool_call",
+        Status::Started,
+        Some(SEMANTIC_A),
+        Some("propose_candidate"),
+        None,
+        None,
+    );
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    let rival = FN_RVA + 0x40;
+    let signatures =
+        synthesize_candidate_signatures(&img, None, TargetKind::Function, FN_RVA, None, &[], &[])
+            .unwrap();
+    catalog
+        .propose_lead(
+            SEMANTIC_A,
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(rival),
+                fn_rva: None,
+                signatures,
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: Some(
+                    "Checked the helper next to it, which only clears buffers.".into(),
+                ),
+            },
+            vec![EvidenceItem {
+                id: "ev-rival".into(),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: "Runs from the main loop.".into(),
+                source_ref: format!("fn:0x{rival:08X}"),
+                build,
+                project_revision: None,
+                target_value: Some(rival),
+                stale: false,
+                attested_by: Some(Attestation::tool(tool_names::VERIFY, "1.0.0").unwrap()),
+            }],
+        )
+        .unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+    let reason = catalog
+        .get(SEMANTIC_A)
+        .unwrap()
+        .hold_reason
+        .clone()
+        .unwrap();
+    assert!(
+        reason.starts_with("Conflicting candidate locations"),
+        "{reason}"
+    );
+    line(
+        &r,
+        "S4",
+        "tool_call",
+        Status::Done,
+        Some(SEMANTIC_A),
+        Some("propose_candidate"),
+        None,
+        None,
+    );
+
+    let (json_value, md) = written(&r, &[]);
+    assert_eq!(
+        json_value["owner"]["held_goals"],
+        json!([{ "goal": SEMANTIC_A, "reason": reason }]),
+        "{json_value:#}"
+    );
+    assert_eq!(json_value["goals"]["start_recorded"], true);
+    assert_eq!(
+        json_value["goals"]["changed"],
+        json!([{ "goal": SEMANTIC_A, "at_start": "observed_live", "now": "held", "by": "held" }])
+    );
+    assert_eq!(json_value["goals"]["at_start"]["observed_live"], 1);
+    assert_eq!(json_value["goals"]["at_end"]["held"], 1);
+    assert!(
+        md.contains(&format!(
+            "Decide on {SEMANTIC_A}: held. Reason: Conflicting"
+        )),
+        "{md}"
+    );
+}
+
+/// A run created before the harness recorded its start: the report infers the start from
+/// what the run approved or held, as it did before.
+#[test]
+fn a_run_without_its_start_record_infers_the_start() {
+    let w = leads_world();
+    let d = new_run(&w, "run-old", RunStatus::Finished, 41_000, None);
+    fs::remove_file(d.path().join(report::GOALS_AT_START_FILE)).unwrap();
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    catalog.hold_goal(SEMANTIC_B, "Held by the model.").unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+    for status in [Status::Started, Status::Done] {
+        line(
+            &d,
+            "S4",
+            "tool_call",
+            status,
+            Some(SEMANTIC_B),
+            Some("hold_goal"),
+            None,
+            None,
+        );
+    }
+    let (json_value, md) = written(&d, &[]);
+    assert_eq!(json_value["goals"]["start_recorded"], false);
+    assert_eq!(json_value["goals"]["at_start"][report::OPEN_AT_START], 1);
+    assert_eq!(
+        json_value["goals"]["changed"],
+        json!([{ "goal": SEMANTIC_B, "now": "held", "by": "held" }])
+    );
+    assert!(
+        md.contains("(inferred: the run has no record of its start)"),
+        "{md}"
+    );
+}
+
+/// The record of the start is written once, and a record that names another run is
+/// refused rather than read as this run's start.
+#[test]
+fn the_start_record_is_written_once_and_belongs_to_its_run() {
+    let w = leads_world();
+    let a = new_run(&w, "run-a", RunStatus::Finished, 51_000, None);
+    let err = report::write_goals_at_start(&a, None).unwrap_err();
+    assert!(err.contains("written once"), "{err}");
+    let b = new_run(&w, "run-b", RunStatus::Finished, 52_000, None);
+    fs::copy(
+        a.path().join(report::GOALS_AT_START_FILE),
+        b.path().join(report::GOALS_AT_START_FILE),
+    )
+    .unwrap();
+    let err = report::build(&b, &[]).unwrap_err();
+    assert!(err.contains("written for run run-a"), "{err}");
 }
 
 #[test]

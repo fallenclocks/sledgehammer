@@ -37,15 +37,15 @@ Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `
 
 ## Reading the report
 
-`sledgehammer-autopilot report` writes two files into the run folder, `report.md` for a person and `report.json` for tools, and prints the Markdown (`--json` prints the JSON instead). Both are rewritten each time, so a report of a run still in progress is a snapshot. The report reads the run folder, its mission copy, `recon.json`, `policy.json` and `first-pass.json` when present, and the project's goals, approvals and trust ledger. It changes none of them.
+`sledgehammer-autopilot report` writes two files into the run folder, `report.md` for a person and `report.json` for tools, and prints the Markdown (`--json` prints the JSON instead). Both are rewritten each time, so a report of a run still in progress is a snapshot. The report reads the run folder, its mission copy, `goals-at-start.json`, `recon.json`, `policy.json` and `first-pass.json` when present, and the project's goals, approvals and trust ledger. It changes none of them.
 
 The Markdown opens with what happened, what needs the owner and the spend, then the tables:
 
 | Section | What it shows |
 | --- | --- |
 | Model approvals | Every approval the model made in the run, flagged ones first. A flag is set when the approval carries a flag, or when no tool-checked semantic road supports it. Each row lists the tier, the judge's tier, where the approval stands (`waiting`, `confirmed`, `stands`, `overturned`, `incomplete`), the roads with who checked them, and the flags. Below the table: the model's beliefs, the rivals it ruled out, the measured error rate of each road kind when one is known, and who decided. |
-| Goals | Goals by state at the start and at the end, the goals this run approved or held, and the goals still open. The start count is reconstructed: a goal the run changed was open at the start, and the records do not say which open state it was in, so those goals count under `open_at_start`. |
-| Owner's list | The approvals waiting for the owner's batch, the overturned or incomplete ones, the goals held in the run with their reasons, and the refused steps with their notes. |
+| Goals | Goals by state at the start and at the end, every goal whose state changed with its state then and now, and the goals still open. The start is the run's `goals-at-start.json`, so the comparison is exact (`start_recorded` is `true`). A changed goal says what the run did: `model approval`, `held` (by a `hold_goal` call, by the harness after a refusal, or by a tool's own check, such as the conflict check of `propose_candidate`), `added` (the goal sources added it), `removed` or `state changed`. A run from before that file has its start inferred: a goal it approved or held was open at the start, so it counts under `open_at_start`. |
+| Owner's list | The approvals waiting for the owner's batch, the overturned or incomplete ones, the goals held in the run with their reasons (every goal held now that was not held at the start, whatever held it), and the refused steps with their notes. |
 | Spend | The total, the cap if one is set, and each costed journal line: a lead session or a helper call. |
 | Counts | Tool calls and refused calls, failed steps, game crashes, resumes and hazards. |
 | Clean runs | The game's consecutive clean runs and each run that counts, with its verdict and why. |
@@ -73,6 +73,7 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | File | Contents |
 | --- | --- |
 | `mission.toml` | The mission as the run started. A resumed run keeps it, and the MCP server reads it. |
+| `goals-at-start.json` | `sledgehammer.autopilot-goals-at-start/1`: every goal's state (and hold reason) when the run was created, before its first step; none when the project had no `goals.json` yet. Written once; a resumed run keeps it. The report compares the end with it |
 | `recon.json` | `sledgehammer.autopilot-recon/1`: the EXE's digest, the engine packs checked and their `identify` report, the hazards that bind, opaque code ranges, the install check and the live verdict |
 | `state.json` | `sledgehammer.autopilot-state/1`: `running`, `paused`, `stopped` or `finished`, with the stage, the reason and timestamps |
 | `policy.json` | `sledgehammer.autopilot-run-policy/1`: the run policy, written when the run starts. A resumed run keeps it, and the MCP server's `approve_goal` follows it. |

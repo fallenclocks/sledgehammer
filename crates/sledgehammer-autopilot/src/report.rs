@@ -2,7 +2,10 @@
 //!
 //! [`build`] reads a run folder, its mission copy and its project, and returns a
 //! [`Report`]. [`write`] stores it in the run folder as `report.json` and `report.md`.
-//! Nothing here changes the run or the project.
+//! Nothing here changes the run or the project, except [`write_goals_at_start`], which the
+//! harness calls once when it creates a run: the goals section compares the goals now with
+//! that record, so a goal a tool held on its own (`propose_candidate`'s conflict check)
+//! counts as held in the run like one the model held.
 //!
 //! The report holds no path fields. Every string also passes through
 //! [`crate::helper::redact_value`], which masks absolute paths and the names given, so a
@@ -11,6 +14,7 @@
 //! reads those first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,7 +28,7 @@ use crate::mission::Mission;
 use crate::playbook::FIRST_PASS_FILE;
 use crate::policy::read_run_policy;
 use crate::recon::read_recon;
-use crate::rundir::{write_atomic, RunDir, RunStatus};
+use crate::rundir::{read_limited, write_atomic, write_json_atomic, RunDir, RunStatus};
 use crate::trust;
 
 /// Schema identifier of `report.json`. Version 2 replaced the minimal summary of the
@@ -34,9 +38,121 @@ pub const REPORT_SCHEMA: &str = "sledgehammer.autopilot-report/2";
 pub const REPORT_JSON: &str = "report.json";
 /// The Markdown report, in the run folder.
 pub const REPORT_MD: &str = "report.md";
-/// The goal state a changed goal is counted under at the start of the run: the run only
-/// changes goals that were open (pending, lead or observed live), and no record says which.
+/// The goal state a changed goal is counted under at the start of a run from before
+/// [`GOALS_AT_START_FILE`]: the run only changes goals that were open (pending, lead or
+/// observed live), and no record of such a run says which.
 pub const OPEN_AT_START: &str = "open_at_start";
+/// Schema identifier of [`GOALS_AT_START_FILE`].
+pub const GOALS_AT_START_SCHEMA: &str = "sledgehammer.autopilot-goals-at-start/1";
+/// The goal states when the run was created, in the run folder. The harness writes it once,
+/// before the run's first step; a resumed run keeps it.
+pub const GOALS_AT_START_FILE: &str = "goals-at-start.json";
+/// The state word of a goal that is not in the catalogue (at the start or now).
+pub const MISSING: &str = "missing";
+/// Largest [`GOALS_AT_START_FILE`] accepted: it is smaller than the `goals.json` it was
+/// taken from, which the goals crate caps at 16 MiB.
+const MAX_GOALS_AT_START_BYTES: u64 = 16 * 1024 * 1024;
+
+/// One goal's state when the run was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalAtStart {
+    /// The goal.
+    pub id: String,
+    /// Its state.
+    pub status: GoalStatus,
+    /// Why it was held, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
+}
+
+/// `goals-at-start.json` ([`GOALS_AT_START_SCHEMA`]): the project's goal states when the run
+/// was created, so the report compares the start and the end exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalsAtStart {
+    /// Always [`GOALS_AT_START_SCHEMA`].
+    pub schema: String,
+    /// The run (the folder name).
+    pub run_id: String,
+    /// The catalogue's build, when the project had a `goals.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Every goal of the catalogue, in its order; none when the project had no `goals.json`.
+    pub goals: Vec<GoalAtStart>,
+}
+
+/// The project's goal catalogue before a run: `None` when the project (or its
+/// `goals.json`) does not exist yet. Nothing is written.
+///
+/// # Errors
+/// `goals.json` exists and cannot be read or is invalid.
+pub fn goals_before_run(project: &Path) -> Result<Option<GoalCatalog>, String> {
+    if !project.is_dir() {
+        return Ok(None);
+    }
+    load_from_project(project)
+}
+
+/// Writes run `dir`'s [`GOALS_AT_START_FILE`] from `catalog` (no goals for `None`). The
+/// harness calls it once, when it creates the run.
+///
+/// # Errors
+/// The file exists already (a run's start is written once), or it cannot be written.
+pub fn write_goals_at_start(dir: &RunDir, catalog: Option<&GoalCatalog>) -> Result<(), String> {
+    let path = dir.path().join(GOALS_AT_START_FILE);
+    if path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "run {}: {GOALS_AT_START_FILE} is written once, when the run is created",
+            dir.id()
+        ));
+    }
+    let snapshot = GoalsAtStart {
+        schema: GOALS_AT_START_SCHEMA.to_owned(),
+        run_id: dir.id().to_owned(),
+        build: catalog.map(|c| c.build.clone()),
+        goals: catalog.map_or_else(Vec::new, |c| {
+            c.goals
+                .iter()
+                .map(|g| GoalAtStart {
+                    id: g.id.clone(),
+                    status: g.status,
+                    hold_reason: g.hold_reason.clone(),
+                })
+                .collect()
+        }),
+    };
+    write_json_atomic(&path, &snapshot)
+}
+
+/// Reads run `dir`'s [`GOALS_AT_START_FILE`]: `None` for a run created before the harness
+/// wrote one.
+///
+/// # Errors
+/// The file exists and cannot be read, is not [`GOALS_AT_START_SCHEMA`], or names another
+/// run.
+pub fn read_goals_at_start(dir: &RunDir) -> Result<Option<GoalsAtStart>, String> {
+    let path = dir.path().join(GOALS_AT_START_FILE);
+    if path.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    let bytes = read_limited(&path, MAX_GOALS_AT_START_BYTES)?;
+    let snapshot: GoalsAtStart =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{GOALS_AT_START_FILE}: {e}"))?;
+    if snapshot.schema != GOALS_AT_START_SCHEMA {
+        return Err(format!(
+            "{GOALS_AT_START_FILE}: schema must be {GOALS_AT_START_SCHEMA:?}"
+        ));
+    }
+    if snapshot.run_id != dir.id() {
+        return Err(format!(
+            "{GOALS_AT_START_FILE}: written for run {}, not {}",
+            snapshot.run_id,
+            dir.id()
+        ));
+    }
+    Ok(Some(snapshot))
+}
 
 /// The mission the run was started with, in brief.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,11 +208,16 @@ pub struct StageRow {
 pub struct GoalsSection {
     /// Goals in the catalogue.
     pub total: usize,
-    /// Goals by state when the run started (see [`OPEN_AT_START`]).
+    /// Whether the start comes from the run's [`GOALS_AT_START_FILE`]. Without it (a run
+    /// created before the harness wrote one) the start is inferred: see [`OPEN_AT_START`].
+    #[serde(default)]
+    pub start_recorded: bool,
+    /// Goals by state when the run started.
     pub at_start: BTreeMap<String, usize>,
     /// Goals by state now.
     pub at_end: BTreeMap<String, usize>,
-    /// Goals this run approved or held, with their state now.
+    /// Goals whose state differs from the start, and goals the run approved or held, with
+    /// their state then and now.
     pub changed: Vec<GoalChange>,
     /// Goals still open (pending, lead or observed live).
     pub still_open: Vec<String>,
@@ -107,9 +228,14 @@ pub struct GoalsSection {
 pub struct GoalChange {
     /// The goal.
     pub goal: String,
-    /// Its state now.
+    /// Its state when the run started ([`MISSING`] when it was not in the catalogue); absent
+    /// when the start is inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_start: Option<String>,
+    /// Its state now ([`MISSING`] when it is not in the catalogue).
     pub now: String,
-    /// What the run did: `model approval`, `held` or both.
+    /// What the run did: `model approval`, `held` or both; or, for a change no approval or
+    /// hold explains, `added`, `removed` or `state changed`.
     pub by: String,
 }
 
@@ -375,6 +501,118 @@ fn is_hold(e: &Entry, cut: &BTreeSet<u64>, held_now: impl Fn(&str) -> bool) -> b
     by_tool || by_cut_tool || by_refusal
 }
 
+/// Adds `held` to what the run did to `goal`.
+fn mark_held(changed: &mut BTreeMap<String, String>, goal: &str) {
+    let by = changed.entry(goal.to_owned()).or_default();
+    if !by.contains("held") {
+        *by = if by.is_empty() {
+            "held".to_owned()
+        } else {
+            format!("{by} and held")
+        };
+    }
+}
+
+fn status_word(status: Option<GoalStatus>) -> String {
+    status.map_or(MISSING, GoalStatus::as_str).to_owned()
+}
+
+fn still_open(catalog: Option<&GoalCatalog>) -> Vec<String> {
+    catalog.map_or_else(Vec::new, |c| {
+        c.goals
+            .iter()
+            .filter(|g| is_open(g))
+            .map(|g| g.id.clone())
+            .collect()
+    })
+}
+
+/// The goals section from the run's record of the start: every goal whose state differs
+/// from it, and every goal `acted` names (what the run did, by goal).
+fn recorded_goals(
+    start: &GoalsAtStart,
+    catalog: Option<&GoalCatalog>,
+    acted: &BTreeMap<String, String>,
+) -> GoalsSection {
+    let then: BTreeMap<&str, GoalStatus> = start
+        .goals
+        .iter()
+        .map(|g| (g.id.as_str(), g.status))
+        .collect();
+    let now: BTreeMap<&str, GoalStatus> = catalog
+        .map(|c| c.goals.iter().map(|g| (g.id.as_str(), g.status)).collect())
+        .unwrap_or_default();
+    let ids: BTreeSet<&str> = then
+        .keys()
+        .chain(now.keys())
+        .copied()
+        .chain(acted.keys().map(String::as_str))
+        .collect();
+    let mut changed = Vec::new();
+    for id in ids {
+        let (was, is) = (then.get(id).copied(), now.get(id).copied());
+        let by = match acted.get(id) {
+            Some(by) => by.clone(),
+            None if was == is => continue,
+            None => match (was, is) {
+                (None, _) => "added",
+                (_, None) => "removed",
+                (_, Some(GoalStatus::Held)) => "held",
+                _ => "state changed",
+            }
+            .to_owned(),
+        };
+        changed.push(GoalChange {
+            goal: id.to_owned(),
+            at_start: Some(status_word(was)),
+            now: status_word(is),
+            by,
+        });
+    }
+    let mut at_start = BTreeMap::new();
+    for g in &start.goals {
+        *at_start.entry(g.status.as_str().to_owned()).or_insert(0) += 1;
+    }
+    GoalsSection {
+        total: catalog.map_or(0, |c| c.goals.len()),
+        start_recorded: true,
+        at_start,
+        at_end: catalog.map_or_else(BTreeMap::new, |c| count_by_status(c.goals.iter())),
+        changed,
+        still_open: still_open(catalog),
+    }
+}
+
+/// The goals section of a run created before the harness recorded the start: the start is
+/// the end with each goal the run approved or held counted under [`OPEN_AT_START`].
+fn inferred_goals(catalog: &GoalCatalog, acted: &BTreeMap<String, String>) -> GoalsSection {
+    let at_end = count_by_status(catalog.goals.iter());
+    let mut at_start = at_end.clone();
+    let mut changed = Vec::new();
+    for (goal_id, by) in acted {
+        let now = status_word(catalog.get(goal_id).map(|g| g.status));
+        if let Some(n) = at_start.get_mut(&now) {
+            *n = n.saturating_sub(1);
+        }
+        *at_start.entry(OPEN_AT_START.to_owned()).or_insert(0) += 1;
+        changed.push(GoalChange {
+            goal: goal_id.clone(),
+            at_start: None,
+            now,
+            by: by.clone(),
+        });
+    }
+    at_start.retain(|_, n| *n > 0);
+    GoalsSection {
+        total: catalog.goals.len(),
+        start_recorded: false,
+        at_start,
+        at_end,
+        changed,
+        still_open: still_open(Some(catalog)),
+    }
+}
+
 /// The stage rows and the journal's step time, in the order the stages were first reached.
 fn stage_rows(entries: &[Entry]) -> Vec<StageRow> {
     let mut rows: Vec<StageRow> = Vec::new();
@@ -490,61 +728,50 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
             .and_then(|c| c.get(goal))
             .is_some_and(|g| g.status == GoalStatus::Held)
     };
+    let reason_now = |goal: &str| {
+        catalog
+            .as_ref()
+            .and_then(|c| c.get(goal))
+            .and_then(|g| g.hold_reason.clone())
+    };
     for e in entries.iter().filter(|e| is_hold(e, &cut, held_now)) {
         if let Some(goal) = e.goal.clone() {
-            let by = changed.entry(goal.clone()).or_default();
-            if !by.contains("held") {
-                *by = if by.is_empty() {
-                    "held".to_owned()
-                } else {
-                    format!("{by} and held")
-                };
-            }
+            mark_held(&mut changed, &goal);
             if !held.iter().any(|h| h.goal == goal) {
-                let reason = catalog
-                    .as_ref()
-                    .and_then(|c| c.get(&goal))
-                    .and_then(|g| g.hold_reason.clone());
+                let reason = reason_now(&goal);
                 held.push(HeldGoal { goal, reason });
             }
         }
     }
-    let goals = match &catalog {
-        Some(c) => {
-            let at_end = count_by_status(c.goals.iter());
-            let mut at_start = at_end.clone();
-            let mut changes = Vec::new();
-            for (goal_id, by) in &changed {
-                let now = c
-                    .get(goal_id)
-                    .map_or_else(|| "missing".to_owned(), |g| g.status.as_str().to_owned());
-                if let Some(n) = at_start.get_mut(&now) {
-                    *n = n.saturating_sub(1);
+    let start = read_goals_at_start(dir)?;
+    if let (Some(start), Some(c)) = (&start, &catalog) {
+        // A goal held now that was not held at the start was held in the run, whatever
+        // held it: a tool's own check holds a goal with no `hold_goal` call
+        // (`propose_candidate`'s conflict check, contradicting live evidence).
+        let held_at_start: BTreeSet<&str> = start
+            .goals
+            .iter()
+            .filter(|s| s.status == GoalStatus::Held)
+            .map(|s| s.id.as_str())
+            .collect();
+        for g in c.goals.iter().filter(|g| g.status == GoalStatus::Held) {
+            if !held_at_start.contains(g.id.as_str()) {
+                mark_held(&mut changed, &g.id);
+                if !held.iter().any(|h| h.goal == g.id) {
+                    held.push(HeldGoal {
+                        goal: g.id.clone(),
+                        reason: g.hold_reason.clone(),
+                    });
                 }
-                *at_start.entry(OPEN_AT_START.to_owned()).or_insert(0) += 1;
-                changes.push(GoalChange {
-                    goal: goal_id.clone(),
-                    now,
-                    by: by.clone(),
-                });
-            }
-            at_start.retain(|_, n| *n > 0);
-            let still_open: Vec<String> = c
-                .goals
-                .iter()
-                .filter(|g| is_open(g))
-                .map(|g| g.id.clone())
-                .collect();
-            GoalsSection {
-                total: c.goals.len(),
-                at_start,
-                at_end,
-                changed: changes,
-                still_open,
             }
         }
-        None => GoalsSection {
+    }
+    let goals = match (&start, &catalog) {
+        (Some(start), _) => recorded_goals(start, catalog.as_ref(), &changed),
+        (None, Some(c)) => inferred_goals(c, &changed),
+        (None, None) => GoalsSection {
             total: 0,
+            start_recorded: false,
             at_start: BTreeMap::new(),
             at_end: BTreeMap::new(),
             changed: Vec::new(),
@@ -851,9 +1078,14 @@ pub fn to_markdown(report: &Report) -> String {
 
     out.push_str("## Goals\n\n");
     out.push_str(&format!(
-        "- Catalogue: {} goals\n- At start: {}\n- At end: {}\n- Still open: {}\n\n",
+        "- Catalogue: {} goals\n- At start: {}{}\n- At end: {}\n- Still open: {}\n\n",
         report.goals.total,
         counts_text(&report.goals.at_start),
+        if report.goals.start_recorded {
+            ""
+        } else {
+            " (inferred: the run has no record of its start)"
+        },
         counts_text(&report.goals.at_end),
         if report.goals.still_open.is_empty() {
             "none".to_owned()
@@ -866,9 +1098,20 @@ pub fn to_markdown(report: &Report) -> String {
             .goals
             .changed
             .iter()
-            .map(|c| vec![c.goal.clone(), c.by.clone(), c.now.clone()])
+            .map(|c| {
+                vec![
+                    c.goal.clone(),
+                    c.at_start.clone().unwrap_or_else(|| "unknown".to_owned()),
+                    c.by.clone(),
+                    c.now.clone(),
+                ]
+            })
             .collect();
-        table(&mut out, &["Goal", "Done by the run", "State now"], &rows);
+        table(
+            &mut out,
+            &["Goal", "State at start", "Done by the run", "State now"],
+            &rows,
+        );
     }
 
     out.push_str("## Model approvals\n\n");
