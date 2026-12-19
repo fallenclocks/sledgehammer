@@ -37,6 +37,7 @@ use sledgehammer_scan::{
     Rva, TargetKind,
 };
 
+use crate::attest::{tool_names, Attestation, AttestationForm};
 use sledgehammer_index::run_directions::Directions;
 use sledgehammer_index::watch_observation::{validate_domain, validate_id};
 use sledgehammer_index::{
@@ -511,6 +512,21 @@ pub struct EvidenceItem {
     /// `true` once the project build or snapshot revision moved past when this fact was captured.
     #[serde(default)]
     pub stale: bool,
+    /// Who checked this fact: `tool:<name>@<version>` when the code path that ran the check
+    /// wrote it, `agent:<backend>` for a model's claim, `person:<label>` for a person's word.
+    /// Every new item carries it; it is absent only on items written before attestation,
+    /// which [`crate::attest::evidence_attestation`] reads through the legacy mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_by: Option<Attestation>,
+}
+
+impl EvidenceItem {
+    /// Who checked this fact: `attested_by`, or the legacy mapping for an item written before
+    /// attestation (`None`: unattested, so asserted).
+    #[must_use]
+    pub fn attestation(&self) -> Option<Attestation> {
+        crate::attest::evidence_attestation(self)
+    }
 }
 
 /// Scalar value type for a `field_offset` goal, matching framework address-table contracts
@@ -1199,6 +1215,10 @@ impl GoalCatalog {
                         "goal '{}' evidence '{}' has invalid build SHA-256 '{}'",
                         goal.id, ev.id, ev.build
                     ));
+                }
+                if let Some(attested) = &ev.attested_by {
+                    check_evidence_attestation(attested)
+                        .map_err(|e| format!("goal '{}' evidence '{}': {e}", goal.id, ev.id))?;
                 }
             }
             if let Some(cand) = &goal.candidate {
@@ -2092,6 +2112,10 @@ impl GoalCatalog {
                     project_revision: revision,
                     target_value: prior_rva,
                     stale: false,
+                    attested_by: Some(Attestation::tool(
+                        tool_names::CONFLICT_CHECK,
+                        env!("CARGO_PKG_VERSION"),
+                    )?),
                 },
             )?;
             goal.approval = None;
@@ -2798,10 +2822,29 @@ fn validate_candidate_shape(goal_id: &str, cand: &GoalCandidate) -> Result<(), S
     Ok(())
 }
 
+/// Evidence and replications say who checked them; a model's approval label (`model:`) is
+/// reserved for approval decisions.
+fn check_evidence_attestation(attested: &Attestation) -> Result<(), String> {
+    if attested.form() == AttestationForm::Model {
+        return Err(format!(
+            "attested_by '{attested}' is a model approval label; evidence is attested tool:, agent: or person:"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_evidence_item(goal_id: &str, item: &EvidenceItem, build: &str) -> Result<(), String> {
     if item.id.trim().is_empty() {
         return Err(format!("goal '{goal_id}': evidence id must not be empty"));
     }
+    let Some(attested) = &item.attested_by else {
+        return Err(format!(
+            "goal '{goal_id}' evidence '{}': attested_by is required (who checked it: tool:, agent: or person:)",
+            item.id
+        ));
+    };
+    check_evidence_attestation(attested)
+        .map_err(|e| format!("goal '{goal_id}' evidence '{}': {e}", item.id))?;
     if item.summary.trim().is_empty() {
         return Err(format!(
             "goal '{goal_id}' evidence '{}': summary must not be empty",
@@ -2961,6 +3004,7 @@ mod tests {
             project_revision: Some("rev-1".to_owned()),
             target_value: Some(0x1000),
             stale: false,
+            attested_by: Some(Attestation::agent("test-agent").unwrap()),
         }
     }
 
@@ -3138,5 +3182,83 @@ mod tests {
             cat.blocked_by(cat.get("player.health").unwrap()),
             vec!["engine.world"]
         );
+    }
+
+    #[test]
+    fn new_evidence_must_say_who_checked_it_and_never_as_a_model() {
+        let build = test_build();
+        let mut cat = GoalCatalog::new_empty(&build, Some("rev-1".to_owned())).unwrap();
+        cat.add_custom_goal(
+            Some("engine.world"),
+            "Locate world singleton",
+            "Find global world pointer",
+            Some("cap.engine"),
+            Some(TargetKind::Data),
+        )
+        .unwrap();
+        let candidate = GoalCandidate {
+            kind: TargetKind::Data,
+            rva: Some(0x1000),
+            fn_rva: None,
+            signatures: Vec::new(),
+            contract: None,
+            field_spec: None,
+            hook_mechanism: None,
+            icf_shared: false,
+            verified_build: None,
+            verification_errors: Vec::new(),
+            counterevidence: Some(
+                "Checked rival global 0x1080; it is only referenced by the audio subsystem."
+                    .to_owned(),
+            ),
+        };
+
+        let mut unattested = sample_evidence(&build, "ev-none");
+        unattested.attested_by = None;
+        let err = cat
+            .propose_lead("engine.world", candidate.clone(), vec![unattested])
+            .unwrap_err();
+        assert!(err.contains("attested_by is required"), "{err}");
+
+        let mut model = sample_evidence(&build, "ev-model");
+        model.attested_by = Some(Attestation::model("claude-opus-5-5").unwrap());
+        let err = cat
+            .propose_lead("engine.world", candidate.clone(), vec![model])
+            .unwrap_err();
+        assert!(err.contains("model approval label"), "{err}");
+        assert!(cat.get("engine.world").unwrap().evidence.is_empty());
+
+        cat.propose_lead(
+            "engine.world",
+            candidate,
+            vec![sample_evidence(&build, "ev-agent")],
+        )
+        .unwrap();
+        let json = serde_json::to_string(&cat).unwrap();
+        assert!(json.contains("\"attested_by\":\"agent:test-agent\""));
+        let reloaded = GoalCatalog::parse(json.as_bytes()).unwrap();
+        assert_eq!(
+            reloaded.get("engine.world").unwrap().evidence[0]
+                .attestation()
+                .unwrap()
+                .to_string(),
+            "agent:test-agent"
+        );
+
+        // A goals file whose evidence claims a model approval, the retired `auto:` label, or a
+        // malformed label fails closed instead of loading with a default.
+        for bad in [
+            "model:claude-opus-5-5",
+            "auto:decompile",
+            "Tool:goals-decompile@0.0.0",
+            "tool:goals-decompile",
+        ] {
+            let forged = json.replace(
+                "\"attested_by\":\"agent:test-agent\"",
+                &format!("\"attested_by\":\"{bad}\""),
+            );
+            assert_ne!(forged, json);
+            assert!(GoalCatalog::parse(forged.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

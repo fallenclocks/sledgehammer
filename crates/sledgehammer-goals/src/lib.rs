@@ -1,5 +1,6 @@
 //! Developer-only Goal Catalogs (`sledgehammer.goals/1`), shared offline goal
-//! operations (`goals_ops`), and portable address-library export bundles (`export_bundle`).
+//! operations (`goals_ops`), evidence attestation (`attest`), and portable address-library
+//! export bundles (`export_bundle`).
 //!
 //! Never linked into a player/framework download (`ships = "developer"`).
 //! Re-exported through `sledgehammer-discover` for backward-compatible callers.
@@ -8,6 +9,7 @@
 #![deny(missing_docs)]
 
 pub mod approvals;
+pub mod attest;
 pub mod export_bundle;
 pub mod goals;
 pub mod goals_ops;

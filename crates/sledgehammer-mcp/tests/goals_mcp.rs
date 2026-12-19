@@ -1237,6 +1237,196 @@ fn decompile_target_advertised_and_fails_closed_without_exe_or_toolchain() {
 }
 
 #[test]
+fn mcp_records_client_claims_as_agent_and_refuses_tool_auto_and_model_labels() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    assert_eq!(server.agent_attestation().to_string(), "agent:mcp");
+    // A client name that leaves nothing usable keeps `agent:mcp`.
+    rpc(
+        &mut server,
+        "initialize",
+        json!({ "clientInfo": { "name": "  ::  ", "version": "1" } }),
+    );
+    assert_eq!(server.agent_attestation().to_string(), "agent:mcp");
+    rpc(
+        &mut server,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "Claude Code", "version": "1" } }),
+    );
+    assert_eq!(server.agent_attestation().to_string(), "agent:claude-code");
+
+    let source_ref = format!("fn:0x{:08X}", tp.fn_map_open);
+    let proposal = |evidence_extra: Value, top_extra: Value| -> Value {
+        let mut evidence = json!({
+            "kind": "static_anchor",
+            "summary": "Sole function referencing OpenWorldMapDialog",
+            "source_ref": source_ref,
+        });
+        for (k, v) in evidence_extra.as_object().unwrap() {
+            evidence[k] = v.clone();
+        }
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "counterevidence": "Checked fn_player_update; it only manipulates health offsets, not map UI.",
+            "evidence": [evidence],
+        });
+        for (k, v) in top_extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let evidence_count = |tp: &TestProject| {
+        load_from_project(&tp.project_dir)
+            .unwrap()
+            .unwrap()
+            .get("ui.map.open")
+            .unwrap()
+            .evidence
+            .len()
+    };
+
+    // A proposal can never claim a tool check, a model approval, or someone else's word.
+    for (evidence_extra, top_extra, expected) in [
+        (
+            json!({ "attested_by": "tool:goals-decompile@0.0.0" }),
+            json!({}),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": " AUTO:decompile" }),
+            json!({}),
+            "claims a tool check",
+        ),
+        (
+            json!({}),
+            json!({ "attested_by": "model:claude-opus-5-5" }),
+            "claims a model approval",
+        ),
+        (
+            json!({}),
+            json!({ "recorded_by": "Tool : goals-verify@1" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": "person:owner" }),
+            json!({}),
+            "does not match the caller",
+        ),
+    ] {
+        let refused = call_raw(
+            &mut server,
+            "propose_candidate",
+            proposal(evidence_extra, top_extra),
+        );
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(evidence_count(&tp), 0);
+
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        proposal(json!({}), json!({})),
+    );
+    let goal = load_from_project(&tp.project_dir)
+        .unwrap()
+        .unwrap()
+        .get("ui.map.open")
+        .unwrap()
+        .clone();
+    assert_eq!(goal.evidence.len(), 1);
+    assert_eq!(
+        goal.evidence[0].attested_by.as_ref().unwrap().to_string(),
+        "agent:claude-code"
+    );
+
+    // A logged replication can never claim a tool check or a model approval.
+    let replication = |extra: Value| -> Value {
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "strategy": "rival_elimination",
+            "hypothesis": "Only ui.map.open should be invoked when pressing the map toggle key.",
+            "command": format!("function_inspect 0x{:X}", tp.fn_map_open),
+            "outcome": "confirmed",
+            "summary": "Rival helper never references the map dialog string.",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let replications_path = tp.project_dir.join("approvals").join("replications.jsonl");
+    let logged_before = fs::read_to_string(&replications_path).unwrap_or_default();
+    for (extra, expected) in [
+        (
+            json!({ "attested_by": "tool:goals-verify@0.0.0" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "recorded_by": "auto:decompile" }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "recorded_by": "\tTOOL:goals-decompile@legacy " }),
+            "claims a tool check",
+        ),
+        (
+            json!({ "attested_by": "model:claude-opus-5-5" }),
+            "claims a model approval",
+        ),
+        (
+            json!({ "attested_by": "MoDeL : x" }),
+            "claims a model approval",
+        ),
+        (
+            json!({ "attested_by": "person:owner" }),
+            "does not match the caller",
+        ),
+        (
+            json!({ "attested_by": "owner" }),
+            "does not match the caller",
+        ),
+        (json!({ "attested_by": 7 }), "must be a string label"),
+    ] {
+        let refused = call_raw(&mut server, "record_replication", replication(extra));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(
+        fs::read_to_string(&replications_path).unwrap_or_default(),
+        logged_before
+    );
+
+    // The client's own label is accepted, and the attempt stays an asserted road.
+    for extra in [json!({}), json!({ "attested_by": "agent:claude-code" })] {
+        let logged = call_ok(&mut server, "record_replication", replication(extra));
+        assert_eq!(
+            logged["attempt"]["attested_by"], "agent:claude-code",
+            "{logged}"
+        );
+        assert_eq!(
+            logged["attempt"]["recorded_by"], "agent:claude-code",
+            "{logged}"
+        );
+        let judgement = &logged["judgement"];
+        assert_ne!(judgement["tier"], "high_confidence_ready", "{logged}");
+        assert!(judgement["asserted_roads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replication:rival_elimination")));
+        assert!(!judgement["corroboration_roads"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replication:rival_elimination")));
+    }
+}
+
+#[test]
 fn mcp_hitl_judge_self_replication_and_approval_boundary() {
     let tp = build_test_project();
     let mut cfg = GoalsConfig::offline(tp.project_dir.clone());

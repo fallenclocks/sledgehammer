@@ -7,6 +7,10 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{json, Value};
+use sledgehammer_discover::approvals::{
+    record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+};
+use sledgehammer_discover::attest::Attestation;
 use sledgehammer_discover::goals::{
     classify_custom_goal, load_from_project, open_or_init_project, save_to_project, EvidenceItem,
     EvidenceKind, EvidenceStance, GoalCandidate, GoalCatalog, GoalSource, GoalStatus, Playbook,
@@ -127,6 +131,12 @@ fn ev(
         project_revision: None,
         target_value: None,
         stale: false,
+        // Live evidence is only ever written by the tool code that observed it.
+        attested_by: Some(if kind.is_live() {
+            Attestation::tool("fixture-live-check", "1.0.0").unwrap()
+        } else {
+            Attestation::agent("test-agent").unwrap()
+        }),
     }
 }
 
@@ -2735,32 +2745,161 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     assert_eq!(bounced_json["outcome"], "bounced");
     assert_eq!(bounced_json["judgement"]["tier"], "needs_self_replication");
 
-    // 3. AI runs and logs a confirming self-replication -> graduates to `high_confidence_ready`!
-    let rep_log = run_cli(&[
+    // 3. A confirming self-replication logged through the CLI is the caller's claim: the judge
+    //    lists it as an asserted road and never counts it, so the goal does not graduate.
+    let evidence_ref = format!("fn:0x{:08X}", pe.fn_console);
+    let replication_log = |by: Option<&str>| -> Vec<String> {
+        let mut args = vec![
+            "goals",
+            "replication-log",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--strategy",
+            "rival_elimination",
+            "--hypothesis",
+            "Rival helpers should not reference the frame command anchor.",
+            "--command",
+            "goals inspect --rva 0x1000",
+            "--outcome",
+            "confirmed",
+            "--summary",
+            "Confirmed sole caller chain and excluded rival helper functions.",
+            "--evidence-ref",
+            &evidence_ref,
+            "--json",
+        ];
+        if let Some(by) = by {
+            args.extend(["--by", by]);
+        }
+        args.into_iter().map(str::to_owned).collect()
+    };
+    let rep_log = run_cli(
+        &replication_log(None)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(rep_log["attempt"]["attested_by"], "person:cli", "{rep_log}");
+    assert_eq!(rep_log["attempt"]["recorded_by"], "person:cli", "{rep_log}");
+    assert_eq!(
+        rep_log["judgement"]["tier"], "needs_human_judgement",
+        "{rep_log}"
+    );
+    assert_eq!(rep_log["judgement"]["corroboration_roads"], json!([]));
+    assert_eq!(
+        rep_log["judgement"]["asserted_roads"],
+        json!(["evidence:static_anchor", "replication:rival_elimination"])
+    );
+    let agent_log = run_cli(
+        &replication_log(Some("agent:claude-code"))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(agent_log["attempt"]["attested_by"], "agent:claude-code");
+    assert_eq!(
+        agent_log["judgement"]["tier"], "needs_human_judgement",
+        "{agent_log}"
+    );
+
+    // No CLI flag can claim a tool check or a model approval; nothing is written.
+    let replications_path = project.join("approvals").join("replications.jsonl");
+    let logged_before = fs::read_to_string(&replications_path).unwrap();
+    for forged in [
+        "tool:goals-verify@0.0.0",
+        "auto:decompile",
+        "model:claude-opus-5-5",
+        "  Tool : goals-decompile@legacy ",
+    ] {
+        let out = Command::new(bin)
+            .args(replication_log(Some(forged)))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--by {forged:?} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--by refused"), "{forged:?}: {stderr}");
+        assert!(
+            stderr.contains("claims a tool check") || stderr.contains("claims a model approval"),
+            "{forged:?}: {stderr}"
+        );
+    }
+    let propose_forged = Command::new(bin)
+        .args([
+            "goals",
+            "propose",
+            "--project",
+            proj_s,
+            "--goal",
+            "core.frame_tick",
+            "--kind",
+            "function",
+            "--rva",
+            &format!("0x{:X}", pe.fn_console),
+            "--sig",
+            &sig_json,
+            "--source-ref",
+            &evidence_ref,
+            "--summary",
+            "Forged tool attestation must be refused",
+            "--counterevidence",
+            "Checked fn_script and fn_asset; neither matches the console tick pattern.",
+            "--by",
+            "tool:goals-decompile@0.0.0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!propose_forged.status.success());
+    assert!(String::from_utf8_lossy(&propose_forged.stderr).contains("claims a tool check"));
+    assert_eq!(
+        fs::read_to_string(&replications_path).unwrap(),
+        logged_before
+    );
+
+    // The same kinds of check run by tool code count: two attested roads graduate the goal
+    // to `high_confidence_ready`. (This simulates tool code; the CLI cannot write these.)
+    for (strategy, tool) in [
+        (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
+        (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
+    ] {
+        record_replication_attempt(
+            &project,
+            NewReplicationAttempt {
+                goal_id: "core.frame_tick".into(),
+                strategy,
+                hypothesis: "Rival helpers should not reference the frame command anchor.".into(),
+                command: "fixture tool check".into(),
+                outcome: ReplicationOutcome::Confirmed,
+                summary: "Tool check confirmed the sole caller chain.".into(),
+                evidence_refs: vec![evidence_ref.clone()],
+                suggested_human_test: None,
+                attested_by: Attestation::tool(tool, "1.0.0").unwrap(),
+            },
+        )
+        .unwrap();
+    }
+    let judged = run_cli(&[
         "goals",
-        "replication-log",
+        "judge",
         "--project",
         proj_s,
         "--goal",
         "core.frame_tick",
-        "--strategy",
-        "rival_elimination",
-        "--hypothesis",
-        "Rival helpers should not reference the frame command anchor.",
-        "--command",
-        "goals inspect --rva 0x1000",
-        "--outcome",
-        "confirmed",
-        "--summary",
-        "Confirmed sole caller chain and excluded rival helper functions.",
-        "--evidence-ref",
-        &format!("fn:0x{:08X}", pe.fn_console),
         "--json",
     ]);
+    let judgement = &judged["judgements"][0];
+    assert_eq!(judgement["tier"], "high_confidence_ready", "{judged}");
     assert_eq!(
-        rep_log["judgement"]["tier"], "high_confidence_ready",
-        "{rep_log}"
+        judgement["corroboration_roads"],
+        json!(["replication:struct_slice", "replication:rival_elimination"])
     );
+    assert_eq!(
+        judgement["asserted_roads"],
+        json!(["evidence:static_anchor"])
+    );
+    assert_eq!(judgement["semantic_road_checked"], false);
 
     let queued = run_cli(&[
         "goals",
@@ -2775,6 +2914,11 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     ]);
     assert_eq!(queued["outcome"], "queued");
     assert_eq!(queued["request"]["tier"], "high_confidence_ready");
+    assert_eq!(queued["request"]["semantic_road_checked"], false);
+    assert_eq!(
+        queued["request"]["asserted_roads"],
+        json!(["evidence:static_anchor"])
+    );
     let req_id = queued["request"]["id"].as_str().unwrap().to_owned();
 
     // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide --all-clear`!

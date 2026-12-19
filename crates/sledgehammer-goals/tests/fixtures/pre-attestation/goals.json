@@ -1,0 +1,218 @@
+{
+  "schema": "sledgehammer.goals/1",
+  "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+  "enabled_packs": [],
+  "goals": [
+    {
+      "id": "fixture.tool_roads",
+      "title": "Tool-written roads",
+      "description": "Fixture goal in the goals.json format written before attestation existed.",
+      "domain": "cap.fixture",
+      "kind": "function",
+      "source": {
+        "kind": "custom"
+      },
+      "playbook": "static_api",
+      "status": "lead",
+      "candidate": {
+        "kind": "function",
+        "rva": 4096,
+        "signatures": [
+          {
+            "kind": "pattern",
+            "pattern": "48 89 5C 24 08 57 48 83 EC 20"
+          },
+          {
+            "kind": "string_ref",
+            "string": "fixture tick marker"
+          }
+        ],
+        "icf_shared": false,
+        "verified_build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "counterevidence": "Checked rival helper 0x1080; it only initializes buffers and never runs per frame."
+      },
+      "evidence": [
+        {
+          "id": "prop-1",
+          "kind": "static_anchor",
+          "stance": "supporting",
+          "summary": "Agent cited a direct call to the present boundary.",
+          "source_ref": "fn:0x00001000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 4096,
+          "stale": false
+        },
+        {
+          "id": "pcode:0x00001000",
+          "kind": "ghidra_pcode",
+          "stance": "supporting",
+          "summary": "Cached Ghidra P-Code (targeted, fresh): 1 param(s), 2 field access(es), 3 call(s), receipt 0123456789ab.",
+          "source_ref": "structure_v2:0x00001000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 4096,
+          "stale": false
+        }
+      ]
+    },
+    {
+      "id": "fixture.claimed_roads",
+      "title": "Roads an agent only claimed",
+      "description": "Fixture goal in the goals.json format written before attestation existed.",
+      "domain": "cap.fixture",
+      "kind": "function",
+      "source": {
+        "kind": "custom"
+      },
+      "playbook": "static_api",
+      "status": "lead",
+      "candidate": {
+        "kind": "function",
+        "rva": 8192,
+        "signatures": [
+          {
+            "kind": "pattern",
+            "pattern": "40 53 48 83 EC 30 8B D9"
+          }
+        ],
+        "icf_shared": false,
+        "verified_build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "counterevidence": "Checked rival helper 0x1080; it only initializes buffers and never runs per frame."
+      },
+      "evidence": [
+        {
+          "id": "prop-1",
+          "kind": "static_anchor",
+          "stance": "supporting",
+          "summary": "Agent cited a unique caller of the loader boundary.",
+          "source_ref": "fn:0x00002000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 8192,
+          "stale": false
+        },
+        {
+          "id": "pcode:0x00002000",
+          "kind": "ghidra_pcode",
+          "stance": "supporting",
+          "summary": "Agent pasted a decompile note it says it ran.",
+          "source_ref": "notes:decompile-by-hand",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 8192,
+          "stale": false
+        }
+      ]
+    },
+    {
+      "id": "fixture.live",
+      "title": "Live tool observations",
+      "description": "Fixture goal in the goals.json format written before attestation existed.",
+      "domain": "cap.fixture",
+      "kind": "function",
+      "source": {
+        "kind": "custom"
+      },
+      "playbook": "action_trace",
+      "status": "observed_live",
+      "candidate": {
+        "kind": "function",
+        "rva": 12288,
+        "signatures": [
+          {
+            "kind": "pattern",
+            "pattern": "48 8B C4 48 89 58 08 55"
+          }
+        ],
+        "icf_shared": false,
+        "verified_build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "counterevidence": "Checked rival helper 0x1080; it only initializes buffers and never runs per frame."
+      },
+      "evidence": [
+        {
+          "id": "trace-train:fixture.live:0x3000",
+          "kind": "ai_proposal",
+          "stance": "supporting",
+          "summary": "Training differential action trace rank #1 at 0x3000 (score 0.910; freeze and confirm on held-out test trials before approving).",
+          "source_ref": "fn:0x00003000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 12288,
+          "stale": false
+        },
+        {
+          "id": "trace-heldout:fixture.live:0x3000",
+          "kind": "live_differential",
+          "stance": "supporting",
+          "summary": "Held-out differential trace supported 0x3000 over rival 0x3100 (test score 0.92 vs 0.11, margin +0.81).",
+          "source_ref": "fn:0x00003000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 12288,
+          "stale": false
+        },
+        {
+          "id": "wp:fixture.live:0x3044",
+          "kind": "live_watchpoint",
+          "stance": "supporting",
+          "summary": "Hardware watchpoint hit 7x at 0x3044 (fn 0x3000, offset +0x48, width 4B, type i32).",
+          "source_ref": "watchpoint:fn:0x00003000@0x3044",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 12288,
+          "stale": false
+        }
+      ]
+    },
+    {
+      "id": "fixture.mixed",
+      "title": "Propagated lead with an automatic conflict record",
+      "description": "Fixture goal in the goals.json format written before attestation existed.",
+      "domain": "cap.fixture",
+      "kind": "function",
+      "source": {
+        "kind": "custom"
+      },
+      "playbook": "static_api",
+      "status": "lead",
+      "candidate": {
+        "kind": "function",
+        "rva": 16384,
+        "signatures": [
+          {
+            "kind": "pattern",
+            "pattern": "48 83 EC 28 E8 ?? ?? ?? ??"
+          }
+        ],
+        "icf_shared": false,
+        "counterevidence": "Checked rival helper 0x1080; it only initializes buffers and never runs per frame."
+      },
+      "evidence": [
+        {
+          "id": "prop:h1:0x00004000:p0",
+          "kind": "static_anchor",
+          "stance": "supporting",
+          "summary": "Propagated type `FixtureWorld` on param 0 from seed `fixture.seed` in 1 hop(s) via callee (site 0x00004010).",
+          "source_ref": "fn:0x00004000",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 16384,
+          "stale": false
+        },
+        {
+          "id": "conflict-1",
+          "kind": "static_anchor",
+          "stance": "contradictory",
+          "summary": "Competing proposal at 0x4100 disagrees with prior location 0x4000.",
+          "source_ref": "fn:0x00004100",
+          "build": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "project_revision": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "target_value": 16384,
+          "stale": false
+        }
+      ]
+    }
+  ]
+}
