@@ -126,5 +126,7 @@ When the run's live verdict allows live play and the mission's consent is not `n
 
 With a live session and run directions an Autopilot run also offers `read_screen`: two pictures of the game, at least 750 ms apart, each read by the mission's screens model, which must agree on a state of the directions before `session_act` or `live_play` sends anything; `session_confirm` then takes only the state they agreed on. A hazard on screen (an online or store prompt, a sign-in, an anti-cheat warning, an error) ends the live session and the run. The pictures go to the screens model unredacted, so with a cloud model they leave the PC. See "Reading the screen" in `docs/AUTOPILOT.md`.
 
+With `[settings] input_pause = true` the live link also gets the user-input guard (`{"cmd":"input_guard","on":true}`, sent by the session driver): keyboard or mouse input that the recorder did not send latches it, and the next live call (or `live_session_status`) is refused with a text saying the owner touched the controls. The session is then ended (`foreign_input`), the trial in progress is void, and the run is paused; end your session and the owner resumes it. The guard sees neither key names nor positions, and a gamepad is not covered. See "The user-input guard" in `docs/AUTOPILOT.md`.
+
 
 

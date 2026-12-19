@@ -179,9 +179,7 @@ fn guard_text(
         driver.check_input_guard(ctx, link)
     })?;
     Ok(trip.map(|trip| {
-        let voided = session
-            .as_deref_mut()
-            .and_then(Session::directed_void_foreign_input);
+        let voided = session.and_then(Session::directed_void_foreign_input);
         let text = foreign_input_text(&trip, voided);
         (trip, text)
     }))
