@@ -100,6 +100,9 @@ pub mod tool_names {
     /// MCP `run_recipe`, `confirm_in_fresh_session`: the promoted instruction wrote the
     /// value on screen again in a new game process.
     pub const MCP_LIVE_RECIPE_CONFIRM: &str = "mcp-live-recipe-confirm";
+    /// MCP `run_recipe`, `mutate`: a test value written to the game was seen on screen and
+    /// the original restored.
+    pub const MCP_LIVE_MUTATION: &str = "mcp-live-mutation";
 }
 
 const MAX_NAME_CHARS: usize = 48;
@@ -458,9 +461,9 @@ pub fn replication_road_class(
         | ReplicationStrategy::OrthogonalSignature
         | ReplicationStrategy::RivalElimination
         | ReplicationStrategy::CustomProbe => RoadClass::Structural,
-        ReplicationStrategy::LiveWatchpoint | ReplicationStrategy::LiveActionTrace => {
-            RoadClass::SemanticObserved
-        }
+        ReplicationStrategy::LiveWatchpoint
+        | ReplicationStrategy::LiveActionTrace
+        | ReplicationStrategy::LiveMutation => RoadClass::SemanticObserved,
         ReplicationStrategy::LiveRegistryPack => RoadClass::SemanticSelfDescribing,
     }
 }
@@ -669,7 +672,7 @@ mod tests {
         EvidenceKind::LiveDifferential,
     ];
 
-    const ALL_STRATEGIES: [ReplicationStrategy; 8] = [
+    const ALL_STRATEGIES: [ReplicationStrategy; 9] = [
         ReplicationStrategy::GhidraPcode,
         ReplicationStrategy::StructSlice,
         ReplicationStrategy::OrthogonalSignature,
@@ -677,6 +680,7 @@ mod tests {
         ReplicationStrategy::LiveWatchpoint,
         ReplicationStrategy::LiveActionTrace,
         ReplicationStrategy::LiveRegistryPack,
+        ReplicationStrategy::LiveMutation,
         ReplicationStrategy::CustomProbe,
     ];
 
@@ -899,6 +903,19 @@ mod tests {
             replication_road_class(ReplicationStrategy::LiveActionTrace, by),
             RoadClass::SemanticObserved
         );
+        assert_eq!(
+            replication_road_class(ReplicationStrategy::LiveMutation, by),
+            RoadClass::SemanticObserved
+        );
+        assert_eq!(
+            replication_road_class(ReplicationStrategy::LiveMutation, None),
+            RoadClass::Asserted
+        );
+        assert_eq!(
+            ReplicationStrategy::parse("live_mutation").unwrap(),
+            ReplicationStrategy::LiveMutation
+        );
+        assert_eq!(ReplicationStrategy::LiveMutation.as_str(), "live_mutation");
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveRegistryPack, by),
             RoadClass::SemanticSelfDescribing
@@ -1161,6 +1178,7 @@ mod tests {
             tool_names::REPLICATE_SIGNATURES,
             tool_names::REPLICATE_RIVALS,
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
+            tool_names::MCP_LIVE_MUTATION,
         ] {
             let current = Attestation::tool(name, env!("CARGO_PKG_VERSION")).unwrap();
             assert_eq!(Attestation::parse(&current.to_string()).unwrap(), current);

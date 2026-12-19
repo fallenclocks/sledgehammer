@@ -101,6 +101,9 @@ pub enum ReplicationStrategy {
     LiveActionTrace,
     /// Live heap descriptor registry scan or `loaded_image` engine-pack agreement check.
     LiveRegistryPack,
+    /// A test value written to the live game, seen on screen, and restored
+    /// (`run_recipe` `mutate`): the address holds what the screen shows.
+    LiveMutation,
     /// Other bounded falsification check documented with its command and cited evidence.
     CustomProbe,
 }
@@ -117,6 +120,7 @@ impl ReplicationStrategy {
             Self::LiveWatchpoint => "live_watchpoint",
             Self::LiveActionTrace => "live_action_trace",
             Self::LiveRegistryPack => "live_registry_pack",
+            Self::LiveMutation => "live_mutation",
             Self::CustomProbe => "custom_probe",
         }
     }
@@ -134,9 +138,10 @@ impl ReplicationStrategy {
             "live_watchpoint" | "watchpoint" | "watch" => Ok(Self::LiveWatchpoint),
             "live_action_trace" | "action_trace" | "trace" => Ok(Self::LiveActionTrace),
             "live_registry_pack" | "live_registry" | "live_pack" => Ok(Self::LiveRegistryPack),
+            "live_mutation" | "mutation" => Ok(Self::LiveMutation),
             "custom_probe" | "custom" => Ok(Self::CustomProbe),
             other => Err(format!(
-                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, or custom_probe)"
+                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, live_mutation, or custom_probe)"
             )),
         }
     }
@@ -999,6 +1004,7 @@ pub fn judge_goal(
                     | ReplicationStrategy::OrthogonalSignature
                     | ReplicationStrategy::LiveWatchpoint
                     | ReplicationStrategy::LiveActionTrace
+                    | ReplicationStrategy::LiveMutation
             )
         })
         .collect();
