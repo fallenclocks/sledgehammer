@@ -1,0 +1,176 @@
+{
+  "schema": "sledgehammer.road-calibration/1",
+  "about": "Error rate of each road kind: the 95% upper bound on how often the road's checker accepts a wrong answer, in parts per million. Kinds with no trials are unmeasured and never flagged. Rebuild with `sledgehammer-autopilot calibrate --out`.",
+  "roads": [
+    {
+      "kind": "custom_probe",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "engine_pack_disk",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "ghidra_pcode",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_action_trace",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_differential",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_pack_agreement",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_registry",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_registry_pack",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_watchpoint",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "match_call_graph_wave",
+      "source": "benchmark",
+      "source_name": "godot-oracle-4.4-to-4.5",
+      "citation": "docs/BENCHMARK.md, section \"Measured two-build migration (Godot 4.4-stable -> Godot 4.5-stable ...)\", the `.map` oracle rows; workflow \"Godot match oracle\"",
+      "trials": 12711,
+      "wrong": 302,
+      "error_ppm": 26103,
+      "note": "Pairs scored against the linker's map files; renamed pairs are not counted."
+    },
+    {
+      "kind": "match_exact_fingerprint",
+      "source": "benchmark",
+      "source_name": "godot-oracle-4.4-to-4.5",
+      "citation": "docs/BENCHMARK.md, section \"Measured two-build migration (Godot 4.4-stable -> Godot 4.5-stable ...)\", the `.map` oracle rows; workflow \"Godot match oracle\"",
+      "trials": 7813,
+      "wrong": 4,
+      "error_ppm": 1172,
+      "note": "Pairs scored against the linker's map files; renamed pairs are not counted."
+    },
+    {
+      "kind": "match_exact_registry",
+      "source": "benchmark",
+      "source_name": "godot-oracle-4.4-to-4.5",
+      "citation": "docs/BENCHMARK.md, section \"Measured two-build migration (Godot 4.4-stable -> Godot 4.5-stable ...)\", the `.map` oracle rows; workflow \"Godot match oracle\"",
+      "trials": 260,
+      "wrong": 0,
+      "error_ppm": 11456,
+      "note": "Pairs scored against the linker's map files; renamed pairs are not counted."
+    },
+    {
+      "kind": "match_exact_rtti_slot",
+      "source": "benchmark",
+      "source_name": "godot-oracle-4.4-to-4.5",
+      "citation": "docs/BENCHMARK.md, section \"Measured two-build migration (Godot 4.4-stable -> Godot 4.5-stable ...)\", the `.map` oracle rows; workflow \"Godot match oracle\"",
+      "trials": 9240,
+      "wrong": 0,
+      "error_ppm": 325,
+      "note": "Pairs scored against the linker's map files; renamed pairs are not counted."
+    },
+    {
+      "kind": "match_unique_strings",
+      "source": "benchmark",
+      "source_name": "godot-oracle-4.4-to-4.5",
+      "citation": "docs/BENCHMARK.md, section \"Measured two-build migration (Godot 4.4-stable -> Godot 4.5-stable ...)\", the `.map` oracle rows; workflow \"Godot match oracle\"",
+      "trials": 7042,
+      "wrong": 44,
+      "error_ppm": 8027,
+      "note": "Pairs scored against the linker's map files; renamed pairs are not counted."
+    },
+    {
+      "kind": "orthogonal_signature",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "citation": "crates/sledgehammer-autopilot/src/roads.rs, measure_fixtures",
+      "trials": 3456,
+      "wrong": 0,
+      "error_ppm": 867,
+      "true_answers": 96,
+      "true_accepted": 96,
+      "note": "Wrong answers an address-level checker can see: stale candidate, mixed families, loose patterns. Honest signatures of a rival twin are not trials: this road proves uniqueness, not meaning."
+    },
+    {
+      "kind": "orthogonal_signatures",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "citation": "crates/sledgehammer-autopilot/src/roads.rs, measure_fixtures",
+      "trials": 3456,
+      "wrong": 0,
+      "error_ppm": 867,
+      "true_answers": 96,
+      "true_accepted": 96,
+      "note": "Wrong answers an address-level checker can see: stale candidate, mixed families, loose patterns. Honest signatures of a rival twin are not trials: this road proves uniqueness, not meaning."
+    },
+    {
+      "kind": "rival_elimination",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "static_anchor",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "struct_slice",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    }
+  ]
+}

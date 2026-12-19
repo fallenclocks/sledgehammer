@@ -16,6 +16,7 @@ use crate::mission::{self, Backend, Mission, MISSION_FILE};
 use crate::playbook;
 use crate::policy::{run_policy, RunPolicy};
 use crate::recon::{self, MIN_FREE_BYTES};
+use crate::roads;
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
 use crate::stop::{self, StopInputs};
 use crate::trust::{self, TrustEvent};
@@ -47,6 +48,13 @@ commands:
   revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
           the owner reverts the model's approval of a goal: the goal is held, the revert
           is recorded, and the game's clean runs reset to zero
+  calibrate [--out <file>] [--check]
+          measure the road error rates on generated fixtures and print the table
+          (sledgehammer.road-calibration/1); --out writes it, --check exits 1 when the
+          committed table is stale
+  calibrate --rates [--mission <file>]
+          the rates approve_goal shows: the committed table, merged with the local table
+          the mission names in [game] road_calibration
 
 The mission file defaults to ./autopilot.toml. --run picks a run by ID; the default
 is the newest. Exit codes: 0 done, 1 error, 2 the run paused or stopped.";
@@ -69,6 +77,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "report" => report(rest),
         "trust" => trust_command(rest),
         "revert" => revert(rest),
+        "calibrate" => calibrate(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(0)
@@ -92,6 +101,9 @@ struct Opts {
     goal: Option<String>,
     reason: Option<String>,
     by: Option<String>,
+    out: Option<PathBuf>,
+    check: bool,
+    rates: bool,
 }
 
 /// Parses `args`, allowing only the flags in `allowed`.
@@ -121,6 +133,9 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--goal" => o.goal = Some(value()?),
             "--reason" => o.reason = Some(value()?),
             "--by" => o.by = Some(value()?),
+            "--out" => o.out = Some(PathBuf::from(value()?)),
+            "--check" => o.check = true,
+            "--rates" => o.rates = true,
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
@@ -413,6 +428,52 @@ fn trust_command(args: &[String]) -> Result<i32, String> {
         "policy": policy_brief(&policy),
         "trust": game,
     }))?;
+    Ok(0)
+}
+
+fn calibrate(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--out", "--check", "--rates", "--mission"])?;
+    if o.rates {
+        if o.out.is_some() || o.check {
+            return Err("--rates cannot go with --out or --check".into());
+        }
+        let local = match &o.mission {
+            Some(path) => Mission::load(path)?.game.road_calibration,
+            None => None,
+        };
+        let committed = roads::RoadTable::committed()?;
+        let local_table = local
+            .as_deref()
+            .map(roads::RoadTable::load_local)
+            .transpose()?;
+        let rows = committed.merged(local_table.as_ref());
+        print(&json!({
+            "schema": roads::ROAD_CALIBRATION_SCHEMA,
+            "local_table": local,
+            "rates_ppm": roads::rates_of(&rows),
+            "sources": roads::describe(&rows),
+        }))?;
+        return Ok(0);
+    }
+    if o.mission.is_some() {
+        return Err("--mission goes with --rates only".into());
+    }
+    let table = roads::build_table()?;
+    let text = roads::table_json(&table)?;
+    if o.check {
+        let committed = roads::RoadTable::committed()?;
+        if committed != table {
+            eprintln!(
+                "the committed road calibration table is stale: rerun `sledgehammer-autopilot calibrate --out crates/sledgehammer-autopilot/calibration/roads.json`"
+            );
+            return Ok(1);
+        }
+    }
+    match &o.out {
+        Some(path) => write_atomic(path, text.as_bytes())?,
+        None if !o.check => print!("{text}"),
+        None => {}
+    }
     Ok(0)
 }
 

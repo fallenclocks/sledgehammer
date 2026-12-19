@@ -22,6 +22,7 @@ use sledgehammer_discover::policy::{
 use sledgehammer_discover::sync::load_framework_autopilot_policy;
 
 use crate::mission::{Consent, Mission};
+use crate::roads;
 use crate::rundir::{read_limited, write_json_atomic, RunDir};
 use crate::trust;
 
@@ -178,12 +179,25 @@ pub fn run_policy_path(dir: &RunDir) -> PathBuf {
     dir.path().join(RUN_POLICY_FILE)
 }
 
-/// Measured error rates by road kind, in parts per million, for the flags on each model
-/// approval. Work order AP-10 measures them on fixtures and fills this in; until then no
-/// rate is known and no approval is flagged for one.
-#[must_use]
-pub fn measured_road_error_ppm() -> RoadErrorRates {
-    RoadErrorRates::new()
+/// Measured error rates by road kind, in parts per million (the 95% upper bound), from the
+/// committed road calibration table alone ([`crate::roads`]). Kinds with no trials are
+/// absent, so nothing is flagged for them.
+///
+/// # Errors
+/// The committed table is invalid (a test keeps it valid).
+pub fn measured_road_error_ppm() -> Result<RoadErrorRates, String> {
+    roads::measured_rates(None)
+}
+
+/// [`measured_road_error_ppm`] for a run of `mission`: the owner's local table
+/// (`[game] road_calibration`), when the mission names one, is merged over the committed
+/// one. The shown rates are the ones `approve_goal` records beside each road and compares
+/// with the policy's `max_road_error_ppm`.
+///
+/// # Errors
+/// The committed table or the local file is invalid; an approval then fails closed.
+pub fn measured_road_error_ppm_for(mission: &Mission) -> Result<RoadErrorRates, String> {
+    roads::measured_rates(mission.game.road_calibration.as_deref())
 }
 
 /// A short digest that names a folder without writing its path into shared records.

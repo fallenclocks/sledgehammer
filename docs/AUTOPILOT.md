@@ -29,6 +29,7 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `report` | A minimal `sledgehammer.autopilot-report/1` summary of a run. A fuller report replaces it later. |
 | `trust` | The run policy this mission gives and the game's clean runs, run by run, from the trust ledger. See [Clean runs](#clean-runs). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
+| `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
 Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop` and `report` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
 
@@ -38,7 +39,7 @@ Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `
 
 | Section | Keys, with defaults |
 | --- | --- |
-| `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) and `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`) |
+| `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`) and `road_calibration` (the owner's local road calibration table; see [Road error rates](#road-error-rates)) |
 | `[goals]` | `sources` (`framework_wish`, `framework_table_key`, `framework_screen_value`, `starter_pack`, `engine_pack`; by default all five with a framework, otherwise the last two), `starter_packs` (`["core_framework"]`), `breadth` (`false`) |
 | `[live]` | `consent` (`never`; `ask` and `standing` parse, and the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, required for `standing`) |
 | `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
@@ -265,7 +266,7 @@ In an Autopilot run the model approves a goal only through the MCP server's `app
 - signs the approval as the mission's lead model, `model:<id>`;
 - re-judges the goal and keeps the tool-checked roads the judge counted, with who checked each;
 - refuses an unknown, Approved or Held goal, a goal with active contradictory evidence, a goal the judge still bounces (more research, or a self-replication first), a tier the policy does not let the model approve, a tier looser than the goal's, and a goal that already waits for the owner on a model approval;
-- flags the approval: `no_tool_checked_semantic_road`, `judge_below_high_confidence_ready` (the judge wants a person's judgement), and `road_error_above_ceiling:<kind>` when a road kind's measured error rate is above `max_road_error_ppm` (measured rates come with later work; until then `road_error_ppm` is empty and this flag never shows);
+- flags the approval: `no_tool_checked_semantic_road`, `judge_below_high_confidence_ready` (the judge wants a person's judgement), and `road_error_above_ceiling:<kind>` when a road kind's measured error rate is above `max_road_error_ppm` (see [Road error rates](#road-error-rates); a kind with no trials has no rate and is never flagged);
 - writes the trust ledger line, then the approval.
 
 Every goal is contract tier today; work on breadth goals and patch carries adds the other tiers. A contract-tier approval waits for the owner while the game has fewer than `contract_after_clean_runs` clean runs. One that waits approves nothing yet: it goes into the owner's queue as an ordinary approval request. One that does not wait approves the goal exactly as the owner's approval would: every signature is re-verified on the game's EXE, and nothing is written without it. Its decision line names the model as `decided_by`.
@@ -291,3 +292,37 @@ Clean runs count per game: the mission's framework profile (`profile:<id>`), or 
 ```
 
 `revert` overturns the model's approval of a goal that it approved, or that the owner's batch confirmed. It writes the ledger's `revert` line first, so the game's clean runs reset to zero even if a later step fails. Then it holds the goal with the owner's reason, so it leaves Approved and stays out of exports, and appends a `held` decision to the model's request. `--by` labels the owner (default `cli`, recorded as `person:<label>`); `tool:`, `agent:`, `model:` and `auto:` labels are refused. Runs that started before the revert no longer count. To work on the goal again, the owner reopens it with `goals approval-request --kind reopen_hold`.
+
+## Road error rates
+
+Each model approval lists its roads, and each road has a kind: `replication:struct_slice` is `struct_slice`, `evidence:live_watchpoint` is `live_watchpoint`, and `orthogonal_signatures:pattern+string_ref` is `orthogonal_signatures`. `approve_goal` shows a measured error rate beside every road whose kind has one (`error_ppm` on the road and `road_error_ppm` for the approval, also kept in the approval's record), and flags `road_error_above_ceiling:<kind>` when a rate is above the policy's `max_road_error_ppm`. A flag never refuses an approval; it tells the owner what to read first.
+
+**What a number means.** A rate is the one-sided 95% upper bound on how often the road's checker says "yes" to a wrong answer, in parts per million (Clopper-Pearson, the same bound as `match-builds --calibrate`). It is never the point estimate: a road that was shown 3,456 wrong answers and accepted none still reads `867`, because that is as high as the true rate can plausibly be. A bound under the default ceiling of `1000` needs about 3,000 trials, so a kind with few trials is flagged until more are run. A kind with no trials is listed as unmeasured, shows no rate and is never flagged. When a kind has several sources, `approve_goal` shows the worst bound.
+
+**The committed table** is `crates/sledgehammer-autopilot/calibration/roads.json` (`sledgehammer.road-calibration/1`). Each row has the kind, the `source` (`fixture` or `benchmark`), the source's name, a citation, `trials`, `wrong`, `error_ppm`, and for fixtures the control answers it accepted. It holds three kinds of row.
+
+- **Fixture rows** (`generated-twins/1`): `sledgehammer-autopilot calibrate` builds a PE image of 96 roles, each a function with a rival twin that differs only in a field offset and a string, and shows `GoalCatalog::verify_goal` (two signature families, the `orthogonal_signatures` road, also written `orthogonal_signature` when it comes as a replication) the true answer once per role, and 3,456 wrong ones: a stale candidate address with the true function's signatures, a pattern borrowed from the wrong function beside the true string, and loose patterns that cannot tell a function from its twin. A wrong answer the checker accepts counts as wrong. Honest signatures written for the rival do not count: this road proves the address is found uniquely, not that it means what the goal says, which the judge's semantic-road flag covers. A test recomputes the table from the fixtures and fails when the committed file differs, and the controls must all be accepted so that a checker that refuses everything cannot show zero errors.
+- **Godot rows** (`godot-oracle-4.4-to-4.5`, source `benchmark`): the published counts of the weekly "Godot match oracle" run (`docs/BENCHMARK.md`, "Measured two-build migration": correct and wrong pairs per match pass, scored against the linker's map files; renamed pairs are not counted). They are kept as `match_exact_rtti_slot`, `match_exact_registry`, `match_exact_fingerprint`, `match_unique_strings` and `match_call_graph_wave`. Counts only: no binary or map enters the repository, and the workflow is not touched by this work.
+- **Unmeasured rows** for every other kind the judge can list (`static_anchor`, `ghidra_pcode`, `engine_pack_disk`, the `live_*` kinds, `struct_slice`, `rival_elimination`, `custom_probe`): no checker runs on the fixtures yet, and they show no rate.
+
+Rebuild the file after a change to the fixtures or a checker with `sledgehammer-autopilot calibrate --out crates/sledgehammer-autopilot/calibration/roads.json`; review the diff before committing.
+
+**Adding your own results.** Results from a real game stay on the owner's PC, for example the Cyberpunk 2077 answer key. Write them as a local table in the same format and name it in the mission:
+
+```toml
+[game]
+road_calibration = "road-calibration.local.json"   # relative to the mission file; never commit it
+```
+
+```json
+{
+  "schema": "sledgehammer.road-calibration/1",
+  "about": "my results",
+  "roads": [
+    { "kind": "match_exact_fingerprint", "source": "local", "source_name": "cp77-answer-key-2026-12",
+      "trials": 1200, "wrong": 1, "error_ppm": 3948 }
+  ]
+}
+```
+
+Every row must be `source = "local"` with a `source_name` that says where the counts came from, and `error_ppm` must equal the 95% bound of `trials` and `wrong` (`sledgehammer-autopilot calibrate --rates` shows the bound a row would get; the number is `ceil(upper_bound_95(wrong, trials) * 1e6)`). A local row replaces the committed rows of its kind, so your own measurement wins over the fixtures'. The file is read strictly: an unknown field, a bad bound or a duplicate row is an error, and `approve_goal` then refuses to approve anything (it fails closed) until the file is fixed. `sledgehammer-autopilot calibrate --rates --mission <file>` prints the merged rates and where each came from.

@@ -31,7 +31,7 @@ use sledgehammer_autopilot::journal::{
 };
 use sledgehammer_autopilot::mission::{normalize, Mission};
 use sledgehammer_autopilot::policy::{
-    measured_road_error_ppm, read_run_policy, run_policy, run_policy_path, RunPolicy,
+    measured_road_error_ppm_for, read_run_policy, run_policy, run_policy_path, RunPolicy,
 };
 use sledgehammer_autopilot::recon::{read_recon, ReconReport};
 use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
@@ -43,7 +43,7 @@ use sledgehammer_discover::model_approval::{
     record_model_approval, ModelApprovalInput, MAX_MODEL_NOTES, MODEL_NOTE_CHARS,
     MODEL_REASON_CHARS,
 };
-use sledgehammer_discover::policy::ApprovalTier;
+use sledgehammer_discover::policy::{road_kind, ApprovalTier};
 use sledgehammer_scan::{PeImage, TargetKind};
 
 use crate::goals_server::{GoalsConfig, GoalsServer};
@@ -574,7 +574,9 @@ impl GoalsServer {
         })?;
         let run_id = mode.run.id().to_owned();
         let project = self.workspace.project_dir().to_path_buf();
-        let rates = measured_road_error_ppm();
+        let rates = measured_road_error_ppm_for(&mode.mission).map_err(|e| {
+            format!("the road calibration table cannot be read, so nothing was approved: {e}")
+        })?;
         let input = ModelApprovalInput {
             goal_id: &args.goal_id,
             tier: args.tier,
@@ -619,6 +621,7 @@ impl GoalsServer {
                     "road": r.road,
                     "class": r.class,
                     "attested_by": r.attested_by.as_ref().map(ToString::to_string),
+                    "error_ppm": approval.road_error_ppm.get(road_kind(&r.road)),
                 })
             })
             .collect();
@@ -632,6 +635,7 @@ impl GoalsServer {
             "semantic_road_checked": approval.semantic_road_checked,
             "roads": roads,
             "flags": approval.flags,
+            "road_error_ppm": approval.road_error_ppm,
             "waits_for_owner": approval.waits_for_owner,
             "wait_reason": approval.wait_reason,
             "game": approval.game,
