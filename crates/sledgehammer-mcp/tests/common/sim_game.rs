@@ -32,6 +32,15 @@
 //! is written from a section whose bytes cannot be read on disk: the recon marks it
 //! opaque, and the fence keeps tools out of it.
 //!
+//! With [`SimOptions::action_trace`] (AP-14's action hunt) the game records a trace: the
+//! directions gain the `map` screen, `map.open`/`map.close`, an `idle` trial and the wish
+//! [`MAP_WISH`] (negative `idle`, competing `shop.open`); every action's input runs a
+//! function of its own for 300 ms after its marker (the idle trial none), two background
+//! functions run all the time, and `status` writes the trace (`TraceWriter`, 100 ms windows
+//! with leaf counts, a `script` event at each marker) to the file it names. With
+//! [`SimOptions::rival_runs_target_from`], from that game process on, every other
+//! `shop.open` also runs the function `map.open` runs.
+//!
 //! Pictures (80 by 48, a JPEG from the recorder's `Frame::to_jpeg`) are five vertical bands
 //! of equal width: band 0 is the screen's colour; on a screen that shows the money, bands 1
 //! to 4 are its thousands, hundreds, tens and units digits, each a grey of level
@@ -64,7 +73,8 @@ use sledgehammer_mcp::goals_server::{GoalsConfig, GoalsServer};
 use sledgehammer_recorder::frame::{base64, Frame};
 use sledgehammer_recorder::memscan::{BufferMemory, Filter, Memory, Scanner, ValueType};
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
-use sledgehammer_trace::script::{expand, Script};
+use sledgehammer_trace::script::{expand, ActionKind, Script};
+use sledgehammer_trace::TraceWriter;
 
 /// The EXE's file name.
 pub const SIM_EXE: &str = "SimGame.exe";
@@ -86,6 +96,27 @@ pub const TITLE: [u8; 3] = [200, 30, 30];
 pub const HUD: [u8; 3] = [30, 180, 60];
 pub const SHOP: [u8; 3] = [40, 60, 200];
 pub const SPLASH: [u8; 3] = [150, 60, 150];
+pub const MAP: [u8; 3] = [220, 200, 40];
+
+/// With [`SimOptions::action_trace`]: the wish the action hunt looks for.
+pub const MAP_WISH: &str = "ui.map.open";
+/// With [`SimOptions::action_trace`]: the actions whose input runs a function of its own,
+/// in the order their functions sit in the EXE.
+pub const TRACED_ACTIONS: [&str; 8] = [
+    "continue",
+    "shop.open",
+    "shop.close",
+    "spend",
+    "spend_all",
+    "back",
+    "map.open",
+    "map.close",
+];
+/// How many functions run all the time with [`SimOptions::action_trace`].
+const BACKGROUND: usize = 2;
+/// The trace's window, and how long an action's function runs after its marker.
+const WINDOW_MS: u32 = 100;
+const RUN_MS: u64 = 300;
 
 /// Picture size: five bands of 16 pixels, two JPEG blocks each.
 const WIDTH: u32 = 80;
@@ -124,11 +155,34 @@ pub struct SimExe {
     pub packed_writer: u32,
     /// The packed section, `start..end` (high-entropy bytes, no `.pdata`).
     pub packed: (u32, u32),
+    /// With [`SimOptions::action_trace`]: the function each action of
+    /// [`TRACED_ACTIONS`] runs.
+    pub action_fns: Vec<(&'static str, u32)>,
+    /// With [`SimOptions::action_trace`]: the functions that run all the time.
+    pub background: Vec<u32>,
+}
+
+impl SimExe {
+    /// The function `action`'s input runs (with [`SimOptions::action_trace`]).
+    pub fn action_fn(&self, action: &str) -> u32 {
+        self.action_fns
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, f)| *f)
+            .unwrap_or_else(|| panic!("{action} runs no function of its own"))
+    }
 }
 
 /// Builds the EXE; `tag` goes into its data, so every test gets a build (and a SHA-256,
 /// and so a private observation file) of its own.
 pub fn sim_exe(tag: &str) -> SimExe {
+    sim_exe_with(tag, false)
+}
+
+/// [`sim_exe`], with the functions [`SimOptions::action_trace`] runs when `action_trace`:
+/// one per action of [`TRACED_ACTIONS`], then the background ones, each
+/// `mov eax,imm32; ret` with an unwind entry.
+pub fn sim_exe_with(tag: &str, action_trace: bool) -> SimExe {
     let text_rva = section_rva(0);
     let rdata_rva = section_rva(1);
     let pdata_rva = section_rva(2);
@@ -137,21 +191,33 @@ pub fn sim_exe(tag: &str) -> SimExe {
     let mut rdata = Blob::data(rdata_rva, 0x1000);
     let unwind = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
     rdata.put(0x800, format!("sim-game build {tag}").as_bytes());
-    let functions: [(usize, &[u8]); 4] = [
-        (0x100, &[0x89, 0x81, 0x30, 0x01, 0x00, 0x00, 0xC3]),
-        (0x200, &[0x89, 0x42, 0x48, 0xC3]),
-        (0x300, &[0x89, 0x43, 0x10, 0xC3]),
+    let mut functions: Vec<(usize, Vec<u8>)> = vec![
+        (0x100, vec![0x89, 0x81, 0x30, 0x01, 0x00, 0x00, 0xC3]),
+        (0x200, vec![0x89, 0x42, 0x48, 0xC3]),
+        (0x300, vec![0x89, 0x43, 0x10, 0xC3]),
         (
             0x400,
-            &[
+            vec![
                 0x48, 0x83, 0xEC, 0x28, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
             ],
         ),
     ];
+    let traced = if action_trace {
+        TRACED_ACTIONS.len() + BACKGROUND
+    } else {
+        0
+    };
+    for i in 0..traced {
+        let imm = u32::try_from(i + 1).unwrap().to_le_bytes();
+        functions.push((
+            0x600 + i * 0x20,
+            vec![0xB8, imm[0], imm[1], imm[2], imm[3], 0xC3],
+        ));
+    }
     let mut pdata = Blob::data(pdata_rva, 0x1000);
     let mut starts = Vec::new();
     for (i, (at, body)) in functions.iter().enumerate() {
-        let start = text.put(*at, body);
+        let start = text.put(*at, body.as_slice());
         let len = u32::try_from(body.len()).unwrap();
         pdata.put_u32(i * 12, start);
         pdata.put_u32(i * 12 + 4, start + len);
@@ -168,6 +234,7 @@ pub fn sim_exe(tag: &str) -> SimExe {
         .section(".code2", SCN_CODE, packed)
         .data_directory(3, pdata_rva, u32::try_from(functions.len() * 12).unwrap())
         .build_file();
+    let extra = &starts[4..];
     SimExe {
         sha256: sha(&bytes),
         bytes,
@@ -176,6 +243,12 @@ pub fn sim_exe(tag: &str) -> SimExe {
         other_writer: starts[2],
         packed_writer: packed_rva + 0x100,
         packed: (packed_rva, packed_rva + packed_len),
+        action_fns: TRACED_ACTIONS
+            .iter()
+            .copied()
+            .zip(extra.iter().copied())
+            .collect(),
+        background: extra.iter().skip(TRACED_ACTIONS.len()).copied().collect(),
     }
 }
 
@@ -224,6 +297,35 @@ pub fn directions_json() -> Value {
     })
 }
 
+/// The run directions a world with `opts` has: [`directions_json`], and with
+/// [`SimOptions::action_trace`] the map, its actions, the idle trial and [`MAP_WISH`].
+pub fn sim_directions(opts: &SimOptions) -> Value {
+    let mut d = directions_json();
+    if opts.action_trace {
+        let push = |v: &mut Value, item: Value| v.as_array_mut().unwrap().push(item);
+        push(
+            &mut d["states"],
+            json!({ "id": "map", "looks_like": "The map: a yellow band on the left." }),
+        );
+        for a in [
+            json!({ "id": "map.open", "from": "hud", "to": "map", "steps": [{ "press": "M" }], "settle_ms": 500 }),
+            json!({ "id": "map.close", "from": "map", "to": "hud", "steps": [{ "press": "M" }], "settle_ms": 500 }),
+            json!({ "id": "idle", "from": "hud", "to": "hud", "steps": [], "settle_ms": 500 }),
+        ] {
+            push(&mut d["actions"], a);
+        }
+        push(
+            &mut d["wishes"],
+            json!({
+                "id": MAP_WISH, "action": "map.open", "repeats": 5, "negative": "idle",
+                "competing": ["shop.open"], "domain": "cap.ui",
+                "note": "Mods add markers to the map.",
+            }),
+        );
+    }
+    d
+}
+
 /// The fake `claude`'s `screens` file: a `read_screen.v2` answer by band 0's colour;
 /// `{value}` is the number the bands spell.
 pub fn screens_file() -> String {
@@ -243,6 +345,7 @@ pub fn screens_file() -> String {
         line(HUD, "hud", true),
         line(SHOP, "shop", true),
         line(SPLASH, "unknown", false),
+        line(MAP, "map", false),
     ]
     .concat()
 }
@@ -254,6 +357,7 @@ pub fn screen_colour(screen: &str) -> [u8; 3] {
         "hud" => HUD,
         "shop" => SHOP,
         "splash" => SPLASH,
+        "map" => MAP,
         _ => [0, 0, 0],
     }
 }
@@ -292,6 +396,8 @@ pub fn effect(action: &str, screen: &str) -> Option<&'static str> {
         ("continue", "title") | ("shop.close", "shop") | ("back", _) => "hud",
         ("shop.open", "hud") => "shop",
         ("spend" | "spend_all", "shop") => "shop",
+        ("map.open", "hud") => "map",
+        ("map.close", "map") | ("idle", "hud") => "hud",
         _ => return None,
     })
 }
@@ -309,6 +415,12 @@ pub struct SimOptions {
     pub packed_writer: bool,
     /// The mission's `[live] boot_seconds` (default: the mission's default).
     pub boot_seconds: Option<u64>,
+    /// The game records a trace of the functions its actions run, and the directions
+    /// hold the map and [`MAP_WISH`] (AP-14's action hunt).
+    pub action_trace: bool,
+    /// With `action_trace`: from this game process on (1 is the first), every other
+    /// `shop.open` also runs the function `map.open` runs.
+    pub rival_runs_target_from: Option<u32>,
 }
 
 impl Default for SimOptions {
@@ -318,6 +430,8 @@ impl Default for SimOptions {
             display_copy: false,
             packed_writer: false,
             boot_seconds: None,
+            action_trace: false,
+            rival_runs_target_from: None,
         }
     }
 }
@@ -352,6 +466,14 @@ impl SimHit {
     }
 }
 
+/// A play's marker in the trace, and the functions its input ran after it.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    pub t: u64,
+    pub action: String,
+    pub runs: Vec<u32>,
+}
+
 /// The game's state; tests read it through [`SimGame::with`].
 pub struct SimState {
     pub opts: SimOptions,
@@ -377,6 +499,12 @@ pub struct SimState {
     pub clock: u64,
     pub ended: bool,
     pub last_play: Value,
+    /// With [`SimOptions::action_trace`]: this process's markers, and where its trace
+    /// starts on the clock.
+    pub marks: Vec<Mark>,
+    trace_from: u64,
+    /// `shop.open` plays that took effect in this process.
+    shop_opens: u32,
     trace_dir: PathBuf,
     trace_stem: String,
     /// The fake launcher's control folder: `end` there makes it exit; it writes
@@ -411,6 +539,9 @@ impl SimState {
             clock: 20_000,
             ended: true,
             last_play: json!({ "ok": true, "playing": false }),
+            marks: Vec::new(),
+            trace_from: 0,
+            shop_opens: 0,
             trace_dir,
             trace_stem,
             launcher,
@@ -449,6 +580,9 @@ impl SimState {
         self.shots = 0;
         self.ended = false;
         self.last_play = json!({ "ok": true, "playing": false });
+        self.marks.clear();
+        self.trace_from = self.clock;
+        self.shop_opens = 0;
         self.put(self.money_addr(), START_MONEY);
         if self.opts.display_copy {
             self.put(self.display_addr(), START_MONEY);
@@ -598,21 +732,81 @@ impl SimState {
             .to_string()
     }
 
+    /// The functions `action`'s input runs when it takes effect.
+    fn runs(&mut self, action: &str) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .exe
+            .action_fns
+            .iter()
+            .filter(|(a, _)| *a == action)
+            .map(|(_, f)| *f)
+            .collect();
+        if action == "shop.open" {
+            self.shop_opens += 1;
+            let rival = self
+                .opts
+                .rival_runs_target_from
+                .is_some_and(|g| self.generation >= g);
+            if rival && self.shop_opens % 2 == 1 {
+                out.push(self.exe.action_fn("map.open"));
+            }
+        }
+        out
+    }
+
+    /// Writes this process's trace as the recorder has it now: every whole window from
+    /// the process's start to the clock, the markers as `script` events.
+    fn write_trace(&self) -> Result<(), String> {
+        let io = |e: std::io::Error| e.to_string();
+        let mut w = TraceWriter::new(Vec::new(), WINDOW_MS, &self.exe.sha256).map_err(io)?;
+        for m in &self.marks {
+            w.event(m.t, "script", &m.action).map_err(io)?;
+        }
+        let step = u64::from(WINDOW_MS);
+        let mut t = self.trace_from.div_ceil(step) * step;
+        while t + step <= self.clock {
+            let mut leaf: Vec<(u32, u32)> = self.exe.background.iter().map(|&f| (f, 3)).collect();
+            for m in self.marks.iter().filter(|m| t >= m.t && t < m.t + RUN_MS) {
+                for &f in &m.runs {
+                    match leaf.iter_mut().find(|h| h.0 == f) {
+                        Some(h) => h.1 += 4,
+                        None => leaf.push((f, 4)),
+                    }
+                }
+            }
+            let samples = leaf.iter().map(|h| h.1).sum();
+            let mut hits = leaf.clone();
+            w.window_with_leaf(t, samples, &mut hits, &mut leaf)
+                .map_err(io)?;
+            t += step;
+        }
+        let bytes = w.finish().map_err(io)?;
+        fs::write(self.trace(), bytes).map_err(io)
+    }
+
+    fn handle_status(&self) -> Result<Value, String> {
+        Ok(json!({
+            "pid": self.pid,
+            "module_base": format!("{:#x}", 0x1_4000_0000u64 + u64::from(self.generation) * 0x100_0000),
+            "exe_sha256": self.exe.sha256,
+            "watching": !self.specs.is_empty(),
+            "session": {
+                "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
+                "screenshots": self.shots, "playing": false, "ended": self.ended,
+            },
+        }))
+    }
+
     fn handle(&mut self, req: &Value) -> Result<Value, String> {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         let field = |key: &str| req.get(key).cloned().unwrap_or(Value::Null);
         let bad = |e: serde_json::Error| format!("bad request: {e}");
         match cmd {
-            "status" => Ok(json!({
-                "pid": self.pid,
-                "module_base": format!("{:#x}", 0x1_4000_0000u64 + u64::from(self.generation) * 0x100_0000),
-                "exe_sha256": self.exe.sha256,
-                "watching": !self.specs.is_empty(),
-                "session": {
-                    "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
-                    "screenshots": self.shots, "playing": false, "ended": self.ended,
-                },
-            })),
+            "status" if self.opts.action_trace => {
+                self.write_trace()?;
+                self.handle_status()
+            }
+            "status" => self.handle_status(),
             "screenshot" => {
                 self.shots += 1;
                 let label = req.get("label").and_then(Value::as_str).unwrap_or("shot");
@@ -632,7 +826,9 @@ impl SimState {
                     .find_map(|s| s.marker.clone())
                     .unwrap_or_default();
                 self.played.push(action.clone());
-                if let Some(to) = effect(&action, self.screen) {
+                let started = self.clock;
+                let took = effect(&action, self.screen);
+                if let Some(to) = took {
                     match action.as_str() {
                         "spend" => self.spend(),
                         "spend_all" => {
@@ -643,13 +839,35 @@ impl SimState {
                     }
                     self.screen = to;
                 }
+                if self.opts.action_trace {
+                    // The marker where the script writes it; the play runs on the clock.
+                    let at = timeline
+                        .actions
+                        .iter()
+                        .find_map(|a| match &a.kind {
+                            ActionKind::Marker(m) if *m == action => Some(a.at),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let runs = if took.is_some() {
+                        self.runs(&action)
+                    } else {
+                        Vec::new()
+                    };
+                    self.marks.push(Mark {
+                        t: started + at,
+                        action: action.clone(),
+                        runs,
+                    });
+                    self.clock = (started + timeline.duration_ms + 2000).div_ceil(100) * 100;
+                }
                 self.last_play = json!({
                     "ok": true, "playing": false, "completed": true, "name": timeline.name,
                     "sent": timeline.actions.len(), "actions": timeline.actions.len(),
                     "paused_ms": 0, "refused_clicks": 0, "screenshots": 0, "waiting_for": null,
                 });
                 Ok(json!({
-                    "started": true, "t_ms": self.clock,
+                    "started": true, "t_ms": started,
                     "duration_ms": timeline.duration_ms, "actions": timeline.actions.len(),
                 }))
             }
@@ -941,7 +1159,7 @@ impl SimWorld {
     pub fn new(tag: &str, opts: SimOptions) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let exe = sim_exe(tag);
+        let exe = sim_exe_with(tag, opts.action_trace);
         let game_dir = root.join("game");
         let project = root.join("project");
         fs::create_dir_all(&game_dir).unwrap();
@@ -955,7 +1173,7 @@ impl SimWorld {
         offline.index.exe = Some(exe_path.clone());
         offline.index.exe_only = true;
         run_offline(&offline, || false, |_| {}).unwrap();
-        let directions = directions_json().to_string();
+        let directions = sim_directions(&opts).to_string();
         let d = Directions::parse(directions.as_bytes()).unwrap();
         let (mut catalog, _) = open_or_init_project(&project).unwrap();
         catalog.add_starter_pack(StarterPackId::CoreFramework);
