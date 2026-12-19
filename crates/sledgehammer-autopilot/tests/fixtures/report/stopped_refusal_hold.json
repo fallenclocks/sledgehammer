@@ -1,0 +1,142 @@
+{
+  "approvals": [],
+  "clean_runs": {
+    "clean_runs": 0,
+    "game": "project:DIGEST",
+    "runs": []
+  },
+  "clean_runs_error": null,
+  "counts": {
+    "consecutive_misses": 0,
+    "crashes": 0,
+    "hazards": [],
+    "misses": 0,
+    "refused_calls": 1,
+    "repairs": 0,
+    "resumes": 0,
+    "tool_calls": 1
+  },
+  "first_pass": null,
+  "goals": {
+    "at_end": {
+      "held": 1,
+      "lead": 3,
+      "pending": 6
+    },
+    "at_start": {
+      "lead": 3,
+      "open_at_start": 1,
+      "pending": 6
+    },
+    "changed": [
+      {
+        "by": "held",
+        "goal": "core.save_load",
+        "now": "held"
+      }
+    ],
+    "still_open": [
+      "jackpot.reflection_table",
+      "jackpot.script_registry",
+      "jackpot.console_registrar",
+      "core.frame_tick",
+      "core.asset_loader",
+      "core.pause_menu",
+      "core.local_player",
+      "core.camera_transform",
+      "custom.fifth"
+    ],
+    "total": 10
+  },
+  "mission": {
+    "backend": "none",
+    "cap_usd": null,
+    "consent": "never",
+    "exe_name": "Game.exe",
+    "lead": "claude-opus-5-5",
+    "redact": true
+  },
+  "needs_owner": [
+    "Decide on core.save_load: held. Reason: The model refused; the request was not reworded or retried.",
+    "The run stopped: start a new run when the cause is fixed."
+  ],
+  "owner": {
+    "approvals_overturned": [],
+    "approvals_waiting": [],
+    "held_goals": [
+      {
+        "goal": "core.save_load",
+        "reason": "The model refused; the request was not reworded or retried."
+      }
+    ],
+    "refusals": [
+      {
+        "goal": "core.save_load",
+        "note": "the approval waits for the owner",
+        "seq": 3,
+        "stage": "S4",
+        "step": "tool_call",
+        "tool": "approve_goal"
+      },
+      {
+        "goal": "core.save_load",
+        "note": "the model refused; the request was not reworded or retried",
+        "seq": 5,
+        "stage": "S4",
+        "step": "refusal_hold",
+        "tool": null
+      },
+      {
+        "goal": null,
+        "note": "the model refused",
+        "seq": 6,
+        "stage": "S4",
+        "step": "lead_session",
+        "tool": null
+      }
+    ],
+    "run_end": "stopped: the spending cap was reached"
+  },
+  "reason": "the spending cap was reached",
+  "recon": null,
+  "run_id": "run-c",
+  "schema": "sledgehammer.autopilot-report/2",
+  "spend": {
+    "cap_usd": null,
+    "lines": [
+      {
+        "cost_usd": 0.31,
+        "goal": null,
+        "seq": 6,
+        "status": "refused",
+        "step": "lead_session",
+        "tool": null
+      }
+    ],
+    "total_usd": 0.31
+  },
+  "stage": "S8",
+  "stages": [
+    {
+      "done": 1,
+      "failed": 0,
+      "refused": 3,
+      "stage": "S4",
+      "started": 2,
+      "step_ms": 0
+    }
+  ],
+  "status": "stopped",
+  "timings": {
+    "created_ms": 0,
+    "duration_ms": 0,
+    "finished_ms": 0,
+    "step_ms": 0,
+    "updated_ms": 0
+  },
+  "what_happened": [
+    "Run run-c stopped: the spending cap was reached, at stage S8.",
+    "1 goal(s) changed in this run; 9 still open.",
+    "Spend $0.31."
+  ]
+}

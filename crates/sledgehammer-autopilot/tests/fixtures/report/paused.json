@@ -1,0 +1,161 @@
+{
+  "approvals": [
+    {
+      "beliefs": [
+        "It runs once per frame near the present boundary."
+      ],
+      "clean_runs": 0,
+      "decided_by": "model:claude-opus-5-5",
+      "decision": "approved",
+      "flagged": false,
+      "flags": [],
+      "goal_id": "core.pause_menu",
+      "judge_tier": "high_confidence_ready",
+      "reason": "The pause menu flag is read on the screen.",
+      "request_id": "req-N",
+      "rivals_ruled_out": [
+        "The helper next to it only clears buffers."
+      ],
+      "road_error_ppm": {},
+      "roads": [
+        {
+          "attested_by": "tool:goals-watch-promote@1.0.0",
+          "class": "semantic_observed",
+          "road": "evidence:live_watchpoint",
+          "tool_checked": true
+        }
+      ],
+      "semantic_road_checked": true,
+      "standing": "waiting",
+      "tier": "contract",
+      "wait_reason": "contract-tier approvals wait for the owner's batch until this game has 3 clean runs; it has 0",
+      "waits_for_owner": true
+    }
+  ],
+  "clean_runs": {
+    "clean_runs": 0,
+    "game": "project:DIGEST",
+    "runs": [
+      {
+        "run_id": "run-d",
+        "verdict": "open",
+        "why": "the run has not finished"
+      },
+      {
+        "run_id": "run-b",
+        "verdict": "open",
+        "why": "1 approval(s) wait for the owner's batch"
+      }
+    ]
+  },
+  "clean_runs_error": null,
+  "counts": {
+    "consecutive_misses": 0,
+    "crashes": 0,
+    "hazards": [],
+    "misses": 0,
+    "refused_calls": 0,
+    "repairs": 0,
+    "resumes": 0,
+    "tool_calls": 0
+  },
+  "first_pass": null,
+  "goals": {
+    "at_end": {
+      "approved": 1,
+      "lead": 3,
+      "pending": 6
+    },
+    "at_start": {
+      "approved": 1,
+      "lead": 3,
+      "pending": 6
+    },
+    "changed": [],
+    "still_open": [
+      "jackpot.reflection_table",
+      "jackpot.script_registry",
+      "jackpot.console_registrar",
+      "core.asset_loader",
+      "core.save_load",
+      "core.pause_menu",
+      "core.local_player",
+      "core.camera_transform",
+      "custom.fifth"
+    ],
+    "total": 10
+  },
+  "mission": {
+    "backend": "none",
+    "cap_usd": null,
+    "consent": "never",
+    "exe_name": "Game.exe",
+    "lead": "claude-opus-5-5",
+    "redact": true
+  },
+  "needs_owner": [
+    "Confirm or reject the model's approval of core.pause_menu in the owner's batch.",
+    "The run is paused: resume it with run."
+  ],
+  "owner": {
+    "approvals_overturned": [],
+    "approvals_waiting": [
+      "core.pause_menu"
+    ],
+    "held_goals": [],
+    "refusals": [
+      {
+        "goal": null,
+        "note": "usage limit: the lead session paused",
+        "seq": 2,
+        "stage": "S4",
+        "step": "lead_session",
+        "tool": null
+      }
+    ],
+    "run_end": "paused: usage limit: the lead session paused; run resumes with a new session"
+  },
+  "reason": "usage limit: the lead session paused; run resumes with a new session",
+  "recon": null,
+  "run_id": "run-d",
+  "schema": "sledgehammer.autopilot-report/2",
+  "spend": {
+    "cap_usd": null,
+    "lines": [
+      {
+        "cost_usd": 0.2,
+        "goal": null,
+        "seq": 2,
+        "status": "refused",
+        "step": "lead_session",
+        "tool": null
+      }
+    ],
+    "total_usd": 0.2
+  },
+  "stage": "S8",
+  "stages": [
+    {
+      "done": 0,
+      "failed": 0,
+      "refused": 1,
+      "stage": "S4",
+      "started": 1,
+      "step_ms": 0
+    }
+  ],
+  "status": "paused",
+  "timings": {
+    "created_ms": 0,
+    "duration_ms": null,
+    "finished_ms": null,
+    "step_ms": 0,
+    "updated_ms": 0
+  },
+  "what_happened": [
+    "Run run-d paused: usage limit: the lead session paused; run resumes with a new session, at stage S8.",
+    "The model made 1 approval(s): 1 waiting for the owner, 0 flagged.",
+    "0 goal(s) changed in this run; 9 still open.",
+    "Spend $0.20."
+  ]
+}
