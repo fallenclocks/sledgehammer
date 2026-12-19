@@ -15,6 +15,13 @@ ships = "developer"
 name = "sledgehammer-mcp"
 path = "src/main.rs"
 
+# End-to-end Autopilot runs with a fake model. The test program is also the fake
+# `claude` the harness starts, so it runs its own tests instead of libtest's.
+[[test]]
+name = "autopilot_e2e"
+path = "tests/autopilot_e2e/main.rs"
+harness = false
+
 [dependencies]
 sledgehammer-autopilot = { path = "../sledgehammer-autopilot" }
 sledgehammer-discover = { path = "../sledgehammer-discover" }
