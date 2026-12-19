@@ -8,6 +8,7 @@
 //! | `journal.jsonl` | Every step and tool call ([`crate::journal`]). |
 //! | `pause`, `stop` | Flags the owner sets; their presence is the signal. |
 //! | `run.lock` | Held by the harness process that drives the run. |
+//! | `mcp.lock` | Held by the run's MCP server for its whole life; a second server refuses to start. |
 //!
 //! `autopilot/runs/latest` names the newest run. Run IDs sort by time: a UTC timestamp
 //! plus a short counter, `20261219T061530Z-01`. JSON files are written to a temporary
@@ -36,6 +37,9 @@ pub const PAUSE_FLAG: &str = "pause";
 pub const STOP_FLAG: &str = "stop";
 /// The lock the driving harness holds.
 pub const LOCK_FILE: &str = "run.lock";
+/// The lock the run's MCP server holds for its whole life, so that no two servers change
+/// the project at once.
+pub const MCP_LOCK_FILE: &str = "mcp.lock";
 /// The pointer to the newest run, in the runs folder.
 pub const LATEST: &str = "latest";
 /// Largest `state.json` accepted.
@@ -377,7 +381,21 @@ impl RunDir {
     /// # Errors
     /// The lock file cannot be opened or locked for another reason.
     pub fn try_lock(&self) -> Result<Option<RunLock>, String> {
-        let path = self.path.join(LOCK_FILE);
+        self.try_lock_file(LOCK_FILE)
+    }
+
+    /// Takes the MCP server's lock ([`MCP_LOCK_FILE`]) without waiting. `Ok(None)` when
+    /// another server holds it. The operating system releases it when the process ends,
+    /// however it ends.
+    ///
+    /// # Errors
+    /// The lock file cannot be opened or locked for another reason.
+    pub fn try_lock_mcp(&self) -> Result<Option<RunLock>, String> {
+        self.try_lock_file(MCP_LOCK_FILE)
+    }
+
+    fn try_lock_file(&self, name: &str) -> Result<Option<RunLock>, String> {
+        let path = self.path.join(name);
         let file = OpenOptions::new()
             .read(true)
             .write(true)

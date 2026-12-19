@@ -12,7 +12,7 @@
 //! | hits `--max-budget-usd` | journals it `refused` and stops the run: the cap is reached |
 //! | refuses (stop reason `refusal`) | journals it `refused`, holds the goal of its last journaled tool call with the reason and journals that as `refusal_hold`, then starts a new session with the same starting prompt. With no goal in progress the run stops. A run that died between the `refused` line and the hold redoes the hold when it resumes, before any new session |
 //! | crashes (no result line, unreadable output, an error result) | journals it `failed` and a crash line; two crashes stop the run |
-//! | runs past `[model] session_seconds` | kills it, then the same as a crash |
+//! | runs past `[model] session_seconds` | kills it with every process it started, then the same as a crash |
 //!
 //! A refusal is never retried with new wording: the next session's prompt is
 //! [`crate::prompt::STARTING_PROMPT`] again, plus an up-to-date summary that lists the

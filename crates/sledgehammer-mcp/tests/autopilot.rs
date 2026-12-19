@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -208,10 +208,13 @@ fn ready_run(root: &Path, id: &str) -> Run {
     run
 }
 
+/// The run's MCP server, holding the run's server lock as the server binary does.
 fn server(root: &Path, run: &Path) -> GoalsServer {
     let mut cfg = GoalsConfig::offline(root.join("project"));
     cfg.autopilot = Some(run.to_path_buf());
-    GoalsServer::open(cfg).unwrap()
+    let mut s = GoalsServer::open(cfg).unwrap();
+    s.lock_autopilot_run().unwrap();
+    s
 }
 
 fn call(server: &mut GoalsServer, name: &str, args: &Value) -> Value {
@@ -1102,6 +1105,66 @@ fn the_command_line_carries_the_run_folder() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+}
+
+#[test]
+fn one_server_serves_a_run_and_none_serves_a_run_that_is_over() {
+    let (_tmp, root, _fx, run, s) = session("");
+    let bin = env!("CARGO_BIN_EXE_sledgehammer-mcp");
+    let project = root.join("project");
+    // The server binary with no input: it serves nothing and ends, or refuses to start.
+    let serve = || {
+        Command::new(bin)
+            .args(["--goals-project", project.to_str().unwrap()])
+            .args(["--autopilot", run.dir().path().to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    const HELD: &str = "another sledgehammer-mcp server holds run";
+
+    // While `s` serves the run, a second server refuses to start, in another process or
+    // in this one.
+    let second = serve();
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains(HELD), "{stderr}");
+    let mut cfg = GoalsConfig::offline(project.clone());
+    cfg.autopilot = Some(run.dir().path().to_path_buf());
+    let mut other = GoalsServer::open(cfg).unwrap();
+    assert!(other.lock_autopilot_run().unwrap_err().contains(HELD));
+    drop(other);
+
+    // The lock goes with the server that held it.
+    drop(s);
+    let third = serve();
+    assert!(
+        third.status.success(),
+        "{}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+
+    // Once `state.json` says the run is over, a server still running refuses every call.
+    let mut s = server(&root, run.dir().path());
+    assert!(!is_error(&call(&mut s, "goals_list", &json!({}))));
+    run.finish().unwrap();
+    for (name, args) in [
+        ("goals_list", json!({})),
+        (
+            "hold_goal",
+            json!({ "goal_id": "ui.map.open", "reason": "late session" }),
+        ),
+    ] {
+        let r = call(&mut s, name, &args);
+        assert!(is_error(&r), "{name}: {r}");
+        assert!(
+            text(&r).contains("the run is over (finished)"),
+            "{}",
+            text(&r)
+        );
+    }
+    let (catalog, _) = open_or_init_project(&project).unwrap();
+    assert_ne!(catalog.get("ui.map.open").unwrap().status, GoalStatus::Held);
 }
 
 const MODEL_LABEL: &str = "model:claude-opus-5-5";

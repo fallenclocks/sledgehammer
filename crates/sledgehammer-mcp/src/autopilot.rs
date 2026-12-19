@@ -34,7 +34,7 @@ use sledgehammer_autopilot::policy::{
     measured_road_error_ppm_for, read_run_policy, run_policy, run_policy_path, RunPolicy,
 };
 use sledgehammer_autopilot::recon::{read_recon, ReconReport};
-use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
+use sledgehammer_autopilot::rundir::{RunDir, RunLock, RunStatus, MCP_LOCK_FILE};
 use sledgehammer_autopilot::stage_for_tool;
 use sledgehammer_autopilot::stop::{self, Halt, StopInputs, MAX_CRASHES, MAX_MISSES};
 use sledgehammer_autopilot::trust::{self, TrustEvent};
@@ -86,6 +86,9 @@ pub struct AutopilotMode {
     fence: Fence,
     journal: Journal,
     follower: Follower,
+    /// The run's MCP server lock, once [`Self::lock_run`] took it; held until the process
+    /// ends.
+    server_lock: Option<RunLock>,
 }
 
 impl AutopilotMode {
@@ -137,7 +140,34 @@ impl AutopilotMode {
             mission,
             recon,
             fence,
+            server_lock: None,
         })
+    }
+
+    /// Takes the run's MCP server lock ([`MCP_LOCK_FILE`]) for the rest of this process's
+    /// life. A server that serves tools takes it before it reads its first request, so no
+    /// two servers change the project at once: a session that outlived its kill keeps the
+    /// lock until the operating system ends it, and the next session's server refuses to
+    /// start meanwhile.
+    ///
+    /// # Errors
+    /// Another server holds the lock, or the lock file cannot be opened.
+    pub fn lock_run(&mut self) -> Result<(), String> {
+        if self.server_lock.is_some() {
+            return Ok(());
+        }
+        let lock = self
+            .run
+            .try_lock_mcp()
+            .map_err(|e| format!("--autopilot: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "--autopilot: another sledgehammer-mcp server holds run {}'s {MCP_LOCK_FILE}; only one server serves a run at a time, and the lock is released when that process ends",
+                    self.run.id()
+                )
+            })?;
+        self.server_lock = Some(lock);
+        Ok(())
     }
 
     /// Applies the mission to the server's configuration: redaction when the mission
@@ -180,6 +210,13 @@ impl AutopilotMode {
     }
 
     fn halt(&mut self) -> Result<Option<Halt>, String> {
+        // A run that is over refuses every call, whatever its journal and flags say.
+        let state = self.run.read_state()?;
+        if matches!(state.status, RunStatus::Stopped | RunStatus::Finished) {
+            return Ok(Some(Halt::RunOver {
+                status: state.status.as_str().to_owned(),
+            }));
+        }
         let summary = self.follower.refresh()?;
         Ok(stop::check(&StopInputs {
             cap_usd: self.mission.settings.model_usd,
@@ -387,6 +424,20 @@ impl GoalsServer {
     pub fn set_autopilot_crash_at(&mut self, at: Option<CrashAt>) {
         if let Some(mode) = &mut self.autopilot {
             mode.journal.set_crash_at(at);
+        }
+    }
+
+    /// In autopilot mode, takes the run's MCP server lock for the rest of this process's
+    /// life ([`AutopilotMode::lock_run`]); without autopilot mode it does nothing. The
+    /// server binary calls it before it serves; `--describe` and `--client-config` serve
+    /// nothing and do not.
+    ///
+    /// # Errors
+    /// Another server holds the run's lock, or the lock file cannot be opened.
+    pub fn lock_autopilot_run(&mut self) -> Result<(), String> {
+        match &mut self.autopilot {
+            Some(mode) => mode.lock_run(),
+            None => Ok(()),
         }
     }
 

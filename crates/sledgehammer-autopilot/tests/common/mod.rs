@@ -335,6 +335,16 @@ pub fn script_sleep(run_dir: &Path, n: usize, ms: u64) {
     .unwrap();
 }
 
+/// Makes invocation `n` start a process of its own that writes `n.lingered` in the script
+/// folder after `ms` milliseconds, unless it is killed first.
+pub fn script_linger(run_dir: &Path, n: usize, ms: u64) {
+    fs::write(
+        script_dir(run_dir).join(format!("{n}.linger_ms")),
+        ms.to_string(),
+    )
+    .unwrap();
+}
+
 /// Makes invocation `n` append journal lines as the MCP server would (`{seq}` is filled in).
 pub fn script_journal(run_dir: &Path, n: usize, lines: &str) {
     fs::write(script_dir(run_dir).join(format!("{n}.append")), lines).unwrap();

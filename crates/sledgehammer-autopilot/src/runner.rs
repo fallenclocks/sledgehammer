@@ -11,7 +11,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -177,7 +177,9 @@ pub struct ProcessOutput<S> {
 }
 
 /// Runs `program args` in `cwd`, writes `stdin` to it, feeds every stdout chunk to
-/// `feed`, and kills the child when `timeout` passes.
+/// `feed`, and kills the child with every process it started ([`kill_tree`]) when
+/// `timeout` passes. On Unix the child leads a process group of its own, so that the
+/// group can be killed.
 ///
 /// # Errors
 /// The child cannot be started.
@@ -190,12 +192,19 @@ pub fn run_process<S: Send + 'static>(
     sink: S,
     feed: fn(&mut S, &[u8]),
 ) -> Result<ProcessOutput<S>, String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     let mut child_in = child.stdin.take();
@@ -253,7 +262,7 @@ pub fn run_process<S: Send + 'static>(
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
+            kill_tree(&mut child);
             break child.wait().ok();
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -272,6 +281,38 @@ pub fn run_process<S: Send + 'static>(
         exit_code: status.and_then(|s| s.code()),
         timed_out,
     })
+}
+
+/// Kills `child` and the processes it started, without `unsafe`: with npm's `claude.cmd`
+/// shim the child is only `cmd.exe`, and `node` with its MCP server would outlive it and go
+/// on calling tools. On Windows `taskkill /T /F` ends the child's whole tree (it walks the
+/// tree from the child, so it runs while the child is still there); on Unix the child leads
+/// its own process group ([`run_process`]) and the group gets `SIGKILL` through the `kill`
+/// command. The child is then killed directly too, in case the tree kill could not run.
+fn kill_tree(child: &mut Child) {
+    let pid = child.id().to_string();
+    #[cfg(windows)]
+    let mut tree = {
+        let taskkill = std::env::var_os("SystemRoot").map_or_else(
+            || PathBuf::from("taskkill.exe"),
+            |root| PathBuf::from(root).join("System32").join("taskkill.exe"),
+        );
+        let mut c = Command::new(taskkill);
+        c.args(["/T", "/F", "/PID", &pid]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut tree = {
+        let mut c = Command::new("kill");
+        c.args(["-s", "KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    let _ = tree
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
 }
 
 // ---- reading the stream ----

@@ -55,6 +55,13 @@ pub enum Halt {
     },
     /// The owner set the `pause` flag.
     Pause,
+    /// `state.json` says the run is over (`stopped` or `finished`). [`check`] never returns
+    /// this; the MCP server checks it before each call, so a session that outlived its run
+    /// changes nothing.
+    RunOver {
+        /// The run's status.
+        status: String,
+    },
 }
 
 impl Halt {
@@ -84,6 +91,7 @@ impl Halt {
             }
             Self::Misses { count } => format!("{count} steps in a row failed"),
             Self::Pause => "the owner paused the run".into(),
+            Self::RunOver { status } => format!("the run is over ({status})"),
         }
     }
 }

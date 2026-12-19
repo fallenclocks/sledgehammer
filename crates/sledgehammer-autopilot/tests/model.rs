@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    args_of, fake_model, invocations, ok_result, script, script_journal, script_sleep, stdin_of,
-    World,
+    args_of, fake_model, invocations, ok_result, script, script_dir, script_journal, script_linger,
+    script_sleep, stdin_of, World,
 };
 use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{ModelBackend, NoneBackend, EMPTY_MCP_FILE, MCP_FILE};
@@ -254,6 +254,34 @@ fn a_session_past_its_wall_clock_limit_is_killed_and_counts_as_a_crash() {
         .unwrap()
         .contains("wall-clock limit of 1 s"));
     assert_eq!(lines[0].cost_usd, None);
+}
+
+#[test]
+fn a_killed_session_takes_the_processes_it_started_with_it() {
+    let w = world("session_seconds = 1\n", "");
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    for n in 0..2 {
+        script(&dir, n, &ok_result(1.0), 0);
+        script_sleep(&dir, n, 20_000);
+        script_linger(&dir, n, 3_000);
+    }
+    let reason = stopped_reason(run.drive().unwrap());
+    assert!(reason.contains("crashed 2 times"), "{reason}");
+    // Each session started a process that would leave a mark 3 s after it started; both
+    // sessions were killed after 1 s, and their processes with them.
+    std::thread::sleep(Duration::from_secs(4));
+    let marks = script_dir(&dir);
+    for n in 0..2 {
+        assert!(
+            marks.join(format!("{n}.lingerer_started")).exists(),
+            "session {n} started no process"
+        );
+        assert!(
+            !marks.join(format!("{n}.lingered")).exists(),
+            "a process session {n} started outlived the kill"
+        );
+    }
 }
 
 #[test]

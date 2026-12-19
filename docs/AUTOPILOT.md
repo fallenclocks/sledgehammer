@@ -80,7 +80,7 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | `packs/` | Extra engine packs given to `run --pack`, so a resume uses the same packs |
 | `mcp.json`, `mcp-empty.json` | The MCP configs of the `claude-code` backend: the lead session's (one server, `sledgehammer`) and the helpers' (no server). Rewritten at each start; they hold local paths and stay in the run folder |
 | `pause`, `stop` | The owner's flags |
-| `run.lock`, `journal.jsonl.lock` | Locks: one process drives a run, and appends take turns |
+| `run.lock`, `mcp.lock`, `journal.jsonl.lock` | Locks: one process drives a run, one MCP server serves it (a second refuses to start while the first lives, so two servers never write `goals.json` at once; the operating system releases the lock when a server dies), and appends take turns |
 
 ## Journal
 
@@ -97,7 +97,7 @@ The harness and the MCP server both append to the journal. Each append takes an 
 
 ## Stop rules
 
-The harness checks these before each stage, and the MCP server before each tool call. The first rule that holds halts the run. In the MCP server it refuses the call and tells the model to end its session.
+The harness checks these before each stage, and the MCP server before each tool call. The first rule that holds halts the run. In the MCP server it refuses the call and tells the model to end its session. The MCP server also refuses every call once `state.json` says the run is `stopped` or `finished`, so a session that outlived its run changes nothing.
 
 1. The owner's `stop` flag.
 2. A hazard: an engine pack that refuses all work on the title, or a `hazard` line in the journal.
@@ -174,7 +174,7 @@ Each session is journaled `started` (stage `S4`, step `lead_session`) and ends w
 | Hits `--max-budget-usd` | Journaled `refused`; the cap rule **stops** the run |
 | Refuses | See [Refusals](#refusals) |
 | Crashes: no `result` line, unreadable output, an error result, or `claude` cannot start | Journaled `failed` plus a crash line; the stop rules stop the run at the second crash (the stop reason says "the game crashed" because the rule is shared) |
-| Runs past `session_seconds` | The child is killed and it counts as a crash |
+| Runs past `session_seconds` | The child is killed with every process it started, and it counts as a crash. On Windows `taskkill /T /F` ends the child's tree (with npm's `claude.cmd` shim the child is only `cmd.exe`; `node` and its MCP server are below it). On Unix the child leads its own process group and the group is killed; so a Ctrl-C in the terminal reaches the harness but not a running session: end a run with `sledgehammer-autopilot stop` instead, after which the MCP server refuses every call |
 
 A run starts at most `max_sessions` lead sessions, counted from the journal across resumes, so a loop cannot run forever.
 

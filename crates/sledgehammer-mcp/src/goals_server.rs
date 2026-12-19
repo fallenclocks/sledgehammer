@@ -1137,6 +1137,7 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
         return Ok(None);
     }
 
+    server.lock_autopilot_run()?;
     Ok(Some(server))
 }
 
