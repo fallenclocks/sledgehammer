@@ -48,8 +48,8 @@ use sledgehammer_index::{
 use sledgehammer_scan::{is_valid_sha256, sig::Signature, PeImage, TargetKind};
 
 use crate::attest::{
-    evidence_attestation, evidence_road_class, replication_attestation, replication_road_class,
-    tool_names, Attestation, AttestationForm, RoadClass,
+    describe, evidence_attestation, evidence_road_class, replication_attestation,
+    replication_road_class, tool_names, Attestation, AttestationForm, RoadClass,
 };
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceKind, EvidenceStance,
@@ -964,18 +964,12 @@ pub fn judge_goal(
             .entries
             .iter()
             .filter(|r| !r.tool_checked)
-            .map(|r| {
-                let by = r
-                    .attested_by
-                    .as_ref()
-                    .map_or_else(|| "unattested".to_owned(), ToString::to_string);
-                format!("{} ({by})", r.road)
-            })
+            .map(|r| format!("{} is {}", r.road, describe(r.attested_by.as_ref())))
             .collect();
         if !claimed.is_empty() {
             blocker.push_str(&format!(
                 " Asserted roads are context only and never count: {}.",
-                claimed.join(", ")
+                claimed.join("; ")
             ));
         }
         blockers.push(blocker);
@@ -2677,7 +2671,7 @@ mod tests {
                 .blockers
                 .iter()
                 .any(|b| b.contains("Only 1 attested")
-                    && b.contains("replication:rival_elimination (agent:mcp)")),
+                    && b.contains("replication:rival_elimination is an agent's claim (agent:mcp)")),
             "{:?}",
             claimed.blockers
         );

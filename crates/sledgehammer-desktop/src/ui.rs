@@ -4091,7 +4091,7 @@ print(json.dumps({
         // collapsed Clear & Ready bar and on the decision card.
         find(&tree, "1 with meaning only claimed");
         find(&tree, "Meaning only claimed");
-        find(&tree, "  - [rival_elimination -> inconclusive, agent:mcp] Indirect virtual dispatch could not distinguish two callers statically.");
+        find(&tree, "  - [rival_elimination -> inconclusive; an agent's claim (agent:mcp)] Indirect virtual dispatch could not distinguish two callers statically.");
         assert!(
             !tree.nodes.iter().any(|(_, n)| n
                 .label()

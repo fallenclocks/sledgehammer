@@ -3850,4 +3850,62 @@ mod tests {
             "sl.interposer.dll!slSetFeatureLoaded"
         );
     }
+
+    #[test]
+    fn cli_and_mcp_callers_record_only_their_own_claims() {
+        let agent = Attestation::agent("claude-code").unwrap();
+        let none = json!({});
+        assert_eq!(caller_attestation(&agent, &none, "t").unwrap(), agent);
+        let same = json!({ "attested_by": "agent:claude-code", "recorded_by": null });
+        assert_eq!(caller_attestation(&agent, &same, "t").unwrap(), agent);
+
+        // A caller's own arguments can never claim a tool check, a model approval, or someone
+        // else's word.
+        for (args, expected) in [
+            (
+                json!({ "attested_by": "tool:goals-decompile@0.0.0" }),
+                "claims a tool check",
+            ),
+            (
+                json!({ "recorded_by": " Auto:auto_sig" }),
+                "claims a tool check",
+            ),
+            (
+                json!({ "attested_by": "model:claude-opus-5-5" }),
+                "claims a model approval",
+            ),
+            (
+                json!({ "attested_by": "person:owner" }),
+                "does not match the caller",
+            ),
+            (
+                json!({ "recorded_by": "agent:codex" }),
+                "does not match the caller",
+            ),
+            (
+                json!({ "attested_by": ["agent:claude-code"] }),
+                "must be a string label",
+            ),
+        ] {
+            let err = caller_attestation(&agent, &args, "t").unwrap_err();
+            assert!(err.contains(expected), "{args}: {err}");
+        }
+
+        // The surfaces themselves can only be agents or persons.
+        for surface in [
+            Attestation::tool(tool_names::VERIFY, env!("CARGO_PKG_VERSION")).unwrap(),
+            Attestation::model("claude-opus-5-5").unwrap(),
+        ] {
+            let err = caller_attestation(&surface, &none, "t").unwrap_err();
+            assert!(
+                err.contains("cannot record through a CLI or MCP call"),
+                "{err}"
+            );
+        }
+        let person = Attestation::person("cli").unwrap();
+        assert_eq!(
+            caller_attestation(&person, &json!({ "attested_by": "cli" }), "t").unwrap(),
+            person
+        );
+    }
 }

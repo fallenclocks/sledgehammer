@@ -122,6 +122,19 @@ impl AttestationForm {
             Self::Model => "model",
         }
     }
+
+    /// How a record attested this way is shown to the owner: `checked by tool code`,
+    /// `an agent's claim`, `the owner's word` (a `person:` label, never a tool road) or
+    /// `a model's approval`.
+    #[must_use]
+    pub const fn standing(self) -> &'static str {
+        match self {
+            Self::Tool => "checked by tool code",
+            Self::Agent => "an agent's claim",
+            Self::Person => "the owner's word",
+            Self::Model => "a model's approval",
+        }
+    }
 }
 
 /// Who checked an evidence item or a replication, stored as one label string
@@ -274,6 +287,16 @@ impl Attestation {
     #[must_use]
     pub fn is_legacy(&self) -> bool {
         self.is_tool() && self.version.as_deref() == Some(LEGACY_VERSION)
+    }
+}
+
+/// Shows who checked a record for the owner: `<standing> (<label>)`, such as
+/// `the owner's word (person:cli)`, or `unattested` for a legacy record without attestation.
+#[must_use]
+pub fn describe(attested_by: Option<&Attestation>) -> String {
+    match attested_by {
+        Some(attested) => format!("{} ({attested})", attested.form().standing()),
+        None => "unattested".to_owned(),
     }
 }
 
@@ -1129,5 +1152,27 @@ mod tests {
         }
         Attestation::person(CLI_DEFAULT_PERSON).unwrap();
         Attestation::agent(MCP_DEFAULT_AGENT).unwrap();
+    }
+
+    #[test]
+    fn person_labels_read_as_the_owners_word_and_never_as_a_tool_check() {
+        let person = Attestation::person("cli").unwrap();
+        assert_eq!(describe(Some(&person)), "the owner's word (person:cli)");
+        assert_eq!(
+            describe(Some(&Attestation::agent("mcp").unwrap())),
+            "an agent's claim (agent:mcp)"
+        );
+        assert_eq!(
+            describe(Some(&tool())),
+            "checked by tool code (tool:fixture-check@1.2.3)"
+        );
+        assert_eq!(
+            describe(Some(&Attestation::model("claude-opus-5-5").unwrap())),
+            "a model's approval (model:claude-opus-5-5)"
+        );
+        assert_eq!(describe(None), "unattested");
+        assert!(
+            !evidence_road_class(EvidenceKind::LiveWatchpoint, Some(&person)).is_tool_checked()
+        );
     }
 }

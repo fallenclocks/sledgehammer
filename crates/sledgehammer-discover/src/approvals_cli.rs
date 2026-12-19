@@ -12,7 +12,7 @@ use sledgehammer_discover::{
         ApprovalDecision, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
         ReplicationStrategy, RivalOption, SubmitApprovalOutcome, SubmitApprovalRequest,
     },
-    attest::{parse_untrusted, Attestation, CLI_DEFAULT_PERSON},
+    attest::{describe, parse_untrusted, Attestation, CLI_DEFAULT_PERSON},
     goals::open_or_init_project,
     naming::file_sha256,
 };
@@ -276,12 +276,12 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
         }))?;
     } else {
         println!(
-            "Logged replication '{}' for '{}' ({} -> {}), attested {}: an asserted road the judge lists but never counts",
+            "Logged replication '{}' for '{}' ({} -> {}) as {}: the judge lists it as an asserted road and never counts it",
             attempt.id,
             attempt.goal_id,
             attempt.strategy.as_str(),
             attempt.outcome.as_str(),
-            attempt.recorded_by
+            describe(attempt.attestation().as_ref())
         );
         if let Some(j) = judgement {
             println!("  updated tier: {}", j.tier.as_str());

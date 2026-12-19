@@ -17,6 +17,7 @@ use sledgehammer_discover::{
         load_approval_queue, queue_fingerprint, ApprovalDecision, ApprovalQueueSnapshot,
         ApprovalRequest, QueueFingerprint,
     },
+    attest::describe,
     goals::{open_or_init_project, GoalCatalog, GoalStatus},
 };
 
@@ -522,13 +523,11 @@ impl ApprovalInbox {
                             .color(DIM),
                     );
                     for rep in &req.replications_tried {
-                        let by = rep
-                            .attestation()
-                            .map_or_else(|| "unattested".to_owned(), |a| a.to_string());
                         ui.label(format!(
-                            "  - [{} -> {}, {by}] {}",
+                            "  - [{} -> {}; {}] {}",
                             rep.strategy.as_str(),
                             rep.outcome.as_str(),
+                            describe(rep.attestation().as_ref()),
                             rep.summary
                         ));
                     }
