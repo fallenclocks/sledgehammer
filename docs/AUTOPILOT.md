@@ -101,7 +101,7 @@ The harness checks these before each stage, and the MCP server before each tool 
 2. A hazard: an engine pack that refuses all work on the title, or a `hazard` line in the journal.
 3. Two game crashes (`game_crash` lines).
 4. The spending cap, only when `model_usd` is above 0.
-5. Five failed steps in a row. A `done` line resets the count, and refusals leave it alone.
+5. Five failed steps in a row. A `done` line resets the count, except a lead session's own: a session that ended well says nothing of the calls it made, which count for themselves. Refusals leave the count alone.
 6. The owner's `pause` flag.
 
 A pause leaves the run `paused`, and `run` resumes it. Every other rule leaves it `stopped`.
