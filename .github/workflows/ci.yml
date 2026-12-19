@@ -623,6 +623,47 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$b/tools" | Out-Null
           Copy-Item target/release/sledgehammer-discover.exe, target/release/sledgehammer-mcp.exe "$b/tools"
           Write-Output "commit $env:GITHUB_SHA" | Set-Content "$b/BUILD.txt"
+      - name: Autopilot live run in the dummy host
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = "Stop"
+          # A whole Autopilot run with a live part, as an owner starts one: the harness
+          # starts the end-to-end test program as claude (the fake model's live mode); it
+          # hunts the host's money and checks it with a mutation check, tries the action
+          # hunt and takes a harvest, all through the real sledgehammer-mcp, whose session
+          # driver starts the host through this bundle's selftest.ps1 with Windows
+          # PowerShell 5.1, as Record-<game>.cmd does. The test answers the consent
+          # questions as the owner and checks the run against what the host prints
+          # (crates/sledgehammer-mcp/tests/autopilot_e2e/live.rs).
+          $env:SH_AUTOPILOT_DUMMY_BUNDLE = (Resolve-Path "selftest-bundle").Path
+          $env:SH_AUTOPILOT_DUMMY_GAME = Join-Path $env:RUNNER_TEMP "dummy-game"
+          # The bundle holds what the session driver runs.
+          foreach ($f in "selftest.ps1", "selftest-lib.ps1", "bin/version.dll", "bin/sledgehammer_core.dll", "bin/sledgehammer-crashwatch.exe") {
+            if (-not (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_BUNDLE $f))) { throw "the self-test bundle has no $f" }
+          }
+          # Windows PowerShell 5.1 reads its scripts.
+          $ps = Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe"
+          foreach ($f in "selftest.ps1", "selftest-lib.ps1") {
+            $script = Join-Path $env:SH_AUTOPILOT_DUMMY_BUNDLE $f
+            & $ps -NoProfile -ExecutionPolicy Bypass -Command "if (`$PSVersionTable.PSVersion.Major -ne 5) { exit 3 }; `$e = `$null; `$null = [System.Management.Automation.Language.Parser]::ParseFile('$script', [ref]`$null, [ref]`$e); if (`$e) { `$e | ForEach-Object { Write-Output `$_.ToString() }; exit 4 }"
+            if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell 5.1 cannot read the bundle's $f (exit code $LASTEXITCODE)" }
+          }
+          # The release profile the build above used, so only the crates the test's own
+          # dependencies change are built again.
+          $log = Join-Path $env:RUNNER_TEMP "autopilot-live.log"
+          cargo test --release --locked -p sledgehammer-mcp --test autopilot_e2e -- live_dummy_host --exact | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          $summary = @(Select-String -Path $log -Pattern "^live_dummy_host summary:")
+          if ($summary) {
+            $line = $summary[-1].Line
+            Write-Host $line
+            Add-Content $env:GITHUB_STEP_SUMMARY $line
+          }
+          if ($code -ne 0) { throw "the Autopilot live run in the dummy host failed (exit code $code): the test printed the journal, the session records and the host's output above" }
+          if (-not $summary) { throw "the Autopilot live run printed no summary line: was it skipped?" }
+          if (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_GAME "version.dll")) { throw "the run left version.dll in the game folder" }
+          if (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_GAME "Sledgehammer")) { throw "the run left the Sledgehammer folder in the game folder" }
       - name: Upload the self-test bundle
         uses: actions/upload-artifact@v7
         with:
