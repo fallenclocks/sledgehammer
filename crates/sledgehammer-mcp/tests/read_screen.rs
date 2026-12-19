@@ -129,6 +129,8 @@ struct State {
     last_play: Value,
     exe_sha: String,
     trace: String,
+    /// The game closes after this many pictures: nothing answers on the link.
+    gone_after_shots: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -153,24 +155,27 @@ impl Game {
         self.cmds().iter().any(|c| c == "play")
     }
 
-    fn answer(&self, req: &Value) -> Value {
+    fn answer(&self, req: &Value) -> Result<Value, String> {
         self.with(|w| {
+            if w.gone_after_shots.is_some_and(|n| w.shots >= n) {
+                return Err("no game with the live link".to_owned());
+            }
             w.sent.push(req.clone());
             w.clock += 100;
             let cmd = req["cmd"].as_str().unwrap_or("");
             if cmd == "status" {
-                return json!({
+                return Ok(json!({
                     "ok": true, "pid": w.pid, "module_base": "0x140000000", "exe_sha256": w.exe_sha,
                     "session": {
                         "input": true, "held": false, "trace": w.trace, "t_ms": w.clock,
                         "screenshots": w.shots, "playing": false, "ended": w.ended,
                     },
-                });
+                }));
             }
             if w.ended && cmd != "play_status" {
-                return json!({ "ok": false, "error": "the session has ended" });
+                return Ok(json!({ "ok": false, "error": "the session has ended" }));
             }
-            match cmd {
+            Ok(match cmd {
                 "screenshot" => {
                     let shown = w.coming.pop_front().unwrap_or(w.screen);
                     w.shots += 1;
@@ -213,7 +218,7 @@ impl Game {
                     json!({ "ok": true, "ended": true })
                 }
                 _ => json!({ "ok": false, "error": "no" }),
-            }
+            })
         })
     }
 }
@@ -400,9 +405,10 @@ fn world_with(tag: &str, model: &str, directions: bool) -> Fx {
         last_play: json!({ "ok": true, "playing": false }),
         exe_sha: sha(&fx.file),
         trace: root.join(format!("{stem}.shtrace")).display().to_string(),
+        gone_after_shots: None,
     })));
     let g = game.clone();
-    server.set_live_link(Box::new(move |req: &Value| Ok(g.answer(req))));
+    server.set_live_link(Box::new(move |req: &Value| g.answer(req)));
     Fx {
         _tmp: tmp,
         run,
@@ -635,6 +641,21 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     let status = fx.ok("autopilot_status", &json!({}));
     assert!(status.to_string().contains("online_prompt"), "{status}");
     assert_eq!(fx.game.cmds().iter().filter(|c| *c == "end").count(), 1);
+
+    // A game that closes right after the picture that shows the hazard: the hazard
+    // still stops the run, and nothing is confirmed.
+    let mut fx = world("hazard-gone");
+    fx.game.with(|w| {
+        w.screen = "online";
+        w.gone_after_shots = Some(1);
+    });
+    let out = fx.ok("read_screen", &json!({}));
+    assert_eq!(out["hazards"], json!(["online_prompt"]), "{out}");
+    assert_eq!(out["agreed"], false);
+    assert_eq!(out["live_session"]["ended"], false, "{out}");
+    assert!(fx.journal().iter().any(|e| e.step == HAZARD_STEP));
+    let why = fx.refused("session_look", &json!({}));
+    assert!(why.contains("online_prompt"), "{why}");
 }
 
 #[test]

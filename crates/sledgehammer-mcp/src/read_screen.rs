@@ -335,9 +335,11 @@ impl GoalsServer {
             calls: &mut self.screen.calls,
             stamp: sledgehammer_autopilot::now_ms(),
         };
-        let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait))
-            .and_then(|w| pid_of(eyes.session).map(|after| (w, after)));
-        let (waited, pid_after) = match waited {
+        let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait));
+        // A game that no longer answers counts as another process: nothing is confirmed,
+        // and a hazard the reads saw still ends the session.
+        let same_process = pid_of(eyes.session).ok() == Some(pid);
+        let waited = match waited {
             Ok(w) => w,
             Err(e) => {
                 self.screen.confirmable = None;
@@ -347,7 +349,7 @@ impl GoalsServer {
         };
         let verdict = &waited.last.verdict;
         let mut out = waited.to_json(false);
-        if verdict.agreed && pid_after == pid {
+        if verdict.agreed && same_process {
             self.screen.known_pid = Some(pid);
             self.screen.confirmable = Some((pid, verdict.state.clone()));
             out["next"] = json!(format!(
@@ -356,14 +358,15 @@ impl GoalsServer {
             ));
         } else {
             self.screen.confirmable = None;
-            if pid_after != pid {
+            if !same_process {
                 // Another game process: what the pictures showed says nothing of it.
                 self.screen.known_pid = None;
                 out["agreed"] = json!(false);
                 out["state"] = json!(UNKNOWN);
                 out["values"] = json!([]);
-                out["why"] =
-                    json!("the game process changed during the read: nothing is confirmed");
+                out["why"] = json!(
+                    "the game process changed during the read, or no longer answers: nothing is confirmed"
+                );
             }
             out["next"] = json!("nothing is confirmed: read_screen again (with wait_for_known_s while the game loads), or session_confirm unknown");
         }
@@ -375,15 +378,21 @@ impl GoalsServer {
         }
         let hazards = verdict.hazards.clone();
         if !hazards.is_empty() {
-            for h in &hazards {
-                self.screen_journal(
-                    NewEntry::new(LIVE_STAGE, HAZARD_STEP, Status::Done)
-                        .tool(TOOL)
-                        .note(format!("read_screen saw {h} on screen")),
-                )?;
-            }
+            // The session ends and the latch holds even when the journal cannot be
+            // written.
+            let journaled: Result<Vec<Entry>, String> = hazards
+                .iter()
+                .map(|h| {
+                    self.screen_journal(
+                        NewEntry::new(LIVE_STAGE, HAZARD_STEP, Status::Done)
+                            .tool(TOOL)
+                            .note(format!("read_screen saw {h} on screen")),
+                    )
+                })
+                .collect();
             out["live_session"] = self.end_live_after_hazard(&hazards);
             out["next"] = json!("a hazard is on screen: the live session is over and the run stops. End your session");
+            journaled?;
         }
         let status = if waited.last.refused() {
             Status::Refused
