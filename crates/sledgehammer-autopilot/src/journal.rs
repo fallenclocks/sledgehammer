@@ -706,8 +706,8 @@ pub struct Summary {
     pub refused: u64,
     /// Total spend, micro US dollars (each line's `cost_usd` rounded to a micro dollar).
     pub cost_micro_usd: u64,
-    /// Steps in a row that failed, at the end. `done` resets it; `refused` lines and
-    /// the harness's own bookkeeping lines leave it alone.
+    /// Steps in a row that failed, at the end. `done` resets it; `refused` lines, a lead
+    /// session's `done` line and the harness's own bookkeeping lines leave it alone.
     pub consecutive_misses: u32,
     /// Game crashes ([`CRASH_STEP`] lines).
     pub crashes: u32,
@@ -770,8 +770,12 @@ impl Summary {
         } else if !bookkeeping {
             match e.status {
                 Status::Failed => self.consecutive_misses += 1,
-                Status::Done => self.consecutive_misses = 0,
-                Status::Refused | Status::Started => {}
+                // A lead session that ended well says nothing of the steps it ran; its tool
+                // calls count for themselves, so it leaves their misses standing.
+                Status::Done if e.step != crate::harness::LEAD_SESSION_STEP => {
+                    self.consecutive_misses = 0;
+                }
+                Status::Done | Status::Refused | Status::Started => {}
             }
         }
         if !bookkeeping {
@@ -962,6 +966,37 @@ mod tests {
         s.push(&line(3, Status::Failed));
         assert_eq!(s.consecutive_misses, 2);
         s.push(&line(4, Status::Done));
+        assert_eq!(s.consecutive_misses, 0);
+    }
+
+    #[test]
+    fn a_lead_session_that_ends_well_leaves_its_misses_standing() {
+        // Five calls failed, the server refused the sixth under the stop rule, and the
+        // model ended its session as told: the run must still see the five misses.
+        let mut s = Summary::default();
+        let line = |seq, step: &str, status| Entry {
+            seq,
+            stage: "S4".into(),
+            step: step.into(),
+            goal: None,
+            tool: (step == TOOL_CALL_STEP).then(|| "goal_brief".into()),
+            inputs: None,
+            outputs: None,
+            status,
+            cost_usd: None,
+            note: None,
+            ms: None,
+        };
+        let session = crate::harness::LEAD_SESSION_STEP;
+        s.push(&line(1, session, Status::Started));
+        for seq in 2..=6 {
+            s.push(&line(seq, TOOL_CALL_STEP, Status::Failed));
+        }
+        s.push(&line(7, TOOL_CALL_STEP, Status::Refused));
+        s.push(&line(8, session, Status::Done));
+        assert_eq!(s.consecutive_misses, 5);
+        // A call that works in the next session clears them.
+        s.push(&line(9, TOOL_CALL_STEP, Status::Done));
         assert_eq!(s.consecutive_misses, 0);
     }
 }

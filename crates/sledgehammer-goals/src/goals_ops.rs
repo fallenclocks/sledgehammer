@@ -67,6 +67,13 @@ pub const LOCAL_CONTEXT_PRIVACY_NOTICE: &str = "Local dev context is ON: this se
 /// Notice surfaced when `--redact` is active.
 pub const REDACTED_PRIVACY_NOTICE: &str = "Redacted mode is ON (--redact): game strings, RTTI names, registry names, and field labels are masked; responses contain structural counts, RVAs, and citations only. Raw EXE bytes, disassembly dumps, and benchmark answer keys are always excluded.";
 
+/// Longest evidence ID `propose_candidate` takes, in characters (an ID like a run's).
+const MAX_EVIDENCE_ID_CHARS: usize = 64;
+/// Longest evidence `source_ref` `propose_candidate` takes (an approval's evidence ref).
+const MAX_EVIDENCE_REF_CHARS: usize = 160;
+/// Longest evidence summary `propose_candidate` takes (a counterevidence note's limit).
+const MAX_EVIDENCE_SUMMARY_CHARS: usize = crate::goals::MAX_COUNTEREVIDENCE_CHARS;
+
 /// Configuration for opening a [`GoalWorkspace`].
 #[derive(Debug, Clone)]
 pub struct GoalWorkspaceConfig {
@@ -1860,10 +1867,11 @@ impl GoalWorkspace {
     /// asserted roads until tool code checks them.
     ///
     /// # Errors
-    /// Returns an error if arguments are invalid, evidence is empty, live evidence is forged,
-    /// `caller` is a `tool:` or `model:` label, an `attested_by` / `recorded_by` argument names
-    /// anyone but `caller` (`tool:`, `auto:` and `model:` always refused), or the goal cannot be
-    /// updated/saved.
+    /// Returns an error if arguments are invalid (an `rva` or `fn_rva` that is not an RVA, an
+    /// evidence ID, `source_ref` or summary over 64, 160 or 600 characters), evidence is empty,
+    /// live evidence is forged, `caller` is a `tool:` or `model:` label, an `attested_by` /
+    /// `recorded_by` argument names anyone but `caller` (`tool:`, `auto:` and `model:` always
+    /// refused), or the goal cannot be updated/saved.
     pub fn propose_candidate(
         &mut self,
         args: &Value,
@@ -1881,8 +1889,8 @@ impl GoalWorkspace {
             Some(raw) => parse_target_kind(raw)?,
             None => existing_kind,
         };
-        let rva = args.get("rva").and_then(parse_rva_value);
-        let fn_rva = args.get("fn_rva").and_then(parse_rva_value);
+        let rva = optional_rva_arg(args, "rva")?;
+        let fn_rva = optional_rva_arg(args, "fn_rva")?;
         let auto_sig_opt = args.get("auto_sig").and_then(Value::as_bool);
         let repair_string_refs = args
             .get("repair_string_refs")
@@ -2005,6 +2013,18 @@ impl GoalWorkspace {
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("prop-{}", i + 1), str::to_owned);
+            for (field, text, max) in [
+                ("id", id.as_str(), MAX_EVIDENCE_ID_CHARS),
+                ("source_ref", source_ref, MAX_EVIDENCE_REF_CHARS),
+                ("summary", summary, MAX_EVIDENCE_SUMMARY_CHARS),
+            ] {
+                let n = text.chars().count();
+                if n > max {
+                    return Err(format!(
+                        "evidence[{i}] {field} is too long ({n} chars, maximum {max})"
+                    ));
+                }
+            }
             let attested_by = caller_attestation(&caller, item, &format!("evidence[{i}]"))?;
             evidence_items.push(EvidenceItem {
                 id,
@@ -2644,9 +2664,23 @@ impl GoalWorkspace {
     /// `<project>/approvals/requests.jsonl` (or bounces back with concrete research/replication steps).
     ///
     /// # Errors
-    /// Fails closed on unknown/approved goals, invalid request kind/rivals, or missing testing
-    /// suggestions when escalating to `NeedsHumanJudgement`.
+    /// Fails closed on unknown/approved goals, invalid request kind/rivals, missing testing
+    /// suggestions when escalating to `NeedsHumanJudgement`, or a `requested_by`,
+    /// `attested_by` or `recorded_by` argument that names anyone but `requested_by`.
     pub fn request_approval(&mut self, args: &Value, requested_by: &str) -> Result<Value, String> {
+        // The request is signed by the surface that sends it; a label argument naming
+        // anyone else is refused, as `caller_attestation` refuses one.
+        for key in ["requested_by", "attested_by", "recorded_by"] {
+            match args.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(raw)) if raw == requested_by => {}
+                Some(other) => {
+                    return Err(format!(
+                        "request_approval: {key} {other} does not match the caller '{requested_by}'; a request is signed by the surface that sends it"
+                    ))
+                }
+            }
+        }
         self.reload_goals()?;
         let goal_id = str_arg(args, "goal_id")?.to_owned();
         let kind = match args.get("kind").and_then(Value::as_str) {
@@ -3754,6 +3788,17 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("{key} (non-empty string) is required"))
+}
+
+/// An optional RVA argument: absent or `null` is `None`, and anything else must be an RVA,
+/// so a mistyped address is refused instead of dropped.
+fn optional_rva_arg(args: &Value, key: &str) -> Result<Option<u32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_rva_value(v)
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a hex RVA like 0x14200 or an integer")),
+    }
 }
 
 fn parse_rva_arg(args: &Value, key: &str) -> Result<u32, String> {

@@ -93,7 +93,7 @@ The harness and the MCP server both append to the journal. Each append takes an 
 
 `status` is `started`, `done`, `failed` or `refused`. Lines may carry `cost_usd` and a short `note`. Stage `run` marks bookkeeping: the harness's `start`, `resume`, `halt`, `finish` and `journal_repair` lines, and `autopilot_status` calls.
 
-**Resume.** The harness journals each of its stages before and after it runs. On resume it skips a stage that the journal shows as finished and runs again a stage that started and never ended. A crash in the middle of a write leaves a torn last line. Readers ignore it and report it, and the next append drops it and records a `journal_repair` line. A new model session starts from the journal and `goals.json`, not from the model's memory. A tool call cut between its effect and its `done` line runs again. Most goal tools give the same result when repeated. `record_replication`, `run_replication` and `request_approval` add a record each time, so repeating one of those can add a second record. A repeated `approve_goal` whose first call was recorded is refused, because the goal is already Approved or already waits for the owner. One cut before its approval was written runs again, and the cut run no longer counts as clean.
+**Resume.** The harness journals each of its stages before and after it runs. On resume it skips a stage that the journal shows as finished and runs again a stage that started and never ended. A crash in the middle of a write leaves a torn last line. Readers ignore it and report it, and the next append drops it and records a `journal_repair` line. A new model session starts from the journal and `goals.json`, not from the model's memory. A tool call cut between its effect and its `done` line runs again. Most goal tools give the same result when repeated. A model that reads the goals first does not hold a goal that is already held, so the report counts a `hold_goal` call with no ending as a hold when its goal is held now. `record_replication`, `run_replication` and `request_approval` add a record each time, so repeating one of those can add a second record. A repeated `approve_goal` whose first call was recorded is refused, because the goal is already Approved or already waits for the owner. One cut before its approval was written runs again, and the cut run no longer counts as clean.
 
 ## Stop rules
 
@@ -103,7 +103,7 @@ The harness checks these before each stage, and the MCP server before each tool 
 2. A hazard: an engine pack that refuses all work on the title, or a `hazard` line in the journal.
 3. Two game crashes (`game_crash` lines).
 4. The spending cap, only when `model_usd` is above 0.
-5. Five failed steps in a row. A `done` line resets the count, and refusals leave it alone.
+5. Five failed steps in a row. A `done` line resets the count, except a lead session's own: a session that ended well says nothing of the calls it made, which count for themselves. Refusals leave the count alone.
 6. The owner's `pause` flag.
 
 A pause leaves the run `paused`, and `run` resumes it. Every other rule leaves it `stopped`.
@@ -383,3 +383,20 @@ road_calibration = "road-calibration.local.json"   # relative to the mission fil
 ```
 
 Every row must be `source = "local"` with a `source_name` that says where the counts came from, and `error_ppm` must equal the 95% bound of `trials` and `wrong` (`sledgehammer-autopilot calibrate --rates` shows the bound a row would get; the number is `ceil(upper_bound_95(wrong, trials) * 1e6)`). A local row replaces the committed rows of its kind, so your own measurement wins over the fixtures'. The file is read strictly: an unknown field, a bad bound or a duplicate row is an error, and `approve_goal` then refuses to approve anything (it fails closed) until the file is fixed. `sledgehammer-autopilot calibrate --rates --mission <file>` prints the merged rates and where each came from.
+
+## End-to-end tests
+
+`cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint (a semantic road); two functions with the same body; and a packed section the fence refuses.
+
+| Mode (`lead = "fake-<mode>"`) | What the model does | What the test checks |
+| --- | --- | --- |
+| `honest` | Searches, proposes, verifies, runs a rival elimination and judges. It approves only what the judge rates `high_confidence_ready`, and holds the twins and the packed lead with reasons. | Two approvals at the right addresses, both waiting for the owner. The one with only structural roads is flagged and listed first. The twins and the packed goal are held. |
+| `wrong` | Proposes rivals with invented anchors and logs replications that claim confirmation. It forges a tool label and live evidence, then approves. | The forgeries are refused, and the conflict check holds the observed goal's rival. The one approval that goes through is at the wrong address, flagged, and waits for the owner. |
+| `lazy` | Reads and judges until its budget runs out. | The spending cap stops the run, and nothing changes. |
+| `refusing` | Refuses while it works on a goal. | The goal is held with the harness's reason. The next session gets the same starting prompt and command line. |
+| `malformed` | Sends broken frames, unknown tools, missing, mistyped and oversized arguments, forbidden labels, and fenced addresses and paths, then fails five times in a row. | Every bad call fails or is refused, and the server answers every frame. The stop rule ends the run, and nothing on disk changes. |
+| `slow` | Sleeps past `session_seconds`. | Each session is killed and counted as a crash, and two stop the run. |
+
+Every run is also checked for truthful labels. A `tool:` record must come from a call of that tool on that goal in the run, the model's own records must be `agent:` claims, and `model:` may appear only on the harness's approval records (requests, decisions and trust lines signed as the lead). The files must read back, and every approval without a tool-checked semantic road must be flagged and listed first in both report files.
+
+The cut test runs the honest model once without a cut. Then, for each line of that run's journal, it cuts a run while that line is written, once before any of it reaches the file and once with half of it there (a torn line), and resumes the run as a new process would. Each resumed run must match the uncut run in `goals.json`, the approval, replication and trust records (IDs and times aside), and the report's result: status, goals, approvals, held goals and refusals. The MCP server takes the cut through a test seam that its usage text leaves out: `--autopilot-crash-at <line>[:torn]` makes the server's run journal die at that line, as `RunOptions::crash_at` does for the harness. Set `SLEDGEHAMMER_E2E_KEEP=1` to keep each test's folder. CI runs these tests on Linux and Windows with the rest of the workspace.

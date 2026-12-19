@@ -10,7 +10,7 @@
 //! Approvals that rest on no tool-checked semantic road come first, because the owner
 //! reads those first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -361,13 +361,18 @@ fn count_by_status<'a>(goals: impl Iterator<Item = &'a Goal>) -> BTreeMap<String
 }
 
 /// The journal lines that hold a goal: the owner's or the model's `hold_goal` call, and
-/// a hold the harness made after a refusal.
-fn is_hold(e: &Entry) -> bool {
-    let by_tool = e.step == journal::TOOL_CALL_STEP
-        && e.tool.as_deref() == Some("hold_goal")
-        && e.status == Status::Done;
+/// a hold the harness made after a refusal. `cut` is a `hold_goal` call that started and
+/// never ended: the run was cut after it may have run, and a resumed session does not
+/// hold the goal again. It counts when its goal is held now (`held_now`).
+fn is_hold(e: &Entry, cut: &BTreeSet<u64>, held_now: impl Fn(&str) -> bool) -> bool {
+    let hold_call = e.step == journal::TOOL_CALL_STEP && e.tool.as_deref() == Some("hold_goal");
+    let by_tool = hold_call && e.status == Status::Done;
+    let by_cut_tool = hold_call
+        && e.status == Status::Started
+        && cut.contains(&e.seq)
+        && e.goal.as_deref().is_some_and(held_now);
     let by_refusal = e.step == REFUSAL_HOLD_STEP && e.status == Status::Refused;
-    by_tool || by_refusal
+    by_tool || by_cut_tool || by_refusal
 }
 
 /// The stage rows and the journal's step time, in the order the stages were first reached.
@@ -478,7 +483,14 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         }
     }
     let mut held: Vec<HeldGoal> = Vec::new();
-    for e in entries.iter().filter(|e| is_hold(e)) {
+    let cut: BTreeSet<u64> = summary.open_steps().iter().map(|e| e.seq).collect();
+    let held_now = |goal: &str| {
+        catalog
+            .as_ref()
+            .and_then(|c| c.get(goal))
+            .is_some_and(|g| g.status == GoalStatus::Held)
+    };
+    for e in entries.iter().filter(|e| is_hold(e, &cut, held_now)) {
         if let Some(goal) = e.goal.clone() {
             let by = changed.entry(goal.clone()).or_default();
             if !by.contains("held") {

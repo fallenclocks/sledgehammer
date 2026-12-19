@@ -1426,6 +1426,142 @@ fn mcp_records_client_claims_as_agent_and_refuses_tool_auto_and_model_labels() {
     }
 }
 
+/// What the end-to-end malformed model found: a proposal whose address was not an RVA went
+/// through with the address dropped, evidence fields of any size were stored, and a request
+/// naming another signer went through as if unsigned. Each is refused now, and nothing is
+/// written.
+#[test]
+fn mcp_refuses_mistyped_addresses_oversized_evidence_and_foreign_request_labels() {
+    let tp = build_test_project();
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    let source_ref = format!("fn:0x{:08X}", tp.fn_map_open);
+    let proposal = |evidence_extra: Value, top_extra: Value| -> Value {
+        let mut evidence = json!({
+            "kind": "static_anchor",
+            "summary": "Sole function referencing OpenWorldMapDialog",
+            "source_ref": source_ref,
+        });
+        for (k, v) in evidence_extra.as_object().unwrap() {
+            evidence[k] = v.clone();
+        }
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "kind": "function",
+            "rva": format!("0x{:X}", tp.fn_map_open),
+            "auto_sig": true,
+            "counterevidence": "Checked fn_player_update; it only manipulates health offsets, not map UI.",
+            "evidence": [evidence],
+        });
+        for (k, v) in top_extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let goals_path = tp.project_dir.join("goals.json");
+    let goals_before = fs::read(&goals_path).unwrap();
+    for (evidence_extra, top_extra, expected) in [
+        (
+            json!({}),
+            json!({ "rva": { "hex": format!("0x{:X}", tp.fn_map_open) } }),
+            "rva must be a hex RVA",
+        ),
+        (
+            json!({}),
+            json!({ "rva": "map-open" }),
+            "rva must be a hex RVA",
+        ),
+        (
+            json!({}),
+            json!({ "fn_rva": [1] }),
+            "fn_rva must be a hex RVA",
+        ),
+        (
+            json!({ "id": "i".repeat(65) }),
+            json!({}),
+            "evidence[0] id is too long (65 chars, maximum 64)",
+        ),
+        (
+            json!({ "source_ref": "r".repeat(161) }),
+            json!({}),
+            "evidence[0] source_ref is too long (161 chars, maximum 160)",
+        ),
+        (
+            json!({ "summary": "s".repeat(601) }),
+            json!({}),
+            "evidence[0] summary is too long (601 chars, maximum 600)",
+        ),
+    ] {
+        let refused = call_raw(
+            &mut server,
+            "propose_candidate",
+            proposal(evidence_extra, top_extra),
+        );
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(expected), "{refused}");
+    }
+    assert_eq!(fs::read(&goals_path).unwrap(), goals_before);
+
+    // At the limits, and with an explicit null address, the proposal is taken.
+    call_ok(
+        &mut server,
+        "propose_candidate",
+        proposal(
+            json!({ "id": "i".repeat(64), "source_ref": "r".repeat(160), "summary": "s".repeat(600) }),
+            json!({ "fn_rva": null }),
+        ),
+    );
+    let goal = load_from_project(&tp.project_dir)
+        .unwrap()
+        .unwrap()
+        .get("ui.map.open")
+        .unwrap()
+        .clone();
+    assert_eq!(goal.candidate.unwrap().rva, Some(tp.fn_map_open));
+    assert_eq!(goal.evidence.len(), 1);
+
+    // A request is signed by the surface that sends it: an argument naming another signer
+    // is refused, not dropped, and nothing is queued.
+    let requests_path = tp.project_dir.join("approvals").join("requests.jsonl");
+    let queued_before = fs::read_to_string(&requests_path).unwrap_or_default();
+    let request = |extra: Value| -> Value {
+        let mut args = json!({
+            "goal_id": "ui.map.open",
+            "summary": "The map toggle opens the world map dialog.",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    for extra in [
+        json!({ "requested_by": "model:claude-opus-5-5" }),
+        json!({ "requested_by": "person:owner" }),
+        json!({ "attested_by": "tool:goals-verify@0.0.0" }),
+        json!({ "recorded_by": "agent:someone-else" }),
+        json!({ "requested_by": 7 }),
+    ] {
+        let refused = call_raw(&mut server, "request_approval", request(extra));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("does not match the caller"),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&requests_path).unwrap_or_default(),
+        queued_before
+    );
+    // The caller's own label goes on to the judge.
+    let judged = call_ok(
+        &mut server,
+        "request_approval",
+        request(json!({ "requested_by": "mcp" })),
+    );
+    assert!(judged.is_object(), "{judged}");
+}
+
 #[test]
 fn mcp_hitl_judge_self_replication_and_approval_boundary() {
     let tp = build_test_project();
