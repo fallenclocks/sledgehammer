@@ -157,11 +157,13 @@ pub struct GoalsServer {
     pub(crate) workspace: GoalWorkspace,
     live_requested: bool,
     activity_client: Option<Client>,
-    live_session: Option<Session>,
+    pub(crate) live_session: Option<Session>,
     /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
     /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
     agent: Attestation,
     pub(crate) autopilot: Option<AutopilotMode>,
+    /// What `read_screen` knows of the screen, in autopilot mode.
+    pub(crate) screen: crate::read_screen::ScreenGate,
 }
 
 impl GoalsServer {
@@ -248,6 +250,7 @@ impl GoalsServer {
             live_session,
             agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
             autopilot,
+            screen: crate::read_screen::ScreenGate::default(),
         })
     }
 
@@ -330,6 +333,9 @@ impl GoalsServer {
         if self.autopilot.is_some() && AUTOPILOT_TOOL_NAMES.contains(&name) {
             return true;
         }
+        if name == crate::read_screen::TOOL {
+            return self.read_screen_offered();
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -394,6 +400,9 @@ impl GoalsServer {
                     list.extend(directed::tools(dir));
                 }
             }
+        }
+        if self.read_screen_offered() {
+            list.push(self.read_screen_tool());
         }
         Value::Array(list)
     }
@@ -490,6 +499,12 @@ impl GoalsServer {
                 "isError": true,
             });
         }
+        if let Err(why) = self.screen_gate(name, &args) {
+            return json!({
+                "content": [{ "type": "text", "text": why }],
+                "isError": true,
+            });
+        }
 
         let live_active = self.is_live_active();
         let mode_label = self.mode_label();
@@ -514,6 +529,7 @@ impl GoalsServer {
             "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
+            "read_screen" if self.read_screen_offered() => self.tool_read_screen(&args),
             other if self.advertises(other) => self.delegate_live_tool(other, &args),
             other => Err(format!("unknown or disabled tool '{other}'")),
         };

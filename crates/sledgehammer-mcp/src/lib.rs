@@ -53,6 +53,7 @@ mod directed;
 mod evidence;
 pub mod goals_server;
 mod live;
+mod read_screen;
 pub mod research;
 pub use ai_session::LIVE_TRACE;
 pub use directed::{Journal, TrialRecord, Verdict, JOURNAL_SCHEMA, LEAD_MS, MAX_MISSES, MAX_TRIES};

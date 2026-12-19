@@ -976,6 +976,49 @@ impl Session {
         ))
     }
 
+    /// The run directions bound to this session, if any (`read_screen` reads by them).
+    pub(crate) fn directions(&self) -> Option<&Directions> {
+        self.directed.as_ref().map(|dir| &dir.d)
+    }
+
+    /// Why `read_screen` may not take its pictures now: a trial's play has not ended,
+    /// and `session_look` waits for it.
+    pub(crate) fn directed_play_running(&self) -> Option<String> {
+        let dir = self.directed.as_ref()?;
+        let t = &dir.journal.trials[dir.pending?];
+        t.completed.is_none().then(|| {
+            format!(
+                "the play of trial {} ({}) has not ended: session_look waits for it and takes its picture, then read_screen reads the screen",
+                t.n, t.action
+            )
+        })
+    }
+
+    /// `read_screen` took the picture the model judges next, as `session_look` would
+    /// have (its first contact opens the session journal the same way).
+    ///
+    /// # Errors
+    /// The session has ended, the game is not in an AI session, or the journal cannot
+    /// be opened.
+    pub(crate) fn directed_looked(&mut self, file: &str) -> Result<(), String> {
+        let Some(dir) = self.directed.as_ref() else {
+            return Ok(());
+        };
+        if dir.journal.ended {
+            return Err(ENDED.into());
+        }
+        if dir.journal_path.is_none() {
+            let game = self.game_session()?;
+            self.open_journal(&game)?;
+        }
+        let dir = self.dir()?;
+        dir.fresh_look = true;
+        if let Some(i) = dir.pending {
+            dir.journal.trials[i].picture = Some(file.to_owned());
+        }
+        self.write_journal()
+    }
+
     /// The game ended the session (`live_end` or `session_end`).
     pub(crate) fn directed_ended(&mut self) {
         if let Some(dir) = self.directed.as_mut() {

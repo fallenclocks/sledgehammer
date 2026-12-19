@@ -1,0 +1,471 @@
+//! `read_screen`: the game's screen, read twice by the screens helper, in an Autopilot run
+//! with a live session and run directions (design sections 5.7, 5.10, 6 and 10).
+//!
+//! The tool takes two pictures through the live link (`screenshot`, nothing else is sent
+//! to the game), reads each with its own helper call and answers what they agree on
+//! ([`sledgehammer_autopilot::screen`]). It is journaled as one `live` step `read_screen`
+//! with a `helper_call` line per read, which carries the read's spend; the journal holds
+//! digests, never a picture.
+//!
+//! What it gates, in autopilot mode only ([`GoalsServer::screen_gate`]):
+//!
+//! * No input before a known screen: `session_act` and `live_play` are refused until
+//!   `read_screen` has agreed on a state of the run directions since the game process
+//!   started (the live link's `status` `pid`; a new process is unknown again).
+//! * `session_confirm` names only the state `read_screen` agreed on for the latest
+//!   picture, or `unknown`. A picture or an input since then (`live_screenshot`,
+//!   `session_look`, `session_act`, `live_play`, ...) takes that agreement away.
+//! * A hazard on screen is journaled as a `hazard` line (stage `live`, the hazard's name
+//!   in the note), which stops the run, and ends the live session
+//!   ([`GoalsServer::end_live_after_hazard`]); every later live tool of this server is
+//!   refused and says why.
+//!
+//! The pictures go to the screens model as they are; with a cloud backend they leave
+//! the PC. With the `none` backend `read_screen` takes no picture and reads nothing.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use sledgehammer_autopilot::backend::{helpers_for_mission, ModelBackend};
+use sledgehammer_autopilot::helper::HelperAnswer;
+use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status, HAZARD_STEP};
+use sledgehammer_autopilot::lead::call_helper_in;
+use sledgehammer_autopilot::mission::Backend;
+use sledgehammer_autopilot::screen::{
+    self, Ask, Eyes, Picture, ReadOutcome, LIVE_STAGE, READ_SCREEN_STEP, READ_TIMEOUT, UNKNOWN,
+};
+
+use crate::autopilot::AutopilotMode;
+use crate::goals_server::GoalsServer;
+use crate::Session;
+
+/// The tool's name.
+pub const TOOL: &str = "read_screen";
+
+/// The tools that take a picture or send input: once one runs, the state `read_screen`
+/// agreed on is no longer the state of the latest picture.
+const MOVES_ON: [&str; 7] = [
+    "live_screenshot",
+    "live_play",
+    "live_play_status",
+    "live_end",
+    "session_look",
+    "session_act",
+    "session_end",
+];
+
+/// What the screen gate keeps, in autopilot mode.
+#[derive(Debug, Default)]
+pub(crate) struct ScreenGate {
+    /// The game process for which `read_screen` agreed on a known state.
+    known_pid: Option<u64>,
+    /// The state `read_screen` agreed on for the latest picture, with its game process.
+    confirmable: Option<(u64, String)>,
+    /// The hazards that ended the live session; every later live tool is refused.
+    hazard: Option<String>,
+    /// Helper calls made, for their IDs.
+    calls: u64,
+}
+
+/// The tool's definition; `wait_for_known_s` goes up to `boot_seconds`.
+pub(crate) fn tool(boot_seconds: u64) -> Value {
+    json!({
+        "name": TOOL,
+        "description": "Autopilot live session: reads the game's screen. Takes two pictures at least 750 ms apart (nothing else is sent to the game) and has the screens helper read each on its own against the run directions' states and the values you name. agreed: true only when both reads name the same listed state, sure enough, with the same values and no hazard; anything else confirms nothing and says why. Until read_screen has agreed on a known state since the game process started, session_act and live_play send nothing, and session_confirm takes only the state read_screen agreed on for the latest picture (or unknown). A hazard on screen (online mode or prompt, store or purchase, account sign-in, anti-cheat or protection warning, error or crash dialog, save or load prompt, any other warning) ends the live session and the run. With wait_for_known_s it reads again every few seconds until the screen is known, for a game that is still booting. The pictures go to the screens model, and every read costs a little.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "values": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": screen::MAX_VALUES,
+                    "description": "IDs of the run directions' values to read too (session_brief lists them)"
+                },
+                "wait_for_known_s": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": boot_seconds,
+                    "description": "Seconds to keep reading until the screen is known (default 0: one double read)"
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": { "readOnlyHint": false, "openWorldHint": true }
+    })
+}
+
+/// The game process the live link reports.
+fn pid_of(session: &mut Session) -> Result<u64, String> {
+    session
+        .live_status()?
+        .get("pid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            "the game did not report its process ID, so the screen counts as unknown and no input is sent".to_owned()
+        })
+}
+
+/// A picture's name as the game gave it, never a full path of the PC.
+fn file_name(file: &str) -> String {
+    let rooted = file.starts_with(['/', '\\']) || file.get(1..2) == Some(":");
+    if rooted {
+        file.rsplit(['/', '\\']).next().unwrap_or("").to_owned()
+    } else {
+        file.to_owned()
+    }
+}
+
+/// The live link and the run's journal, as a double read needs them.
+struct LiveEyes<'a> {
+    session: &'a mut Session,
+    mode: &'a mut AutopilotMode,
+    backend: &'a dyn ModelBackend,
+    model: &'a str,
+    redact: bool,
+    calls: &'a mut u64,
+    stamp: u64,
+}
+
+impl Eyes for LiveEyes<'_> {
+    fn shoot(&mut self) -> Result<Picture, String> {
+        let shot = self
+            .session
+            .live_screenshot(&json!({ "label": "read-screen" }))?;
+        let text = |key: &str| shot.get(key).and_then(Value::as_str).unwrap_or("");
+        Ok(Picture {
+            file: file_name(text("file")),
+            jpeg_base64: text("jpeg_base64").to_owned(),
+            blank: shot.get("blank").and_then(Value::as_bool) == Some(true),
+        })
+    }
+
+    fn read(&mut self, ask: &Ask, picture: &Picture) -> Result<HelperAnswer, String> {
+        *self.calls += 1;
+        let call = ask.call(
+            &format!("screen-{}-{}", self.stamp, self.calls),
+            self.model,
+            picture,
+        );
+        call_helper_in(
+            self.mode.journal(),
+            LIVE_STAGE,
+            self.redact,
+            self.backend,
+            &call,
+            READ_TIMEOUT,
+        )
+    }
+
+    fn keep_waiting(&mut self) -> Result<(), String> {
+        match self.mode.check_halt()? {
+            None => Ok(()),
+            Some(halt) => Err(format!(
+                "the run is {}: {}",
+                if halt.is_pause() { "paused" } else { "stopped" },
+                halt.reason()
+            )),
+        }
+    }
+}
+
+impl GoalsServer {
+    /// Whether `read_screen` is offered: autopilot mode, an active live session and run
+    /// directions.
+    pub(crate) fn read_screen_offered(&self) -> bool {
+        self.autopilot.is_some()
+            && self.is_live_active()
+            && self.live_session.as_ref().is_some_and(Session::is_directed)
+    }
+
+    /// The tool's definition for this run.
+    pub(crate) fn read_screen_tool(&self) -> Value {
+        tool(
+            self.autopilot
+                .as_ref()
+                .map_or(screen::DEFAULT_BOOT_SECONDS, |m| {
+                    screen::boot_seconds(m.mission())
+                }),
+        )
+    }
+
+    /// The screen gate: checks a tool call in autopilot mode against what `read_screen`
+    /// knows (see the module notes). Outside autopilot mode nothing changes.
+    ///
+    /// # Errors
+    /// Why the call may not run.
+    pub(crate) fn screen_gate(&mut self, name: &str, args: &Value) -> Result<(), String> {
+        // A tool this server does not offer is refused as unknown anyway.
+        if self.autopilot.is_none() || !self.advertises(name) {
+            return Ok(());
+        }
+        let live_tool = name.starts_with("live_") || name.starts_with("session_") || name == TOOL;
+        if let Some(seen) = &self.screen.hazard {
+            if live_tool {
+                return Err(format!(
+                    "read_screen saw {seen} on screen, so the live session was ended and this server runs no live tool again. End your session: the run stops on the hazard"
+                ));
+            }
+            return Ok(());
+        }
+        match name {
+            "session_act" | "live_play" => {
+                let session = self
+                    .live_session
+                    .as_mut()
+                    .ok_or("the live session is not active")?;
+                let pid = pid_of(session)?;
+                if self.screen.known_pid != Some(pid) {
+                    return Err(format!(
+                        "no input before a known screen: read_screen has not agreed on a state of the run directions since this game process started (pid {pid}), so nothing was sent. Call read_screen first; while the game boots, read_screen with wait_for_known_s waits for a known screen"
+                    ));
+                }
+            }
+            "session_confirm" => {
+                let state = args.get("state").and_then(Value::as_str).map(str::trim);
+                if let Some(state) = state.filter(|s| *s != UNKNOWN) {
+                    let Some((pid, agreed)) = self.screen.confirmable.clone() else {
+                        return Err("in an Autopilot run, session_confirm takes only the state read_screen agreed on for the latest picture: call read_screen, then confirm the state it agreed on (or unknown)".into());
+                    };
+                    if agreed != state {
+                        return Err(format!(
+                            "read_screen agreed on {agreed} for the latest picture, not {state}: confirm {agreed}, or unknown"
+                        ));
+                    }
+                    let session = self
+                        .live_session
+                        .as_mut()
+                        .ok_or("the live session is not active")?;
+                    if pid_of(session)? != pid {
+                        self.screen.confirmable = None;
+                        return Err(
+                            "the game process changed since read_screen: call read_screen again"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        if MOVES_ON.contains(&name) {
+            self.screen.confirmable = None;
+        }
+        Ok(())
+    }
+
+    /// Appends a line to the run's journal.
+    fn screen_journal(&self, entry: NewEntry) -> Result<Entry, String> {
+        self.autopilot
+            .as_ref()
+            .ok_or("read_screen runs only in an Autopilot run")?
+            .journal()
+            .append(entry)
+    }
+
+    /// `read_screen`.
+    pub(crate) fn tool_read_screen(&mut self, args: &Value) -> Result<Value, String> {
+        if let Some(seen) = &self.screen.hazard {
+            return Err(format!(
+                "read_screen saw {seen} on screen, so the live session was ended"
+            ));
+        }
+        if !self.read_screen_offered() {
+            return Err(
+                "read_screen runs only in an Autopilot run with a live session and run directions"
+                    .into(),
+            );
+        }
+        let (Some(mode), Some(session)) = (self.autopilot.as_mut(), self.live_session.as_mut())
+        else {
+            return Err("the live session is not active".into());
+        };
+        if let Some(key) = args.as_object().and_then(|o| {
+            o.keys()
+                .find(|k| !matches!(k.as_str(), "values" | "wait_for_known_s"))
+        }) {
+            return Err(format!(
+                "read_screen takes values and wait_for_known_s, not {key}"
+            ));
+        }
+        let mission = mode.mission();
+        let boot = screen::boot_seconds(mission);
+        let wait = match args.get("wait_for_known_s") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v
+                .as_u64()
+                .filter(|s| *s <= boot)
+                .ok_or_else(|| format!("wait_for_known_s must be 0 to {boot}"))?,
+        };
+        let values: Vec<String> = match args.get("values") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("values holds value IDs, not {v}"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(v) => return Err(format!("values must be a list of value IDs, not {v}")),
+        };
+        let directions = session
+            .directions()
+            .ok_or("read_screen needs the run directions (--directions)")?;
+        let ask = Ask::new(directions, &values)?;
+        if let Some(why) = session.directed_play_running() {
+            return Err(why);
+        }
+        if mission.model.backend == Backend::None {
+            return Err("the mission's model backend is none, which runs no model and sends no picture: read_screen needs the screens helper (claude-code)".into());
+        }
+        let backend = helpers_for_mission(mission, mode.run_path())?;
+        let model = mission.model.screens.clone();
+        let redact = mission.settings.redact;
+        let pid = pid_of(session)?;
+        let started = mode.journal().append(
+            NewEntry::new(LIVE_STAGE, READ_SCREEN_STEP, Status::Started)
+                .tool(TOOL)
+                .inputs(hash_value(args)),
+        )?;
+        let mut eyes = LiveEyes {
+            session,
+            mode,
+            backend: backend.as_ref(),
+            model: &model,
+            redact,
+            calls: &mut self.screen.calls,
+            stamp: sledgehammer_autopilot::now_ms(),
+        };
+        let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait))
+            .and_then(|w| pid_of(eyes.session).map(|after| (w, after)));
+        let (waited, pid_after) = match waited {
+            Ok(w) => w,
+            Err(e) => {
+                self.screen.confirmable = None;
+                let _ = self.screen_journal(NewEntry::ending(&started, Status::Failed).note(&e));
+                return Err(e);
+            }
+        };
+        let verdict = &waited.last.verdict;
+        let mut out = waited.to_json(false);
+        if verdict.agreed && pid_after == pid {
+            self.screen.known_pid = Some(pid);
+            self.screen.confirmable = Some((pid, verdict.state.clone()));
+            out["next"] = json!(format!(
+                "the screen is {0}: in the directed session, session_confirm with state {0}",
+                verdict.state
+            ));
+        } else {
+            self.screen.confirmable = None;
+            if pid_after != pid {
+                // Another game process: what the pictures showed says nothing of it.
+                self.screen.known_pid = None;
+                out["agreed"] = json!(false);
+                out["state"] = json!(UNKNOWN);
+                out["values"] = json!([]);
+                out["why"] =
+                    json!("the game process changed during the read: nothing is confirmed");
+            }
+            out["next"] = json!("nothing is confirmed: read_screen again (with wait_for_known_s while the game loads), or session_confirm unknown");
+        }
+        // The last picture is the directed session's latest look.
+        if let Some(session) = self.live_session.as_mut() {
+            if let Err(e) = session.directed_looked(&waited.last.latest.file) {
+                out["session_error"] = json!(e);
+            }
+        }
+        let hazards = verdict.hazards.clone();
+        if !hazards.is_empty() {
+            for h in &hazards {
+                self.screen_journal(
+                    NewEntry::new(LIVE_STAGE, HAZARD_STEP, Status::Done)
+                        .tool(TOOL)
+                        .note(format!("read_screen saw {h} on screen")),
+                )?;
+            }
+            out["live_session"] = self.end_live_after_hazard(&hazards);
+            out["next"] = json!("a hazard is on screen: the live session is over and the run stops. End your session");
+        }
+        let status = if waited.last.refused() {
+            Status::Refused
+        } else if waited
+            .last
+            .reads
+            .iter()
+            .any(|r| matches!(r.outcome, ReadOutcome::NoAnswer(_)))
+        {
+            Status::Failed
+        } else {
+            Status::Done
+        };
+        // The spend sits on the helper_call lines; this line only says what came of them.
+        self.screen_journal(
+            NewEntry::ending(&started, status)
+                .outputs(hash_value(&out))
+                .note(format!(
+                    "{} after {} double read(s), {} USD in its helper calls: {}",
+                    if out["agreed"] == true {
+                        "agreed"
+                    } else {
+                        "not agreed"
+                    },
+                    waited.rounds,
+                    waited.cost_usd,
+                    out["why"].as_str().unwrap_or("")
+                )),
+        )?;
+        // The latest picture also goes to the model, as an image.
+        out["jpeg_base64"] = json!(waited.last.latest.jpeg_base64);
+        Ok(out)
+    }
+
+    /// Ends the live session after a hazard on screen and refuses every later live tool
+    /// of this server.
+    ///
+    /// Merge seam (session driver): today this ends the AI session through the live
+    /// link (`live_end`: the game's `end`, after which the harness closes the game). Once
+    /// the session driver's `live_session::end` exists, it replaces the `live_end` call
+    /// here, so that the session's record and the game's exit are journaled as for any
+    /// other end. The refusal latch stays either way; after a hazard line the stop rules
+    /// refuse every call too.
+    pub(crate) fn end_live_after_hazard(&mut self, hazards: &[String]) -> Value {
+        self.screen.hazard = Some(hazards.join(", "));
+        self.screen.known_pid = None;
+        self.screen.confirmable = None;
+        match self.live_session.as_mut().map(Session::live_end) {
+            Some(Ok(_)) => json!({ "ended": true }),
+            Some(Err(e)) => json!({ "ended": false, "error": e }),
+            None => json!({ "ended": false, "error": "no live session" }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_name_and_never_a_folder_of_the_pc() {
+        assert_eq!(
+            file_name("frames/s-000001-read-screen.jpg"),
+            "frames/s-000001-read-screen.jpg"
+        );
+        assert_eq!(file_name("C:\\run\\frames\\s-1.jpg"), "s-1.jpg");
+        assert_eq!(file_name("/tmp/run/s-1.jpg"), "s-1.jpg");
+        assert_eq!(file_name("\\\\host\\share\\s-1.jpg"), "s-1.jpg");
+    }
+
+    #[test]
+    fn the_wait_is_bounded_by_the_boot_time() {
+        let t = tool(120);
+        assert_eq!(t["name"], TOOL);
+        let props = &t["inputSchema"]["properties"];
+        assert_eq!(props["wait_for_known_s"]["maximum"], 120);
+        assert_eq!(props["values"]["maxItems"], screen::MAX_VALUES);
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        // Every live tool of the server is gated; the pictures and inputs take the
+        // agreement away.
+        for name in MOVES_ON {
+            assert!(name.starts_with("live_") || name.starts_with("session_"));
+        }
+    }
+}
