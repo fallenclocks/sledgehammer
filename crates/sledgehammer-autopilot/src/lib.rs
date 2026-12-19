@@ -39,6 +39,8 @@
 //! * [`backend`], [`runner`], [`lead`], [`prompt`] and [`helper`] are the model runner:
 //!   the `none` and `claude-code` backends, the lead session and its outcomes, the
 //!   starting prompt with its journal-built summary, and checked helper calls.
+//! * [`report`] builds a run's report from its folder and the project: `report.json`
+//!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
 //!   `pause`, `stop`, `report`, `trust`, `revert`); `sledgehammer-discover autopilot ...`
 //!   forwards to it.
@@ -62,6 +64,7 @@ pub mod playbook;
 pub mod policy;
 pub mod prompt;
 pub mod recon;
+pub mod report;
 pub mod roads;
 pub mod rundir;
 pub mod runner;
