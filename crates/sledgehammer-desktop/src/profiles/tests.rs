@@ -265,3 +265,40 @@ fn sync_section_is_strict_data_only_and_validates_paths_and_prefixes() {
         assert!(load(root).is_err(), "expected error for:\n{invalid}");
     }
 }
+
+#[test]
+fn autopilot_section_is_strict_and_keeps_the_sync_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sync = "[profiles.sync]\nprotocol=\"package-sync-v1\"\nlibrary=\"fablex.core\"\ntable_path=\"ids.json\"\n";
+    let autopilot = "[profiles.autopilot]\nschema=\"sledgehammer.autopilot-policy/1\"\nmodel_may_approve=[\"breadth\",\"patch_carry\"]\ncontract_after_clean_runs=4\ncarry_on_patch=\"off\"\nflag_without_semantic_road=true\nmax_road_error_ppm=1_000\nbreadth_wrong_rate_ceiling=0.005\nconsent_ceiling=\"ask\"\n";
+    for valid in [
+        format!("{SIMPLE}{sync}{autopilot}"),
+        format!("{SIMPLE}{autopilot}{sync}"),
+        format!("{SIMPLE}autopilot={{ schema=\"sledgehammer.autopilot-policy/1\" }}\n{sync}"),
+    ] {
+        write(root, &valid);
+        let loaded = load(root).unwrap();
+        assert_eq!(
+            loaded[0].sync.as_ref().unwrap().library,
+            "fablex.core",
+            "{valid}"
+        );
+    }
+    let full = format!("{SIMPLE}{sync}{autopilot}");
+    for invalid in [
+        format!("{full}model_may_approve_all=true\n"),
+        full.replace("schema=\"sledgehammer.autopilot-policy/1\"\n", ""),
+        full.replace("\"off\"", "\"three_roads\""),
+        full.replace("0.005", "1.5"),
+        full.replace("0.005", "nan"),
+        full.replace(
+            "contract_after_clean_runs=4",
+            "contract_after_clean_runs=-1",
+        ),
+        format!("{SIMPLE}autopilot=\"standing\"\n"),
+    ] {
+        write(root, &invalid);
+        assert!(load(root).is_err(), "expected error for:\n{invalid}");
+    }
+}

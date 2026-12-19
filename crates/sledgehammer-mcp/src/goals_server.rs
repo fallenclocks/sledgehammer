@@ -17,7 +17,7 @@
 //!    the matching goal and runs static `struct_slice` fan-out to surface sibling fields.
 //! 3. **Autopilot mode (`--autopilot <run-dir>`):** the same tools inside an Autopilot
 //!    run: every call is journaled and checked against the run's flags, stop rules and
-//!    fence, plus `autopilot_status` and `hold_goal` (see [`crate::autopilot`]).
+//!    fence, plus `autopilot_status`, `hold_goal` and `approve_goal` (see [`crate::autopilot`]).
 
 use std::path::PathBuf;
 
@@ -451,7 +451,8 @@ impl GoalsServer {
         if let Some(mode) = &self.autopilot {
             init["serverInfo"]["autopilot"] = mode.server_info();
             init["instructions"] = json!(format!(
-                "Autopilot run: every tool call is journaled and checked against the owner's flags, the stop rules and the fence; when a call says the run is paused or stopped, end your session. {extra} {notice}"
+                "Autopilot run: every tool call is journaled and checked against the owner's flags, the stop rules and the fence; when a call says the run is paused or stopped, end your session. {} {notice}",
+                autopilot::approval_instructions(extra)
             ));
         }
         init

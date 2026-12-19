@@ -55,6 +55,7 @@ use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceKind, EvidenceStance,
     Goal, GoalCatalog, GoalStatus, Playbook,
 };
+use crate::model_approval::{self, ModelApproval};
 
 /// Subdirectory inside a private Sledgehammer project holding the HITL JSONL files.
 pub const APPROVALS_DIR: &str = "approvals";
@@ -76,7 +77,7 @@ const MAX_JSONL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JSONL_RECORDS: usize = 4_096;
 const MAX_EVIDENCE_REFS: usize = 32;
 const MAX_RIVAL_OPTIONS: usize = 8;
-const MAX_TESTING_SUGGESTIONS: usize = 8;
+pub(crate) const MAX_TESTING_SUGGESTIONS: usize = 8;
 const MAX_WAIT_SECS: u64 = 3_600;
 const WAIT_POLL_MS: u64 = 150;
 
@@ -480,8 +481,14 @@ pub struct ApprovalRequest {
     /// Concrete plain-English testing suggestions (required for `NeedsHumanJudgement`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub testing_suggestions: Vec<String>,
-    /// Who submitted the request (`cli`, `mcp`, etc.).
+    /// Who submitted the request (`cli`, `mcp`, etc.). For a model approval it is the
+    /// model's `model:<id>` label, the same as `model_approval.decided_by`.
     pub requested_by: String,
+    /// Set when the Autopilot's model approved the goal: the model approval with its evidence
+    /// ([`crate::model_approval`], `sledgehammer.model-approval/1`). Requests without it
+    /// (every request written before it existed) are ordinary requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_approval: Option<ModelApproval>,
 }
 
 /// Input parameters for submitting a new approval request.
@@ -1244,6 +1251,7 @@ pub fn submit_approval_request(
 
     let summary = clean_text(&input.summary, 8, 600, "summary")?;
     let requested_by = clean_text(&input.requested_by, 1, 64, "requested_by")?;
+    refuse_model_label(&requested_by, "requested_by")?;
 
     let replications = read_replications(&project_canon)?;
     let mut judgement = judge_goal(&catalog, goal, &replications);
@@ -1313,17 +1321,7 @@ pub fn submit_approval_request(
     }
 
     let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
-    let replications_tried: Vec<ReplicationAttempt> = replications
-        .into_iter()
-        .filter(|r| {
-            r.goal_id == goal.id
-                && r.build == catalog.build
-                && match (r.candidate_rva, cand_rva) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
-        .collect();
+    let replications_tried = replications_for(goal, &catalog.build, replications);
 
     // Collect testing suggestions from caller + logged replication attempts.
     let mut testing_suggestions = Vec::new();
@@ -1375,21 +1373,12 @@ pub fn submit_approval_request(
         });
     }
 
-    let evidence_refs: Vec<String> = goal
-        .evidence
-        .iter()
-        .filter(|ev| !ev.stale && ev.build == catalog.build)
-        .map(|ev| ev.source_ref.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(MAX_EVIDENCE_REFS)
-        .collect();
+    let evidence_refs = evidence_refs_of(goal, &catalog.build);
 
-    let now = now_ms();
-    let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (id, now) = next_request_id();
     let request = ApprovalRequest {
         schema: REQUEST_SCHEMA.to_owned(),
-        id: format!("req-{now}-{seq}"),
+        id,
         created_ms: now,
         goal_id: goal.id.clone(),
         goal_title: goal.title.clone(),
@@ -1411,6 +1400,7 @@ pub fn submit_approval_request(
         replications_tried,
         testing_suggestions,
         requested_by,
+        model_approval: None,
     };
 
     append_jsonl_record(&project_canon, REQUESTS_FILE, &request)?;
@@ -1520,6 +1510,7 @@ pub fn decide_approval_request(
     let project_canon = check_plain_dir(project_dir)?;
     let reason = clean_text(reason, 3, 600, "reason")?;
     let decided_by = clean_text(decided_by, 1, 64, "decided_by")?;
+    refuse_model_label(&decided_by, "decided_by")?;
 
     let snapshot = load_approval_queue(&project_canon)?;
     if snapshot.decided.iter().any(|d| d.request.id == request_id) {
@@ -1609,6 +1600,7 @@ pub fn batch_approve_clear(
     let project_canon = check_plain_dir(project_dir)?;
     let reason = clean_text(reason, 3, 600, "reason")?;
     let decided_by = clean_text(decided_by, 1, 64, "decided_by")?;
+    refuse_model_label(&decided_by, "decided_by")?;
 
     let snapshot = load_approval_queue(&project_canon)?;
     let (mut catalog, _) = open_or_init_project(&project_canon)?;
@@ -1753,7 +1745,7 @@ fn check_replication_attestation(attested: &Attestation) -> Result<(), String> {
     Ok(())
 }
 
-fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
+pub(crate) fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
     let rows: Vec<ApprovalRequest> = read_jsonl_records(project_dir, REQUESTS_FILE)?;
     for row in &rows {
         if row.schema != REQUEST_SCHEMA || !is_valid_sha256(&row.build) {
@@ -1762,11 +1754,64 @@ fn read_requests(project_dir: &Path) -> Result<Vec<ApprovalRequest>, String> {
                 row.id
             ));
         }
+        model_approval::check_request(row)
+            .map_err(|e| format!("approval request '{}': {e}", row.id))?;
     }
     Ok(rows)
 }
 
-fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, String> {
+/// Refuses a caller-supplied `requested_by` or `decided_by` label that claims a model's
+/// approval (`model:` in any letter case, spacing or padding): only
+/// [`model_approval::record_model_approval`], which the Autopilot harness calls, writes one.
+fn refuse_model_label(label: &str, what: &str) -> Result<(), String> {
+    if model_approval::is_model_label(label) {
+        return Err(format!(
+            "{what} '{label}' claims a model approval: model: labels are written only by the Autopilot harness (approve_goal), never by a caller"
+        ));
+    }
+    Ok(())
+}
+
+/// The next approval request ID (`req-<ms>-<seq>`) and its time.
+pub(crate) fn next_request_id() -> (String, u64) {
+    let now = now_ms();
+    let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+    (format!("req-{now}-{seq}"), now)
+}
+
+/// The current-build source references a request about `goal` cites.
+pub(crate) fn evidence_refs_of(goal: &Goal, build: &str) -> Vec<String> {
+    goal.evidence
+        .iter()
+        .filter(|ev| !ev.stale && ev.build == build)
+        .map(|ev| ev.source_ref.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(MAX_EVIDENCE_REFS)
+        .collect()
+}
+
+/// The replication attempts on `build` that belong to `goal` and its current candidate.
+pub(crate) fn replications_for(
+    goal: &Goal,
+    build: &str,
+    replications: Vec<ReplicationAttempt>,
+) -> Vec<ReplicationAttempt> {
+    let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
+    replications
+        .into_iter()
+        .filter(|r| {
+            r.goal_id == goal.id
+                && r.build == build
+                && match (r.candidate_rva, cand_rva) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        })
+        .collect()
+}
+
+pub(crate) fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, String> {
     let rows: Vec<ApprovalDecisionRecord> = read_jsonl_records(project_dir, DECISIONS_FILE)?;
     for row in &rows {
         if row.schema != DECISION_SCHEMA || !is_valid_sha256(&row.build) {
@@ -1865,7 +1910,7 @@ fn signature_family(sig: &Signature) -> &'static str {
     }
 }
 
-fn clean_text(
+pub(crate) fn clean_text(
     raw: &str,
     min_chars: usize,
     max_chars: usize,
@@ -1912,7 +1957,7 @@ fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn check_plain_dir(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn check_plain_dir(path: &Path) -> Result<PathBuf, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
     if is_link_or_reparse(&meta) || !meta.is_dir() {
@@ -2004,7 +2049,7 @@ fn read_jsonl_records<T: for<'de> Deserialize<'de>>(
     Ok(out)
 }
 
-fn append_jsonl_record<T: Serialize>(
+pub(crate) fn append_jsonl_record<T: Serialize>(
     project_canon: &Path,
     filename: &str,
     record: &T,

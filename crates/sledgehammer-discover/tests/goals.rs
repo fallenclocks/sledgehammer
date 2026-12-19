@@ -2901,6 +2901,35 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     );
     assert_eq!(judgement["semantic_road_checked"], false);
 
+    // No caller files a request as a model: model: labels are the Autopilot harness's alone.
+    let requests_path = project.join("approvals").join("requests.jsonl");
+    let requests_before = fs::read_to_string(&requests_path).ok();
+    for forged in ["model:claude-opus-5-5", " MODEL : claude"] {
+        let out = Command::new(bin)
+            .args([
+                "goals",
+                "approval-request",
+                "--project",
+                proj_s,
+                "--goal",
+                "core.frame_tick",
+                "--summary",
+                "Frame tick corroborated by two tool-checked roads",
+                "--by",
+                forged,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--by {forged:?} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("claims a model approval"),
+            "{forged:?}: {stderr}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&requests_path).ok(), requests_before);
+
     let queued = run_cli(&[
         "goals",
         "approval-request",

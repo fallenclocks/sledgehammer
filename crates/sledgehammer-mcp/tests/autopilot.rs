@@ -1,6 +1,7 @@
 //! Autopilot mode of the goals server (`--goals-project <dir> --autopilot <run-dir>`):
-//! every tool call is journaled, fenced and stoppable, and a run cut after any journal
-//! line (cleanly or mid-line) resumes to the same result.
+//! every tool call is journaled, fenced and stoppable, a run cut after any journal
+//! line (cleanly or mid-line) resumes to the same result, and `approve_goal` records the
+//! model's approvals under the run's policy.
 //!
 //! The fixture project is generated: a tiny PE with readable functions and one
 //! packed-looking code section, indexed by the offline pipeline.
@@ -8,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::harness::{Run, RunEnd, RunOptions};
@@ -16,15 +18,26 @@ use sledgehammer_autopilot::journal::{
     TOOL_CALL_STEP,
 };
 use sledgehammer_autopilot::mission::Mission;
+use sledgehammer_autopilot::policy::read_run_policy;
 use sledgehammer_autopilot::rundir::{Flag, RunDir};
 use sledgehammer_autopilot::stage_for_tool;
-use sledgehammer_discover::goals::{
-    load_from_project, open_or_init_project, save_to_project, GoalStatus, StarterPackId,
+use sledgehammer_autopilot::trust;
+use sledgehammer_discover::approvals::{
+    batch_approve_clear, load_approval_queue, record_replication_attempt, NewReplicationAttempt,
+    ReplicationOutcome, ReplicationStrategy, APPROVALS_DIR, DECISIONS_FILE, REQUESTS_FILE,
 };
+use sledgehammer_discover::attest::{tool_names, Attestation};
+use sledgehammer_discover::goals::{
+    load_from_project, open_or_init_project, save_to_project, EvidenceItem, EvidenceKind,
+    EvidenceStance, GoalCandidate, GoalStatus, StarterPackId,
+};
+use sledgehammer_discover::goals_ops::synthesize_candidate_signatures;
+use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::offline::{run as run_offline, Options as OfflineOptions};
 use sledgehammer_mcp::goals_server::{GoalsConfig, GoalsServer, OFFLINE_TOOL_NAMES};
 use sledgehammer_scan::sig::Signature;
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
+use sledgehammer_scan::{PeImage, TargetKind};
 
 const EXE: &str = "TestGame.exe";
 
@@ -525,7 +538,9 @@ fn autopilot_tools_exist_only_in_autopilot_mode() {
     let mut want: Vec<String> = OFFLINE_TOOL_NAMES.iter().map(|n| (*n).to_owned()).collect();
     want.push("autopilot_status".into());
     want.push("hold_goal".into());
+    want.push("approve_goal".into());
     assert_eq!(list, want);
+    assert!(s.advertises("approve_goal"));
     let init = s
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
         .unwrap()["result"]
@@ -534,12 +549,15 @@ fn autopilot_tools_exist_only_in_autopilot_mode() {
     assert_eq!(init["serverInfo"]["autopilot"]["live_allowed"], false);
     // The mission's default redaction is forced on.
     assert_eq!(init["serverInfo"]["redacted"], true);
-    assert!(init["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("Autopilot run"));
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Autopilot run"));
+    assert!(instructions.contains("approve_goal"), "{instructions}");
+    assert!(
+        !instructions.contains("Agents cannot approve"),
+        "{instructions}"
+    );
 
-    // Outside autopilot mode nothing changes.
+    // Outside autopilot mode nothing changes: no model reaches approve_goal.
     let mut plain = GoalsServer::open(GoalsConfig::offline(root.join("project"))).unwrap();
     let r = call(
         &mut plain,
@@ -548,12 +566,25 @@ fn autopilot_tools_exist_only_in_autopilot_mode() {
     );
     assert!(is_error(&r));
     assert!(text(&r).contains("unknown or disabled tool"), "{r}");
+    assert!(!plain.advertises("approve_goal"));
+    let r = call(&mut plain, "approve_goal", &approve_args("core.frame_tick"));
+    assert!(is_error(&r));
+    assert!(text(&r).contains("unknown or disabled tool"), "{r}");
     let init = plain
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
         .unwrap()["result"]
         .clone();
     assert!(init["serverInfo"]["autopilot"].is_null());
     assert_eq!(init["serverInfo"]["redacted"], false);
+    assert!(init["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Agents cannot approve"));
+    assert!(!root
+        .join("project")
+        .join(APPROVALS_DIR)
+        .join(REQUESTS_FILE)
+        .exists());
 }
 
 #[test]
@@ -714,4 +745,377 @@ fn the_command_line_carries_the_run_folder() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+}
+
+const MODEL_LABEL: &str = "model:claude-opus-5-5";
+
+/// Verified leads on `goals` at the map function, as tool code would leave them: with a
+/// promoted watchpoint (a tool-checked semantic road) when `semantic`, else with a claimed
+/// anchor and two tool-checked structural replications.
+fn seed_leads(root: &Path, fx: &Fixture, goals: &[&str], semantic: bool) {
+    let project = root.join("project");
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let build = file_sha256(&exe);
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let rva = fx.fn_map_open;
+    let signatures =
+        synthesize_candidate_signatures(&img, None, TargetKind::Function, rva, None, &[], &[])
+            .unwrap();
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    for id in goals {
+        let (kind, by) = if semantic {
+            (
+                EvidenceKind::LiveWatchpoint,
+                Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap(),
+            )
+        } else {
+            (
+                EvidenceKind::StaticAnchor,
+                Attestation::agent("test-agent").unwrap(),
+            )
+        };
+        catalog
+            .propose_lead(
+                id,
+                GoalCandidate {
+                    kind: TargetKind::Function,
+                    rva: Some(rva),
+                    fn_rva: None,
+                    signatures: signatures.clone(),
+                    contract: None,
+                    field_spec: None,
+                    icf_shared: false,
+                    hook_mechanism: None,
+                    verified_build: None,
+                    verification_errors: Vec::new(),
+                    counterevidence: Some(
+                        "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.".into(),
+                    ),
+                },
+                vec![EvidenceItem {
+                    id: "ev-seed".into(),
+                    kind,
+                    stance: EvidenceStance::Supporting,
+                    summary: "Seen where the goal says it is".into(),
+                    source_ref: format!("fn:0x{rva:08X}"),
+                    build: build.clone(),
+                    project_revision: None,
+                    target_value: Some(rva),
+                    stale: false,
+                    attested_by: Some(by),
+                }],
+            )
+            .unwrap();
+        assert!(catalog.verify_goal(id, &img, &build).unwrap().ok, "{id}");
+    }
+    save_to_project(&project, &catalog).unwrap();
+    if semantic {
+        return;
+    }
+    for id in goals {
+        for (strategy, tool) in [
+            (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
+            (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
+        ] {
+            record_replication_attempt(
+                &project,
+                NewReplicationAttempt {
+                    goal_id: (*id).to_owned(),
+                    strategy,
+                    hypothesis: "If this opens the map, the duplicates never touch its string."
+                        .into(),
+                    command: "goals inspect --rva 0x1100".into(),
+                    outcome: ReplicationOutcome::Confirmed,
+                    summary: "Confirmed the string reference and excluded both duplicates.".into(),
+                    evidence_refs: vec![format!("fn:0x{rva:08X}")],
+                    suggested_human_test: None,
+                    attested_by: Attestation::tool(tool, "1.0.0").unwrap(),
+                },
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn approve_args(goal: &str) -> Value {
+    json!({
+        "goal_id": goal,
+        "beliefs": ["It opens the world map dialog when the player asks for it."],
+        "rivals_ruled_out": ["The two duplicate functions never reference the dialog string."],
+        "reason": "The watchpoint, the string reference and the signatures agree on one function."
+    })
+}
+
+fn approve(s: &mut GoalsServer, goal: &str) -> Value {
+    call(s, "approve_goal", &approve_args(goal))
+}
+
+fn goal_status(root: &Path, goal: &str) -> GoalStatus {
+    let catalog = load_from_project(&root.join("project")).unwrap().unwrap();
+    catalog.get(goal).unwrap().status
+}
+
+fn file_lines(root: &Path, file: &str) -> Vec<Value> {
+    fs::read_to_string(root.join("project").join(APPROVALS_DIR).join(file))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The owner's batch: Desktop's Approve All Clear.
+fn owner_batch(root: &Path) -> usize {
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let (report, _) = batch_approve_clear(
+        &root.join("project"),
+        None,
+        "Owner batch",
+        &img,
+        &file_sha256(&exe),
+        "desktop",
+    )
+    .unwrap();
+    report.approved.len()
+}
+
+#[test]
+fn approve_goal_keeps_the_evidence_and_refuses_what_it_may_not_approve() {
+    let (_tmp, root, fx, run, mut s) = session("");
+    seed_leads(&root, &fx, &["core.frame_tick", "core.asset_loader"], true);
+    seed_leads(&root, &fx, &["ui.map.open"], false);
+    let project = root.join("project");
+
+    // A clear goal. The game has no clean runs yet, so the contract-tier approval waits
+    // for the owner's batch, with the tool-checked roads the server found.
+    let r = approve(&mut s, "core.frame_tick");
+    assert!(!is_error(&r), "{r}");
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "waiting_for_owner");
+    assert_eq!(v["decided_by"], MODEL_LABEL);
+    assert_eq!(v["tier"], "contract");
+    assert_eq!(v["judge_tier"], "high_confidence_ready");
+    assert_eq!(v["semantic_road_checked"], true);
+    assert_eq!(v["flags"], json!([]));
+    assert_eq!(v["clean_runs"], 0);
+    assert!(
+        v["wait_reason"].as_str().unwrap().contains("it has 0"),
+        "{v}"
+    );
+    let roads = v["roads"].as_array().unwrap();
+    assert!(roads
+        .iter()
+        .any(|road| road["road"] == "evidence:live_watchpoint"
+            && road["class"] == "semantic_observed"
+            && road["attested_by"] == "tool:goals-watch-promote@1.0.0"));
+    assert!(roads
+        .iter()
+        .all(|road| road["attested_by"].as_str().unwrap().starts_with("tool:")));
+    assert_eq!(goal_status(&root, "core.frame_tick"), GoalStatus::Lead);
+
+    // The request waits in the owner's queue, marked as the model's, with the evidence.
+    let queue = load_approval_queue(&project).unwrap();
+    assert_eq!(queue.pending_clear.len(), 1);
+    let request = &queue.pending_clear[0];
+    assert_eq!(request.requested_by, MODEL_LABEL);
+    let approval = request.model_approval.as_ref().unwrap();
+    assert_eq!(approval.run_id, "r1");
+    assert_eq!(approval.beliefs.len(), 1);
+    assert_eq!(approval.rivals_ruled_out.len(), 1);
+    assert!(approval.waits_for_owner);
+    // The trust ledger has its line, and the journal the call.
+    let ledger = trust::read(&trust::default_ledger(&project)).unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].by.to_string(), MODEL_LABEL);
+    assert_eq!(ledger[0].run_id.as_deref(), Some("r1"));
+    assert_eq!(ledger[0].game, read_run_policy(run.dir()).unwrap().game);
+    let last = journal_lines(&run).pop().unwrap();
+    assert_eq!(last.tool.as_deref(), Some("approve_goal"));
+    assert_eq!(last.goal.as_deref(), Some("core.frame_tick"));
+    assert_eq!(last.stage, "S8");
+    assert_eq!(last.status, Status::Done);
+    // The queue's other readers keep working.
+    let r = call(&mut s, "check_approvals", &json!({}));
+    assert!(!is_error(&r), "{r}");
+    let st = call(&mut s, "autopilot_status", &json!({}));
+    assert_eq!(st["structuredContent"]["approvals"]["clean_runs"], 0);
+    assert_eq!(
+        st["structuredContent"]["approvals"]["contract_waits_for_owner"],
+        true
+    );
+
+    // Without a tool-checked semantic road the approval is flagged.
+    let r = approve(&mut s, "ui.map.open");
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(
+        r["structuredContent"]["flags"],
+        json!(["no_tool_checked_semantic_road"])
+    );
+    assert_eq!(r["structuredContent"]["semantic_road_checked"], false);
+
+    // Refusals, each journaled as a failed call; nothing more is written.
+    let requests = file_lines(&root, REQUESTS_FILE).len();
+    let refusals = [
+        (
+            approve_args("core.frame_tick"),
+            "already waits for the owner",
+        ),
+        (
+            {
+                let mut a = approve_args("core.asset_loader");
+                a["tier"] = json!("breadth");
+                a
+            },
+            "never as",
+        ),
+        (
+            {
+                let mut a = approve_args("core.asset_loader");
+                a["attested_by"] = json!("tool:goals-verify@1.0.0");
+                a
+            },
+            "unknown argument 'attested_by'",
+        ),
+        (
+            {
+                let mut a = approve_args("core.asset_loader");
+                a["beliefs"] = json!([]);
+                a
+            },
+            "beliefs needs 1 to 8 entries",
+        ),
+    ];
+    for (args, want) in refusals {
+        let r = call(&mut s, "approve_goal", &args);
+        assert!(is_error(&r), "{args}");
+        assert!(text(&r).contains(want), "{want}: {r}");
+        assert_eq!(journal_lines(&run).pop().unwrap().status, Status::Failed);
+    }
+    // A held goal.
+    let r = call(
+        &mut s,
+        "hold_goal",
+        &json!({ "goal_id": "core.asset_loader", "reason": "The owner wants a live check first." }),
+    );
+    assert!(!is_error(&r), "{r}");
+    let r = approve(&mut s, "core.asset_loader");
+    assert!(text(&r).contains("Held"), "{r}");
+    assert_eq!(file_lines(&root, REQUESTS_FILE).len(), requests);
+    assert_eq!(
+        trust::read(&trust::default_ledger(&project)).unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn approve_goal_follows_the_missions_stricter_policy() {
+    let (_tmp, root, fx, run, mut s) = session("[policy]\nmodel_may_approve = [\"breadth\"]\n");
+    seed_leads(&root, &fx, &["core.frame_tick"], true);
+    let policy = read_run_policy(run.dir()).unwrap();
+    assert_eq!(policy.stricter, vec!["model_may_approve".to_owned()]);
+    let r = approve(&mut s, "core.frame_tick");
+    assert!(is_error(&r));
+    assert!(
+        text(&r).contains("does not let the model approve contract"),
+        "{r}"
+    );
+    let st = call(&mut s, "autopilot_status", &json!({}));
+    assert_eq!(
+        st["structuredContent"]["approvals"]["model_may_approve"],
+        json!(["breadth"])
+    );
+    assert!(file_lines(&root, REQUESTS_FILE).is_empty());
+    assert!(trust::read(&trust::default_ledger(&root.join("project")))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn contract_approvals_wait_for_three_clean_runs_then_ship_until_the_owner_reverts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let fx = build_world(&root, "");
+    let goals = [
+        "core.frame_tick",
+        "core.asset_loader",
+        "core.save_load",
+        "core.pause_menu",
+        "ui.map.open",
+    ];
+    seed_leads(&root, &fx, &goals, true);
+    let project = root.join("project");
+    let ledger = trust::default_ledger(&project);
+    let mut game = String::new();
+    let count = |game: &str| trust::clean_runs(&ledger, game).unwrap().clean_runs;
+
+    // Runs 1 to 3: the approval waits, and the owner's batch confirms it after the run.
+    for (i, goal) in goals[..3].iter().enumerate() {
+        let run = ready_run(&root, &format!("r{}", i + 1));
+        game = read_run_policy(run.dir()).unwrap().game;
+        let mut s = server(&root, run.dir().path());
+        let r = approve(&mut s, goal);
+        assert_eq!(r["structuredContent"]["status"], "waiting_for_owner", "{r}");
+        assert_eq!(r["structuredContent"]["clean_runs"], i);
+        drop(s);
+        assert_eq!(run.finish().unwrap(), RunEnd::Finished);
+        assert_eq!(
+            count(&game),
+            u32::try_from(i).unwrap(),
+            "open until the batch"
+        );
+        assert_eq!(owner_batch(&root), 1);
+        assert_eq!(count(&game), u32::try_from(i + 1).unwrap());
+        assert_eq!(goal_status(&root, goal), GoalStatus::Approved);
+    }
+
+    // Run 4: the game has three clean runs, so the approval ships as the owner's would.
+    let run = ready_run(&root, "r4");
+    let mut s = server(&root, run.dir().path());
+    let r = approve(&mut s, goals[3]);
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(r["structuredContent"]["status"], "approved");
+    assert_eq!(r["structuredContent"]["waits_for_owner"], false);
+    assert_eq!(goal_status(&root, goals[3]), GoalStatus::Approved);
+    let decision = file_lines(&root, DECISIONS_FILE).pop().unwrap();
+    assert_eq!(decision["decided_by"], MODEL_LABEL);
+    assert_eq!(decision["goal_id"], goals[3]);
+    let catalog = load_from_project(&project).unwrap().unwrap();
+    assert!(catalog
+        .get(goals[3])
+        .unwrap()
+        .approval
+        .as_ref()
+        .unwrap()
+        .reason
+        .starts_with("Approved by model:claude-opus-5-5 (Autopilot run r4): "));
+    drop(s);
+    run.finish().unwrap();
+    assert_eq!(count(&game), 4);
+
+    // The owner reverts it: the goal is held and the count starts again from zero.
+    let args: Vec<String> = [
+        "revert",
+        "--goal",
+        goals[3],
+        "--reason",
+        "The owner's live check opened the wrong menu.",
+        "--by",
+        "owner",
+        "--mission",
+        root.join("autopilot.toml").to_str().unwrap(),
+    ]
+    .iter()
+    .map(|a| (*a).to_owned())
+    .collect();
+    assert_eq!(sledgehammer_autopilot::cli::run(&args), Ok(0));
+    assert_eq!(goal_status(&root, goals[3]), GoalStatus::Held);
+    assert_eq!(count(&game), 0);
+
+    // Run 5's approval waits for the owner again.
+    std::thread::sleep(Duration::from_millis(5));
+    let run = ready_run(&root, "r5");
+    let mut s = server(&root, run.dir().path());
+    let r = approve(&mut s, goals[4]);
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_owner", "{r}");
+    assert_eq!(r["structuredContent"]["clean_runs"], 0);
 }

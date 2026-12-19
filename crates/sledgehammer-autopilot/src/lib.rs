@@ -25,8 +25,15 @@
 //!   layer: single player only, protected code stays closed, and no game data in a
 //!   public push ([`fence::content_check`]).
 //! * [`harness`] drives a run through its stages and resumes one from its journal.
+//! * [`policy`] is what the model may approve in a run: the framework's
+//!   `[profiles.autopilot]`, tightened by the mission's `[policy]`, kept in the run as
+//!   `policy.json` (`sledgehammer.autopilot-run-policy/1`).
+//! * [`trust`] is the trust ledger (`sledgehammer.autopilot-trust/1`) from which a game's
+//!   consecutive clean runs are derived; contract-tier approvals wait for the owner until
+//!   there are enough, and an owner revert resets them.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
-//!   `pause`, `stop`, `report`); `sledgehammer-discover autopilot ...` forwards to it.
+//!   `pause`, `stop`, `report`, `trust`, `revert`); `sledgehammer-discover autopilot ...`
+//!   forwards to it.
 //!
 //! Nothing here launches a game or calls a model. Run folders hold private project
 //! facts and stay on the developer's machine.
@@ -39,9 +46,11 @@ pub mod fence;
 pub mod harness;
 pub mod journal;
 pub mod mission;
+pub mod policy;
 pub mod recon;
 pub mod rundir;
 pub mod stop;
+pub mod trust;
 
 /// The playbook stage a tool's work belongs to, for the journal (section 5.3 of the
 /// design: S4 offline solve, S5 live plan, S6 live run, S7 confirm, S8 decide, S9
@@ -51,7 +60,7 @@ pub fn stage_for_tool(tool: &str) -> &'static str {
     match tool {
         "plan_live_check" => "S5",
         "trace_confirm" => "S7",
-        "request_approval" | "check_approvals" | "hold_goal" => "S8",
+        "request_approval" | "check_approvals" | "hold_goal" | "approve_goal" => "S8",
         "export_preview" => "S9",
         "autopilot_status" => journal::RUN_STAGE,
         t if t.starts_with("live_") || t.starts_with("session_") => "S6",

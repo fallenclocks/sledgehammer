@@ -40,6 +40,42 @@ fn claimed_meaning_marker(ui: &mut Ui) {
         .on_hover_text(CLAIMED_MEANING_HINT);
 }
 
+/// The marker on a request the Autopilot's model approved (`sledgehammer.model-approval/1`),
+/// and its hover text: who, the run, the tier, the flags and the model's own words.
+fn model_approval_text(req: &ApprovalRequest) -> Option<(String, String)> {
+    let a = req.model_approval.as_ref()?;
+    let flags = if a.flags.is_empty() {
+        "none".to_owned()
+    } else {
+        a.flags
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let marker = if a.waits_for_owner {
+        format!("Model approval by {}, waits for you", a.decided_by)
+    } else {
+        format!("Approved by {}", a.decided_by)
+    };
+    let hint = format!(
+        "The Autopilot's lead model approved this goal in run {} ({} tier). Flags: {flags}. Beliefs: {} Rivals ruled out: {} Reason: {}",
+        a.run_id,
+        a.tier,
+        a.beliefs.join(" "),
+        a.rivals_ruled_out.join(" "),
+        a.reason
+    );
+    Some((marker, hint))
+}
+
+fn model_approval_marker(ui: &mut Ui, req: &ApprovalRequest) {
+    if let Some((marker, hint)) = model_approval_text(req) {
+        ui.label(RichText::new(marker).strong().color(TEAL))
+            .on_hover_text(hint);
+    }
+}
+
 struct PollJob {
     generation: u64,
     root: PathBuf,
@@ -436,6 +472,7 @@ impl ApprovalInbox {
                                 if meaning_only_claimed(req) {
                                     claimed_meaning_marker(ui);
                                 }
+                                model_approval_marker(ui, req);
                                 if ui.small_button("Inspect Goal").clicked() {
                                     action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
                                 }
@@ -490,6 +527,7 @@ impl ApprovalInbox {
                     if meaning_only_claimed(req) {
                         claimed_meaning_marker(ui);
                     }
+                    model_approval_marker(ui, req);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Jump to Goal").clicked() {
                             action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
@@ -665,5 +703,43 @@ mod tests {
         // Queued before attestation existed: nothing says the meaning was checked.
         assert!(meaning_only_claimed(&request(None)));
         assert!(CLAIMED_MEANING.is_ascii() && CLAIMED_MEANING_HINT.is_ascii());
+    }
+
+    #[test]
+    fn a_model_approval_is_marked_with_its_flags_and_words() {
+        assert!(model_approval_text(&request(Some(true))).is_none());
+        let mut raw = serde_json::to_value(request(Some(false))).unwrap();
+        raw["requested_by"] = serde_json::json!("model:claude-opus-5-5");
+        raw["model_approval"] = serde_json::json!({
+            "schema": "sledgehammer.model-approval/1",
+            "run_id": "run-1",
+            "game": "profile:mini-rpg",
+            "tier": "contract",
+            "decision": "approved",
+            "decided_by": "model:claude-opus-5-5",
+            "judge_tier": "high_confidence_ready",
+            "roads": [],
+            "semantic_road_checked": false,
+            "beliefs": ["It runs once per frame."],
+            "rivals_ruled_out": ["The helper only clears buffers."],
+            "reason": "The roads agree on one function.",
+            "flags": ["no_tool_checked_semantic_road"],
+            "clean_runs": 1,
+            "contract_after_clean_runs": 3,
+            "waits_for_owner": true,
+            "wait_reason": "contract-tier approvals wait for the owner's batch until this game has 3 clean runs; it has 1"
+        });
+        let req: ApprovalRequest = serde_json::from_value(raw).unwrap();
+        let (marker, hint) = model_approval_text(&req).unwrap();
+        assert_eq!(
+            marker,
+            "Model approval by model:claude-opus-5-5, waits for you"
+        );
+        assert!(hint.contains("run run-1 (contract tier)"), "{hint}");
+        assert!(
+            hint.contains("Flags: no_tool_checked_semantic_road."),
+            "{hint}"
+        );
+        assert!(hint.contains("The helper only clears buffers."), "{hint}");
     }
 }

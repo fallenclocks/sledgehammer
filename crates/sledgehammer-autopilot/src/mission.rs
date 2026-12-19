@@ -9,11 +9,15 @@
 //!
 //! What the mission may ask for is not what the run may do. A `[live]` consent other
 //! than `never` parses, and the fence ([`crate::fence`]) decides what it allows.
+//!
+//! An optional `[policy]` table may make the framework's Autopilot policy stricter, never
+//! looser ([`crate::policy`]); it takes the keys of `[profiles.autopilot]`.
 
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sledgehammer_discover::goals::StarterPackId;
+use sledgehammer_discover::policy::PolicyOverrides;
 
 /// Schema identifier of a mission file.
 pub const MISSION_SCHEMA: &str = "sledgehammer.autopilot-mission/1";
@@ -147,6 +151,11 @@ pub struct Game {
     /// EXE's folder, walking up past `bin`, `x64`, `Binaries`, `Win64` and the like.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<PathBuf>,
+    /// The trust ledger that counts this game's clean runs ([`crate::trust`]). Defaults to
+    /// `<project>/autopilot/trust.jsonl`; a patch-day project of the same game names the
+    /// same file to share the count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_ledger: Option<PathBuf>,
 }
 
 /// `[goals]`: where goals come from.
@@ -228,6 +237,9 @@ pub struct Mission {
     pub settings: Settings,
     /// `[package]`.
     pub package: Package,
+    /// `[policy]`: the owner's tightening of the framework's Autopilot policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyOverrides>,
 }
 
 // The file as written: every section but `[game]` may be left out, and so may any key
@@ -248,6 +260,8 @@ struct MissionFile {
     settings: SettingsFile,
     #[serde(default)]
     package: PackageFile,
+    #[serde(default)]
+    policy: Option<PolicyOverrides>,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +275,8 @@ struct GameFile {
     project: String,
     #[serde(default)]
     install: Option<String>,
+    #[serde(default)]
+    trust_ledger: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -423,7 +439,9 @@ impl Mission {
     /// A byte-order mark, invalid TOML, unknown keys or sections, wrong types, unknown
     /// enum words, placeholder or empty paths, a negative or non-finite cap, malformed
     /// quiet hours, `standing` consent without quiet hours, framework goal sources or a
-    /// profile without a framework, or unknown starter packs.
+    /// profile without a framework, unknown starter packs, or a `[policy]` value out of
+    /// range. Whether `[policy]` loosens the framework's policy is checked when a run
+    /// starts ([`crate::policy::run_policy`]).
     pub fn parse(bytes: &[u8], base: &Path) -> Result<Self, String> {
         if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             return Err("starts with a UTF-8 byte-order mark; save it as UTF-8 without one".into());
@@ -469,6 +487,12 @@ impl Mission {
             .install
             .as_deref()
             .map(|f| resolve("install", f))
+            .transpose()?;
+        let trust_ledger = file
+            .game
+            .trust_ledger
+            .as_deref()
+            .map(|f| resolve("trust_ledger", f))
             .transpose()?;
         if let Some(profile) = &file.game.profile {
             if !slug_ok(profile) {
@@ -550,6 +574,9 @@ impl Mission {
                 "[settings] model_usd must be 0 (no cap) or a positive number, found {cap}"
             ));
         }
+        if let Some(policy) = &file.policy {
+            policy.check().map_err(|e| format!("[policy] {e}"))?;
+        }
 
         Ok(Self {
             schema: file.schema,
@@ -559,6 +586,7 @@ impl Mission {
                 framework,
                 project,
                 install,
+                trust_ledger,
             },
             goals: Goals {
                 sources,
@@ -585,6 +613,7 @@ impl Mission {
                 sync: file.package.sync,
                 push_branch: file.package.push_branch,
             },
+            policy: file.policy,
         })
     }
 
@@ -598,6 +627,7 @@ impl Mission {
             .into_iter()
             .chain(self.game.framework.iter())
             .chain(self.game.install.iter())
+            .chain(self.game.trust_ledger.iter())
         {
             if p.to_str().is_none() {
                 return Err(format!("path {} is not valid UTF-8", p.display()));
@@ -683,6 +713,7 @@ exe = {exe}\n\
 {framework_line}\n\
 project = {project}            # the private Sledgehammer project; runs go to autopilot/runs/ in it\n\
 # install = \"<game folder>\"          # the install root, when the EXE sits in a subfolder\n\
+# trust_ledger = \"<shared file>\"     # clean runs of this game; default <project>/autopilot/trust.jsonl\n\
 \n\
 [goals]\n\
 sources = {sources}\n\
@@ -707,7 +738,11 @@ redact = true                      # strip paths and user names before any model
 \n\
 [package]\n\
 sync = \"preview\"                  # off | preview | apply-local\n\
-push_branch = false                # a push runs the content check first\n"
+push_branch = false                # a push runs the content check first\n\
+\n\
+# [policy]                         # optional: tighten the framework's [profiles.autopilot]\n\
+# model_may_approve = [\"breadth\"]  # a mission may only make each key stricter\n\
+# contract_after_clean_runs = 5\n"
     )
 }
 
@@ -811,6 +846,59 @@ project = "project"
         assert_eq!(m.goals.starter_packs, vec!["core_framework".to_owned()]);
         assert_eq!(m.game.exe, base().join("game").join("Game.exe"));
         assert_eq!(m.game.project, base().join("project"));
+    }
+
+    #[test]
+    fn a_policy_table_parses_strictly_and_round_trips() {
+        use sledgehammer_discover::policy::{ApprovalTier, ConsentCeiling};
+        let text = format!(
+            "{MINIMAL}trust_ledger = \"../shared/trust.jsonl\"\n[policy]\nmodel_may_approve = [\"breadth\"]\ncontract_after_clean_runs = 5\nbreadth_wrong_rate_ceiling = 0.005\nconsent_ceiling = \"ask\"\n"
+        );
+        let m = Mission::parse(text.as_bytes(), &base()).unwrap();
+        let p = m.policy.clone().unwrap();
+        assert_eq!(p.model_may_approve, Some(vec![ApprovalTier::Breadth]));
+        assert_eq!(p.contract_after_clean_runs, Some(5));
+        assert_eq!(p.consent_ceiling, Some(ConsentCeiling::Ask));
+        assert_eq!(p.carry_on_patch, None);
+        assert_eq!(
+            m.game.trust_ledger,
+            Some(normalize(&base().join("../shared/trust.jsonl")))
+        );
+        // The run's copy keeps the table.
+        let copy = Mission::parse(m.to_toml().unwrap().as_bytes(), &base()).unwrap();
+        assert_eq!(copy, m);
+        // Without the table there is none.
+        assert_eq!(
+            Mission::parse(MINIMAL.as_bytes(), &base()).unwrap().policy,
+            None
+        );
+
+        for (extra, why) in [
+            ("[policy]\nmodel_may_approve_all = true\n", "unknown field"),
+            (
+                "[policy]\nmodel_may_approve = [\"everything\"]\n",
+                "unknown variant",
+            ),
+            (
+                "[policy]\ncontract_after_clean_runs = -2\n",
+                "invalid value",
+            ),
+            (
+                "[policy]\nbreadth_wrong_rate_ceiling = 2.0\n",
+                "breadth_wrong_rate_ceiling",
+            ),
+            (
+                "[policy]\nschema = \"sledgehammer.autopilot-policy/9\"\n",
+                "schema",
+            ),
+            (
+                "[policy]\nmodel_may_approve = [\"breadth\", \"breadth\"]\n",
+                "twice",
+            ),
+        ] {
+            let err = Mission::parse(format!("{MINIMAL}{extra}").as_bytes(), &base()).unwrap_err();
+            assert!(err.contains(why), "{extra}: {err}");
+        }
     }
 
     #[test]

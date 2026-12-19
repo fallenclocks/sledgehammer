@@ -84,7 +84,8 @@ pub use sledgehammer_diff::{
     repair, roads, struct_diff,
 };
 pub use sledgehammer_goals::{
-    approvals, attest, export_bundle, goals, goals_ops, live_watch, skill, sync,
+    approvals, attest, export_bundle, goals, goals_ops, live_watch, model_approval, policy, skill,
+    sync,
 };
 pub use sledgehammer_index::{
     access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
