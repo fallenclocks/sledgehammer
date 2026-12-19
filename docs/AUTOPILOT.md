@@ -613,6 +613,68 @@ Only the owner's PC shows a recipe finding a real value. The Cyberpunk 2077 dire
 
 Then, with a mission whose consent is `ask`, on a quiet save, with the owner at the PC: import the directions into the project so the value is a goal, and start the run. The lead model calls `recipe_starter` (or `plan_live_check`) for the goal, then `run_recipe`, and the owner answers both consent questions. Check that `promoted.insn_rva` names one instruction, that the confirmation says `matched: true`, and that the goal has the evidence and the replication. If two writers qualify (a display copy, for example), the model names the right one with `insn_rva` and runs the recipe again. Keep the result file private, as the run folder is.
 
+## Action hunt
+
+**Status:** built and tested on Linux against the simulated game, with the fake `claude` and the fake launcher; no hunt has run in a real game yet ([on the owner's PC](#an-action-in-red-dead-redemption-2-story-mode-with-the-owner-watching)).
+
+An action hunt finds the function a listed action runs. It runs directed trials of the action interleaved with its idle negative and its competing actions, ranks the functions by how much more often they run after the action than after those controls, freezes a prediction for the top candidate against its strongest rival, and tests that prediction on held-out trials recorded after the freeze. The hunt is written as steps of a live recipe (`sledgehammer.live-recipe/1`, see [Live recipes](#live-recipes)), so `recipe_starter` writes it, the model may change it, and `run_recipe` runs it. Every call goes through the same checked path as the model's own calls: the stop rules, the fence, the live gate, the screen gate, and the directed session's checks and limits. Underneath is the existing trace experiment: `trace_rank`, `trace_freeze` and `trace_confirm`.
+
+```json
+{
+  "schema": "sledgehammer.live-recipe/1",
+  "goal": "ui.map.open",
+  "session": { "screen": "world" },
+  "steps": [
+    { "do": "trials", "wish": "ui.map.open", "repeats": 6 },
+    { "do": "rank" },
+    { "do": "freeze" },
+    { "do": "held_out", "repeats": 6 },
+    { "do": "confirm" }
+  ]
+}
+```
+
+| Step | Fields | What it does |
+| --- | --- | --- |
+| `trials` | `wish`, `repeats` (5 to 30; default the wish's) | Plans the wish's trials with `session_brief`: its action, its `negative` and its `competing` actions, `repeats` times each, in the directed session's interleaved order. Runs them as `session_next` gives them: each action through `session_act`, then an agreed double read of the screen and `session_confirm`. Stops at the first screen that is not where the directions say. Fails unless the directed session counted at least 5 trials of each action. |
+| `rank` | `limit` (1 to 100, default 20) | Keeps the session's trace as the training recording and labels its counted trials at their markers: the action `positive`, the negative `matched_negative`, the competing actions `confounder`, each action its own cohort. Ranks the functions with `trace_rank` (the criteria are fixed: 1,000 ms before and 500 ms after each marker, at least 5 trials per role, a score of at least 0.5 and a margin of at least 0.2). The top candidate goes into the variable `candidate`. The rival goes into `rival`: the second ranked function, or else the best other function `session_score` lists for the wish. No ranked candidate fails the step. |
+| `freeze` | `candidate_rva`, `rival_rva` | Freezes the prediction with `trace_freeze`: the candidate runs after the action more often than after the controls, and beats the rival on trials recorded later. The prediction holds the training recording's labels only, and the commitment lists every recording the folder held, so none of them can serve as held-out trials. `candidate_rva` and `rival_rva` replace rank's picks, and the fence checks them as it checks every RVA. |
+| `held_out` | `repeats` (5 to 30) | Ends the session and starts a fresh one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, goes to `session.screen` and runs the wish's trials there. Their trace is the held-out recording. |
+| `confirm` | none | Calls `trace_confirm` with the frozen experiment, the held-out recording and its labels. Only `supported` passes the step. |
+
+The hunt's steps come in that order, each at most once, and a recipe hunts a value or an action, never both. The goal must be a function goal. The wish must name an action, a `negative` and at least one `competing` action, and a `never` rule that names any of them refuses the recipe before any input. All of this is checked before anything is sent.
+
+**Held-out trials need a recording of their own.** `trace_confirm` checks only that the held-out recording's digest is not among the traces the commitment knew, and that every test label points at a test recording. The recorder writes one trace file for a whole session, so a later copy of that file has a new digest and would pass, though it still holds the training trials. So `held_out` always starts a fresh session: a new game process with a trace and an output folder of its own.
+
+**Recordings.** The trace tools read the live session's output folder, as the session record names it (`selftest_out`, relative to the run folder: `live/selftest-<n>` or `live/out-<n>`). The model never passes the path. A session attached to a running game has no such folder, so the hunt refuses it. `rank` reads the trace file `live_status` names, waits until the recorder has written past the last trial's window, and keeps a copy in that folder as `action-hunt-<goal>-<n>-train.shtrace`. `freeze` writes the frozen experiment beside it (`-experiment.json`). `held_out` writes the held-out recording (`-test.shtrace`) to the new session's folder, with a copy of the training recording whose digest it checks again. `confirm` writes the experiment it confirms there (`-confirm.json`) and calls `trace_confirm` on that folder.
+
+**What gets recorded.** `supported`: `trace_confirm` adds `LiveDifferential` evidence (supporting) with the candidate as the goal's function, moves the goal to `observed_live`, and logs a `Confirmed` `LiveActionTrace` replication, both attested `tool:goals-trace-confirm`. `rejected`: contradicting `LiveDifferential` evidence and a `Failed` replication; nothing is promoted, and the step fails. `insufficient_evidence`: an `Inconclusive` replication, and the step fails. `rank` attaches nothing to the goal.
+
+**`recipe_starter`** builds the hunt for a function goal that is no directions value. It uses the wish with the goal's ID, or else the one wish with an action whose `domain` is the goal's capability domain; `matched` says which (`wish_id` or `domain`). More than one wish in the domain gets the reason, and so does a wish without an action, a `negative` or a `competing` action, followed by the value hunt's reason. `session.screen` is the action's `from` (the directions' `start` for `*`). The repeats are the wish's, kept within 5 to 30 (a `note` says when they changed), for both the trials and the held-out trials. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, and says how it matched under `recipe_matched`.
+
+**Journal and private data.** As for [Live recipes](#live-recipes): each inner call is a `recipe_step` line pair at stage `live` with digests only, the note is the status word, and the run is a `recipe` line pair whose end note names the step (`failed at step 5 (confirm)`). No path, RVA or trace content reaches the journal. The answer's step log names the recordings' folders, files and digests, the counted trials, the ranked RVAs, the commitment and `trace_confirm`'s scores, and so does the result file `recipes/<goal>-<n>.json`. The recordings and the experiment files stay in the run folder: `.shtrace` files are on the content guard's refused list, and the experiment's schema (`sledgehammer.experiment/1`) is on both per-build lists.
+
+### Tested here
+
+`cargo test -p sledgehammer-autopilot --lib action_hunt` covers the steps' fields and bounds, their order, the starter and how a goal finds its wish. `cargo test -p sledgehammer-mcp --test action_hunt` runs hunts through the goals server in an Autopilot run against the simulated game with `SimOptions::action_trace`. Its directions gain a map screen, `map.open` and `map.close`, an idle trial and the wish `ui.map.open` (negative `idle`, competing `shop.open`). Each action's input runs a function of its own for 300 ms after its marker, the idle trial runs none, two background functions run all the time, and the game writes its trace as the recorder does (100 ms windows with leaf counts, a `script` event at each marker). The tests cover:
+
+- the starter matched by the wish's ID and by the domain, the reasons, `plan_live_check`'s `recipe`, and a hunt for a goal that is no function;
+- a full hunt: the trials, the ranking with the map's function on top, the freeze, the owner's second yes, held-out trials in a new process with their own recording and folder, `supported`, the goal `observed_live` with tool-attested evidence and a `LiveActionTrace` replication, the files, and a journal with digests and no paths or RVAs;
+- a rival that runs the map's function on the held-out trials: `rejected`, contradicting evidence, a `Failed` replication, nothing promoted;
+- a rival that runs it in training too: `rank` finds no candidate, and nothing is frozen or recorded on the goal;
+- held-out trials never feeding the frozen prediction: recipes that would rank, freeze or run trials after `held_out`, or confirm without held-out trials, are refused before any input; the frozen experiment knows the training recording alone; and a prediction the model freezes later over the held-out folder knows the held-out recording, so `trace_confirm` refuses to confirm it with that recording;
+- the screen gate refusing the first move from an unknown boot screen.
+
+### An action in Red Dead Redemption 2 Story Mode, with the owner watching
+
+Only the owner's PC shows a hunt confirming a real function. Red Dead Redemption 2 goes live in Story Mode only, and only when the fence's live verdict allows it.
+
+1. Take the Story Mode directions the backlot framework keeps (`rdr2-story.json`) and pick one wish whose action opens something from the world: it needs an idle `negative` and at least one `competing` action from the same state (another menu opening). Add the controls the wish lacks, and keep its repeats between 5 and 30.
+2. Import the directions into the project, so the wish is a goal. Use a mission with consent `ask` and a `[live]` launcher that starts the game and records a trace (kind `trace`); a session attached to a running game has no output folder. Load a quiet Story Mode save, and stay at the PC.
+3. Start the run. The lead model calls `recipe_starter` or `plan_live_check` for the goal, then `run_recipe`. The owner answers two consent questions: one for the session and one for the held-out session.
+4. Check the step log: `trials` counted at least 5 of each action, `rank` says `ranked`, `held_out` reached a new process with an output folder of its own, and `confirm` says `supported`. `judge_goal` then shows the goal `observed_live` with the evidence and the replication.
+5. If `rank` finds nothing, add repeats or a competing action closer to the wish. If `confirm` rejects the candidate, its contradicting evidence stays on the goal: try another rival with `rival_rva`, or record fresh trials. Keep the run folder private.
+
 ## End-to-end tests
 
 `cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint (a semantic road); two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
