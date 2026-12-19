@@ -18,7 +18,8 @@
 //!
 //! The answer key `answer-key.json` (`sledgehammer.autopilot-fixture-key/1`) stays next
 //! to the project, never inside it, and the model has no file access. [`crate::score`]
-//! reads a finished run against it.
+//! reads a finished run against it. The push check ([`crate::fence::content_check`])
+//! refuses it by its name and by its schema.
 
 use std::fs;
 use std::path::{Path, PathBuf};

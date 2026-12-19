@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use common::{hazard, marker_pack, title, World, FN_RVA, PACKED_LEN, PACKED_RVA};
 use serde_json::json;
 use sledgehammer_autopilot::fence::{
-    content_check, ContentProblem, Fence, FenceRule, LaunchCondition, LiveRule, ToolCall,
-    BINARY_EXTENSIONS, PER_BUILD_SCHEMAS, PICTURE_EXTENSIONS,
+    content_check, per_build_schema, ContentProblem, Fence, FenceRule, LaunchCondition, LiveRule,
+    ToolCall, BINARY_EXTENSIONS, PER_BUILD_SCHEMAS, PICTURE_EXTENSIONS,
 };
 use sledgehammer_autopilot::mission::Mission;
 use sledgehammer_autopilot::recon::{self, LoadedPack, ReconReport};
@@ -578,6 +578,150 @@ fn the_content_check_keeps_the_scripts_lists() {
         assert!(
             PER_BUILD_SCHEMAS.contains(&kind),
             "content_check misses the script's per-build kind {kind}"
+        );
+    }
+    for kind in PER_BUILD_SCHEMAS {
+        assert!(
+            kinds.split('|').any(|k| k == kind),
+            "scripts/content-guard.sh misses the per-build kind {kind}"
+        );
+    }
+}
+
+/// Every Autopilot file that describes one build or holds answers is a per-build kind,
+/// in the fence and in CI's script; only the mission and the run state are not.
+#[test]
+fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
+    use sledgehammer_autopilot::{cli, fixture, playbook, policy, recon, report, score, trust};
+    for schema in [
+        recon::RECON_SCHEMA,
+        report::REPORT_SCHEMA,
+        report::GOALS_AT_START_SCHEMA,
+        playbook::FIRST_PASS_SCHEMA,
+        policy::RUN_POLICY_SCHEMA,
+        trust::TRUST_SCHEMA,
+        fixture::FIXTURE_KEY_SCHEMA,
+        score::SCORE_SCHEMA,
+        cli::PLAN_SCHEMA,
+    ] {
+        let kind = schema
+            .strip_prefix("sledgehammer.")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        assert!(PER_BUILD_SCHEMAS.contains(&kind), "{kind}");
+        let file = format!("{{\n  \"schema\": \"{schema}\",\n  \"goals\": []\n}}\n");
+        assert_eq!(per_build_schema(file.as_bytes()), Some(kind), "{file}");
+    }
+}
+
+/// The lead comparison's answer key, by its name; saves of games that give them no
+/// extension; and the comparison's own files, by their schema.
+#[test]
+fn the_content_check_refuses_the_answer_key_saves_by_name_and_scores() {
+    use sledgehammer_autopilot::{cli, fixture, score};
+    use sledgehammer_discover::goals_ops::is_forbidden_answer_key_path;
+    let schema = |s: &str| format!("{{\"schema\": \"{s}\", \"goals\": []}}").into_bytes();
+    let (tmp, _) = repo_with(&[
+        ("fixture/answer-key.json", b"{}".to_vec()),
+        ("other/Answer-Key.JSON", b"{}".to_vec()),
+        ("saves/ManualSave-1/sav.dat", b"x".to_vec()),
+        ("saves/profile/SRDR30000", b"x".to_vec()),
+        ("out/key.json", schema(fixture::FIXTURE_KEY_SCHEMA)),
+        ("out/score.json", schema(score::SCORE_SCHEMA)),
+        ("out/plan.json", schema(cli::PLAN_SCHEMA)),
+        ("tests/fixtures/score.json", schema(score::SCORE_SCHEMA)),
+        ("notes/answer-key.md", b"How the key is read.\n".to_vec()),
+        ("notes/sav.data", b"x".to_vec()),
+        ("notes/rdr3-notes.md", b"x".to_vec()),
+    ]);
+    let root = tmp.path();
+    use ContentProblem as P;
+    for (file, want) in [
+        ("fixture/answer-key.json", vec![P::AnswerKey]),
+        ("other/Answer-Key.JSON", vec![P::AnswerKey]),
+        ("saves/ManualSave-1/sav.dat", vec![P::SaveFile]),
+        ("saves/profile/SRDR30000", vec![P::SaveFile]),
+        ("out/key.json", vec![P::PerBuildArtifact]),
+        ("out/score.json", vec![P::PerBuildArtifact]),
+        ("out/plan.json", vec![P::PerBuildArtifact]),
+        ("tests/fixtures/score.json", vec![]),
+        ("notes/answer-key.md", vec![]),
+        ("notes/sav.data", vec![]),
+        ("notes/rdr3-notes.md", vec![]),
+    ] {
+        assert_eq!(problems_of(root, file), want, "{file}");
+    }
+    // Only the push check refuses the key by its name: the goal tools' answer-key rule,
+    // which the owner's `score --key` passes, does not.
+    assert!(!is_forbidden_answer_key_path(Path::new(fixture::KEY_FILE)));
+}
+
+/// A folder is walked, as `git status` names a new folder and not its files; what cannot
+/// be walked is refused, not skipped.
+#[test]
+fn the_content_check_walks_folders_and_refuses_what_it_cannot_walk() {
+    let mut pe = b"MZ".to_vec();
+    pe.extend_from_slice(&[0x90; 62]);
+    let (tmp, _) = repo_with(&[
+        ("new/clean.rs", b"fn main() {}\n".to_vec()),
+        ("new/deep/level.pak", b"x".to_vec()),
+        ("new/deep/slot1.sav", b"x".to_vec()),
+        ("new/deep/notes.txt", b"plain\n".to_vec()),
+        (".sledgehammer-local/run.json", b"{}".to_vec()),
+        ("src/clean.rs", b"fn main() {}\n".to_vec()),
+        ("bin/tool.txt", pe),
+    ]);
+    let root = tmp.path();
+    use ContentProblem as P;
+    let found = |paths: &[&str]| -> Vec<(String, ContentProblem)> {
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        content_check(root, &paths)
+            .into_iter()
+            .map(|f| (f.path, f.problem))
+            .collect()
+    };
+    let want = vec![
+        ("new/deep/level.pak".to_owned(), P::BinaryFormat),
+        ("new/deep/slot1.sav".to_owned(), P::SaveFile),
+    ];
+    for given in ["new", "new/", "./new"] {
+        assert_eq!(found(&[given]), want, "{given}");
+    }
+    assert_eq!(
+        found(&[root.join("new").to_str().unwrap()]),
+        want,
+        "an absolute path"
+    );
+    // The root itself: every file, local scratch included, under its own path.
+    let all = found(&["."]);
+    assert!(all.contains(&(".sledgehammer-local/run.json".to_owned(), P::LocalScratch)));
+    assert!(all.contains(&("new/deep/level.pak".to_owned(), P::BinaryFormat)));
+    assert!(all.contains(&("bin/tool.txt".to_owned(), P::Executable)));
+    assert_eq!(all.len(), 4, "{all:?}");
+
+    #[cfg(unix)]
+    {
+        // A link to a folder may leave the repository: it is refused, not walked. A link
+        // to a file is checked as the file.
+        std::os::unix::fs::symlink(root.join("new/deep"), root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.join("bin/tool.txt"), root.join("tool-link")).unwrap();
+        assert_eq!(
+            found(&["linked"]),
+            vec![("linked".to_owned(), P::Unreadable)]
+        );
+        assert_eq!(
+            found(&["tool-link"]),
+            vec![("tool-link".to_owned(), P::Executable)]
+        );
+        // Walking a folder does not follow a link in it either.
+        std::os::unix::fs::symlink(root.join("new"), root.join("new/deep/back")).unwrap();
+        assert_eq!(
+            found(&["new"]),
+            vec![
+                ("new/deep/back".to_owned(), P::Unreadable),
+                ("new/deep/level.pak".to_owned(), P::BinaryFormat),
+                ("new/deep/slot1.sav".to_owned(), P::SaveFile),
+            ]
         );
     }
 }

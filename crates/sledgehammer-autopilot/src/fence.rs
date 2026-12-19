@@ -731,9 +731,27 @@ pub const PICTURE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "bmp", "gif", "
 /// Save-game extensions, lowercase. The script has no such list; saves are game data.
 pub const SAVE_EXTENSIONS: [&str; 6] = ["sav", "save", "savegame", "ess", "fos", "sl2"];
 
+/// Save files by their whole name, lowercase: Cyberpunk 2077 keeps each save in its own
+/// folder as `sav.dat`.
+pub const SAVE_FILE_NAMES: [&str; 1] = ["sav.dat"];
+
+/// Save files by the start of their name, lowercase: Red Dead Redemption 2 names its saves
+/// `SRDR3` and a number, with no extension.
+pub const SAVE_NAME_PREFIXES: [&str; 1] = ["srdr3"];
+
+/// Answer keys by their whole name, lowercase, besides the names
+/// [`is_forbidden_answer_key_path`] refuses: the lead comparison's key
+/// ([`crate::fixture::KEY_FILE`]). Only the push check refuses it, so the owner's
+/// `score --key` still reads one.
+pub const ANSWER_KEY_NAMES: [&str; 1] = [crate::fixture::KEY_FILE];
+
+/// Most files [`content_check`] walks in one folder it is given; a larger folder is
+/// refused whole.
+pub const MAX_WALKED_FILES: usize = 100_000;
+
 /// Per-build JSON schema kinds (`sledgehammer.<kind>/`): the script's list plus the
 /// Autopilot files that describe one executable.
-pub const PER_BUILD_SCHEMAS: [&str; 46] = [
+pub const PER_BUILD_SCHEMAS: [&str; 49] = [
     "address-db",
     "address-package",
     "package-impact",
@@ -780,6 +798,9 @@ pub const PER_BUILD_SCHEMAS: [&str; 46] = [
     "autopilot-run-policy",
     "autopilot-trust",
     "autopilot-goals-at-start",
+    "autopilot-fixture-key",
+    "autopilot-score",
+    "autopilot-plan",
 ];
 
 /// Lines only a decompiler writes. One is enough. (Kept split in the source so this
@@ -826,6 +847,11 @@ const TEXT_PEEK_BYTES: usize = 256 * 1024;
 /// (as `scripts/content-guard.sh` does in CI), plus answer keys, decompiled code and
 /// saves. `files` are paths relative to `root` (or absolute paths inside it); missing
 /// files are skipped (a deletion carries nothing), unreadable ones are refused.
+///
+/// A folder is walked, and every file in it is checked (`git status` names a new folder,
+/// not its files). A link to a file is checked as that file; a link to a folder is not
+/// walked, since it may leave the repository, and anything else that is not a plain file
+/// or folder is refused, as is a folder of more than [`MAX_WALKED_FILES`] files.
 #[must_use]
 pub fn content_check<P: AsRef<Path>>(root: &Path, files: &[P]) -> Vec<ContentFinding> {
     let mut out = Vec::new();
@@ -861,18 +887,94 @@ pub fn content_check<P: AsRef<Path>>(root: &Path, files: &[P]) -> Vec<ContentFin
             continue;
         }
         let full = root.join(&rel);
-        match std::fs::metadata(&full) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                out.push(finding(&label, ContentProblem::Unreadable, &e.to_string()));
-                continue;
-            }
+        let mut walked = 0;
+        // `dir/` and `./dir` name the folder `dir`; `.` names the root.
+        let mut name = label.trim_end_matches('/');
+        while let Some(rest) = name.strip_prefix("./") {
+            name = rest;
         }
-        check_file(&full, &label, &mut out);
+        let name = if name == "." { "" } else { name };
+        check_path(&full, name, &mut walked, &mut out);
     }
     out
+}
+
+/// Checks the file, folder or link at `full`. `walked` counts the files of the folder
+/// given to [`content_check`] that were checked so far.
+fn check_path(full: &Path, label: &str, walked: &mut usize, out: &mut Vec<ContentFinding>) {
+    let meta = match std::fs::symlink_metadata(full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            out.push(finding(label, ContentProblem::Unreadable, &e.to_string()));
+            return;
+        }
+    };
+    if meta.is_file() {
+        *walked += 1;
+        check_file(full, label, out);
+    } else if meta.is_dir() {
+        walk(full, label, walked, out);
+    } else if meta.file_type().is_symlink() {
+        match std::fs::metadata(full) {
+            Ok(m) if m.is_file() => {
+                *walked += 1;
+                check_file(full, label, out);
+            }
+            Ok(_) => out.push(finding(
+                label,
+                ContentProblem::Unreadable,
+                "a link to a folder or a special file is not walked: name the files",
+            )),
+            // A link to nothing carries no file.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => out.push(finding(label, ContentProblem::Unreadable, &e.to_string())),
+        }
+    } else {
+        out.push(finding(
+            label,
+            ContentProblem::Unreadable,
+            "neither a file nor a folder",
+        ));
+    }
+}
+
+/// Checks every entry of folder `full`, in name order.
+fn walk(full: &Path, label: &str, walked: &mut usize, out: &mut Vec<ContentFinding>) {
+    let entries = match std::fs::read_dir(full) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.push(finding(label, ContentProblem::Unreadable, &e.to_string()));
+            return;
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(e) => {
+                out.push(finding(label, ContentProblem::Unreadable, &e.to_string()));
+                return;
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        if *walked >= MAX_WALKED_FILES {
+            out.push(finding(
+                label,
+                ContentProblem::Unreadable,
+                &format!("over {MAX_WALKED_FILES} files to check: name the files"),
+            ));
+            return;
+        }
+        let child = if label.is_empty() {
+            name.to_string_lossy().into_owned()
+        } else {
+            format!("{label}/{}", name.to_string_lossy())
+        };
+        check_path(&full.join(&name), &child, walked, out);
+    }
 }
 
 fn finding(path: &str, problem: ContentProblem, detail: &str) -> ContentFinding {
@@ -914,10 +1016,14 @@ fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
             "a picture (screenshots of a game stay on the developer's PC)",
         ));
     }
-    if SAVE_EXTENSIONS.iter().any(|e| has_extension(&lower, e)) {
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if SAVE_EXTENSIONS.iter().any(|e| has_extension(&lower, e))
+        || SAVE_FILE_NAMES.contains(&name)
+        || SAVE_NAME_PREFIXES.iter().any(|p| name.starts_with(p))
+    {
         out.push(finding(label, ContentProblem::SaveFile, "a game save"));
     }
-    if is_forbidden_answer_key_path(Path::new(label)) {
+    if is_forbidden_answer_key_path(Path::new(label)) || ANSWER_KEY_NAMES.contains(&name) {
         out.push(finding(
             label,
             ContentProblem::AnswerKey,
