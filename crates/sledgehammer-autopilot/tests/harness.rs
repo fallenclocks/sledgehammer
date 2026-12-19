@@ -37,21 +37,35 @@ fn a_none_run_goes_from_preflight_to_finish() {
         .into_iter()
         .map(|e| (e.stage, e.step, e.status))
         .collect();
-    let want = [
+    // The first pass wraps its own steps in the `playbook` step: index, load goals,
+    // then one `anchors` step per goal (the fixture's goals have no candidates).
+    let want_head: Vec<(String, String, Status)> = [
         ("run", "start", Status::Done),
         ("S0", "preflight", Status::Started),
         ("S0", "preflight", Status::Done),
         ("S1", "recon", Status::Started),
         ("S1", "recon", Status::Done),
         ("S2", PLAYBOOK_STEP, Status::Started),
-        ("S2", PLAYBOOK_STEP, Status::Done),
-        ("run", "finish", Status::Done),
-    ];
-    let want: Vec<(String, String, Status)> = want
+        ("S2", "index", Status::Started),
+        ("S2", "index", Status::Done),
+        ("S3", "load_goals", Status::Started),
+        ("S3", "load_goals", Status::Done),
+    ]
+    .iter()
+    .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), *c))
+    .collect();
+    assert_eq!(steps[..want_head.len()], want_head[..]);
+    let tail = &steps[want_head.len()..];
+    assert_eq!(
+        tail[tail.len() - 2..],
+        [
+            ("S2".to_owned(), PLAYBOOK_STEP.to_owned(), Status::Done),
+            ("run".to_owned(), "finish".to_owned(), Status::Done),
+        ]
+    );
+    assert!(tail[..tail.len() - 2]
         .iter()
-        .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), *c))
-        .collect();
-    assert_eq!(steps, want);
+        .all(|(stage, step, _)| stage == "S4" && step == "anchors"));
     assert!(s.open_steps().is_empty());
 
     let dir = run.dir();
@@ -222,7 +236,7 @@ fn cut_and_resume(cut: Option<CrashAt>) -> (Done, Vec<u8>, u64) {
 #[test]
 fn a_run_cut_at_any_line_resumes_to_the_same_result() {
     let (want, want_recon, lines) = cut_and_resume(None);
-    assert_eq!(want.len(), 3);
+    assert!(want.len() > 3, "{want:?}");
     for seq in 1..=lines {
         for torn in [false, true] {
             let (got, recon, _) = cut_and_resume(Some(CrashAt { seq, torn }));

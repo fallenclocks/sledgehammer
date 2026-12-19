@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sledgehammer_autopilot::mission::Mission;
-use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
+use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
 
 /// RVA of the readable function in `.text`.
 pub const FN_RVA: u32 = 0x1000 + 0x100;
@@ -163,4 +163,110 @@ pub fn hazard(id: &str, titles: &str, effect: &str) -> String {
     format!(
         r#"{{"id":"{id}","titles":[{titles}],"effect":"{effect}","reason":"fixture hazard {id}","origin":"own"}}"#
     )
+}
+
+/// A generated EXE with four functions whose answers are known: two reach a string,
+/// one has no string, one writes a global.
+pub struct RichExe {
+    pub bytes: Vec<u8>,
+    pub fn_script: u32,
+    pub fn_console: u32,
+    pub fn_init_rtti: u32,
+    pub fn_asset: u32,
+    pub global_rtti: u32,
+}
+
+/// The generated EXE.
+pub fn rich_exe() -> RichExe {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let pdata_rva = section_rva(3);
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind_rva = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
+    let str_script_rva = rdata.put(0x200, b"BindScriptFunc_Unique\0");
+    let str_asset_rva = rdata.put(0x260, b"LoadGameArchive_Unique\0");
+
+    let mut data = Blob::data(data_rva, 0x1000);
+    let global_rtti = data.put(0x100, &[0u8; 16]);
+
+    let mut text = Blob::code(text_rva, 0x2000);
+
+    // 1. fn_script: mid-function `lea rcx, [rip + disp32]` at +10 into the function!
+    //    sub rsp, 0x28; mov eax, 0x10203040; nop; lea rcx, [rip+disp32]; xor eax, eax; add rsp, 0x28; ret
+    let fn_script = text_rva + 0x100;
+    let lea_script_rva = fn_script + 10;
+    let disp_script = (i64::from(str_script_rva) - i64::from(lea_script_rva + 7)) as i32;
+    let mut body_script = vec![
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28 (4)
+        0xB8, 0x40, 0x30, 0x20, 0x10, // mov eax, 0x10203040 (5)
+        0x90, // nop (1) -> offset 10
+        0x48, 0x8D, 0x0D, // lea rcx, [rip + disp32] (7)
+    ];
+    body_script.extend_from_slice(&disp_script.to_le_bytes());
+    body_script.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    text.put(0x100, &body_script);
+
+    // 2. fn_console: stringless function with unique bytes.
+    let fn_console = text_rva + 0x180;
+    let body_console = [
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x20, 0xB8, 0x77, 0x66, 0x55, 0x44, 0x48,
+        0x83, 0xC4, 0x20, 0xC3,
+    ];
+    text.put(0x180, &body_console);
+
+    // 3. fn_init_rtti: writes global_rtti via RIP-relative `mov [rip+disp32], rcx` and loads via `lea rax, [rip+disp32]`.
+    let fn_init_rtti = text_rva + 0x200;
+    let mov_rtti_rva = fn_init_rtti + 9;
+    let disp_rtti = (i64::from(global_rtti) - i64::from(mov_rtti_rva + 7)) as i32;
+    let mut body_rtti = vec![
+        0x48, 0x83, 0xEC, 0x30, // sub rsp, 0x30 (4)
+        0xB8, 0xAA, 0xBB, 0xCC, 0xDD, // mov eax, 0xDDCCBBAA (5) -> offset 9
+        0x48, 0x89, 0x0D, // mov [rip + disp32], rcx (7)
+    ];
+    body_rtti.extend_from_slice(&disp_rtti.to_le_bytes());
+    body_rtti.extend_from_slice(&[0x48, 0x83, 0xC4, 0x30, 0xC3]);
+    text.put(0x200, &body_rtti);
+
+    // 4. fn_asset: references LoadGameArchive_Unique mid-function at +4.
+    let fn_asset = text_rva + 0x280;
+    let lea_asset_rva = fn_asset + 4;
+    let disp_asset = (i64::from(str_asset_rva) - i64::from(lea_asset_rva + 7)) as i32;
+    let mut body_asset = vec![
+        0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40 (4)
+        0x48, 0x8D, 0x15, // lea rdx, [rip + disp32] (7)
+    ];
+    body_asset.extend_from_slice(&disp_asset.to_le_bytes());
+    body_asset.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x40, 0xC3]);
+    text.put(0x280, &body_asset);
+
+    let entries = [
+        (fn_script, fn_script + body_script.len() as u32),
+        (fn_console, fn_console + body_console.len() as u32),
+        (fn_init_rtti, fn_init_rtti + body_rtti.len() as u32),
+        (fn_asset, fn_asset + body_asset.len() as u32),
+    ];
+    let mut pdata = Blob::data(pdata_rva, 0x1000);
+    for (i, &(b, e)) in entries.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, e);
+        pdata.put_u32(i * 12 + 8, unwind_rva);
+    }
+
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (entries.len() * 12) as u32)
+        .build_file();
+    RichExe {
+        bytes,
+        fn_script,
+        fn_console,
+        fn_init_rtti,
+        fn_asset,
+        global_rtti,
+    }
 }

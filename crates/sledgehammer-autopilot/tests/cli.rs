@@ -76,6 +76,14 @@ fn plan_reports_and_changes_nothing() {
     assert_eq!(v["live"]["allowed"], false);
     assert_eq!(v["live"]["refusals"][0]["rule"], "consent_never");
     assert_eq!(v["recon"]["opaque_ranges"][0]["section"], ".packed");
+    // The first pass is planned goal by goal, and nothing is written for it.
+    assert_eq!(v["first_pass"]["backend"], "none");
+    assert!(v["first_pass"]["index"]
+        .as_str()
+        .unwrap()
+        .contains("would index"));
+    assert_eq!(v["first_pass"]["goals"].as_array().unwrap().len(), 9);
+    assert!(!w.project.join("project.json").exists());
     assert!(!runs_root(&w.project).exists());
 }
 
@@ -98,7 +106,7 @@ fn run_status_report_and_a_second_run() {
     assert_eq!(status["driver_running"], false);
     let report = json_of(&autopilot(&w.root, &["report", "--run", &first]));
     assert_eq!(report["schema"], REPORT_SCHEMA);
-    assert_eq!(report["work"].as_array().unwrap().len(), 3);
+    assert!(report["work"].as_array().unwrap().len() > 3, "{report}");
     assert_eq!(report["end"]["end"], "finished");
 
     // A finished run cannot be paused; the next run is a new one.

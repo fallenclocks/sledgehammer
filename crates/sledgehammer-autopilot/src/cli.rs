@@ -13,6 +13,7 @@ use sledgehammer_discover::model_approval::{revert_model_approval, revertable_mo
 use crate::harness::{resumable_run, Run, RunEnd, RunOptions, HALT_STEP};
 use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
 use crate::mission::{self, Backend, Mission, MISSION_FILE};
+use crate::playbook;
 use crate::policy::{run_policy, RunPolicy};
 use crate::recon::{self, MIN_FREE_BYTES};
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
@@ -197,7 +198,7 @@ fn mission_brief(m: &Mission) -> Value {
 fn work_line(backend: Backend) -> &'static str {
     match backend {
         Backend::None => {
-            "S2-S4: the deterministic first pass (not built yet, work order AP-04; a no-op for now)"
+            "S2-S4: the deterministic first pass (index, load goals, the offline tools per goal, the judge; see first_pass)"
         }
         Backend::ClaudeCode => {
             "S4 on: the lead model's session through the MCP server (not built yet, work order AP-05; a no-op for now)"
@@ -259,6 +260,11 @@ fn plan(args: &[String]) -> Result<i32, String> {
             work_line(mission.model.backend),
             "finish",
         ],
+        "first_pass": if mission.model.backend == Backend::None {
+            playbook::plan(&mission, recon.as_ref().ok())
+        } else {
+            Value::Null
+        },
         "changes": "none: plan writes no file and changes no goal",
         "ok": ok,
     }))?;
