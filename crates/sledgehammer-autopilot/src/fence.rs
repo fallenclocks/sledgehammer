@@ -667,7 +667,7 @@ pub const SAVE_EXTENSIONS: [&str; 6] = ["sav", "save", "savegame", "ess", "fos",
 
 /// Per-build JSON schema kinds (`sledgehammer.<kind>/`): the script's list plus the
 /// Autopilot files that describe one executable.
-pub const PER_BUILD_SCHEMAS: [&str; 42] = [
+pub const PER_BUILD_SCHEMAS: [&str; 45] = [
     "address-db",
     "address-package",
     "package-impact",
@@ -710,6 +710,9 @@ pub const PER_BUILD_SCHEMAS: [&str; 42] = [
     "il2cpp-metadata",
     "autopilot-recon",
     "autopilot-report",
+    "autopilot-first-pass",
+    "autopilot-run-policy",
+    "autopilot-trust",
 ];
 
 /// Lines only a decompiler writes. One is enough. (Kept split in the source so this
