@@ -24,6 +24,20 @@ use super::{muted, primary, project_input, semibold, ACCENT, DIM, INK, LINE, TEA
 
 const POLL_RATE: Duration = Duration::from_millis(950);
 const DEFAULT_BATCH_REASON: &str = "Approved verified Clear & Ready goals";
+/// Marker on a request whose meaning no tool-checked semantic road supports.
+const CLAIMED_MEANING: &str = "Meaning only claimed";
+const CLAIMED_MEANING_HINT: &str = "No tool-checked semantic road (live watchpoint, held-out action trace, registry or engine pack) supports what this goal means. Tool checks found the address; that it means what the goal says rests on the AI's claim.";
+
+/// `true` when no tool-checked semantic road supported the request's meaning when it was
+/// queued. Requests queued before attestation existed say nothing, so they count as claimed.
+fn meaning_only_claimed(req: &ApprovalRequest) -> bool {
+    req.semantic_road_checked != Some(true)
+}
+
+fn claimed_meaning_marker(ui: &mut Ui) {
+    ui.label(RichText::new(CLAIMED_MEANING).strong().color(WARNING))
+        .on_hover_text(CLAIMED_MEANING_HINT);
+}
 
 struct PollJob {
     generation: u64,
@@ -326,6 +340,11 @@ impl ApprovalInbox {
                 .inner_margin(12)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    let claimed = queue
+                        .pending_clear
+                        .iter()
+                        .filter(|req| meaning_only_claimed(req))
+                        .count();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
@@ -334,6 +353,14 @@ impl ApprovalInbox {
                             .font(semibold(ui, 15.))
                             .color(ACCENT),
                         );
+                        if claimed > 0 {
+                            ui.label(
+                                RichText::new(format!("{claimed} with meaning only claimed"))
+                                    .strong()
+                                    .color(WARNING),
+                            )
+                            .on_hover_text(CLAIMED_MEANING_HINT);
+                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -350,7 +377,7 @@ impl ApprovalInbox {
                     });
                     muted(
                         ui,
-                        "Every item below passed multi-road or live corroboration with zero conflicts. Approving re-verifies all signatures against the selected EXE before writing goals.json.",
+                        "Every item below passed tool-checked multi-road or live corroboration with zero conflicts. Approving re-verifies all signatures against the selected EXE before writing goals.json.",
                     );
                     ui.horizontal_wrapped(|ui| {
                         let lbl = ui.label("Batch approval note");
@@ -405,6 +432,9 @@ impl ApprovalInbox {
                                         req.corroboration_roads.join(", ")
                                     ),
                                 );
+                                if meaning_only_claimed(req) {
+                                    claimed_meaning_marker(ui);
+                                }
                                 if ui.small_button("Inspect Goal").clicked() {
                                     action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
                                 }
@@ -456,6 +486,9 @@ impl ApprovalInbox {
                             req.id
                         ),
                     );
+                    if meaning_only_claimed(req) {
+                        claimed_meaning_marker(ui);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Jump to Goal").clicked() {
                             action = Some(InboxAction::JumpToGoal(req.goal_id.clone()));
@@ -489,8 +522,11 @@ impl ApprovalInbox {
                             .color(DIM),
                     );
                     for rep in &req.replications_tried {
+                        let by = rep
+                            .attestation()
+                            .map_or_else(|| "unattested".to_owned(), |a| a.to_string());
                         ui.label(format!(
-                            "  - [{} -> {}] {}",
+                            "  - [{} -> {}, {by}] {}",
                             rep.strategy.as_str(),
                             rep.outcome.as_str(),
                             rep.summary
@@ -593,5 +629,42 @@ impl ApprovalInbox {
             });
 
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(semantic_road_checked: Option<bool>) -> ApprovalRequest {
+        let mut raw = serde_json::json!({
+            "schema": "sledgehammer.approval-request/1",
+            "id": "req-1-1",
+            "created_ms": 1,
+            "goal_id": "core.frame_tick",
+            "goal_title": "Frame tick",
+            "goal_kind": "function",
+            "build": "0f".repeat(32),
+            "kind": "approve_goal",
+            "tier": "high_confidence_ready",
+            "signatures_count": 1,
+            "verified_on_build": true,
+            "summary": "Fixture request",
+            "counterevidence": "Checked the rival helper; it never calls present.",
+            "requested_by": "cli",
+        });
+        if let Some(checked) = semantic_road_checked {
+            raw["semantic_road_checked"] = serde_json::json!(checked);
+        }
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn only_a_tool_checked_semantic_road_clears_the_claimed_meaning_marker() {
+        assert!(!meaning_only_claimed(&request(Some(true))));
+        assert!(meaning_only_claimed(&request(Some(false))));
+        // Queued before attestation existed: nothing says the meaning was checked.
+        assert!(meaning_only_claimed(&request(None)));
+        assert!(CLAIMED_MEANING.is_ascii() && CLAIMED_MEANING_HINT.is_ascii());
     }
 }

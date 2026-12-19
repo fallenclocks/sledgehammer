@@ -4087,12 +4087,29 @@ print(json.dumps({
         find(&tree, "Suggested tests");
         find(&tree, "Clear & Ready (1) -- corroborated & verified");
         find(&tree, "Approve All 1 Clear");
+        // Both goals rest on structural roads only: their meaning is marked as claimed, on the
+        // collapsed Clear & Ready bar and on the decision card.
+        find(&tree, "1 with meaning only claimed");
+        find(&tree, "Meaning only claimed");
+        find(&tree, "  - [rival_elimination -> inconclusive, agent:mcp] Indirect virtual dispatch could not distinguish two callers statically.");
         assert!(
             !tree.nodes.iter().any(|(_, n)| n
                 .label()
                 .is_some_and(|l| l.contains('✓') || l.contains('⏸'))),
             "Inbox UI must use pure ASCII glyphs"
         );
+        h.app.approvals.show_clear_details = true;
+        let tree = h.sized_frame(vec![], size);
+        let claimed_markers = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label().or(n.value()) == Some("Meaning only claimed"))
+            .count();
+        assert!(
+            claimed_markers >= 2,
+            "expected the marker on the decision card and in the Clear details, got {claimed_markers}"
+        );
+        h.app.approvals.show_clear_details = false;
 
         // 1. Click "Approve All 1 Clear" -> approves `goal_clear` on EXE and writes decisions.jsonl!
         click_sized(&mut h, "Approve All 1 Clear");
