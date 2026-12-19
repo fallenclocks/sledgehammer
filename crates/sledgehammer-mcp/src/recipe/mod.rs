@@ -1,0 +1,197 @@
+//! Live recipes in autopilot mode (AP-13): `recipe_starter` and `run_recipe`.
+//!
+//! A recipe is the format of [`sledgehammer_autopilot::recipe`]: a value hunt written as
+//! steps (`goto`, `read_screen`, `memscan`, `action`, `narrow`, `watch`, `promote`,
+//! `confirm_in_fresh_session`). `recipe_starter` gives the starter recipe for a value the
+//! run directions list; the model may change it; `run_recipe` runs it in the live session
+//! that is up.
+//!
+//! The runner ([`runner`]) makes every call through [`GoalsServer::checked_call`], the
+//! path the model's own calls take: the halt and stop rules, the fence, the live gate, the
+//! screen gate, the directed session's checks and limits. Each call is journaled as a
+//! `recipe_step` line (stage `live`, digests only, a note that names only what refused or
+//! failed it) and the whole run as a `recipe` line. What the steps found goes to the model
+//! (never memory contents) and, with the addresses, to the run's private result file
+//! `recipes/<goal>-<n>.json` (`sledgehammer.live-recipe-result/1`).
+//!
+//! Both tools are offered in an Autopilot run whose server has its live tools and run
+//! directions; `recipe_starter` reads only the directions, `run_recipe` is a live tool and
+//! needs a session started with `live_session_start`.
+
+mod runner;
+
+use serde_json::{json, Value};
+use sledgehammer_autopilot::recipe::{
+    starter, Problem, Recipe, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
+};
+
+use crate::autopilot::Ran;
+use crate::goals_server::GoalsServer;
+
+/// The recipe tools of autopilot mode.
+pub const RECIPE_TOOL_NAMES: &[&str] = &["recipe_starter", "run_recipe"];
+
+/// The tool definitions.
+pub(crate) fn tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "recipe_starter",
+            "description": "The starter live recipe (sledgehammer.live-recipe/1) for a value goal, from the run directions' value with that ID: read the value on screen, scan for it, change it with the first listed action that changes it (from the state that action starts in), narrow by the change the directions give, watch the writes, promote the writing instruction, confirm it in a fresh game process. Read-only, sends nothing to the game. Change what the game needs (another action, more rounds, insn_rva when two writers qualify), then run it with run_recipe. A goal the directions list no value for gets the reason instead: write your own recipe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "The goal ID, which is also the directions value's ID (for example player.money)" }
+                },
+                "required": ["goal"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "run_recipe",
+            "description": format!("Run a live recipe (sledgehammer.live-recipe/1) in the live session that is up, step by step through the same fence, gates, directed-session checks and journal as your own calls: goto (the fewest listed actions, never one a never rule names, the screen read after each move), read_screen (an agreed double read into a variable), memscan (with type: a new scan; without: narrow), action, narrow (until the scan holds at most until_at_most addresses), watch (at most {MAX_WATCHED} addresses, during runs while it is armed), promote (the instruction that wrote the value on screen in every round of the watch, or insn_rva), confirm_in_fresh_session (end the session, start a new one with the owner's consent where the mission asks, run the steps up to the watch again, check the same instruction writes the value). Values: a number, $v0, $v0-$v1 or $v0+$v1. Limits: {MAX_STEPS} steps once rounds, repeats and confirmations are counted out; {MAX_ROUNDS} rounds per narrow; {MAX_WATCH_SECONDS} seconds per watch; {MAX_CONFIRMS} confirmations. Blocks until the recipe ends, or a step fails or is refused; answers what each step found (never memory contents), the promoted instruction, the confirmations and the private result file's name."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recipe": { "type": "object", "description": "The recipe. recipe_starter gives one for a value goal" }
+                },
+                "required": ["recipe"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true }
+        }),
+    ]
+}
+
+fn only_key(args: &Value, key: &str, tool: &str) -> Result<(), String> {
+    let map = args.as_object().ok_or("arguments must be an object")?;
+    match map.keys().find(|k| k.as_str() != key) {
+        Some(k) => Err(format!("{tool} takes {key}, not {k}")),
+        None => Ok(()),
+    }
+}
+
+impl GoalsServer {
+    /// Whether this server offers the recipe tools: an Autopilot run with live tools and
+    /// run directions.
+    pub(crate) fn recipes_offered(&self) -> bool {
+        self.read_screen_offered()
+    }
+
+    /// `recipe_starter`.
+    pub(crate) fn tool_recipe_starter(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.recipes_offered() {
+            return Err(
+                "recipe_starter works only in an Autopilot run with live tools and run directions"
+                    .into(),
+            );
+        }
+        only_key(args, "goal", "recipe_starter")?;
+        let goal = args
+            .get("goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .ok_or("goal (a goal ID) is required")?;
+        let d = self
+            .live_session
+            .as_ref()
+            .and_then(|s| s.directions())
+            .ok_or("recipe_starter needs the run directions (--directions)")?;
+        let recipe = starter(goal, d)?;
+        Ok(json!({
+            "goal": goal,
+            "recipe": recipe,
+            "steps_counted_out": recipe.expanded_len(),
+            "next": "change the recipe where the game needs it, then run_recipe with it in a live session",
+        }))
+    }
+
+    /// The starter recipe `plan_live_check` adds in an Autopilot run, for a goal a
+    /// directions value matches (F2): under `recipe`, in place of the prose steps. Other
+    /// goals and other modes keep the prose.
+    pub(crate) fn plan_with_recipe(&self, mut plan: Value) -> Value {
+        if self.autopilot.is_none() || !self.recipes_offered() {
+            return plan;
+        }
+        let Some(d) = self.live_session.as_ref().and_then(|s| s.directions()) else {
+            return plan;
+        };
+        let Some(goal) = plan
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return plan;
+        };
+        if !d.values.iter().any(|v| v.id == goal) {
+            return plan;
+        }
+        match starter(&goal, d) {
+            Ok(recipe) => {
+                if let Some(p) = plan.get_mut("plan").and_then(Value::as_object_mut) {
+                    p.remove("steps");
+                }
+                plan["recipe"] = json!(recipe);
+                plan["next"] = json!(
+                    "run_recipe runs this recipe in a live session; change it first where the game needs it"
+                );
+            }
+            Err(why) => plan["recipe_note"] = json!(why),
+        }
+        plan
+    }
+
+    /// `run_recipe`: a recipe that cannot start is an error; one that ran answers its
+    /// step log, an error when it failed or was refused at a step.
+    pub(crate) fn tool_run_recipe(&mut self, args: &Value) -> Ran {
+        match self.recipe_to_run(args) {
+            Ok((recipe, d, refused)) => runner::run(self, recipe, d, refused),
+            Err(e) => Err(e).into(),
+        }
+    }
+
+    /// The recipe of a `run_recipe` call, checked: its format, the goal in `goals.json`
+    /// and the directions. An action a `never` rule names comes back as the refusal the
+    /// run records.
+    fn recipe_to_run(
+        &mut self,
+        args: &Value,
+    ) -> Result<
+        (
+            Recipe,
+            sledgehammer_discover::run_directions::Directions,
+            Option<String>,
+        ),
+        String,
+    > {
+        if !self.recipes_offered() {
+            return Err(
+                "run_recipe works only in an Autopilot run with live tools and run directions"
+                    .into(),
+            );
+        }
+        only_key(args, "recipe", "run_recipe")?;
+        let raw = args.get("recipe").ok_or("recipe is required")?;
+        let recipe = Recipe::from_value(raw)?;
+        self.workspace.reload_goals()?;
+        if self.workspace.catalog_mut().get(&recipe.goal).is_none() {
+            return Err(format!(
+                "goal {} is not in goals.json: a recipe hunts a goal of the project",
+                recipe.goal
+            ));
+        }
+        let d = self
+            .live_session
+            .as_ref()
+            .and_then(|s| s.directions())
+            .cloned()
+            .ok_or("run_recipe needs the run directions (--directions)")?;
+        let refused = match recipe.check_with(&d) {
+            Ok(()) => None,
+            Err(Problem::Refused(why)) => Some(why),
+            Err(Problem::Invalid(why)) => return Err(why),
+        };
+        Ok((recipe, d, refused))
+    }
+}

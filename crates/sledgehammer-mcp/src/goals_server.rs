@@ -339,6 +339,9 @@ impl GoalsServer {
         if name == crate::read_screen::TOOL {
             return self.read_screen_offered();
         }
+        if crate::recipe::RECIPE_TOOL_NAMES.contains(&name) {
+            return self.recipes_offered();
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -409,6 +412,9 @@ impl GoalsServer {
         }
         if self.read_screen_offered() {
             list.push(self.read_screen_tool());
+        }
+        if self.recipes_offered() {
+            list.extend(crate::recipe::tools());
         }
         Value::Array(list)
     }
@@ -532,7 +538,10 @@ impl GoalsServer {
             "trace_rank" => self.tool_trace_rank(&args),
             "trace_freeze" => self.tool_trace_freeze(&args),
             "trace_confirm" => self.tool_trace_confirm(&args),
-            "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
+            "plan_live_check" => self
+                .workspace
+                .plan_live_check(&args, live_active)
+                .map(|plan| self.plan_with_recipe(plan)),
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
             "read_screen" if self.read_screen_offered() => self.tool_read_screen(&args),

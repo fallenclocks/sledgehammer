@@ -1029,6 +1029,30 @@ impl Session {
         let _ = self.write_journal();
     }
 
+    /// A new game process in the same server (a fresh live session of an Autopilot
+    /// run): once the last one ended, the directed session starts over with the same
+    /// directions, nothing believed, and a journal of its own for the new recording.
+    pub(crate) fn directed_new_game(&mut self) {
+        let Some(dir) = self.directed.as_mut() else {
+            return;
+        };
+        if !dir.journal.ended {
+            return;
+        }
+        let (sha256, exe, exe_sha256) = (
+            dir.journal.directions_sha256.clone(),
+            dir.journal.exe.clone(),
+            dir.journal.exe_sha256.clone(),
+        );
+        *dir = Directed::new(
+            dir.d.clone(),
+            sha256,
+            &exe,
+            &exe_sha256,
+            dir.warnings.clone(),
+        );
+    }
+
     fn write_journal(&mut self) -> Result<(), String> {
         let Some(dir) = self.directed.as_ref() else {
             return Ok(());

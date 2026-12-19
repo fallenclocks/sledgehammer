@@ -173,9 +173,16 @@ pub(crate) fn call(
                 .ok_or_else(|| LiveError::Failed("kind is required".into()))
                 .and_then(|k| SessionKind::parse(k).map_err(LiveError::Failed))?;
             let reason = reason_arg(args)?;
-            with_driver(mode, session, |ctx, driver, link| {
+            let mut session = session;
+            let up = with_driver(mode, session.as_deref_mut(), |ctx, driver, link| {
                 driver.start(ctx, kind, &reason, link)
-            })
+            })?;
+            // A new game process: a directed session that ended with the last one starts
+            // over (a fresh session of a recipe's confirmation, or the model's own).
+            if let Some(s) = session {
+                s.directed_new_game();
+            }
+            Ok(up)
         }
         "live_session_status" => {
             check_keys(args, &[], name)?;

@@ -97,6 +97,9 @@ pub mod tool_names {
     pub const REPLICATE_SIGNATURES: &str = "goals-replicate-signatures";
     /// `run_replication` rival elimination: each rival checked against the goal's anchors.
     pub const REPLICATE_RIVALS: &str = "goals-replicate-rivals";
+    /// MCP `run_recipe`, `confirm_in_fresh_session`: the promoted instruction wrote the
+    /// value on screen again in a new game process.
+    pub const MCP_LIVE_RECIPE_CONFIRM: &str = "mcp-live-recipe-confirm";
 }
 
 const MAX_NAME_CHARS: usize = 48;
@@ -1157,6 +1160,7 @@ mod tests {
             tool_names::REPLICATE_STRUCT_SLICE,
             tool_names::REPLICATE_SIGNATURES,
             tool_names::REPLICATE_RIVALS,
+            tool_names::MCP_LIVE_RECIPE_CONFIRM,
         ] {
             let current = Attestation::tool(name, env!("CARGO_PKG_VERSION")).unwrap();
             assert_eq!(Attestation::parse(&current.to_string()).unwrap(), current);
