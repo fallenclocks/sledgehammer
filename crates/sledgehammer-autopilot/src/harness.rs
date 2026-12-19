@@ -122,12 +122,13 @@ pub struct Run {
 }
 
 impl Run {
-    /// Creates a new run of `mission`: the run folder, the mission copy, `state.json`,
-    /// the extra packs and the journal's first line.
+    /// Creates a new run of `mission`: the run folder, the mission copy, the run's policy
+    /// (`policy.json`), `state.json`, the extra packs and the journal's first line.
     ///
     /// # Errors
-    /// The run folder cannot be made, a pack does not check, or a file cannot be
-    /// written.
+    /// The mission's policy loosens the framework's or its consent exceeds the policy's
+    /// ceiling ([`crate::policy::run_policy`]), the run folder cannot be made, a pack does
+    /// not check, or a file cannot be written.
     pub fn create(mission: &Mission, opts: &RunOptions) -> Result<Self, String> {
         let mut packs = Vec::new();
         for file in &opts.extra_packs {
@@ -140,6 +141,7 @@ impl Run {
             packs.push((file, bytes));
         }
         let mission_toml = mission.to_toml()?;
+        let policy = crate::policy::run_policy(mission)?;
         let dir = RunDir::create(&mission.game.project, opts.run_id.as_deref())?;
         let lock = dir
             .try_lock()?
@@ -156,6 +158,7 @@ impl Run {
             }
         }
         write_atomic(&dir.mission_path(), mission_toml.as_bytes())?;
+        crate::policy::write_run_policy(&dir, &policy)?;
         let now = crate::now_ms();
         dir.write_state(&RunState {
             schema: STATE_SCHEMA.to_owned(),
@@ -204,6 +207,12 @@ impl Run {
         })?;
         let mission =
             Mission::load(&dir.mission_path()).map_err(|e| format!("run {}: {e}", dir.id()))?;
+        // A run keeps the policy it started with; one from before policies gets it now.
+        if !crate::policy::run_policy_path(&dir).is_file() {
+            let policy = crate::policy::run_policy(&mission)
+                .map_err(|e| format!("run {}: {e}", dir.id()))?;
+            crate::policy::write_run_policy(&dir, &policy)?;
+        }
         let mut state = dir.read_state()?;
         if !state.status.resumable() {
             return Err(format!(

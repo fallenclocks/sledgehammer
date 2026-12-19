@@ -7,13 +7,17 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use sledgehammer_discover::attest::{parse_untrusted, AttestationForm, CLI_DEFAULT_PERSON};
+use sledgehammer_discover::model_approval::{revert_model_approval, revertable_model_approval};
 
 use crate::harness::{resumable_run, Run, RunEnd, RunOptions, HALT_STEP};
 use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
 use crate::mission::{self, Backend, Mission, MISSION_FILE};
+use crate::policy::{run_policy, RunPolicy};
 use crate::recon::{self, MIN_FREE_BYTES};
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
 use crate::stop::{self, StopInputs};
+use crate::trust::{self, TrustEvent};
 
 /// Schema identifier of `plan`'s output.
 pub const PLAN_SCHEMA: &str = "sledgehammer.autopilot-plan/1";
@@ -37,6 +41,11 @@ commands:
   pause   [--mission <file>] [--run <id>]
   stop    [--mission <file>] [--run <id>]
   report  [--mission <file>] [--run <id>]
+  trust   [--mission <file>]
+          the run's policy and the game's clean runs, derived from the trust ledger
+  revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
+          the owner reverts the model's approval of a goal: the goal is held, the revert
+          is recorded, and the game's clean runs reset to zero
 
 The mission file defaults to ./autopilot.toml. --run picks a run by ID; the default
 is the newest. Exit codes: 0 done, 1 error, 2 the run paused or stopped.";
@@ -57,6 +66,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "pause" => flag_command(rest, Flag::Pause),
         "stop" => flag_command(rest, Flag::Stop),
         "report" => report(rest),
+        "trust" => trust_command(rest),
+        "revert" => revert(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(0)
@@ -77,6 +88,9 @@ struct Opts {
     run: Option<String>,
     new: bool,
     force: bool,
+    goal: Option<String>,
+    reason: Option<String>,
+    by: Option<String>,
 }
 
 /// Parses `args`, allowing only the flags in `allowed`.
@@ -103,6 +117,9 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--run" => o.run = Some(value()?),
             "--new" => o.new = true,
             "--force" => o.force = true,
+            "--goal" => o.goal = Some(value()?),
+            "--reason" => o.reason = Some(value()?),
+            "--by" => o.by = Some(value()?),
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
@@ -189,9 +206,26 @@ fn work_line(backend: Backend) -> &'static str {
     }
 }
 
+/// The policy as `plan` and `trust` show it, with the game's clean runs.
+fn policy_brief(policy: &RunPolicy) -> Value {
+    let trust = trust::clean_runs(&policy.trust_ledger, &policy.game);
+    json!({
+        "source": policy.source,
+        "framework_id": policy.framework_id,
+        "profile_id": policy.profile_id,
+        "stricter": policy.stricter,
+        "effective": policy.effective,
+        "game": policy.game,
+        "clean_runs": trust.as_ref().map(|t| t.clean_runs).ok(),
+        "clean_runs_error": trust.as_ref().err(),
+        "contract_waits_for_owner": trust.as_ref().map_or(true, |t| t.clean_runs < policy.effective.contract_after_clean_runs),
+    })
+}
+
 fn plan(args: &[String]) -> Result<i32, String> {
     let o = parse(args, &["--mission", "--pack"])?;
     let mission = Mission::load(&mission_path(&o))?;
+    let policy = run_policy(&mission)?;
     let pre = recon::preflight(&mission, &tools_dir()?, MIN_FREE_BYTES);
     let packs = recon::load_packs(&mission, &o.packs)?;
     let recon = recon::recon(&mission, &packs);
@@ -217,6 +251,7 @@ fn plan(args: &[String]) -> Result<i32, String> {
         "preflight": pre,
         "recon": recon_value,
         "live": live,
+        "policy": policy_brief(&policy),
         "run_would": [
             start,
             "S0: preflight",
@@ -359,6 +394,62 @@ fn flag_command(args: &[String], flag: Flag) -> Result<i32, String> {
         "flag": word,
         "driver_running": driven,
         "status": if driven { "the driving process halts at its next check" } else { status.as_str() },
+    }))?;
+    Ok(0)
+}
+
+fn trust_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission"])?;
+    let mission = Mission::load(&mission_path(&o))?;
+    let policy = run_policy(&mission)?;
+    let game = trust::clean_runs(&policy.trust_ledger, &policy.game)?;
+    print(&json!({
+        "policy": policy_brief(&policy),
+        "trust": game,
+    }))?;
+    Ok(0)
+}
+
+fn revert(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--mission", "--goal", "--reason", "--by"])?;
+    let goal = o.goal.as_deref().ok_or("revert needs --goal <id>")?;
+    let reason = o
+        .reason
+        .as_deref()
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .ok_or("revert needs --reason <text>")?;
+    if reason.chars().count() < 3 || reason.chars().count() > 600 {
+        return Err("--reason must be 3 to 600 characters".into());
+    }
+    let by = parse_untrusted(o.by.as_deref().unwrap_or(CLI_DEFAULT_PERSON))
+        .map_err(|e| format!("--by refused: {e}"))?;
+    if by.form() != AttestationForm::Person {
+        return Err(format!(
+            "--by refused: a revert is the owner's decision, recorded as person:<label>, not '{by}'"
+        ));
+    }
+    let mission = Mission::load(&mission_path(&o))?;
+    let project = &mission.game.project;
+    let ledger = mission
+        .game
+        .trust_ledger
+        .clone()
+        .unwrap_or_else(|| trust::default_ledger(project));
+    // The ledger line comes first: if anything after it fails, the count is already reset.
+    let state = revertable_model_approval(project, goal)?;
+    trust::append(&ledger, &TrustEvent::revert(project, &state, &by, &reason))?;
+    let (done, _) = revert_model_approval(project, goal, &reason, &by)?;
+    let game = trust::clean_runs(&ledger, &done.game)?;
+    print(&json!({
+        "goal_id": done.goal_id,
+        "request_id": done.request_id,
+        "run_id": done.run_id,
+        "status": "held",
+        "reverted_by": by,
+        "reason": reason,
+        "game": done.game,
+        "clean_runs": game.clean_runs,
+        "note": "the goal is held with your reason; reopen it with goals approval-request --kind reopen_hold",
     }))?;
     Ok(0)
 }
