@@ -511,11 +511,11 @@ impl Mission {
             .starter_packs
             .unwrap_or_else(|| vec![StarterPackId::CoreFramework.as_str().to_owned()]);
         for (i, p) in starter_packs.iter().enumerate() {
-            match StarterPackId::parse_id(p) {
-                Some(id) if id.as_str() == p => {}
-                _ => return Err(format!(
+            let canonical = StarterPackId::parse_id(p).is_some_and(|id| id.as_str() == p);
+            if !canonical {
+                return Err(format!(
                     "[goals] starter pack {p:?} is unknown (jackpot, core_framework, rpg_starter)"
-                )),
+                ));
             }
             if starter_packs[..i].contains(p) {
                 return Err(format!("[goals] starter pack {p:?} is listed twice"));
