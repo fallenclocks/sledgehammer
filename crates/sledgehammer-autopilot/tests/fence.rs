@@ -252,6 +252,44 @@ fn tools_are_refused_inside_opaque_code() {
     assert!(fence.check(&field).is_err());
 }
 
+/// The line of Autopilot's harvest: a live harvest copies the game's module out of memory,
+/// which on a build with opaque code is the restored code. The fence refuses the tool for a
+/// build with any opaque range, whatever the arguments say, and not for a readable one.
+#[test]
+fn a_live_harvest_is_refused_for_a_build_with_any_opaque_code() {
+    let w = World::new("Game.exe");
+    w.write_mission(ask());
+    let m = w.mission();
+    let mut r = recon_of(&w, &[]);
+    assert!(r.live.allowed && !r.opaque_ranges.is_empty());
+    let args = json!({ "reason": "the catalog is thin" });
+    let live_call = ToolCall {
+        live: true,
+        ..call("harvest_registries", &args)
+    };
+    let fence = Fence::new(&m, &r, &w.root);
+    let err = fence.check(&live_call).unwrap_err();
+    assert_eq!(err.rule, FenceRule::ProtectedCode);
+    assert!(err.reason.contains(".packed"), "{}", err.reason);
+    assert!(
+        err.reason.contains("never takes a live harvest"),
+        "{}",
+        err.reason
+    );
+    // Other live tools do not care about the harvest's rule.
+    fence
+        .check(&ToolCall {
+            live: true,
+            ..call("live_status", &json!({}))
+        })
+        .unwrap();
+
+    // The same build with its opaque ranges gone (readable code) may be harvested.
+    r.opaque_ranges.clear();
+    let fence = Fence::new(&m, &r, &w.root);
+    fence.check(&live_call).unwrap();
+}
+
 #[test]
 fn only_a_proposals_own_rva_can_be_a_field_offset() {
     let w = World::new("Game.exe");
@@ -594,8 +632,8 @@ fn the_content_check_keeps_the_scripts_lists() {
 #[test]
 fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
     use sledgehammer_autopilot::{
-        cli, consent, fixture, live_session, playbook, policy, recipe, recon, report, saves, score,
-        trust,
+        cli, consent, fixture, harvest, live_session, playbook, policy, recipe, recon, report,
+        saves, score, trust,
     };
     for schema in [
         consent::CONSENT_REQUEST_SCHEMA,
@@ -613,6 +651,7 @@ fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
         cli::PLAN_SCHEMA,
         recipe::RECIPE_SCHEMA,
         recipe::RECIPE_RESULT_SCHEMA,
+        harvest::HARVEST_SCHEMA,
     ] {
         let kind = schema
             .strip_prefix("sledgehammer.")
