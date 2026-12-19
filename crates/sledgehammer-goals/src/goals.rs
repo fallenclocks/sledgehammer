@@ -2083,6 +2083,11 @@ impl GoalCatalog {
                 && new_rva.is_some()
                 && prior_rva != new_rva;
 
+        // Every item is checked before any is added, so a refused one changes nothing.
+        for item in &evidence {
+            validate_evidence_item(goal_id, item, &build)?;
+            check_replacement(goal, item)?;
+        }
         for mut item in evidence {
             validate_evidence_item(goal_id, &item, &build)?;
             if item.project_revision.is_none() {
@@ -2866,7 +2871,45 @@ fn validate_evidence_item(goal_id: &str, item: &EvidenceItem, build: &str) -> Re
     Ok(())
 }
 
+/// Whether `item` may replace the goal's item with the same ID, if it has one.
+///
+/// A replacement never erases what tool code checked or a contradiction: an item attested
+/// `tool:` (written by tool code, or inferred so for a record written before attestation)
+/// may be replaced only by another tool-attested item, and a contradictory item only by a
+/// tool-attested contradiction. Tool code that refreshes its own item keeps working.
+fn check_replacement(goal: &Goal, item: &EvidenceItem) -> Result<(), String> {
+    let Some(existing) = goal.evidence.iter().find(|e| e.id == item.id) else {
+        return Ok(());
+    };
+    let old_by = existing.attestation();
+    let old_tool = old_by.as_ref().is_some_and(Attestation::is_tool);
+    let new_tool = item
+        .attestation()
+        .as_ref()
+        .is_some_and(Attestation::is_tool);
+    let contradiction = existing.stance == EvidenceStance::Contradictory;
+    if (old_tool || contradiction) && !new_tool
+        || contradiction && item.stance != EvidenceStance::Contradictory
+    {
+        return Err(format!(
+            "goal '{}': evidence '{}' is {} ({}); only the tool that checked it may replace it, so give the new item an ID of its own",
+            goal.id,
+            item.id,
+            if contradiction {
+                "a contradiction"
+            } else {
+                "checked by tool code"
+            },
+            crate::attest::describe(old_by.as_ref()),
+        ));
+    }
+    Ok(())
+}
+
+/// Adds `item` to the goal, or replaces the goal's item with the same ID when
+/// [`check_replacement`] allows it.
 fn append_evidence(goal: &mut Goal, item: EvidenceItem) -> Result<(), String> {
+    check_replacement(goal, &item)?;
     if let Some(existing) = goal.evidence.iter_mut().find(|e| e.id == item.id) {
         *existing = item;
         return Ok(());
@@ -3182,6 +3225,109 @@ mod tests {
             cat.blocked_by(cat.get("player.health").unwrap()),
             vec!["engine.world"]
         );
+    }
+
+    #[test]
+    fn only_tool_code_replaces_a_checked_item_or_a_contradiction() {
+        let build = test_build();
+        let mut cat = GoalCatalog::new_empty(&build, Some("rev-1".to_owned())).unwrap();
+        cat.add_custom_goal(
+            Some("engine.world"),
+            "Locate world singleton",
+            "Find global world pointer",
+            Some("cap.engine"),
+            Some(TargetKind::Data),
+        )
+        .unwrap();
+        let candidate = GoalCandidate {
+            kind: TargetKind::Data,
+            rva: Some(0x1000),
+            fn_rva: None,
+            signatures: Vec::new(),
+            contract: None,
+            field_spec: None,
+            hook_mechanism: None,
+            icf_shared: false,
+            verified_build: None,
+            verification_errors: Vec::new(),
+            counterevidence: None,
+        };
+        cat.propose_lead(
+            "engine.world",
+            candidate.clone(),
+            vec![sample_evidence(&build, "ev-agent")],
+        )
+        .unwrap();
+        let tool = |name: &str, version: &str| Some(Attestation::tool(name, version).unwrap());
+        let mut pcode = sample_evidence(&build, "pcode:0x00001000");
+        pcode.attested_by = tool(tool_names::DECOMPILE, "1.0.0");
+        cat.record_static_evidence("engine.world", pcode.clone())
+            .unwrap();
+        let mut rejected = sample_evidence(&build, "trace-rejected:engine.world:0x1000");
+        rejected.kind = EvidenceKind::LiveDifferential;
+        rejected.stance = EvidenceStance::Contradictory;
+        rejected.attested_by = tool(tool_names::TRACE_CONFIRM, "1.0.0");
+        cat.record_live_observation("engine.world", None, rejected.clone())
+            .unwrap();
+        // A legacy contradiction (no attested_by) counts as the tool's, as when it loads.
+        let mut legacy = rejected.clone();
+        legacy.id = "conflict-1".into();
+        legacy.kind = EvidenceKind::StaticAnchor;
+        legacy.source_ref = "fn:0x00001000".into();
+        cat.get_mut("engine.world")
+            .unwrap()
+            .evidence
+            .push(EvidenceItem {
+                attested_by: None,
+                ..legacy.clone()
+            });
+        let before = cat.get("engine.world").unwrap().evidence.clone();
+
+        // A claim or a person's word under one of their IDs is refused on every path that
+        // adds evidence, and a refused proposal adds nothing, not even its other items.
+        for id in [&pcode.id, &rejected.id, &legacy.id] {
+            let claim = sample_evidence(&build, id);
+            let mut word = claim.clone();
+            word.attested_by = Some(Attestation::person("cli").unwrap());
+            let err = cat
+                .propose_lead(
+                    "engine.world",
+                    candidate.clone(),
+                    vec![sample_evidence(&build, "ev-new"), claim.clone()],
+                )
+                .unwrap_err();
+            assert!(err.contains("only the tool that checked it"), "{err}");
+            assert!(cat.record_static_evidence("engine.world", claim).is_err());
+            assert!(cat.record_static_evidence("engine.world", word).is_err());
+        }
+        // Tool code cannot turn a contradiction into support under the same ID either.
+        let mut flipped = rejected.clone();
+        flipped.stance = EvidenceStance::Supporting;
+        assert!(cat
+            .record_live_observation("engine.world", None, flipped)
+            .is_err());
+        assert_eq!(cat.get("engine.world").unwrap().evidence, before);
+
+        // Tool code refreshing its own items keeps working, a newer version included, and a
+        // claim may still replace a claim.
+        let mut fresh = pcode.clone();
+        fresh.summary = "A fresh receipt from the same decompile".into();
+        fresh.attested_by = tool(tool_names::DECOMPILE, "2.0.0");
+        cat.record_static_evidence("engine.world", fresh.clone())
+            .unwrap();
+        let mut again = rejected.clone();
+        again.summary = "Rejected again on new held-out trials".into();
+        cat.record_live_observation("engine.world", None, again.clone())
+            .unwrap();
+        let mut claim = sample_evidence(&build, "ev-agent");
+        claim.summary = "A sharper claim from the same agent".into();
+        cat.record_static_evidence("engine.world", claim.clone())
+            .unwrap();
+        let goal = cat.get("engine.world").unwrap();
+        for item in [&fresh, &again, &claim] {
+            assert!(goal.evidence.contains(item), "{}", item.id);
+        }
+        assert_eq!(goal.evidence.len(), before.len());
     }
 
     #[test]

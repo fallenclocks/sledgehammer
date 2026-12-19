@@ -1365,6 +1365,87 @@ fn approve_goal_keeps_the_evidence_and_refuses_what_it_may_not_approve() {
 }
 
 #[test]
+fn a_proposal_cannot_erase_a_tool_checked_contradiction() {
+    let (_tmp, root, fx, _run, mut s) = session("");
+    seed_leads(&root, &fx, &["core.frame_tick"], true);
+    let project = root.join("project");
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let source_ref = format!("fn:0x{:08X}", fx.fn_map_open);
+    // A held-out trace rejected the candidate: tool code wrote the contradiction.
+    let rejected = format!("trace-rejected:core.frame_tick:0x{:X}", fx.fn_map_open);
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .record_live_observation(
+            "core.frame_tick",
+            None,
+            EvidenceItem {
+                id: rejected.clone(),
+                kind: EvidenceKind::LiveDifferential,
+                stance: EvidenceStance::Contradictory,
+                summary: "Held-out differential trace REJECTED the candidate against its rival."
+                    .into(),
+                source_ref: source_ref.clone(),
+                build: file_sha256(&exe),
+                project_revision: None,
+                target_value: Some(fx.fn_map_open),
+                stale: false,
+                attested_by: Some(Attestation::tool(tool_names::TRACE_CONFIRM, "1.0.0").unwrap()),
+            },
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+    let r = approve(&mut s, "core.frame_tick");
+    assert!(text(&r).contains("active contradictory evidence"), "{r}");
+
+    // The model's own supporting item under the contradiction's ID is refused...
+    let r = call(
+        &mut s,
+        "propose_candidate",
+        &json!({
+            "goal_id": "core.frame_tick", "kind": "function", "rva": format!("0x{:X}", fx.fn_map_open),
+            "counterevidence": "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.",
+            "evidence": [{
+                "id": rejected, "kind": "static_anchor",
+                "summary": "The held-out trace was noisy; the candidate is the right function.",
+                "source_ref": source_ref,
+            }]
+        }),
+    );
+    assert!(is_error(&r), "{r}");
+    assert!(text(&r).contains("already on goal"), "{r}");
+    let catalog = load_from_project(&project).unwrap().unwrap();
+    let goal = catalog.get("core.frame_tick").unwrap();
+    let kept = goal.evidence.iter().find(|e| e.id == rejected).unwrap();
+    assert_eq!(kept.stance, EvidenceStance::Contradictory);
+    assert_eq!(
+        kept.attested_by.as_ref().unwrap().name(),
+        tool_names::TRACE_CONFIRM
+    );
+    // ...so the contradiction still stands and the approval stays refused.
+    let r = approve(&mut s, "core.frame_tick");
+    assert!(text(&r).contains("active contradictory evidence"), "{r}");
+    assert!(file_lines(&root, REQUESTS_FILE).is_empty());
+
+    // A new ID adds the model's claim beside the contradiction, which still blocks.
+    let r = call(
+        &mut s,
+        "propose_candidate",
+        &json!({
+            "goal_id": "core.frame_tick", "kind": "function", "rva": format!("0x{:X}", fx.fn_map_open),
+            "counterevidence": "Checked the duplicate functions at 0x1280 and 0x12C0; neither references the dialog string.",
+            "evidence": [{
+                "id": "ev-model-claim", "kind": "static_anchor",
+                "summary": "The held-out trace was noisy; the candidate is the right function.",
+                "source_ref": format!("fn:0x{:08X}", fx.fn_map_open),
+            }]
+        }),
+    );
+    assert!(!is_error(&r), "{r}");
+    let r = approve(&mut s, "core.frame_tick");
+    assert!(text(&r).contains("active contradictory evidence"), "{r}");
+}
+
+#[test]
 fn approve_goal_follows_the_missions_stricter_policy() {
     let (_tmp, root, fx, run, mut s) = session("[policy]\nmodel_may_approve = [\"breadth\"]\n");
     seed_leads(&root, &fx, &["core.frame_tick"], true);

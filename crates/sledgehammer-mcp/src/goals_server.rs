@@ -1277,7 +1277,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "propose_candidate",
-            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). Cited evidence is recorded as your claim (agent:<client>), an asserted road until tool code checks it. When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
+            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). Cited evidence is recorded as your claim (agent:<client>), an asserted road until tool code checks it. Evidence is added, never replaced: an evidence id already on the goal is refused. When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

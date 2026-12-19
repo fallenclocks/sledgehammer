@@ -1880,11 +1880,16 @@ impl GoalWorkspace {
         let caller = caller_attestation(caller, args, "propose_candidate")?;
         self.reload_goals()?;
         let goal_id = str_arg(args, "goal_id")?;
-        let existing_kind = self
+        let existing = self
             .catalog
             .get(goal_id)
-            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?
-            .kind;
+            .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
+        let existing_kind = existing.kind;
+        let existing_items: BTreeMap<String, EvidenceItem> = existing
+            .evidence
+            .iter()
+            .map(|e| (e.id.clone(), e.clone()))
+            .collect();
         let kind = match args.get("kind").and_then(Value::as_str) {
             Some(raw) => parse_target_kind(raw)?,
             None => existing_kind,
@@ -1985,6 +1990,7 @@ impl GoalWorkspace {
         }
 
         let mut evidence_items = Vec::with_capacity(raw_ev.len());
+        let mut named_ids = BTreeSet::new();
         for (i, item) in raw_ev.iter().enumerate() {
             let kind_str = item
                 .get("kind")
@@ -2009,10 +2015,19 @@ impl GoalWorkspace {
                 .get("source_ref")
                 .and_then(Value::as_str)
                 .ok_or("each evidence item requires source_ref (string)")?;
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("prop-{}", i + 1), str::to_owned);
+            let named = match item.get("id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(named)) => Some(named.clone()),
+                Some(_) => return Err(format!("evidence[{i}] id must be a string")),
+            };
+            if let Some(named) = &named {
+                if !named_ids.insert(named.clone()) {
+                    return Err(format!(
+                        "evidence[{i}] id '{named}' appears twice in this proposal"
+                    ));
+                }
+            }
+            let id = named.clone().unwrap_or_else(|| format!("prop-{}", i + 1));
             for (field, text, max) in [
                 ("id", id.as_str(), MAX_EVIDENCE_ID_CHARS),
                 ("source_ref", source_ref, MAX_EVIDENCE_REF_CHARS),
@@ -2026,7 +2041,7 @@ impl GoalWorkspace {
                 }
             }
             let attested_by = caller_attestation(&caller, item, &format!("evidence[{i}]"))?;
-            evidence_items.push(EvidenceItem {
+            let new_item = EvidenceItem {
                 id,
                 kind: ev_kind,
                 stance: EvidenceStance::Supporting,
@@ -2037,7 +2052,22 @@ impl GoalWorkspace {
                 target_value: rva,
                 stale: false,
                 attested_by: Some(attested_by),
-            });
+            };
+            // An ID the caller names must be new: a proposal adds evidence and never
+            // replaces an item on the goal (a tool's check, a contradiction, anyone's
+            // citation). The one exception is the very item already there, as when a call
+            // cut before its journal line ends runs again: that replaces nothing.
+            if let Some(named) = &named {
+                if existing_items
+                    .get(named)
+                    .is_some_and(|old| *old != new_item)
+                {
+                    return Err(format!(
+                        "evidence[{i}] id '{named}' is already on goal '{goal_id}'; a proposal never replaces evidence, so give the item an ID of its own (or leave id out)"
+                    ));
+                }
+            }
+            evidence_items.push(new_item);
         }
 
         let mut auto_synthesized = false;
