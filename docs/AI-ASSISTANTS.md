@@ -116,5 +116,9 @@ $exe = "C:\Games\MyGame\MyGame.exe"
 
 Use `--goals-project` MCP when you want **Live Guided Sessions** (`--live` watchpoints, narrowed scans, inline screenshots), a hard non-shell sandbox for `--redact`, or Desktop's live tool activity monitor.
 
+### Autopilot runs (`--autopilot`)
+
+`--goals-project <project> --autopilot <run folder>` serves the model session of an Autopilot run (`sledgehammer-autopilot`). The server reads the run's mission and recon report, journals every tool call, refuses calls once the owner pauses or stops the run, applies the fence, and adds `autopilot_status` and `hold_goal`. The commands, the mission file, the run folder and the fence are in `docs/AUTOPILOT.md` in the repository.
+
 
 

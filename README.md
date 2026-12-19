@@ -10,7 +10,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 | Ships inside frameworks | Developer-only, never in a player download |
 | --- | --- |
-| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-desktop`, `sledgehammer-discover`, `sledgehammer-index`, `sledgehammer-diff`, `sledgehammer-goals`, `sledgehammer-mcp`, `sledgehammer-trace`, `sledgehammer-recorder`, optional managed Ghidra P-Code toolchain and live-probe tooling (behind `dev-` features) |
+| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-desktop`, `sledgehammer-discover`, `sledgehammer-index`, `sledgehammer-diff`, `sledgehammer-goals`, `sledgehammer-mcp`, `sledgehammer-autopilot`, `sledgehammer-trace`, `sledgehammer-recorder`, optional managed Ghidra P-Code toolchain and live-probe tooling (behind `dev-` features) |
 
 - **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
