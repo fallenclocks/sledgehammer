@@ -411,3 +411,114 @@ pub fn ok_result(cost: f64) -> String {
          {{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"session_id\":\"sess-1\",\"num_turns\":12,\"total_cost_usd\":{cost}}}\n"
     )
 }
+
+// ---- pictures for the screens helper ----
+
+/// A 16 x 16 baseline JPEG of one flat colour, made here so the tests need no image
+/// library: quantizer 1, a 4-bit code per DC size and a 1-bit end-of-block. The fake
+/// `claude` decodes it back to its colour.
+pub fn flat_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+    let [r, g, b] = rgb.map(f64::from);
+    let ycc = [
+        0.299 * r + 0.587 * g + 0.114 * b,
+        -0.168_736 * r - 0.331_264 * g + 0.5 * b + 128.0,
+        0.5 * r - 0.418_688 * g - 0.081_312 * b + 128.0,
+    ];
+    let mut out = vec![0xFF, 0xD8];
+    out.extend_from_slice(&[
+        0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+    ]);
+    out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[1u8; 64]);
+    out.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x11, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+    ]);
+    // DC: twelve sizes, codes 0000 to 1011.
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x1F, 0x00]);
+    let mut counts = [0u8; 16];
+    counts[3] = 12;
+    out.extend_from_slice(&counts);
+    out.extend(0u8..12);
+    // AC: end-of-block only, code 0.
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
+    let mut counts = [0u8; 16];
+    counts[0] = 1;
+    out.extend_from_slice(&counts);
+    out.push(0);
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+    let mut bits: Vec<bool> = Vec::new();
+    let mut put = |value: u32, n: u32| {
+        for i in (0..n).rev() {
+            bits.push((value >> i) & 1 == 1);
+        }
+    };
+    let dc = ycc.map(|c| (8.0 * (c - 128.0)).round() as i32);
+    for mcu in 0..4 {
+        for c in dc {
+            let diff = if mcu == 0 { c } else { 0 };
+            let size = 32 - diff.unsigned_abs().leading_zeros();
+            put(size, 4);
+            let v = if diff >= 0 {
+                diff
+            } else {
+                diff + (1 << size) - 1
+            };
+            put(v as u32, size);
+            put(0, 1);
+        }
+    }
+    while !bits.len().is_multiple_of(8) {
+        bits.push(true);
+    }
+    for byte in bits.chunks(8) {
+        let b = byte
+            .iter()
+            .fold(0u8, |acc, &bit| (acc << 1) | u8::from(bit));
+        out.push(b);
+        if b == 0xFF {
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// Standard base64, as a picture travels.
+pub fn b64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Tells the fake `claude` of `run_dir` how to read screens: lines of
+/// `R G B <answer JSON>`, `* <answer JSON>` or `R G B refuse`.
+pub fn screens(run_dir: &Path, lines: &str) {
+    fs::write(script_dir(run_dir).join("screens"), lines).unwrap();
+}
+
+/// The mean colours invocation `n` decoded from its pictures.
+pub fn colours_of(run_dir: &Path, n: usize) -> Vec<[u8; 3]> {
+    fs::read_to_string(script_dir(run_dir).join(format!("{n}.colour")))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let v: Vec<u8> = l.split(' ').map(|p| p.parse().unwrap()).collect();
+            [v[0], v[1], v[2]]
+        })
+        .collect()
+}

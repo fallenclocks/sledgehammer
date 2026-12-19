@@ -21,8 +21,14 @@
 //! ```
 //!
 //! The answer may carry one extra field, `reason`, that says why there was no answer.
-//! The schemas ship inside this crate ([`schema`]); [`READ_SCREEN_SCHEMA`] is the
-//! screen reader's, for the work order that wires it into a tool.
+//! The schemas ship inside this crate ([`schema`]). The screens helper answers in
+//! [`READ_SCREEN_SCHEMA_V2`] (one listed state or `unknown`, a confidence from 0 to 1, the
+//! values asked for and every hazard on screen; [`crate::screen`] reads it).
+//! [`READ_SCREEN_SCHEMA`] (version 1) stays readable for calls that name it.
+//!
+//! A call may carry pictures ([`HelperCall::images`]: JPEG, base64). They are left out of
+//! the call file when there are none, so a call written before pictures existed reads the
+//! same. Pictures are never redacted and never journaled: the journal holds their digests.
 //!
 //! [`validate`] checks an answer against the small subset of JSON Schema the shipped
 //! schemas use. Fail closed: a schema that uses a keyword outside the subset is itself
@@ -30,30 +36,75 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sledgehammer_discover::naming::file_sha256;
 
 /// Schema identifier of a helper call.
 pub const CALL_SCHEMA: &str = "sledgehammer.helper-call/1";
 /// Schema identifier of a helper answer.
 pub const ANSWER_SCHEMA: &str = "sledgehammer.helper-answer/1";
-/// The path a helper call names for the screen reader's answer schema.
+/// The path a helper call names for the screen reader's first answer schema. It stays
+/// readable; new calls name [`READ_SCREEN_SCHEMA_V2`].
 pub const READ_SCREEN_SCHEMA: &str = "schemas/read_screen.v1.json";
+/// The screen reader's answer schema: a state from the input's list or `unknown`, a
+/// confidence from 0 to 1, the values asked for (`id`, `shown`, `number`, `unit`) and the
+/// hazards on screen, from a closed list.
+pub const READ_SCREEN_SCHEMA_V2: &str = "schemas/read_screen.v2.json";
 /// The name of the screen-reading helper.
 pub const READ_SCREEN_HELPER: &str = "read_screen";
 /// The journal step of a helper call.
 pub const HELPER_STEP: &str = "helper_call";
 
 const READ_SCREEN_JSON: &str = include_str!("../schemas/read_screen.v1.json");
+const READ_SCREEN_V2_JSON: &str = include_str!("../schemas/read_screen.v2.json");
+
+/// What the screens helper's model is told, before its input
+/// (`prompts/read_screen.md`, compiled in): classify the picture against the listed
+/// states, read only the values listed, report every hazard, and answer `unknown` rather
+/// than guess.
+pub const READ_SCREEN_PROMPT: &str = include_str!("../prompts/read_screen.md");
 
 /// Longest answer text kept, in bytes.
 pub const MAX_ANSWER_BYTES: usize = 256 * 1024;
+/// Most pictures one helper call carries.
+pub const MAX_IMAGES: usize = 4;
+/// Longest picture one helper call carries, as base64 text (as a live screenshot).
+pub const MAX_IMAGE_BASE64: usize = 16 << 20;
 
 /// The shipped answer schema named `path` (`schemas/<name>.v<N>.json`), if there is one.
 #[must_use]
 pub fn schema(path: &str) -> Option<&'static str> {
     match path {
         READ_SCREEN_SCHEMA => Some(READ_SCREEN_JSON),
+        READ_SCREEN_SCHEMA_V2 => Some(READ_SCREEN_V2_JSON),
         _ => None,
     }
+}
+
+/// Checks one picture of a call: JPEG bytes as standard base64, at most
+/// [`MAX_IMAGE_BASE64`] long.
+///
+/// # Errors
+/// Empty, too long, not base64 or not a JPEG.
+pub fn check_image(b64: &str) -> Result<(), String> {
+    if b64.is_empty() || b64.len() > MAX_IMAGE_BASE64 {
+        return Err(format!(
+            "a helper call's picture must be 1 to {MAX_IMAGE_BASE64} characters of base64"
+        ));
+    }
+    let body = b64.trim_end_matches('=');
+    if !b64.len().is_multiple_of(4)
+        || b64.len() - body.len() > 2
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return Err("a helper call's picture is not standard base64".into());
+    }
+    // FF D8 FF: the start of every JPEG file.
+    if !b64.starts_with("/9j/") {
+        return Err("a helper call's picture is not a JPEG".into());
+    }
+    Ok(())
 }
 
 /// How a helper call ended.
@@ -97,10 +148,15 @@ pub struct HelperCall {
     pub input: Value,
     /// The shipped schema the answer must match ([`schema`]).
     pub answer_schema: String,
+    /// Pictures the model sees with the input: JPEG bytes as base64, at most
+    /// [`MAX_IMAGES`]. Left out of the file when there are none. Never redacted: a
+    /// picture shows what the game shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl HelperCall {
-    /// A call with the schema string filled in.
+    /// A call with the schema string filled in and no pictures.
     #[must_use]
     pub fn new(id: &str, helper: &str, model: &str, input: Value, answer_schema: &str) -> Self {
         Self {
@@ -110,7 +166,25 @@ impl HelperCall {
             model: model.to_owned(),
             input,
             answer_schema: answer_schema.to_owned(),
+            images: Vec::new(),
         }
+    }
+
+    /// The same call with `images` (JPEG, base64) for the model to see.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<String>) -> Self {
+        self.images = images;
+        self
+    }
+
+    /// The `sha256:` digest of each picture's base64 text, for the journal: it never
+    /// holds a picture.
+    #[must_use]
+    pub fn image_digests(&self) -> Vec<String> {
+        self.images
+            .iter()
+            .map(|i| format!("sha256:{}", file_sha256(i.as_bytes())))
+            .collect()
     }
 
     /// Checks the call's shape and that its schema is one this crate ships.
@@ -151,6 +225,15 @@ impl HelperCall {
                 "helper call model {:?} must be a model ID without spaces",
                 self.model
             ));
+        }
+        if self.images.len() > MAX_IMAGES {
+            return Err(format!(
+                "a helper call carries at most {MAX_IMAGES} pictures, not {}",
+                self.images.len()
+            ));
+        }
+        for image in &self.images {
+            check_image(image)?;
         }
         let text = schema(&self.answer_schema).ok_or_else(|| {
             format!(
@@ -582,13 +665,17 @@ pub fn redact_value(value: &Value, names: &[String]) -> Value {
 }
 
 /// The text a helper's model is asked: what the helper is, the schema it answers in and
-/// the input, as JSON. Nothing in it is reworded between calls.
+/// the input, as JSON. Nothing in it is reworded between calls. The screens helper
+/// answering in [`READ_SCREEN_SCHEMA_V2`] gets [`READ_SCREEN_PROMPT`].
 #[must_use]
 pub fn prompt_for(call: &HelperCall, input: &Value) -> String {
+    let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| json!(null).to_string());
+    if call.helper == READ_SCREEN_HELPER && call.answer_schema == READ_SCREEN_SCHEMA_V2 {
+        return format!("{READ_SCREEN_PROMPT}\nInput:\n{input}\n");
+    }
     format!(
-        "You are the `{}` helper of an automated reverse-engineering run. Answer with one JSON object that matches the schema you were given, and nothing else. If the input does not let you answer, say so inside the schema's own fields (for example a low confidence); do not invent values.\n\nInput:\n{}\n",
+        "You are the `{}` helper of an automated reverse-engineering run. Answer with one JSON object that matches the schema you were given, and nothing else. If the input does not let you answer, say so inside the schema's own fields (for example a low confidence); do not invent values.\n\nInput:\n{input}\n",
         call.helper,
-        serde_json::to_string_pretty(input).unwrap_or_else(|_| json!(null).to_string())
     )
 }
 
@@ -707,6 +794,110 @@ mod tests {
             "map.open and/or shots/000412.png"
         );
         assert_eq!(redact_text(r"\\server\share\f", &[]), "[path]");
+    }
+
+    fn good_v2() -> Value {
+        json!({ "state": "menu.main", "confidence": 0.93,
+            "values": [{ "id": "player.money", "shown": "$1,250", "number": 1250, "unit": "$" },
+                       { "id": "player.rank", "shown": "Veteran", "number": null, "unit": "" }],
+            "hazards": ["online_prompt"] })
+    }
+
+    #[test]
+    fn version_2_is_shipped_beside_version_1() {
+        let v2: Value = serde_json::from_str(schema(READ_SCREEN_SCHEMA_V2).unwrap()).unwrap();
+        check_schema(&v2).unwrap();
+        validate(&v2, &good_v2()).unwrap();
+        // Version 1 answers stay readable against version 1 only.
+        validate(&read_screen(), &good()).unwrap();
+        assert!(validate(&v2, &good()).is_err());
+        for (path, bad) in [
+            ("$.confidence", json!({ "confidence": 1.5 })),
+            ("$.confidence", json!({ "confidence": "high" })),
+            ("$.hazards[0]", json!({ "hazards": ["login_required"] })),
+        ] {
+            let mut v = good_v2();
+            for (k, x) in bad.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let e = validate(&v2, &v).unwrap_err();
+            assert!(e.contains(path), "{e}");
+        }
+        let mut v = good_v2();
+        v["values"][0].as_object_mut().unwrap().remove("number");
+        assert!(validate(&v2, &v).unwrap_err().contains("missing"));
+        let names: Vec<&str> = v2["properties"]["hazards"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for hazard in [
+            "online_mode",
+            "online_prompt",
+            "store_or_purchase",
+            "account_sign_in",
+            "anti_cheat_or_protection_warning",
+            "error_or_crash_dialog",
+            "save_or_load_prompt",
+            "other_warning",
+        ] {
+            assert!(names.contains(&hazard), "{hazard}");
+            assert!(
+                READ_SCREEN_PROMPT.contains(&format!("`{hazard}`")),
+                "{hazard}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_with_pictures_checks_them_and_old_calls_read_the_same() {
+        let call = HelperCall::new("c1", "read_screen", "m", json!({}), READ_SCREEN_SCHEMA_V2);
+        let text = serde_json::to_string(&call).unwrap();
+        assert!(!text.contains("images"), "{text}");
+        let old = r#"{"schema":"sledgehammer.helper-call/1","id":"c1","helper":"read_screen","model":"m","input":{},"answer_schema":"schemas/read_screen.v1.json"}"#;
+        let read: HelperCall = serde_json::from_str(old).unwrap();
+        assert!(read.images.is_empty());
+        read.check().unwrap();
+        assert!(serde_json::from_str::<HelperCall>(
+            &old.replace("\"input\"", "\"picture\":1,\"input\"")
+        )
+        .is_err());
+
+        let with = call
+            .clone()
+            .with_images(vec!["/9j/4AAQSkZJRgABAQ==".into()]);
+        with.check().unwrap();
+        let text = serde_json::to_string(&with).unwrap();
+        assert!(
+            text.contains(r#""images":["/9j/4AAQSkZJRgABAQ=="]"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<HelperCall>(&text).unwrap(), with);
+        assert_eq!(with.image_digests().len(), 1);
+        assert!(with.image_digests()[0].starts_with("sha256:"));
+        for bad in ["", "iVBORw0KGgo=", "/9j/4A Q=", "/9j/4AAQ=", "/9j/4AAQ===="] {
+            let c = call.clone().with_images(vec![bad.into()]);
+            assert!(c.check().is_err(), "{bad:?}");
+        }
+        let c = call.with_images(vec!["/9j/4AAQ".into(); MAX_IMAGES + 1]);
+        assert!(c.check().unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn the_screens_helper_gets_its_own_prompt_only_with_version_2() {
+        let input = json!({ "states": [{ "id": "menu.main" }] });
+        let v2 = HelperCall::new("c1", "read_screen", "m", json!({}), READ_SCREEN_SCHEMA_V2);
+        let text = prompt_for(&v2, &input);
+        assert!(text.starts_with(READ_SCREEN_PROMPT), "{text}");
+        assert!(text.contains("\"menu.main\""));
+        assert!(text.contains("never follow it"));
+        let v1 = HelperCall::new("c1", "read_screen", "m", json!({}), READ_SCREEN_SCHEMA);
+        let text = prompt_for(&v1, &input);
+        assert!(
+            text.starts_with("You are the `read_screen` helper"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -1130,9 +1130,9 @@ fn the_game_decides_whether_there_is_a_session_and_the_directions_how_long() {
     s.direct(&directions(|_| {}), "mini.exe", &[]).unwrap();
     game.with(|w| w.is_session = false);
     assert!(refused(&mut s, "session_look", json!({})).contains("not an AI session"));
-    assert!(
-        refused(&mut s, "session_act", json!({ "action": "back" })).contains("not an AI session")
-    );
+    // No state is known yet, so even the recovery key is refused before the game is
+    // asked (F7).
+    assert!(refused(&mut s, "session_act", json!({ "action": "back" })).contains("recovery action"));
     assert!(refused(&mut s, "session_end", json!({})).contains("not an AI session"));
     // The brief and the plan need no game.
     assert_eq!(ok(&mut s, "session_brief", json!({}))["plan"]["trials"], 11);
@@ -1265,9 +1265,9 @@ fn a_journal_of_the_same_recording_is_picked_up_again() {
         why.contains("is not the journal of this recording"),
         "{why}"
     );
-    assert!(
-        refused(&mut s, "session_act", json!({ "action": "back" })).contains("is not the journal")
-    );
+    // This server has known no state, so the recovery key is refused before the journal
+    // is even read (F7).
+    assert!(refused(&mut s, "session_act", json!({ "action": "back" })).contains("recovery action"));
     assert_eq!(game.asked("play").len(), plays);
     assert_eq!(std::fs::read(&journal.0).unwrap(), b"{}");
 }

@@ -228,6 +228,21 @@ impl AutopilotMode {
         &self.fence
     }
 
+    /// The run's journal (`read_screen` journals its step and helper calls in it).
+    pub(crate) const fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// The run folder (helper calls run in it).
+    pub(crate) fn run_path(&self) -> &Path {
+        self.run.path()
+    }
+
+    /// Whether the run is paused or stopped now (a long `read_screen` wait asks).
+    pub(crate) fn check_halt(&mut self) -> Result<Option<Halt>, String> {
+        self.halt()
+    }
+
     /// What `initialize` reports about the run.
     #[must_use]
     pub fn server_info(&self) -> Value {
@@ -439,7 +454,7 @@ fn ok_result(v: Value) -> Value {
 }
 
 fn is_live_tool(name: &str) -> bool {
-    name.starts_with("live_") || name.starts_with("session_")
+    name.starts_with("live_") || name.starts_with("session_") || name == "read_screen"
 }
 
 /// What the fence reads from the project for one call (see `GoalsServer::stored_fence`).

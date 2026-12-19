@@ -124,5 +124,7 @@ Use `--goals-project` MCP when you want **Live Guided Sessions** (`--live` watch
 
 When the run's live verdict allows live play and the mission's consent is not `never`, the harness adds `--live --free-play` and the run directions, and the server offers three more tools. `live_session_start` (`kind`: `trace`, `watch`, `harvest` or `attach`; `reason`) asks the owner first when consent requires it, runs the preflight, backs up the saves, starts the game through the self-test (or attaches to the owner's running copy) and waits for its live link; it blocks until then, so keep any `MCP_TOOL_TIMEOUT` above the mission's `ask_wait_seconds` plus `boot_seconds`. `live_session_status` says whether a session is up and how the last one ended. `live_session_end` (`reason`) ends it. Every other live tool refuses until a session started there is up. See "Live sessions" in `docs/AUTOPILOT.md`.
 
+With a live session and run directions an Autopilot run also offers `read_screen`: two pictures of the game, at least 750 ms apart, each read by the mission's screens model, which must agree on a state of the directions before `session_act` or `live_play` sends anything; `session_confirm` then takes only the state they agreed on. A hazard on screen (an online or store prompt, a sign-in, an anti-cheat warning, an error) ends the live session and the run. The pictures go to the screens model unredacted, so with a cloud model they leave the PC. See "Reading the screen" in `docs/AUTOPILOT.md`.
+
 
 
