@@ -112,23 +112,60 @@ fn open_when_free<T>(
     }
 }
 
-/// The named-pipe link to `\\.\pipe\<name>` (Windows; elsewhere every call fails).
+/// One connection to the game, written once and read once.
+trait Conn: std::io::Read + Write {}
+
+impl<T: std::io::Read + Write> Conn for T {}
+
+/// Opens the link at `path` as a file: the named pipe on Windows.
+fn open_file(path: &str) -> std::io::Result<Box<dyn Conn>> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    Ok(Box::new(f))
+}
+
+/// Opens the link at `path`: a Unix socket there is connected to (the simulated game of
+/// the tests listens on one), anything else is opened as a file.
+#[cfg(unix)]
+fn open_link(path: &str) -> std::io::Result<Box<dyn Conn>> {
+    use std::os::unix::fs::FileTypeExt;
+    if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        return Ok(Box::new(std::os::unix::net::UnixStream::connect(path)?));
+    }
+    open_file(path)
+}
+
+/// Opens the link at `path`: the named pipe.
+#[cfg(not(unix))]
+fn open_link(path: &str) -> std::io::Result<Box<dyn Conn>> {
+    open_file(path)
+}
+
+/// The named-pipe link to `\\.\pipe\<name>`.
+///
+/// On Windows that is the recorder's named pipe. Elsewhere the same name is a path in
+/// the working folder: a Unix socket there is connected to (the simulated game of the
+/// end-to-end tests listens on one), anything else is opened as a file, so with nothing
+/// there every call says no game is there.
 ///
 /// The game answers one client at a time, one request per connection. A request waits
 /// a moment for its turn before it reports that no game is there.
 pub fn pipe_link(name: String) -> LiveLink {
+    path_link(pipe_path(&name))
+}
+
+/// The pipe's path, `\\.\pipe\<name>`: on Windows the named pipe, elsewhere a file name
+/// in the working folder.
+fn pipe_path(name: &str) -> String {
+    format!(r"\\.\pipe\{name}")
+}
+
+/// The link at `path`, as [`pipe_link`] describes it.
+fn path_link(path: String) -> LiveLink {
     Box::new(move |req: &Value| {
-        let path = format!(r"\\.\pipe\{name}");
-        let mut f = open_when_free(
-            || {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-            },
-            PIPE_GONE_WAIT,
-            PIPE_BUSY_WAIT,
-        )
+        let mut f = open_when_free(|| open_link(&path), PIPE_GONE_WAIT, PIPE_BUSY_WAIT)
         .map_err(|e| {
             if pipe_is_busy(&e) {
                 format!(
@@ -1784,5 +1821,79 @@ mod pipe_tests {
         assert!(e.starts_with("no game with the live link at"), "{e}");
         assert!(e.contains(&name), "{e}");
         assert!(started.elapsed() < Duration::from_secs(4), "{e}");
+    }
+
+    /// Away from Windows the pipe's name is a path; a Unix socket there is the game.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_at_the_pipe_path_answers_one_request_per_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        use serde_json::Value;
+
+        use super::{path_link, pipe_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(pipe_path("sledgehammer-live"));
+        let listener = UnixListener::bind(&path).unwrap();
+        let game = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for n in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let mut out = stream;
+                writeln!(out, "{}", json!({ "ok": true, "cmd": req["cmd"], "n": n })).unwrap();
+                // One request per connection: the client closes once it has the answer.
+                let mut more = String::new();
+                assert_eq!(reader.read_line(&mut more).unwrap(), 0, "{more}");
+                seen.push(req);
+            }
+            seen
+        });
+        let mut link = path_link(path.to_str().unwrap().to_owned());
+        assert_eq!(
+            link(&json!({ "cmd": "status" })).unwrap(),
+            json!({ "ok": true, "cmd": "status", "n": 0 })
+        );
+        let read = link(&json!({ "cmd": "read", "addr": 16, "ty": "i32" })).unwrap();
+        assert_eq!(read["n"], 1, "{read}");
+        let seen = game.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                json!({ "cmd": "status" }),
+                json!({ "cmd": "read", "addr": 16, "ty": "i32" })
+            ]
+        );
+
+        // The game is gone and its socket is left behind: no game, at once.
+        assert!(path.exists());
+        let started = Instant::now();
+        let e = link(&json!({ "cmd": "status" })).unwrap_err();
+        assert!(e.starts_with("no game with the live link at"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{e}");
+    }
+
+    /// Anything at the pipe path that is no socket is opened as a file, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_at_the_pipe_path_is_no_socket() {
+        use super::{path_link, pipe_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(pipe_path("sledgehammer-live"));
+        std::fs::write(&path, b"").unwrap();
+        let mut link = path_link(path.to_str().unwrap().to_owned());
+        // The request is written into the file and the empty rest of it is no reply.
+        let e = link(&json!({ "cmd": "status" })).unwrap_err();
+        assert!(e.starts_with("bad reply from the game"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"cmd\":\"status\"}\n"
+        );
     }
 }

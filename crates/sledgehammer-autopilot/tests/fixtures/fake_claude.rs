@@ -28,7 +28,13 @@
 // number on it: band 0's mean colour is the screen's colour (it picks the `screens` line,
 // and goes to `N.colour`), and each further band is a digit, from the thousands down, as
 // a grey of level `digit * 25 + 10` (the nearest digit wins). The digits make a value,
-// written to `N.value` (one picture a line); `{value}` in the answer becomes it.
+// written to `N.value` (one picture a line); `{value}` in the answer becomes it. A band's
+// colour comes from the JPEG blocks that lie wholly inside it, so a block that straddles
+// two bands of a real capture mixes nothing in; a band no block fits in whole takes the
+// blocks whose middle lies in it.
+//
+// The MCP crate's end-to-end test program includes this file as a module and calls `main`
+// for the helper calls with pictures it is started for, so `main` is `pub`.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -46,7 +52,7 @@ fn linger(marker: PathBuf) {
     fs::write(&marker, b"").expect("write lingered mark");
 }
 
-fn main() {
+pub fn main() {
     if let Some(marker) = std::env::var_os("FAKE_CLAUDE_LINGER") {
         linger(PathBuf::from(marker));
         return;
@@ -69,7 +75,9 @@ fn main() {
 
     let file = |ext: &str| -> PathBuf { dir.join(format!("{n}.{ext}")) };
     if let Ok(ms) = fs::read_to_string(file("linger_ms")) {
-        Command::new(std::env::current_exe().expect("own path"))
+        // The copy is meant to outlive this process, so nobody waits for it.
+        #[allow(clippy::zombie_processes)]
+        let _lingering = Command::new(std::env::current_exe().expect("own path"))
             .env("FAKE_CLAUDE_LINGER", file("lingered"))
             .env("FAKE_CLAUDE_LINGER_MS", ms.trim())
             .stdin(Stdio::null())
@@ -79,7 +87,9 @@ fn main() {
             .expect("start the lingering copy");
     }
     if let Ok(ms) = fs::read_to_string(file("sleep_ms")) {
-        std::thread::sleep(std::time::Duration::from_millis(ms.trim().parse().unwrap_or(0)));
+        std::thread::sleep(std::time::Duration::from_millis(
+            ms.trim().parse().unwrap_or(0),
+        ));
     }
     if let Ok(lines) = fs::read_to_string(file("append")) {
         let journal = cwd.join("journal.jsonl");
@@ -171,20 +181,25 @@ fn main() {
 
 // ---- a helper call with pictures ----
 
+/// What a helper call reads from one picture: its screen colour, and with `bands` the
+/// value the digits make.
+type Picture = ([u8; 3], Option<u32>);
+
 /// Checks a stream-json helper call and returns, for each picture, its mean colour (or
 /// with `bands`, band 0's colour and the value the other bands' digits make).
-fn pictures(
-    args: &[String],
-    stdin: &str,
-    bands: Option<usize>,
-) -> Result<Vec<([u8; 3], Option<u32>)>, String> {
+fn pictures(args: &[String], stdin: &str, bands: Option<usize>) -> Result<Vec<Picture>, String> {
     let has = |a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
     if !has("--output-format", "stream-json") || !args.iter().any(|a| a == "--verbose") {
-        return Err("--input-format stream-json needs --output-format stream-json and --verbose".into());
+        return Err(
+            "--input-format stream-json needs --output-format stream-json and --verbose".into(),
+        );
     }
     let lines: Vec<&str> = stdin.lines().filter(|l| !l.trim().is_empty()).collect();
     let [line] = lines[..] else {
-        return Err(format!("expected one user line on stdin, got {}", lines.len()));
+        return Err(format!(
+            "expected one user line on stdin, got {}",
+            lines.len()
+        ));
     };
     for part in [
         r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"#,
@@ -235,7 +250,12 @@ fn screen_answer(dir: &std::path::Path, colour: [u8; 3]) -> Option<String> {
             .filter_map(|_| parts.next().and_then(|p| p.parse().ok()))
             .collect();
         let answer = parts.next().unwrap_or("").trim();
-        if rgb.len() == 3 && rgb.iter().zip(colour).all(|(a, b)| (a - i32::from(b)).abs() <= 12) {
+        if rgb.len() == 3
+            && rgb
+                .iter()
+                .zip(colour)
+                .all(|(a, b)| (a - i32::from(b)).abs() <= 12)
+        {
             return Some(answer.to_owned());
         }
     }
@@ -337,7 +357,10 @@ impl Bits<'_> {
         for l in 1..=16 {
             code = (code << 1) | self.bit()?;
             if code <= h.maxcode[l] {
-                return h.vals.get((h.valptr[l] + code - h.mincode[l]) as usize).copied();
+                return h
+                    .vals
+                    .get((h.valptr[l] + code - h.mincode[l]) as usize)
+                    .copied();
             }
         }
         None
@@ -383,23 +406,38 @@ fn mean_colour(jpeg: &[u8]) -> Result<[u8; 3], String> {
     Ok(rgb(&means))
 }
 
-/// The mean colour of each of `bands` vertical bands of equal width, from the blocks
-/// whose middle lies in the band.
+/// The mean colour of each of `bands` vertical bands of equal width: from the blocks that
+/// lie wholly inside the band when it has any, else from the blocks whose middle lies in
+/// it.
 fn band_colours(jpeg: &[u8], bands: usize) -> Result<Vec<[u8; 3]>, String> {
     let b = blocks(jpeg)?;
+    let band_of = |x: usize| (x * bands / b.width).min(bands - 1);
     let mut out = Vec::new();
     for band in 0..bands {
         let mut means = Vec::new();
         for list in &b.comps {
-            let inside: Vec<f64> = list
+            let shown: Vec<&(usize, usize, usize, f64)> = list
                 .iter()
-                .filter(|(left, top, w, _)| {
-                    *left < b.width
-                        && *top < b.height
-                        && ((left + w / 2) * bands / b.width).min(bands - 1) == band
+                .filter(|(left, top, _, _)| *left < b.width && *top < b.height)
+                .collect();
+            // A block covers its pixels from `left` up to its width, cut at the picture's
+            // right edge.
+            let whole: Vec<f64> = shown
+                .iter()
+                .filter(|(left, _, w, _)| {
+                    band_of(*left) == band && band_of((left + w).min(b.width) - 1) == band
                 })
                 .map(|k| k.3)
                 .collect();
+            let inside = if whole.is_empty() {
+                shown
+                    .iter()
+                    .filter(|(left, _, w, _)| band_of(left + w / 2) == band)
+                    .map(|k| k.3)
+                    .collect()
+            } else {
+                whole
+            };
             if inside.is_empty() {
                 return Err(format!("band {band} of {bands} holds no block"));
             }
@@ -442,7 +480,9 @@ fn blocks(jpeg: &[u8]) -> Result<Blocks, String> {
             continue;
         }
         let len = be(&jpeg[pos + 2..]);
-        let seg = jpeg.get(pos + 4..pos + 2 + len).ok_or("a JPEG segment is cut")?;
+        let seg = jpeg
+            .get(pos + 4..pos + 2 + len)
+            .ok_or("a JPEG segment is cut")?;
         match marker {
             0xDB => {
                 let mut i = 0;
@@ -542,11 +582,7 @@ fn blocks(jpeg: &[u8]) -> Result<Blocks, String> {
                         } else {
                             (comps[ci].1.max(1), comps[ci].2.max(1))
                         };
-                        let (sx, sy) = if n == 1 {
-                            (1, 1)
-                        } else {
-                            (hmax / h, vmax / v)
-                        };
+                        let (sx, sy) = if n == 1 { (1, 1) } else { (hmax / h, vmax / v) };
                         for j in 0..per[ci.min(per.len() - 1)] {
                             let s = bits.decode(dct).ok_or_else(cut)?;
                             pred[ci] += extend(bits.bits(s).ok_or_else(cut)?, s);

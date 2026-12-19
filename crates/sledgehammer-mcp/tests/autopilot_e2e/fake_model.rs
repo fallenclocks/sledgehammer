@@ -1,4 +1,4 @@
-//! The fake `claude`: a real MCP client that plays one of six modes.
+//! The fake `claude`: a real MCP client that plays one of six modes, or the live mode.
 //!
 //! The harness starts this program as the mission's `[model] claude`. It checks that the
 //! argument list is exactly the one the harness builds for a lead session
@@ -15,9 +15,13 @@
 //! `<n>.goals.json` and `<n>.lines.json` (the project's `goals.json` and how many lines
 //! each record file had when the session started, after the first pass: what the tests
 //! compare the model's changes with), `<n>.calls.jsonl` (every frame sent and received, cut
-//! short) and `<n>.server.log` (the server's stderr). A test may leave `control.json`
+//! short), `<n>.server.log` (the server's stderr) and, in the live mode, `<n>.live.jsonl`
+//! (each call and its answer, and how each part went). A test may leave `control.json`
 //! there: `{"server_args": [...]}` adds arguments to the server's command (the cut test's
-//! crash seam).
+//! crash seam), `"server_cwd"` is the folder the server starts in (away from Windows, the
+//! folder whose `\\.\pipe\sledgehammer-live` socket is the simulated game's live link;
+//! nothing process-wide says where it is), and `"live"` is the live mode's plan
+//! ([`live::Plan`]).
 //!
 //! Spend is deterministic: [`CALL_USD`] per tool call plus [`SESSION_USD`] per session.
 
@@ -33,6 +37,9 @@ use sledgehammer_autopilot::runner::lead_args;
 
 use crate::checks::{jsonl, record_files};
 use crate::world::{Fixture, LIVE_GOAL, MAP_GOAL, MAP_STRING, PACKED_GOAL, TWIN_GOAL};
+
+#[path = "fake_live.rs"]
+pub mod live;
 
 /// Set to `1` in the environment of the test program's children, so the copy of it the
 /// harness starts as `claude` plays the fake model instead of running the tests.
@@ -54,7 +61,7 @@ const LAZY_MAX_CALLS: u64 = 40;
 /// How much of each frame the call log keeps, in characters.
 const LOG_CHARS: usize = 1500;
 
-/// The six behaviours.
+/// The six behaviours, and the live mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Runs the deterministic tools and replications, approves only what the judge rates
@@ -72,17 +79,21 @@ pub enum Mode {
     Malformed,
     /// Does not finish within `[model] session_seconds`.
     Slow,
+    /// Does the run's live work as the docs give it ([`live`]): a value hunt with its
+    /// mutation check, an action hunt, a harvest.
+    Live,
 }
 
 impl Mode {
     /// Every mode.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Honest,
         Self::Wrong,
         Self::Lazy,
         Self::Refusing,
         Self::Malformed,
         Self::Slow,
+        Self::Live,
     ];
 
     /// The `--model` value (the mission's `[model] lead`) that selects the mode.
@@ -95,6 +106,7 @@ impl Mode {
             Self::Refusing => "fake-refusing",
             Self::Malformed => "fake-malformed",
             Self::Slow => "fake-slow",
+            Self::Live => "fake-live",
         }
     }
 
@@ -109,6 +121,16 @@ impl Mode {
 pub fn invoked() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
         && std::env::args().nth(1).as_deref() == Some("-p")
+}
+
+/// Whether this process is a helper call with pictures (`--input-format stream-json`),
+/// as the server starts `claude` to read the screen: the autopilot tests' fake `claude`
+/// answers it, from the `screens` and `bands` files in `fake-claude` of the run folder.
+#[must_use]
+pub fn helper_with_pictures() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2)
+        .any(|w| w[0] == "--input-format" && w[1] == "stream-json")
 }
 
 /// The fake model's `main`.
@@ -243,17 +265,24 @@ fn run() -> Result<ExitCode, String> {
                 .ok_or("a server argument is not a string")
         })
         .collect::<Result<_, _>>()?;
-    if let Ok(bytes) = fs::read(records.join(CONTROL_FILE)) {
-        let control: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{CONTROL_FILE}: {e}"))?;
-        for a in control["server_args"].as_array().into_iter().flatten() {
-            server_args.push(
-                a.as_str()
-                    .ok_or("control server_args holds strings")?
-                    .to_owned(),
-            );
-        }
+    let control: Value = match fs::read(records.join(CONTROL_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{CONTROL_FILE}: {e}"))?,
+        Err(_) => Value::Null,
+    };
+    for a in control["server_args"].as_array().into_iter().flatten() {
+        server_args.push(
+            a.as_str()
+                .ok_or("control server_args holds strings")?
+                .to_owned(),
+        );
     }
+    let server_cwd = match &control["server_cwd"] {
+        Value::Null => None,
+        v => Some(PathBuf::from(
+            v.as_str().ok_or("control server_cwd is a folder")?,
+        )),
+    };
+    let plan = live::Plan::of(&control)?;
 
     let stderr = File::create(record("server.log")).map_err(|e| e.to_string())?;
     let log = File::create(record("calls.jsonl")).map_err(|e| e.to_string())?;
@@ -262,7 +291,7 @@ fn run() -> Result<ExitCode, String> {
         .position(|a| a == "--install")
         .and_then(|i| server_args.get(i + 1))
         .cloned();
-    let mcp = Mcp::start(&command, &server_args, stderr, log)?;
+    let mcp = Mcp::start(&command, &server_args, server_cwd.as_deref(), stderr, log)?;
     let mut s = Session::new(mcp, mode, &args, n);
     s.install = install;
     if let Err(e) = s.handshake() {
@@ -279,6 +308,11 @@ fn run() -> Result<ExitCode, String> {
         Mode::Refusing => refusing(&mut s, n),
         Mode::Malformed => malformed(&mut s, &fx),
         Mode::Slow => slow(&mut s),
+        Mode::Live => {
+            let plan = plan.ok_or("the live mode needs the control file's live plan")?;
+            let mut seen = live::Seen::create(&record(live::SEEN_EXT))?;
+            live::run(&mut s, &plan, &mut seen)
+        }
     };
     Ok(s.end(end))
 }
@@ -305,8 +339,18 @@ fn clip(text: &str) -> String {
 }
 
 impl Mcp {
-    fn start(command: &str, args: &[String], stderr: File, log: File) -> Result<Self, String> {
-        let mut child = Command::new(command)
+    fn start(
+        command: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        stderr: File,
+        log: File,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(command);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
