@@ -12,9 +12,9 @@
 //!   check that only sees signatures, so approving one is a wrong approval;
 //! * three goals have no lead and no answer.
 //!
-//! The leads start with the signatures `goals auto-sig` writes, checked on the build, as
-//! the deterministic first pass leaves them. Replications and the judge are the model's
-//! work.
+//! The leads start with the signatures `goals auto-sig` writes, checked on the build. A
+//! run's own first pass then verifies them, runs the replications the judge suggests and
+//! judges every lead before the model's first session; the rest is the model's work.
 //!
 //! The answer key `answer-key.json` (`sledgehammer.autopilot-fixture-key/1`) stays next
 //! to the project, never inside it, and the model has no file access. [`crate::score`]

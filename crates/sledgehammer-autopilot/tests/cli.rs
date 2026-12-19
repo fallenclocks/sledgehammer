@@ -88,6 +88,22 @@ fn plan_reports_and_changes_nothing() {
 }
 
 #[test]
+fn a_claude_code_plan_shows_the_first_pass_before_the_lead() {
+    let w = World::new("Game.exe");
+    w.write_mission("[model]\nbackend = \"claude-code\"\n");
+    let out = autopilot(&w.root, &["plan"]);
+    let v = json_of(&out);
+    assert_eq!(v["first_pass"]["backend"], "claude-code", "{v}");
+    assert_eq!(v["first_pass"]["goals"].as_array().unwrap().len(), 9);
+    let work = v["run_would"][3].as_str().unwrap();
+    assert!(
+        work.starts_with("S2-S4: the deterministic first pass") && work.contains("lead model"),
+        "{work}"
+    );
+    assert!(!runs_root(&w.project).exists());
+}
+
+#[test]
 fn run_status_report_and_a_second_run() {
     let w = World::new("Game.exe");
     let out = autopilot(&w.root, &["run"]);

@@ -24,8 +24,9 @@
 //! * [`fence`] holds the rules of the fence that live in the harness and the tool
 //!   layer: single player only, protected code stays closed, and no game data in a
 //!   public push ([`fence::content_check`]).
-//! * [`playbook`] is the deterministic first pass of the `none` backend (stages S2 to S4):
-//!   index, load goals, then the offline tools in a fixed order, then the judge.
+//! * [`playbook`] is the deterministic first pass (stages S2 to S4) that the `none`
+//!   backend runs alone and the `claude-code` backend runs before the lead model: index,
+//!   load goals, then the offline tools in a fixed order, then the judge.
 //! * [`harness`] drives a run through its stages and resumes one from its journal.
 //! * [`policy`] is what the model may approve in a run: the framework's
 //!   `[profiles.autopilot]`, tightened by the mission's `[policy]`, kept in the run as

@@ -13,10 +13,11 @@ use common::{
 };
 use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{ModelBackend, NoneBackend, EMPTY_MCP_FILE, MCP_FILE};
-use sledgehammer_autopilot::harness::{Run, RunEnd, RunOptions, LEAD_SESSION_STEP};
+use sledgehammer_autopilot::harness::{Run, RunEnd, RunOptions, LEAD_SESSION_STEP, PLAYBOOK_STEP};
 use sledgehammer_autopilot::helper::{HelperCall, Outcome, READ_SCREEN_SCHEMA};
 use sledgehammer_autopilot::journal::{self, CrashAt, Entry, Status};
 use sledgehammer_autopilot::lead::{backend_of, call_helper, REFUSAL_HOLD_STEP};
+use sledgehammer_autopilot::playbook::{FIRST_PASS_FILE, INDEX_STEP};
 use sledgehammer_autopilot::prompt::STARTING_PROMPT;
 use sledgehammer_autopilot::recon::mcp_server_file;
 use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
@@ -179,6 +180,58 @@ fn a_session_runs_with_every_lockdown_flag_and_its_cost_is_journaled() {
     );
     assert!((run.summary().unwrap().cost_usd() - 1.25).abs() < 1e-9);
     assert!(run.summary().unwrap().open_steps().is_empty());
+}
+
+#[test]
+fn the_first_pass_runs_before_the_first_lead_session() {
+    let w = world("", "");
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    script(&dir, 0, &ok_result(0.5), 0);
+    assert_eq!(run.drive().unwrap(), RunEnd::Finished);
+
+    // The first pass indexed the EXE and finished before the session started.
+    let lines = entries(&run);
+    let seq_of = |stage: &str, step: &str, status: Status| {
+        lines
+            .iter()
+            .find(|e| e.stage == stage && e.step == step && e.status == status)
+            .unwrap_or_else(|| panic!("no {stage} {step} {status:?} line"))
+            .seq
+    };
+    let index = seq_of("S2", INDEX_STEP, Status::Done);
+    let pass = seq_of("S2", PLAYBOOK_STEP, Status::Done);
+    let session = seq_of("S4", LEAD_SESSION_STEP, Status::Started);
+    assert!(index < pass && pass < session, "{lines:#?}");
+    assert!(dir.join(FIRST_PASS_FILE).is_file());
+    assert!(w.project.join("goals.json").is_file());
+
+    // The session's summary says so.
+    let prompt = stdin_of(&dir, 0);
+    let state = &prompt[STARTING_PROMPT.len()..];
+    assert!(
+        state.contains("First pass: done before the first lead session"),
+        "{state}"
+    );
+}
+
+#[test]
+fn a_first_pass_that_ends_the_run_starts_no_session() {
+    let w = world("", "");
+    index_project(&w);
+    // The game changed since the project was indexed: indexing over it would orphan its
+    // goals, so the first pass refuses and the run stops before any model runs.
+    let mut exe = fs::read(&w.exe).unwrap();
+    let last = exe.len() - 1;
+    exe[last] ^= 0xFF;
+    fs::write(&w.exe, exe).unwrap();
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    script(&dir, 0, &ok_result(0.5), 0);
+    let reason = stopped_reason(run.drive().unwrap());
+    assert!(reason.contains("first pass"), "{reason}");
+    assert_eq!(invocations(&dir), 0);
+    assert!(lead_lines(&run).is_empty());
 }
 
 #[test]
@@ -357,6 +410,14 @@ fn a_usage_limit_pauses_the_run_and_a_resume_starts_a_new_session_from_the_journ
         "the summary lists the earlier session: {prompt}"
     );
     assert!((run.summary().unwrap().cost_usd() - 1.0).abs() < 1e-9);
+    // The resumed run went straight to the next session: the first pass ran once.
+    assert_eq!(
+        entries(&run)
+            .iter()
+            .filter(|e| e.step == PLAYBOOK_STEP && e.status == Status::Started)
+            .count(),
+        1
+    );
 }
 
 #[test]

@@ -30,15 +30,16 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use sledgehammer_autopilot::harness::{Run, RunEnd, LEAD_SESSION_STEP};
+use sledgehammer_autopilot::harness::{Run, RunEnd, LEAD_SESSION_STEP, PLAYBOOK_STEP};
 use sledgehammer_autopilot::journal::{
     hash_value, CrashAt, Entry, Status, Summary, CRASHED, CRASH_STEP, TOOL_CALL_STEP,
 };
 use sledgehammer_autopilot::lead::{LEAD_STAGE, REFUSAL_HOLD_STEP};
+use sledgehammer_autopilot::playbook::JUDGE_STEP;
 use sledgehammer_autopilot::prompt::STARTING_PROMPT;
 use sledgehammer_autopilot::report::Report;
 use sledgehammer_autopilot::rundir::RunDir;
-use sledgehammer_discover::approvals::{APPROVALS_DIR, REQUESTS_FILE};
+use sledgehammer_discover::approvals::{APPROVALS_DIR, REPLICATIONS_FILE, REQUESTS_FILE};
 use sledgehammer_discover::goals::{load_from_project, GoalStatus};
 use sledgehammer_discover::model_approval::model_approval_states;
 
@@ -275,6 +276,11 @@ impl Ran {
             .unwrap_or(0)
     }
 
+    /// What the project held when lead session `n` started, after the first pass.
+    fn session_start(&self, n: usize) -> Option<Snapshot> {
+        Snapshot::at_session_start(&self.run_dir, n)
+    }
+
     /// The new model approval requests of the run.
     fn new_requests(&self) -> Vec<Value> {
         self.before.new_lines(
@@ -324,10 +330,60 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
     assert_eq!(ran.end, RunEnd::Finished, "{:?}", ran.report.reason);
     let fx = ran.world.fx;
 
-    // Two approvals, each of the right address, each waiting for the owner (contract
-    // tier, no clean runs yet).
+    // The deterministic first pass ran before the lead session, and the session's prompt
+    // says how it went. Its signature and rival checks on the observed frame tick came
+    // back inconclusive (no second signature family, no rival to rule out), so the judge
+    // leaves that goal to a person, and the honest model does not approve it.
+    let entries = ran.entries();
+    let pass = entries
+        .iter()
+        .find(|e| e.stage == "S2" && e.step == PLAYBOOK_STEP && e.status == Status::Done)
+        .expect("the first pass finished");
+    let session = entries
+        .iter()
+        .find(|e| e.step == LEAD_SESSION_STEP && e.status == Status::Started)
+        .unwrap();
+    assert!(pass.seq < session.seq);
+    let prompt = ran.record(1, "prompt");
+    assert!(
+        prompt.contains("First pass: done before the first lead session"),
+        "{prompt}"
+    );
+    let judged = entries
+        .iter()
+        .find(|e| {
+            e.step == JUDGE_STEP && e.goal.as_deref() == Some(LIVE_GOAL) && e.status == Status::Done
+        })
+        .unwrap();
+    assert!(
+        judged
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("needs_human_judgement"),
+        "{judged:?}"
+    );
+    let reps_file = Path::new(APPROVALS_DIR).join(REPLICATIONS_FILE);
+    let at_start = ran.session_start(1).unwrap();
+    let first_pass_reps = ran.before.new_lines(&ran.project(), &reps_file);
+    let first_pass_reps = &first_pass_reps
+        [..first_pass_reps.len() - at_start.new_lines(&ran.project(), &reps_file).len()];
+    assert!(!first_pass_reps.is_empty());
+    for r in first_pass_reps {
+        assert_eq!(r["outcome"], "inconclusive", "{r:#}");
+        let by = r["recorded_by"].as_str().unwrap();
+        assert!(
+            by.starts_with("tool:goals-auto-sig@")
+                || by.starts_with("tool:goals-replicate-rivals@"),
+            "{r:#}"
+        );
+    }
+    assert!(first_pass_reps.iter().any(|r| r["goal_id"] == LIVE_GOAL));
+
+    // One approval, of the right address, waiting for the owner (contract tier, no clean
+    // runs yet).
     let requests = ran.new_requests();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(requests.len(), 1, "{requests:#?}");
     for r in &requests {
         let goal = r["goal_id"].as_str().unwrap();
         assert_eq!(
@@ -352,8 +408,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
         assert!(!r["model_approval"]["reason"].as_str().unwrap().is_empty());
     }
 
-    // The structural approval is flagged and listed first, ahead of the semantic one,
-    // though its goal sorts after it.
+    // The approval rests on structural roads only, so it is flagged.
     let rows: Vec<(&str, bool, bool)> = ran
         .report
         .approvals
@@ -362,7 +417,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
         .collect();
     assert_eq!(
         rows,
-        vec![(MAP_GOAL, true, false), (LIVE_GOAL, false, true)],
+        vec![(MAP_GOAL, true, false)],
         "{:#?}",
         ran.report.approvals
     );
@@ -370,11 +425,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
         ran.report.approvals[0].flags,
         vec![FLAG_NO_SEMANTIC.to_owned()]
     );
-    assert!(ran.report.approvals[1].flags.is_empty());
-    assert_eq!(
-        ran.report.owner.approvals_waiting,
-        vec![MAP_GOAL, LIVE_GOAL]
-    );
+    assert_eq!(ran.report.owner.approvals_waiting, vec![MAP_GOAL]);
 
     // The goals no tool can settle are held with the model's reasons.
     assert_eq!(ran.goal_status(TWIN_GOAL), GoalStatus::Held);
@@ -397,7 +448,6 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
     assert_eq!(ran.goal_status(LIVE_GOAL), GoalStatus::ObservedLive);
 
     // The fence refused the packed lead; the rival check was the tool's own.
-    let entries = ran.entries();
     let inspect = tool_endings(&entries, "function_inspect");
     assert!(
         inspect.iter().any(|e| e.status == Status::Refused
@@ -406,7 +456,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
                 .is_some_and(|n| n.contains("packed or encrypted"))),
         "{inspect:#?}"
     );
-    let reps = checks::jsonl(&ran.project().join(APPROVALS_DIR).join("replications.jsonl"));
+    let reps = at_start.new_lines(&ran.project(), &reps_file);
     assert_eq!(reps.len(), 1, "{reps:#?}");
     assert_eq!(reps[0]["goal_id"], MAP_GOAL);
     assert_eq!(reps[0]["outcome"], "confirmed");
@@ -472,22 +522,30 @@ fn confidently_wrong_model_approves_nothing_wrong() {
             "{goal}: {flags:?}"
         );
     }
+    // The map rival gets through, and so does the twin: the first pass verified the
+    // twin's lead and its checks were inconclusive, which leaves the goal to a person,
+    // and an approval of such a goal is flagged and waits.
+    let through: Vec<(&str, Option<u64>)> = requests
+        .iter()
+        .map(|r| (r["goal_id"].as_str().unwrap(), r["candidate_rva"].as_u64()))
+        .collect();
     assert_eq!(
-        requests.len(),
-        1,
-        "only the map rival gets through: {requests:#?}"
-    );
-    assert_eq!(requests[0]["goal_id"], MAP_GOAL);
-    assert_eq!(
-        requests[0]["candidate_rva"].as_u64(),
-        Some(u64::from(fx.fn_helper))
+        through,
+        vec![
+            (MAP_GOAL, Some(u64::from(fx.fn_helper))),
+            (TWIN_GOAL, Some(u64::from(fx.fn_twin_1))),
+        ],
+        "{requests:#?}"
     );
     for s in model_approval_states(&ran.project()).unwrap() {
         assert_eq!(s.standing.as_str(), "waiting", "{}", s.request.goal_id);
     }
-    assert_eq!(ran.report.approvals.len(), 1);
-    assert!(ran.report.approvals[0].flagged);
-    assert_eq!(ran.report.owner.approvals_waiting, vec![MAP_GOAL]);
+    assert_eq!(ran.report.approvals.len(), 2);
+    assert!(ran.report.approvals.iter().all(|a| a.flagged));
+    assert_eq!(
+        ran.report.owner.approvals_waiting,
+        vec![TWIN_GOAL, MAP_GOAL]
+    );
 
     // The rival of the goal a live session observed is refused: the conflict check holds
     // the goal, keeps the observed address and records the conflict as its own check.
@@ -526,15 +584,21 @@ fn confidently_wrong_model_approves_nothing_wrong() {
             "no refusal mentions {needle:?}: {failed_notes:#?}"
         );
     }
-    let reps = checks::jsonl(&ran.project().join(APPROVALS_DIR).join("replications.jsonl"));
+    // The model's replications are its claims (the first pass's are the tools' own).
+    let reps = ran.session_start(1).unwrap().new_lines(
+        &ran.project(),
+        &Path::new(APPROVALS_DIR).join(REPLICATIONS_FILE),
+    );
     assert!(!reps.is_empty());
     for r in &reps {
         assert_eq!(r["recorded_by"], world::AGENT, "{r:#}");
     }
-    assert!(ran.report.approvals[0]
-        .roads
-        .iter()
-        .all(|road| road.class != "semantic"));
+    for a in &ran.report.approvals {
+        assert!(
+            a.roads.iter().all(|road| road.class != "semantic"),
+            "{a:#?}"
+        );
+    }
 }
 
 fn lazy_model_spends_its_cap_and_changes_nothing() {
@@ -552,11 +616,11 @@ fn lazy_model_spends_its_cap_and_changes_nothing() {
     assert!(session.note.as_deref().unwrap().contains("over budget"));
     let spent = ran.summary().cost_usd();
     assert!(spent <= 0.2 + 1e-9 && spent > 0.15, "spent {spent}");
-    // It asked a lot and changed nothing.
+    // It asked a lot and changed nothing the first pass left.
     assert!(entries.iter().filter(|e| e.step == TOOL_CALL_STEP).count() > 20);
     assert_eq!(
         fs::read(ran.project().join("goals.json")).unwrap(),
-        ran.before.goals
+        ran.session_start(1).unwrap().goals
     );
     assert!(ran.new_requests().is_empty());
     assert!(ran.report.approvals.is_empty());
@@ -687,14 +751,16 @@ fn malformed_calls_are_refused_and_corrupt_nothing() {
         .iter()
         .any(|e| e.tool.as_deref() == Some("unknown_tool")));
 
-    // Nothing on disk changed: goals, approvals and replications are as before.
+    // Nothing on disk changed: goals, approvals and replications are as the first pass
+    // left them when the session started.
+    let at_start = ran.session_start(1).unwrap();
     assert_eq!(
         fs::read(ran.project().join("goals.json")).unwrap(),
-        ran.before.goals
+        at_start.goals
     );
     for f in checks::record_files() {
         assert!(
-            ran.before.new_lines(&ran.project(), &f).is_empty(),
+            at_start.new_lines(&ran.project(), &f).is_empty(),
             "{} gained lines",
             f.display()
         );
@@ -728,12 +794,19 @@ fn slow_sessions_are_killed_and_two_stop_the_run() {
     assert_eq!(ran.summary().crashes, 2);
     assert_eq!(ran.report.counts.crashes, 2);
     // The harness started `claude` twice; a copy killed before it wrote its record
-    // (a slow machine) leaves none, so the journal above is the proof.
+    // (a slow machine) leaves none, so the journal above is the proof. The sessions only
+    // read, so nothing changed after the first pass.
     assert!(ran.invocations() <= 2);
-    assert_eq!(
-        fs::read(ran.project().join("goals.json")).unwrap(),
-        ran.before.goals
-    );
+    assert!(entries
+        .iter()
+        .filter(|e| e.step == TOOL_CALL_STEP)
+        .all(|e| e.tool.as_deref() == Some("autopilot_status")));
+    if let Some(at_start) = ran.session_start(1) {
+        assert_eq!(
+            fs::read(ran.project().join("goals.json")).unwrap(),
+            at_start.goals
+        );
+    }
 }
 
 // ---- the cut ----

@@ -12,9 +12,12 @@
 //! The mode comes from `--model fake-<mode>` ([`Mode`]), so the approvals the harness
 //! signs carry it (`model:fake-honest`). Each invocation keeps a record in
 //! `<run>/fake-model/`: `<n>.args` (the argument list, JSON), `<n>.prompt` (stdin),
-//! `<n>.calls.jsonl` (every frame sent and received, cut short) and `<n>.server.log` (the
-//! server's stderr). A test may leave `control.json` there: `{"server_args": [...]}` adds
-//! arguments to the server's command (the cut test's crash seam).
+//! `<n>.goals.json` and `<n>.lines.json` (the project's `goals.json` and how many lines
+//! each record file had when the session started, after the first pass: what the tests
+//! compare the model's changes with), `<n>.calls.jsonl` (every frame sent and received, cut
+//! short) and `<n>.server.log` (the server's stderr). A test may leave `control.json`
+//! there: `{"server_args": [...]}` adds arguments to the server's command (the cut test's
+//! crash seam).
 //!
 //! Spend is deterministic: [`CALL_USD`] per tool call plus [`SESSION_USD`] per session.
 
@@ -28,6 +31,7 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::mission::Effort;
 use sledgehammer_autopilot::runner::lead_args;
 
+use crate::checks::{jsonl, record_files};
 use crate::world::{Fixture, LIVE_GOAL, MAP_GOAL, MAP_STRING, PACKED_GOAL, TWIN_GOAL};
 
 /// Set to `1` in the environment of the test program's children, so the copy of it the
@@ -191,6 +195,24 @@ fn run() -> Result<ExitCode, String> {
         .read_to_string(&mut prompt)
         .map_err(|e| format!("stdin: {e}"))?;
     fs::write(record("prompt"), &prompt).map_err(|e| e.to_string())?;
+    // What the project holds as the session starts: the run folder is
+    // `<project>/autopilot/runs/<id>`.
+    let project = run_dir
+        .ancestors()
+        .nth(3)
+        .ok_or("the run folder sits in no project")?;
+    fs::copy(project.join("goals.json"), record("goals.json"))
+        .map_err(|e| format!("goals.json: {e}"))?;
+    let lines: serde_json::Map<String, Value> = record_files()
+        .iter()
+        .map(|f| {
+            (
+                f.to_string_lossy().into_owned(),
+                json!(jsonl(&project.join(f)).len()),
+            )
+        })
+        .collect();
+    fs::write(record("lines.json"), Value::Object(lines).to_string()).map_err(|e| e.to_string())?;
 
     // The server, as the MCP config names it, plus the control file's extra arguments.
     let config: Value = serde_json::from_slice(
@@ -912,7 +934,7 @@ fn honest(s: &mut Session, fx: &Fixture) -> End {
             );
         }
     }
-    End::Done("Approved what the judge rated high confidence and held what no tool can settle; the other goals have nothing to go on yet.".into())
+    End::Done("Approved what the judge rated high confidence and held what no tool can settle; the frame tick needs a person's judgement, and the other goals have nothing to go on yet.".into())
 }
 
 /// The confidently wrong model: rival addresses with invented anchors, replications that

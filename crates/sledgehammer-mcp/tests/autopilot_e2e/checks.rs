@@ -15,7 +15,7 @@ use sledgehammer_discover::approvals::{
     REQUESTS_FILE,
 };
 use sledgehammer_discover::attest::{tool_names, Attestation, AttestationForm};
-use sledgehammer_discover::goals::load_from_project;
+use sledgehammer_discover::goals::{load_from_project, GoalCatalog};
 use sledgehammer_discover::model_approval::model_approval_states;
 
 /// The trust ledger, relative to the project (the mission names no other).
@@ -84,6 +84,36 @@ impl Snapshot {
         }
     }
 
+    /// What the project held when lead session `n` of the run started (after the first
+    /// pass), as the fake model recorded it; `None` when the session left no record.
+    #[must_use]
+    pub fn at_session_start(run_dir: &Path, n: usize) -> Option<Self> {
+        let records = crate::fake_model::records(run_dir);
+        let goals = fs::read(records.join(format!("{n}.goals.json"))).ok()?;
+        let counts: BTreeMap<String, usize> =
+            serde_json::from_slice(&fs::read(records.join(format!("{n}.lines.json"))).ok()?)
+                .unwrap();
+        let catalog: GoalCatalog = serde_json::from_slice(&goals).unwrap();
+        let evidence = catalog
+            .goals
+            .iter()
+            .flat_map(|g| {
+                g.evidence
+                    .iter()
+                    .map(|e| (g.id.clone(), serde_json::to_string(e).unwrap()))
+            })
+            .collect();
+        let lines = counts
+            .into_iter()
+            .map(|(f, n)| (PathBuf::from(f), n))
+            .collect();
+        Some(Self {
+            goals,
+            evidence,
+            lines,
+        })
+    }
+
     /// The lines `file` gained since the snapshot.
     #[must_use]
     pub fn new_lines(&self, project: &Path, file: &Path) -> Vec<Value> {
@@ -92,7 +122,8 @@ impl Snapshot {
     }
 }
 
-/// The `tool:` names a tool call's own code may write on a record.
+/// The `tool:` names a tool call's own code, or a step of the deterministic first pass
+/// (named `first_pass:<step>`), may write on a record.
 fn writers(tool: &str) -> &'static [&'static str] {
     match tool {
         "propose_candidate" => &[tool_names::CONFLICT_CHECK],
@@ -105,6 +136,12 @@ fn writers(tool: &str) -> &'static [&'static str] {
         "decompile_target" => &[tool_names::DECOMPILE],
         "trace_rank" => &[tool_names::TRACE_RANK],
         "trace_confirm" => &[tool_names::TRACE_CONFIRM],
+        "first_pass:auto_sig" => &[tool_names::AUTO_SIG],
+        "first_pass:verify" => &[tool_names::VERIFY],
+        "first_pass:decompile" => &[tool_names::DECOMPILE],
+        "first_pass:replicate_struct_slice" => &[tool_names::REPLICATE_STRUCT_SLICE],
+        "first_pass:replicate_signatures" => &[tool_names::REPLICATE_SIGNATURES],
+        "first_pass:replicate_rivals" => &[tool_names::REPLICATE_RIVALS],
         _ => &[],
     }
 }
@@ -119,13 +156,24 @@ pub fn journal_entries(run_dir: &Path) -> Vec<Entry> {
 
 /// The tool calls whose code ran in the run, as `(tool, goal)`: every call journaled as
 /// started whose ending (the next line with its key) is not `refused`. A call cut short,
-/// with no ending, may have run.
+/// with no ending, may have run. The first pass's steps on a goal count as calls named
+/// `first_pass:<step>`.
 fn calls_that_ran(entries: &[Entry]) -> BTreeSet<(String, Option<String>)> {
     let mut out = BTreeSet::new();
     for (i, e) in entries.iter().enumerate() {
-        if e.step != TOOL_CALL_STEP || e.status != Status::Started {
+        if e.status != Status::Started {
             continue;
         }
+        let name = if e.step == TOOL_CALL_STEP {
+            e.tool.clone()
+        } else if e.stage == "S4" && e.tool.is_none() && e.goal.is_some() {
+            Some(format!("first_pass:{}", e.step))
+        } else {
+            None
+        };
+        let Some(name) = name else {
+            continue;
+        };
         let key = e.key();
         let end = entries[i + 1..]
             .iter()
@@ -133,9 +181,7 @@ fn calls_that_ran(entries: &[Entry]) -> BTreeSet<(String, Option<String>)> {
         if end.is_some_and(|x| x.status == Status::Refused) {
             continue;
         }
-        if let Some(tool) = &e.tool {
-            out.insert((tool.clone(), e.goal.clone()));
-        }
+        out.insert((name, e.goal.clone()));
     }
     out
 }

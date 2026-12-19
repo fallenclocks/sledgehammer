@@ -238,7 +238,7 @@ fn work_line(backend: Backend) -> &'static str {
             "S2-S4: the deterministic first pass (index, load goals, the offline tools per goal, the judge; see first_pass)"
         }
         Backend::ClaudeCode => {
-            "S4 on: the lead model's session (claude -p) through the MCP server, at most [model] max_sessions sessions; nothing runs in plan"
+            "S2-S4: the deterministic first pass (see first_pass), then the lead model's session (claude -p) through the MCP server, at most [model] max_sessions sessions; nothing runs in plan"
         }
         Backend::Api | Backend::Local => "nothing: this backend is not built yet",
     }
@@ -297,7 +297,7 @@ fn plan(args: &[String]) -> Result<i32, String> {
             work_line(mission.model.backend),
             "finish",
         ],
-        "first_pass": if mission.model.backend == Backend::None {
+        "first_pass": if matches!(mission.model.backend, Backend::None | Backend::ClaudeCode) {
             playbook::plan(&mission, recon.as_ref().ok())
         } else {
             Value::Null

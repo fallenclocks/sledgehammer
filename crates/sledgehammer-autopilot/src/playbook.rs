@@ -1,5 +1,6 @@
-//! The deterministic first pass: what the `none` backend does after recon, and what a
-//! model run starts from (stages S2 to S4 of the playbook).
+//! The deterministic first pass: what the `none` backend does after recon, and what the
+//! `claude-code` backend does before the lead model's first session, so a model run starts
+//! from it (stages S2 to S4 of the playbook).
 //!
 //! It chains what the CLI does by hand, with no model and no live step:
 //!
@@ -1304,15 +1305,15 @@ fn planned(step: &'static str, d: Decision) -> PlannedStep {
     }
 }
 
-/// What `plan` shows for the `none` backend: the steps of the first pass, per goal,
-/// from the project as it is now (and the goals S3 would add). Reads only: no project,
-/// no goal and no run file changes.
+/// What `plan` shows of the first pass, which the `none` and `claude-code` backends run
+/// after recon: its steps, per goal, from the project as it is now (and the goals S3
+/// would add). Reads only: no project, no goal and no run file changes.
 #[must_use]
 pub fn plan(mission: &Mission, recon: Option<&ReconReport>) -> Value {
     let mut problems: Vec<String> = Vec::new();
     let Some(recon) = recon else {
         return json!({
-            "backend": "none",
+            "backend": mission.model.backend.as_str(),
             "stages": stage_lines(),
             "goals": "unknown until recon works",
             "problems": ["recon failed, so the first pass cannot be planned"],
@@ -1352,7 +1353,7 @@ pub fn plan(mission: &Mission, recon: Option<&ReconReport>) -> Value {
         Err(e) => {
             index = format!("{index}; goals cannot be read: {e}");
             return json!({
-                "backend": "none",
+                "backend": mission.model.backend.as_str(),
                 "stages": stage_lines(),
                 "index": index,
                 "problems": [e],
@@ -1397,7 +1398,7 @@ pub fn plan(mission: &Mission, recon: Option<&ReconReport>) -> Value {
         }));
     }
     json!({
-        "backend": "none",
+        "backend": mission.model.backend.as_str(),
         "stages": stage_lines(),
         "index": index,
         "load_goals": load,

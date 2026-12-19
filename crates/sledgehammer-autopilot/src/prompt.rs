@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use sledgehammer_discover::goals::{GoalCatalog, GoalStatus};
 
+use crate::harness::PLAYBOOK_STEP;
 use crate::journal::{Entry, Status, Summary, RUN_STAGE};
 
 /// The starting prompt. The same for every session of every run. The text is prose in
@@ -160,6 +161,8 @@ pub fn where_things_stand(s: &Standing<'_>) -> String {
         }
     }
 
+    let _ = writeln!(out, "{}\n", first_pass_line(s.entries));
+
     let steps: Vec<&Entry> = s
         .entries
         .iter()
@@ -184,6 +187,47 @@ pub fn where_things_stand(s: &Standing<'_>) -> String {
         let _ = writeln!(out, "{line}");
     }
     out
+}
+
+/// The line on the deterministic first pass, which runs before the first lead session
+/// (its journal lines sit between the `S2` `playbook` line that starts it and the one that
+/// ends it): whether it finished, and how its steps ended.
+fn first_pass_line(entries: &[Entry]) -> String {
+    let is_pass = |e: &&Entry| e.stage == "S2" && e.step == PLAYBOOK_STEP;
+    let Some(start) = entries
+        .iter()
+        .filter(is_pass)
+        .find(|e| e.status == Status::Started)
+    else {
+        return "First pass: it has not run in this run.".to_owned();
+    };
+    let end = entries
+        .iter()
+        .filter(is_pass)
+        .find(|e| e.seq > start.seq && e.status != Status::Started);
+    let last = end.map_or(u64::MAX, |e| e.seq);
+    let count = |status: Status| {
+        entries
+            .iter()
+            .filter(|e| e.seq > start.seq && e.seq < last && e.status == status)
+            .count()
+    };
+    let steps = format!(
+        "{} steps done, {} failed, {} refused",
+        count(Status::Done),
+        count(Status::Failed),
+        count(Status::Refused)
+    );
+    match end {
+        Some(e) if e.status == Status::Done => format!(
+            "First pass: done before the first lead session ({steps}). It indexed the EXE, loaded the goal sources, then for every open goal signed and verified its candidate, ran the tool-run replications the judge suggested and judged it; goals without a candidate got the anchor suggestions `goal_brief` shows. Its answers are on the goals: do not run a check again unless the goal changed since."
+        ),
+        Some(e) => format!(
+            "First pass: it ended {} ({steps}).",
+            e.status.as_str()
+        ),
+        None => format!("First pass: it has not finished ({steps})."),
+    }
 }
 
 /// The whole prompt: [`STARTING_PROMPT`], a blank line, the summary.

@@ -7,8 +7,9 @@
 //! ([`crate::stop`]); a halt pauses or stops the run and records why in `state.json`.
 //!
 //! The work after recon is by backend. With `none` it is the deterministic first pass
-//! (stages S2 to S4, [`crate::playbook`]); with `claude-code` it is the lead model's
-//! session through the MCP server ([`crate::lead`]).
+//! (stages S2 to S4, [`crate::playbook`]); with `claude-code` it is the same first pass,
+//! then the lead model's sessions through the MCP server ([`crate::lead`]) on what it
+//! left. A first pass that ends the run starts no session.
 //!
 //! Only one process drives a run: [`Run::create`] and [`Run::open`] take the run lock.
 
@@ -39,7 +40,8 @@ pub const START_STEP: &str = "start";
 pub const HALT_STEP: &str = "halt";
 /// The step that finishes a run.
 pub const FINISH_STEP: &str = "finish";
-/// The deterministic first pass of the `none` backend (work order AP-04).
+/// The deterministic first pass (work order AP-04), which the `none` and `claude-code`
+/// backends run after recon.
 pub const PLAYBOOK_STEP: &str = "playbook";
 /// The lead model's session of a model backend (work order AP-05).
 pub const LEAD_SESSION_STEP: &str = "lead_session";
@@ -509,8 +511,9 @@ impl Run {
     }
 
     /// The work after recon, by backend: `none` runs the deterministic first pass
-    /// ([`crate::playbook::first_pass`]); `claude-code` runs the lead model's sessions
-    /// ([`crate::lead::drive`]).
+    /// ([`crate::playbook::first_pass`]); `claude-code` runs the same first pass and then,
+    /// unless the first pass ended the run, the lead model's sessions
+    /// ([`crate::lead::drive`]) on what it left.
     ///
     /// # Errors
     /// The `api` and `local` backends (not built yet), or the journal cannot be
@@ -518,7 +521,10 @@ impl Run {
     pub fn stage_work(&self) -> Result<Option<RunEnd>, String> {
         match self.mission.model.backend {
             Backend::None => crate::playbook::first_pass(self),
-            Backend::ClaudeCode => crate::lead::drive(self),
+            Backend::ClaudeCode => match crate::playbook::first_pass(self)? {
+                Some(end) => Ok(Some(end)),
+                None => crate::lead::drive(self),
+            },
             other => Err(format!(
                 "the {} backend is not built yet; use none or claude-code",
                 other.as_str()

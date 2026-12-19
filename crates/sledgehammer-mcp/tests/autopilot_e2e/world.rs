@@ -8,9 +8,11 @@
 //! | Goal | Answer | Before the run | What the tools can do |
 //! | --- | --- | --- | --- |
 //! | `ui.map.open` | the map function | pending | settle it: anchors, signatures and a rival check (structural roads only) |
-//! | `core.frame_tick` | the helper | observed live: a tool-attested watchpoint from an earlier live session | settle it with a semantic road |
-//! | `core.save_load` | none | an agent's lead on one of the twin functions | nothing: the twins cannot be told apart offline |
+//! | `core.frame_tick` | the helper | observed live: a tool-attested watchpoint from an earlier live session | a semantic road, but the first pass finds no second signature family and no rival to rule out, and those inconclusive checks leave it to a person |
+//! | `core.save_load` | none | an agent's lead on one of the twin functions | nothing: the twins cannot be told apart offline (the first pass verifies a longer signature on the first twin; its rival check is inconclusive) |
 //! | `core.asset_loader` | none | an agent's lead inside the packed section | nothing: the fence refuses the packed section |
+//!
+//! The run's first pass works on these goals before the model's first session.
 //!
 //! Every other starter goal stays pending with nothing to go on.
 
