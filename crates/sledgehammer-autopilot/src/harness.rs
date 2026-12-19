@@ -8,8 +8,7 @@
 //!
 //! The work after recon is by backend. With `none` it is the deterministic first pass
 //! (stages S2 to S4, [`crate::playbook`]); with `claude-code` it is the lead model's
-//! session through the MCP server (the model runner, not built yet: [`Run::stage_work`]
-//! journals a clear no-op in its place).
+//! session through the MCP server ([`crate::lead`]).
 //!
 //! Only one process drives a run: [`Run::create`] and [`Run::open`] take the run lock.
 
@@ -362,6 +361,18 @@ impl Run {
         Ok(Some(RunEnd::Stopped { reason }))
     }
 
+    /// Pauses the run (`run` resumes it) with `reason`; the caller journals why.
+    pub(crate) fn pause_with(&self, reason: String) -> Result<RunEnd, String> {
+        self.set_status(RunStatus::Paused, Some(&reason))?;
+        Ok(RunEnd::Paused { reason })
+    }
+
+    /// The folder of the autopilot and MCP programs.
+    #[must_use]
+    pub fn tools_dir(&self) -> &Path {
+        &self.tools_dir
+    }
+
     fn set_status(&self, status: RunStatus, reason: Option<&str>) -> Result<(), String> {
         let mut state = self.dir.read_state()?;
         let now = crate::now_ms();
@@ -497,41 +508,22 @@ impl Run {
         }
     }
 
-    /// The work after recon, by backend. `none` runs the deterministic first pass
-    /// ([`crate::playbook::first_pass`]). The lead model's session (`claude-code`, work
-    /// order AP-05) is not built yet and journals a clear no-op here.
+    /// The work after recon, by backend: `none` runs the deterministic first pass
+    /// ([`crate::playbook::first_pass`]); `claude-code` runs the lead model's sessions
+    /// ([`crate::lead::drive`]).
     ///
     /// # Errors
     /// The `api` and `local` backends (not built yet), or the journal cannot be
     /// written.
     pub fn stage_work(&self) -> Result<Option<RunEnd>, String> {
-        let (stage, step, note) = match self.mission.model.backend {
-            Backend::None => return crate::playbook::first_pass(self),
-            Backend::ClaudeCode => (
-                "S4",
-                LEAD_SESSION_STEP,
-                "the model runner (work order AP-05) is not built yet; no model session ran and nothing was spent",
-            ),
-            other => {
-                return Err(format!(
-                    "the {} backend is not built yet; use none or claude-code",
-                    other.as_str()
-                ))
-            }
-        };
-        if self.summary()?.finished(stage, step, Status::Done) {
-            return Ok(None);
+        match self.mission.model.backend {
+            Backend::None => crate::playbook::first_pass(self),
+            Backend::ClaudeCode => crate::lead::drive(self),
+            other => Err(format!(
+                "the {} backend is not built yet; use none or claude-code",
+                other.as_str()
+            )),
         }
-        self.set_stage(stage)?;
-        let started = self.journal.append(
-            NewEntry::new(stage, step, Status::Started).inputs(hash_value(&self.mission_value()?)),
-        )?;
-        self.journal.append(
-            NewEntry::ending(&started, Status::Done)
-                .outputs(hash_value(&json!({ "built": false })))
-                .note(note),
-        )?;
-        Ok(None)
     }
 }
 

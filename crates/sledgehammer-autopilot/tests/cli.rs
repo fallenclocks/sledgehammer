@@ -51,7 +51,7 @@ fn init_writes_a_template_and_keeps_an_existing_file() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("backend = \"none\""));
+    assert!(text.contains("backend = \"claude-code\""));
     sledgehammer_autopilot::mission::Mission::load(&path).unwrap();
 
     let again = autopilot(&w.root, &["init", "--mission", p]);

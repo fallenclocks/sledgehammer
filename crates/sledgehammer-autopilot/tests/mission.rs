@@ -128,11 +128,40 @@ fn the_template_is_refused_until_its_placeholders_are_filled() {
 
     let filled = template(Some("C:/Games/X/x.exe"), Some("D:/sh/x"), None, None);
     let m = Mission::parse(filled.as_bytes(), &base()).unwrap();
-    assert_eq!(m.model.backend, Backend::None);
+    assert_eq!(m.model.backend, Backend::ClaudeCode);
     assert_eq!(m.live.consent, Consent::Never);
 
     let with_framework = template(Some("x.exe"), Some("p"), Some("../fw"), Some("main"));
     let m = Mission::parse(with_framework.as_bytes(), &base()).unwrap();
     assert_eq!(m.game.profile.as_deref(), Some("main"));
     assert!(m.goals.sources.contains(&GoalSource::FrameworkWish));
+}
+
+#[test]
+fn the_model_runner_keys_have_defaults_and_limits() {
+    let m = parse("").unwrap();
+    assert_eq!(m.model.claude, None);
+    assert_eq!(m.model.session_seconds, 8 * 60 * 60);
+    assert_eq!(m.model.max_sessions, 40);
+
+    let m =
+        parse("[model]\nclaude = \"tools/claude.cmd\"\nsession_seconds = 90\nmax_sessions = 3\n")
+            .unwrap();
+    assert_eq!(m.model.claude.as_deref(), Some("tools/claude.cmd"));
+    assert_eq!((m.model.session_seconds, m.model.max_sessions), (90, 3));
+    let copy = m.to_toml().unwrap();
+    assert_eq!(
+        Mission::parse(copy.as_bytes(), &std::env::temp_dir()).unwrap(),
+        m
+    );
+
+    for bad in [
+        "[model]\nsession_seconds = 0\n",
+        "[model]\nsession_seconds = 99999999\n",
+        "[model]\nmax_sessions = 0\n",
+        "[model]\nclaude = \"\"\n",
+        "[model]\nclaude = 3\n",
+    ] {
+        assert!(parse(bad).is_err(), "accepted {bad}");
+    }
 }

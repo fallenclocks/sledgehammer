@@ -201,7 +201,7 @@ fn work_line(backend: Backend) -> &'static str {
             "S2-S4: the deterministic first pass (index, load goals, the offline tools per goal, the judge; see first_pass)"
         }
         Backend::ClaudeCode => {
-            "S4 on: the lead model's session through the MCP server (not built yet, work order AP-05; a no-op for now)"
+            "S4 on: the lead model's session (claude -p) through the MCP server, at most [model] max_sessions sessions; nothing runs in plan"
         }
         Backend::Api | Backend::Local => "nothing: this backend is not built yet",
     }

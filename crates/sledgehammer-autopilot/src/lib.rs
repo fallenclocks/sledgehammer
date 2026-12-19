@@ -33,25 +33,34 @@
 //! * [`trust`] is the trust ledger (`sledgehammer.autopilot-trust/1`) from which a game's
 //!   consecutive clean runs are derived; contract-tier approvals wait for the owner until
 //!   there are enough, and an owner revert resets them.
+//! * [`backend`], [`runner`], [`lead`], [`prompt`] and [`helper`] are the model runner:
+//!   the `none` and `claude-code` backends, the lead session and its outcomes, the
+//!   starting prompt with its journal-built summary, and checked helper calls.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
 //!   `pause`, `stop`, `report`, `trust`, `revert`); `sledgehammer-discover autopilot ...`
 //!   forwards to it.
 //!
-//! Nothing here launches a game or calls a model. Run folders hold private project
+//! Nothing here launches a game. Only the `claude-code` backend starts `claude`, and only
+//! when a run asks for it; tests use a fake one. Run folders hold private project
 //! facts and stay on the developer's machine.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod backend;
 pub mod cli;
 pub mod fence;
 pub mod harness;
+pub mod helper;
 pub mod journal;
+pub mod lead;
 pub mod mission;
 pub mod playbook;
 pub mod policy;
+pub mod prompt;
 pub mod recon;
 pub mod rundir;
+pub mod runner;
 pub mod stop;
 pub mod trust;
 
