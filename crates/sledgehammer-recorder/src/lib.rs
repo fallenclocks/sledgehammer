@@ -30,6 +30,9 @@
 //! saves and loads with the call path of the thread that made them, for
 //! `sledgehammer_discover::lifecycle`.
 //!
+//! An optional [`input_guard`] watches the keyboard and the mouse and latches when input
+//! that Autopilot did not send arrives (a low-level hook on Windows).
+//!
 //! The pure parts ([`Aggregator`], [`KeyTracker`], [`rebase`], [`script`], [`memscan`],
 //! [`protocol`], [`frame`], the store of [`shots`]) are platform-neutral and tested on
 //! any OS; the sampler, the player, the harvester, the screen capture and the live link
@@ -44,6 +47,7 @@ use sledgehammer_trace::TraceWriter;
 
 pub mod audio;
 pub mod frame;
+pub mod input_guard;
 pub mod memscan;
 pub mod os_events;
 pub mod protocol;
@@ -59,6 +63,8 @@ pub use audio::{
 
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod guard_hook;
 #[cfg(windows)]
 mod harvest;
 #[cfg(windows)]

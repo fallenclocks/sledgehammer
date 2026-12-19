@@ -79,6 +79,8 @@ const MAX_JOURNALS: usize = 50;
 const NO_DIRECTIONS: &str =
     "this server has no run directions: the developer starts sledgehammer-mcp with --directions <file>";
 const ENDED: &str = "the session has ended";
+const VOID_WORDS: &str =
+    "foreign input: the owner touched the controls during the trial, so it is void";
 const HOW: &str = "Loop: session_look, session_confirm (the state the picture shows, or unknown), session_next, session_act (it answers with the picture after the action), session_confirm, and so on. session_score reads the result of a wish at any time; session_end ends the session. Only listed actions are sent, one at a time, each from the state you last confirmed.";
 
 /// What the model said the picture after an action shows, against the directions.
@@ -128,6 +130,10 @@ pub struct TrialRecord {
     /// The model's note on what it saw.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Foreign input (the user-input guard) voided the trial: it never counts, whatever
+    /// the picture shows, and no score or trace experiment uses it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voided: bool,
 }
 
 /// The record of one directed session.
@@ -605,10 +611,23 @@ impl Directed {
             verdict: None,
             counted: false,
             note: String::new(),
+            voided: false,
         });
         self.pending = Some(n);
         self.fresh_look = false;
         n
+    }
+
+    /// Voids the trial in progress, if there is one: it never counts. Returns a line about
+    /// it for the model.
+    fn void_pending(&mut self) -> Option<String> {
+        let t = &mut self.journal.trials[self.pending?];
+        t.voided = true;
+        t.counted = false;
+        Some(format!(
+            "trial {} ({}) of the directed session is void and will not count in session_score",
+            t.n, t.action
+        ))
     }
 
     /// Takes the model's answer for the picture it has not judged yet.
@@ -623,7 +642,9 @@ impl Directed {
                 Some(s) if s == t.expected => Verdict::AsExpected,
                 Some(_) => Verdict::Elsewhere,
             };
-            let not_counted = if verdict == Verdict::Observed {
+            let not_counted = if t.voided {
+                Some(VOID_WORDS.to_owned())
+            } else if verdict == Verdict::Observed {
                 Some("the action has no fixed end state, so it is no trial".to_owned())
             } else if verdict != Verdict::AsExpected {
                 Some(format!(
@@ -1017,6 +1038,17 @@ impl Session {
             dir.journal.trials[i].picture = Some(file.to_owned());
         }
         self.write_journal()
+    }
+
+    /// Foreign input (the user-input guard) ended the live session: voids the trial of a
+    /// directed session that was in progress and writes its journal. Returns the line
+    /// about it, when there was a trial.
+    pub(crate) fn directed_void_foreign_input(&mut self) -> Option<String> {
+        let line = self.directed.as_mut()?.void_pending();
+        // The session is over already: a journal that cannot be written changes
+        // nothing about the trial being void in memory.
+        let _ = self.write_journal();
+        line
     }
 
     /// The game ended the session (`live_end` or `session_end`).

@@ -16,6 +16,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
 };
 
+use crate::input_guard::{InputGuard, INPUT_TAG};
 use crate::sampler::{game_has_focus, EventSink};
 use crate::script::{ActionKind, Timeline, EVENT_END, EVENT_RESUMED, EVENT_STOPPED};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
@@ -46,6 +47,9 @@ pub struct PlayOptions {
     pub shooter: Option<Arc<Shooter>>,
     /// While this is set no input is sent: the developer is holding the session.
     pub hold: Option<Arc<AtomicBool>>,
+    /// While this guard is latched (foreign input came) no input is sent, for good.
+    /// It is the guard's own latch, apart from `hold`.
+    pub guard: Option<Arc<InputGuard>>,
     /// Write only the markers and the pauses to the trace, not the start and the end
     /// of the script: for the many short scripts of a live session.
     pub quiet: bool,
@@ -55,6 +59,7 @@ pub struct PlayOptions {
 const WAIT_NONE: u8 = 0;
 const WAIT_FOCUS: u8 = 1;
 const WAIT_HOLD: u8 = 2;
+const WAIT_GUARD: u8 = 3;
 
 #[derive(Default)]
 struct Progress {
@@ -133,6 +138,7 @@ impl Player {
         let waiting = match self.progress.waiting.load(Ordering::Acquire) {
             WAIT_FOCUS => Some("the game window is not in front"),
             WAIT_HOLD => Some("the developer is holding input"),
+            WAIT_GUARD => Some("foreign input: the owner touched the controls"),
             _ => None,
         };
         (self.progress.sent.load(Ordering::Acquire), waiting)
@@ -215,7 +221,7 @@ fn mouse(flags: u32, dx: i32, dy: i32) -> INPUT {
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: INPUT_TAG,
             },
         },
     }
@@ -262,7 +268,7 @@ fn key(vk: u32, down: bool) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: INPUT_TAG,
             },
         },
     }
@@ -287,7 +293,9 @@ fn press(k: u32) -> bool {
 
 /// Why no input may be sent right now, if none may.
 fn blocked(options: &PlayOptions) -> Option<u8> {
-    if options
+    if options.guard.as_ref().is_some_and(|g| !g.allows_input()) {
+        Some(WAIT_GUARD)
+    } else if options
         .hold
         .as_ref()
         .is_some_and(|h| h.load(Ordering::Acquire))
@@ -369,10 +377,10 @@ fn play(
                 progress.waiting.store(why, Ordering::Release);
                 events.push(
                     "script",
-                    if why == WAIT_HOLD {
-                        "paused: the developer is holding input"
-                    } else {
-                        "paused: the game lost focus"
+                    match why {
+                        WAIT_GUARD => "paused: foreign input",
+                        WAIT_HOLD => "paused: the developer is holding input",
+                        _ => "paused: the game lost focus",
                     },
                 );
                 let lost = Instant::now();

@@ -138,6 +138,15 @@ pub enum Request {
         #[serde(default)]
         inline: bool,
     },
+    /// AI-run session: turns the user-input guard on or off. While it is on, any
+    /// keyboard or mouse input that Autopilot did not send latches the guard, and the
+    /// session sends no input again; `status` reports it as `session.input_guard`. The
+    /// reply is the guard's state. Fails when the hook cannot be installed. Turning it
+    /// off never clears a latch.
+    InputGuard {
+        /// On or off.
+        on: bool,
+    },
     /// AI-run session: the session is over. Any play in progress is stopped, the
     /// recorder writes its last window and the harness closes the game.
     End,

@@ -50,6 +50,8 @@ use sledgehammer_discover::live_registry::{
 };
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
 
+use crate::guard_hook::GuardHook;
+use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
 use crate::protocol::{Request, MAX_LIVE_PLAY_MS};
@@ -143,6 +145,10 @@ struct Shared {
     play: Mutex<Option<LivePlay>>,
     /// The developer is holding input.
     held: Arc<AtomicBool>,
+    /// The user-input guard: its own latch, apart from `held`.
+    guard: Arc<InputGuard>,
+    /// The guard's hooks, while it is on.
+    guard_hook: Mutex<Option<GuardHook>>,
     /// `end` arrived.
     ended: AtomicBool,
     plays: AtomicU64,
@@ -168,6 +174,12 @@ impl Shared {
         }
         if self.has_ended() {
             return Err("the session has ended".into());
+        }
+        if self.guard.latched() {
+            return Err(
+                "foreign input: the owner touched the controls, so this session sends no more input"
+                    .into(),
+            );
         }
         if self.held.load(Ordering::Acquire) {
             return Err(
@@ -202,6 +214,7 @@ impl Shared {
                         start_key: None,
                         shooter: Some(shooter),
                         hold: Some(Arc::clone(&self.held)),
+                        guard: Some(Arc::clone(&self.guard)),
                         quiet: true,
                     },
                 )
@@ -233,6 +246,25 @@ impl Shared {
         })
     }
 
+    /// Turns the user-input guard on or off and answers with its state.
+    fn input_guard(&self, on: bool) -> Result<Value, String> {
+        self.with_link(|_| ())?;
+        let mut hook = self
+            .guard_hook
+            .lock()
+            .map_err(|_| "session state is poisoned")?;
+        if on {
+            if hook.is_none() {
+                *hook = Some(GuardHook::install(Arc::clone(&self.guard))?);
+            }
+            self.guard.set_on(true);
+        } else {
+            self.guard.set_on(false);
+            *hook = None;
+        }
+        Ok(json!({ "input_guard": self.guard.state().to_json() }))
+    }
+
     /// Stops the play in progress and gives it a moment to release every key, without
     /// joining its thread.
     fn release_input(&self) {
@@ -260,6 +292,7 @@ impl Shared {
             json!({
                 "input": l.input,
                 "held": self.held.load(Ordering::Acquire),
+                "input_guard": self.guard.state().to_json(),
                 "trace": trace,
                 "watch_only": watch_only,
                 "t_ms": l.shooter.now_ms(),
@@ -625,6 +658,7 @@ impl State {
                 )?;
                 serde_json::to_value(shot).map_err(|e| e.to_string())
             }
+            Request::InputGuard { on } => self.shared.input_guard(on),
             Request::End => {
                 let events = self.shared.with_link(|l| l.events.clone())?;
                 let _ = self.shared.play_status(true);

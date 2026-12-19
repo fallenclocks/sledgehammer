@@ -115,6 +115,10 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
         (r#"{"cmd":"play_stop"}"#, Request::PlayStop),
         (r#"{"cmd":"end"}"#, Request::End),
         (
+            r#"{"cmd":"input_guard","on":true}"#,
+            Request::InputGuard { on: true },
+        ),
+        (
             r#"{"cmd":"screenshot"}"#,
             Request::Screenshot {
                 label: None,

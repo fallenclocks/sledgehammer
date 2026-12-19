@@ -40,7 +40,7 @@ use crate::mission::Mission;
 use crate::policy::{read_run_policy, run_policy, run_policy_path};
 use crate::preflight::{self, Finding, PreflightInput, ProcessList};
 use crate::recon::ReconReport;
-use crate::rundir::{read_limited, try_lock_at, write_json_atomic, RunDir, RunLock};
+use crate::rundir::{read_limited, try_lock_at, write_json_atomic, Flag, RunDir, RunLock};
 use crate::saves::{self, BackupError, KnownFolders};
 use crate::trust;
 
@@ -77,6 +77,13 @@ pub const LAUNCH_STEP: &str = "launch";
 pub const LINK_UP_STEP: &str = "link_up";
 /// Journal step: the boot ended without a link (a timeout, another build) or needs none.
 pub const BOOT_STEP: &str = "boot";
+/// Journal step: the user-input guard was turned on (`[settings] input_pause`), or could not
+/// be.
+pub const INPUT_GUARD_STEP: &str = "input_guard";
+/// Journal step: input that Autopilot did not send latched the guard.
+pub const FOREIGN_INPUT_STEP: &str = "foreign_input";
+/// The note of the run's `pause` flag when foreign input paused it.
+pub const FOREIGN_INPUT_PAUSE_NOTE: &str = "foreign input: the owner touched the controls";
 /// Journal step: the session ended.
 pub const SESSION_END_STEP: &str = "session_end";
 /// Journal step: the game (the launcher) exited.
@@ -102,6 +109,12 @@ pub mod end_reason {
     pub const INTERRUPTED: &str = "interrupted";
     /// The MCP server closed with the session up.
     pub const SERVER_CLOSED: &str = "server_closed";
+    /// `[settings] input_pause` is on and the recorder could not turn the user-input guard
+    /// on (an old recorder, a failed hook): no input was sent.
+    pub const INPUT_GUARD_UNAVAILABLE: &str = "input_guard_unavailable";
+    /// The user-input guard latched: someone other than Autopilot touched the keyboard or
+    /// the mouse. The run is paused.
+    pub const FOREIGN_INPUT: &str = "foreign_input";
     /// A hazard on screen ended it (for the screen reader's end path, through
     /// `LiveDriver::end`).
     pub const HAZARD: &str = "hazard";
@@ -276,6 +289,24 @@ pub struct SessionRecord {
     /// The game's process ID: from the live link, or the process list on an attach.
     #[serde(default)]
     pub game_pid: Option<u32>,
+}
+
+/// What [`LiveDriver::check_input_guard`] found: foreign input latched the guard, and the
+/// session was ended and the run paused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignInput {
+    /// `keyboard` or `mouse` (never which key or where the pointer was).
+    pub kind: String,
+    /// When the first foreign event came, in milliseconds after the guard was turned on.
+    pub first_ms: Option<u64>,
+    /// Foreign events seen.
+    pub foreign_events: u64,
+    /// A `live_play` script was running when it came.
+    pub playing: bool,
+    /// What the journal says.
+    pub note: String,
+    /// The session's end, as [`LiveDriver::end`] reports it.
+    pub ended: Value,
 }
 
 /// Why a start, a status or an end did not go through.
@@ -975,7 +1006,7 @@ impl LiveDriver {
                                 pid.map(|p| format!(" (game pid {p})")).unwrap_or_default()
                             ),
                         )?;
-                        return Ok(());
+                        return self.enable_input_guard(ctx, link);
                     }
                     let why = "the game on the live link is another build than this run's EXE";
                     self.log(ctx, BOOT_STEP, Status::Failed, why)?;
@@ -1005,6 +1036,125 @@ impl LiveDriver {
             }
             self.world.clock.sleep(self.world.link_poll);
         }
+    }
+
+    /// With `[settings] input_pause` on, asks the recorder for the user-input guard right
+    /// after the link is up, before any input is sent. When it cannot (an old recorder,
+    /// a hook that failed) the session ends here, `input_guard_unavailable`: fail closed.
+    fn enable_input_guard(
+        &mut self,
+        ctx: &RunContext<'_>,
+        link: &mut dyn GameLink,
+    ) -> Result<(), LiveError> {
+        if !ctx.mission.settings.input_pause {
+            return Ok(());
+        }
+        let why = match link.request(&json!({ "cmd": "input_guard", "on": true })) {
+            Ok(r)
+                if r.get("ok") == Some(&json!(true))
+                    && r.pointer("/input_guard/on") == Some(&json!(true)) =>
+            {
+                return self.log(
+                    ctx,
+                    INPUT_GUARD_STEP,
+                    Status::Done,
+                    "the user-input guard is on: input that Autopilot did not send pauses the run",
+                );
+            }
+            Ok(r) => r
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the recorder did not turn the guard on")
+                .to_owned(),
+            Err(e) => e,
+        };
+        let why = format!(
+            "[settings] input_pause is on, but the user-input guard is unavailable ({})",
+            self.mask(&why)
+        );
+        self.log(ctx, INPUT_GUARD_STEP, Status::Failed, &why)?;
+        self.send_end_and_finish(
+            ctx,
+            link,
+            end_reason::INPUT_GUARD_UNAVAILABLE,
+            Some(why.clone()),
+        )?;
+        Err(LiveError::Failed(format!(
+            "{why}; the session was ended before any input was sent. Turn input_pause off in the mission, or use a recorder that has the guard"
+        )))
+    }
+
+    /// With `[settings] input_pause` on, asks the game whether the user-input guard has
+    /// latched. When it has, journals `foreign_input`, sets the run's `pause` flag, ends
+    /// the session (`foreign_input`) and returns what happened, so the caller can void
+    /// the trial in progress. When the guard is no longer on, the session ends
+    /// (`input_guard_unavailable`) and the call is refused. `Ok(None)`: nothing to
+    /// report (the setting is off, no session is up, or the game does not answer: the
+    /// next poll finds a game that exited).
+    ///
+    /// # Errors
+    /// [`LiveError::Refused`] when the guard went away; a record or the journal cannot be
+    /// written.
+    pub fn check_input_guard(
+        &mut self,
+        ctx: &RunContext<'_>,
+        link: &mut dyn GameLink,
+    ) -> Result<Option<ForeignInput>, LiveError> {
+        let up = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.record.kind.has_link() && a.record.link_up_ms.is_some());
+        if !ctx.mission.settings.input_pause || !up {
+            return Ok(None);
+        }
+        let Ok(st) = link.request(&json!({ "cmd": "status" })) else {
+            return Ok(None);
+        };
+        let guard = st.pointer("/session/input_guard");
+        if guard.and_then(|g| g.get("on")) != Some(&json!(true)) {
+            let why =
+                "the user-input guard is not on any more, and [settings] input_pause asks for it";
+            self.log(ctx, INPUT_GUARD_STEP, Status::Failed, why)?;
+            self.send_end_and_finish(
+                ctx,
+                link,
+                end_reason::INPUT_GUARD_UNAVAILABLE,
+                Some(why.to_owned()),
+            )?;
+            return Err(LiveError::Refused(format!("{why}; the session was ended")));
+        }
+        let Some(guard) = guard.filter(|g| g["latched"] == json!(true)) else {
+            return Ok(None);
+        };
+        let kind = match guard["kind"].as_str() {
+            Some(k @ ("keyboard" | "mouse")) => k.to_owned(),
+            _ => "keyboard or mouse".to_owned(),
+        };
+        let first_ms = guard["first_ms"].as_u64();
+        let events = guard["foreign_events"].as_u64().unwrap_or(0);
+        let playing = st.pointer("/session/playing") == Some(&json!(true));
+        let note = format!(
+            "{kind} input that Autopilot did not send, {} ({events} event{}): the owner touched the controls",
+            first_ms.map_or("at an unknown time".to_owned(), |ms| format!(
+                "{} ms after the guard was turned on",
+                ms
+            )),
+            if events == 1 { "" } else { "s" }
+        );
+        self.log(ctx, FOREIGN_INPUT_STEP, Status::Done, &note)?;
+        ctx.dir
+            .set_flag(Flag::Pause, FOREIGN_INPUT_PAUSE_NOTE)
+            .map_err(LiveError::Failed)?;
+        let ended =
+            self.send_end_and_finish(ctx, link, end_reason::FOREIGN_INPUT, Some(note.clone()))?;
+        Ok(Some(ForeignInput {
+            kind,
+            first_ms,
+            foreign_events: events,
+            playing,
+            note,
+            ended,
+        }))
     }
 
     /// The launcher's exit code when it has exited (`Some(None)` when it ended without
