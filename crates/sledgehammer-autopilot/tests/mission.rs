@@ -1,6 +1,6 @@
 //! The mission file is strict: unknown keys, bad words and placeholders are errors.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sledgehammer_autopilot::mission::{
     template, Backend, Consent, GoalSource, Mission, SyncMode, MISSION_SCHEMA,
