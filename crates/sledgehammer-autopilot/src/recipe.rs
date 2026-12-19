@@ -23,7 +23,10 @@
 //!   on screen in every round of the watch; exactly one must qualify, or the recipe names
 //!   it;
 //! * `confirm_in_fresh_session {}`: a new game process, the steps up to the watch again,
-//!   and the same instruction writing the value as `[object + offset]` again.
+//!   and the same instruction writing the value as `[object + offset]` again;
+//! * `mutate {addr?, test?, type?}` (AP-16): the mutation check. Reads the value at the
+//!   address and on screen, writes a test value, waits for the screen to show it, and
+//!   restores the original on every way out. Place it where the screen shows the value.
 //!
 //! A value is a number, a variable (`$v0`), or the difference or sum of two variables
 //! (`$v0-$v1`, `$v0+$v1`); nothing else. Limits: [`MAX_STEPS`] steps once rounds, repeats
@@ -51,6 +54,12 @@ pub const RESULTS_DIR: &str = "recipes";
 pub const RECIPE_LINE: &str = "recipe";
 /// The journal step of each call a recipe makes (stage `live`).
 pub const RECIPE_STEP_LINE: &str = "recipe_step";
+/// The journal step of a mutation check (stage `live`): started, then done or failed with
+/// an outcome word, never a value or an address.
+pub const MUTATION_CHECK_LINE: &str = "mutation_check";
+/// The journal step written when a mutation check could not put the original value back
+/// (stage `live`).
+pub const RESTORE_FAILED_LINE: &str = "restore_failed";
 /// Largest recipe, in bytes of JSON.
 pub const MAX_RECIPE_BYTES: usize = 64 * 1024;
 /// Most steps once rounds, repeats and the confirmations' second runs are counted out.
@@ -61,6 +70,8 @@ pub const MAX_ROUNDS: u32 = 12;
 pub const MAX_WATCH_SECONDS: u32 = 120;
 /// Most `confirm_in_fresh_session` steps in one recipe.
 pub const MAX_CONFIRMS: usize = 3;
+/// Most `mutate` steps in one recipe.
+pub const MAX_MUTATES: usize = 3;
 /// Most addresses one `watch` arms (the CPU's debug registers).
 pub const MAX_WATCHED: usize = 4;
 /// The type a starter recipe scans for when the directions give none.
@@ -476,6 +487,28 @@ pub enum Step {
     },
     /// A new game process, the steps up to the watch again, the same writer.
     ConfirmInFreshSession {},
+    /// The mutation check (AP-16): read the value at the address and on screen, write a
+    /// test value, see it on screen, and always restore the original.
+    Mutate {
+        /// The address, hex like `0x2000001130`; without it the only address the scan
+        /// holds. It must be one this session's scan or watch found.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<String>,
+        /// The test value (default: the value plus a small step within the type's range).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test: Option<Expr>,
+        /// What the address holds (default: the type of the last scan).
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        ty: Option<ScanType>,
+    },
+}
+
+/// The address a `mutate` step names: hex with a `0x` prefix.
+#[must_use]
+pub fn parse_addr(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let h = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
+    u64::from_str_radix(h, 16).ok().filter(|a| *a != 0)
 }
 
 impl Step {
@@ -491,6 +524,7 @@ impl Step {
             Self::Watch { .. } => "watch",
             Self::Promote { .. } => "promote",
             Self::ConfirmInFreshSession {} => "confirm_in_fresh_session",
+            Self::Mutate { .. } => "mutate",
         }
     }
 
@@ -572,6 +606,7 @@ struct Flow {
     watch: bool,
     promote: bool,
     confirms: usize,
+    mutates: usize,
     vars: BTreeSet<String>,
 }
 
@@ -825,6 +860,37 @@ impl Recipe {
                     return Err(format!("{}: one promote, after the watch", here()));
                 }
                 flow.promote = true;
+            }
+            Step::Mutate { addr, test, .. } => {
+                if let Some(a) = addr {
+                    if parse_addr(a).is_none() {
+                        return Err(format!(
+                            "{}: addr must be a hex address like 0x2000001130, not {a:?}",
+                            here()
+                        ));
+                    }
+                } else if !flow.scan {
+                    return Err(format!(
+                        "{}: there is no scan to take the address from: a memscan with a type comes first, or name addr",
+                        here()
+                    ));
+                }
+                if flow.vars.is_empty() {
+                    return Err(format!(
+                        "{}: no value is read yet: a read_screen step comes first, so the screen can be compared",
+                        here()
+                    ));
+                }
+                flow.uses(path, s, test.as_ref())?;
+                if let Some(Expr::Number(n)) = test {
+                    if !n.is_finite() {
+                        return Err(format!("{}: test is not a finite number", here()));
+                    }
+                }
+                flow.mutates += 1;
+                if flow.mutates > MAX_MUTATES {
+                    return Err(format!("{}: at most {MAX_MUTATES} mutate steps", here()));
+                }
             }
             Step::ConfirmInFreshSession {} => {
                 if !flow.promote {
@@ -1611,5 +1677,65 @@ mod tests {
         // From an unknown screen only actions from `*` that end somewhere known lead on.
         assert!(route(&d, None, "hud", &never).is_none());
         assert!(route(&d, Some("hud"), "hud", &never).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mutate_step_needs_a_value_read_and_an_address_to_work_on() {
+        // After a scan: no address needed. Its fields come back as written.
+        let r = Recipe::from_value(&with(&json!([
+            { "do": "mutate" },
+            { "do": "mutate", "addr": "0x2000001130", "test": 99, "type": "i32" },
+            { "do": "mutate", "test": "$v0+$v0" }
+        ])))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["steps"][3]["addr"],
+            "0x2000001130"
+        );
+        assert_eq!(r.steps[2].kind(), "mutate");
+        assert_eq!(r.expanded_len(), 5);
+
+        // No scan and no address: nothing to take the address from.
+        let steps = json!([
+            { "do": "read_screen", "value": "player.money", "as": "v0" },
+            { "do": "mutate" }
+        ]);
+        assert!(err(&recipe(&steps)).contains("no scan to take the address from"));
+        // A named address needs no scan, but the screen is read first.
+        let steps = json!([{ "do": "mutate", "addr": "0x2000001130" }]);
+        assert!(err(&recipe(&steps)).contains("a read_screen step comes first"));
+        let steps = json!([
+            { "do": "read_screen", "value": "player.money", "as": "v0" },
+            { "do": "mutate", "addr": "0x2000001130" }
+        ]);
+        Recipe::from_value(&recipe(&steps)).unwrap();
+
+        // Bad fields.
+        for (step, said) in [
+            (
+                json!({ "do": "mutate", "addr": "2000001130" }),
+                "hex address",
+            ),
+            (json!({ "do": "mutate", "addr": "0x0" }), "hex address"),
+            (json!({ "do": "mutate", "test": "$nope" }), "$nope"),
+            (
+                json!({ "do": "mutate", "type": "i128" }),
+                "not a live recipe",
+            ),
+            (json!({ "do": "mutate", "value": 3 }), "unknown field"),
+        ] {
+            assert!(err(&with(&json!([step]))).contains(said), "{said}");
+        }
+        // At most three, and never inside a round or a watch.
+        let four =
+            json!([{ "do": "mutate" }, { "do": "mutate" }, { "do": "mutate" }, { "do": "mutate" }]);
+        assert!(err(&with(&four)).contains("at most 3 mutate steps"));
+        let narrow = json!([{ "do": "narrow", "until_at_most": 1, "max_rounds": 2, "each_round": [
+            { "do": "action", "id": "spend" }, { "do": "mutate" },
+            { "do": "memscan", "filter": "changed" }
+        ] }]);
+        assert!(err(&with(&narrow)).contains("each_round holds only"));
+        let watch = json!([{ "do": "watch", "kind": "write", "seconds": 5, "during": [{ "do": "mutate" }] }]);
+        assert!(err(&with(&watch)).contains("during holds only"));
     }
 }

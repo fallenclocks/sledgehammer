@@ -118,6 +118,8 @@ pub mod end_reason {
     /// A hazard on screen ended it (for the screen reader's end path, through
     /// `LiveDriver::end`).
     pub const HAZARD: &str = "hazard";
+    /// A mutation check could not put the original value back (the run stops).
+    pub const RESTORE_FAILED: &str = "restore_failed";
 }
 
 /// The game's live link, as the driver uses it.

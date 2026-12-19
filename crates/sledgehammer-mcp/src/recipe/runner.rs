@@ -32,6 +32,8 @@ use sledgehammer_discover::run_directions::{Action, Directions, UNKNOWN_STATE};
 use crate::autopilot::{error_result, is_error, ok_result, Line, Ran};
 use crate::goals_server::GoalsServer;
 
+mod mutate;
+
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
 struct Stop {
@@ -260,6 +262,9 @@ struct Runner<'s> {
     watch: Option<Watch>,
     armed: bool,
     promoted: Option<Promoted>,
+    /// Addresses this game process's scan or watch found (the only ones a `mutate` step
+    /// may write to).
+    found: BTreeSet<u64>,
     log: Vec<Value>,
     addresses: Vec<Value>,
     confirmations: Vec<Value>,
@@ -312,6 +317,7 @@ pub(super) fn run(
         watch: None,
         armed: false,
         promoted: None,
+        found: BTreeSet::new(),
         log: Vec::new(),
         addresses: Vec::new(),
         confirmations: Vec::new(),
@@ -525,6 +531,10 @@ impl Runner<'_> {
                 let found = self.confirm()?;
                 self.note(path, s, found.clone());
                 self.confirmations.push(found);
+            }
+            Step::Mutate { addr, test, ty } => {
+                let found = self.mutate(path, s, addr.as_deref(), test.as_ref(), *ty)?;
+                self.note(path, s, found);
             }
         }
         Ok(())
@@ -795,6 +805,8 @@ impl Runner<'_> {
         if addrs.is_empty() {
             return Err(Stop::failed("the scan holds no address to watch"));
         }
+        self.found
+            .extend(addrs.iter().filter_map(|a| parse_hex_u64(&json!(a))));
         let ty = self
             .ty
             .ok_or_else(|| Stop::failed("there is no scan: a memscan with a type comes first"))?;
@@ -984,6 +996,7 @@ impl Runner<'_> {
         self.fresh = None;
         self.known = false;
         self.watch = None;
+        self.found.clear();
         self.vars.clear();
         self.seen.clear();
         self.at_scan.clear();

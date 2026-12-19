@@ -545,6 +545,13 @@ impl GoalsServer {
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
             "read_screen" if self.read_screen_offered() => self.tool_read_screen(&args),
+            // Never offered to a model: only the mutation check's own write, while it holds
+            // the door open (`ScreenGate::write_open`), runs through the checked path.
+            "live_write" if self.screen.write_open => self
+                .live_session
+                .as_mut()
+                .ok_or_else(|| "live session is not active".to_owned())
+                .and_then(|s| s.live_write(&args)),
             other if self.advertises(other) => self.delegate_live_tool(other, &args),
             other => Err(format!("unknown or disabled tool '{other}'")),
         };
@@ -1391,6 +1398,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
                             "live_watchpoint",
                             "live_action_trace",
                             "live_registry_pack",
+                            "live_mutation",
                             "custom_probe"
                         ]
                     },

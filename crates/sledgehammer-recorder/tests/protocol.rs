@@ -59,6 +59,9 @@ fn requests_read_as_json_lines() {
     let r: Request =
         serde_json::from_str(r#"{"cmd":"watch","specs":[{"addr":4096,"len":4}]}"#).unwrap();
     assert!(matches!(r, Request::Watch { specs } if specs[0].kind == WatchKind::Write));
+    let r: Request = serde_json::from_str(r#"{"cmd":"read","addr":4096,"ty":"i32"}"#).unwrap();
+    assert!(matches!(r, Request::Read { addr: 4096, ty } if ty == ValueType::I32));
+    assert!(serde_json::from_str::<Request>(r#"{"cmd":"read","addr":4096}"#).is_err());
     let r: Request = serde_json::from_str(
         r#"{"cmd":"scan_first","ty":"f32","filter":{"op":"range","value":[1,500]}}"#,
     )
