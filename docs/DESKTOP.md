@@ -150,6 +150,21 @@ Every piece of evidence and every logged replication says who checked it (`attes
 
 Desktop watches `<project>/approvals/` automatically in the background (~1 s metadata poll). Approving any item always re-verifies every signature against the selected executable before writing `goals.json` and appending the signed decision to `<project>/approvals/decisions.jsonl` (unblocking waiting agents immediately). Agents can never approve goals themselves. The one exception is an Autopilot run's lead model, through `approve_goal` under the run's policy (see `docs/AUTOPILOT.md` in the repository); the inbox marks its approvals with the model's label, and on hover shows its flags and its notes.
 
+## Autopilot
+
+When the project has an `autopilot/runs/` folder (an [Autopilot](AUTOPILOT.md) run has been started in it), **Autopilot** appears in the rail under **Overview**, and in the guided flow under **INSPECTOR**. It shows one run at a time: the newest, or any other from the run picker. Desktop only reads the run's files and writes three kinds of file: the `pause` and `stop` flags and the consent answer. It never starts a game and never sends a game input.
+
+| Card | What it shows |
+| --- | --- |
+| Consent (top of the view, only while a request exists) | The game, the kind of request, the launch conditions, what the request rests on, the time left, and the model's reason, labelled **The model's reason** because the words are the model's, not Sledgehammer's. **Yes, launch &lt;game&gt;** and **No** each write `consent-answer.json` once, naming the request, `person:owner` and the time. A request that has lapsed shows as expired, with no buttons, and is never answered. An answered request shows its answer. Files that cannot be read show an error and no buttons. This card is how the owner says yes from Desktop; `sledgehammer-autopilot consent --yes` does the same from a terminal. |
+| Run | Status and stage in words, why the run paused or stopped, start and end times (UTC), spend so far against the cap from the run's `mission.toml` (`$1.23 of $20.00`, or `$1.23, no cap`), and **Pause**, **Resume** and **Stop**. **Stop** asks once (**Stop this run for good?**) and is final: a stopped run is never resumed. |
+| Now | The newest 12 journal lines: stage, step, tool, goal, status and the writer's note. It follows the journal as it grows. |
+| Goals by state | Counts from the project's goal catalog, and the change since the run started when the run kept `goals-at-start.json`. |
+| Live session | The newest live session: kind, launcher, consent basis and who answered, start, whether the link is up, the end reason (a crash in warning colour), the newest recipe result and the newest picture the session's self-test wrote. The picture is read from the run folder, shrunk to fit and shown; it never leaves the PC through Desktop. |
+| The model's approvals | The run's model approvals from the approval queue, marked as the inbox marks them, with a button that opens the approvals inbox, and (when the run has ended) the run report's approvals: goal, tier, flags, what the model believed, the rivals it ruled out, its reason, and how many roads a tool checked against how many were only asserted. |
+
+While a consent request is open, **Overview** and the guided workspace show a line, **Autopilot asks to launch &lt;game&gt;**, with a **Review** button. Desktop reads the run folder once a second while the view is open and every 5 seconds otherwise, checking file metadata before it parses anything; every read is bounded (state and session files 64 KiB, a picture 8 MiB). A file that is missing shows as not there yet; a file that cannot be parsed shows an error line.
+
 ## Reproduce offline
 
 The separate sample generator creates two synthetic disk projects under a **new** folder. It writes generated input files and reports there. Use the generated source and project folders to try an explicit resume.
