@@ -104,10 +104,15 @@ fn run_status_report_and_a_second_run() {
     let status = json_of(&autopilot(&w.root, &["status"]));
     assert_eq!(status["status"], "finished");
     assert_eq!(status["driver_running"], false);
-    let report = json_of(&autopilot(&w.root, &["report", "--run", &first]));
+    let report = json_of(&autopilot(&w.root, &["report", "--run", &first, "--json"]));
     assert_eq!(report["schema"], REPORT_SCHEMA);
-    assert!(report["work"].as_array().unwrap().len() > 3, "{report}");
-    assert_eq!(report["end"]["end"], "finished");
+    assert_eq!(report["status"], "finished");
+    assert!(report["stages"].as_array().unwrap().len() > 3, "{report}");
+    assert!(dir.path().join("report.md").is_file());
+    assert!(dir.path().join("report.json").is_file());
+    let md = autopilot(&w.root, &["report", "--run", &first]);
+    assert_eq!(md.status.code(), Some(0), "{}", stderr(&md));
+    assert!(String::from_utf8_lossy(&md.stdout).starts_with("# Autopilot run "));
 
     // A finished run cannot be paused; the next run is a new one.
     let pause = autopilot(&w.root, &["pause"]);

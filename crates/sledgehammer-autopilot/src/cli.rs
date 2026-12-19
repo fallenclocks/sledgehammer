@@ -10,21 +10,21 @@ use serde_json::{json, Value};
 use sledgehammer_discover::attest::{parse_untrusted, AttestationForm, CLI_DEFAULT_PERSON};
 use sledgehammer_discover::model_approval::{revert_model_approval, revertable_model_approval};
 
-use crate::harness::{resumable_run, Run, RunEnd, RunOptions, HALT_STEP};
+use crate::harness::{resumable_run, Run, RunOptions, HALT_STEP};
 use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
 use crate::mission::{self, Backend, Mission, MISSION_FILE};
 use crate::playbook;
 use crate::policy::{run_policy, RunPolicy};
+use crate::helper::user_names;
 use crate::recon::{self, MIN_FREE_BYTES};
+use crate::report;
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
 use crate::stop::{self, StopInputs};
 use crate::trust::{self, TrustEvent};
 
 /// Schema identifier of `plan`'s output.
 pub const PLAN_SCHEMA: &str = "sledgehammer.autopilot-plan/1";
-/// Schema identifier of `report`'s minimal summary (the full report is work order
-/// AP-08).
-pub const REPORT_SCHEMA: &str = "sledgehammer.autopilot-report/1";
+pub use crate::report::REPORT_SCHEMA;
 
 /// Usage text.
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
@@ -41,7 +41,8 @@ commands:
   status  [--mission <file>] [--run <id>]
   pause   [--mission <file>] [--run <id>]
   stop    [--mission <file>] [--run <id>]
-  report  [--mission <file>] [--run <id>]
+  report  [--mission <file>] [--run <id>] [--json]
+          the run's report: report.md (or report.json with --json), written into the run folder
   trust   [--mission <file>]
           the run's policy and the game's clean runs, derived from the trust ledger
   revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
@@ -92,6 +93,7 @@ struct Opts {
     goal: Option<String>,
     reason: Option<String>,
     by: Option<String>,
+    json: bool,
 }
 
 /// Parses `args`, allowing only the flags in `allowed`.
@@ -121,6 +123,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--goal" => o.goal = Some(value()?),
             "--reason" => o.reason = Some(value()?),
             "--by" => o.by = Some(value()?),
+            "--json" => o.json = true,
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
@@ -461,45 +464,15 @@ fn revert(args: &[String]) -> Result<i32, String> {
 }
 
 fn report(args: &[String]) -> Result<i32, String> {
-    let o = parse(args, &["--mission", "--run"])?;
-    let (mission, dir) = pick_run(&o)?;
-    let state = dir.read_state()?;
-    let summary = Summary::of(&journal::read(&dir.journal_path())?);
-    let run_mission = Mission::load(&dir.mission_path()).unwrap_or(mission);
-    let recon = recon::read_recon(&dir.recon_path()).ok().map(|r| {
-        json!({
-            "packs_applied": r.hazards.packs_applied,
-            "title": r.title,
-            "opaque_ranges": r.opaque_ranges.len(),
-            "warnings": r.warnings,
-            "live": r.live,
-        })
-    });
-    let end = match state.status {
-        RunStatus::Finished => Some(RunEnd::Finished),
-        RunStatus::Paused => Some(RunEnd::Paused {
-            reason: state.reason.clone().unwrap_or_default(),
-        }),
-        RunStatus::Stopped => Some(RunEnd::Stopped {
-            reason: state.reason.clone().unwrap_or_default(),
-        }),
-        RunStatus::Running => None,
-    };
-    print(&json!({
-        "schema": REPORT_SCHEMA,
-        "run_id": dir.id(),
-        "status": state.status.as_str(),
-        "stage": state.stage,
-        "end": end,
-        "created_ms": state.created_ms,
-        "updated_ms": state.updated_ms,
-        "finished_ms": state.finished_ms,
-        "mission": mission_brief(&run_mission),
-        "spend_usd": summary.cost_usd(),
-        "journal": summary.to_json(),
-        "work": summary.work(),
-        "recon": recon,
-        "note": "a minimal summary; the full run report is work order AP-08",
-    }))?;
+    let o = parse(args, &["--mission", "--run", "--json"])?;
+    let (_, dir) = pick_run(&o)?;
+    // User names are masked in both outputs: report.md is for a person to read or share.
+    let names = user_names();
+    let built = report::write(&dir, &names)?;
+    if o.json {
+        print(&serde_json::to_value(&built).map_err(|e| e.to_string())?)?;
+    } else {
+        print!("{}", report::to_markdown(&built));
+    }
     Ok(0)
 }
