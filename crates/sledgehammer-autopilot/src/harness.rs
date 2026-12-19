@@ -6,10 +6,10 @@
 //! and never ended runs again. Between stages the harness applies the stop rules
 //! ([`crate::stop`]); a halt pauses or stops the run and records why in `state.json`.
 //!
-//! The work after recon belongs to later work orders. With the `none` backend it is
-//! the deterministic first pass (stages S2 to S4, the playbook); with `claude-code`
-//! it is the lead model's session through the MCP server (the model runner). Neither
-//! is built yet: [`Run::stage_work`] journals a clear no-op in their place.
+//! The work after recon is by backend. With `none` it is the deterministic first pass
+//! (stages S2 to S4, [`crate::playbook`]); with `claude-code` it is the lead model's
+//! session through the MCP server (the model runner, not built yet: [`Run::stage_work`]
+//! journals a clear no-op in its place).
 //!
 //! Only one process drives a run: [`Run::create`] and [`Run::open`] take the run lock.
 
@@ -346,7 +346,7 @@ impl Run {
         Ok(RunEnd::Finished)
     }
 
-    fn stop_with(&self, reason: String) -> Result<Option<RunEnd>, String> {
+    pub(crate) fn stop_with(&self, reason: String) -> Result<Option<RunEnd>, String> {
         self.journal
             .append(NewEntry::new(RUN_STAGE, HALT_STEP, Status::Done).note(reason.clone()))?;
         self.set_status(RunStatus::Stopped, Some(&reason))?;
@@ -364,7 +364,7 @@ impl Run {
         self.dir.write_state(&state)
     }
 
-    fn set_stage(&self, stage: &str) -> Result<(), String> {
+    pub(crate) fn set_stage(&self, stage: &str) -> Result<(), String> {
         let mut state = self.dir.read_state()?;
         if state.stage != stage {
             state.stage = stage.to_owned();
@@ -488,20 +488,16 @@ impl Run {
         }
     }
 
-    /// The work after recon, by backend. Not built yet: the deterministic first pass
-    /// (`none`, work order AP-04) and the lead model's session (`claude-code`, work
-    /// order AP-05) each journal a clear no-op here, which those orders replace.
+    /// The work after recon, by backend. `none` runs the deterministic first pass
+    /// ([`crate::playbook::first_pass`]). The lead model's session (`claude-code`, work
+    /// order AP-05) is not built yet and journals a clear no-op here.
     ///
     /// # Errors
     /// The `api` and `local` backends (not built yet), or the journal cannot be
     /// written.
     pub fn stage_work(&self) -> Result<Option<RunEnd>, String> {
         let (stage, step, note) = match self.mission.model.backend {
-            Backend::None => (
-                "S2",
-                PLAYBOOK_STEP,
-                "the deterministic first pass (S2 to S4, work order AP-04) is not built yet; no goal changed",
-            ),
+            Backend::None => return crate::playbook::first_pass(self),
             Backend::ClaudeCode => (
                 "S4",
                 LEAD_SESSION_STEP,

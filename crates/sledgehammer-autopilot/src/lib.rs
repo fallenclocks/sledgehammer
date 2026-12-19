@@ -24,6 +24,8 @@
 //! * [`fence`] holds the rules of the fence that live in the harness and the tool
 //!   layer: single player only, protected code stays closed, and no game data in a
 //!   public push ([`fence::content_check`]).
+//! * [`playbook`] is the deterministic first pass of the `none` backend (stages S2 to S4):
+//!   index, load goals, then the offline tools in a fixed order, then the judge.
 //! * [`harness`] drives a run through its stages and resumes one from its journal.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
 //!   `pause`, `stop`, `report`); `sledgehammer-discover autopilot ...` forwards to it.
@@ -39,6 +41,7 @@ pub mod fence;
 pub mod harness;
 pub mod journal;
 pub mod mission;
+pub mod playbook;
 pub mod recon;
 pub mod rundir;
 pub mod stop;
