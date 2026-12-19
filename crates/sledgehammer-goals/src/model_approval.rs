@@ -569,6 +569,45 @@ fn revertable_in(
         })
 }
 
+/// Refuses a hold that would undo an approval that run `run_id` does not own.
+///
+/// [`GoalCatalog::hold_goal`] clears a goal's approval, so the Autopilot holds an Approved
+/// goal only when its approval is the model approval this run recorded on the project's
+/// build and shipped on the model's word ([`ModelApprovalStanding::Stands`]). The owner's
+/// own approval, one the owner confirmed in a batch and another run's approval stay: only
+/// the owner takes those back. A goal that is not Approved passes, and so does an unknown
+/// one (the hold itself reports it).
+///
+/// # Errors
+/// The goal is Approved and its approval is not this run's own, or the project or its
+/// approvals files cannot be read.
+pub fn check_run_may_hold(project_dir: &Path, goal_id: &str, run_id: &str) -> Result<(), String> {
+    let project_canon = check_plain_dir(project_dir)?;
+    let (catalog, _) = open_or_init_project(&project_canon)?;
+    if catalog
+        .get(goal_id)
+        .is_none_or(|g| g.status != GoalStatus::Approved)
+    {
+        return Ok(());
+    }
+    let own = states_in(&project_canon, &catalog)?
+        .into_iter()
+        .rev()
+        .find(|s| {
+            s.request.goal_id == goal_id && s.request.build == catalog.build && s.standing.stands()
+        })
+        .is_some_and(|s| {
+            s.standing == ModelApprovalStanding::Stands && s.approval().run_id == run_id
+        });
+    if own {
+        Ok(())
+    } else {
+        Err(format!(
+            "goal '{goal_id}' is Approved and its approval is not this run's own model approval, so this run cannot hold it; only the owner takes back the owner's approvals and those of other runs"
+        ))
+    }
+}
+
 /// The owner reverts the model's approval of `goal_id`: the goal leaves Approved and is
 /// Held with the owner's reason (`Reverted by the owner (person:<label>): <reason>`), and a
 /// `held` decision by the owner is appended for the model's request, so every reader of the

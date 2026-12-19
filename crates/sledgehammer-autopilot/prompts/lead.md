@@ -41,7 +41,7 @@ The server fills in the roads and flags the approval itself. You cannot attest a
 
 Contract-tier approvals may wait for the owner's batch until the game has enough clean runs. A waiting approval is normal. Do not work around it.
 
-Use `hold_goal`, with a reason, for a goal you cannot finish honestly in this run: the evidence is thin, rivals remain, or the check needs something the run does not allow. Use `request_approval` when the goal looks ready but the decision should be the owner's: a case you are unsure of, or a tier the policy leaves to the owner.
+Use `hold_goal`, with a reason, for a goal you cannot finish honestly in this run: the evidence is thin, rivals remain, or the check needs something the run does not allow. An Approved goal stays approved unless this run's own approval approved it; the owner's approvals are the owner's to take back. Use `request_approval` when the goal looks ready but the decision should be the owner's: a case you are unsure of, or a tier the policy leaves to the owner.
 
 ## Honesty
 

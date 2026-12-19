@@ -20,8 +20,8 @@ use sledgehammer_goals::goals::{
 };
 use sledgehammer_goals::goals_ops::synthesize_candidate_signatures;
 use sledgehammer_goals::model_approval::{
-    model_approval_states, record_model_approval, revert_model_approval, ModelApprovalInput,
-    ModelApprovalOutcome, ModelApprovalStanding, MODEL_APPROVAL_SCHEMA,
+    check_run_may_hold, model_approval_states, record_model_approval, revert_model_approval,
+    ModelApprovalInput, ModelApprovalOutcome, ModelApprovalStanding, MODEL_APPROVAL_SCHEMA,
 };
 use sledgehammer_goals::policy::{ApprovalFlag, ApprovalTier, AutopilotPolicy, RoadErrorRates};
 use sledgehammer_index::naming::file_sha256;
@@ -645,6 +645,67 @@ fn the_owner_reverts_a_model_approval() {
 
     let err = revert_model_approval(&w.project, GOAL, "again", &owner).unwrap_err();
     assert!(err.contains("not Approved"), "{err}");
+}
+
+#[test]
+fn a_run_may_hold_only_an_approval_of_its_own() {
+    const RUN: &str = "20261219T061530Z-01";
+    const OTHER_RUN: &str = "20261219T061530Z-02";
+    let refused = |w: &World, run: &str| {
+        let err = check_run_may_hold(&w.project, GOAL, run).unwrap_err();
+        assert!(err.contains("not this run's own model approval"), "{err}");
+    };
+
+    // A goal that is not Approved may be held.
+    let w = world();
+    semantic_lead(&w);
+    check_run_may_hold(&w.project, GOAL, RUN).unwrap();
+
+    // The owner's own approval is the owner's to take back.
+    let img = PeImage::from_file_bytes(&w.exe).unwrap();
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    catalog
+        .approve_goal(GOAL, "Checked in game by the owner.", false, &img, &w.build)
+        .unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+    refused(&w, RUN);
+
+    // A model approval that shipped in this run may be taken back by this run only.
+    let w = world();
+    semantic_lead(&w);
+    approve(&w, &Ask::default()).unwrap();
+    assert_eq!(status(&w), GoalStatus::Approved);
+    check_run_may_hold(&w.project, GOAL, RUN).unwrap();
+    refused(&w, OTHER_RUN);
+
+    // One that waited and that the owner confirmed in the batch is the owner's.
+    let w = world();
+    semantic_lead(&w);
+    approve(
+        &w,
+        &Ask {
+            clean_runs: 0,
+            ..Ask::default()
+        },
+    )
+    .unwrap();
+    check_run_may_hold(&w.project, GOAL, RUN).unwrap();
+    let img = PeImage::from_file_bytes(&w.exe).unwrap();
+    batch_approve_clear(
+        &w.project,
+        None,
+        "Batch verified",
+        &img,
+        &w.build,
+        "desktop",
+    )
+    .unwrap();
+    assert_eq!(status(&w), GoalStatus::Approved);
+    assert_eq!(
+        model_approval_states(&w.project).unwrap()[0].standing,
+        ModelApprovalStanding::Confirmed
+    );
+    refused(&w, RUN);
 }
 
 #[test]

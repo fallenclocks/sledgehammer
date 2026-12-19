@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sledgehammer_discover::goals::{open_or_init_project, save_to_project};
+use sledgehammer_discover::model_approval::check_run_may_hold;
 
 use crate::backend::{for_mission, HelperRequest, LeadRequest, ModelBackend};
 use crate::harness::{Run, RunEnd, LEAD_SESSION_STEP, PACKS_DIR};
@@ -100,9 +101,11 @@ pub fn prompt_for_next_session(run: &Run) -> Result<String, String> {
 }
 
 /// Holds `goal` with `reason` through the path `hold_goal` uses: the catalogue's own
-/// `hold_goal`, saved to the project.
+/// `hold_goal`, saved to the project. Like `hold_goal`, it refuses an Approved goal whose
+/// approval is not this run's own model approval ([`check_run_may_hold`]).
 fn hold(run: &Run, goal: &str, reason: &str) -> Result<(), String> {
     let project = &run.mission().game.project;
+    check_run_may_hold(project, goal, run.dir().id())?;
     let (mut catalog, _) = open_or_init_project(project)?;
     catalog.hold_goal(goal, reason)?;
     save_to_project(project, &catalog)

@@ -42,8 +42,8 @@ use sledgehammer_discover::approvals::load_approval_queue;
 use sledgehammer_discover::attest::Attestation;
 use sledgehammer_discover::goals::Goal;
 use sledgehammer_discover::model_approval::{
-    record_model_approval, ModelApprovalInput, MAX_MODEL_NOTES, MODEL_NOTE_CHARS,
-    MODEL_REASON_CHARS,
+    check_run_may_hold, record_model_approval, ModelApprovalInput, MAX_MODEL_NOTES,
+    MODEL_NOTE_CHARS, MODEL_REASON_CHARS,
 };
 use sledgehammer_discover::policy::{road_kind, ApprovalTier};
 use sledgehammer_scan::{PeImage, TargetKind};
@@ -294,7 +294,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "hold_goal",
-            "description": "Hold a goal this run cannot finish honestly, with the reason (the same as `goals hold` on the command line). A held goal stays out of exports until the owner reopens it; the owner sees the reason in the run report.",
+            "description": "Hold a goal this run cannot finish honestly, with the reason (the same as `goals hold` on the command line). A held goal stays out of exports until the owner reopens it; the owner sees the reason in the run report. An Approved goal can be held only when this run's own model approval approved it; the owner's approvals stay.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -667,7 +667,13 @@ impl GoalsServer {
                 "reason is longer than {MAX_HOLD_REASON} characters"
             ));
         }
+        let run_id = self
+            .autopilot
+            .as_ref()
+            .map(|m| m.run.id().to_owned())
+            .ok_or("hold_goal exists only in an Autopilot run")?;
         self.workspace.reload_goals()?;
+        check_run_may_hold(self.workspace.project_dir(), id, &run_id)?;
         self.workspace.catalog_mut().hold_goal(id, reason)?;
         self.workspace.save_goals()?;
         Ok(json!({ "goal_id": id, "status": "held", "hold_reason": reason }))

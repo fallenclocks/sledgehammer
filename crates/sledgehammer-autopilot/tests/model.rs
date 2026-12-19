@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::{
     args_of, fake_model, invocations, ok_result, script, script_dir, script_journal, script_linger,
-    script_sleep, stdin_of, World,
+    script_sleep, stdin_of, World, FN_RVA,
 };
 use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{ModelBackend, NoneBackend, EMPTY_MCP_FILE, MCP_FILE};
@@ -20,8 +20,15 @@ use sledgehammer_autopilot::lead::{backend_of, call_helper, REFUSAL_HOLD_STEP};
 use sledgehammer_autopilot::prompt::STARTING_PROMPT;
 use sledgehammer_autopilot::recon::mcp_server_file;
 use sledgehammer_autopilot::rundir::{RunDir, RunStatus};
-use sledgehammer_discover::goals::{open_or_init_project, save_to_project, GoalStatus};
+use sledgehammer_discover::attest::Attestation;
+use sledgehammer_discover::goals::{
+    open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance,
+    GoalCandidate, GoalStatus,
+};
+use sledgehammer_discover::goals_ops::synthesize_candidate_signatures;
+use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::offline::{run as run_offline, Options as OfflineOptions};
+use sledgehammer_scan::{PeImage, TargetKind};
 
 fn opts(tools: &Path) -> RunOptions {
     let mut o = RunOptions::new(tools.to_path_buf());
@@ -488,6 +495,81 @@ fn a_refusal_with_no_goal_in_progress_stops_the_run() {
     let reason = stopped_reason(run.drive().unwrap());
     assert!(reason.contains("no goal in progress"), "{reason}");
     assert_eq!(invocations(&dir), 1);
+}
+
+/// The owner approves `ui.map.open` at the fixture's function, as `goals approve` does.
+fn owner_approves_the_map_goal(w: &World) {
+    let exe = fs::read(&w.exe).unwrap();
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let build = file_sha256(&exe);
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    let signatures =
+        synthesize_candidate_signatures(&img, None, TargetKind::Function, FN_RVA, None, &[], &[])
+            .unwrap();
+    catalog
+        .propose_lead(
+            "ui.map.open",
+            GoalCandidate {
+                kind: TargetKind::Function,
+                rva: Some(FN_RVA),
+                fn_rva: None,
+                signatures,
+                contract: None,
+                field_spec: None,
+                icf_shared: false,
+                hook_mechanism: None,
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: None,
+            },
+            vec![EvidenceItem {
+                id: "ev-owner".into(),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: "The owner traced the map key to this function".into(),
+                source_ref: format!("fn:0x{FN_RVA:08X}"),
+                build: build.clone(),
+                project_revision: None,
+                target_value: Some(FN_RVA),
+                stale: false,
+                attested_by: Some(Attestation::person("owner").unwrap()),
+            }],
+        )
+        .unwrap();
+    catalog
+        .approve_goal(
+            "ui.map.open",
+            "Checked in game by the owner.",
+            false,
+            &img,
+            &build,
+        )
+        .unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+}
+
+#[test]
+fn a_refusal_never_holds_a_goal_the_owner_approved() {
+    let w = world("", "");
+    index_project(&w);
+    owner_approves_the_map_goal(&w);
+    let run = new_run(&w);
+    let dir = run.dir().path().to_path_buf();
+    script_journal(&dir, 0, &tool_call("ui.map.open"));
+    script(&dir, 0, REFUSAL, 0);
+    script(&dir, 1, &ok_result(0.1), 0);
+    // The goal cannot be held, so the run stops, as for any goal that cannot be held.
+    let reason = stopped_reason(run.drive().unwrap());
+    assert!(reason.contains("cannot hold ui.map.open"), "{reason}");
+    assert!(
+        reason.contains("not this run's own model approval"),
+        "{reason}"
+    );
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let goal = catalog.get("ui.map.open").unwrap();
+    assert_eq!(goal.status, GoalStatus::Approved);
+    assert!(goal.approval.is_some());
+    assert!(!entries(&run).iter().any(|e| e.step == REFUSAL_HOLD_STEP));
 }
 
 #[test]

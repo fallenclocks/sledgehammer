@@ -1076,6 +1076,42 @@ fn hold_goal_takes_the_cli_path_and_is_journaled() {
 }
 
 #[test]
+fn hold_goal_cannot_undo_the_owners_approval() {
+    let (_tmp, root, fx, _run, mut s) = session("");
+    seed_leads(&root, &fx, &["core.frame_tick"], true);
+    let project = root.join("project");
+    let exe = fs::read(root.join("game").join(EXE)).unwrap();
+    let img = PeImage::from_file_bytes(&exe).unwrap();
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .approve_goal(
+            "core.frame_tick",
+            "Checked in game by the owner.",
+            false,
+            &img,
+            &file_sha256(&exe),
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+
+    let r = call(
+        &mut s,
+        "hold_goal",
+        &json!({ "goal_id": "core.frame_tick", "reason": "I am not sure about this one." }),
+    );
+    assert!(is_error(&r), "{r}");
+    assert!(
+        text(&r).contains("not this run's own model approval"),
+        "{}",
+        text(&r)
+    );
+    let catalog = load_from_project(&project).unwrap().unwrap();
+    let goal = catalog.get("core.frame_tick").unwrap();
+    assert_eq!(goal.status, GoalStatus::Approved);
+    assert!(goal.approval.is_some());
+}
+
+#[test]
 fn the_command_line_carries_the_run_folder() {
     let (_tmp, root, _fx, run, _s) = session("");
     let bin = env!("CARGO_BIN_EXE_sledgehammer-mcp");

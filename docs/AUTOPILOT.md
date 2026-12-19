@@ -190,7 +190,7 @@ A refusal is a stop reason `refusal` on an assistant message or on the result li
 2. holds the goal of the model's last journaled tool call in that session, through the same catalogue path `hold_goal` uses, with a reason that says the model refused and the request was not reworded or retried, and journals that as `refusal_hold` (`refused`, with the goal);
 3. starts a new session with the same starting prompt. The summary now lists the held goal; nothing is reworded to get around the refusal.
 
-A refusal with no goal in progress, or a goal that cannot be held, stops the run. A run that died after the `refused` line and before the `refusal_hold` line redoes the hold when it resumes, before any new session: the goal comes from the journal (the last tool call of the refused session) and the hold is journaled as usual. A refusing helper answers `refused` and is never asked again.
+A refusal with no goal in progress, or a goal that cannot be held (an unknown goal, or an Approved goal whose approval is not this run's own model approval, as for `hold_goal`), stops the run. A run that died after the `refused` line and before the `refusal_hold` line redoes the hold when it resumes, before any new session: the goal comes from the journal (the last tool call of the refused session) and the hold is journaled as usual. A refusing helper answers `refused` and is never asked again.
 
 ### Helper calls
 
@@ -296,7 +296,7 @@ The fixture is a generated game (no real game data) with nine goals from the `ja
 - refuses to start without the run's `mission.toml` and `recon.json`, for another project's run, or for a stopped or finished run;
 - forces `--redact` when the mission sets `redact = true`, and opens no live session unless the live verdict allows one;
 - journals every `tools/call` as `started`, then checks the flags and stop rules and returns an error that tells the model to end its session when one holds (`autopilot_status` still answers), applies the fence, runs the tool, and journals `done`, `failed` or `refused`;
-- adds `autopilot_status` (run ID, stage, spend and cap, stop counters, the fence, and under `approvals` what the model may approve, the game's clean runs and whether a contract-tier approval would wait), `hold_goal` (holds a goal with a reason, as `goals hold` does) and `approve_goal` (see [Model approvals](#model-approvals)).
+- adds `autopilot_status` (run ID, stage, spend and cap, stop counters, the fence, and under `approvals` what the model may approve, the game's clean runs and whether a contract-tier approval would wait), `hold_goal` (holds a goal with a reason, as `goals hold` does; an Approved goal only when its approval is this run's own model approval that shipped without waiting, because a hold clears the approval and the owner's approvals, the ones the owner confirmed in a batch and other runs' approvals are the owner's to take back) and `approve_goal` (see [Model approvals](#model-approvals)).
 
 `--client-config` keeps `--autopilot` in the snippet. Without `--autopilot` the server behaves as described in [AI-ASSISTANTS.md](AI-ASSISTANTS.md#goal-driven-mcp---goals-project): there is no `approve_goal`, and agents cannot approve.
 
