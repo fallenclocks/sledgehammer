@@ -47,6 +47,7 @@ use sledgehammer_discover::goals_ops::parse_rva_value;
 use sledgehammer_discover::run_directions::{Action, Directions, ANY_STATE, UNKNOWN_STATE};
 
 pub use crate::action_hunt::{starter_action, ActionStarter, FnRva};
+use crate::harvest::MAX_HARVEST_STEPS;
 
 /// Schema of a recipe.
 pub const RECIPE_SCHEMA: &str = "sledgehammer.live-recipe/1";
@@ -70,6 +71,8 @@ pub const MAX_WATCH_SECONDS: u32 = 120;
 pub const MAX_CONFIRMS: usize = 3;
 /// Most addresses one `watch` arms (the CPU's debug registers).
 pub const MAX_WATCHED: usize = 4;
+/// The goal of a recipe made of harvest steps: it hunts no goal of the project.
+pub const HARVEST_GOAL: &str = "harvest";
 /// The type a starter recipe scans for when the directions give none.
 pub const DEFAULT_TYPE: ScanType = ScanType::I32;
 /// Rounds of a starter recipe's `narrow`.
@@ -513,6 +516,10 @@ pub enum Step {
     },
     /// The action hunt: `trace_confirm` on the held-out trials.
     Confirm {},
+    /// A live harvest of the build's registries (`harvest_registries`). Only a recipe made
+    /// of harvest steps alone holds them: the harvest has its own game process and no
+    /// live link.
+    Harvest {},
 }
 
 impl Step {
@@ -533,6 +540,7 @@ impl Step {
             Self::Freeze { .. } => "freeze",
             Self::HeldOut { .. } => "held_out",
             Self::Confirm {} => "confirm",
+            Self::Harvest {} => "harvest",
         }
     }
 
@@ -667,6 +675,9 @@ impl Recipe {
         if self.schema != RECIPE_SCHEMA {
             return Err(format!("schema must be {RECIPE_SCHEMA}"));
         }
+        if self.steps.iter().any(|s| matches!(s, Step::Harvest {})) {
+            return self.check_harvest();
+        }
         let goal = self.goal.trim();
         if goal.is_empty()
             || goal != self.goal
@@ -693,6 +704,44 @@ impl Recipe {
         if n > MAX_STEPS {
             return Err(format!(
                 "the recipe stands for {n} steps once rounds, repeats and the confirmations' second runs are counted out; at most {MAX_STEPS}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this is a recipe made of harvest steps alone (see [`Step::Harvest`]).
+    #[must_use]
+    pub fn is_harvest(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|s| matches!(s, Step::Harvest {}))
+    }
+
+    /// The rules of a recipe that holds a harvest step: it holds nothing else, its goal is
+    /// [`HARVEST_GOAL`], and it has at most [`MAX_HARVEST_STEPS`] steps.
+    fn check_harvest(&self) -> Result<(), String> {
+        if !self.is_harvest() {
+            let other = self
+                .all_steps()
+                .into_iter()
+                .find(|(_, s)| !matches!(s, Step::Harvest {}));
+            return Err(match other {
+                Some((path, s)) => format!(
+                    "{}: a harvest step stands alone in its recipe, with other harvest steps at most: the harvest has a game process of its own and no live link, so no step after it could run",
+                    at(&path, s)
+                ),
+                None => "a harvest step stands alone in its recipe".to_owned(),
+            });
+        }
+        if self.goal != HARVEST_GOAL {
+            return Err(format!(
+                "a recipe of harvest steps has goal {HARVEST_GOAL:?}: it hunts no goal of the project"
+            ));
+        }
+        if self.session.screen.trim().is_empty() {
+            return Err("session.screen must name a state of the run directions".into());
+        }
+        if self.steps.len() > MAX_HARVEST_STEPS {
+            return Err(format!(
+                "at most {MAX_HARVEST_STEPS} harvest steps in one recipe"
             ));
         }
         Ok(())
@@ -876,6 +925,12 @@ impl Recipe {
                     return Err(format!("{}: one promote, after the watch", here()));
                 }
                 flow.promote = true;
+            }
+            Step::Harvest {} => {
+                return Err(format!(
+                    "{}: a harvest step stands alone in its recipe",
+                    here()
+                ));
             }
             Step::ConfirmInFreshSession {} => {
                 if !flow.promote {
@@ -1114,6 +1169,25 @@ pub fn route<'a>(
     }
     None
 }
+
+/// The starter recipe of a live harvest: one `harvest` step, for a build whose code is
+/// readable on disk but whose names and registries are built when the game starts (Unreal
+/// Engine's reflection, registration tables filled at start-up), so the offline catalog is
+/// thin. `session.screen` is the directions' start state; the harvest sends no input.
+#[must_use]
+pub fn harvest_starter(d: &Directions) -> Recipe {
+    Recipe {
+        schema: RECIPE_SCHEMA.to_owned(),
+        goal: HARVEST_GOAL.to_owned(),
+        session: SessionSpec {
+            screen: d.start.clone(),
+        },
+        steps: vec![Step::Harvest {}],
+    }
+}
+
+/// When to take the harvest starter, for the model.
+pub const HARVEST_WHEN: &str = "Use it when recon's thin_catalog share is low (the names and registries are built when the game starts, not stored in the file) and recon found no opaque code range. A live harvest launches the game for a short session with the owner's consent and merges what the running game built into the offline catalog. Autopilot never takes one of a build with any opaque (packed or encrypted) code section: the tool refuses it with the protected-code rule.";
 
 /// The starter value hunt for `goal`, a value the run directions list (`values[].id`):
 /// read it, scan for it, change it with the first listed action that changes it (from the
@@ -1670,5 +1744,81 @@ mod tests {
         // From an unknown screen only actions from `*` that end somewhere known lead on.
         assert!(route(&d, None, "hud", &never).is_none());
         assert!(route(&d, Some("hud"), "hud", &never).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod harvest_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn harvest_recipe(steps: &Value) -> Value {
+        json!({
+            "schema": RECIPE_SCHEMA,
+            "goal": HARVEST_GOAL,
+            "session": { "screen": "hud" },
+            "steps": steps,
+        })
+    }
+
+    #[test]
+    fn a_recipe_of_harvest_steps_alone_is_fine() {
+        let r = Recipe::from_value(&harvest_recipe(&json!([{ "do": "harvest" }]))).unwrap();
+        assert!(r.is_harvest());
+        assert_eq!(r.steps[0].kind(), "harvest");
+        assert_eq!(r.expanded_len(), 1);
+        let two = Recipe::from_value(&harvest_recipe(
+            &json!([{ "do": "harvest" }, { "do": "harvest" }]),
+        ));
+        assert!(two.unwrap().is_harvest());
+        let many = json!([{ "do": "harvest" }, { "do": "harvest" }, { "do": "harvest" }, { "do": "harvest" }]);
+        let e = Recipe::from_value(&harvest_recipe(&many)).unwrap_err();
+        assert!(e.contains("at most 3 harvest steps"), "{e}");
+    }
+
+    #[test]
+    fn a_harvest_step_stands_alone() {
+        let mixed = json!([{ "do": "harvest" }, { "do": "goto", "state": "hud" }]);
+        let e = Recipe::from_value(&harvest_recipe(&mixed)).unwrap_err();
+        assert!(e.contains("stands alone") && e.contains("goto"), "{e}");
+        // Nowhere nested either.
+        let nested = json!([{ "do": "narrow", "until_at_most": 2, "max_rounds": 2, "each_round": [{ "do": "harvest" }] }]);
+        let mut v = harvest_recipe(&nested);
+        v["goal"] = json!("player.money");
+        assert!(Recipe::from_value(&v).is_err());
+    }
+
+    #[test]
+    fn a_harvest_recipe_hunts_no_goal() {
+        let mut v = harvest_recipe(&json!([{ "do": "harvest" }]));
+        v["goal"] = json!("player.money");
+        let e = Recipe::from_value(&v).unwrap_err();
+        assert!(e.contains("goal \"harvest\""), "{e}");
+    }
+
+    #[test]
+    fn the_starter_is_one_harvest_step_from_the_directions_start() {
+        let d = Directions::parse(
+            json!({
+                "schema": "sledgehammer.run-directions/1",
+                "id": "t", "version": 1, "maintained_in": "the harvest tests",
+                "game": { "title": "t", "exe": "T.exe" }, "mode": "Single player.",
+                "never": [],
+                "states": [{ "id": "hud", "looks_like": "The game." }],
+                "start": "hud", "boot": "hud", "actions": [], "wishes": [], "values": []
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let r = harvest_starter(&d);
+        assert_eq!(r.session.screen, "hud");
+        assert!(r.is_harvest());
+        r.check().unwrap();
+        r.check_with(&d).unwrap();
+        // It round-trips through the format.
+        Recipe::from_value(&serde_json::to_value(&r).unwrap()).unwrap();
+        assert!(HARVEST_WHEN.contains("never takes one of a build with any opaque"));
     }
 }

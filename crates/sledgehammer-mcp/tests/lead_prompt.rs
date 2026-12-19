@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use sledgehammer_autopilot::prompt::STARTING_PROMPT;
 use sledgehammer_mcp::autopilot::{tools, AUTOPILOT_TOOL_NAMES};
 use sledgehammer_mcp::goals_server::OFFLINE_TOOL_NAMES;
-use sledgehammer_mcp::{LIVE_SESSION_TOOL_NAMES, RECIPE_TOOL_NAMES};
+use sledgehammer_mcp::{HARVEST_TOOL_NAMES, LIVE_SESSION_TOOL_NAMES, RECIPE_TOOL_NAMES};
 
 /// Every `like_this` word between backticks in `text`.
 fn backticked_words(text: &str) -> BTreeSet<String> {
@@ -43,6 +43,7 @@ fn every_tool_the_prompt_names_exists() {
         .chain(AUTOPILOT_TOOL_NAMES)
         .chain(LIVE_SESSION_TOOL_NAMES)
         .chain(RECIPE_TOOL_NAMES)
+        .chain(HARVEST_TOOL_NAMES)
         .map(|s| (*s).to_owned())
         .collect();
     // ... and the fields of a live recipe's steps.

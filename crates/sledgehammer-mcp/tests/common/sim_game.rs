@@ -10,6 +10,13 @@
 //! the pictures), a fake clock whose hook gives the owner's yes to every consent question,
 //! and the game. [`SimWorld::start`] also starts the live session, as a run must.
 //!
+//! Options a test may set ([`SimOptions`]): `readable_code` leaves the packed section out of
+//! the EXE (recon then finds no opaque range, as a harvest needs), `plain_names` turns the
+//! mission's redaction off so the offline tools show names, `anti_cheat` drops an anti-cheat
+//! marker next to the EXE (recon then refuses live play) and `session_minutes` sets the
+//! mission's time limit. The fake launcher also copies `harvest-*.json` files from its
+//! control folder into the session's output folder (AP-15's harvest tests).
+//!
 //! The game ([`SimGame`]) answers the live link in-process with the recorder's reply
 //! shapes: `status`, `screenshot`, `play`/`play_status`/`play_stop`,
 //! `scan_first`/`scan_next`/`candidates` (the recorder's own scanner over a heap buffer),
@@ -176,13 +183,14 @@ impl SimExe {
 /// Builds the EXE; `tag` goes into its data, so every test gets a build (and a SHA-256,
 /// and so a private observation file) of its own.
 pub fn sim_exe(tag: &str) -> SimExe {
-    sim_exe_with(tag, false)
+    sim_exe_with(tag, false, true)
 }
 
-/// [`sim_exe`], with the functions [`SimOptions::action_trace`] runs when `action_trace`:
-/// one per action of [`TRACED_ACTIONS`], then the background ones, each
-/// `mov eax,imm32; ret` with an unwind entry.
-pub fn sim_exe_with(tag: &str, action_trace: bool) -> SimExe {
+/// Builds the EXE. With `action_trace`, also the functions [`SimOptions::action_trace`]
+/// runs: one per action of [`TRACED_ACTIONS`], then the background ones, each
+/// `mov eax,imm32; ret` with an unwind entry. With `packed_section`, the packed section
+/// too; without it every executable section can be read on disk, as recon measures it.
+pub fn sim_exe_with(tag: &str, action_trace: bool, packed_section: bool) -> SimExe {
     let text_rva = section_rva(0);
     let rdata_rva = section_rva(1);
     let pdata_rva = section_rva(2);
@@ -227,11 +235,14 @@ pub fn sim_exe_with(tag: &str, action_trace: bool) -> SimExe {
     // Every byte value equally often: entropy 8, which no compiler's code reaches.
     let packed: Vec<u8> = (0..=255u8).cycle().take(0x800).collect();
     let packed_len = u32::try_from(packed.len()).unwrap();
-    let bytes = PeBuilder::new()
+    let mut builder = PeBuilder::new()
         .section(".text", SCN_CODE, text.bytes)
         .section(".rdata", SCN_RDATA, rdata.bytes)
-        .section(".pdata", SCN_RDATA, pdata.bytes)
-        .section(".code2", SCN_CODE, packed)
+        .section(".pdata", SCN_RDATA, pdata.bytes);
+    if packed_section {
+        builder = builder.section(".code2", SCN_CODE, packed);
+    }
+    let bytes = builder
         .data_directory(3, pdata_rva, u32::try_from(functions.len() * 12).unwrap())
         .build_file();
     let extra = &starts[4..];
@@ -421,6 +432,16 @@ pub struct SimOptions {
     /// With `action_trace`: from this game process on (1 is the first), every other
     /// `shop.open` also runs the function `map.open` runs.
     pub rival_runs_target_from: Option<u32>,
+    /// Leave the packed section out of the EXE: every executable section can be read on
+    /// disk, so recon finds no opaque range (default: the section is there).
+    pub readable_code: bool,
+    /// The mission's `[live] session_minutes` (default: the mission's default).
+    pub session_minutes: Option<u32>,
+    /// `[settings] redact = false`, so the offline tools show names (default: the
+    /// mission's default, redaction on).
+    pub plain_names: bool,
+    /// An anti-cheat marker file next to the EXE, so recon refuses live play.
+    pub anti_cheat: bool,
 }
 
 impl Default for SimOptions {
@@ -432,6 +453,10 @@ impl Default for SimOptions {
             boot_seconds: None,
             action_trace: false,
             rival_runs_target_from: None,
+            readable_code: false,
+            session_minutes: None,
+            plain_names: false,
+            anti_cheat: false,
         }
     }
 }
@@ -1159,12 +1184,15 @@ impl SimWorld {
     pub fn new(tag: &str, opts: SimOptions) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let exe = sim_exe_with(tag, opts.action_trace);
+        let exe = sim_exe_with(tag, opts.action_trace, !opts.readable_code);
         let game_dir = root.join("game");
         let project = root.join("project");
         fs::create_dir_all(&game_dir).unwrap();
         let exe_path = game_dir.join(SIM_EXE);
         fs::write(&exe_path, &exe.bytes).unwrap();
+        if opts.anti_cheat {
+            fs::write(game_dir.join("BattlEye"), b"x").unwrap();
+        }
         let mut offline = OfflineOptions {
             root: game_dir.clone(),
             out: project.clone(),
@@ -1185,11 +1213,21 @@ impl SimWorld {
         let boot = opts
             .boot_seconds
             .map(|s| format!("boot_seconds = {s}\n"))
-            .unwrap_or_default();
+            .into_iter()
+            .chain(
+                opts.session_minutes
+                    .map(|m| format!("session_minutes = {m}\n")),
+            )
+            .collect::<String>();
+        let settings = if opts.plain_names {
+            "\n[settings]\nredact = false\n"
+        } else {
+            ""
+        };
         fs::write(
             root.join("autopilot.toml"),
             format!(
-                "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n\n[model]\nbackend = \"claude-code\"\nclaude = {:?}\n\n[live]\nconsent = \"ask\"\nlauncher = {:?}\nsave_dirs = [\"{{Documents}}/Saves\"]\nask_wait_seconds = 5\n{boot}",
+                "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n\n[model]\nbackend = \"claude-code\"\nclaude = {:?}\n\n[live]\nconsent = \"ask\"\nlauncher = {:?}\nsave_dirs = [\"{{Documents}}/Saves\"]\nask_wait_seconds = 5\n{boot}{settings}",
                 exe_path.to_str().unwrap(),
                 project.to_str().unwrap(),
                 fake_claude().to_str().unwrap(),

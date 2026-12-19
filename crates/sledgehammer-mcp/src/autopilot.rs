@@ -228,6 +228,11 @@ impl AutopilotMode {
         &self.fence
     }
 
+    /// Recon's thin-catalog number (null for a recon report written before it existed).
+    pub(crate) fn thin_catalog_json(&self) -> Value {
+        json!(self.recon.thin_catalog)
+    }
+
     /// The run's journal (`read_screen` journals its step and helper calls in it).
     pub(crate) const fn journal(&self) -> &Journal {
         &self.journal
@@ -332,6 +337,7 @@ impl AutopilotMode {
             "flags": self.run.flags(),
             "journal": { "lines": summary.entries, "open_steps": summary.open_steps().len() },
             "fence": self.fence.summary(),
+            "thin_catalog": self.thin_catalog_json(),
             "approvals": self.approvals(),
         }))
     }
@@ -468,6 +474,21 @@ fn is_live_tool(name: &str) -> bool {
         || name.starts_with("session_")
         || name == "read_screen"
         || name == "run_recipe"
+        || name == sledgehammer_autopilot::harvest::HARVEST_TOOL
+}
+
+/// Whether a call starts its own game and so needs no live session up: the harvest tool,
+/// and `run_recipe` with a recipe made of harvest steps alone (the format keeps those apart
+/// from every other step).
+fn starts_own_session(name: &str, args: &Value) -> bool {
+    match name {
+        n if n == sledgehammer_autopilot::harvest::HARVEST_TOOL => true,
+        "run_recipe" => args
+            .get("recipe")
+            .and_then(|r| sledgehammer_autopilot::recipe::Recipe::from_value(r).ok())
+            .is_some_and(|r| r.is_harvest()),
+        _ => false,
+    }
 }
 
 /// How [`GoalsServer::checked_call`] journals one call.
@@ -745,7 +766,7 @@ impl GoalsServer {
             if let Err(refusal) = checked {
                 return Self::refuse(mode, &started, &refusal.to_string(), line, "fence");
             }
-            if is_live_tool(name) {
+            if is_live_tool(name) && !starts_own_session(name, args) {
                 if let Some(text) = crate::live_driver::gate(mode, self.live_session.as_mut(), name)
                 {
                     return Self::refuse(mode, &started, &text, line, "live_gate");
@@ -759,7 +780,8 @@ impl GoalsServer {
         // the caller still learns which rule it was.
         let served = !matches!(name, "autopilot_status" | "hold_goal" | "approve_goal")
             && !crate::live_driver::is_session_tool(name)
-            && !crate::recipe::RECIPE_TOOL_NAMES.contains(&name);
+            && !crate::recipe::RECIPE_TOOL_NAMES.contains(&name)
+            && name != sledgehammer_autopilot::harvest::HARVEST_TOOL;
         let gate = if served {
             self.screen_gate(name, args).err()
         } else {
@@ -793,6 +815,7 @@ impl GoalsServer {
             "approve_goal" => self.approve_goal(args).into(),
             "recipe_starter" => self.tool_recipe_starter(args).into(),
             "run_recipe" => self.tool_run_recipe(args),
+            sledgehammer_autopilot::harvest::HARVEST_TOOL => self.tool_harvest_registries(args),
             n if crate::live_driver::is_session_tool(n) => {
                 match crate::live_driver::call(
                     mode,

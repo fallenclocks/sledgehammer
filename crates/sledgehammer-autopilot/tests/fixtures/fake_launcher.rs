@@ -14,6 +14,9 @@
 //   * with `ignore_end` does not exit on `end`; with `linger_ms` first starts a copy of
 //     itself that writes `lingered` after that many milliseconds, unless it is ended with
 //     the launcher's process tree;
+//   * copies every `harvest-*.json` of the control folder into its output folder (`--out`
+//     or `-OutDir`) before it waits, as a self-test that took a harvest leaves its files
+//     there;
 //   * never lives more than 60 seconds.
 
 use std::fs;
@@ -88,6 +91,23 @@ fn main() {
     let exit_after = number(&control.join("exit_ms")).map(Duration::from_millis);
     let exit_code = number(&control.join("exit_code")).unwrap_or(0) as i32;
     let ignore_end = control.join("ignore_end").exists();
+    // A harvest taken: its files appear in the output folder the launcher was given.
+    if let Some(out) = value_after(&args, "--out").or_else(|| value_after(&args, "-OutDir")) {
+        let out = PathBuf::from(out);
+        let mut names: Vec<String> = fs::read_dir(&control)
+            .expect("read control folder")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("harvest-") && name.ends_with(".json"))
+            .collect();
+        names.sort();
+        if !names.is_empty() {
+            fs::create_dir_all(&out).expect("output folder");
+        }
+        for name in names {
+            fs::copy(control.join(&name), out.join(&name)).expect("copy a harvest file");
+        }
+    }
     println!("fake launcher {n} up");
     let start = Instant::now();
     loop {

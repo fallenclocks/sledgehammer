@@ -62,6 +62,10 @@
 //!   for the game's live link. It writes `live/session-<n>.json`
 //!   (`sledgehammer.autopilot-live-session/1`); the MCP server's `live_session_*` tools
 //!   drive it.
+//! * [`harvest`] is the rule and the private file of Autopilot's live harvests: never of a
+//!   build with opaque code, merged per build into `harvests/<sha-prefix>.json`
+//!   (`sledgehammer.autopilot-harvest/1`), and the thin-catalog number recon reports. The
+//!   MCP server's `harvest_registries` takes them.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `read-screen`, `run`,
 //!   `status`, `pause`, `stop`, `report`, `trust`, `revert`, `consent`, `supervised`,
 //!   `saves`, `calibrate`, `fixture`, `score`); `sledgehammer-discover autopilot ...`
@@ -82,6 +86,7 @@ pub mod consent;
 pub mod fence;
 pub mod fixture;
 pub mod harness;
+pub mod harvest;
 pub mod helper;
 pub mod journal;
 pub mod launch;
@@ -115,6 +120,7 @@ pub fn stage_for_tool(tool: &str) -> &'static str {
         "request_approval" | "check_approvals" | "hold_goal" | "approve_goal" => "S8",
         "export_preview" => "S9",
         "read_screen" | "run_recipe" => "S6",
+        "harvest_registries" => "S2",
         "autopilot_status" => journal::RUN_STAGE,
         t if t.starts_with("live_") || t.starts_with("session_") => "S6",
         _ => "S4",

@@ -38,6 +38,7 @@ use crate::goals_server::GoalsServer;
 // The action hunt's steps (AP-14), in a file of their own beside this one.
 #[path = "action.rs"]
 mod action;
+mod harvest;
 
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
@@ -401,7 +402,10 @@ impl Runner<'_> {
 
     /// The whole recipe: the first pass, then the steps from the watch on.
     fn all(&mut self) -> Result<(), Stop> {
-        self.begin_pass()?;
+        // A recipe of harvest steps starts its own game and reads no screen.
+        if !self.recipe.is_harvest() {
+            self.begin_pass()?;
+        }
         let steps = self.recipe.steps.clone();
         self.steps("", &steps, None)
     }
@@ -540,6 +544,7 @@ impl Runner<'_> {
             | Step::Freeze { .. }
             | Step::HeldOut { .. }
             | Step::Confirm {} => self.hunt_step(path, s)?,
+            Step::Harvest {} => self.harvest_step(path, s)?,
         }
         Ok(())
     }
@@ -1149,7 +1154,9 @@ impl Runner<'_> {
             (Ok((_, name)), Ok(())) => answer["result_file"] = json!(name),
             (Err(e), _) | (_, Err(e)) => answer["result_file_error"] = json!(e),
         }
+        let harvested = self.recipe.is_harvest();
         answer["next"] = json!(match word {
+            "done" if harvested => "the merged harvest is loaded: the offline tools see its names now; the file stays private in the run folder",
             "done" => "the goal has live watchpoint evidence; judge_goal shows where it stands",
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",

@@ -36,6 +36,7 @@ use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_scan::PeImage;
 
 use crate::fence::{live_verdict, online_only_flags, LiveFacts, LiveVerdict};
+use crate::harvest::{thinness, CatalogThinness};
 use crate::mission::Mission;
 use crate::rundir::read_limited;
 
@@ -371,6 +372,10 @@ pub struct ReconReport {
     pub role: Option<Role>,
     /// Executable sections whose code cannot be read on disk. Tools stay out of them.
     pub opaque_ranges: Vec<RvaRange>,
+    /// How thin the catalog read from the file is ([`crate::harvest::thinness`]): a number
+    /// with its definition, no verdict. Recon reports written before it was added have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thin_catalog: Option<CatalogThinness>,
     /// The install check.
     pub install: InstallScan,
     /// Things the owner should know that do not refuse anything by themselves.
@@ -419,6 +424,7 @@ pub fn recon(mission: &Mission, packs: &[LoadedPack]) -> Result<ReconReport, Str
         ));
     }
     let disk_catalog = catalog::harvest(&image);
+    let thin_catalog = Some(thinness(&disk_catalog));
     let pack_list: Vec<Pack> = packs.iter().map(|p| p.pack.clone()).collect();
     let (identify, hazards) = evaluate_hazards(
         &bytes,
@@ -504,6 +510,7 @@ pub fn recon(mission: &Mission, packs: &[LoadedPack]) -> Result<ReconReport, Str
         title,
         role,
         opaque_ranges,
+        thin_catalog,
         install: install_scan,
         warnings,
         live,

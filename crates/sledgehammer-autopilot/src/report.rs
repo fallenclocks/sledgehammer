@@ -454,11 +454,43 @@ pub struct ConsentRequestRow {
     pub expired: bool,
 }
 
+/// One live harvest the run asked for (`harvest_registries`): what came of it, in counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestRow {
+    /// `done`, `failed` or `refused`.
+    pub outcome: String,
+    /// The journal's note: the counts before and after, or why it failed or was refused.
+    pub note: String,
+}
+
+/// The harvests of the run, from the journal: the tool's own `harvest` lines and the calls
+/// the fence refused before the tool ran.
+fn harvest_rows(entries: &[Entry]) -> Vec<HarvestRow> {
+    use crate::harvest::{HARVEST_LINE, HARVEST_TOOL};
+    entries
+        .iter()
+        .filter(|e| e.status != Status::Started)
+        .filter(|e| {
+            (e.stage == "live" && e.step == HARVEST_LINE)
+                || (e.step == journal::TOOL_CALL_STEP
+                    && e.tool.as_deref() == Some(HARVEST_TOOL)
+                    && e.status == Status::Refused)
+        })
+        .map(|e| HarvestRow {
+            outcome: e.status.as_str().to_owned(),
+            note: e.note.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
 /// The run's live play: its sessions and any consent request left open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveSection {
     /// Every session, in order.
     pub sessions: Vec<LiveSessionRow>,
+    /// Every live harvest the run asked for, in order: a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harvests: Vec<HarvestRow>,
     /// The consent request in the run folder, if one is there.
     pub consent_request: Option<ConsentRequestRow>,
     /// Why the records could not be read, when they could not.
@@ -466,7 +498,7 @@ pub struct LiveSection {
 }
 
 /// The live section, when the run has a session record or a consent request.
-fn live_section(dir: &RunDir, now_ms: u64) -> Option<LiveSection> {
+fn live_section(dir: &RunDir, now_ms: u64, entries: &[Entry]) -> Option<LiveSection> {
     let (sessions, records_error) = match crate::live_session::read_records(dir) {
         Ok(records) => (
             records
@@ -505,11 +537,14 @@ fn live_section(dir: &RunDir, now_ms: u64) -> Option<LiveSection> {
         (None, None) => None,
         (a, b) => Some(a.into_iter().chain(b).collect::<Vec<_>>().join("; ")),
     };
-    (!sessions.is_empty() || consent_request.is_some() || error.is_some()).then_some(LiveSection {
-        sessions,
-        consent_request,
-        error,
-    })
+    let harvests = harvest_rows(entries);
+    (!sessions.is_empty() || !harvests.is_empty() || consent_request.is_some() || error.is_some())
+        .then_some(LiveSection {
+            sessions,
+            harvests,
+            consent_request,
+            error,
+        })
 }
 
 /// The whole run report. `report.json` is this value; `report.md` renders it.
@@ -978,7 +1013,7 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.get("counts").cloned());
-    let live = live_section(dir, crate::now_ms());
+    let live = live_section(dir, crate::now_ms(), &entries);
 
     // The top of the Markdown: what happened and what needs the owner.
     let mut what_happened = vec![format!(
@@ -1015,6 +1050,9 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
                 "{} live session(s) ran; {crashed} crashed.",
                 live.sessions.len()
             ));
+        }
+        for h in &live.harvests {
+            what_happened.push(format!("Live harvest {}: {}", h.outcome, h.note));
         }
         if let Some(r) = &live.consent_request {
             needs_owner.push(if r.expired {
@@ -1443,6 +1481,12 @@ pub fn to_markdown(report: &Report) -> String {
                 &["Session", "Kind", "Consent", "Duration", "End", "Crash"],
                 &rows,
             );
+        }
+        for h in &live.harvests {
+            out.push_str(&format!("- Harvest {}: {}\n", h.outcome, h.note));
+        }
+        if !live.harvests.is_empty() {
+            out.push('\n');
         }
         if let Some(r) = &live.consent_request {
             out.push_str(&format!(
