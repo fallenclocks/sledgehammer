@@ -38,6 +38,12 @@ commands:
   plan    [--mission <file>] [--pack <pack.json>]...
           preflight and recon only: what a run would do and whether it may go live;
           writes nothing and changes no goal
+  read-screen --picture <jpg> [--picture <jpg>] [--directions <file>] [--values <ids>]
+          [--mission <file>] [--yes]
+          the owner's check of the screens helper on their own screenshots: one picture
+          is read once, two are a double read; prints the answer
+          (sledgehammer.autopilot-read-screen/1). With claude-code the pictures leave
+          this PC and the reads cost money, so it needs --yes; none reads nothing
   run     [--mission <file>] [--new | --run <id>] [--pack <pack.json>]...
           resume the newest paused or interrupted run, or start a new one
   status  [--mission <file>] [--run <id>]
@@ -80,6 +86,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     match command.as_str() {
         "init" => init(rest),
         "plan" => plan(rest),
+        "read-screen" => crate::screen::command(rest),
         "run" => run_command(rest),
         "status" => status(rest),
         "pause" => flag_command(rest, Flag::Pause),

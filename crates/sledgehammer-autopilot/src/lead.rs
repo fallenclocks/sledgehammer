@@ -342,18 +342,49 @@ pub fn call_helper(
     call: &HelperCall,
     timeout: Duration,
 ) -> Result<HelperAnswer, String> {
+    call_helper_in(
+        run.journal(),
+        LEAD_STAGE,
+        run.mission().settings.redact,
+        backend,
+        call,
+        timeout,
+    )
+}
+
+/// [`call_helper`] for a journal and stage of the caller's choosing: the MCP server's
+/// `read_screen` journals its helper calls at the live stage. The input is redacted when
+/// `redact` is set; pictures never are. The journal gets the digest of the input and of
+/// each picture, never a picture.
+///
+/// # Errors
+/// The call is malformed or the journal cannot be written.
+pub fn call_helper_in(
+    journal: &journal::Journal,
+    stage: &str,
+    redact: bool,
+    backend: &dyn ModelBackend,
+    call: &HelperCall,
+    timeout: Duration,
+) -> Result<HelperAnswer, String> {
     call.check()?;
-    let input = if run.mission().settings.redact {
+    let input = if redact {
         helper::redact_value(&call.input, &helper::user_names())
     } else {
         call.input.clone()
     };
-    let started = run.journal().append(
-        NewEntry::new(LEAD_STAGE, HELPER_STEP, Status::Started)
+    // A call without pictures keeps the digest it always had.
+    let digest = if call.images.is_empty() {
+        hash_value(&json!({ "id": call.id, "model": call.model, "input": input }))
+    } else {
+        hash_value(&json!({
+            "id": call.id, "model": call.model, "input": input, "images": call.image_digests(),
+        }))
+    };
+    let started = journal.append(
+        NewEntry::new(stage, HELPER_STEP, Status::Started)
             .tool(&call.helper)
-            .inputs(hash_value(
-                &json!({ "id": call.id, "model": call.model, "input": input }),
-            )),
+            .inputs(digest),
     )?;
     let t0 = Instant::now();
     let answer = backend.helper_call(&HelperRequest {
@@ -382,6 +413,6 @@ pub fn call_helper(
     if let Some(a) = &answer.answer {
         end = end.outputs(hash_value(a));
     }
-    run.journal().append(end)?;
+    journal.append(end)?;
     Ok(answer)
 }
