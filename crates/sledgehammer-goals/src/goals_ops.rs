@@ -2183,13 +2183,6 @@ impl GoalWorkspace {
     /// Returns an error if `--exe` was not provided or the PE image fails to parse.
     pub fn auto_sig_all_leads(&mut self) -> Result<Value, String> {
         self.reload_goals()?;
-        let Some(ref bytes) = self.exe_bytes else {
-            return Err("auto-sig requires --exe <game.exe> matching the project build".into());
-        };
-        let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
-        // This code path synthesizes and verifies the signatures, so it attests its own runs.
-        let attested_by = Attestation::tool(tool_names::AUTO_SIG, env!("CARGO_PKG_VERSION"))?;
-
         let target_ids: Vec<String> = self
             .catalog
             .goals
@@ -2201,6 +2194,38 @@ impl GoalWorkspace {
             })
             .map(|g| g.id.clone())
             .collect();
+        self.auto_sig_targets(target_ids)
+    }
+
+    /// Like [`Self::auto_sig_all_leads`], for the goals in `ids` only, in that order. Goals
+    /// that are unknown, have no candidate RVA, or are not `Lead` or `ObservedLive` are
+    /// skipped silently, so the caller (the Autopilot first pass) chooses what to work on
+    /// and the same tool code runs, records its replication attempt and attests it.
+    ///
+    /// # Errors
+    /// Returns an error if `--exe` was not provided or the PE image fails to parse.
+    pub fn auto_sig_goals(&mut self, ids: &[String]) -> Result<Value, String> {
+        self.reload_goals()?;
+        let targets = ids
+            .iter()
+            .filter(|id| {
+                self.catalog.get(id).is_some_and(|g| {
+                    matches!(g.status, GoalStatus::Lead | GoalStatus::ObservedLive)
+                        && g.candidate.as_ref().and_then(|c| c.rva).is_some()
+                })
+            })
+            .cloned()
+            .collect();
+        self.auto_sig_targets(targets)
+    }
+
+    fn auto_sig_targets(&mut self, target_ids: Vec<String>) -> Result<Value, String> {
+        let Some(ref bytes) = self.exe_bytes else {
+            return Err("auto-sig requires --exe <game.exe> matching the project build".into());
+        };
+        let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+        // This code path synthesizes and verifies the signatures, so it attests its own runs.
+        let attested_by = Attestation::tool(tool_names::AUTO_SIG, env!("CARGO_PKG_VERSION"))?;
 
         let mut results = Vec::with_capacity(target_ids.len());
         let mut succeeded = 0usize;
