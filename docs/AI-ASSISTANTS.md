@@ -120,7 +120,7 @@ Use `--goals-project` MCP when you want **Live Guided Sessions** (`--live` watch
 
 ### Autopilot runs (`--autopilot`)
 
-`--goals-project <project> --autopilot <run folder>` serves the model session of an Autopilot run (`sledgehammer-autopilot`). The server reads the run's mission and recon report, journals every tool call, refuses calls once the owner pauses or stops the run, applies the fence, and adds `autopilot_status` and `hold_goal`. The commands, the mission file, the run folder and the fence are in `docs/AUTOPILOT.md` in the repository.
+`--goals-project <project> --autopilot <run folder>` serves the model session of an Autopilot run (`sledgehammer-autopilot`). The server reads the run's mission and recon report, journals every tool call, refuses calls once the owner pauses or stops the run, applies the fence, and adds `autopilot_status`, `hold_goal` and `approve_goal`. `approve_goal` is the only way a model approves a goal: the server signs the approval as the run's lead model under the run's policy, and contract-tier approvals wait for the owner's batch until the game has enough clean runs. Outside an Autopilot run agents cannot approve. The commands, the mission file, the run folder, the fence and the approval policy are in `docs/AUTOPILOT.md` in the repository.
 
 
 

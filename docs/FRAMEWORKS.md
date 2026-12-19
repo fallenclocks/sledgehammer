@@ -74,6 +74,7 @@ Version 1 accepts the following keys. Unrecognized keys are errors.
 | `check = "project-check-v1"` | Request the optional offline checker protocol. Requires both JSON files |
 | `required_checks` | Optional list of additional result keys that must equal `"passed"`. Requires `check` |
 | `[profiles.sync]` | Optional data-only table enabling two-stage read-only sync preview and branch-only table commits (`package-sync-v1`) |
+| `[profiles.autopilot]` | Optional data-only table: the [Autopilot policy](#autopilot-policy) for the profile's game |
 
 | In `[profiles.sync]` | Meaning |
 | --- | --- |
@@ -86,6 +87,29 @@ Version 1 accepts the following keys. Unrecognized keys are errors.
 IDs use up to 64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Avoid Windows device names. `custom` is reserved. Additional check names start with a lowercase letter, use lowercase letters, digits or underscores, and have at most 48 characters. They cannot replace a standard result field.
 
 Use ordinary files inside the checkout and forward slashes. Absolute paths, parent components, links, junctions and command fields are rejected. Keep the manifest within 64 KiB and each metadata or license file within 1 MiB. Use a conventional license filename such as `LICENSE`, `LICENSE-MIT` or a `.txt` or `.md` file. Pin JSON line endings with `.gitattributes` when sharing a profile. Even a line ending change affects its SHA-256.
+
+### Autopilot policy
+
+`[profiles.autopilot]` (`sledgehammer.autopilot-policy/1`) decides what an Autopilot run's model may approve by itself for the profile's game. The framework commits it because the framework pays for a wrong ID. Put it after the profile's `[[profiles]]` table, at most once per profile. `schema` is required; every other key is optional and defaults to the value below. Unknown keys are errors, and a profile without the section gets the defaults. Desktop and the sync tools read the rest of the profile as before.
+
+```toml
+[profiles.autopilot]
+schema = "sledgehammer.autopilot-policy/1"
+model_may_approve = ["breadth", "patch_carry"]
+contract_after_clean_runs = 5
+```
+
+| In `[profiles.autopilot]` | Default | Meaning |
+| --- | --- | --- |
+| `model_may_approve` | `["breadth", "patch_carry", "contract"]` | The tiers the model may approve. An empty list leaves every approval to the owner |
+| `contract_after_clean_runs` | `3` | Contract-tier approvals wait for the owner's batch until the game has this many consecutive clean runs (0 to 1000) |
+| `carry_on_patch` | `"two_roads"` | `"two_roads"` lets a patch carry that two tool-checked roads support ship on the model's approval; `"off"` leaves carries to the owner |
+| `flag_without_semantic_road` | `true` | The run's report lists approvals without a tool-checked semantic road first |
+| `max_road_error_ppm` | `1000` | A road kind whose measured error rate is above this, in parts per million, is flagged on every approval that uses it (0 to 1,000,000) |
+| `breadth_wrong_rate_ceiling` | `0.01` | When a scored run puts the breadth tier's wrong rate above this fraction, breadth approvals wait for the owner. Write floats with digits on both sides of the point |
+| `consent_ceiling` | `"standing"` | The most live consent a mission may set: `"never"`, `"ask"` or `"standing"` |
+
+A mission's `[policy]` table can only make these stricter. The policy, model approvals and clean runs are described in `docs/AUTOPILOT.md` in the repository.
 
 ## Reopen a saved project
 
