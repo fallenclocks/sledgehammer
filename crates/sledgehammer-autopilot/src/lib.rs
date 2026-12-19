@@ -33,6 +33,9 @@
 //! * [`trust`] is the trust ledger (`sledgehammer.autopilot-trust/1`) from which a game's
 //!   consecutive clean runs are derived; contract-tier approvals wait for the owner until
 //!   there are enough, and an owner revert resets them.
+//! * [`roads`] is road calibration (`sledgehammer.road-calibration/1`): the measured error
+//!   rate of each road kind, shown beside every model approval and checked against the
+//!   policy's `max_road_error_ppm`.
 //! * [`backend`], [`runner`], [`lead`], [`prompt`] and [`helper`] are the model runner:
 //!   the `none` and `claude-code` backends, the lead session and its outcomes, the
 //!   starting prompt with its journal-built summary, and checked helper calls.
@@ -59,6 +62,7 @@ pub mod playbook;
 pub mod policy;
 pub mod prompt;
 pub mod recon;
+pub mod roads;
 pub mod rundir;
 pub mod runner;
 pub mod stop;

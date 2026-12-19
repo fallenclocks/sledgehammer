@@ -160,6 +160,11 @@ pub struct Game {
     /// same file to share the count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_ledger: Option<PathBuf>,
+    /// The owner's local road calibration table (`sledgehammer.road-calibration/1`), merged
+    /// over the committed one ([`crate::roads`]). Results measured on the owner's own PC
+    /// go here and are never committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road_calibration: Option<PathBuf>,
 }
 
 /// `[goals]`: where goals come from.
@@ -290,6 +295,8 @@ struct GameFile {
     install: Option<String>,
     #[serde(default)]
     trust_ledger: Option<String>,
+    #[serde(default)]
+    road_calibration: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -527,6 +534,12 @@ impl Mission {
             .as_deref()
             .map(|f| resolve("trust_ledger", f))
             .transpose()?;
+        let road_calibration = file
+            .game
+            .road_calibration
+            .as_deref()
+            .map(|f| resolve("road_calibration", f))
+            .transpose()?;
         if let Some(profile) = &file.game.profile {
             if !slug_ok(profile) {
                 return Err(format!(
@@ -638,6 +651,7 @@ impl Mission {
                 project,
                 install,
                 trust_ledger,
+                road_calibration,
             },
             goals: Goals {
                 sources,
@@ -682,6 +696,7 @@ impl Mission {
             .chain(self.game.framework.iter())
             .chain(self.game.install.iter())
             .chain(self.game.trust_ledger.iter())
+            .chain(self.game.road_calibration.iter())
         {
             if p.to_str().is_none() {
                 return Err(format!("path {} is not valid UTF-8", p.display()));
@@ -768,6 +783,7 @@ exe = {exe}\n\
 project = {project}            # the private Sledgehammer project; runs go to autopilot/runs/ in it\n\
 # install = \"<game folder>\"          # the install root, when the EXE sits in a subfolder\n\
 # trust_ledger = \"<shared file>\"     # clean runs of this game; default <project>/autopilot/trust.jsonl\n\
+# road_calibration = \"<local table>\"  # your own road error rates, merged over the committed ones\n\
 \n\
 [goals]\n\
 sources = {sources}\n\

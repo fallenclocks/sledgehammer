@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 sledgehammer-discover = { path = "../sledgehammer-discover" }
 sledgehammer-gate = { path = "../sledgehammer-gate" }
-sledgehammer-scan = { path = "../sledgehammer-scan" }
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

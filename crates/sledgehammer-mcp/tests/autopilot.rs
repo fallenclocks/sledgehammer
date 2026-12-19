@@ -166,10 +166,15 @@ fn build_world(root: &Path, extra: &str) -> Fixture {
 }
 
 fn write_mission(root: &Path, extra: &str) {
+    write_mission_with(root, "", extra);
+}
+
+/// Like [`write_mission`], with `game_extra` lines inside `[game]`.
+fn write_mission_with(root: &Path, game_extra: &str, extra: &str) {
     fs::write(
         root.join("autopilot.toml"),
         format!(
-            "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n\
+            "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n{game_extra}\n\
              [model]\nbackend = \"claude-code\"\n{extra}\n",
             root.join("game").join(EXE).to_str().unwrap(),
             root.join("project").to_str().unwrap(),
@@ -1185,4 +1190,121 @@ fn contract_approvals_wait_for_three_clean_runs_then_ship_until_the_owner_revert
     let r = approve(&mut s, goals[4]);
     assert_eq!(r["structuredContent"]["status"], "waiting_for_owner", "{r}");
     assert_eq!(r["structuredContent"]["clean_runs"], 0);
+}
+
+/// A tool-checked signature replication on `goal`: the road kind `orthogonal_signature`,
+/// which the road calibration measures.
+fn add_signature_replication(root: &Path, goal: &str, rva: u32) {
+    record_replication_attempt(
+        &root.join("project"),
+        NewReplicationAttempt {
+            goal_id: goal.to_owned(),
+            strategy: ReplicationStrategy::OrthogonalSignature,
+            hypothesis: "If the address is right, two signature families find it alone.".into(),
+            command: "goals auto-sig".into(),
+            outcome: ReplicationOutcome::Confirmed,
+            summary: "Two signature families resolved to the same function.".into(),
+            evidence_refs: vec![format!("fn:0x{rva:08X}")],
+            suggested_human_test: None,
+            attested_by: Attestation::tool("fixture-signatures", "1.0.0").unwrap(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_approval_shows_each_roads_rate_and_flags_a_kind_above_the_ceiling() {
+    // Measured on the generated fixtures: orthogonal_signature is under the default
+    // ceiling of 1,000 per million, so nothing is flagged for it.
+    let (_tmp, root, fx, _run, mut s) = session("");
+    seed_leads(&root, &fx, &["ui.map.open"], false);
+    add_signature_replication(&root, "ui.map.open", fx.fn_map_open);
+    let r = approve(&mut s, "ui.map.open");
+    assert!(!is_error(&r), "{r}");
+    let v = &r["structuredContent"];
+    let rate = v["road_error_ppm"]["orthogonal_signature"]
+        .as_u64()
+        .unwrap();
+    assert!((1..=1_000).contains(&rate), "{v}");
+    let road = v["roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|road| road["road"] == "replication:orthogonal_signature")
+        .unwrap();
+    assert_eq!(road["error_ppm"].as_u64(), Some(rate));
+    assert_eq!(v["flags"], json!(["no_tool_checked_semantic_road"]));
+    // The record the owner reads keeps the same rate.
+    let queue = load_approval_queue(&root.join("project")).unwrap();
+    let approval = queue.pending_clear[0].model_approval.as_ref().unwrap();
+    assert_eq!(approval.road_error_ppm["orthogonal_signature"] as u64, rate);
+
+    // A mission that makes the ceiling stricter than the measured bound flags the kind.
+    let (_tmp, root, fx, _run, mut s) = session("[policy]\nmax_road_error_ppm = 100\n");
+    seed_leads(&root, &fx, &["ui.map.open"], false);
+    add_signature_replication(&root, "ui.map.open", fx.fn_map_open);
+    let r = approve(&mut s, "ui.map.open");
+    assert!(!is_error(&r), "{r}");
+    let flags = r["structuredContent"]["flags"].as_array().unwrap().clone();
+    assert!(
+        flags.contains(&json!("road_error_above_ceiling:orthogonal_signature")),
+        "{flags:?}"
+    );
+    assert!(flags.contains(&json!("no_tool_checked_semantic_road")));
+    // Kinds without trials are never flagged: only the measured kinds can be.
+    assert!(flags
+        .iter()
+        .filter_map(|f| f.as_str()?.strip_prefix("road_error_above_ceiling:"))
+        .all(|kind| kind.starts_with("orthogonal_signature")));
+}
+
+#[test]
+fn the_owners_local_table_replaces_the_committed_rate_of_its_kind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let fx = build_world(&root, "");
+    // Nine wrong answers in forty trials on the owner's PC: far above the ceiling.
+    let local = serde_json::json!({
+        "schema": "sledgehammer.road-calibration/1",
+        "about": "my own results",
+        "roads": [{
+            "kind": "orthogonal_signature",
+            "source": "local",
+            "source_name": "my-pc-trial",
+            "trials": 40,
+            "wrong": 9,
+            "error_ppm": sledgehammer_autopilot::roads::bound_ppm(9, 40)
+        }]
+    });
+    fs::write(root.join("local-roads.json"), local.to_string()).unwrap();
+    write_mission_with(&root, "road_calibration = \"local-roads.json\"", "");
+    let run = ready_run(&root, "r1");
+    let mut s = server(&root, run.dir().path());
+    seed_leads(&root, &fx, &["ui.map.open"], false);
+    add_signature_replication(&root, "ui.map.open", fx.fn_map_open);
+    let r = approve(&mut s, "ui.map.open");
+    assert!(!is_error(&r), "{r}");
+    let v = &r["structuredContent"];
+    assert_eq!(
+        v["road_error_ppm"]["orthogonal_signature"].as_u64(),
+        Some(u64::from(sledgehammer_autopilot::roads::bound_ppm(9, 40)))
+    );
+    assert!(v["flags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("road_error_above_ceiling:orthogonal_signature")));
+
+    // A local table that does not parse stops the approval: nothing is written.
+    fs::write(root.join("local-roads.json"), "{ \"schema\": \"nope\" }").unwrap();
+    let requests = file_lines(&root, REQUESTS_FILE).len();
+    let run2 = ready_run(&root, "r2");
+    let mut s2 = server(&root, run2.dir().path());
+    seed_leads(&root, &fx, &["core.frame_tick"], true);
+    let r = approve(&mut s2, "core.frame_tick");
+    assert!(is_error(&r), "{r}");
+    assert!(
+        text(&r).contains("road calibration table cannot be read"),
+        "{r}"
+    );
+    assert_eq!(file_lines(&root, REQUESTS_FILE).len(), requests);
 }
