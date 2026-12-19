@@ -112,15 +112,58 @@ struct FakeLink {
     pid: u32,
     statuses: usize,
     ends: usize,
+    /// What the recorder does with `input_guard`.
+    guard_mode: GuardFake,
+    /// The guard's state the status reports (`on`, `latched`, ...): a test latches it.
+    guard: Arc<Mutex<Value>>,
+    /// `input_guard` requests received.
+    guard_asks: usize,
+    /// Every request the driver sent, in order.
+    seen: Vec<String>,
+}
+
+/// How the fake recorder answers `input_guard`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardFake {
+    /// An old recorder: it does not know the command.
+    Old,
+    /// A recorder whose hook cannot be installed.
+    HookFails,
+    /// A recorder with the guard.
+    Works,
 }
 
 impl GameLink for FakeLink {
     fn request(&mut self, req: &Value) -> Result<Value, String> {
+        self.seen
+            .push(req["cmd"].as_str().unwrap_or_default().to_owned());
         match req["cmd"].as_str() {
+            Some("input_guard") => {
+                self.guard_asks += 1;
+                Ok(match self.guard_mode {
+                    GuardFake::Old => {
+                        json!({ "ok": false, "error": "bad request: unknown variant `input_guard`" })
+                    }
+                    GuardFake::HookFails => json!({
+                        "ok": false,
+                        "error": "the keyboard hook could not be installed (SetWindowsHookExW failed)"
+                    }),
+                    GuardFake::Works => {
+                        let mut g = self.guard.lock().unwrap();
+                        g["on"] = json!(req["on"] == json!(true));
+                        json!({ "ok": true, "input_guard": *g })
+                    }
+                })
+            }
             Some("status") => {
                 self.statuses += 1;
                 if self.statuses > self.up_after {
-                    Ok(json!({ "ok": true, "exe_sha256": self.sha, "pid": self.pid }))
+                    let mut st = json!({ "ok": true, "exe_sha256": self.sha, "pid": self.pid });
+                    if self.guard_mode == GuardFake::Works {
+                        st["session"] =
+                            json!({ "input_guard": *self.guard.lock().unwrap(), "playing": false });
+                    }
+                    Ok(st)
                 } else {
                     Err("the live link's pipe is not there yet".into())
                 }
@@ -245,6 +288,12 @@ impl Live {
             pid: 4242,
             statuses: 0,
             ends: 0,
+            guard_mode: GuardFake::Old,
+            guard: Arc::new(Mutex::new(json!({
+                "on": false, "latched": false, "foreign_events": 0, "first_ms": null, "kind": null
+            }))),
+            guard_asks: 0,
+            seen: Vec::new(),
         }
     }
 
@@ -1378,4 +1427,162 @@ fn the_mcp_server_goes_live_only_when_the_verdict_allows_and_consent_is_not_neve
     assert_eq!(live.packs, vec![written.clone()]);
     let pack: Value = serde_json::from_slice(&fs::read(&written).unwrap()).unwrap();
     assert_eq!(pack["id"], "redengine4");
+}
+
+// ---- the user-input guard ----
+
+/// A mission with `[settings] input_pause = true`.
+fn guarded(setting: bool) -> Live {
+    let more = format!("[settings]\ninput_pause = {setting}\n");
+    let l = Live::with("Game.exe", &live_lines("ask", &more), &[], &[]);
+    l.answer_on_sleep("yes", "person:owner");
+    l
+}
+
+#[test]
+fn input_pause_asks_the_recorder_for_the_guard_right_after_the_link_is_up() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(1);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    assert_eq!(link.guard_asks, 1);
+    // The last request of the start is the guard's: nothing else came after the link.
+    assert_eq!(link.seen.last().map(String::as_str), Some("input_guard"));
+    assert_eq!(link.guard.lock().unwrap()["on"], true);
+    assert_in_order(&l.steps(), &["link_up", "input_guard"]);
+    // Nothing latched: nothing to report, nothing paused.
+    assert_eq!(d.check_input_guard(&l.ctx(), &mut link).unwrap(), None);
+    assert!(!l.dir.flags().pause);
+    assert_eq!(d.active_session(), Some(1));
+    d.end(&l.ctx(), &mut link, end_reason::ENDED, "done")
+        .unwrap();
+}
+
+#[test]
+fn without_input_pause_the_guard_is_never_asked_for_or_checked() {
+    let l = guarded(false);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    assert_eq!(link.guard_asks, 0);
+    // Even a latched guard is nobody's business when the owner did not ask.
+    *link.guard.lock().unwrap() = json!({"on": true, "latched": true, "kind": "mouse"});
+    let seen = link.seen.len();
+    assert_eq!(d.check_input_guard(&l.ctx(), &mut link).unwrap(), None);
+    assert_eq!(link.seen.len(), seen, "no request was made");
+    assert!(!l.steps().iter().any(|s| s == "input_guard"));
+    d.end(&l.ctx(), &mut link, end_reason::ENDED, "done")
+        .unwrap();
+}
+
+#[test]
+fn a_recorder_without_the_guard_ends_the_session_before_any_input() {
+    for mode in [GuardFake::Old, GuardFake::HookFails] {
+        let l = guarded(true);
+        let mut d = l.driver();
+        let mut link = l.link(0);
+        link.guard_mode = mode;
+        let why = failed(d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link));
+        assert!(
+            why.contains("input_pause") && why.contains("unavailable"),
+            "{why}"
+        );
+        assert!(why.contains("before any input"), "{why}");
+        assert_eq!(d.active_session(), None);
+        assert_eq!(link.ends, 1, "the recorder is told to end");
+        let rec = &l.records()[0];
+        assert_eq!(rec.end_reason.as_deref(), Some("input_guard_unavailable"));
+        assert!(!rec.crashed);
+        let lines = l.live_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|(s, st, _)| s == "input_guard" && *st == Status::Failed),
+            "{lines:?}"
+        );
+        assert_in_order(&l.steps(), &["link_up", "input_guard", "session_end"]);
+        // No request after the refusal but the end.
+        assert_eq!(
+            link.seen
+                .iter()
+                .filter(|c| *c != "status")
+                .collect::<Vec<_>>(),
+            ["input_guard", "end"]
+        );
+    }
+}
+
+#[test]
+fn foreign_input_journals_pauses_the_run_and_ends_the_session() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    *link.guard.lock().unwrap() = json!({
+        "on": true, "latched": true, "foreign_events": 3, "first_ms": 1500, "kind": "keyboard"
+    });
+    let trip = d
+        .check_input_guard(&l.ctx(), &mut link)
+        .unwrap()
+        .expect("the latched guard is reported");
+    assert_eq!(trip.kind, "keyboard");
+    assert_eq!((trip.first_ms, trip.foreign_events), (Some(1500), 3));
+    assert!(!trip.playing);
+    assert_eq!(trip.ended["end_reason"], "foreign_input", "{}", trip.ended);
+    assert_eq!(link.ends, 1);
+    assert_eq!(d.active_session(), None);
+
+    // The journal line names the device and the time, never a key.
+    let lines = l.live_lines();
+    let (_, status, note) = lines
+        .iter()
+        .find(|(s, _, _)| s == "foreign_input")
+        .expect("a foreign_input line");
+    assert_eq!(*status, Status::Done);
+    assert!(
+        note.contains("keyboard") && note.contains("1500 ms"),
+        "{note}"
+    );
+    assert_in_order(&l.steps(), &["input_guard", "foreign_input", "session_end"]);
+
+    // The run is paused, with the owner-facing note, and the record says why it ended.
+    assert!(l.dir.flags().pause);
+    let flag = fs::read_to_string(l.dir.path().join("pause")).unwrap();
+    assert!(
+        flag.contains("foreign input: the owner touched the controls"),
+        "{flag}"
+    );
+    let rec = &l.records()[0];
+    assert_eq!(rec.end_reason.as_deref(), Some("foreign_input"));
+    assert!(!rec.crashed);
+    // Not a hazard and not a crash: the stop rules do not fire.
+    let summary = Summary::of(&journal::read(&l.dir.journal_path()).unwrap());
+    assert_eq!(summary.crashes, 0);
+}
+
+#[test]
+fn a_guard_that_is_no_longer_on_ends_the_session_fail_closed() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    link.guard.lock().unwrap()["on"] = json!(false);
+    let why = refused(
+        d.check_input_guard(&l.ctx(), &mut link)
+            .map(|_| Value::Null),
+    );
+    assert!(why.contains("not on any more"), "{why}");
+    assert_eq!(d.active_session(), None);
+    assert_eq!(
+        l.records()[0].end_reason.as_deref(),
+        Some("input_guard_unavailable")
+    );
 }
