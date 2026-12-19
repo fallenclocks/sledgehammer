@@ -90,6 +90,13 @@ pub mod tool_names {
     pub const PROPAGATE: &str = "discover-propagate";
     /// The catalog's own check that a new proposal disagrees with a live or approved location.
     pub const CONFLICT_CHECK: &str = "goals-conflict-check";
+    /// `run_replication` struct slice: the field's offset and width against the slice of its owner.
+    pub const REPLICATE_STRUCT_SLICE: &str = "goals-replicate-struct-slice";
+    /// `run_replication` orthogonal signature: two signature families of different kinds
+    /// resolving uniquely to the candidate.
+    pub const REPLICATE_SIGNATURES: &str = "goals-replicate-signatures";
+    /// `run_replication` rival elimination: each rival checked against the goal's anchors.
+    pub const REPLICATE_RIVALS: &str = "goals-replicate-rivals";
 }
 
 const MAX_NAME_CHARS: usize = 48;
@@ -1145,6 +1152,9 @@ mod tests {
             tool_names::TRACE_CONFIRM,
             tool_names::PROPAGATE,
             tool_names::CONFLICT_CHECK,
+            tool_names::REPLICATE_STRUCT_SLICE,
+            tool_names::REPLICATE_SIGNATURES,
+            tool_names::REPLICATE_RIVALS,
         ] {
             let current = Attestation::tool(name, env!("CARGO_PKG_VERSION")).unwrap();
             assert_eq!(Attestation::parse(&current.to_string()).unwrap(), current);

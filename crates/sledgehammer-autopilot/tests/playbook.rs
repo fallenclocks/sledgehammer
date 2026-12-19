@@ -16,6 +16,7 @@ use sledgehammer_autopilot::playbook::{
 };
 use sledgehammer_autopilot::recon;
 use sledgehammer_autopilot::rundir::{Flag, RunDir};
+use sledgehammer_discover::approvals::ReplicationStrategy;
 use sledgehammer_discover::attest::Attestation;
 use sledgehammer_discover::goals::{load_from_project, GoalCatalog, GoalStatus};
 use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
@@ -218,8 +219,13 @@ fn the_first_pass_reaches_what_the_tools_reach_by_hand() {
     }
     // The tool wrote the replication record, attested as a tool.
     let log = replications(&w);
-    assert_eq!(log.lines().count(), 4);
+    // Four auto-sig records, and one rival elimination for each of the three function
+    // leads (the data lead's is "not available" and records nothing).
+    assert_eq!(log.lines().count(), 7);
     assert!(log.contains("tool:goals-auto-sig@"), "{log}");
+    assert!(log.contains("tool:goals-replicate-rivals@"), "{log}");
+    assert!(!log.contains("agent:"), "{log}");
+    assert_eq!(steps(&run, "replicate_rivals").len(), 4);
 
     // The same chain by hand, as the CLI runs it: auto-sig --all-leads, verify, judge.
     let (by_hand, _) = world_with_leads();
@@ -231,6 +237,10 @@ fn the_first_pass_reaches_what_the_tools_reach_by_hand() {
     let auto = ws.auto_sig_all_leads().unwrap();
     assert_eq!(auto["processed"], 4);
     ws.verify_candidates(&json!({})).unwrap();
+    for (goal, _, _) in answers(&rich) {
+        ws.run_replication(goal, ReplicationStrategy::RivalElimination, &[])
+            .unwrap();
+    }
     let judged = ws.judge_goals(&json!({})).unwrap();
     assert_eq!(goals_text(&w), goals_text(&by_hand));
     for (goal, _, _) in answers(&rich) {
@@ -322,7 +332,7 @@ fn cut_and_resume(cut: Option<CrashAt>) -> (String, usize) {
 #[test]
 fn a_run_cut_after_any_journal_line_resumes_to_the_same_goals() {
     let (want, records) = cut_and_resume(None);
-    assert_eq!(records, 4);
+    assert_eq!(records, 7);
     let (w, _) = world_with_leads();
     let lines = {
         let run = Run::create(&w.mission(), &opts(&w.root, "r1")).unwrap();
@@ -342,7 +352,7 @@ fn a_run_cut_after_any_journal_line_resumes_to_the_same_goals() {
                 got, want,
                 "goals.json after a cut at line {seq} (torn {torn})"
             );
-            assert_eq!(records, 4, "replication records after a cut at {seq}");
+            assert_eq!(records, 7, "replication records after a cut at {seq}");
         }
     }
 }
@@ -633,4 +643,198 @@ fn planned_in(plan: &Value, goal: &str, step: &str) -> bool {
         .unwrap()["runs"]
         .as_bool()
         .unwrap()
+}
+
+/// An EXE with two string functions called by one caller (so each is the other's rival),
+/// and a function that stores a dword at `[rcx + 0x48]`.
+struct ReplicaExe {
+    bytes: Vec<u8>,
+    fn_x: u32,
+    writer: u32,
+}
+
+fn replica_exe() -> ReplicaExe {
+    use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let data_rva = section_rva(2);
+    let pdata_rva = section_rva(3);
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
+    let str_x = rdata.put(0x200, b"FnX_Unique_Name\0");
+    let str_y = rdata.put(0x240, b"FnY_Unique_Name\0");
+    let mut text = Blob::code(text_rva, 0x2000);
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    let mut string_fn = |text: &mut Blob, off: u32, string_rva: u32, marker: u32| -> u32 {
+        let at = text_rva + off;
+        let disp = (i64::from(string_rva) - i64::from(at + 11)) as i32;
+        let mut b = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D];
+        b.extend_from_slice(&disp.to_le_bytes());
+        b.push(0xB8);
+        b.extend_from_slice(&marker.to_le_bytes());
+        b.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        text.put(off as usize, &b);
+        entries.push((at, at + b.len() as u32));
+        at
+    };
+    let fn_x = string_fn(&mut text, 0x100, str_x, 0x1111_1111);
+    let fn_y = string_fn(&mut text, 0x180, str_y, 0x2222_2222);
+    let caller = text_rva + 0x200;
+    let mut body = vec![0x48, 0x83, 0xEC, 0x28];
+    for (i, t) in [fn_x, fn_y].into_iter().enumerate() {
+        let at = caller + 4 + 5 * i as u32;
+        body.push(0xE8);
+        body.extend_from_slice(&((i64::from(t) - i64::from(at + 5)) as i32).to_le_bytes());
+    }
+    body.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    text.put(0x200, &body);
+    entries.push((caller, caller + body.len() as u32));
+    let writer = text_rva + 0x300;
+    let body = [
+        0x48, 0x83, 0xEC, 0x28, 0x89, 0x51, 0x48, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ];
+    text.put(0x300, &body);
+    entries.push((writer, writer + body.len() as u32));
+    let mut pdata = Blob::data(pdata_rva, 0x1000);
+    entries.sort_unstable();
+    for (i, &(b, e)) in entries.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, e);
+        pdata.put_u32(i * 12 + 8, unwind);
+    }
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, Blob::data(data_rva, 0x1000).bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (entries.len() * 12) as u32)
+        .build_file();
+    ReplicaExe {
+        bytes,
+        fn_x,
+        writer,
+    }
+}
+
+#[test]
+fn the_first_pass_runs_the_replications_the_judge_suggests_and_the_judge_counts_them() {
+    let w = World::new("Game.exe");
+    let exe = replica_exe();
+    fs::write(&w.exe, &exe.bytes).unwrap();
+    finish(&w, "r0");
+    // A field goal, then the two leads an agent would attach.
+    {
+        let (mut cat, _) = sledgehammer_discover::goals::open_or_init_project(&w.project).unwrap();
+        cat.add_custom_goal(
+            Some("test.field"),
+            "Test field",
+            "A dword field the fixture writes",
+            Some("cap.test"),
+            Some(sledgehammer_scan::TargetKind::FieldOffset),
+        )
+        .unwrap();
+        sledgehammer_discover::goals::save_to_project(&w.project, &cat).unwrap();
+    }
+    lead(
+        &w,
+        "jackpot.script_registry",
+        "function",
+        exe.fn_x,
+        &string_ref("FnX_Unique_Name"),
+    );
+    let mut ws = GoalWorkspace::open(GoalWorkspaceConfig::offline(w.project.clone())).unwrap();
+    ws.propose_candidate(
+        &json!({
+            "goal_id": "test.field",
+            "kind": "field_offset",
+            "rva": "0x48",
+            "fn_rva": format!("0x{:X}", exe.writer),
+            "field_owner": "Player",
+            "field_type": "u32",
+            "signatures": [],
+            "counterevidence": "Checked the neighbouring functions of the fixture; none shares this answer.",
+            "evidence": [{
+                "kind": "static_anchor",
+                "summary": "fixture lead",
+                "source_ref": format!("fn:0x{:08X}", exe.writer),
+            }],
+        }),
+        &Attestation::agent("test-agent").unwrap(),
+    )
+    .unwrap();
+    drop(ws);
+
+    let run = finish(&w, "r1");
+    // Each replication is a step of its own, for the goal it ran on.
+    let mut rivals = steps(&run, "replicate_rivals");
+    rivals.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rivals,
+        vec![
+            (Some("jackpot.script_registry".to_owned()), Status::Done),
+            (Some("test.field".to_owned()), Status::Done),
+        ]
+    );
+    assert_eq!(
+        steps(&run, "replicate_struct_slice"),
+        vec![(Some("test.field".to_owned()), Status::Done)]
+    );
+
+    // What the tools recorded is attested as a tool, and right.
+    let attempts = sledgehammer_discover::approvals::read_replications(&w.project).unwrap();
+    let find = |goal: &str, strategy: ReplicationStrategy| {
+        attempts
+            .iter()
+            .find(|a| a.goal_id == goal && a.strategy == strategy)
+            .unwrap_or_else(|| panic!("no {strategy:?} attempt for {goal}"))
+    };
+    let rival = find(
+        "jackpot.script_registry",
+        ReplicationStrategy::RivalElimination,
+    );
+    assert_eq!(
+        rival.outcome,
+        sledgehammer_discover::approvals::ReplicationOutcome::Confirmed,
+        "{}",
+        rival.summary
+    );
+    assert!(rival
+        .attested_by
+        .as_ref()
+        .is_some_and(|a| a.is_tool() && a.name() == "goals-replicate-rivals"));
+    let slice = find("test.field", ReplicationStrategy::StructSlice);
+    assert_eq!(
+        slice.outcome,
+        sledgehammer_discover::approvals::ReplicationOutcome::Confirmed,
+        "{}",
+        slice.summary
+    );
+    assert!(slice
+        .attested_by
+        .as_ref()
+        .is_some_and(|a| a.is_tool() && a.name() == "goals-replicate-struct-slice"));
+
+    // The judge counts both as roads, tool-checked and structural.
+    let cat = catalog(&w);
+    let judged = sledgehammer_discover::approvals::judge_catalog(&cat, &attempts, None).unwrap();
+    for (goal, road) in [
+        ("jackpot.script_registry", "replication:rival_elimination"),
+        ("test.field", "replication:struct_slice"),
+    ] {
+        let j = judged.iter().find(|j| j.goal_id == goal).unwrap();
+        assert!(
+            j.corroboration_roads.iter().any(|r| r == road),
+            "{goal}: {:?}",
+            j.corroboration_roads
+        );
+        // None of them is semantic by itself.
+        assert!(!j.semantic_road_checked, "{goal}");
+    }
+
+    // A second run finds them done: no new record, no new step.
+    let before = replications(&w);
+    let second = finish(&w, "r2");
+    assert_eq!(replications(&w), before);
+    assert!(steps(&second, "replicate_rivals").is_empty());
+    assert!(steps(&second, "replicate_struct_slice").is_empty());
 }

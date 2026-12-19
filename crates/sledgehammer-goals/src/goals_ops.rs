@@ -6,6 +6,10 @@
 //! in one module ensures zero-config CLI agents (Claude Code, Codex, Antigravity) and MCP
 //! clients share identical behavior, privacy controls, and hard exclusions.
 
+mod replicate;
+
+pub use replicate::ReplicationReport;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 

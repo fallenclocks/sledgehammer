@@ -396,6 +396,26 @@ impl GoalsServer {
         }
     }
 
+    /// The RVAs a goal's tools would touch, as fence arguments: its candidate's address
+    /// (unless that is a field offset) and its function.
+    fn goal_rvas(&mut self, goal: Option<&str>) -> Option<Value> {
+        // The goal may have changed since the server opened (the harness and the owner
+        // write `goals.json` too), and an old candidate must not decide the fence.
+        self.workspace.reload_goals().ok()?;
+        let g = self.workspace.catalog_mut().get(goal?)?;
+        let cand = g.candidate.as_ref()?;
+        let mut out = serde_json::Map::new();
+        if cand.kind != TargetKind::FieldOffset {
+            if let Some(rva) = cand.rva {
+                out.insert("goal_rva".into(), json!(format!("0x{rva:X}")));
+            }
+        }
+        if let Some(rva) = cand.fn_rva {
+            out.insert("goal_fn_rva".into(), json!(format!("0x{rva:X}")));
+        }
+        Some(Value::Object(out))
+    }
+
     /// `tools/call` in autopilot mode.
     pub(crate) fn autopilot_call(&mut self, params: &Value) -> Value {
         let name = params
@@ -413,6 +433,11 @@ impl GoalsServer {
             .filter(|g| !g.is_empty() && g.len() <= 200 && !g.chars().any(char::is_control))
             .map(str::to_owned);
         let rva_is_offset = self.rva_is_offset(&args, goal.as_deref());
+        let goal_rvas = if name == "run_replication" {
+            self.goal_rvas(goal.as_deref())
+        } else {
+            None
+        };
         let Some(mode) = self.autopilot.as_mut() else {
             return self.run_tool(params);
         };
@@ -460,9 +485,21 @@ impl GoalsServer {
                 );
                 return Self::refuse(mode, &started, &text);
             }
+            // `run_replication` names a goal, not an address: the fence looks at the
+            // goal's own function RVAs as well, so it never works inside an opaque range.
+            let fenced = goal_rvas.as_ref().map_or_else(
+                || args.clone(),
+                |extra| {
+                    let mut merged = args.clone();
+                    if let (Some(m), Some(e)) = (merged.as_object_mut(), extra.as_object()) {
+                        m.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                    merged
+                },
+            );
             let call = ToolCall {
                 tool: &name,
-                args: &args,
+                args: &fenced,
                 live: is_live_tool(&name),
                 rva_is_offset,
             };
