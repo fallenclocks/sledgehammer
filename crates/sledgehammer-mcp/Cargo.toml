@@ -16,6 +16,7 @@ name = "sledgehammer-mcp"
 path = "src/main.rs"
 
 [dependencies]
+sledgehammer-autopilot = { path = "../sledgehammer-autopilot" }
 sledgehammer-discover = { path = "../sledgehammer-discover" }
 sledgehammer-scan = { path = "../sledgehammer-scan" }
 sledgehammer-trace = { path = "../sledgehammer-trace" }

@@ -220,6 +220,10 @@ Private offline projects (share only the report's counts.json):
                                         approval-decide, watch, trace, plan, export-preview,
                                         export, sync-preview, sync-apply, agent-prompt,
                                         approve, hold (use `goals --help`)
+  autopilot <init|plan|run|status|pause|stop|report> [...]
+                                        run sledgehammer-autopilot (next to this program)
+                                        with the same arguments and exit code: the
+                                        Autopilot harness (use `autopilot --help`)
   skill <install|status|print> [--target claude|codex|antigravity|agents] [--dir <path>]
         [--global] [--force] [--file SKILL.md|reference.md|examples.md] [--json]
                                         install or inspect the bundled Sledgehammer Agent
@@ -407,6 +411,33 @@ fn print<T: Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
+/// `autopilot ...`: runs `sledgehammer-autopilot` from this program's folder with the
+/// same arguments and returns its exit code.
+fn run_autopilot(rest: &[String]) -> ExitCode {
+    let name = format!("sledgehammer-autopilot{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)));
+    let Some(sibling) = sibling.filter(|p| p.is_file()) else {
+        eprintln!(
+            "error: {name} is not next to sledgehammer-discover; build it with `cargo build -p sledgehammer-autopilot` (it is a developer tool and ships with no framework)"
+        );
+        return ExitCode::from(1);
+    };
+    match std::process::Command::new(&sibling).args(rest).status() {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ),
+        Err(e) => {
+            eprintln!("error: {}: {e}", sibling.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let Some((command, rest)) = args.split_first() else {
         println!("{USAGE}");
@@ -471,6 +502,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "goals" {
         return run_goals(rest);
+    }
+    if command == "autopilot" {
+        return Ok(run_autopilot(rest));
     }
     if command == "analyze" {
         return analyze(rest);

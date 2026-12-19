@@ -15,6 +15,9 @@
 //!    any attached engine pack declares `refuse_discovery_probes` for the title.
 //!    Promoting a hardware watchpoint automatically records `Observed Live` evidence on
 //!    the matching goal and runs static `struct_slice` fan-out to surface sibling fields.
+//! 3. **Autopilot mode (`--autopilot <run-dir>`):** the same tools inside an Autopilot
+//!    run: every call is journaled and checked against the run's flags, stop rules and
+//!    fence, plus `autopilot_status` and `hold_goal` (see [`crate::autopilot`]).
 
 use std::path::PathBuf;
 
@@ -36,6 +39,7 @@ use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, TargetKind};
 
 pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTED_PRIVACY_NOTICE};
 
+use crate::autopilot::{self, AutopilotMode, AUTOPILOT_TOOL_NAMES};
 use crate::{ai_session, directed, live, LiveLink, Session};
 
 /// The 18 narrow Offline Discovery tools exposed in `--goals-project` mode.
@@ -91,7 +95,7 @@ pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
     "live_end",
 ];
 
-const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
+const USAGE: &str = "expected <project> [--exe <game.exe>] [--tools-dir <dir>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--autopilot <run-dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]";
 
 /// Configuration for launching a [`GoalsServer`].
 #[derive(Debug, Clone)]
@@ -120,6 +124,8 @@ pub struct GoalsConfig {
     pub free_play: bool,
     /// Optional Desktop activity client label (`--desktop-activity`).
     pub activity_client: Option<Client>,
+    /// Optional Autopilot run folder (`--autopilot`): journal and fence every call.
+    pub autopilot: Option<PathBuf>,
 }
 
 impl GoalsConfig {
@@ -139,19 +145,21 @@ impl GoalsConfig {
             install: None,
             free_play: false,
             activity_client: None,
+            autopilot: None,
         }
     }
 }
 
 /// Unified Goal-Driven MCP server backed by a verified Sledgehammer project.
 pub struct GoalsServer {
-    workspace: GoalWorkspace,
+    pub(crate) workspace: GoalWorkspace,
     live_requested: bool,
     activity_client: Option<Client>,
     live_session: Option<Session>,
     /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
     /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
     agent: Attestation,
+    pub(crate) autopilot: Option<AutopilotMode>,
 }
 
 impl GoalsServer {
@@ -162,6 +170,14 @@ impl GoalsServer {
     /// Returns an error if the project cannot be opened, `--exe` mismatches the project build,
     /// or `--live` is requested without `--exe`.
     pub fn open(config: GoalsConfig) -> Result<Self, String> {
+        let autopilot = match &config.autopilot {
+            Some(run_dir) => Some(AutopilotMode::open(run_dir, &config.project_dir)?),
+            None => None,
+        };
+        let mut config = config;
+        if let Some(mode) = &autopilot {
+            mode.configure(&mut config);
+        }
         if let Some(ref dir) = config.directions {
             if is_forbidden_answer_key_path(dir) {
                 return Err(format!(
@@ -229,6 +245,7 @@ impl GoalsServer {
             activity_client: config.activity_client,
             live_session,
             agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
+            autopilot,
         })
     }
 
@@ -306,6 +323,9 @@ impl GoalsServer {
         if OFFLINE_TOOL_NAMES.contains(&name) {
             return true;
         }
+        if self.autopilot.is_some() && AUTOPILOT_TOOL_NAMES.contains(&name) {
+            return true;
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -331,6 +351,9 @@ impl GoalsServer {
     #[must_use]
     pub fn tools(&self) -> Value {
         let mut list = offline_tools(self.workspace.redact());
+        if self.autopilot.is_some() {
+            list.extend(autopilot::tools());
+        }
         if self.is_live_active() {
             if let Some(session) = &self.live_session {
                 if let Value::Array(live_all) = live::tools(true) {
@@ -425,10 +448,24 @@ impl GoalsServer {
             self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
+        if let Some(mode) = &self.autopilot {
+            init["serverInfo"]["autopilot"] = mode.server_info();
+            init["instructions"] = json!(format!(
+                "Autopilot run: every tool call is journaled and checked against the owner's flags, the stop rules and the fence; when a call says the run is paused or stopped, end your session. {extra} {notice}"
+            ));
+        }
         init
     }
 
     fn call(&mut self, params: &Value) -> Value {
+        if self.autopilot.is_some() {
+            return self.autopilot_call(params);
+        }
+        self.run_tool(params)
+    }
+
+    /// Runs one tool call (the server's behaviour outside autopilot mode).
+    pub(crate) fn run_tool(&mut self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
@@ -940,6 +977,12 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
                     rest.get(i).ok_or("--install needs a directory path")?,
                 ));
             }
+            "--autopilot" => {
+                i += 1;
+                config.autopilot = Some(PathBuf::from(
+                    rest.get(i).ok_or("--autopilot needs a run folder")?,
+                ));
+            }
             "--desktop-activity" => {
                 i += 1;
                 let label = rest
@@ -1036,6 +1079,11 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
         if let Some(ref install) = config.install {
             let abs = install.canonicalize().unwrap_or_else(|_| install.clone());
             cli_args.push("--install".into());
+            cli_args.push(abs.display().to_string());
+        }
+        if let Some(ref run_dir) = config.autopilot {
+            let abs = run_dir.canonicalize().unwrap_or_else(|_| run_dir.clone());
+            cli_args.push("--autopilot".into());
             cli_args.push(abs.display().to_string());
         }
         if let Some(ref label) = activity_label {
