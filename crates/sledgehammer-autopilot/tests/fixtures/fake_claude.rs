@@ -22,6 +22,13 @@
 // `R G B <answer JSON>` or `* <answer JSON>`, the first whose colour is within 12 of the
 // first picture's wins; the answer `refuse` refuses. It answers as `stream-json`: an init
 // line and a result line with the answer in `structured_output`.
+//
+// With the file `bands` in its folder (holding the number of bands, default 5) it reads
+// each picture as vertical bands of equal width, as a model would read the screen and a
+// number on it: band 0's mean colour is the screen's colour (it picks the `screens` line,
+// and goes to `N.colour`), and each further band is a digit, from the thousands down, as
+// a grey of level `digit * 25 + 10` (the nearest digit wins). The digits make a value,
+// written to `N.value` (one picture a line); `{value}` in the answer becomes it.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -92,15 +99,25 @@ fn main() {
     let streamed = args
         .windows(2)
         .any(|w| w[0] == "--input-format" && w[1] == "stream-json");
+    let bands: Option<usize> = fs::read_to_string(dir.join("bands"))
+        .ok()
+        .map(|t| t.trim().parse().unwrap_or(5).max(2));
     let screens = if streamed {
-        match pictures(&args, &stdin) {
-            Ok(colours) => {
-                let lines: Vec<String> = colours
+        match pictures(&args, &stdin, bands) {
+            Ok(read) => {
+                let lines: Vec<String> = read
                     .iter()
-                    .map(|c| format!("{} {} {}", c[0], c[1], c[2]))
+                    .map(|(c, _)| format!("{} {} {}", c[0], c[1], c[2]))
                     .collect();
                 fs::write(file("colour"), lines.join("\n")).expect("write colours");
-                Some(colours[0])
+                if bands.is_some() {
+                    let values: Vec<String> = read
+                        .iter()
+                        .map(|(_, v)| v.map_or_else(|| "-".to_owned(), |v| v.to_string()))
+                        .collect();
+                    fs::write(file("value"), values.join("\n")).expect("write values");
+                }
+                Some(read[0])
             }
             Err(why) => {
                 eprintln!("fake claude: {why}");
@@ -110,10 +127,14 @@ fn main() {
     } else {
         None
     };
-    if let (Some(colour), Err(_)) = (screens, fs::metadata(file("out"))) {
+    if let (Some((colour, value)), Err(_)) = (screens, fs::metadata(file("out"))) {
         let Some(answer) = screen_answer(&dir, colour) else {
             eprintln!("fake claude: no screens line for {colour:?}");
             std::process::exit(99);
+        };
+        let answer = match value {
+            Some(v) => answer.replace("{value}", &v.to_string()),
+            None => answer,
         };
         println!(r#"{{"type":"system","subtype":"init","session_id":"fake-screens"}}"#);
         if answer == "refuse" {
@@ -150,8 +171,13 @@ fn main() {
 
 // ---- a helper call with pictures ----
 
-/// Checks a stream-json helper call and returns the mean colour of each picture.
-fn pictures(args: &[String], stdin: &str) -> Result<Vec<[u8; 3]>, String> {
+/// Checks a stream-json helper call and returns, for each picture, its mean colour (or
+/// with `bands`, band 0's colour and the value the other bands' digits make).
+fn pictures(
+    args: &[String],
+    stdin: &str,
+    bands: Option<usize>,
+) -> Result<Vec<([u8; 3], Option<u32>)>, String> {
     let has = |a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
     if !has("--output-format", "stream-json") || !args.iter().any(|a| a == "--verbose") {
         return Err("--input-format stream-json needs --output-format stream-json and --verbose".into());
@@ -175,10 +201,26 @@ fn pictures(args: &[String], stdin: &str) -> Result<Vec<[u8; 3]>, String> {
         rest = &rest[i + 8..];
         let end = rest.find('"').ok_or("an image's data does not end")?;
         let bytes = unbase64(&rest[..end].replace("\\/", "/")).ok_or("an image is not base64")?;
-        colours.push(mean_colour(&bytes)?);
+        colours.push(match bands {
+            None => (mean_colour(&bytes)?, None),
+            Some(n) => {
+                let list = band_colours(&bytes, n)?;
+                (list[0], Some(digits(&list[1..])))
+            }
+        });
         rest = &rest[end..];
     }
     Ok(colours)
+}
+
+/// The value grey bands spell: each band a digit at level `digit * 25 + 10`, the nearest
+/// digit winning, the first band the most significant.
+fn digits(bands: &[[u8; 3]]) -> u32 {
+    bands.iter().fold(0, |acc, c| {
+        let level = (f64::from(c[0]) + f64::from(c[1]) + f64::from(c[2])) / 3.0;
+        let d = ((level - 10.0) / 25.0).round().clamp(0.0, 9.0) as u32;
+        acc * 10 + d
+    })
 }
 
 /// The answer the `screens` file gives for `colour`.
@@ -312,9 +354,73 @@ fn extend(v: i32, s: u8) -> i32 {
     }
 }
 
+/// Component means (before the level shift is undone: plus 128) as a colour.
+fn rgb(means: &[f64]) -> [u8; 3] {
+    let px = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    if means.len() == 1 {
+        return [px(means[0]); 3];
+    }
+    let (y, cb, cr) = (means[0], means[1] - 128.0, means[2] - 128.0);
+    [
+        px(y + 1.402 * cr),
+        px(y - 0.344_136 * cb - 0.714_136 * cr),
+        px(y + 1.772 * cb),
+    ]
+}
+
 /// The mean colour of a baseline JPEG (one scan, grey or YCbCr), from the DC term of
 /// every block: a block's mean is DC times its quantizer over 8, plus 128.
 fn mean_colour(jpeg: &[u8]) -> Result<[u8; 3], String> {
+    let b = blocks(jpeg)?;
+    let means: Vec<f64> = b
+        .comps
+        .iter()
+        .map(|list| {
+            let sum: f64 = list.iter().map(|k| k.3).sum();
+            sum / (list.len() as f64).max(1.0) / 8.0 + 128.0
+        })
+        .collect();
+    Ok(rgb(&means))
+}
+
+/// The mean colour of each of `bands` vertical bands of equal width, from the blocks
+/// whose middle lies in the band.
+fn band_colours(jpeg: &[u8], bands: usize) -> Result<Vec<[u8; 3]>, String> {
+    let b = blocks(jpeg)?;
+    let mut out = Vec::new();
+    for band in 0..bands {
+        let mut means = Vec::new();
+        for list in &b.comps {
+            let inside: Vec<f64> = list
+                .iter()
+                .filter(|(left, top, w, _)| {
+                    *left < b.width
+                        && *top < b.height
+                        && ((left + w / 2) * bands / b.width).min(bands - 1) == band
+                })
+                .map(|k| k.3)
+                .collect();
+            if inside.is_empty() {
+                return Err(format!("band {band} of {bands} holds no block"));
+            }
+            means.push(inside.iter().sum::<f64>() / inside.len() as f64 / 8.0 + 128.0);
+        }
+        out.push(rgb(&means));
+    }
+    Ok(out)
+}
+
+/// The DC terms of a baseline JPEG's blocks.
+struct Blocks {
+    width: usize,
+    height: usize,
+    /// Each component's blocks: left and top pixel, width in pixels, DC times its
+    /// quantizer.
+    comps: Vec<Vec<(usize, usize, usize, f64)>>,
+}
+
+/// Decodes the DC term of every block of a baseline JPEG (one scan, grey or YCbCr).
+fn blocks(jpeg: &[u8]) -> Result<Blocks, String> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return Err("a picture is not a JPEG".into());
     }
@@ -416,20 +522,42 @@ fn mean_colour(jpeg: &[u8]) -> Result<[u8; 3], String> {
                     left: 0,
                 };
                 let mut pred = vec![0i32; n];
-                let mut sum = vec![0f64; n];
-                let mut blocks = vec![0f64; n];
+                let mut out: Vec<Vec<(usize, usize, usize, f64)>> = vec![Vec::new(); n];
+                // MCUs a row: one block each without interleaving, else hmax by vmax.
+                let row = if n == 1 {
+                    width.div_ceil(8)
+                } else {
+                    width.div_ceil(8 * hmax)
+                };
                 let cut = || "the picture's data is cut or broken".to_owned();
-                for _ in 0..mcus {
+                for m in 0..mcus {
+                    let (mx, my) = (m % row, m / row);
                     for &(ci, td, ta) in &scan {
                         let (dct, act) = (
                             dc[td].as_ref().ok_or("no DC table")?,
                             ac[ta].as_ref().ok_or("no AC table")?,
                         );
-                        for _ in 0..per[ci.min(per.len() - 1)] {
+                        let (h, v) = if n == 1 {
+                            (1, 1)
+                        } else {
+                            (comps[ci].1.max(1), comps[ci].2.max(1))
+                        };
+                        let (sx, sy) = if n == 1 {
+                            (1, 1)
+                        } else {
+                            (hmax / h, vmax / v)
+                        };
+                        for j in 0..per[ci.min(per.len() - 1)] {
                             let s = bits.decode(dct).ok_or_else(cut)?;
                             pred[ci] += extend(bits.bits(s).ok_or_else(cut)?, s);
-                            sum[ci] += f64::from(pred[ci]) * f64::from(qt[comps[ci].3][0]);
-                            blocks[ci] += 1.0;
+                            let left = mx * 8 * (h * sx) + (j % h) * 8 * sx;
+                            let top = my * 8 * (v * sy) + (j / h) * 8 * sy;
+                            out[ci].push((
+                                left,
+                                top,
+                                8 * sx,
+                                f64::from(pred[ci]) * f64::from(qt[comps[ci].3][0]),
+                            ));
                             let mut k = 1;
                             while k < 64 {
                                 let rs = bits.decode(act).ok_or_else(cut)?;
@@ -447,19 +575,11 @@ fn mean_colour(jpeg: &[u8]) -> Result<[u8; 3], String> {
                         }
                     }
                 }
-                let mean: Vec<f64> = (0..n)
-                    .map(|c| sum[c] / blocks[c].max(1.0) / 8.0 + 128.0)
-                    .collect();
-                let px = |v: f64| v.round().clamp(0.0, 255.0) as u8;
-                if n == 1 {
-                    return Ok([px(mean[0]); 3]);
-                }
-                let (y, cb, cr) = (mean[0], mean[1] - 128.0, mean[2] - 128.0);
-                return Ok([
-                    px(y + 1.402 * cr),
-                    px(y - 0.344_136 * cb - 0.714_136 * cr),
-                    px(y + 1.772 * cb),
-                ]);
+                return Ok(Blocks {
+                    width,
+                    height,
+                    comps: out,
+                });
             }
             0xD9 => return Err("the picture has no scan".into()),
             _ => {}
