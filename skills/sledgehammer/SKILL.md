@@ -51,7 +51,7 @@ Follow this exact sequence for each open goal:
    Passing `--goal <goal_id>` attaches a static `ghidra_pcode` citation (`structure_v2:0x<RVA>`) without changing goal status.
 6. **Propose a verified `Lead` candidate:**
    ```text
-   sledgehammer-discover goals propose --project "<project>" --goal <goal_id> --kind <function|data|vtable|field_offset> --rva <0xRVA> [--field-owner <Class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] --exe "<game.exe>" --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary "<cited facts>" --counterevidence "<rival candidate ruled out or falsification check>" --json
+   sledgehammer-discover goals propose --project "<project>" --goal <goal_id> --kind <function|data|vtable|field_offset> --rva <0xRVA> [--field-owner <Class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] --exe "<game.exe>" --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary "<cited facts>" --counterevidence "<rival candidate ruled out or falsification check>" --by agent:<your-name> --json
    sledgehammer-discover goals verify --project "<project>" --exe "<game.exe>" --goal <goal_id> --json
    ```
    Prefer `--exe "<game.exe>" --auto-sig` (or `--sig-string` / `--sig-file`) over inline JSON signatures, especially in PowerShell. For Day-1 `field_offset` sync, always attach `--field-owner` and `--field-type` (or promote via `goals watch promote`, which fills both automatically).
@@ -60,7 +60,8 @@ Follow this exact sequence for each open goal:
    sledgehammer-discover goals judge --project "<project>" --goal <goal_id> --json
    ```
    - `needs_more_research`: finish prerequisites, signatures, or counterevidence before queueing.
-   - `needs_self_replication`: execute one of the returned `suggested_replications` (e.g., `goals decompile`, `goals struct-slice`, `goals auto-sig`, `goals watch`, or `goals trace`) and log the result with `goals replication-log` (note `decompile`, `auto-sig`, `watch promote`, and `trace confirm` log automatically).
+   - `needs_self_replication`: execute one of the returned `suggested_replications` (e.g., `goals decompile`, `goals struct-slice`, `goals auto-sig`, `goals watch`, or `goals trace`) and log the result with `goals replication-log --by agent:<your-name>` (note `decompile`, `auto-sig`, `watch promote`, and `trace confirm` log automatically).
+   - What you log yourself is recorded as your claim (`agent:<your-name>`). The judge lists it as an asserted road and never counts it toward `high_confidence_ready`; only checks that tool code runs (`decompile`, `auto-sig`, `verify`, `watch promote`, `trace confirm`) add attested roads. `--by` refuses `tool:`, `auto:` and `model:` labels.
    - `high_confidence_ready`: queue via `goals approval-request` so it lands quietly in Desktop's 1-click **"Approve All N Clear"** batch bar without interrupting the user.
    - `needs_human_judgement`: only after self-replication fails or is inconclusive, queue via `goals approval-request --testing-suggestion "<plain-English test>"` and optionally wait with `goals approvals --project "<project>" --request-id <req_id> --wait --json`.
 8. **Guided Live Verification (when permitted by engine-pack hazards):**

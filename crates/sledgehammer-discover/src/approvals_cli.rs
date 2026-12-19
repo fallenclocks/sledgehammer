@@ -12,6 +12,7 @@ use sledgehammer_discover::{
         ApprovalDecision, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
         ReplicationStrategy, RivalOption, SubmitApprovalOutcome, SubmitApprovalRequest,
     },
+    attest::{describe, parse_untrusted, Attestation, CLI_DEFAULT_PERSON},
     goals::open_or_init_project,
     naming::file_sha256,
 };
@@ -112,12 +113,18 @@ pub(crate) fn run_goals_judge(rest: &[String]) -> Result<ExitCode, String> {
                 .candidate_rva
                 .map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}"));
             println!(
-                "  [{:<21}] {:<28} rva={:<10} roads={} reps={}",
+                "  [{:<21}] {:<28} rva={:<10} roads={} asserted={} reps={}{}",
                 j.tier.as_str(),
                 j.goal_id,
                 rva,
                 j.corroboration_roads.len(),
+                j.asserted_roads.len(),
                 j.replications_logged,
+                if j.semantic_road_checked {
+                    ""
+                } else {
+                    "  (meaning only claimed)"
+                },
             );
             for b in &j.blockers {
                 println!("      blocker: {b}");
@@ -144,7 +151,8 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
     let mut summary: Option<String> = None;
     let mut evidence_refs: Vec<String> = Vec::new();
     let mut suggested_human_test: Option<String> = None;
-    let mut recorded_by = "cli".to_owned();
+    // A logged attempt is the caller's claim: `person:cli` unless `--by` names someone else.
+    let mut attested_by = Attestation::person(CLI_DEFAULT_PERSON)?;
     let mut json_flag = false;
 
     let mut i = 0;
@@ -221,10 +229,11 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
             }
             "--by" => {
                 i += 1;
-                recorded_by = rest
+                let raw = rest
                     .get(i)
-                    .ok_or("goals replication-log: --by needs a label")?
-                    .clone();
+                    .ok_or("goals replication-log: --by needs a label (a bare label for a person, or agent:<name>)")?;
+                attested_by = parse_untrusted(raw)
+                    .map_err(|e| format!("goals replication-log: --by refused: {e}"))?;
             }
             "--json" => json_flag = true,
             other => return Err(format!("goals replication-log: unknown option '{other}'")),
@@ -251,7 +260,7 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
             summary,
             evidence_refs,
             suggested_human_test,
-            recorded_by,
+            attested_by,
         },
     )?;
 
@@ -267,11 +276,12 @@ pub(crate) fn run_goals_replication_log(rest: &[String]) -> Result<ExitCode, Str
         }))?;
     } else {
         println!(
-            "Logged replication '{}' for '{}' ({} -> {})",
+            "Logged replication '{}' for '{}' ({} -> {}) as {}: the judge lists it as an asserted road and never counts it",
             attempt.id,
             attempt.goal_id,
             attempt.strategy.as_str(),
-            attempt.outcome.as_str()
+            attempt.outcome.as_str(),
+            describe(attempt.attestation().as_ref())
         );
         if let Some(j) = judgement {
             println!("  updated tier: {}", j.tier.as_str());
@@ -507,12 +517,17 @@ pub(crate) fn run_goals_approvals(rest: &[String]) -> Result<ExitCode, String> {
         }
         for req in &snap.pending_clear {
             println!(
-                "  [CLEAR & READY ] {}  goal={}  rva={}  roads={}",
+                "  [CLEAR & READY ] {}  goal={}  rva={}  roads={}{}",
                 req.id,
                 req.goal_id,
                 req.candidate_rva
                     .map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}")),
-                req.corroboration_roads.join(", ")
+                req.corroboration_roads.join(", "),
+                if req.semantic_road_checked == Some(true) {
+                    ""
+                } else {
+                    "  (meaning only claimed)"
+                }
             );
         }
         for res in snap.decided.iter().take(10) {

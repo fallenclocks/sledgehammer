@@ -34,6 +34,7 @@ use crate::{
     approvals::{
         record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
     },
+    attest::{tool_names, Attestation},
     goals::{
         EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
     },
@@ -560,6 +561,9 @@ impl<'a> WatchClient<'a> {
             None
         };
 
+        // This code path promotes the recorded hit and verifies it on disk, so it attests both
+        // the evidence and the replication it logs.
+        let attested_by = Attestation::tool(tool_names::WATCH_PROMOTE, env!("CARGO_PKG_VERSION"))?;
         let ev_item = EvidenceItem {
             id: format!("wp:{}:0x{:X}", goal.id, obs.insn_rva),
             kind: EvidenceKind::LiveWatchpoint,
@@ -582,6 +586,7 @@ impl<'a> WatchClient<'a> {
                 Some(obs.fn_rva)
             },
             stale: false,
+            attested_by: Some(attested_by.clone()),
         };
 
         let updated_status = self
@@ -628,7 +633,7 @@ impl<'a> WatchClient<'a> {
                 ),
                 evidence_refs: vec![format!("watchpoint:fn:0x{:08X}@0x{:X}", obs.fn_rva, obs.insn_rva)],
                 suggested_human_test: None,
-                recorded_by: "auto:watch_promote".into(),
+                attested_by,
             },
         );
 

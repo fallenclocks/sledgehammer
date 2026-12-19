@@ -23,6 +23,7 @@ use sledgehammer_goals::{
     approvals::{
         record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
     },
+    attest::{tool_names, Attestation},
     goals::{
         validate_counterevidence, EvidenceItem, EvidenceKind, EvidenceStance, GoalCandidate,
         GoalSource,
@@ -202,6 +203,11 @@ pub fn trace_rank(
             project_revision: Some(revision),
             target_value: Some(rva),
             stale: false,
+            // This code path ranked the training trials; the rank is a lead, never a road.
+            attested_by: Some(Attestation::tool(
+                tool_names::TRACE_RANK,
+                env!("CARGO_PKG_VERSION"),
+            )?),
         };
         let status = ws
             .catalog_mut()
@@ -375,6 +381,9 @@ pub fn trace_confirm(
         .unwrap_or_default();
 
     let source_ref = format!("fn:0x{cand_rva:08X}");
+    // This code path evaluated the frozen experiment on held-out recordings, so it attests the
+    // evidence and the replication it logs.
+    let attested_by = Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION"))?;
     let mut verified_res = None;
     let updated_status;
     let rep_outcome;
@@ -453,6 +462,7 @@ pub fn trace_confirm(
                 project_revision: Some(revision),
                 target_value: Some(cand_rva),
                 stale: false,
+                attested_by: Some(attested_by.clone()),
             };
             updated_status = ws
                 .catalog_mut()
@@ -492,6 +502,7 @@ pub fn trace_confirm(
                 project_revision: Some(revision),
                 target_value: Some(cand_rva),
                 stale: false,
+                attested_by: Some(attested_by.clone()),
             };
             updated_status = ws
                 .catalog_mut()
@@ -545,7 +556,7 @@ pub fn trace_confirm(
             summary: rep_summary,
             evidence_refs: vec![source_ref],
             suggested_human_test: suggested_test,
-            recorded_by: "auto:trace_confirm".into(),
+            attested_by,
         },
     )
     .ok()

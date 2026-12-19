@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use sledgehammer_discover::{
     activity::{Client, Scope, Tool},
+    attest::{tool_names, Attestation, MCP_DEFAULT_AGENT},
     goals::{
         EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
     },
@@ -148,6 +149,9 @@ pub struct GoalsServer {
     live_requested: bool,
     activity_client: Option<Client>,
     live_session: Option<Session>,
+    /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
+    /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
+    agent: Attestation,
 }
 
 impl GoalsServer {
@@ -224,7 +228,15 @@ impl GoalsServer {
             live_requested: config.live,
             activity_client: config.activity_client,
             live_session,
+            agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
         })
+    }
+
+    /// Who this client's own records are attested as (`agent:<client>`, `agent:mcp` before
+    /// `initialize` names the client). A client can never record a `tool:` attestation.
+    #[must_use]
+    pub fn agent_attestation(&self) -> &Attestation {
+        &self.agent
     }
 
     /// Replaces the live-link transport on the inner live session (for deterministic tests).
@@ -365,7 +377,12 @@ impl GoalsServer {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let result = match method {
-            "initialize" => Ok(self.initialize(&params)),
+            "initialize" => {
+                if let Some(agent) = agent_from_client_info(&params) {
+                    self.agent = agent;
+                }
+                Ok(self.initialize(&params))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => Ok(self.call(&params)),
@@ -405,7 +422,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (18 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> record_replication (if needed) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         init
@@ -441,10 +458,10 @@ impl GoalsServer {
             "function_inspect" => self.workspace.function_inspect(&args),
             "struct_slice" => self.workspace.struct_slice(&args),
             "decompile_target" => self.workspace.decompile_target(&args),
-            "propose_candidate" => self.workspace.propose_candidate(&args),
+            "propose_candidate" => self.workspace.propose_candidate(&args, &self.agent),
             "verify_candidates" => self.workspace.verify_candidates(&args),
             "judge_goal" => self.workspace.judge_goals(&args),
-            "record_replication" => self.workspace.record_replication(&args, "mcp"),
+            "record_replication" => self.workspace.record_replication(&args, &self.agent),
             "request_approval" => self.workspace.request_approval(&args, "mcp"),
             "check_approvals" => self.workspace.check_approvals(&args),
             "trace_readiness" => self.tool_trace_readiness(&args),
@@ -616,6 +633,10 @@ impl GoalsServer {
                     promoted["fn_rva"].as_str().unwrap_or("?"),
                     offset_bytes.unwrap_or(0),
                 );
+                // This code path promoted the recorded hit, so it attests the evidence and the
+                // replication it logs.
+                let attested_by =
+                    Attestation::tool(tool_names::MCP_WATCH_PROMOTE, env!("CARGO_PKG_VERSION"))?;
                 let ev_item = EvidenceItem {
                     id: format!(
                         "wp:{}:0x{:X}",
@@ -634,6 +655,7 @@ impl GoalsServer {
                     project_revision: Some(revision),
                     target_value: offset_bytes,
                     stale: false,
+                    attested_by: Some(attested_by.clone()),
                 };
                 match self.workspace.catalog_mut().record_live_observation(
                     &goal_id,
@@ -670,7 +692,7 @@ impl GoalsServer {
                                     insn_rva.unwrap_or(0)
                                 )],
                                 suggested_human_test: None,
-                                recorded_by: "auto:mcp_watch_promote".into(),
+                                attested_by,
                             },
                         );
                         Some(json!({
@@ -1048,6 +1070,28 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     Ok(Some(server))
 }
 
+/// `agent:<client>` from an MCP `initialize` request's `clientInfo.name`: ASCII letters and
+/// digits lowercased, `.` and `_` kept, every other run of characters turned into one `-`, at
+/// most 48 characters. `None` when the name is missing or nothing usable is left, so the
+/// server keeps `agent:mcp`.
+fn agent_from_client_info(params: &Value) -> Option<Attestation> {
+    let raw = params.pointer("/clientInfo/name").and_then(Value::as_str)?;
+    let mut name = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c.to_ascii_lowercase());
+        } else if name.is_empty() {
+            continue;
+        } else if matches!(c, '.' | '_') {
+            name.push(c);
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let name: String = name.chars().take(48).collect();
+    Attestation::agent(name.trim_end_matches('-')).ok()
+}
+
 fn offline_tools(redact: bool) -> Vec<Value> {
     let context_note = if redact {
         " Redacted mode is active: game strings/names are masked."
@@ -1148,7 +1192,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "propose_candidate",
-            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
+            "description": "Attach a candidate locator (Function/Data/Vtable/FieldOffset + signatures), cited evidence, and a non-trivial counterevidence check (rival candidate ruled out or falsification test) to a goal in goals.json. Moves Pending -> Lead only (auto-holds on conflict; never approves or silently reopens Held). Cited evidence is recorded as your claim (agent:<client>), an asserted road until tool code checks it. When --exe is configured, set auto_sig=true (or omit signatures) to deterministically synthesize verified signatures without exposing raw EXE bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1203,7 +1247,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "judge_goal",
-            "description": "Run the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) on one goal or all open goals, returning corroboration roads, blockers, and concrete self-replication checks to execute before escalating.",
+            "description": "Run the deterministic 4-stage readiness judge (needs_more_research | needs_self_replication | high_confidence_ready | needs_human_judgement) on one goal or all open goals, returning attested corroboration roads (checked by tool code; only these count), asserted roads (agent or person claims, listed as context), whether a tool-checked semantic road supports the goal's meaning, blockers, and concrete self-replication checks to execute before escalating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1215,7 +1259,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "record_replication",
-            "description": "Log an autonomous self-replication or falsification attempt into <project>/approvals/replications.jsonl and return the updated deterministic judgement tier.",
+            "description": "Log an autonomous self-replication or falsification attempt into <project>/approvals/replications.jsonl and return the updated deterministic judgement tier. The attempt is recorded as your claim (agent:<client>): judge_goal lists it as an asserted road and never counts it toward high_confidence_ready. Only checks that tool code runs (decompile_target, verify_candidates, trace_confirm, live_promote_watchpoint) add attested roads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

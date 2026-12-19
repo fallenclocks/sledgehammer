@@ -21,6 +21,7 @@ use crate::approvals::{
     submit_approval_request, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
     ReplicationStrategy, RivalOption, SubmitApprovalRequest,
 };
+use crate::attest::{parse_untrusted, tool_names, Attestation};
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
     EvidenceStance, FieldValueType, Goal, GoalCandidate, GoalCatalog, GoalFieldSpec, GoalSource,
@@ -1767,6 +1768,9 @@ impl GoalWorkspace {
                     func.calls.len(),
                     &receipt_sha256[..12],
                 );
+                // This code path ran the decompile, so it attests the receipt itself.
+                let attested_by =
+                    Attestation::tool(tool_names::DECOMPILE, env!("CARGO_PKG_VERSION"))?;
                 let ev_item = EvidenceItem {
                     id: evidence_id.clone(),
                     kind: EvidenceKind::GhidraPcode,
@@ -1777,6 +1781,7 @@ impl GoalWorkspace {
                     project_revision: Some(self.revision.clone()),
                     target_value: Some(parsed.rva),
                     stale: false,
+                    attested_by: Some(attested_by.clone()),
                 };
                 self.catalog.record_static_evidence(gid, ev_item)?;
                 self.save_goals()?;
@@ -1800,7 +1805,7 @@ impl GoalWorkspace {
                         ),
                         evidence_refs: vec![source_ref.clone()],
                         suggested_human_test: None,
-                        recorded_by: "auto:decompile".into(),
+                        attested_by,
                     },
                 );
                 Some(json!({
@@ -1846,10 +1851,21 @@ impl GoalWorkspace {
     /// Attaches a candidate locator + cited evidence to a goal in `<project>/goals.json`.
     /// Moves `Pending` -> `Lead` only (auto-holds on conflict; rejects forged live evidence kinds).
     ///
+    /// Every cited item is attested `caller`: the CLI's `--by` label (`person:cli` by default)
+    /// or the MCP client's `agent:` label. A proposal is the caller's claim, so its items are
+    /// asserted roads until tool code checks them.
+    ///
     /// # Errors
-    /// Returns an error if arguments are invalid, evidence is empty, live evidence is forged, or
-    /// the goal cannot be updated/saved.
-    pub fn propose_candidate(&mut self, args: &Value) -> Result<Value, String> {
+    /// Returns an error if arguments are invalid, evidence is empty, live evidence is forged,
+    /// `caller` is a `tool:` or `model:` label, an `attested_by` / `recorded_by` argument names
+    /// anyone but `caller` (`tool:`, `auto:` and `model:` always refused), or the goal cannot be
+    /// updated/saved.
+    pub fn propose_candidate(
+        &mut self,
+        args: &Value,
+        caller: &Attestation,
+    ) -> Result<Value, String> {
+        let caller = caller_attestation(caller, args, "propose_candidate")?;
         self.reload_goals()?;
         let goal_id = str_arg(args, "goal_id")?;
         let existing_kind = self
@@ -1985,6 +2001,7 @@ impl GoalWorkspace {
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("prop-{}", i + 1), str::to_owned);
+            let attested_by = caller_attestation(&caller, item, &format!("evidence[{i}]"))?;
             evidence_items.push(EvidenceItem {
                 id,
                 kind: ev_kind,
@@ -1995,6 +2012,7 @@ impl GoalWorkspace {
                 project_revision: Some(self.revision.clone()),
                 target_value: rva,
                 stale: false,
+                attested_by: Some(attested_by),
             });
         }
 
@@ -2169,6 +2187,8 @@ impl GoalWorkspace {
             return Err("auto-sig requires --exe <game.exe> matching the project build".into());
         };
         let img = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
+        // This code path synthesizes and verifies the signatures, so it attests its own runs.
+        let attested_by = Attestation::tool(tool_names::AUTO_SIG, env!("CARGO_PKG_VERSION"))?;
 
         let target_ids: Vec<String> = self
             .catalog
@@ -2255,7 +2275,7 @@ impl GoalWorkspace {
                             } else {
                                 None
                             },
-                            recorded_by: "auto:auto_sig".into(),
+                            attested_by: attested_by.clone(),
                         },
                     );
                     results.push(json!({
@@ -2527,9 +2547,20 @@ impl GoalWorkspace {
 
     /// Logs one autonomous self-replication or falsification attempt into `<project>/approvals/replications.jsonl`.
     ///
+    /// The attempt is attested `caller`: the CLI's `--by` label or the MCP client's `agent:`
+    /// label. A logged attempt is the caller's claim, so it is an asserted road that the judge
+    /// lists but never counts; only tool code that ran a check writes a `tool:` attempt.
+    ///
     /// # Errors
-    /// Fails closed on unknown goals, invalid strategy/outcome, or unsafe/empty text fields.
-    pub fn record_replication(&mut self, args: &Value, recorded_by: &str) -> Result<Value, String> {
+    /// Fails closed on unknown goals, invalid strategy/outcome, unsafe/empty text fields, a
+    /// `tool:` or `model:` `caller`, or an `attested_by` / `recorded_by` argument that names
+    /// anyone but `caller` (`tool:`, `auto:` and `model:` always refused).
+    pub fn record_replication(
+        &mut self,
+        args: &Value,
+        caller: &Attestation,
+    ) -> Result<Value, String> {
+        let attested_by = caller_attestation(caller, args, "record_replication")?;
         self.reload_goals()?;
         let goal_id = str_arg(args, "goal_id")?.to_owned();
         let strategy = ReplicationStrategy::parse(str_arg(args, "strategy")?)?;
@@ -2565,7 +2596,7 @@ impl GoalWorkspace {
                 summary,
                 evidence_refs,
                 suggested_human_test,
-                recorded_by: recorded_by.to_owned(),
+                attested_by,
             },
         )?;
         let replications = read_replications(&self.project_dir)?;
@@ -2705,13 +2736,13 @@ pub fn render_agent_prompt(
     };
     let auto_sig_hint = if exe_path.is_some() {
         format!(
-            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA>{exe_flag} --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --json`\n\
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA>{exe_flag} --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --by agent:<your-name> --json`\n\
                `{bin} goals verify --project \"{proj}\" --goal <goal_id>{exe_flag} --json`\n\
                (Tip: `--auto-sig` deterministically synthesizes verified patterns, repaired `string_ref` offsets, vtable slots, and RIP-relative `data` locators without exposing raw EXE bytes; for PowerShell, prefer `--auto-sig` or `--sig-string \"<exact>\"` over nested JSON quotes. You can also run `{bin} goals auto-sig --project \"{proj}\"{exe_flag} --all-leads --json`.)"
         )
     } else {
         format!(
-            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig-string \"<unique_string>\" --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --json`\n\
+            "   `{bin} goals propose --project \"{proj}\" --goal <goal_id> --kind function --rva <0xRVA> --sig-string \"<unique_string>\" --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary \"<why>\" --counterevidence \"<rival candidate checked or falsification test>\" --by agent:<your-name> --json`\n\
                (Tip: avoid nested JSON quotes in PowerShell by using `--sig-string` or `--sig-file`; the maintainer will run `goals auto-sig --all-leads` or Desktop's Auto-generate signature to synthesize exact offsets, patterns, and RIP-relative `data` locators.)"
         )
     };
@@ -2727,6 +2758,7 @@ Hard rules:\n\
 - Only use the `sledgehammer-discover goals` commands below (append `--help` to any subcommand for its exact flags).\n\
 - Every candidate proposal must cite verifiable evidence (`--source-ref` and `--summary`) AND a non-trivial `--counterevidence` check (naming a rival candidate you ruled out or a concrete falsification test). Proposals only move a goal to `Lead` (or `Held` on conflict); only the maintainer can run `goals approve`.\n\
 - Work in prerequisite order: solve unblocked goals (`blocked_by: []`) first so their verified RVAs unblock dependent goals.\n\
+- Pass `--by agent:<your-name>` on `goals propose` and `goals replication-log`: what you log is recorded as your claim. Only checks that tool code runs (`goals decompile`, `goals auto-sig`, `goals verify`, `goals watch promote`, `goals trace confirm`) count toward High Confidence Ready; `tool:`, `auto:` and `model:` labels are refused.\n\
 \n\
 Workflow commands:\n\
 1. List open goals (unblocked goals appear first; use `--ready-only` to hide blocked goals):\n\
@@ -2745,7 +2777,7 @@ Workflow commands:\n\
 {auto_sig_hint}\n\
 8. Run the 4-stage self-replication judge before interrupting the human, self-verify if requested, and queue ready or escalated requests for Desktop's live Approval Inbox:\n\
    `{bin} goals judge --project \"{proj}\" --goal <goal_id> --json`\n\
-   `{bin} goals replication-log --project \"{proj}\" --goal <goal_id> --strategy <strategy> --hypothesis \"<what>\" --command \"<cmd>\" --outcome <confirmed|inconclusive|failed> --summary \"<result>\" [--testing-suggestion \"<plain-English test>\"] --json`\n\
+   `{bin} goals replication-log --project \"{proj}\" --goal <goal_id> --strategy <strategy> --hypothesis \"<what>\" --command \"<cmd>\" --outcome <confirmed|inconclusive|failed> --summary \"<result>\" [--testing-suggestion \"<plain-English test>\"] --by agent:<your-name> --json`\n\
    `{bin} goals approval-request --project \"{proj}\" --goal <goal_id> --summary \"<why ready or what needs a decision>\" [--testing-suggestion \"<test>\"] --json`\n\
    `{bin} goals approvals --project \"{proj}\" --request-id <req_id> --wait --json`\n\
 9. For gameplay goals that need runtime confirmation (subject to engine-pack hazards), print the plan or use guided watchpoints / differential action traces (for Day-1 `field_offset` sync, include `--field-owner <Class> --field-type <i32|f32|...>` on `goals propose` or promote via `goals watch promote`):\n\
@@ -3658,6 +3690,36 @@ pub fn parse_rva_value(v: &Value) -> Option<u32> {
     }
 }
 
+/// Who a CLI or MCP call is recorded as: `surface`, the CLI's `--by` label or the MCP client's
+/// `agent:` label. A label inside the caller's own arguments (`attested_by`, `recorded_by`)
+/// goes through [`parse_untrusted`] and must name that same caller, so no argument can raise a
+/// record to `tool:` or speak for someone else.
+fn caller_attestation(
+    surface: &Attestation,
+    args: &Value,
+    what: &str,
+) -> Result<Attestation, String> {
+    if surface.is_tool() || surface.form() == crate::attest::AttestationForm::Model {
+        return Err(format!(
+            "{what}: '{surface}' cannot record through a CLI or MCP call; those record the caller's claim (agent: or person:)"
+        ));
+    }
+    for key in ["attested_by", "recorded_by"] {
+        let raw = match args.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) => raw,
+            Some(_) => return Err(format!("{what}: {key} must be a string label")),
+        };
+        let claimed = parse_untrusted(raw).map_err(|e| format!("{what}: {key} refused: {e}"))?;
+        if claimed != *surface {
+            return Err(format!(
+                "{what}: {key} '{claimed}' does not match the caller '{surface}'; the CLI sets it with --by, and an MCP client is recorded as its own agent: label"
+            ));
+        }
+    }
+    Ok(surface.clone())
+}
+
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -3786,6 +3848,64 @@ mod tests {
         assert_eq!(
             primary_api_for_hit(&mixed),
             "sl.interposer.dll!slSetFeatureLoaded"
+        );
+    }
+
+    #[test]
+    fn cli_and_mcp_callers_record_only_their_own_claims() {
+        let agent = Attestation::agent("claude-code").unwrap();
+        let none = json!({});
+        assert_eq!(caller_attestation(&agent, &none, "t").unwrap(), agent);
+        let same = json!({ "attested_by": "agent:claude-code", "recorded_by": null });
+        assert_eq!(caller_attestation(&agent, &same, "t").unwrap(), agent);
+
+        // A caller's own arguments can never claim a tool check, a model approval, or someone
+        // else's word.
+        for (args, expected) in [
+            (
+                json!({ "attested_by": "tool:goals-decompile@0.0.0" }),
+                "claims a tool check",
+            ),
+            (
+                json!({ "recorded_by": " Auto:auto_sig" }),
+                "claims a tool check",
+            ),
+            (
+                json!({ "attested_by": "model:claude-opus-5-5" }),
+                "claims a model approval",
+            ),
+            (
+                json!({ "attested_by": "person:owner" }),
+                "does not match the caller",
+            ),
+            (
+                json!({ "recorded_by": "agent:codex" }),
+                "does not match the caller",
+            ),
+            (
+                json!({ "attested_by": ["agent:claude-code"] }),
+                "must be a string label",
+            ),
+        ] {
+            let err = caller_attestation(&agent, &args, "t").unwrap_err();
+            assert!(err.contains(expected), "{args}: {err}");
+        }
+
+        // The surfaces themselves can only be agents or persons.
+        for surface in [
+            Attestation::tool(tool_names::VERIFY, env!("CARGO_PKG_VERSION")).unwrap(),
+            Attestation::model("claude-opus-5-5").unwrap(),
+        ] {
+            let err = caller_attestation(&surface, &none, "t").unwrap_err();
+            assert!(
+                err.contains("cannot record through a CLI or MCP call"),
+                "{err}"
+            );
+        }
+        let person = Attestation::person("cli").unwrap();
+        assert_eq!(
+            caller_attestation(&person, &json!({ "attested_by": "cli" }), "t").unwrap(),
+            person
         );
     }
 }
