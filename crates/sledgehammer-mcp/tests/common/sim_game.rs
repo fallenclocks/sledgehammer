@@ -25,6 +25,10 @@
 //! new game process: a new pid and new heap addresses, the same instruction RVAs. Between
 //! the end of one process and the next launch nothing answers on the link.
 //!
+//! On Unix [`SimGame::serve`] also answers from a socket at `\\.\pipe\sledgehammer-live`
+//! in a folder, where a server started in that folder (another process: the end-to-end
+//! tests' `sledgehammer-mcp`) finds the game with its default link.
+//!
 //! Screens: `title` (where a process boots, unless [`SimOptions::boot`] says otherwise),
 //! `hud` and `shop` (both show the money), and `splash` (no state of the directions).
 //! Actions: `continue` (title to hud), `shop.open` and `shop.close`, `spend` (in the shop:
@@ -63,7 +67,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -584,6 +588,8 @@ pub struct SimState {
     /// The fake launcher's control folder: `end` there makes it exit; it writes
     /// `launch-N.pid` for each launch.
     pub launcher: PathBuf,
+    /// Each process the link ended (`end`): its generation and the money it held.
+    pub ended_with: Vec<(u32, i32)>,
 }
 
 impl SimState {
@@ -623,6 +629,7 @@ impl SimState {
             trace_dir,
             trace_stem,
             launcher,
+            ended_with: Vec::new(),
         }
     }
 
@@ -1093,6 +1100,7 @@ impl SimState {
             }
             "end" => {
                 self.ended = true;
+                self.ended_with.push((self.generation, self.money()));
                 fs::create_dir_all(&self.launcher).map_err(|e| e.to_string())?;
                 fs::write(self.launcher.join("end"), b"").map_err(|e| e.to_string())?;
                 Ok(json!({ "ended": true }))
@@ -1107,6 +1115,90 @@ impl SimState {
 pub struct SimGame(pub Arc<Mutex<SimState>>);
 
 impl SimGame {
+    /// A game with no process yet. Its trace files go to `trace_dir`, named after
+    /// `trace_stem`; `launcher` is the fake launcher's control folder, whose launches
+    /// start the game's processes.
+    pub fn new(
+        opts: SimOptions,
+        exe: SimExe,
+        trace_dir: PathBuf,
+        trace_stem: String,
+        launcher: PathBuf,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(SimState::new(
+            opts, exe, trace_dir, trace_stem, launcher,
+        ))))
+    }
+
+    /// Serves the game's live link from a Unix socket at `<dir>/\\.\pipe\<PIPE_NAME>`,
+    /// on a thread, until the guard is dropped. A server whose working folder is `dir`
+    /// reaches it with its default link: one request per connection, each answered by
+    /// [`SimGame::answer`]. While no game process runs a connection is closed without an
+    /// answer, as nothing answers on a pipe that is not there.
+    #[cfg(unix)]
+    pub fn serve(&self, dir: &Path) -> Served {
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixListener;
+
+        let path = dir.join(format!(
+            r"\\.\pipe\{}",
+            sledgehammer_recorder::protocol::PIPE_NAME
+        ));
+        let listener = UnixListener::bind(&path).unwrap_or_else(|e| {
+            panic!(
+                "the simulated game cannot listen at {} ({e}); a socket's path is at most 107 bytes",
+                path.display()
+            )
+        });
+        // The thread looks for the stop between connections, so it stops even when the
+        // socket's folder is gone.
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (game, stopping) = (self.clone(), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    // An accepted socket may inherit the listener's non-blocking mode.
+                    Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => {
+                        game.serve_one(stream);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Served {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// One connection: one request line, one answer line.
+    #[cfg(unix)]
+    fn serve_one(&self, stream: std::os::unix::net::UnixStream) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let Ok(reader) = stream.try_clone() else {
+            return;
+        };
+        let mut line = String::new();
+        if BufReader::new(reader).read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        if let Ok(reply) = self.answer(&req) {
+            let mut out = stream;
+            let _ = writeln!(out, "{reply}");
+        }
+    }
+
     pub fn with<T>(&self, f: impl FnOnce(&mut SimState) -> T) -> T {
         f(&mut self.0.lock().unwrap())
     }
@@ -1165,6 +1257,26 @@ impl SimGame {
 
     pub fn money_addr(&self) -> u64 {
         self.with(|g| g.money_addr())
+    }
+}
+
+/// The simulated game's socket, served while this lives ([`SimGame::serve`]). Dropping
+/// it stops the thread and removes the socket.
+#[cfg(unix)]
+pub struct Served {
+    pub path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1379,13 +1491,13 @@ impl SimWorld {
         server.lock_autopilot_run().unwrap();
 
         let stem = format!("{DIRECTIONS_ID}-{tag}-{}", std::process::id());
-        let game = SimGame(Arc::new(Mutex::new(SimState::new(
+        let game = SimGame::new(
             opts,
             exe.clone(),
             root.clone(),
             stem.clone(),
             game_dir.join("fake-launcher"),
-        ))));
+        );
         let g = game.clone();
         server.set_live_link(Box::new(move |req: &Value| g.answer(req)));
 
