@@ -22,6 +22,7 @@
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
+use sledgehammer_autopilot::journal::CrashAt;
 use sledgehammer_discover::{
     activity::{Client, Scope, Tool},
     attest::{tool_names, Attestation, MCP_DEFAULT_AGENT},
@@ -929,6 +930,10 @@ impl GoalsServer {
 /// Returns `Ok(Some(server))` to start serving JSON-RPC on stdio, or `Ok(None)` when
 /// `--describe` or `--client-config` printed its output and exited cleanly.
 ///
+/// `--autopilot-crash-at <line>[:torn]` is a test seam left out of the usage text: with
+/// `--autopilot`, the run journal of this process dies at that line, as if the process
+/// did ([`GoalsServer::set_autopilot_crash_at`]). The end-to-end tests cut a run with it.
+///
 /// # Errors
 /// Fails closed on invalid arguments, forbidden answer-key paths, or project mismatches.
 pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
@@ -937,6 +942,7 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     let mut describe = false;
     let mut client_config: Option<String> = None;
     let mut activity_label: Option<String> = None;
+    let mut crash_at: Option<CrashAt> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -988,6 +994,13 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
                     rest.get(i).ok_or("--autopilot needs a run folder")?,
                 ));
             }
+            "--autopilot-crash-at" => {
+                i += 1;
+                let raw = rest
+                    .get(i)
+                    .ok_or("--autopilot-crash-at needs <line>[:torn]")?;
+                crash_at = Some(parse_crash_at(raw)?);
+            }
             "--desktop-activity" => {
                 i += 1;
                 let label = rest
@@ -1020,8 +1033,12 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     if config.free_play && !config.live {
         return Err("--free-play requires --live".into());
     }
+    if crash_at.is_some() && config.autopilot.is_none() {
+        return Err("--autopilot-crash-at goes with --autopilot".into());
+    }
 
-    let server = GoalsServer::open(config.clone())?;
+    let mut server = GoalsServer::open(config.clone())?;
+    server.set_autopilot_crash_at(crash_at);
 
     if describe {
         println!("{}", server.initialize(&Value::Null)["serverInfo"]);
@@ -1121,6 +1138,21 @@ pub fn launch(args: &[String]) -> Result<Option<GoalsServer>, String> {
     }
 
     Ok(Some(server))
+}
+
+/// Parses `--autopilot-crash-at`: a journal line number, then `:torn` when half of that
+/// line reaches the file.
+fn parse_crash_at(raw: &str) -> Result<CrashAt, String> {
+    let (line, torn) = match raw.strip_suffix(":torn") {
+        Some(line) => (line, true),
+        None => (raw, false),
+    };
+    let seq = line
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("--autopilot-crash-at needs <line>[:torn], not '{raw}'"))?;
+    Ok(CrashAt { seq, torn })
 }
 
 /// `agent:<client>` from an MCP `initialize` request's `clientInfo.name`: ASCII letters and
