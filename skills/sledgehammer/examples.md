@@ -97,7 +97,7 @@ sledgehammer-discover goals decompile \
   --json
 ```
 
-If `--goal player.entity` succeeds (`status == "ok"`), Sledgehammer attaches a static `ghidra_pcode` citation (`structure_v2:0x00010480`) to `player.entity` without changing its lifecycle state.
+If `--goal player.entity` succeeds (`status == "ok"`) and `0x10480` is `player.entity`'s candidate (or the function holding its field-offset candidate), Sledgehammer attaches a static `ghidra_pcode` citation (`structure_v2:0x00010480`) to `player.entity` without changing its lifecycle state. A decompile of any other function attaches nothing.
 
 ## Example 3: Human Approval Gate & Two-Stage Framework Sync (`package-sync-v1`)
 

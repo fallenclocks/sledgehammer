@@ -1259,12 +1259,12 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "decompile_target",
-            "description": format!("Run cached, bounded Ghidra SSA P-Code extraction (sledgehammer.structure/2, -noanalysis targeted mode by default, zero C output) for one function RVA and return a clean-room sledgehammer.decompile-receipt/1 evidence receipt. Optionally attaches a static ghidra_pcode citation to goal_id.{context_note}"),
+            "description": format!("Run cached, bounded Ghidra SSA P-Code extraction (sledgehammer.structure/2, -noanalysis targeted mode by default, zero C output) for one function RVA and return a clean-room sledgehammer.decompile-receipt/1 evidence receipt. Optionally attaches a static ghidra_pcode citation to goal_id when the RVA is that goal's candidate or the function holding its field-offset candidate.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "rva": { "description": "Function entry RVA as hex string (0x14200) or integer." },
-                    "goal_id": { "type": "string", "description": "Optional goal ID to attach a static ghidra_pcode citation when extraction succeeds." },
+                    "goal_id": { "type": "string", "description": "Optional goal ID to attach a static ghidra_pcode citation when extraction succeeds and the RVA is that goal's candidate (or the function holding its field-offset candidate); otherwise nothing is attached and goal_attachment says why." },
                     "analysis_mode": { "type": "string", "enum": ["targeted", "auto"], "description": "Default 'targeted' (-noanalysis); use 'auto' only when targeted misses a control-flow boundary." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
                     "use_cache": { "type": "boolean", "description": "Reuse cached <project>/structure/v2/ entries (default true)." },

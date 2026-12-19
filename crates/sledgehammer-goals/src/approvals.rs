@@ -52,8 +52,8 @@ use crate::attest::{
     replication_road_class, tool_names, Attestation, AttestationForm, RoadClass,
 };
 use crate::goals::{
-    open_or_init_project, save_to_project, validate_counterevidence, EvidenceKind, EvidenceStance,
-    Goal, GoalCatalog, GoalStatus, Playbook,
+    open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
+    EvidenceStance, Goal, GoalCatalog, GoalStatus, Playbook,
 };
 use crate::model_approval::{self, ModelApproval};
 
@@ -209,6 +209,17 @@ pub struct ReplicationAttempt {
     /// Active candidate RVA or field offset when the attempt ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_rva: Option<u32>,
+    /// The active candidate's containing function (`fn_rva`) when the attempt ran. With
+    /// `candidate_rva` it names the pair (offset, function) a field goal's attempt checked.
+    /// Absent when the candidate named no function, and on attempts written before this field
+    /// existed (see [`judge_goal`] for how those count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_fn_rva: Option<u32>,
+    /// The function the tool examined, for a check of one function (a P-Code decompile).
+    /// Written only when it is the candidate's RVA or `fn_rva`; absent on other strategies and
+    /// on attempts written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_rva: Option<u32>,
     /// Strategy executed.
     pub strategy: ReplicationStrategy,
     /// Falsifiable prediction the agent tested.
@@ -737,17 +748,10 @@ pub fn judge_goal(
     let assess = catalog.assess(goal);
     let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
 
-    // Filter replications belonging to this goal on the current build (and matching active RVA if both set).
+    // The replications made on this build for the goal's current candidate.
     let relevant_reps: Vec<&ReplicationAttempt> = replications
         .iter()
-        .filter(|r| {
-            r.goal_id == goal.id
-                && r.build == catalog.build
-                && match (r.candidate_rva, cand_rva) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
+        .filter(|r| replication_is_for_candidate(goal, &catalog.build, r))
         .collect();
 
     let mut blockers = Vec::new();
@@ -768,11 +772,7 @@ pub fn judge_goal(
         if ev.stale || ev.build != catalog.build {
             continue;
         }
-        let matches_candidate = match (ev.target_value, cand_rva) {
-            (Some(ev_val), Some(c_val)) => ev_val == c_val,
-            _ => true,
-        };
-        if !matches_candidate {
+        if !evidence_is_for_candidate(goal, ev) {
             continue;
         }
         match ev.stance {
@@ -1172,11 +1172,52 @@ pub fn record_replication_attempt(
     project_dir: &Path,
     input: NewReplicationAttempt,
 ) -> Result<ReplicationAttempt, String> {
+    record_attempt(project_dir, input, None)
+}
+
+/// Logs a tool-run attempt that examined one function (a P-Code decompile), like
+/// [`record_replication_attempt`], and records that function as `checked_rva`.
+///
+/// # Errors
+/// Same as [`record_replication_attempt`], and refuses when the goal has no candidate or
+/// `checked_rva` is not a function a check of that candidate examines (see
+/// [`is_candidate_function`]): a check of another function is no road for this candidate.
+pub fn record_checked_replication_attempt(
+    project_dir: &Path,
+    input: NewReplicationAttempt,
+    checked_rva: u32,
+) -> Result<ReplicationAttempt, String> {
+    record_attempt(project_dir, input, Some(checked_rva))
+}
+
+/// Whether a check of the function at `rva` checks `goal`'s current candidate: `rva` is the
+/// candidate itself (a function, data or vtable candidate) or the function that holds a
+/// field-offset candidate (`fn_rva`). A goal without a candidate has none to check.
+#[must_use]
+pub fn is_candidate_function(goal: &Goal, rva: u32) -> bool {
+    goal.candidate.as_ref().is_some_and(|c| {
+        (c.kind != TargetKind::FieldOffset && c.rva == Some(rva)) || c.fn_rva == Some(rva)
+    })
+}
+
+fn record_attempt(
+    project_dir: &Path,
+    input: NewReplicationAttempt,
+    checked_rva: Option<u32>,
+) -> Result<ReplicationAttempt, String> {
     let project_canon = check_plain_dir(project_dir)?;
     let (catalog, _) = open_or_init_project(&project_canon)?;
     let goal = catalog
         .get(&input.goal_id)
         .ok_or_else(|| format!("unknown goal '{}'", input.goal_id))?;
+    if let Some(rva) = checked_rva {
+        if !is_candidate_function(goal, rva) {
+            return Err(format!(
+                "goal '{}': 0x{rva:X} is not its candidate or the candidate's function, so a check of it is not recorded for this goal",
+                goal.id
+            ));
+        }
+    }
 
     let hypothesis = clean_text(&input.hypothesis, 10, 400, "hypothesis")?;
     let command = clean_text(&input.command, 2, 300, "command")?;
@@ -1211,6 +1252,8 @@ pub fn record_replication_attempt(
         build: catalog.build.clone(),
         project_revision: catalog.project_revision.clone(),
         candidate_rva: goal.candidate.as_ref().and_then(|c| c.rva),
+        candidate_fn_rva: goal.candidate.as_ref().and_then(|c| c.fn_rva),
+        checked_rva,
         strategy: input.strategy,
         hypothesis,
         command,
@@ -1797,18 +1840,82 @@ pub(crate) fn replications_for(
     build: &str,
     replications: Vec<ReplicationAttempt>,
 ) -> Vec<ReplicationAttempt> {
-    let cand_rva = goal.candidate.as_ref().and_then(|c| c.rva);
     replications
         .into_iter()
-        .filter(|r| {
-            r.goal_id == goal.id
-                && r.build == build
-                && match (r.candidate_rva, cand_rva) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
+        .filter(|r| replication_is_for_candidate(goal, build, r))
         .collect()
+}
+
+/// Whether `rep` was made on `build` for `goal`'s current candidate: the attempts the judge
+/// reads and an approval request lists.
+///
+/// While the goal has no candidate RVA, every attempt on its build is listed (none can make
+/// it ready). Once it has one, an attempt counts only when it ran against that candidate:
+/// * its `candidate_rva` is the candidate's, so an attempt logged before the goal had any
+///   candidate counts for none;
+/// * on a field goal its `candidate_fn_rva` is the candidate's `fn_rva`, because the attempt
+///   checked the pair (offset, function). An attempt written before the pair was recorded
+///   counts only while the candidate names no function;
+/// * a function it checked (`checked_rva`) is the candidate or the candidate's function
+///   ([`is_candidate_function`]). A tool-checked P-Code attempt that names no checked function
+///   (every one written before `checked_rva` existed) does not count: it may have decompiled
+///   any function. The P-Code evidence item that the same decompile attached still counts for
+///   the function it names.
+fn replication_is_for_candidate(goal: &Goal, build: &str, rep: &ReplicationAttempt) -> bool {
+    if rep.goal_id != goal.id || rep.build != build {
+        return false;
+    }
+    let Some(cand) = goal.candidate.as_ref() else {
+        return true;
+    };
+    let Some(cand_rva) = cand.rva else {
+        return true;
+    };
+    if rep.candidate_rva != Some(cand_rva) {
+        return false;
+    }
+    if cand.kind == TargetKind::FieldOffset && rep.candidate_fn_rva != cand.fn_rva {
+        return false;
+    }
+    match rep.checked_rva {
+        Some(checked) => is_candidate_function(goal, checked),
+        None => {
+            rep.strategy != ReplicationStrategy::GhidraPcode
+                || !replication_attestation(rep).is_some_and(|a| a.is_tool())
+        }
+    }
+}
+
+/// Whether evidence item `ev` is about `goal`'s current candidate. An item that names a target
+/// value counts only for the candidate with that RVA or offset. On a field goal, a supporting
+/// item that cites the function it was observed in (`fn:0x<rva>`, or a watchpoint's
+/// `watchpoint:fn:0x<rva>@0x<insn>`) also needs that function to be the candidate's `fn_rva`:
+/// the same offset in another function is another field. Contradictions match on the target
+/// value alone, so they keep counting.
+fn evidence_is_for_candidate(goal: &Goal, ev: &EvidenceItem) -> bool {
+    let Some(cand) = goal.candidate.as_ref() else {
+        return true;
+    };
+    let Some(cand_rva) = cand.rva else {
+        return true;
+    };
+    if ev.target_value.is_some_and(|v| v != cand_rva) {
+        return false;
+    }
+    if cand.kind != TargetKind::FieldOffset || ev.stance != EvidenceStance::Supporting {
+        return true;
+    }
+    cited_function(&ev.source_ref).is_none_or(|f| cand.fn_rva == Some(f))
+}
+
+/// The function a source reference cites: `fn:0x<rva>` or `watchpoint:fn:0x<rva>@0x<insn>`.
+fn cited_function(source_ref: &str) -> Option<u32> {
+    let rest = source_ref
+        .strip_prefix("watchpoint:")
+        .unwrap_or(source_ref)
+        .strip_prefix("fn:0x")?;
+    let hex = rest.split_once('@').map_or(rest, |(f, _)| f);
+    u32::from_str_radix(hex, 16).ok()
 }
 
 pub(crate) fn read_decisions(project_dir: &Path) -> Result<Vec<ApprovalDecisionRecord>, String> {
@@ -2852,5 +2959,236 @@ mod tests {
         }
         fs::write(&path, good).unwrap();
         assert_eq!(read_replications(&proj).unwrap().len(), 1);
+    }
+
+    const BUILD: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn bare_candidate(kind: TargetKind, rva: u32, fn_rva: Option<u32>) -> GoalCandidate {
+        GoalCandidate {
+            kind,
+            rva: Some(rva),
+            fn_rva,
+            signatures: Vec::new(),
+            contract: None,
+            field_spec: None,
+            icf_shared: false,
+            hook_mechanism: None,
+            verified_build: None,
+            verification_errors: Vec::new(),
+            counterevidence: None,
+        }
+    }
+
+    fn agent_anchor(id: &str, target: u32) -> EvidenceItem {
+        EvidenceItem {
+            id: id.into(),
+            kind: EvidenceKind::StaticAnchor,
+            stance: EvidenceStance::Supporting,
+            summary: "The proposer's own anchor".into(),
+            source_ref: "string:fixture".into(),
+            build: BUILD.into(),
+            project_revision: None,
+            target_value: Some(target),
+            stale: false,
+            attested_by: Some(Attestation::agent("test-agent").unwrap()),
+        }
+    }
+
+    fn logged(
+        goal_id: &str,
+        strategy: ReplicationStrategy,
+        candidate_rva: Option<u32>,
+        attested_by: Option<Attestation>,
+        recorded_by: &str,
+    ) -> ReplicationAttempt {
+        ReplicationAttempt {
+            schema: REPLICATION_SCHEMA.into(),
+            id: format!("rep-1-{}", strategy.as_str()),
+            created_ms: 1,
+            goal_id: goal_id.into(),
+            build: BUILD.into(),
+            project_revision: None,
+            candidate_rva,
+            candidate_fn_rva: None,
+            checked_rva: None,
+            strategy,
+            hypothesis: "fixture hypothesis text".into(),
+            command: "fixture command".into(),
+            outcome: ReplicationOutcome::Confirmed,
+            summary: "fixture summary".into(),
+            evidence_refs: Vec::new(),
+            suggested_human_test: None,
+            recorded_by: recorded_by.into(),
+            attested_by,
+        }
+    }
+
+    fn tool_logged(
+        goal_id: &str,
+        strategy: ReplicationStrategy,
+        candidate_rva: Option<u32>,
+    ) -> ReplicationAttempt {
+        let tool = Attestation::tool("fixture-check", "1.0.0").unwrap();
+        logged(
+            goal_id,
+            strategy,
+            candidate_rva,
+            Some(tool.clone()),
+            &tool.to_string(),
+        )
+    }
+
+    #[test]
+    fn only_attempts_that_checked_the_current_candidate_count() {
+        let mut cat = GoalCatalog::new_empty(BUILD, None).unwrap();
+        cat.add_custom_goal(
+            Some("fx.tick"),
+            "Tick",
+            "The tick",
+            None,
+            Some(TargetKind::Function),
+        )
+        .unwrap();
+        let goal_id = "fx.tick";
+        let rows = vec![
+            // Logged before the goal had any candidate.
+            tool_logged(goal_id, ReplicationStrategy::StructSlice, None),
+            // A decompile of another function, logged against the candidate.
+            ReplicationAttempt {
+                checked_rva: Some(0x2000),
+                ..tool_logged(goal_id, ReplicationStrategy::GhidraPcode, Some(0x1000))
+            },
+            // A P-Code attempt written before attempts named the function they decompiled.
+            logged(
+                goal_id,
+                ReplicationStrategy::GhidraPcode,
+                Some(0x1000),
+                None,
+                "auto:decompile",
+            ),
+            // These two checked the candidate.
+            tool_logged(goal_id, ReplicationStrategy::RivalElimination, Some(0x1000)),
+            ReplicationAttempt {
+                id: "rep-2-ghidra_pcode".into(),
+                checked_rva: Some(0x1000),
+                ..tool_logged(goal_id, ReplicationStrategy::GhidraPcode, Some(0x1000))
+            },
+        ];
+        // Before the goal has a candidate every attempt is listed, and none makes it ready.
+        let before = judge_goal(&cat, cat.get(goal_id).unwrap(), &rows);
+        assert_eq!(before.tier, JudgementTier::NeedsMoreResearch);
+
+        cat.propose_lead(
+            goal_id,
+            bare_candidate(TargetKind::Function, 0x1000, None),
+            vec![agent_anchor("ev-anchor", 0x1000)],
+        )
+        .unwrap();
+        let goal = cat.get(goal_id).unwrap();
+        let judged = judge_goal(&cat, goal, &rows);
+        assert_eq!(
+            judged.corroboration_roads,
+            vec!["replication:ghidra_pcode", "replication:rival_elimination"]
+        );
+        let listed: Vec<String> = replications_for(goal, BUILD, rows.clone())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["rep-1-rival_elimination", "rep-2-ghidra_pcode"]
+        );
+
+        // A decompile is recorded only for a function the candidate is about.
+        assert!(is_candidate_function(goal, 0x1000));
+        assert!(!is_candidate_function(goal, 0x2000));
+    }
+
+    #[test]
+    fn a_field_goals_roads_belong_to_its_offset_and_function() {
+        let mut cat = GoalCatalog::new_empty(BUILD, None).unwrap();
+        cat.add_custom_goal(
+            Some("fx.money"),
+            "Money",
+            "The money field",
+            None,
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+        let goal_id = "fx.money";
+        let watch = EvidenceItem {
+            id: "wp:fx.money:0x1010".into(),
+            kind: EvidenceKind::LiveWatchpoint,
+            stance: EvidenceStance::Supporting,
+            summary: "Hardware watchpoint hit at 0x1010 (fn 0x1000, offset +0x28).".into(),
+            source_ref: "watchpoint:fn:0x00001000@0x1010".into(),
+            build: BUILD.into(),
+            project_revision: None,
+            target_value: Some(0x28),
+            stale: false,
+            attested_by: Some(Attestation::tool("fixture-watch", "1.0.0").unwrap()),
+        };
+        cat.record_live_observation(
+            goal_id,
+            Some(bare_candidate(TargetKind::FieldOffset, 0x28, Some(0x1000))),
+            watch,
+        )
+        .unwrap();
+        let rows = vec![
+            ReplicationAttempt {
+                candidate_fn_rva: Some(0x1000),
+                ..tool_logged(goal_id, ReplicationStrategy::StructSlice, Some(0x28))
+            },
+            // Written before attempts named the candidate's function.
+            tool_logged(goal_id, ReplicationStrategy::RivalElimination, Some(0x28)),
+        ];
+        let judged = judge_goal(&cat, cat.get(goal_id).unwrap(), &rows);
+        assert_eq!(
+            judged.corroboration_roads,
+            vec!["evidence:live_watchpoint", "replication:struct_slice"]
+        );
+
+        // The same offset in another function is another field: the old roads stay on record
+        // but no longer count.
+        cat.propose_lead(
+            goal_id,
+            bare_candidate(TargetKind::FieldOffset, 0x28, Some(0x2000)),
+            vec![agent_anchor("ev-other-writer", 0x28)],
+        )
+        .unwrap();
+        let goal = cat.get(goal_id).unwrap();
+        assert_eq!(goal.candidate.as_ref().unwrap().fn_rva, Some(0x2000));
+        let judged = judge_goal(&cat, goal, &rows);
+        assert!(
+            judged.corroboration_roads.is_empty(),
+            "{:?}",
+            judged.corroboration_roads
+        );
+        assert!(replications_for(goal, BUILD, rows.clone()).is_empty());
+
+        // A contradiction still counts whichever function it cites.
+        let mut contradicted = cat.clone();
+        contradicted
+            .record_static_evidence(
+                goal_id,
+                EvidenceItem {
+                    id: "conflict-x".into(),
+                    kind: EvidenceKind::StaticAnchor,
+                    stance: EvidenceStance::Contradictory,
+                    summary: "Competing proposal disagrees with this location.".into(),
+                    source_ref: "fn:0x00003000".into(),
+                    build: BUILD.into(),
+                    project_revision: None,
+                    target_value: Some(0x28),
+                    stale: false,
+                    attested_by: Some(Attestation::tool("fixture-check", "1.0.0").unwrap()),
+                },
+            )
+            .unwrap();
+        let judged = judge_goal(&contradicted, contradicted.get(goal_id).unwrap(), &rows);
+        assert!(judged
+            .blockers
+            .iter()
+            .any(|b| b.contains("1 active contradictory evidence")));
     }
 }

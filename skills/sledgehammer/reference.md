@@ -103,6 +103,8 @@ Only the Autopilot harness (`sledgehammer-autopilot run`, developer tool) starts
   - Runs Ghidra headless with `-noanalysis` (`targeted` mode) by default and enforces `c_output: false` (zero decompiler C text).
   - Caches per-function hypotheses under `<project>/structure/v2/<cache_key>.json` tracked in `<project>/ledger.json`. Warm hits return `cache_hit: true`, `executed: false`, and an identical `receipt_sha256` without re-invoking Ghidra.
   - Emits only a project-relative `cache_path` (no absolute host paths) and masks type/callee labels when `--redact` is active.
+  - With `--goal`, attaches the receipt and logs a P-Code replication attempt naming the decompiled function (`checked_rva`) only when that function is the goal's candidate or the function holding its field-offset candidate.
+- **Roads count for the candidate they checked.** A replication attempt logged before the goal had a candidate counts for none, and a field goal's roads count for the pair (offset, `fn_rva`) they were checked on: re-proposing the same offset in another function leaves the old roads on record but uncounted. Attempts written before these fields existed load unchanged; a P-Code attempt that names no decompiled function no longer counts (the `pcode:` evidence item the same decompile attached still counts for the function it names), and a field-goal attempt that names no function counts only while the candidate names none either.
 
 ## Linked Framework Sync (`package-sync-v1`)
 

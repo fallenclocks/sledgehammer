@@ -48,7 +48,7 @@ Follow this exact sequence for each open goal:
    ```text
    sledgehammer-discover goals decompile --project "<project>" --exe "<game.exe>" --rva <0xRVA> --goal <goal_id> --json
    ```
-   Passing `--goal <goal_id>` attaches a static `ghidra_pcode` citation (`structure_v2:0x<RVA>`) without changing goal status.
+   Passing `--goal <goal_id>` attaches a static `ghidra_pcode` citation (`structure_v2:0x<RVA>`) without changing goal status, but only when `<RVA>` is the goal's candidate or the function holding its field-offset candidate.
 6. **Propose a verified `Lead` candidate:**
    ```text
    sledgehammer-discover goals propose --project "<project>" --goal <goal_id> --kind <function|data|vtable|field_offset> --rva <0xRVA> [--field-owner <Class> --field-type <i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|ptr>] --exe "<game.exe>" --auto-sig --evidence-kind static_anchor --source-ref fn:0x<RVA> --summary "<cited facts>" --counterevidence "<rival candidate ruled out or falsification check>" --by agent:<your-name> --json

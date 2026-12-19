@@ -8,7 +8,8 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 use sledgehammer_discover::approvals::{
-    record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+    read_replications, record_replication_attempt, NewReplicationAttempt, ReplicationOutcome,
+    ReplicationStrategy,
 };
 use sledgehammer_discover::attest::Attestation;
 use sledgehammer_discover::goals::{
@@ -2022,8 +2023,41 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
     cfg.exe_path = Some(exe_path.clone());
     let mut ws = GoalWorkspace::open(cfg).unwrap();
 
+    // A receipt attaches only to the candidate it checked, so the goal gets one first.
+    let function_candidate = |rva: u32| GoalCandidate {
+        kind: TargetKind::Function,
+        rva: Some(rva),
+        fn_rva: None,
+        signatures: Vec::new(),
+        contract: None,
+        field_spec: None,
+        icf_shared: false,
+        hook_mechanism: None,
+        verified_build: None,
+        verification_errors: Vec::new(),
+        counterevidence: None,
+    };
+    let propose = |goal: &str, rva: u32| {
+        let (mut cat, _) = open_or_init_project(&project).unwrap();
+        cat.propose_lead(
+            goal,
+            function_candidate(rva),
+            vec![ev(
+                &format!("ev-{goal}"),
+                EvidenceKind::StaticAnchor,
+                EvidenceStance::Supporting,
+                "Proposed from the registration calls",
+                &format!("fn:0x{rva:08X}"),
+                &pe.build,
+            )],
+        )
+        .unwrap();
+        save_to_project(&project, &cat).unwrap();
+    };
+    propose("jackpot.script_registry", fn_rva);
+
     // 2. Cold run executes once, caches under project-relative `structure/v2/...`, and attaches
-    //    static `ghidra_pcode` evidence to `jackpot.script_registry` without promoting Pending -> Lead.
+    //    static `ghidra_pcode` evidence to `jackpot.script_registry` without promoting the Lead.
     let mut exec_count = 0usize;
     let cold = ws
         .decompile_target_with_executor(
@@ -2063,7 +2097,7 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
 
     let cat = load_from_project(&project).unwrap().unwrap();
     let goal = cat.get("jackpot.script_registry").unwrap();
-    assert_eq!(goal.status, GoalStatus::Pending);
+    assert_eq!(goal.status, GoalStatus::Lead);
     assert!(goal
         .evidence
         .iter()
@@ -2081,6 +2115,47 @@ fn goals_decompile_caches_receipts_redacts_and_attaches_static_evidence() {
     assert_eq!(warm["cache_hit"], true);
     assert_eq!(warm["executed"], false);
     assert_eq!(warm["receipt_sha256"], sha1);
+
+    // 3b. The same receipt attaches nothing to a goal with no candidate, or to one whose
+    //     candidate is another function: no evidence, and no P-Code attempt is logged.
+    let other = "jackpot.console_registrar";
+    let mut decompile_for_other = || {
+        ws.decompile_target_with_executor(
+            &json!({ "rva": format!("0x{fn_rva:X}"), "goal_id": other }),
+            &identity,
+            |_, _, _| panic!("warm cache hit must not invoke Ghidra executor"),
+        )
+        .unwrap()
+    };
+    let no_candidate = decompile_for_other();
+    assert_eq!(no_candidate["goal_attachment"]["attached"], false);
+    assert!(no_candidate["goal_attachment"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no candidate"));
+    propose(other, callee_rva);
+    let elsewhere = decompile_for_other();
+    assert_eq!(elsewhere["goal_attachment"]["attached"], false);
+    assert!(elsewhere["goal_attachment"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("0x{fn_rva:X} is not goal '{other}''s candidate")));
+    let cat = load_from_project(&project).unwrap().unwrap();
+    assert!(cat
+        .get(other)
+        .unwrap()
+        .evidence
+        .iter()
+        .all(|e| e.kind != EvidenceKind::GhidraPcode));
+    let pcode: Vec<_> = read_replications(&project)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.strategy == ReplicationStrategy::GhidraPcode)
+        .collect();
+    assert_eq!(pcode.len(), 1, "{pcode:?}");
+    assert_eq!(pcode[0].goal_id, "jackpot.script_registry");
+    assert_eq!(pcode[0].candidate_rva, Some(fn_rva));
+    assert_eq!(pcode[0].checked_rva, Some(fn_rva));
 
     // 4. Redacted workspace serves warm cache hit while masking owner type_name.
     let mut redact_cfg = GoalWorkspaceConfig::offline(project.clone());

@@ -21,9 +21,10 @@ use sledgehammer_scan::{
 };
 
 use crate::approvals::{
-    judge_catalog, load_approval_queue, read_replications, record_replication_attempt,
-    submit_approval_request, ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome,
-    ReplicationStrategy, RivalOption, SubmitApprovalRequest,
+    is_candidate_function, judge_catalog, load_approval_queue, read_replications,
+    record_checked_replication_attempt, record_replication_attempt, submit_approval_request,
+    ApprovalRequestKind, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+    RivalOption, SubmitApprovalRequest,
 };
 use crate::attest::{parse_untrusted, tool_names, Attestation};
 use crate::goals::{
@@ -1765,8 +1766,33 @@ impl GoalWorkspace {
         });
 
         let cache_hit = report.cache_hits > 0 && report.executed == 0;
+        // A receipt attaches to a goal only as a check of its current candidate: the candidate
+        // itself or the function that holds a field-offset candidate.
+        let not_the_candidate = parsed.goal_id.as_ref().and_then(|gid| {
+            let goal = self.catalog.get(gid)?;
+            if is_candidate_function(goal, parsed.rva) {
+                return None;
+            }
+            Some(match goal.candidate.as_ref() {
+                None => format!(
+                    "goal '{gid}' has no candidate yet; a decompile attaches only to the candidate it checked"
+                ),
+                Some(c) => format!(
+                    "0x{:X} is not goal '{gid}''s candidate ({}) or the function that holds it ({}); a decompile attaches only to the candidate it checked",
+                    parsed.rva,
+                    c.rva.map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}")),
+                    c.fn_rva.map_or_else(|| "none".to_owned(), |r| format!("0x{r:X}")),
+                ),
+            })
+        });
         let goal_attachment = if let Some(ref gid) = parsed.goal_id {
-            if func.status == FunctionStatus::Ok {
+            if let Some(reason) = not_the_candidate {
+                Some(json!({
+                    "goal_id": gid,
+                    "attached": false,
+                    "reason": reason,
+                }))
+            } else if func.status == FunctionStatus::Ok {
                 let param_count = func.signature.as_ref().map_or(0, |s| s.param_count);
                 let evidence_id = format!("pcode:0x{:08X}", parsed.rva);
                 let source_ref = format!("structure_v2:0x{:08X}", parsed.rva);
@@ -1796,7 +1822,7 @@ impl GoalWorkspace {
                 };
                 self.catalog.record_static_evidence(gid, ev_item)?;
                 self.save_goals()?;
-                let _ = record_replication_attempt(
+                let _ = record_checked_replication_attempt(
                     &self.project_dir,
                     NewReplicationAttempt {
                         goal_id: gid.clone(),
@@ -1818,6 +1844,7 @@ impl GoalWorkspace {
                         suggested_human_test: None,
                         attested_by,
                     },
+                    parsed.rva,
                 );
                 Some(json!({
                     "goal_id": gid,

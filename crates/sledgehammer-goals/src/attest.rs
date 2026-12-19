@@ -637,6 +637,8 @@ mod tests {
             build: BUILD.into(),
             project_revision: None,
             candidate_rva: Some(0x1000),
+            candidate_fn_rva: None,
+            checked_rva: None,
             strategy,
             hypothesis: "fixture hypothesis text".into(),
             command: "fixture command".into(),
