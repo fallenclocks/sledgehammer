@@ -26,11 +26,28 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `run` | Resumes the newest paused or interrupted run, or starts a new one. `--new` always starts one, `--run <id>` picks one, and `--pack <pack.json>` adds engine packs to a new run. Running a paused run clears its pause. |
 | `status` | State, flags, spend and cap, the journal summary, the stop rule that would halt the run now, and the live verdict. |
 | `pause`, `stop` | Sets the flag. A process driving the run halts at its next check, and the MCP server refuses every later call. With no process driving the run, the halt is recorded at once. |
-| `report` | A minimal `sledgehammer.autopilot-report/1` summary of a run. A fuller report replaces it later. |
+| `report` | Writes `report.md` and `report.json` (`sledgehammer.autopilot-report/2`) into the run folder and prints the Markdown; `--json` prints the JSON instead. See [Reading the report](#reading-the-report). |
 | `trust` | The run policy this mission gives and the game's clean runs, run by run, from the trust ledger. See [Clean runs](#clean-runs). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
 
 Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop` and `report` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
+
+## Reading the report
+
+`sledgehammer-autopilot report` writes two files into the run folder, `report.md` for a person and `report.json` for tools, and prints the Markdown (`--json` prints the JSON instead). Both are rewritten each time, so a report of a run still in progress is a snapshot. The report reads the run folder, its mission copy, `recon.json`, `policy.json` and `first-pass.json` when present, and the project's goals, approvals and trust ledger. It changes none of them.
+
+The Markdown opens with what happened, what needs the owner and the spend, then the tables:
+
+| Section | What it shows |
+| --- | --- |
+| Model approvals | Every approval the model made in the run, flagged ones first. A flag is set when the approval carries a flag, or when no tool-checked semantic road supports it. Each row lists the tier, the judge's tier, where the approval stands (`waiting`, `confirmed`, `stands`, `overturned`, `incomplete`), the roads with who checked them, and the flags. Below the table: the model's beliefs, the rivals it ruled out, the measured error rate of each road kind when one is known, and who decided. |
+| Goals | Goals by state at the start and at the end, the goals this run approved or held, and the goals still open. The start count is reconstructed: a goal the run changed was open at the start, and the records do not say which open state it was in, so those goals count under `open_at_start`. |
+| Owner's list | The approvals waiting for the owner's batch, the overturned or incomplete ones, the goals held in the run with their reasons, and the refused steps with their notes. |
+| Spend | The total, the cap if one is set, and each costed journal line: a lead session or a helper call. |
+| Counts | Tool calls and refused calls, failed steps, game crashes, resumes and hazards. |
+| Clean runs | The game's consecutive clean runs and each run that counts, with its verdict and why. |
+
+`report.json` (`sledgehammer.autopilot-report/2`) holds the same facts, plus the run's times and the step durations, in milliseconds (`*_ms`). It has no path fields. Free text (a model's reason, a warning) is masked the way the MCP server masks: absolute paths are always masked, and the signed-in user's names are masked in both files.
 
 ## Mission file
 
