@@ -2,7 +2,7 @@
 
 `sledgehammer-autopilot` drives one Autopilot run over a private project. It reads the owner's mission file, checks the PC and the game install with the game closed, journals every step and every tool call, applies the stop rules, and resumes an interrupted run from its journal. It is a developer tool (`ships = "developer"`), so the release guard keeps it out of player builds.
 
-**Status:** harness core, the deterministic first pass, the model runner and model approvals, offline only. With backend `none` a run indexes the EXE, loads goals and runs the offline tools ([below](#the-none-backend-and-the-first-pass)). With `claude-code` a run does the same first pass, then the lead model's session runs through `claude -p` on what it left ([Backends](#backends-and-the-model-runner)); tests use a fake `claude`, and nothing here has run against the real one yet. The approval policy, model approvals through the MCP server's `approve_goal`, clean runs and the owner's revert are built and tested on generated fixtures; no model has approved a goal in a real run yet. A run does not launch the game or push anything.
+**Status:** harness core, the deterministic first pass, the model runner and model approvals, offline only. With backend `none` a run indexes the EXE, loads goals and runs the offline tools ([below](#the-none-backend-and-the-first-pass)). With `claude-code` a run does the same first pass, then the lead model's session runs through `claude -p` on what it left ([Backends](#backends-and-the-model-runner)); tests use a fake `claude`, and nothing here has run against the real one yet. The approval policy, model approvals through the MCP server's `approve_goal`, clean runs and the owner's revert are built and tested on generated fixtures; no model has approved a goal in a real run yet. A run launches a game only through the live session driver, with the owner's consent ([Live sessions](#live-sessions)); no game has been launched that way yet. A run never pushes anything.
 
 ## Commands
 
@@ -27,13 +27,16 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `status` | State, flags, spend and cap, the journal summary, the stop rule that would halt the run now, and the live verdict. |
 | `pause`, `stop` | Sets the flag. A process driving the run halts at its next check, and the MCP server refuses every later call. With no process driving the run, the halt is recorded at once. |
 | `report` | Writes `report.md` and `report.json` (`sledgehammer.autopilot-report/2`) into the run folder and prints the Markdown; `--json` prints the JSON instead. See [Reading the report](#reading-the-report). |
-| `trust` | The run policy this mission gives and the game's clean runs, run by run, from the trust ledger. See [Clean runs](#clean-runs). |
+| `trust` | The run policy this mission gives, the game's clean runs, run by run, from the trust ledger, and its supervised runs. See [Clean runs](#clean-runs) and [Consent](#consent). |
+| `consent` | `--yes` or `--no` `[--by <label>]`: the owner answers the run's open consent request. See [Consent](#consent). |
+| `supervised` | `--pass` or `--fail` `[--note <text>] [--by <label>]`: the owner's verdict on a run whose live session they said yes to and watched. See [Consent](#consent). |
+| `saves` | `list`, or `restore --backup <id>`: the run's save backups. See [Save backups](#save-backups). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
 | `fixture` | `--out <folder> [--lead <model>] [--effort <level>]`: writes the generated fixture mission and its answer key for the lead comparison. See [The lead model](#the-lead-model). |
 | `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
-Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop` and `report` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
+Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop`, `report`, `consent`, `supervised` and `saves` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
 
 ## Reading the report
 
@@ -49,6 +52,7 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 | Spend | The total, the cap if one is set, and each costed journal line: a lead session or a helper call. |
 | Counts | Tool calls and refused calls, failed steps, game crashes, resumes and hazards. |
 | Clean runs | The game's consecutive clean runs and each run that counts, with its verdict and why. |
+| Live sessions | Only when the run had one or left a consent request: each session's kind, consent basis, length, end and whether the game crashed, and a request still open or expired. See [Live sessions](#live-sessions). |
 
 `report.json` (`sledgehammer.autopilot-report/2`) holds the same facts, plus the run's times and the step durations, in milliseconds (`*_ms`). It has no path fields. Free text (a model's reason, a warning) is masked the way the MCP server masks: absolute paths are always masked, and the signed-in user's names are masked in both files.
 
@@ -60,7 +64,7 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 | --- | --- |
 | `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`) and `road_calibration` (the owner's local road calibration table; see [Road error rates](#road-error-rates)) |
 | `[goals]` | `sources` (`framework_wish`, `framework_table_key`, `framework_screen_value`, `starter_pack`, `engine_pack`; by default all five with a framework, otherwise the last two), `starter_packs` (`["core_framework"]`), `breadth` (`false`) |
-| `[live]` | `consent` (`never`; `ask` and `standing` parse, and the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, required for `standing`) |
+| `[live]` | `consent` (`never`, `ask` or `standing`; the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, local time, required for `standing`), how the driver starts the game: `selftest` (the folder with `selftest.ps1` and `bin\`) with `game_profile` (`cyberpunk`, `rdr2`, `dummy` or a `.psd1` path), or `launcher` (a program), not both; `directions` (run directions for the MCP server), `save_dirs` (the game's save folders), `session_minutes` (`20`, at most `240`), `ask_wait_seconds` (`600`) and `boot_seconds` (`300`). `ask` and `standing` need `selftest` or `launcher`, and `save_dirs` while `save_backup` is on. See [Live sessions](#live-sessions). |
 | `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `effort` (optional: `low`, `medium`, `high`, `xhigh` or `max`, passed to the lead session as `claude --effort`; left out, `claude` uses its own default; helper calls take none), `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
 | `[settings]` | `model_usd` (`0`, no cap; spend is always reported), `save_backup` (`true`), `input_pause` (`false`), `redact` (`true`) |
 | `[package]` | `sync` (`preview`, `off` or `apply-local`), `push_branch` (`false`) |
@@ -80,6 +84,9 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | `journal.jsonl` | The journal |
 | `packs/` | Extra engine packs given to `run --pack`, so a resume uses the same packs |
 | `mcp.json`, `mcp-empty.json` | The MCP configs of the `claude-code` backend: the lead session's (one server, `sledgehammer`) and the helpers' (no server). Rewritten at each start; they hold local paths and stay in the run folder |
+| `consent-request.json`, `consent-answer.json` | A consent question waiting for the owner, and the owner's answer; both move into `live/` once read. See [Consent](#consent) |
+| `live/` | Live sessions: `session-<n>.json` records, the launcher's output (`selftest-<n>/` or `out-<n>/`) and log (`session-<n>.log`), the consent files once read, built-in packs the run directions need, and `session.lock` (one session at a time). See [Live sessions](#live-sessions) |
+| `saves/` | Save backups, each `<backup-id>/` with its `manifest.json`, and the files a restore replaced (`<backup-id>.replaced-<time>/`). See [Save backups](#save-backups) |
 | `pause`, `stop` | The owner's flags |
 | `run.lock`, `mcp.lock`, `journal.jsonl.lock` | Locks: one process drives a run, one MCP server serves it (a second refuses to start while the first lives, so two servers never write `goals.json` at once; the operating system releases the lock when a server dies), and appends take turns |
 
@@ -297,9 +304,65 @@ The fixture is a generated game (no real game data) with nine goals from the `ja
 - refuses to start without the run's `mission.toml` and `recon.json`, for another project's run, or for a stopped or finished run;
 - forces `--redact` when the mission sets `redact = true`, and opens no live session unless the live verdict allows one;
 - journals every `tools/call` as `started`, then checks the flags and stop rules and returns an error that tells the model to end its session when one holds (`autopilot_status` still answers), applies the fence, runs the tool, and journals `done`, `failed` or `refused`;
+- when the live verdict allows live play, adds `live_session_start`, `live_session_status` and `live_session_end`, and refuses every other live tool until a session started through them is up (see [Live sessions](#live-sessions));
 - adds `autopilot_status` (run ID, stage, spend and cap, stop counters, the fence, and under `approvals` what the model may approve, the game's clean runs and whether a contract-tier approval would wait), `hold_goal` (holds a goal with a reason, as `goals hold` does; an Approved goal only when its approval is this run's own model approval that shipped without waiting, because a hold clears the approval and the owner's approvals, the ones the owner confirmed in a batch and other runs' approvals are the owner's to take back) and `approve_goal` (see [Model approvals](#model-approvals)).
 
 `--client-config` keeps `--autopilot` in the snippet. Without `--autopilot` the server behaves as described in [AI-ASSISTANTS.md](AI-ASSISTANTS.md#goal-driven-mcp---goals-project): there is no `approve_goal`, and agents cannot approve.
+
+## Live sessions
+
+**Status:** built and tested on Linux with a fake launcher program, a fake clock, a fake process list and a simulated live link. No game has been launched this way yet; see [what only the owner's PC shows](#tested-here-and-on-the-owners-pc).
+
+Only the session driver starts a game, and only when the lead model asks through the MCP server's `live_session_start`. It does, in order, each step journaled under stage `live`:
+
+1. The fence's live verdict from `recon.json`. Consent `never`, Forza Horizon 6, a pack that refuses everything, anti-cheat and store builds stay refused, whatever else holds.
+2. Consent ([below](#consent)).
+3. The preflight, one `preflight` line per finding: the install check of recon again (an anti-cheat or store file that appeared since recon refuses), the gate's online launch flags against the launcher's arguments, the launch conditions of the verdict (carried into the request and the record: Red Dead Redemption 2 is Story Mode only), the launcher's files, one copy of the game at a time (`tasklist` on Windows, `/proc` elsewhere; an attach needs exactly one running copy), and free space for the save backup.
+4. The save backup ([below](#save-backups)) when `save_backup` is on.
+5. The launch, in a process group of its own, its output in `live/session-<n>.log`. The self-test runs as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <selftest>\selftest.ps1` with `-Game <id>` or `-GameProfile <psd1>`, `-GameDir <install root>`, `-BinDir <selftest>\bin`, `-OutDir <run>\live\selftest-<n>`, `-Scenario record`, `-RecordMinutes <session_minutes>`, then by kind `-HarvestSeconds 0 -AiSession` (`trace`), `-HarvestSeconds 0 -AiSession -WatchOnly` (`watch`) or `-HarvestSeconds 30 -HarvestOnly` (`harvest`: the self-test refuses `-HarvestOnly` without harvest seconds), and `-NoOpen -NoTranscribe`. A mission `launcher` runs as `<program> --exe <exe> --kind <kind> --minutes <n> --out <dir>`, for frameworks with their own launch script. `attach` launches nothing: the owner started the game with its live link (for the first supervised run, `Record-<game>.cmd -AiSession` with the save loaded).
+6. The wait, up to `boot_seconds`, for the live link to answer `status` with this EXE's SHA-256. A timeout, another build or a game that exits first ends the launcher, and nothing is sent to another build. A harvest opens no link and ends when its harvest finishes.
+
+One session runs at a time (`live/session.lock`). `live_session_end` sends the live link `end`, waits up to 120 seconds for the launcher to exit, ends its process tree, and journals `game_exit` and `session_end`; a session past `session_minutes` ends the same way. A game that exits before its end was sent is a crash: the driver journals `game_crash`, and the stop rule halts the run at two. When the MCP server's input closes with a session up, the server ends it. A session record with no end whose lock is free belongs to a server that died: the next server marks it `interrupted`, and nothing launches while a copy of the game runs. A game started through Steam (Red Dead Redemption 2) is not the launcher's child, so ending the launcher's tree can leave it running; the next start is then refused until the owner closes it.
+
+### Consent
+
+| `[live] consent` | What it allows |
+| --- | --- |
+| `never` | Nothing launches or attaches. |
+| `ask` | Every launch and every attach is asked. |
+| `standing` | A launch goes ahead unasked only inside `quiet_hours` (local time; a range may cross midnight) and only when the newest supervised run of the game passed. Otherwise it is asked, and the request says why. An attach is always asked. |
+
+A question is `<run>/consent-request.json` (`sledgehammer.autopilot-consent-request/1`): `id`, `created_ms`, `expires_ms`, `session`, `kind`, `game` (title or EXE name), `reason` (the model's words, with paths and user names masked, at most 300 characters), `launch_conditions` and `basis` (`ask`, `standing outside quiet hours`, `standing without a supervised run` or `standing, but attach is always asked`). The owner answers with `sledgehammer-autopilot consent --yes` or `--no` (Desktop writes the same file), which writes `<run>/consent-answer.json` (`sledgehammer.autopilot-consent-answer/1`: `request_id`, `answer` `yes` or `no`, `by`, `at_ms`). Only a person answers: the file must say `person:<label>`, and the command's `--by` (default `person:owner`) takes a bare label as a person and refuses `tool:`, `auto:`, `model:` and `agent:`. A no, no answer within `ask_wait_seconds`, an answer to another request or one given after the request expired refuses, and nothing launches. Both files then move into `live/` (`consent-<id>.request.json` and `.answer.json`), and an answer left over from before is removed when a new question is written, so an old yes never counts twice. The lead session has no file tools, so the model cannot write an answer.
+
+`sledgehammer-autopilot supervised --pass` or `--fail` records the owner's verdict on a run they watched, as a `supervised` line in the trust ledger, keyed by game as clean runs are. Only a run with a live session that the owner's yes started may get one. `trust` lists them, `revert` leaves them alone, and they never count as clean runs. Standing consent needs the newest one to be a pass, so a later fail takes it back.
+
+### Session records
+
+`<run>/live/session-<n>.json` (`sledgehammer.autopilot-live-session/1`) is written once the backup is done and again at the launch, when the link answers and at the end: `n`, `kind`, `consent` (`basis`, `request_id`, `answer`, `by`), `preflight` (every finding), `backup` (`id` or null, and why), `launcher` (`kind` `selftest`, `program` or `attach`, and its `command` with absolute paths masked), `selftest_out` (the launcher's output folder relative to the run folder, where the recorder writes its pictures; null on attach), `launch_conditions`, `started_ms`, `link_up_ms`, `ended_ms`, `end_reason` (`ended`, `time_limit`, `crash`, `boot_timeout`, `wrong_build`, `launch_failed`, `harvest_finished`, `interrupted` or `server_closed`), `crashed`, and `reason` (masked), `end_note`, `exit_code` and `game_pid`. The newest record is the current session. A start refused before the backup writes no record; its refusal is in the journal.
+
+### Save backups
+
+Before every launch or attach with `save_backup = true`, each `[live] save_dirs` folder is copied into `<run>/saves/<backup-id>/<i>/`, with `manifest.json` (`sledgehammer.autopilot-save-backup/1`: each folder as given and as expanded and whether it was there, every file's relative path, size and SHA-256, the totals and the time). Placeholders expand as the self-test's `Resolve-SaveDirs` does: `{Documents}` (the shell's Documents folder, read from the registry on Windows, so one moved to OneDrive is found), `{LocalAppData}`, `{SavedGames}`, `{GameDir}` (the install root) and `%VAR%`. A folder that is missing or does not expand is recorded, not an error. Saves over 4 GiB refuse the launch. `saves list` shows the run's backups; `saves restore --backup <id>` refuses while the game runs, checks the backup's hashes, moves each file it would overwrite into `saves/<id>.replaced-<time>/`, copies the backup back and checks every hash again. No MCP tool restores saves.
+
+### The MCP tools
+
+When the live verdict allows live play and consent is not `never`, the harness starts the run's MCP server with `--live --free-play` and `--directions <file>`: the mission's `directions`, else the framework profile's, with the engine pack they name (from the run's packs, the profile or the packs this repository ships; directions whose pack is found nowhere are left out). The server then offers:
+
+| Tool | What it does |
+| --- | --- |
+| `live_session_start` | `kind` (`trace`, `watch`, `harvest` or `attach`) and `reason`: all of the above. Blocks until the game answers or the start is refused. |
+| `live_session_status` | Whether a session is up, its minutes up and left, its consent, backup and launch conditions; or how the last one ended. |
+| `live_session_end` | `reason`: ends the session that is up. |
+
+Every other live tool (`live_*`, `session_*`) refuses until a session started there is up. `live_end` and `session_end` still end the game's session, and the driver records that end. The calls are journaled and fenced like every tool call; the journal keeps digests of the arguments and never the reason.
+
+`live_session_start` can block for `ask_wait_seconds` plus `boot_seconds`. Claude Code (2.1.353) waits 100,000,000 ms for an MCP tool by default (`getMcpToolTimeoutMs`), unless the environment variable `MCP_TOOL_TIMEOUT` sets another limit; if it is set, keep it above `ask_wait_seconds + boot_seconds` in milliseconds, plus a few minutes for the backup.
+
+### Tested here and on the owner's PC
+
+`cargo test -p sledgehammer-autopilot --test live --test live_cli` and `cargo test -p sledgehammer-mcp --test live_session` run on Linux with a fake launcher program (`tests/fixtures/fake_launcher.rs`), a fake clock, a fake process list and a simulated live link. They cover consent `never`; `ask` with yes, no, no answer, and stale or foreign answers; `standing` inside and outside the quiet hours, with and without a supervised pass; Forza Horizon 6 and a `refuse_all` pack never starting; the Story Mode condition in the request and the record; an anti-cheat file added after recon; a running copy and attach; backups, restores and the 4 GiB cap; whole sessions with their records and journal lines; crashes before and after the link; the time limit; a harvest; a launcher that ignores `end`; boot timeouts and other builds; one session at a time; a run cut after the launch; the self-test's arguments; the owner's commands; and the MCP tools through the goals server.
+
+Only the owner's PC shows: a real self-test launch (PowerShell, the recorder and its live link), one supervised Red Dead Redemption 2 Story Mode launch with the first `supervised --pass`, Windows process listing (`tasklist`), the Documents folder from the registry, the end of a process tree on Windows (`taskkill /T`), and whether the save folders in the mission template are right.
 
 ## Policy
 
