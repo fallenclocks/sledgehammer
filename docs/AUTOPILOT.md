@@ -29,6 +29,8 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `report` | Writes `report.md` and `report.json` (`sledgehammer.autopilot-report/2`) into the run folder and prints the Markdown; `--json` prints the JSON instead. See [Reading the report](#reading-the-report). |
 | `trust` | The run policy this mission gives and the game's clean runs, run by run, from the trust ledger. See [Clean runs](#clean-runs). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
+| `fixture` | `--out <folder> [--lead <model>] [--effort <level>]`: writes the generated fixture mission and its answer key for the lead comparison. See [The lead model](#the-lead-model). |
+| `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
 Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop` and `report` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
@@ -59,7 +61,7 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 | `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`) and `road_calibration` (the owner's local road calibration table; see [Road error rates](#road-error-rates)) |
 | `[goals]` | `sources` (`framework_wish`, `framework_table_key`, `framework_screen_value`, `starter_pack`, `engine_pack`; by default all five with a framework, otherwise the last two), `starter_packs` (`["core_framework"]`), `breadth` (`false`) |
 | `[live]` | `consent` (`never`; `ask` and `standing` parse, and the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, required for `standing`) |
-| `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
+| `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `effort` (optional: `low`, `medium`, `high`, `xhigh` or `max`, passed to the lead session as `claude --effort`; left out, `claude` uses its own default; helper calls take none), `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
 | `[settings]` | `model_usd` (`0`, no cap; spend is always reported), `save_backup` (`true`), `input_pause` (`false`), `redact` (`true`) |
 | `[package]` | `sync` (`preview`, `off` or `apply-local`), `push_branch` (`false`) |
 | `[policy]` | Optional. The keys of the framework's `[profiles.autopilot]`, each only stricter than the framework's value. See [Policy](#policy). |
@@ -134,7 +136,7 @@ The harness writes `<run>/mcp.json` naming one server, `sledgehammer`, whose com
 
 ```text
 claude -p --output-format stream-json --verbose --model <lead>
-  --mcp-config <run>/mcp.json --allowedTools mcp__sledgehammer
+  [--effort <level>] --mcp-config <run>/mcp.json --allowedTools mcp__sledgehammer
   --tools "" --strict-mcp-config --permission-mode dontAsk
   --setting-sources project,local --no-session-persistence
   [--max-budget-usd <cap minus spent>]
@@ -152,13 +154,14 @@ Every flag is checked against `claude --help` (2.1.353). Why each is there:
 | `--permission-mode dontAsk` | A tool that is not allowed is refused and nothing asks a question nobody is there to answer |
 | `--setting-sources project,local` | The owner's user settings and hooks stay out; the run folder holds no project settings |
 | `--no-session-persistence` | Nothing is saved to disk, so a session cannot be resumed or read later; a new session starts from the journal |
+| `--effort <level>` | Only when the mission's `[model] effort` is set |
 | `--max-budget-usd` | Only when `[settings] model_usd` is above 0: the cap minus what the journal says is spent |
 
 `--bare` is not passed: it would stop the owner's subscription sign-in from working. Helper calls use `claude -p --output-format json --model <helper> --json-schema <schema> --mcp-config <run>/mcp-empty.json` plus the same five lock-down flags (`--tools ""`, `--strict-mcp-config`, `--permission-mode dontAsk`, `--setting-sources project,local`, `--no-session-persistence`), so a helper has no tools at all.
 
 ### The prompt
 
-`prompt::STARTING_PROMPT` is a short placeholder (the lead-model setup work replaces it). After it comes "Where things stand", built from the journal and the goal catalogue and never from the model's memory: the session number, spend and cap, stop counters, goal counts by state, each held goal with its reason, the open and approved goals, and the last journal steps. A session that starts after a crash, a pause or a refusal starts from this summary. With `redact = true`, absolute paths and the user's name are replaced in it.
+`prompt::STARTING_PROMPT` is the lead model's starting prompt, written as prose in `crates/sledgehammer-autopilot/prompts/lead.md` and compiled in. It is the same text for every session of every run. After it comes "Where things stand", built from the journal and the goal catalogue and never from the model's memory: the session number, spend and cap, stop counters, goal counts by state, each held goal with its reason, the open and approved goals, and the last journal steps. A session that starts after a crash, a pause or a refusal starts from this summary. With `redact = true`, absolute paths and the user's name are replaced in it.
 
 ### How a session ends
 
@@ -253,6 +256,38 @@ sledgehammer-discover goals list --project "<comparison project folder>" --json
 ```
 
 Read the result like this: the 5 approved goals stay approved (the pass never touches approved goals), the leads should keep or gain a verified locator and a judge tier, and every pending goal should show its suggested anchors. A first pass on a project with no leads (a fresh folder) reaches 0 of 19, since leads come from a person or a model; that is the baseline a model run starts from.
+
+## The lead model
+
+**The prompt** (`prompts/lead.md`) tells the lead model, briefly and plainly:
+
+- its job: take the open goals as far as the evidence allows, with Sledgehammer's tools only (no shell, no file access, no web);
+- how the run works: every call is journaled; the fence is enforced in code, so a refused call is final and not to be worked around; the owner can pause or stop the run, and the tools then say so;
+- a suggested order it may change: `autopilot_status` and `goals_list` first; cheap deterministic work (anchors, `verify_candidates`, `run_replication`); contract-tier goals and their prerequisites before others; live work only if the run allows it, batched per launch;
+- how to judge evidence: the four road classes, what counts as tool-checked, that its own logged claims never count, that two structural roads show only that an address is found uniquely, and that each road kind carries a measured error rate;
+- how to decide: `approve_goal` only for what it judges clear, with its beliefs, the rivals it ruled out and its reason (the server fills in the roads and flags); `hold_goal` with a reason when it cannot finish a goal honestly; `request_approval` when the owner should decide;
+- honesty and cost: never invent anchors, never claim a check it did not run, say what it does not know, stop when the rest needs the owner, and end with a short summary.
+
+A test in the MCP crate checks that the prompt names every tool the server advertises in autopilot mode, that every tool it names exists, and that it holds no local path, so the prompt cannot drift from the tool list. The agent skill (`skills/sledgehammer/SKILL.md`, "Autopilot mode") says the same things for agents outside a run.
+
+**Effort.** `[model] effort` (`low`, `medium`, `high`, `xhigh`, `max`) is passed to the lead session as `claude --effort`. It is optional; helper calls take none.
+
+**The comparison (design decision D5).** The mission template names Opus 5.5 as the lead, and it stays the default until the comparison below has run: the design picks whichever of Opus 5.5 at low effort and Sonnet 5.5 is better per dollar on the fixture. The comparison is built and tested here, with a fake `claude`; nothing in the repository has run it against a real model. The owner runs it on their PC:
+
+```powershell
+# One fixture folder per run: a run changes the project, so the two runs need their own.
+& $ap fixture --out .\lead-opus   --lead claude-opus-5-5   --effort low
+& $ap fixture --out .\lead-sonnet --lead claude-sonnet-5-5
+& $ap run --mission .\lead-opus\autopilot.toml
+& $ap run --mission .\lead-sonnet\autopilot.toml
+& $ap score --key .\lead-opus\answer-key.json   --mission .\lead-opus\autopilot.toml   --out .\opus.json
+& $ap score --key .\lead-sonnet\answer-key.json --mission .\lead-sonnet\autopilot.toml --out .\sonnet.json
+& $ap score --compare .\opus.json --compare .\sonnet.json
+```
+
+The fixture is a generated game (no real game data) with nine goals from the `jackpot` and `core_framework` starter packs. Four have a right lead. Two carry a decoy: a unique function that the signatures accept but that does not do what the goal says, so approving it is a wrong approval. Three have no lead and no answer. The leads begin with the signatures `auto-sig` writes, checked on the build; replications and the judge are the model's work. `answer-key.json` (`sledgehammer.autopilot-fixture-key/1`) lies beside the project, and the model has no file access. The mission sets a `$20` spending cap as a guard; raise `model_usd` if a run stops on it. The `claude-code` backend runs no first pass, so the lead does the tool work itself. The run needs `sledgehammer-mcp` next to the autopilot, like any run.
+
+`score` reads the run's report, the project's goals and the key, and writes `sledgehammer.autopilot-score/1`. Every approval the model made counts, including one that waits for the owner's batch. An approval is `right` when the goal's candidate is the key's answer, and `wrong` when the key has no answer for the goal, another address, or no candidate (a goal the key does not list also counts as wrong). The table compares, per run: approvals and wrong approvals (with the rate, and how many of the wrong ones the report flagged; one that was not flagged is the worst result), goals reached of the four that have an answer, goals without an answer that it held, spend, time and tool calls. One run per model is a small sample: repeat each a few times before the default changes, and read `report.md` for the reasons behind any wrong approval.
 
 ## MCP autopilot mode
 

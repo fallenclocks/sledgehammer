@@ -41,8 +41,11 @@
 //!   starting prompt with its journal-built summary, and checked helper calls.
 //! * [`report`] builds a run's report from its folder and the project: `report.json`
 //!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
+//! * [`fixture`] and [`score`] are the lead-model comparison: a generated game with an
+//!   answer key, and a scorer that reads a finished run's approvals against the key.
 //! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
-//!   `pause`, `stop`, `report`, `trust`, `revert`); `sledgehammer-discover autopilot ...`
+//!   `pause`, `stop`, `report`, `trust`, `revert`, `calibrate`, `fixture`, `score`);
+//!   `sledgehammer-discover autopilot ...`
 //!   forwards to it.
 //!
 //! Nothing here launches a game. Only the `claude-code` backend starts `claude`, and only
@@ -55,6 +58,7 @@
 pub mod backend;
 pub mod cli;
 pub mod fence;
+pub mod fixture;
 pub mod harness;
 pub mod helper;
 pub mod journal;
@@ -68,6 +72,7 @@ pub mod report;
 pub mod roads;
 pub mod rundir;
 pub mod runner;
+pub mod score;
 pub mod stop;
 pub mod trust;
 

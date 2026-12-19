@@ -83,6 +83,18 @@ Offline Discovery Mode exposes 19 narrow tools matching the shared `goals_ops` +
 
 Add `--live --exe <game.exe>` only when explicitly starting a Live Guided Session (automatically refused if an attached engine pack forbids discovery probes for the title). Adding `--free-play` alongside `--live` (for a session launched with `-AiSession` or `-WatchOnly -AiSession`) also exposes `live_screenshot`, `live_play`, `live_play_status`, and `live_end` (strictly locked to the focused game window, with `Pause` holding/releasing AI input).
 
+## Autopilot Mode (`sledgehammer-mcp --goals-project <dir> --autopilot <run-dir>`)
+
+Only the Autopilot harness (`sledgehammer-autopilot run`, developer tool) starts the server in this mode; there is no flag for an agent to turn it on. The run folder holds the mission, the policy and the journal. Every call is journaled and fenced (single player only, protected code closed, no game data pushed, honest evidence, refusals respected), and a refused call is final. Besides the offline tools above it adds three:
+
+- `autopilot_status` (read-only): the run, its stage, spend and the owner's cap, stop counters, the fence, and under `approvals` what the model may approve now, the game's clean runs and whether a contract-tier approval would wait.
+- `hold_goal` (`goal_id`, `reason`): holds a goal the run cannot finish honestly. A held goal stays out of exports until the owner reopens it, and the reason appears in the run report.
+- `approve_goal` (`goal_id`, `beliefs`, `rivals_ruled_out`, `reason`, optional `tier`): the run's lead model approves a goal under the run's policy. The server re-judges the goal, keeps only roads that tool code attested, flags the approval (no tool-checked semantic road, a judge tier below `high_confidence_ready`, a road kind whose measured error rate is above the ceiling) and writes the record as `model:<id>` with the model's beliefs, the rivals it ruled out and its reason. It refuses a tier the policy leaves to the owner, a Held goal, a goal with active contradictory evidence and a goal the judge still bounces. Contract-tier approvals wait for the owner's batch until the game has enough clean runs; the owner may revert any model approval. An approval that does not wait approves the goal as the owner's would, with every signature re-verified on the EXE.
+
+**Judging evidence.** Roads: semantic self-describing (registry name, RTTI class and slot, engine pack recipe) and semantic observed (live watchpoint tied to a value on screen, held-out action trace, mutation check) count as tool-checked; structural (two signature families, decompile consistency, struct slice) counts only beside a semantic road; asserted (a proposer's anchor, your own `record_replication`) never counts. Two structural roads show an address is found uniquely, not what it means. Each road kind carries a measured error rate, shown beside every approval that uses it. Use `run_replication` and `verify_candidates` to produce roads that count; never claim a check that no tool ran.
+
+**Outside a run** the skill's rules above stay as they are: an agent never approves; only the owner runs `goals approve` or `goals approval-decide`.
+
 ## Evidence Kinds & Cached `goals decompile` Receipts
 
 - **Allowed offline proposal kinds:** `static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`.

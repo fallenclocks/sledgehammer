@@ -20,6 +20,7 @@ use crate::recon::{self, MIN_FREE_BYTES};
 use crate::report;
 use crate::roads;
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
+use crate::score;
 use crate::stop::{self, StopInputs};
 use crate::trust::{self, TrustEvent};
 
@@ -56,6 +57,14 @@ commands:
   calibrate --rates [--mission <file>]
           the rates approve_goal shows: the committed table, merged with the local table
           the mission names in [game] road_calibration
+  fixture --out <dir> [--lead <model>] [--effort <level>]
+          write the generated fixture mission (a game with known answers, its project and
+          autopilot.toml) and its answer key into a new folder; for the lead comparison
+  score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
+          score a finished run's approvals against the fixture's answer key: wrong
+          approvals, how many were flagged, goals reached, spend and time
+  score   --compare <score.json> --compare <score.json> [...]
+          two or more saved scores side by side, as a Markdown table
 
 The mission file defaults to ./autopilot.toml. --run picks a run by ID; the default
 is the newest. Exit codes: 0 done, 1 error, 2 the run paused or stopped.";
@@ -79,6 +88,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "trust" => trust_command(rest),
         "revert" => revert(rest),
         "calibrate" => calibrate(rest),
+        "fixture" => fixture_command(rest),
+        "score" => score_command(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(0)
@@ -106,6 +117,10 @@ struct Opts {
     check: bool,
     rates: bool,
     json: bool,
+    key: Option<PathBuf>,
+    lead: Option<String>,
+    effort: Option<String>,
+    compare: Vec<PathBuf>,
 }
 
 /// Parses `args`, allowing only the flags in `allowed`.
@@ -139,6 +154,10 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--check" => o.check = true,
             "--rates" => o.rates = true,
             "--json" => o.json = true,
+            "--key" => o.key = Some(PathBuf::from(value()?)),
+            "--lead" => o.lead = Some(value()?),
+            "--effort" => o.effort = Some(value()?),
+            "--compare" => o.compare.push(PathBuf::from(value()?)),
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
@@ -476,6 +495,67 @@ fn calibrate(args: &[String]) -> Result<i32, String> {
         Some(path) => write_atomic(path, text.as_bytes())?,
         None if !o.check => print!("{text}"),
         None => {}
+    }
+    Ok(0)
+}
+
+fn fixture_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(args, &["--out", "--lead", "--effort"])?;
+    let out = o
+        .out
+        .ok_or_else(|| "fixture needs --out <folder>".to_owned())?;
+    let lead = o.lead.as_deref().unwrap_or("claude-opus-5-5");
+    let fixture = crate::fixture::build(&out, lead, o.effort.as_deref())?;
+    print(&json!({
+        "schema": crate::fixture::FIXTURE_KEY_SCHEMA,
+        "folder": fixture.root,
+        "mission": fixture.mission,
+        "answer_key": fixture.key,
+        "lead": lead,
+        "effort": o.effort,
+        "next": "sledgehammer-autopilot run --mission <the mission>, then sledgehammer-autopilot score --key <the answer key> --mission <the mission>",
+    }))?;
+    Ok(0)
+}
+
+fn score_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(
+        args,
+        &[
+            "--key",
+            "--mission",
+            "--run",
+            "--out",
+            "--json",
+            "--compare",
+        ],
+    )?;
+    if !o.compare.is_empty() {
+        if o.key.is_some() || o.mission.is_some() || o.run.is_some() || o.out.is_some() {
+            return Err("--compare goes with score files only".into());
+        }
+        if o.compare.len() < 2 {
+            return Err("--compare needs two or more score files".into());
+        }
+        let scores: Result<Vec<_>, String> = o.compare.iter().map(|p| score::load(p)).collect();
+        print!("{}", score::compare(&scores?));
+        return Ok(0);
+    }
+    let key = o
+        .key
+        .clone()
+        .ok_or_else(|| "score needs --key <answer-key.json>".to_owned())?;
+    let (_, dir) = pick_run(&o)?;
+    let s = score::score_run(&dir, &key, &user_names())?;
+    if let Some(path) = &o.out {
+        let mut text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+        text.push('\n');
+        write_atomic(path, text.as_bytes())?;
+    }
+    if o.json {
+        print(&serde_json::to_value(&s).map_err(|e| e.to_string())?)?;
+    } else {
+        print!("{}", score::to_markdown(&s));
     }
     Ok(0)
 }
