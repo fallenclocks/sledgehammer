@@ -720,7 +720,7 @@ impl GoalsServer {
             .hazard
             .as_ref()
             .filter(|_| hazard_blocks(name))
-            .map(|seen| format!("read_screen saw {seen} on screen; further live work is blocked"));
+            .map(|seen| format!("read_screen saw {seen} on screen. This hazard blocks live work."));
         let started = match mode.journal.append(
             NewEntry::new(line.stage, line.step, Status::Started)
                 .tool(&journal_name)
