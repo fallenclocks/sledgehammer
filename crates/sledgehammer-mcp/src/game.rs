@@ -536,39 +536,6 @@ fn judgement(item: &mut Value) {
     );
 }
 
-fn assessment(item: &mut Value, status: &Value) {
-    each(item, "missing_evidence", |line| {
-        if line
-            .as_str()
-            .is_some_and(|s| s.starts_with("Locator verification error:"))
-        {
-            *line = json!("Locator verification failed. Revise the candidate and verify again.");
-        }
-    });
-    item["next_check"] = json!(match status.as_str() {
-        Some("held") => "Wait for the owner to review this hold.",
-        Some("approved") => "Choose another open goal.",
-        Some("pending") => "Check prerequisites and inspect the suggested anchors in goal_brief.",
-        _ if item["locator_verified_on_build"] == true =>
-            "Run judge_goal and use offline replication if needed. Only the owner can approve.",
-        _ => "Run verify_candidates for this goal.",
-    });
-}
-
-fn evidence(item: &mut Value) {
-    keep(
-        item,
-        &[
-            "id",
-            "kind",
-            "stance",
-            "target_value",
-            "stale",
-            "attested_by",
-        ],
-    );
-}
-
 // Approval files also hold owner notes, private evidence, and replication history.
 // Project only public fields, including on the nested snapshots in queued requests.
 fn public_result(name: &str, data: &mut Value) {
@@ -631,45 +598,7 @@ fn public_result(name: &str, data: &mut Value) {
             );
             judgement(&mut data["judgement"]);
         }
-        "goal_brief" => {
-            let status = data["goal"]["status"].clone();
-            assessment(&mut data["assessment"], &status);
-            let goal = &mut data["goal"];
-            keep(
-                goal,
-                &[
-                    "id",
-                    "title",
-                    "description",
-                    "domain",
-                    "kind",
-                    "playbook",
-                    "status",
-                    "depends_on",
-                    "candidate",
-                    "evidence",
-                ],
-            );
-            if let Some(candidate) = goal.get_mut("candidate") {
-                keep(
-                    candidate,
-                    &["kind", "rva", "fn_rva", "verified_build", "icf_shared"],
-                );
-            }
-            each(goal, "evidence", evidence);
-            each(data, "supporting_evidence", evidence);
-            each(data, "contradictory_evidence", evidence);
-        }
-        "goals_list" => each(data, "goals", |goal| {
-            goal["hold_reason"] = Value::Null;
-            let status = goal["status"].clone();
-            assessment(goal, &status);
-        }),
-        "propose_candidate" => {
-            data["hold_reason"] = Value::Null;
-            let status = data["status"].clone();
-            assessment(&mut data["assessment"], &status);
-        }
+        // The redacted workspace projects list, brief and proposal responses for both CLI and MCP.
         "verify_candidates" => each(data, "results", |row| {
             keep(row, &["goal_id", "ok", "resolved_value", "auto_held"])
         }),
