@@ -633,13 +633,15 @@ pub struct ModelApprovalVerdict {
 ///   own tier or `contract`, the strictest, and nothing else.
 /// * The policy must list the tier in `model_may_approve`. A patch carry also needs
 ///   `carry_on_patch = "two_roads"` and two tool-checked roads.
-/// * A contract-tier approval waits for the owner while the game has fewer than
+/// * Every tier requires individual owner review unless the judge rates the goal high
+///   with tool-checked semantic support. For high-confidence goals, a contract waits
+///   for the owner while the game has fewer than
 ///   `contract_after_clean_runs` clean runs; a breadth approval waits while the last scored
 ///   run's breadth wrong rate is above `breadth_wrong_rate_ceiling`; a patch carry does not
 ///   wait.
 /// * Flags: no tool-checked semantic road, a judge tier below `high_confidence_ready`, and
-///   each road kind whose measured error rate is above `max_road_error_ppm`. Flags never
-///   refuse an approval; they tell the owner what to read first.
+///   each road kind whose measured error rate is above `max_road_error_ppm`. The first two
+///   flags require individual review. A measured error flag alone is advisory.
 ///
 /// # Errors
 /// The tier the model named does not fit the goal, the policy does not let the model
@@ -697,6 +699,8 @@ pub fn check_model_approval(c: &ModelApprovalCheck<'_>) -> Result<ModelApprovalV
     }
 
     let wait_reason = match tier {
+        _ if !c.judgement.semantic_road_checked || c.judgement.tier != JudgementTier::HighConfidenceReady =>
+            Some("Individual owner review required because the judge lacks high confidence with tool-checked semantic evidence.".into()),
         ApprovalTier::Contract if c.clean_runs < c.policy.contract_after_clean_runs => Some(format!(
             "contract-tier approvals wait for the owner's batch until this game has {} clean runs; it has {}",
             c.policy.contract_after_clean_runs, c.clean_runs
@@ -992,7 +996,7 @@ mod tests {
         let j = judgement(
             JudgementTier::HighConfidenceReady,
             true,
-            &[("evidence:live_watchpoint", RoadClass::SemanticObserved)],
+            &[("evidence:live_differential", RoadClass::SemanticObserved)],
         );
         // Default: the goal's own tier.
         let v = check(&policy, &j, &rates, ApprovalTier::Contract, None, 0).unwrap();
@@ -1033,13 +1037,13 @@ mod tests {
         let rates = RoadErrorRates::new();
         let two_roads = judgement(
             JudgementTier::HighConfidenceReady,
-            false,
+            true,
             &[
                 (
                     "orthogonal_signatures:pattern+string_ref",
                     RoadClass::Structural,
                 ),
-                ("replication:struct_slice", RoadClass::Structural),
+                ("evidence:live_differential", RoadClass::SemanticObserved),
             ],
         );
         for (runs, waits) in [(0, true), (2, true), (3, false), (7, false)] {
@@ -1072,7 +1076,7 @@ mod tests {
         let one_road = judgement(
             JudgementTier::HighConfidenceReady,
             true,
-            &[("evidence:live_watchpoint", RoadClass::SemanticObserved)],
+            &[("evidence:live_differential", RoadClass::SemanticObserved)],
         );
         let err = check(
             &policy,
@@ -1164,7 +1168,7 @@ mod tests {
         let clear = judgement(
             JudgementTier::HighConfidenceReady,
             true,
-            &[("evidence:live_watchpoint", RoadClass::SemanticObserved)],
+            &[("evidence:live_differential", RoadClass::SemanticObserved)],
         );
         let v = check(
             &policy,

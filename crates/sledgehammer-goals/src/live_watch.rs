@@ -1103,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn resumable_watch_scan_arm_hits_promote_updates_goal_slices_siblings_and_passes_judge() {
+    fn resumable_watch_scan_arm_hits_promote_updates_goal_slices_siblings_and_requires_review() {
         let (_tmp, proj, exe, build, fn_rva, insn_rva) = build_field_test_workspace();
         const OBJ: u64 = 0x2_0000_2000;
         let armed: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -1243,7 +1243,7 @@ mod tests {
             assert!(sibling_offsets.contains(&0x138), "{sibling_offsets:?}");
         }
 
-        // Verify goals.json is ObservedLive & verified, AND the 4-stage judge graduates it directly to HighConfidenceReady!
+        // The hit confirms a writer, but the caller chose its role after recording.
         let (cat, _) = open_or_init_project(&proj).unwrap();
         let g = cat.get("rpg.health_damage").unwrap();
         assert_eq!(g.status, GoalStatus::ObservedLive);
@@ -1255,7 +1255,12 @@ mod tests {
         assert_eq!(reps.len(), 1);
         assert_eq!(reps[0].strategy, ReplicationStrategy::LiveWatchpoint);
         let judged = judge_catalog(&cat, &reps, Some("rpg.health_damage")).unwrap();
-        assert_eq!(judged[0].tier, JudgementTier::HighConfidenceReady);
+        assert_eq!(judged[0].tier, JudgementTier::NeedsHumanJudgement);
+        assert!(!judged[0].semantic_road_checked);
+        assert!(judged[0]
+            .corroboration_roads
+            .iter()
+            .any(|road| road == "evidence:live_watchpoint"));
     }
 
     #[test]

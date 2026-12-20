@@ -2701,7 +2701,7 @@ fn cli_skill_install_status_and_print_work_atomically_without_bom() {
 }
 
 #[test]
-fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
+fn cli_goals_hitl_judge_self_replication_wait_and_individual_approval() {
     use std::thread;
     use std::time::Duration;
 
@@ -2934,7 +2934,7 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     );
 
     // The same kinds of check run by tool code count: two attested roads graduate the goal
-    // to `high_confidence_ready`. (This simulates tool code; the CLI cannot write these.)
+    // to `needs_human_judgement`. (This simulates tool code; the CLI cannot write these.)
     for (strategy, tool) in [
         (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
         (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
@@ -2965,7 +2965,7 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
         "--json",
     ]);
     let judgement = &judged["judgements"][0];
-    assert_eq!(judgement["tier"], "high_confidence_ready", "{judged}");
+    assert_eq!(judgement["tier"], "needs_human_judgement", "{judged}");
     assert_eq!(
         judgement["corroboration_roads"],
         json!(["replication:struct_slice", "replication:rival_elimination"])
@@ -3014,10 +3014,12 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
         "core.frame_tick",
         "--summary",
         "Frame tick corroborated by static anchor and rival elimination",
+        "--testing-suggestion",
+        "Compare active ticks with paused frames.",
         "--json",
     ]);
     assert_eq!(queued["outcome"], "queued");
-    assert_eq!(queued["request"]["tier"], "high_confidence_ready");
+    assert_eq!(queued["request"]["tier"], "needs_human_judgement");
     assert_eq!(queued["request"]["semantic_road_checked"], false);
     assert_eq!(
         queued["request"]["asserted_roads"],
@@ -3025,10 +3027,11 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     );
     let req_id = queued["request"]["id"].as_str().unwrap().to_owned();
 
-    // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide --all-clear`!
+    // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide for this request`!
     let bin_bg = bin.to_owned();
     let proj_bg = proj_s.to_owned();
     let exe_bg = exe_s.to_owned();
+    let id_bg = req_id.clone();
     let decider = thread::spawn(move || {
         thread::sleep(Duration::from_millis(250));
         let out = Command::new(&bin_bg)
@@ -3037,18 +3040,21 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
                 "approval-decide",
                 "--project",
                 &proj_bg,
-                "--all-clear",
+                "--request-id",
+                &id_bg,
+                "--decision",
+                "approve",
                 "--exe",
                 &exe_bg,
                 "--reason",
-                "Approved clear batch on fixture build",
+                "Reviewed frame tick on fixture build",
                 "--json",
             ])
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "batch decide failed: {}",
+            "individual decision failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     });
@@ -3295,6 +3301,15 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     assert!(frozen_path.is_file());
     let mut frozen_doc = frozen_out["frozen"].clone();
 
+    // A standalone experiment remains usable outside goals, but a caller cannot
+    // choose a role for it after seeing the result.
+    let mut standalone = sledgehammer_discover::experiment::freeze(
+        &sledgehammer_discover::recordings::import(&recs, Some(&build)),
+        &serde_json::to_vec(&proposal).unwrap(),
+    )
+    .unwrap();
+    assert!(standalone["frozen"].get("goal_id").is_none());
+
     // 4. Write fresh held-out `test_ok.shtrace` and confirm -> `supported` upgrades to ObservedLive!
     let (test_ok_sha, test_ok_labels) = write_trace("test_ok.shtrace", 1, 1, false);
     frozen_doc["test"] = json!([test_ok_sha]);
@@ -3305,6 +3320,49 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         serde_json::to_vec_pretty(&frozen_doc).unwrap(),
     )
     .unwrap();
+
+    assert_eq!(frozen_doc["frozen"]["goal_id"], "jackpot.script_registry");
+    let goals_before = fs::read(project.join("goals.json")).unwrap();
+    let log = project.join("approvals/replications.jsonl");
+    let log_before = fs::read(&log).ok();
+    standalone["test"] = frozen_doc["test"].clone();
+    standalone["labels"] = frozen_doc["labels"].clone();
+    let bytes = serde_json::to_vec(&standalone).unwrap();
+    let result = sledgehammer_discover::experiment::evaluate(
+        &sledgehammer_discover::recordings::import(&recs, Some(&build)),
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(result["verdict"], "supported");
+    let standalone_path = tmp.path().join("standalone.json");
+    fs::write(&standalone_path, bytes).unwrap();
+    for (goal, plan) in [
+        ("core.frame_tick", &test_ok_plan),
+        ("jackpot.script_registry", &standalone_path),
+    ] {
+        let replay = Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "confirm",
+                "--project",
+                proj_s,
+                "--recordings",
+                recs_s,
+                "--goal",
+                goal,
+                "--plan",
+                plan.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!replay.status.success());
+        let error = String::from_utf8_lossy(&replay.stderr);
+        assert!(error.contains("not frozen for goal"), "{error}");
+    }
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
 
     let confirmed = run_cli(&[
         "goals",
@@ -3876,16 +3934,18 @@ fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
                 ),
             },
             vec![EvidenceItem {
-                id: "ev-watch".into(),
-                kind: EvidenceKind::LiveWatchpoint,
+                id: format!("trace-heldout:{GOAL}:0x{fn_rva:X}"),
+                kind: EvidenceKind::LiveDifferential,
                 stance: EvidenceStance::Supporting,
-                summary: "A promoted watchpoint saw it".into(),
+                summary: "A held-out trace saw it".into(),
                 source_ref: format!("fn:0x{fn_rva:08X}"),
                 build: build.clone(),
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
-                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+                attested_by: Some(
+                    Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
+                ),
             }],
         )
         .unwrap();
@@ -3902,7 +3962,7 @@ fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
             tier: None,
             beliefs: &beliefs,
             rivals_ruled_out: &rivals,
-            reason: "A promoted watchpoint and the signatures agree.",
+            reason: "A held-out trace and the signatures agree.",
             model: &model,
             run_id: "run-1",
             game: "profile:mini-rpg",

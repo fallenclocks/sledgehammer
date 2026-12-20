@@ -282,7 +282,7 @@ pub fn trace_freeze(
         ));
     }
     let found = recordings::import(recordings_dir, Some(&build));
-    let frozen = experiment::freeze(&found, proposal_bytes)?;
+    let frozen = experiment::freeze_for_goal(&found, proposal_bytes, goal_id, ws.revision())?;
     if let Some(dest) = out_path {
         let mut bytes = serde_json::to_vec_pretty(&frozen)
             .map_err(|e| format!("serialize frozen experiment: {e}"))?;
@@ -338,7 +338,7 @@ pub fn trace_confirm(
     }
 
     let found = recordings::import(recordings_dir, Some(&build));
-    let eval = experiment::evaluate(&found, frozen_test_bytes)?;
+    let eval = experiment::evaluate_for_goal(&found, frozen_test_bytes, goal_id, &revision)?;
 
     let verdict = eval
         .get("verdict")
@@ -383,7 +383,8 @@ pub fn trace_confirm(
     let source_ref = format!("fn:0x{cand_rva:08X}");
     // This code path evaluated the frozen experiment on held-out recordings, so it attests the
     // evidence and the replication it logs.
-    let attested_by = Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION"))?;
+    let attested_by =
+        Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, env!("CARGO_PKG_VERSION"))?;
     let mut verified_res = None;
     let updated_status;
     let rep_outcome;

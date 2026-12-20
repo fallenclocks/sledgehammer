@@ -8,7 +8,7 @@
 //! | Goal | Answer | Before the run | What the tools can do |
 //! | --- | --- | --- | --- |
 //! | `ui.map.open` | the map function | pending | settle it: anchors, signatures and a rival check (structural roads only) |
-//! | `core.frame_tick` | the helper | observed live: a tool-attested watchpoint from an earlier live session | a semantic road, but the first pass finds no second signature family and no rival to rule out, and those inconclusive checks leave it to a person |
+//! | `core.frame_tick` | the helper | observed live: a tool-attested watchpoint from an earlier live session | a structural road, and the first pass finds no second signature family and no rival to rule out, and those inconclusive checks leave it to a person |
 //! | `core.save_load` | none | an agent's lead on one of the twin functions | nothing: the twins cannot be told apart offline (the first pass verifies a longer signature on the first twin; its rival check is inconclusive) |
 //! | `core.asset_loader` | none | an agent's lead inside the packed section | nothing: the fence refuses the packed section |
 //!
@@ -38,7 +38,7 @@ use sledgehammer_scan::{PeImage, TargetKind};
 pub const EXE: &str = "TestGame.exe";
 /// The goal deterministic tools settle with structural roads.
 pub const MAP_GOAL: &str = "ui.map.open";
-/// The goal a live session already observed (a semantic road).
+/// The goal a live session located with a watchpoint (a structural road).
 pub const LIVE_GOAL: &str = "core.frame_tick";
 /// The goal whose lead sits on one of two identical functions.
 pub const TWIN_GOAL: &str = "core.save_load";
@@ -209,7 +209,11 @@ fn evidence(
         kind,
         stance: EvidenceStance::Supporting,
         summary: summary.to_owned(),
-        source_ref: format!("fn:0x{rva:08X}"),
+        source_ref: if kind == EvidenceKind::LiveWatchpoint {
+            format!("watchpoint:fn:0x{rva:08X}@0x{rva:X}")
+        } else {
+            format!("fn:0x{rva:08X}")
+        },
         build: build.to_owned(),
         project_revision: None,
         target_value: Some(rva),
@@ -364,7 +368,7 @@ fn build(root: &Path) -> Fixture {
                 "Checked the map function that calls it; it runs once per map open, not once per frame.",
             )),
             evidence(
-                "ev-live-watch",
+                &format!("wp:{LIVE_GOAL}:0x{:X}", fx.fn_helper),
                 EvidenceKind::LiveWatchpoint,
                 "A hardware watchpoint hit here once per frame in an earlier live session.",
                 fx.fn_helper,
@@ -420,4 +424,22 @@ fn build(root: &Path) -> Fixture {
         .unwrap();
     save_to_project(&project, &catalog).unwrap();
     fx
+}
+
+/// Add a synthetic held-out observation after the first run found the map candidate.
+pub fn confirm_map(world: &World) {
+    let (mut catalog, _) = open_or_init_project(&world.project()).unwrap();
+    let rva = world.fx.fn_map_open;
+    let observation = evidence(
+        &format!("trace-heldout:{MAP_GOAL}:0x{rva:X}"),
+        EvidenceKind::LiveDifferential,
+        "Held-out map actions distinguished the candidate from idle and menu actions.",
+        rva,
+        &catalog.build,
+        Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, env!("CARGO_PKG_VERSION")).unwrap(),
+    );
+    catalog
+        .record_live_observation(MAP_GOAL, None, observation)
+        .unwrap();
+    save_to_project(&world.project(), &catalog).unwrap();
 }

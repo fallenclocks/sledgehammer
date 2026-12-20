@@ -9,23 +9,23 @@
       "decision": "approved",
       "flagged": true,
       "flags": [
-        "road_error_above_ceiling:live_watchpoint"
+        "road_error_above_ceiling:live_differential"
       ],
       "goal_id": "core.save_load",
       "judge_tier": "high_confidence_ready",
-      "reason": "The watchpoint and the signatures agree on this build.",
+      "reason": "The held-out trace and the signatures agree on this build.",
       "request_id": "req-N",
       "rivals_ruled_out": [
         "The helper next to it only clears buffers."
       ],
       "road_error_ppm": {
-        "live_watchpoint": 5000
+        "live_differential": 5000
       },
       "roads": [
         {
-          "attested_by": "tool:goals-watch-promote@1.0.0",
+          "attested_by": "tool:goals-trace-confirm-bound@1.0.0",
           "class": "semantic_observed",
-          "road": "evidence:live_watchpoint",
+          "road": "evidence:live_differential",
           "tool_checked": true
         }
       ],
@@ -46,7 +46,7 @@
       "flags": [],
       "goal_id": "core.frame_tick",
       "judge_tier": "high_confidence_ready",
-      "reason": "The watchpoint and the signatures agree on this build.",
+      "reason": "The held-out trace and the signatures agree on this build.",
       "request_id": "req-N",
       "rivals_ruled_out": [
         "The helper next to it only clears buffers."
@@ -54,9 +54,9 @@
       "road_error_ppm": {},
       "roads": [
         {
-          "attested_by": "tool:goals-watch-promote@1.0.0",
+          "attested_by": "tool:goals-trace-confirm-bound@1.0.0",
           "class": "semantic_observed",
-          "road": "evidence:live_watchpoint",
+          "road": "evidence:live_differential",
           "tool_checked": true
         }
       ],
@@ -136,7 +136,7 @@
     "redact": true
   },
   "needs_owner": [
-    "Check core.save_load: road_error_above_ceiling:live_watchpoint (waiting).",
+    "Check core.save_load: road_error_above_ceiling:live_differential (waiting).",
     "Confirm or reject the model's approval of core.save_load in the owner's batch."
   ],
   "owner": {

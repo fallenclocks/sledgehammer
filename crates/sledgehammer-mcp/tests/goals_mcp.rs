@@ -1810,6 +1810,26 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
     frozen["test"] = json!([test_sha]);
     frozen["labels"] = test_labels;
 
+    assert_eq!(frozen["frozen"]["goal_id"], "ui.map.open");
+    let before = fs::read(tp.project_dir.join("goals.json")).unwrap();
+    for field in ["goal_id", "project_revision"] {
+        let mut edited = frozen.clone();
+        edited["frozen"].as_object_mut().unwrap().remove(field);
+        let rejected = call_raw(
+            &mut server,
+            "trace_confirm",
+            json!({
+                "recordings_dir": recs.to_str().unwrap(), "goal_id": "ui.map.open", "plan": edited,
+            }),
+        );
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        assert!(
+            rejected.to_string().contains("commitment mismatch"),
+            "{rejected}"
+        );
+        assert_eq!(fs::read(tp.project_dir.join("goals.json")).unwrap(), before);
+    }
+
     let confirmed = call_ok(
         &mut server,
         "trace_confirm",

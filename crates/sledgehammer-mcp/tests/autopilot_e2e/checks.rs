@@ -135,7 +135,7 @@ fn writers(tool: &str) -> &'static [&'static str] {
         ],
         "decompile_target" => &[tool_names::DECOMPILE],
         "trace_rank" => &[tool_names::TRACE_RANK],
-        "trace_confirm" => &[tool_names::TRACE_CONFIRM],
+        "trace_confirm" => &[tool_names::TRACE_CONFIRM_BOUND],
         "first_pass:auto_sig" => &[tool_names::AUTO_SIG],
         "first_pass:verify" => &[tool_names::VERIFY],
         "first_pass:decompile" => &[tool_names::DECOMPILE],

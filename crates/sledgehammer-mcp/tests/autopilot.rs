@@ -1206,7 +1206,7 @@ fn one_server_serves_a_run_and_none_serves_a_run_that_is_over() {
 const MODEL_LABEL: &str = "model:claude-opus-5-5";
 
 /// Verified leads on `goals` at the map function, as tool code would leave them: with a
-/// promoted watchpoint (a tool-checked semantic road) when `semantic`, else with a claimed
+/// held-out trace (a tool-checked semantic road) when `semantic`, else with a claimed
 /// anchor and two tool-checked structural replications.
 fn seed_leads(root: &Path, fx: &Fixture, goals: &[&str], semantic: bool) {
     let project = root.join("project");
@@ -1221,8 +1221,8 @@ fn seed_leads(root: &Path, fx: &Fixture, goals: &[&str], semantic: bool) {
     for id in goals {
         let (kind, by) = if semantic {
             (
-                EvidenceKind::LiveWatchpoint,
-                Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap(),
+                EvidenceKind::LiveDifferential,
+                Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
             )
         } else {
             (
@@ -1249,7 +1249,7 @@ fn seed_leads(root: &Path, fx: &Fixture, goals: &[&str], semantic: bool) {
                     ),
                 },
                 vec![EvidenceItem {
-                    id: "ev-seed".into(),
+                    id: if semantic { format!("trace-heldout:{id}:0x{rva:X}") } else { "ev-seed".into() },
                     kind,
                     stance: EvidenceStance::Supporting,
                     summary: "Seen where the goal says it is".into(),
@@ -1298,7 +1298,7 @@ fn approve_args(goal: &str) -> Value {
         "goal_id": goal,
         "beliefs": ["It opens the world map dialog when the player asks for it."],
         "rivals_ruled_out": ["The two duplicate functions never reference the dialog string."],
-        "reason": "The watchpoint, the string reference and the signatures agree on one function."
+        "reason": "The held-out trace, the string reference and the signatures agree on one function."
     })
 }
 
@@ -1361,9 +1361,9 @@ fn approve_goal_keeps_the_evidence_and_refuses_what_it_may_not_approve() {
     let roads = v["roads"].as_array().unwrap();
     assert!(roads
         .iter()
-        .any(|road| road["road"] == "evidence:live_watchpoint"
+        .any(|road| road["road"] == "evidence:live_differential"
             && road["class"] == "semantic_observed"
-            && road["attested_by"] == "tool:goals-watch-promote@1.0.0"));
+            && road["attested_by"] == "tool:goals-trace-confirm-bound@1.0.0"));
     assert!(roads
         .iter()
         .all(|road| road["attested_by"].as_str().unwrap().starts_with("tool:")));
@@ -1405,7 +1405,10 @@ fn approve_goal_keeps_the_evidence_and_refuses_what_it_may_not_approve() {
     assert!(!is_error(&r), "{r}");
     assert_eq!(
         r["structuredContent"]["flags"],
-        json!(["no_tool_checked_semantic_road"])
+        json!([
+            "no_tool_checked_semantic_road",
+            "judge_below_high_confidence_ready"
+        ])
     );
     assert_eq!(r["structuredContent"]["semantic_road_checked"], false);
 
@@ -1698,10 +1701,19 @@ fn an_approval_shows_each_roads_rate_and_flags_a_kind_above_the_ceiling() {
         .find(|road| road["road"] == "replication:orthogonal_signature")
         .unwrap();
     assert_eq!(road["error_ppm"].as_u64(), Some(rate));
-    assert_eq!(v["flags"], json!(["no_tool_checked_semantic_road"]));
+    assert_eq!(
+        v["flags"],
+        json!([
+            "no_tool_checked_semantic_road",
+            "judge_below_high_confidence_ready"
+        ])
+    );
     // The record the owner reads keeps the same rate.
     let queue = load_approval_queue(&root.join("project")).unwrap();
-    let approval = queue.pending_clear[0].model_approval.as_ref().unwrap();
+    let approval = queue.pending_needs_decision[0]
+        .model_approval
+        .as_ref()
+        .unwrap();
     assert_eq!(approval.road_error_ppm["orthogonal_signature"] as u64, rate);
 
     // A mission that makes the ceiling stricter than the measured bound flags the kind.
