@@ -153,6 +153,57 @@ fn utf8(p: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{} is not valid UTF-8", p.display()))
 }
 
+// Windows PowerShell 5.1 Join-Path cannot resolve verbatim paths.
+// Only remove the prefix if Win32 won't reinterpret the components.
+fn powershell_path(path: &Path) -> Result<String, String> {
+    let original = utf8(path)?;
+    let normalized = original.replace('/', "\\");
+    let invalid = || format!("unsupported Windows PowerShell path: {original}");
+    if normalized.starts_with(r"\\.\") || normalized.starts_with(r"\??\") {
+        return Err(invalid());
+    }
+    let Some(rest) = normalized.strip_prefix(r"\\?\") else {
+        return Ok(original);
+    };
+    let (result, components) = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        if !unc.trim_end_matches('\\').contains('\\') {
+            return Err(invalid());
+        }
+        (format!(r"\\{unc}"), unc)
+    } else if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        (rest.to_owned(), &rest[3..])
+    } else {
+        return Err(invalid());
+    };
+    for part in components.split_terminator('\\') {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.contains([':', '?', '*', '"', '<', '>', '|'])
+            || part.chars().any(char::is_control)
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || matches!(
+                port,
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            )
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(result)
+}
+
 impl Launcher for SelfTestLauncher {
     fn kind(&self) -> LauncherKind {
         LauncherKind::Selftest
@@ -164,20 +215,23 @@ impl Launcher for SelfTestLauncher {
             "-ExecutionPolicy".into(),
             "Bypass".into(),
             "-File".into(),
-            utf8(&self.script())?,
+            powershell_path(&self.script())?,
         ];
         if crate::mission::SELFTEST_GAMES.contains(&self.game_profile.as_str()) {
             args.extend(["-Game".to_owned(), self.game_profile.clone()]);
         } else {
-            args.extend(["-GameProfile".to_owned(), self.game_profile.clone()]);
+            args.extend([
+                "-GameProfile".to_owned(),
+                powershell_path(Path::new(&self.game_profile))?,
+            ]);
         }
         args.extend([
             "-GameDir".to_owned(),
-            utf8(req.install)?,
+            powershell_path(req.install)?,
             "-BinDir".to_owned(),
-            utf8(&self.bin_dir())?,
+            powershell_path(&self.bin_dir())?,
             "-OutDir".to_owned(),
-            utf8(req.out_dir)?,
+            powershell_path(req.out_dir)?,
             "-Scenario".to_owned(),
             "record".to_owned(),
             "-RecordMinutes".to_owned(),
@@ -378,6 +432,50 @@ mod tests {
             install: root,
             out_dir: out,
             minutes: 20,
+        }
+    }
+
+    #[test]
+    fn selftest_powershell_paths() {
+        let launcher = SelfTestLauncher {
+            shell: "powershell.exe".into(),
+            selftest: r"\\?\C:\Test bundle".into(),
+            game_profile: r"\\?\UNC\host\share\例.psd1".into(),
+        };
+        let root = Path::new(r"\\?\D:\Games\Example");
+        let out = Path::new(r"\\?\C:\私用/run/live");
+        let (_, args) = launcher
+            .command(&req(SessionKind::Watch, root, out))
+            .unwrap();
+        for pair in [
+            ["-File", r"C:\Test bundle\selftest.ps1"],
+            ["-BinDir", r"C:\Test bundle\bin"],
+            ["-GameProfile", r"\\host\share\例.psd1"],
+            ["-GameDir", r"D:\Games\Example"],
+            ["-OutDir", r"C:\私用\run\live"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}");
+        }
+        for path in [r"C:\Example/path", r"\\host\share\例", "relative/path"] {
+            assert_eq!(powershell_path(Path::new(path)).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn selftest_rejects_ambiguous_powershell_paths() {
+        for path in [
+            r"\\.\pipe\example",
+            r"\\?\GLOBALROOT\Device",
+            r"\\?\C:relative",
+            r"\\?\UNC\host\",
+            r"\\?\C:\dir. ",
+            r"\\?\C:\dir.",
+            r"\\?\C:\..\other",
+            r"\\?\C:\nul.txt",
+            r"\\?\C:\COM1",
+            r"\\?\UNC\host\share\file:stream",
+        ] {
+            assert!(powershell_path(Path::new(path)).is_err(), "{path}");
         }
     }
 
