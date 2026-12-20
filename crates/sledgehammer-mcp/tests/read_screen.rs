@@ -660,6 +660,45 @@ fn read_screen_reads_twice_agrees_on_a_known_screen_and_journals_digests() {
 }
 
 #[test]
+fn stop_during_final_status_refuses_agreement_and_preserves_hazard_cleanup() {
+    for hazard in [false, true] {
+        let mut fx = world(if hazard {
+            "stop-status-hazard"
+        } else {
+            "stop-status"
+        });
+        if hazard {
+            fx.game.with(|w| w.screen = "online");
+        }
+        let shots = if hazard { 1 } else { 2 };
+        let game = fx.game.clone();
+        let stop = fx.run_dir().join("stop");
+        let mut interrupted = false;
+        fx.server.set_live_link(Box::new(move |req| {
+            let reply = game.answer(req)?;
+            if !interrupted && req["cmd"] == "status" && reply["session"]["screenshots"] == shots {
+                fs::write(&stop, "synthetic stop during final status").unwrap();
+                interrupted = true;
+            }
+            Ok(reply)
+        }));
+        let why = fx.refused("read_screen", &json!({}));
+        assert!(why.contains("cancelled"), "{why}");
+        assert!(fx.run_dir().join("stop").exists());
+        assert_eq!(fx.helper_runs(), shots);
+        assert!(!fx.game.input_sent());
+        let entries = fx.journal();
+        assert!(entries
+            .iter()
+            .any(|e| e.step == "read_screen" && e.status == Status::Refused));
+        assert_eq!(entries.iter().any(|e| e.step == "hazard"), hazard);
+        if hazard {
+            assert!(fx.game.with(|w| w.ended));
+        }
+    }
+}
+
+#[test]
 fn no_input_before_a_known_screen_and_a_new_process_is_unknown_again() {
     let mut fx = world("input");
     let peek = json!({ "script": { "name": "peek", "steps": [{ "marker": "peek" }, { "press": "M" }, { "wait_ms": 200 }] } });

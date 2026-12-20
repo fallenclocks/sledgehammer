@@ -387,8 +387,10 @@ impl GoalsServer {
         let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait));
         // A game that no longer answers counts as another process: nothing is confirmed,
         // and a hazard the reads saw still ends the session.
-        let cancelled = eyes.cancelled;
-        let same_process = !cancelled && waited.is_ok() && pid_of(eyes.session).ok() == Some(pid);
+        let same_process =
+            !eyes.cancelled && waited.is_ok() && pid_of(eyes.session).ok() == Some(pid);
+        // The owner can halt the run while the final status request is in flight.
+        let cancelled = eyes.cancelled || (waited.is_ok() && eyes.keep_waiting().is_err());
         let waited = match waited {
             Ok(w) if !cancelled => w,
             _ => {
