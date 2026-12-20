@@ -113,7 +113,7 @@ fn the_owner_answers_a_consent_request_from_the_command_line() {
     let id = dir.id().to_owned();
 
     // Nothing to answer yet.
-    let out = autopilot(&w.root, &["consent", "--yes"]);
+    let out = autopilot(&w.root, &["consent", "--yes", "--request", "c1-7"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr(&out).contains("no open consent request"),
@@ -129,6 +129,11 @@ fn the_owner_answers_a_consent_request_from_the_command_line() {
     .unwrap();
     for (args, says) in [
         (&["consent"][..], "--yes or --no"),
+        (&["consent", "--yes"][..], "--request"),
+        (
+            &["consent", "--no", "--request", "stale"][..],
+            "no longer open",
+        ),
         (&["consent", "--yes", "--no"][..], "--yes or --no"),
         (
             &["consent", "--yes", "--by", "tool:desktop@1"][..],
@@ -149,7 +154,12 @@ fn the_owner_answers_a_consent_request_from_the_command_line() {
     }
     assert!(!consent::answer_path(&dir).exists());
 
-    let v = json_of(&autopilot(&w.root, &["consent", "--yes", "--run", &id]));
+    let status = json_of(&autopilot(&w.root, &["status", "--run", &id]));
+    assert_eq!(status["consent_request"]["id"], "c1-7");
+    let v = json_of(&autopilot(
+        &w.root,
+        &["consent", "--yes", "--run", &id, "--request", "c1-7"],
+    ));
     assert_eq!(v["request_id"], "c1-7", "{v}");
     assert_eq!(v["answer"], "yes");
     assert_eq!(v["by"], "person:owner");
@@ -162,7 +172,7 @@ fn the_owner_answers_a_consent_request_from_the_command_line() {
     assert_eq!(read.answer, consent::Answer::Yes);
 
     // One answer per request.
-    let again = autopilot(&w.root, &["consent", "--no"]);
+    let again = autopilot(&w.root, &["consent", "--no", "--request", "c1-7"]);
     assert_eq!(again.status.code(), Some(1));
     assert!(
         stderr(&again).contains("already has an answer"),
@@ -177,7 +187,10 @@ fn the_owner_answers_a_consent_request_from_the_command_line() {
         &request("c2-8", now - 10, now - 5),
     )
     .unwrap();
-    let late = autopilot(&w.root, &["consent", "--no", "--by", "the-owner"]);
+    let late = autopilot(
+        &w.root,
+        &["consent", "--no", "--by", "the-owner", "--request", "c2-8"],
+    );
     assert_eq!(late.status.code(), Some(1));
     assert!(stderr(&late).contains("expired"), "{}", stderr(&late));
     assert!(!consent::answer_path(&dir).exists());

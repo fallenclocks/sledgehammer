@@ -1509,9 +1509,10 @@ impl SimWorld {
         let (run_path, counted) = (run.dir().path().to_path_buf(), Arc::clone(&yeses));
         *clock.hook.lock().unwrap() = Some(Box::new(move |now| {
             let dir = RunDir::open(&run_path).unwrap();
-            if matches!(consent::read_request(&dir), Ok(Some(_))) {
+            if let Ok(Some(req)) = consent::read_request(&dir) {
                 let owner = Attestation::person("owner").unwrap();
-                if consent::answer_open_request(&dir, Answer::Yes, &owner, now).is_ok() {
+                if consent::answer_open_request(&dir, &req.id, Answer::Yes, &owner, || now).is_ok()
+                {
                     counted.fetch_add(1, Ordering::SeqCst);
                 }
             }

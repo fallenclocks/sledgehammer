@@ -5,7 +5,7 @@
 //! * `ask`: every launch and attach writes `<run>/consent-request.json`
 //!   ([`CONSENT_REQUEST_SCHEMA`]) and waits up to `[live] ask_wait_seconds` for
 //!   `<run>/consent-answer.json` ([`CONSENT_ANSWER_SCHEMA`]), which the owner writes with
-//!   `sledgehammer-autopilot consent --yes|--no` or from Desktop. Yes launches; no, no
+//!   `sledgehammer-autopilot consent --request <id> --yes|--no` or from Desktop. Yes launches; no, no
 //!   answer in time, an answer to another request or an answer that is not a person's
 //!   refuses. Both files are archived into `live/` once used.
 //! * `standing`: launches without asking only inside `[live] quiet_hours` (local time)
@@ -243,7 +243,7 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentAnswer {
-    /// [`CONSENT_ANSWER_SCHEMA`]; an answer written without it is read too.
+    /// Required [`CONSENT_ANSWER_SCHEMA`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// The request answered.
@@ -288,8 +288,11 @@ pub fn answer_path(dir: &RunDir) -> PathBuf {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
-    if std::fs::symlink_metadata(path).is_err() {
-        return Ok(None);
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(m) if !m.is_file() => return Err(format!("{} is not a regular file", path.display())),
+        Ok(_) => {}
     }
     let bytes = read_limited(path, MAX_FILE_BYTES)?;
     serde_json::from_slice(&bytes)
@@ -297,39 +300,91 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The open request, if there is one.
-///
-/// # Errors
-/// The file is there but cannot be read, or is not a request.
-pub fn read_request(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
-    let request: Option<ConsentRequest> = read_json(&request_path(dir))?;
-    if let Some(r) = &request {
-        if r.schema != CONSENT_REQUEST_SCHEMA {
-            return Err(format!(
-                "{REQUEST_FILE}: schema must be {CONSENT_REQUEST_SCHEMA}"
-            ));
+// Desktop takes the same exclusive lock. Never sleep for an owner while holding it.
+fn lock(dir: &RunDir) -> Result<crate::rundir::RunLock, String> {
+    let path = dir.path().join("consent.lock");
+    for _ in 0..100 {
+        if let Some(guard) = crate::rundir::try_lock_at(&path)? {
+            return Ok(guard);
         }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err("consent.lock is busy".into())
+}
+
+fn validate_request(r: &ConsentRequest) -> Result<(), String> {
+    if r.schema != CONSENT_REQUEST_SCHEMA
+        || r.session == 0
+        || r.created_ms >= r.expires_ms
+        || r.id.is_empty()
+        || r.expires_ms - r.created_ms > crate::mission::MAX_ASK_WAIT_SECONDS * 1000
+        || r.id.len() > 128
+        || !r
+            .id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        || r.game.trim().is_empty()
+        || r.basis == Basis::Standing
+    {
+        return Err(format!("{REQUEST_FILE}: invalid consent request"));
+    }
+    Ok(())
+}
+
+fn request_locked(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
+    let request = read_json(&request_path(dir))?;
+    if let Some(r) = &request {
+        validate_request(r)?;
     }
     Ok(request)
 }
 
-/// The answer, if there is one.
+/// Read a consistent snapshot of the open request.
 ///
 /// # Errors
-/// The file is there but cannot be read, or is not an answer.
-pub fn read_answer(dir: &RunDir) -> Result<Option<ConsentAnswer>, String> {
+/// The lock or request is inaccessible or the request is invalid.
+pub fn read_request(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
+    let _guard = lock(dir)?;
+    request_locked(dir)
+}
+
+fn answer_locked(dir: &RunDir) -> Result<Option<ConsentAnswer>, String> {
     let answer: Option<ConsentAnswer> = read_json(&answer_path(dir))?;
     if let Some(a) = &answer {
-        if a.schema
-            .as_deref()
-            .is_some_and(|s| s != CONSENT_ANSWER_SCHEMA)
-        {
+        if a.schema.as_deref() != Some(CONSENT_ANSWER_SCHEMA) {
             return Err(format!(
                 "{ANSWER_FILE}: schema must be {CONSENT_ANSWER_SCHEMA}"
             ));
         }
+        person(&a.by)?;
     }
     Ok(answer)
+}
+
+/// Read an answer under the shared consent protocol.
+///
+/// # Errors
+/// The lock or answer is inaccessible or the answer is invalid.
+pub fn read_answer(dir: &RunDir) -> Result<Option<ConsentAnswer>, String> {
+    let _guard = lock(dir)?;
+    answer_locked(dir)
+}
+
+fn interrupted(dir: &RunDir) -> bool {
+    let flags = dir.flags();
+    flags.stop || flags.pause
+}
+
+/// A request still awaiting an answer, including expired requests for reporting.
+///
+/// # Errors
+/// The lock or either consent file is inaccessible or malformed.
+pub fn unanswered(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
+    let _guard = lock(dir)?;
+    if interrupted(dir) || answer_locked(dir)?.is_some() {
+        return Ok(None);
+    }
+    request_locked(dir)
 }
 
 /// Who answers when the command line names no one.
@@ -378,28 +433,34 @@ pub fn person_from_cli(by: &str) -> Result<Attestation, String> {
 /// person, or the file cannot be written.
 pub fn answer_open_request(
     dir: &RunDir,
+    expected_id: &str,
     answer: Answer,
     who: &Attestation,
-    now_ms: u64,
+    now: impl Fn() -> u64,
 ) -> Result<(ConsentRequest, ConsentAnswer), String> {
     if who.form() != AttestationForm::Person {
         return Err(format!(
             "only a person answers a consent request, not '{who}'"
         ));
     }
-    let request = read_request(dir)?.ok_or_else(|| {
+    let _guard = lock(dir)?;
+    let request = request_locked(dir)?.ok_or_else(|| {
         format!(
             "run {} has no open consent request: nothing waits for an answer",
             dir.id()
         )
     })?;
-    if now_ms >= request.expires_ms {
+    if expected_id != request.id || interrupted(dir) {
+        return Err("the requested consent is no longer open".into());
+    }
+    let now_ms = now();
+    if now_ms < request.created_ms || now_ms >= request.expires_ms {
         return Err(format!(
             "consent request {} expired; the run went on without launching",
             request.id
         ));
     }
-    if std::fs::symlink_metadata(answer_path(dir)).is_ok() {
+    if answer_locked(dir)?.is_some() {
         return Err(format!(
             "consent request {} already has an answer in {ANSWER_FILE}",
             request.id
@@ -412,7 +473,16 @@ pub fn answer_open_request(
         by: who.to_string(),
         at_ms: now_ms,
     };
-    write_json_atomic(&answer_path(dir), &written)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir.path()).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut staged, &written).map_err(|e| e.to_string())?;
+    staged.as_file().sync_all().map_err(|e| e.to_string())?;
+    let publication = now();
+    if publication < now_ms || publication >= request.expires_ms || interrupted(dir) {
+        return Err("consent closed before publication".into());
+    }
+    staged
+        .persist_noclobber(answer_path(dir))
+        .map_err(|e| e.to_string())?;
     Ok((request, written))
 }
 
@@ -441,44 +511,67 @@ pub fn ask_and_wait(
     clock: &dyn Clock,
     archive: &Path,
 ) -> Result<Asked, String> {
-    let answer_file = answer_path(dir);
-    if std::fs::symlink_metadata(&answer_file).is_ok() {
-        std::fs::remove_file(&answer_file)
-            .map_err(|e| format!("{}: {e}", answer_file.display()))?;
-    }
-    write_json_atomic(&request_path(dir), &request)?;
-    let (answer, granted, why) = loop {
-        match read_answer(dir) {
-            Err(e) => break (None, false, format!("the answer cannot be read: {e}")),
-            Ok(Some(a)) => {
-                let (granted, why) = judge(&request, &a);
-                break (Some(a), granted, why);
-            }
-            Ok(None) => {}
+    validate_request(&request)?;
+    {
+        let _guard = lock(dir)?;
+        if request_locked(dir)?.is_some() {
+            return Err("another consent request is still open".into());
         }
-        if clock.now_ms() >= request.expires_ms {
-            break (
+        std::fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+        for suffix in ["request", "answer"] {
+            let path = archive.join(format!("consent-{}.{suffix}.json", request.id));
+            if path.try_exists().map_err(|e| e.to_string())? {
+                return Err("consent request ID already used".into());
+            }
+        }
+        match std::fs::remove_file(answer_path(dir)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        write_json_atomic(&request_path(dir), &request)?;
+    }
+    loop {
+        let guard = lock(dir)?;
+        if request_locked(dir)?.as_ref() != Some(&request) {
+            return Err("consent request changed while waiting".into());
+        }
+        let answer = answer_locked(dir);
+        let now = clock.now_ms();
+        let (answer, granted, why) = if interrupted(dir) {
+            (None, false, "owner paused or stopped the run".into())
+        } else if now < request.created_ms || now >= request.expires_ms {
+            (
                 None,
                 false,
-                format!(
-                    "no answer within {} s: the request lapsed",
-                    request.expires_ms.saturating_sub(request.created_ms) / 1000
-                ),
-            );
-        }
-        clock.sleep(POLL);
-    };
-    archive_files(dir, &request.id, archive);
-    Ok(Asked {
-        request,
-        answer,
-        granted,
-        why,
-    })
+                "the request lapsed or the clock moved backwards".into(),
+            )
+        } else {
+            match answer {
+                Err(e) => (None, false, format!("the answer cannot be read: {e}")),
+                Ok(Some(a)) => {
+                    let (granted, why) = judge(&request, &a, now);
+                    (Some(a), granted, why)
+                }
+                Ok(None) => {
+                    drop(guard);
+                    clock.sleep(POLL.min(Duration::from_millis(request.expires_ms - now)));
+                    continue;
+                }
+            }
+        };
+        archive_files(dir, &request.id, archive)?;
+        return Ok(Asked {
+            request,
+            answer,
+            granted,
+            why,
+        });
+    }
 }
 
 /// Whether `a` grants `request`, and why.
-fn judge(request: &ConsentRequest, a: &ConsentAnswer) -> (bool, String) {
+fn judge(request: &ConsentRequest, a: &ConsentAnswer, now: u64) -> (bool, String) {
     if a.request_id != request.id {
         return (
             false,
@@ -491,7 +584,7 @@ fn judge(request: &ConsentRequest, a: &ConsentAnswer) -> (bool, String) {
     if let Err(e) = person(&a.by) {
         return (false, e);
     }
-    if a.at_ms > request.expires_ms {
+    if a.at_ms >= request.expires_ms || now >= request.expires_ms {
         return (
             false,
             format!(
@@ -500,35 +593,26 @@ fn judge(request: &ConsentRequest, a: &ConsentAnswer) -> (bool, String) {
             ),
         );
     }
+    if a.at_ms < request.created_ms || a.at_ms > now {
+        return (false, "answer time outside the request window".into());
+    }
     match a.answer {
         Answer::Yes => (true, format!("{} said yes", a.by)),
         Answer::No => (false, format!("{} said no", a.by)),
     }
 }
 
-/// Moves the request and the answer into `archive` as `consent-<id>.request.json` and
-/// `consent-<id>.answer.json`; a file that cannot be moved is removed.
-fn archive_files(dir: &RunDir, id: &str, archive: &Path) {
-    let _ = std::fs::create_dir_all(archive);
-    let safe: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+// The caller holds consent.lock until both files have been archived.
+fn archive_files(dir: &RunDir, id: &str, archive: &Path) -> Result<(), String> {
     for (from, suffix) in [(request_path(dir), "request"), (answer_path(dir), "answer")] {
-        if std::fs::symlink_metadata(&from).is_err() {
-            continue;
-        }
-        let to = archive.join(format!("consent-{safe}.{suffix}.json"));
-        if std::fs::rename(&from, &to).is_err() {
-            let _ = std::fs::remove_file(&from);
+        let to = archive.join(format!("consent-{id}.{suffix}.json"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if suffix == "answer" && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", from.display())),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -618,5 +702,104 @@ mod tests {
         );
         assert!(person_from_cli("model:x").is_err());
         assert!(person_from_cli("agent:x").is_err());
+    }
+
+    fn question() -> ConsentRequest {
+        ConsentRequest {
+            schema: CONSENT_REQUEST_SCHEMA.into(),
+            id: "c1-10".into(),
+            created_ms: 10,
+            expires_ms: 20,
+            session: 1,
+            kind: SessionKind::Trace,
+            game: "Fixture".into(),
+            reason: "test".into(),
+            launch_conditions: vec![],
+            basis: Basis::Ask,
+        }
+    }
+
+    #[test]
+    fn only_timely_answers_to_the_displayed_question_count() {
+        let r = question();
+        let mut a = ConsentAnswer {
+            schema: Some(CONSENT_ANSWER_SCHEMA.into()),
+            request_id: r.id.clone(),
+            answer: Answer::Yes,
+            by: DEFAULT_BY.into(),
+            at_ms: 10,
+        };
+        assert!(judge(&r, &a, 10).0);
+        for (at, now) in [(9, 10), (11, 10), (20, 20), (19, 20), (19, 21)] {
+            a.at_ms = at;
+            assert!(!judge(&r, &a, now).0);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        write_json_atomic(&request_path(&dir), &r).unwrap();
+        let owner = person(DEFAULT_BY).unwrap();
+        assert!(answer_open_request(&dir, "stale", Answer::Yes, &owner, || 10).is_err());
+        let now = std::cell::Cell::new(19);
+        assert!(answer_open_request(&dir, &r.id, Answer::Yes, &owner, || now.replace(20)).is_err());
+        assert!(!answer_path(&dir).exists());
+        a.schema = None;
+        write_json_atomic(&answer_path(&dir), &a).unwrap();
+        assert!(read_answer(&dir).is_err());
+        assert!(answer_open_request(&dir, &r.id, Answer::Yes, &owner, || 10).is_err());
+    }
+
+    #[test]
+    fn competing_answers_publish_exactly_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        let r = question();
+        write_json_atomic(&request_path(&dir), &r).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let publish = |answer| {
+            barrier.wait();
+            answer_open_request(&dir, &r.id, answer, &person(DEFAULT_BY).unwrap(), || 10)
+        };
+        std::thread::scope(|scope| {
+            let yes = scope.spawn(|| publish(Answer::Yes));
+            let no = publish(Answer::No);
+            let yes = yes.join().unwrap();
+            assert_ne!(yes.is_ok(), no.is_ok());
+            assert_eq!(read_answer(&dir).unwrap().unwrap(), yes.or(no).unwrap().1);
+        });
+    }
+
+    struct Interrupt {
+        dir: RunDir,
+        flag: crate::rundir::Flag,
+    }
+    impl Clock for Interrupt {
+        fn now_ms(&self) -> u64 {
+            10
+        }
+        fn local_minutes(&self) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn sleep(&self, _: Duration) {
+            assert!(read_request(&self.dir).unwrap().is_some());
+            self.dir.set_flag(self.flag, "fixture").unwrap();
+        }
+    }
+
+    #[test]
+    fn owner_interrupt_closes_request_and_prevents_id_reuse() {
+        use crate::rundir::Flag;
+        for flag in [Flag::Stop, Flag::Pause] {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = Interrupt {
+                dir: RunDir::create(tmp.path(), None).unwrap(),
+                flag,
+            };
+            let dir = &clock.dir;
+            let archive = dir.path().join("live");
+            let asked = ask_and_wait(dir, question(), &clock, &archive).unwrap();
+            assert!(!asked.granted);
+            assert!(read_request(dir).unwrap().is_none());
+            assert!(ask_and_wait(dir, question(), &clock, &archive).is_err());
+        }
     }
 }

@@ -79,7 +79,9 @@ impl Owner {
                     if answered.as_deref() != Some(req.id.as_str()) {
                         before(req.kind);
                         let now = sledgehammer_autopilot::now_ms();
-                        if consent::answer_open_request(&dir, Answer::Yes, &owner, now).is_ok() {
+                        if consent::answer_open_request(&dir, &req.id, Answer::Yes, &owner, || now)
+                            .is_ok()
+                        {
                             yeses.push(req.kind.as_str().to_owned());
                             answered = Some(req.id.clone());
                         }

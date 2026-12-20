@@ -520,7 +520,7 @@ fn live_section(dir: &RunDir, now_ms: u64, entries: &[Entry]) -> Option<LiveSect
         ),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let (consent_request, request_error) = match crate::consent::read_request(dir) {
+    let (consent_request, request_error) = match crate::consent::unanswered(dir) {
         Ok(r) => (
             r.map(|r| ConsentRequestRow {
                 expired: now_ms >= r.expires_ms,
@@ -1062,7 +1062,7 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
                 )
             } else {
                 format!(
-                    "Consent request {} waits for your answer: sledgehammer-autopilot consent --yes or --no.",
+                    "Consent request {0} waits for your answer: sledgehammer-autopilot consent --request {0} --yes or --no.",
                     r.id
                 )
             });

@@ -66,7 +66,7 @@ commands:
   revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
           the owner reverts the model's approval of a goal: the goal is held, the revert
           is recorded, and the game's clean runs reset to zero
-  consent --yes | --no [--mission <file>] [--run <id>] [--by <label>]
+  consent --request <id> --yes | --no [--mission <file>] [--run <id>] [--by <label>]
           answer the run's open request to launch or attach to the game (default by
           person:owner); an expired or answered request cannot be answered
   supervised --pass | --fail [--note <text>] [--mission <file>] [--run <id>] [--by <label>]
@@ -151,6 +151,7 @@ struct Opts {
     goal: Option<String>,
     reason: Option<String>,
     by: Option<String>,
+    request: Option<String>,
     out: Option<PathBuf>,
     check: bool,
     rates: bool,
@@ -202,6 +203,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--force" => o.force = true,
             "--goal" => o.goal = Some(value()?),
             "--reason" => o.reason = Some(value()?),
+            "--request" => o.request = Some(value()?),
             "--by" => o.by = Some(value()?),
             "--out" => o.out = Some(PathBuf::from(value()?)),
             "--check" => o.check = true,
@@ -600,6 +602,7 @@ fn status(args: &[String]) -> Result<i32, String> {
         "stage": state.stage,
         "reason": state.reason,
         "driver_running": driven,
+        "consent_request": consent::unanswered(&dir)?.filter(|r| (r.created_ms..r.expires_ms).contains(&crate::now_ms())),
         "flags": flags,
         "spend_usd": summary.cost_usd(),
         "cap_usd": run_mission.settings.model_usd,
@@ -717,7 +720,10 @@ fn trust_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn consent_command(args: &[String]) -> Result<i32, String> {
-    let o = parse(args, &["--mission", "--run", "--yes", "--no", "--by"])?;
+    let o = parse(
+        args,
+        &["--mission", "--run", "--yes", "--no", "--by", "--request"],
+    )?;
     let answer = match (o.yes, o.no) {
         (true, false) => consent::Answer::Yes,
         (false, true) => consent::Answer::No,
@@ -725,7 +731,12 @@ fn consent_command(args: &[String]) -> Result<i32, String> {
     };
     let who = consent::person_from_cli(o.by.as_deref().unwrap_or(consent::DEFAULT_BY))?;
     let (_, dir) = pick_run(&o)?;
-    let (request, written) = consent::answer_open_request(&dir, answer, &who, crate::now_ms())?;
+    let expected = o
+        .request
+        .as_deref()
+        .ok_or("consent needs --request <id> from status")?;
+    let (request, written) =
+        consent::answer_open_request(&dir, expected, answer, &who, crate::now_ms)?;
     print(&json!({
         "run_id": dir.id(),
         "request_id": request.id,

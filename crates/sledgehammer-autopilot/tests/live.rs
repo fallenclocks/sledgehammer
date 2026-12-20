@@ -329,7 +329,9 @@ impl Live {
             };
             let request: Value = serde_json::from_str(&text).unwrap();
             log.lock().unwrap().push(request.clone());
-            fs::write(&answer, serde_json::to_vec(&make(&request, now)).unwrap()).unwrap();
+            let mut reply = make(&request, now);
+            reply["schema"] = json!(consent::CONSENT_ANSWER_SCHEMA);
+            fs::write(&answer, serde_json::to_vec(&reply).unwrap()).unwrap();
         });
         seen
     }

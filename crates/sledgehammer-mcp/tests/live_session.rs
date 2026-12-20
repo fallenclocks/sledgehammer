@@ -250,9 +250,9 @@ fn owner_says_yes(clock: &FakeClock, run: &Path) {
     let run = run.to_path_buf();
     *clock.hook.lock().unwrap() = Some(Box::new(move |now| {
         let dir = RunDir::open(&run).unwrap();
-        if matches!(consent::read_request(&dir), Ok(Some(_))) {
+        if let Ok(Some(req)) = consent::read_request(&dir) {
             let owner = Attestation::person("owner").unwrap();
-            let _ = consent::answer_open_request(&dir, Answer::Yes, &owner, now);
+            let _ = consent::answer_open_request(&dir, &req.id, Answer::Yes, &owner, || now);
         }
     }));
 }
