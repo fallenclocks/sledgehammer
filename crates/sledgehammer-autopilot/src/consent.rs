@@ -682,8 +682,11 @@ fn judge(request: &ConsentRequest, a: &ConsentAnswer, now: u64) -> (bool, String
 #[cfg(windows)]
 fn hold_archive(path: &Path) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
+    // Metadata-only handles do not enforce delete sharing on Windows.
+    const FILE_LIST_DIRECTORY: u32 = 0x01;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
     let handle = std::fs::OpenOptions::new()
-        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
         .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
         .share_mode(3)
         .open(path)
@@ -744,6 +747,20 @@ fn archive_files(dir: &RunDir, id: &str, archive: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_guard_blocks_archive_rename_until_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let moved = tmp.path().join("moved");
+        std::fs::create_dir(&archive).unwrap();
+        let guard = hold_archive(&archive).unwrap();
+        let error = std::fs::rename(&archive, &moved).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        drop(guard);
+        std::fs::rename(archive, moved).unwrap();
+    }
 
     struct At(u32);
 

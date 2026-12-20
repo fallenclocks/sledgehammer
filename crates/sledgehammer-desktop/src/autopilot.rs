@@ -132,6 +132,8 @@ fn guard_control_dir(dir: &Path) -> std::io::Result<Vec<File>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        // Metadata-only handles do not enforce delete sharing on Windows.
+        const FILE_LIST_DIRECTORY: u32 = 0x01;
         const FILE_READ_ATTRIBUTES: u32 = 0x80;
         const FILE_SHARE_READ_WRITE: u32 = 0x3;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -140,7 +142,7 @@ fn guard_control_dir(dir: &Path) -> std::io::Result<Vec<File>> {
         let mut guards = Vec::new();
         for parent in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let file = OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(parent)?;
@@ -1656,6 +1658,29 @@ pub fn utc_text(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_guard_blocks_run_and_ancestor_rename_until_release() {
+        for ancestor in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parent = tmp.path().join("runs");
+            let run = parent.join("run");
+            fs::create_dir_all(&run).unwrap();
+            let target = if ancestor { &parent } else { &run };
+            let moved = tmp.path().join("moved");
+            let mut guards = guard_control_dir(&run).unwrap();
+            if ancestor {
+                // An open child can independently block its parent's rename.
+                drop(guards.pop().unwrap());
+                fs::remove_dir(&run).unwrap();
+            }
+            let error = fs::rename(target, &moved).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32));
+            drop(guards);
+            fs::rename(target, moved).unwrap();
+        }
+    }
 
     #[test]
     fn times_are_utc_text() {
