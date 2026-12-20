@@ -422,6 +422,7 @@ mod host {
         let money = args.money.map(crate::money::leak);
         let dx12 = graphics.insert(WarpDx12Harness::create(money)?);
         if let Some(money) = money {
+            crate::money::register_hud();
             print_money_start(money)?;
         }
         if args.show {

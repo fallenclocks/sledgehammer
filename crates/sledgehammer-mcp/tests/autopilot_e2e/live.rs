@@ -28,13 +28,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sledgehammer_autopilot::consent::{self, Answer};
 use sledgehammer_autopilot::harness::{Run, RunEnd};
+use sledgehammer_autopilot::harvest::{file_path, HarvestFile};
 use sledgehammer_autopilot::launch::SessionKind;
 use sledgehammer_autopilot::live_session::{self, SessionRecord};
 use sledgehammer_autopilot::mission::Mission;
 use sledgehammer_autopilot::rundir::RunDir;
 use sledgehammer_discover::attest::Attestation;
+use sledgehammer_discover::catalog::EntryName;
 use sledgehammer_discover::goals::{open_or_init_project, save_to_project, StarterPackId};
 use sledgehammer_discover::offline::{run as run_offline, Options as OfflineOptions};
+use sledgehammer_discover::project::Project;
 use sledgehammer_discover::run_directions::Directions;
 
 use crate::checks::{self, Snapshot};
@@ -763,6 +766,21 @@ pub fn live_dummy_host() {
     let (_tmp, root) = world_dir("the dummy host's live run");
     let project = root.join("project");
     build_project(&game_dir, &exe, &project, &directions);
+    // The host registers its HUD functions only after startup. Check the real
+    // offline baseline before the run, then bind the merged file to this build.
+    let offline = Project::open(&project)
+        .unwrap()
+        .main_index(&project)
+        .unwrap();
+    let spend_name = EntryName::Text("DummyMoneySpendEffect".into());
+    assert!(!offline
+        .harvest
+        .catalog
+        .registries
+        .iter()
+        .flat_map(|r| &r.entries)
+        .any(|e| e.name == spend_name));
+    let build = offline.sha256;
     let saves = root.join("saves");
     fs::create_dir_all(&saves).unwrap();
     fs::write(saves.join("slot.sav"), b"slot").unwrap();
@@ -870,15 +888,31 @@ pub fn live_dummy_host() {
         summary.push(format!("action hunt not confirmed ({action_words})"));
     }
 
-    // The harvest merged, with call edges or names the file does not hold.
+    // The live registry must name the spend effect logged by this harvest session.
     let (harvest_ok, harvest_words) = part(&seen, "harvest");
     assert!(harvest_ok, "the harvest stopped: {harvest_words}");
     let h = answer(&seen, "harvest");
     assert!(h["harvest_files_merged"].as_u64() >= Some(1), "{h}");
-    let grew = |k: &str| h["after"][k].as_u64() > h["before"][k].as_u64();
+    assert_eq!(h["harvest_files_skipped"], 0, "{h}");
+    assert_eq!(h["earlier_harvests_merged"], 0, "{h}");
+    let before = h["before"]["registries"].as_u64().unwrap();
+    let after = h["after"]["registries"].as_u64().unwrap();
+    assert!(after > before, "{h}");
+    let effect = logs
+        .iter()
+        .find(|(n, _)| h["session"] == *n)
+        .and_then(|(_, log)| log.effect_rva)
+        .expect("the harvest host logged its spend effect");
+    let merged = HarvestFile::read(&file_path(&run_dir, &build), &build).unwrap();
     assert!(
-        grew("call_edges") || grew("strings") || grew("classes") || grew("registries"),
-        "{h}"
+        merged
+            .harvest
+            .catalog
+            .registries
+            .iter()
+            .flat_map(|r| &r.entries)
+            .any(|e| e.name == spend_name && u64::from(e.target.0) == effect),
+        "the harvested HUD registry must map the spend label to the host's effect"
     );
     summary.push(format!(
         "harvest merged {} file(s)",

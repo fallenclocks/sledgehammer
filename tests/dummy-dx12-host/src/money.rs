@@ -29,7 +29,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fmt;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most money `--money` takes: four digits.
@@ -55,6 +55,37 @@ pub const EFFECT_WORK: Duration = Duration::from_millis(3);
 const EFFECT_BATCH: u32 = 1024;
 /// What every line of the host starts with.
 const PREFIX: &str = "dummy-dx12-host: ";
+
+// A small runtime registry for the real recorder to discover. Both the names and
+// the aligned (name, function) pairs live in the host image, not on the heap. The
+// file contains only zeroes here. Each name starts and ends next to a NUL.
+const ROWS: usize = 8;
+static NAMES: [[AtomicU8; 32]; ROWS] = [const { [const { AtomicU8::new(0) }; 32] }; ROWS];
+static REGISTRY: [[AtomicUsize; 2]; ROWS] = [const { [const { AtomicUsize::new(0) }; 2] }; ROWS];
+
+/// Build the money HUD's name table before the first frame, including in harvest runs.
+pub fn register_hud() {
+    let handlers = [
+        ("SpendEffect", spend_effect as *const ()),
+        ("LookEffect", look_effect as *const ()),
+        ("Spend", spend as *const ()),
+        ("Bands", bands_rgb as *const ()),
+        ("Colours", band_colours as *const ()),
+        ("StartLine", start_line as *const ()),
+        ("ChangeLine", change_line as *const ()),
+        ("EffectLine", effect_line as *const ()),
+    ];
+    for ((suffix, target), (name, row)) in handlers.into_iter().zip(NAMES.iter().zip(&REGISTRY)) {
+        let label = format!("DummyMoney{suffix}");
+        for (slot, byte) in name[1..31].iter().zip(label.bytes()) {
+            slot.store(byte, Ordering::Relaxed);
+        }
+        row[0].store(name[1..].as_ptr() as usize, Ordering::Relaxed);
+        row[1].store(target as usize, Ordering::Relaxed);
+    }
+    // The consumer is the recorder, outside the compiler's view.
+    std::hint::black_box((&NAMES, &REGISTRY));
+}
 
 /// Puts the money in a heap allocation of its own for the rest of the process: a memory
 /// scan finds it in private memory, and every frame reads it from there.
@@ -349,6 +380,37 @@ pub fn look_effect() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harvest_registry_is_built_at_startup_with_the_spend_effect() {
+        assert!(REGISTRY
+            .iter()
+            .flatten()
+            .all(|slot| slot.load(Ordering::Relaxed) == 0));
+        register_hud();
+        assert_eq!(
+            std::mem::size_of_val(&REGISTRY[0]),
+            2 * std::mem::size_of::<usize>()
+        );
+        let mut labels = std::collections::BTreeSet::new();
+        for (name, row) in NAMES.iter().zip(&REGISTRY) {
+            assert_eq!(row[0].load(Ordering::Relaxed), name[1..].as_ptr() as usize);
+            assert_ne!(row[1].load(Ordering::Relaxed), 0);
+            let bytes = name.each_ref().map(|b| b.load(Ordering::Relaxed));
+            assert_eq!(bytes[0], 0);
+            let label = std::ffi::CStr::from_bytes_until_nul(&bytes[1..])
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(label.starts_with("DummyMoney"));
+            assert!(labels.insert(label.to_owned()));
+        }
+        assert!(labels.contains("DummyMoneySpendEffect"));
+        assert_eq!(
+            REGISTRY[0][1].load(Ordering::Relaxed),
+            spend_effect as *const () as usize
+        );
+    }
 
     fn rgb(colour: [f32; 4]) -> [u8; 3] {
         let level = |v: f32| (v * 255.0).round() as u8;
