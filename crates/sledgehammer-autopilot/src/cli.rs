@@ -32,7 +32,7 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
-  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--json]
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--json]
           prepare a private offline goals project and print next steps
           default .sledgehammer-local/games under the current directory
           when inside the install, set --workspace to a folder outside it
@@ -111,6 +111,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 struct Opts {
     workspace: Option<PathBuf>,
     candidate_offset: Option<usize>,
+    question: Option<String>,
     mission: Option<PathBuf>,
     exe: Option<String>,
     project: Option<String>,
@@ -149,6 +150,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
         };
         match flag {
             "--mission" => o.mission = Some(PathBuf::from(value()?)),
+            "--question" => o.question = Some(value()?),
             "--candidate-offset" => {
                 o.candidate_offset = Some(
                     value()?
@@ -250,10 +252,22 @@ fn game(args: &[String]) -> Result<i32, String> {
     }
     let opts = parse(
         flags,
-        &["--exe", "--workspace", "--json", "--candidate-offset"],
+        &[
+            "--exe",
+            "--workspace",
+            "--json",
+            "--candidate-offset",
+            "--question",
+        ],
     )?;
     if opts.exe.is_some() && opts.candidate_offset.is_some() {
         return Err("--exe and --candidate-offset cannot go together".into());
+    }
+    if let Some(question) = &opts.question {
+        sledgehammer_discover::goals_ops::validate_focus_question(question)?;
+        if opts.candidate_offset.is_some() {
+            return Err("--question and --candidate-offset cannot go together".into());
+        }
     }
     let prep = crate::game::prepare_page(
         Path::new(root),
@@ -286,8 +300,25 @@ fn game(args: &[String]) -> Result<i32, String> {
     }
     output["local"] = prep.local;
     if let Some(ready) = prep.ready {
-        let game = ready.mission.game;
-        if let Some(id) = output["next_goals"][0]["id"].as_str() {
+        let game = &ready.mission.game;
+        if let Some(question) = opts.question {
+            use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+            let _lock = ready
+                .run_dir
+                .try_lock_mcp()?
+                .ok_or("game tools already active")?;
+            ready.require_active()?;
+            let mut config = GoalWorkspaceConfig::offline(game.project.clone());
+            config.redact = true;
+            config.exe_path = Some(game.exe.clone());
+            let mut workspace = GoalWorkspace::open(config)?;
+            output["focus"] = ready.focus(&mut workspace, &question)?;
+            crate::game::refresh_summary(&mut output, &ready)?;
+        }
+        let id = output["focus"]["goal_id"]
+            .as_str()
+            .or_else(|| output["next_goals"][0]["id"].as_str());
+        if let Some(id) = id.filter(|_| output["status"] == "ready") {
             if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
                 output["next_argv"] = json!([
                     discover,

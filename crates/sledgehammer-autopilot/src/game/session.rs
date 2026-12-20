@@ -1,0 +1,110 @@
+use super::*;
+use sledgehammer_discover::goals_ops::{validate_focus_question, GoalWorkspace};
+
+impl ReadyGame {
+    /// Digest of the executable and bounded companion selection.
+    #[must_use]
+    pub fn installation_digest(&self) -> &str {
+        self.set.digest()
+    }
+
+    /// Companion findings from the checked first pass.
+    #[must_use]
+    pub const fn modules(&self) -> &modules::ModuleReport {
+        &self.report
+    }
+
+    /// Validate the current offline installation, project and run.
+    /// # Errors
+    /// Returns a redacted error when the session must be reopened.
+    pub fn check_current(&self) -> Result<(), String> {
+        self.validate().map_err(|_| STALE_SESSION.into())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let m = &self.mission;
+        let game = &m.game;
+        let root = m.install_root();
+        let relative = game.exe.strip_prefix(&root).map_err(|_| "exe")?;
+        let build = &self.recon.exe_sha256;
+        if self.recon.refuses_all().is_some()
+            || build_digest(&root, relative)? != *build
+            || !self.set.is_current()
+            || folder_project(
+                &root,
+                &game.exe,
+                self.installation_digest(),
+                game.project.parent().ok_or("project")?,
+            )? != game.project
+            || offline(&root, &game.exe, &game.project)? != *m
+            || existing(m)?.as_ref() != Some(&self.run_dir)
+            || self.run_dir.read_state()?.status != RunStatus::Finished
+            || recon::read_recon(&self.run_dir.recon_path())?.exe_sha256 != *build
+        {
+            return Err("session".into());
+        }
+        let project = Project::open(&game.project)?;
+        let cat = load_from_project(&game.project)?.ok_or("goals")?;
+        if project.main_sha256 != *build
+            || project.revision != self.revision
+            || cat.build != *build
+            || cat.project_revision.as_ref() != Some(&self.revision)
+        {
+            return Err("project".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_active(&self) -> Result<(), String> {
+        match halted(&self.run_dir) {
+            Ok(None) => Ok(()),
+            _ => Err("Offline work halted.".into()),
+        }
+    }
+
+    /// Refresh the private inventory from current evidence.
+    /// # Errors
+    /// Refuses stale or halted sessions.
+    pub fn inventory(&self) -> Result<capabilities::Inventory, String> {
+        self.require_active()?;
+        self.check_current()?;
+        self.require_active()?;
+        let snapshot = capabilities::refresh(self)?;
+        self.require_active()?;
+        Ok(snapshot)
+    }
+
+    /// Focus a redacted, offline workspace under the caller's writer lock.
+    /// # Errors
+    /// Refuses stale, protected, halted or mismatched sessions.
+    pub fn focus(&self, workspace: &mut GoalWorkspace, question: &str) -> Result<Value, String> {
+        validate_focus_question(question)?;
+        self.require_active()?;
+        self.check_current()?;
+        if !workspace.redact()
+            || workspace.project_dir() != self.mission.game.project
+            || workspace.build() != self.recon.exe_sha256
+            || workspace.revision() != self.revision
+            || !self.recon.opaque_ranges.is_empty()
+            || !self.recon.identify.code.readable_on_disk
+        {
+            return Err("Focus unavailable for this workspace.".into());
+        }
+        self.require_active()?;
+        let mut value = workspace
+            .focus_goal(question)
+            .map_err(|_| "Could not focus this goal.")?;
+        let goal = workspace
+            .catalog_mut()
+            .get(value["goal_id"].as_str().ok_or("Missing goal.")?)
+            .ok_or("Unknown goal.")?;
+        Fence::new(&self.mission, &self.recon, &self.mission.game.project)
+            .check_goal(goal)
+            .map_err(|_| "Protected goal.")?;
+        value["build"] = json!(self.recon.exe_sha256);
+        value["installation_digest"] = json!(self.installation_digest());
+        value["module_id"] = json!("main");
+        self.require_active()?;
+        Ok(value)
+    }
+}

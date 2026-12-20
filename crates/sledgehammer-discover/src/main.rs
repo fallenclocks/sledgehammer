@@ -220,7 +220,7 @@ Private offline projects (share only the report's counts.json):
                                         approval-decide, watch, trace, plan, export-preview,
                                         export, sync-preview, sync-apply, agent-prompt,
                                         approve, hold (use `goals --help`)
-  game <directory> [--exe <path>] [--workspace <base>] [--candidate-offset <N>]
+  game <directory> [--exe <path>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>]
                                         find the game, index it offline and return the
                                         next steps for the calling AI (requires autopilot)
   autopilot <game|init|plan|run|status|pause|stop|report> [...]

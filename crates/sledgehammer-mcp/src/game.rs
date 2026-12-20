@@ -7,16 +7,21 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::{
     fence::Fence,
-    game::{prepare_page, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA},
+    game::{
+        prepare_page_pinned, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA,
+        STALE_SESSION,
+    },
     rundir::{RunLock, RunStatus},
 };
+
+mod discovery;
 
 use crate::goals_server::{offline_tools, GoalsConfig, GoalsServer};
 
 /// Directory mode has no project, live, or backend options.
 pub const USAGE: &str =
     "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|antigravity|generic]";
-const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
+const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, use game_focus for a private question or goal ID, game_inventory for capability pages and game_module for companion-only evidence. All ordinary goal tools use the main EXE only. Never transfer a companion RVA to a goal. Reconnect if stale. Then follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
 const STRATEGIES: [&str; 3] = ["struct_slice", "orthogonal_signature", "rival_elimination"];
 
 fn tools() -> Value {
@@ -27,6 +32,7 @@ fn tools() -> Value {
             "exe":{"type":"string","minLength":1,"description":"Relative executable option returned by needs_exe."}
         }, "additionalProperties":false}
     })];
+    tools.extend(discovery::tools());
     for mut tool in offline_tools(true) {
         match tool["name"].as_str().unwrap_or_default() {
             "goals_list" | "anchor_search" | "function_inspect" | "struct_slice" => {}
@@ -47,6 +53,7 @@ fn tools() -> Value {
     Value::Array(tools)
 }
 
+const STALE: &str = "The installation or project changed. Reconnect to prepare a new session.";
 const BUSY: &str =
     "Another MCP server is active for this project. Close it and retry game_start {}.";
 const FAILED: &str = "Offline preparation failed. Check the game folder, eligible executable and writable workspace, then retry game_start {}.";
@@ -93,6 +100,17 @@ impl Active {
                 .is_ok_and(|s| s.status == RunStatus::Finished)
         {
             return error("Run unavailable. Call game_start {} to check its status.");
+        }
+        match name {
+            "game_focus" => return self.focus(args),
+            "game_module" => return self.module(args),
+            "game_inventory" => return self.inventory(args),
+            _ => {}
+        }
+        if has_companion_reference(args, &self.ready.recon.exe_sha256) {
+            return error(
+                "Goal tools use the main EXE only. Inspect companion addresses with game_module.",
+            );
         }
         // The goals API interprets an absent ID as a request to verify all.
         // A malformed value must never silently broaden a write.
@@ -147,6 +165,22 @@ impl Active {
         let mut data = result["structuredContent"].take();
         public_result(name, &mut data);
         success(&data)
+    }
+}
+
+// Check nested evidence and signature objects too. The ordinary goal parser
+// may ignore extra fields, losing the namespace of an otherwise valid RVA.
+fn has_companion_reference(value: &Value, build: &str) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| match key.as_str() {
+            "module_id" | "module" => value != "main",
+            "module_sha256" => value != build,
+            _ => has_companion_reference(value, build),
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| has_companion_reference(item, build)),
+        _ => false,
     }
 }
 
@@ -269,13 +303,38 @@ impl GameServer {
         }) {
             return error("Expected an object containing only listed arguments.");
         }
+        if self.summary["status"] == "stale" {
+            return if name == "game_start" {
+                success(&self.summary)
+            } else {
+                error(STALE)
+            };
+        }
         if name == "game_start" {
             return self.start(&args);
         }
-        match &mut self.active {
-            Some(active) => active.call(params, name, &args),
-            None => error("Call game_start {} and wait for ready first."),
+        let Some(active) = &mut self.active else {
+            return error("Call game_start {} and wait for ready first.");
+        };
+        // Focus and inventory revalidate internally before accessing the project.
+        // Only repeat the expensive digest check on failure to distinguish stale
+        // sessions from ordinary input errors.
+        let validates = matches!(name, "game_focus" | "game_inventory");
+        if !validates && active.ready.check_current().is_err() {
+            self.invalidate();
+            return error(STALE);
         }
+        let reply = active.call(params, name, &args);
+        if validates && reply["isError"] == true && active.ready.check_current().is_err() {
+            self.invalidate();
+            return error(STALE);
+        }
+        reply
+    }
+
+    fn invalidate(&mut self) {
+        self.active = None;
+        self.summary = json!({"schema":GAME_SCHEMA,"status":"stale","next_action":STALE});
     }
 
     fn start(&mut self, args: &Value) -> Value {
@@ -326,9 +385,10 @@ impl GameServer {
             let root = self.root.clone();
             let exe = self.exe.clone();
             let workspace = self.workspace.clone();
+            let digest = self.summary["installation_digest"].as_str().map(str::to_owned);
             std::thread::spawn(move || {
-                let outcome = prepare_page(&root, exe.as_deref(), workspace.as_deref(), offset)
-                    .map_err(|e| if offset.is_some() {
+                let outcome = prepare_page_pinned(&root, exe.as_deref(), workspace.as_deref(), offset, digest.as_deref())
+                    .map_err(|e| if e == STALE_SESSION { STALE } else if offset.is_some() {
                         "Cannot list this page. The installation may have changed. Call game_start {} to reassess the folder before choosing."
                     } else {
                         preparation_error(&e)
@@ -350,9 +410,19 @@ impl GameServer {
         self.pending = None;
         let Prepared { summary, active } = match outcome {
             Ok(Ok(prepared)) => prepared,
+            Ok(Err(STALE)) => {
+                self.invalidate();
+                return success(&self.summary);
+            }
             Ok(Err(message)) => return error(message),
             Err(_) => return error(FAILED),
         };
+        if self.summary["installation_digest"].is_string()
+            && self.summary["installation_digest"] != summary["installation_digest"]
+        {
+            self.invalidate();
+            return success(&self.summary);
+        }
         if self.exe.is_none() {
             self.exe = summary["selected"].as_str().map(PathBuf::from);
         }
@@ -379,9 +449,36 @@ impl GameServer {
     // Read the current state at delivery, just as on subsequent refreshes.
     fn current_summary(&mut self) -> Value {
         if let Some(active) = &self.active {
-            if refresh_summary(&mut self.summary, &active.ready).is_err() {
+            // A paused refresh skips inventory and its normal validation.
+            let flags = active.ready.run_dir.flags();
+            if (flags.pause || flags.stop) && active.ready.check_current().is_err() {
+                self.invalidate();
+                return success(&self.summary);
+            }
+            if let Err(reason) = refresh_summary(&mut self.summary, &active.ready) {
+                if reason == STALE_SESSION || active.ready.check_current().is_err() {
+                    self.invalidate();
+                    return success(&self.summary);
+                }
                 return error("Cannot refresh guidance. Ask the owner to check the workspace.");
             }
+        }
+        if matches!(self.summary["status"].as_str(), Some("paused" | "stopped")) {
+            let mut halted = self.summary.clone();
+            keep(
+                &mut halted,
+                &[
+                    "schema",
+                    "status",
+                    "selected",
+                    "halt_cause",
+                    "actionable_count",
+                    "next_goals",
+                    "next_action",
+                    "installation_digest",
+                ],
+            );
+            return success(&halted);
         }
         success(&self.summary)
     }
@@ -615,6 +712,15 @@ mod tests {
 
     #[test]
     fn pending_result_observes_new_owner_flags_before_delivery() {
+        pending_result(false);
+    }
+
+    #[test]
+    fn pending_result_rejects_a_new_companion_before_delivery() {
+        pending_result(true);
+    }
+
+    fn pending_result(change: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("install");
         std::fs::create_dir(&root).unwrap();
@@ -637,6 +743,13 @@ mod tests {
             active: Ok(Some(active)),
         }))
         .unwrap();
+        if change {
+            std::fs::write(root.join("new.dll"), b"synthetic").unwrap();
+            let delivered = server.start(&json!({}));
+            assert_eq!(delivered["structuredContent"]["status"], "stale");
+            assert!(delivered["structuredContent"].get("inventory").is_none());
+            return;
+        }
         run.set_flag(Flag::Pause, "fixture").unwrap();
         let delivered = server.start(&json!({}));
         assert_eq!(delivered["structuredContent"]["status"], "paused");

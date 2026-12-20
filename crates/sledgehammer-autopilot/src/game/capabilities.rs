@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FILE: &str = "capabilities.json";
+pub(super) const FILE: &str = "capabilities.json";
 const SCHEMA: &str = "sledgehammer.capabilities/1";
 const MAX_PATCH: usize = 128;
 
@@ -64,29 +64,31 @@ fn model_only(standing: ModelApprovalStanding) -> bool {
 // Called only after the saved catalog's revision and build match the index.
 // The approval reader reconciles a temporary copy and never saves it.
 fn models(project: &Path, cat: &GoalCatalog) -> Result<HashSet<String>, String> {
-    let mut blocked = HashSet::new();
-    for state in model_approval_states(project)? {
-        let request = state.request;
-        if request.build != cat.build {
-            continue;
-        }
-        let Some(goal) = cat.get(&request.goal_id) else {
-            continue;
-        };
-        if goal.kind != request.goal_kind
-            || goal.candidate.as_ref().and_then(|c| c.rva) != request.candidate_rva
-        {
-            continue;
-        }
-        if model_only(state.standing) {
-            blocked.insert(request.goal_id);
-        } else if state.standing == ModelApprovalStanding::Confirmed
-            && request.project_revision == cat.project_revision
-        {
-            blocked.remove(&request.goal_id);
-        }
-    }
-    Ok(blocked)
+    let matching = model_approval_states(project)?
+        .into_iter()
+        .filter_map(|state| {
+            let request = state.request;
+            if request.build != cat.build {
+                return None;
+            }
+            let goal = cat.get(&request.goal_id)?;
+            if goal.kind != request.goal_kind
+                || goal.candidate.as_ref().and_then(|c| c.rva) != request.candidate_rva
+            {
+                return None;
+            }
+            Some((request.goal_id, state.standing))
+        });
+    Ok(blocked_models(matching))
+}
+
+// A confirmation applies only to its request. Other unresolved requests still block.
+fn blocked_models(
+    matching: impl Iterator<Item = (String, ModelApprovalStanding)>,
+) -> HashSet<String> {
+    matching
+        .filter_map(|(id, standing)| model_only(standing).then_some(id))
+        .collect()
 }
 
 fn review_timing(queue: &ApprovalQueueSnapshot) -> Value {
@@ -463,13 +465,13 @@ fn current(
 ///
 /// # Errors
 /// Returns a fixed diagnostic if the current project or image cannot be checked or saved.
-pub fn refresh(
-    ready: &ReadyGame,
-    installation_digest: &str,
-    modules: &Value,
-) -> Result<Inventory, String> {
-    build_inventory(ready, installation_digest, modules)
-        .map_err(|_| "Could not validate or save the local capability inventory.".into())
+pub(super) fn refresh(ready: &ReadyGame) -> Result<Inventory, String> {
+    build_inventory(
+        ready,
+        ready.installation_digest(),
+        &ready.modules().summary(),
+    )
+    .map_err(|_| "Could not validate or save the local capability inventory.".into())
 }
 
 fn package_preview(rows: &[Value]) -> Value {
@@ -501,6 +503,12 @@ fn package_preview(rows: &[Value]) -> Value {
         "exported":false,"activated":false,"call_ready":false,
         "next_step":"Review behavior and contracts locally before considering export. Do not call unknown ABIs."
     })
+}
+fn candidate_conflicts(current: &Goal, rva: Option<u32>) -> bool {
+    current
+        .candidate
+        .as_ref()
+        .is_some_and(|c| c.icf_shared || (rva.is_some() && c.rva != rva))
 }
 fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<Inventory, String> {
     let game = &ready.mission.game;
@@ -580,10 +588,7 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
                     || a.has_contradictions
                     || !a.blocked_by.is_empty()
                     || fence.check_goal(current).is_err()
-                    || current
-                        .candidate
-                        .as_ref()
-                        .is_some_and(|c| c.icf_shared || c.rva != rva)
+                    || candidate_conflicts(current, rva)
             }) {
                 status = "blocked";
                 rva = None;
@@ -637,6 +642,8 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
         .as_ref()
         != Some(&encoded)
     {
+        ready.check_current()?;
+        ready.require_active()?;
         write_atomic(&path, &encoded)?;
     }
     Ok(Inventory {
@@ -717,6 +724,12 @@ mod tests {
     #[test]
     fn model_standing_requires_human_review() {
         use ModelApprovalStanding::{Confirmed, Incomplete, Overturned, Stands, Waiting};
+        for order in [[Waiting, Confirmed], [Confirmed, Waiting]] {
+            assert!(
+                blocked_models(order.into_iter().map(|state| (ID.to_owned(), state))).contains(ID)
+            );
+        }
+        assert!(blocked_models(std::iter::once((ID.to_owned(), Confirmed))).is_empty());
         for state in [Waiting, Incomplete, Stands] {
             assert!(model_only(state));
         }
@@ -738,6 +751,7 @@ mod tests {
             (true, true, "ambiguous", None),
             (false, false, "missing", None),
         ] {
+            assert_eq!(candidate_conflicts(g, rva), status == "moved");
             let bytes = variant(first, second);
             assert_eq!(
                 relocation(g, &PeImage::from_file_bytes(&bytes).unwrap()),
@@ -770,7 +784,7 @@ mod tests {
         let mut cat = load_from_project(dir).unwrap().unwrap();
         seed(&mut cat);
         save_to_project(dir, &cat).unwrap();
-        let report = refresh(&old, &old.recon.exe_sha256, &Value::Null).unwrap();
+        let report = old.inventory().unwrap();
         assert_eq!(report.summary()["structurally_reviewed"], 1);
         assert!(!report.page(0, 50).to_string().contains("private contract"));
         assert_eq!(load_from_project(dir).unwrap().unwrap(), cat);
@@ -816,18 +830,18 @@ mod tests {
         missing_revision.project_revision = None;
         save_to_project(dir, &missing_revision).unwrap();
         assert!(previous(&sibling, install, old_exe).is_none());
-        assert!(refresh(&old, &old.recon.exe_sha256, &Value::Null).is_err());
+        assert!(old.inventory().is_err());
         assert_eq!(load_from_project(dir).unwrap().unwrap(), missing_revision);
         save_to_project(dir, &cat).unwrap();
         let new = run(variant(false, true));
-        let report = refresh(&new, &new.recon.exe_sha256, &Value::Null).unwrap();
+        let report = new.inventory().unwrap();
         assert_eq!(report.summary()["patch_hypotheses"], 1);
         assert_eq!(report.rows.last().unwrap()["relocation"], "moved");
         assert_eq!(report.rows.last().unwrap()["approved"], false);
         assert!(previous(&new.mission.game.project, &base, &exe).is_none());
         assert!(previous(&new.mission.game.project, &root, &root.join("other.exe")).is_none());
         let before = fs::read(report.local_path()).unwrap();
-        refresh(&new, &new.recon.exe_sha256, &Value::Null).unwrap();
+        new.inventory().unwrap();
         assert_eq!(before, fs::read(report.local_path()).unwrap());
         assert_eq!(
             report.rows.last().unwrap()["candidate_rva"],
@@ -850,7 +864,7 @@ mod tests {
         .unwrap();
         held.hold_goal(ID, "Synthetic hold").unwrap();
         save_to_project(new_dir, &held).unwrap();
-        let blocked = refresh(&new, &new.recon.exe_sha256, &Value::Null).unwrap();
+        let blocked = new.inventory().unwrap();
         let hypothesis = blocked.rows.last().unwrap();
         assert_eq!(hypothesis["relocation"], "blocked");
         assert!(hypothesis["candidate_rva"].is_null());
@@ -859,7 +873,7 @@ mod tests {
         old.run_dir
             .set_flag(crate::rundir::Flag::Pause, "fixture")
             .unwrap();
-        let skipped = refresh(&new, &new.recon.exe_sha256, &Value::Null).unwrap();
+        let skipped = new.inventory().unwrap();
         assert_eq!(skipped.summary()["comparison"], "unavailable");
         let link = new.mission.game.project.join("unsafe-link");
         #[cfg(windows)]
@@ -867,7 +881,7 @@ mod tests {
         #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(&exe, &link);
         if linked.is_ok() {
-            assert!(refresh(&new, &new.recon.exe_sha256, &Value::Null).is_err());
+            assert!(new.inventory().is_err());
         }
     }
 }

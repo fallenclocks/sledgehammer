@@ -58,6 +58,10 @@ fn prepare_reuse_and_update() {
     control("pause").unwrap();
     refresh_summary(&mut first.summary, &ready).unwrap();
     assert_eq!(first.summary["status"], "paused");
+    for field in ["inventory", "companions", "unreal"] {
+        assert!(first.summary.get(field).is_none());
+    }
+    assert!(ready.inventory().is_err());
     assert_eq!(first.summary["next_goals"], serde_json::json!([]));
     assert_eq!(start().summary["status"], "paused");
     control("resume").unwrap();
@@ -192,6 +196,14 @@ fn cli_handoff_uses_absolute_paths_and_redacted_goal_reads() {
             .output()
             .unwrap()
     };
+    for args in [
+        vec!["--question", "  "],
+        vec!["--question", "save", "--question", "load"],
+        vec!["--question", "save", "--candidate-offset", "0"],
+    ] {
+        assert!(!invoke(&args).status.success());
+    }
+    assert!(!tmp.path().join(".sledgehammer-local").exists());
     let conflict = invoke(&["--exe", "Game.exe", "--candidate-offset", "0"]);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("--exe and --candidate-offset"));
@@ -227,6 +239,8 @@ fn cli_handoff_uses_absolute_paths_and_redacted_goal_reads() {
     fs::remove_dir(&server).unwrap();
     fs::write(&server, []).unwrap();
     let value = run();
+    assert!(value.get("focus").is_none());
+    assert!(Path::new(value["local"]["inventory"].as_str().unwrap()).is_file());
     assert!(value["local"].get("handoff_diagnostics").is_none());
     for (key, expected) in [("mcp_argv", server), ("next_argv", discover)] {
         let path = Path::new(value[key][0].as_str().unwrap());
@@ -434,4 +448,81 @@ fn partial_index_resumes_only_after_writer_releases_checkpoint() {
     assert!(start().err().unwrap().contains("--workspace"));
     assert_eq!(RunDir::latest(&project).unwrap().unwrap(), incomplete);
     assert!(!incomplete.mission_path().exists());
+}
+
+#[test]
+fn installation_pin_and_private_focus() {
+    use sledgehammer_autopilot::game::{prepare_page_pinned, STALE_SESSION};
+    use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    let base = tmp.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let exe = root.join("Game.exe");
+    let dll = root.join("GameAssembly.dll");
+    let mut bytes = common::rich_exe().bytes;
+    fs::write(&exe, &bytes).unwrap();
+    let start = || prepare(&root, None, Some(&base)).unwrap().ready.unwrap();
+    let first = start();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sledgehammer-autopilot"))
+        .arg("game")
+        .arg(&root)
+        .arg("--workspace")
+        .arg(&base)
+        .args(["--question", "Private save investigation", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["focus"]["goal_id"], "core.save_load");
+    assert!(!response.to_string().contains("Private save investigation"));
+    assert_eq!(first.installation_digest(), first.recon.exe_sha256);
+    let mut config = GoalWorkspaceConfig::offline(first.mission.game.project.clone());
+    config.redact = true;
+    config.exe_path = Some(first.mission.game.exe.clone());
+    let mut workspace = GoalWorkspace::open(config).unwrap();
+    let focus = first
+        .focus(&mut workspace, "Private save investigation")
+        .unwrap();
+    assert_eq!(focus["goal_id"], "core.save_load");
+    assert!(!focus.to_string().contains("Private"));
+    assert!(first.focus(&mut workspace, "core.does_not_exist").is_err());
+    assert_eq!(
+        first.inventory().unwrap().summary()["package_preview"]["activated"],
+        false
+    );
+    bytes[2] ^= 1;
+    fs::write(&exe, &bytes).unwrap();
+    assert!(first.check_current().is_err());
+    assert!(first.focus(&mut workspace, "new private question").is_err());
+    bytes[2] ^= 1;
+    fs::write(&exe, &bytes).unwrap();
+    fs::write(&dll, b"aaa").unwrap();
+    assert!(first.check_current().is_err());
+    assert_eq!(
+        prepare_page_pinned(
+            &root,
+            None,
+            Some(&base),
+            None,
+            Some(first.installation_digest())
+        )
+        .err()
+        .unwrap(),
+        STALE_SESSION
+    );
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    let second = start();
+    fs::write(&dll, b"bbb").unwrap();
+    assert!(second.inventory().is_err());
+    let third = start();
+    assert_eq!(second.recon.exe_sha256, third.recon.exe_sha256);
+    assert_ne!(second.installation_digest(), third.installation_digest());
+    fs::remove_file(&dll).unwrap();
+    assert!(third.check_current().is_err());
+    assert_eq!(first.run_dir, start().run_dir);
 }

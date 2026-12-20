@@ -94,7 +94,9 @@ fn offline_handshake_selection_and_goals() {
     assert_eq!(client.request("ping", json!({})), json!({}));
     let list = client.request("tools/list", json!({}));
     let tools = list["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["name"] == "game_start"));
+    for name in ["game_start", "game_module", "game_inventory", "game_focus"] {
+        assert!(tools.iter().any(|t| t["name"] == name));
+    }
     for name in [
         "approve_goal",
         "live_play",
@@ -177,7 +179,15 @@ fn offline_handshake_selection_and_goals() {
     for (flag, status) in [(Flag::Pause, "paused"), (Flag::Stop, "stopped")] {
         run.set_flag(flag, "fixture").unwrap();
         assert_eq!(client.call("goals_list", json!({}))["isError"], true);
-        assert_eq!(client.start(json!({}))["status"], status);
+        let halted = client.start(json!({}));
+        assert_eq!(halted["status"], status);
+        assert!(halted.get("inventory").is_none());
+        assert!(halted.get("companions").is_none());
+        assert_eq!(client.call("game_inventory", json!({}))["isError"], true);
+        assert_eq!(
+            client.call("game_focus", json!({"question":"private"}))["isError"],
+            true
+        );
         run.clear_flag(flag).unwrap();
     }
 }
@@ -547,4 +557,206 @@ fn explicit_first_page_never_prepares_a_newly_unique_candidate() {
         .contains("game_start {}"));
     assert!(!workspace.exists());
     assert_eq!(client.start(json!({}))["selected"], "Alpha.exe");
+}
+
+fn project_path(workspace: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(workspace)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn private_focus_companion_scope_and_inventory_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("installation");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let mut image = sledgehammer_scan::testing::call_graph_game();
+    // Two registry targets with equal support for the same role.
+    for i in 0..2 {
+        let needle = format!("NATIVE_{i}");
+        let start = image
+            .file
+            .windows(8)
+            .position(|w| w == needle.as_bytes())
+            .unwrap();
+        image.file[start..start + 6].copy_from_slice(b"HEALTH");
+    }
+    std::fs::write(root.join("Alpha.exe"), &image.file).unwrap();
+    image.file.push(1);
+    std::fs::write(root.join("PrivateDragon.dll"), &image.file).unwrap();
+    let mut client = Client::launch(&root, &workspace);
+    let ready = client.start(json!({}));
+    assert_eq!(ready["status"], "ready");
+    assert!(!ready.to_string().contains("PrivateDragon"));
+    assert!(ready["unreal"].is_object());
+    let module = &ready["companions"]["modules"][0];
+    let id = &module["module_id"];
+    assert!(id.is_string());
+    assert_ne!(module["sha256"], ready["inventory"]["build"]);
+    let rva = image.f[8];
+    let hit = client.checked(
+        "game_module",
+        json!({"module_id":id,"query":format!("0x{rva:x}"),"limit":1}),
+    );
+    assert_eq!(hit["hits"][0]["rva"], rva);
+    let inspect = client.checked("game_module", json!({"module_id":id,"rva":rva}));
+    for reply in [hit, inspect] {
+        assert_eq!(reply["module_id"], *id);
+        assert_eq!(reply["module_sha256"], module["sha256"]);
+    }
+    for (tool, args) in [
+        ("function_inspect", json!({"module_id":id,"rva":rva})),
+        (
+            "propose_candidate",
+            json!({"module_id":id,"rva":rva,"goal_id":"core.save_load"}),
+        ),
+        ("game_module", json!({"module_id":"../PrivateDragon.dll"})),
+        ("game_module", json!({"module_id":id,"query":"x","rva":rva})),
+        ("game_module", json!({"module_id":id,"limit":33})),
+        ("game_module", json!({"module_id":id,"rva":-1})),
+        ("game_module", json!({"module_id":id,"rva":null})),
+        ("game_inventory", json!({"offset":-1})),
+        ("game_inventory", json!({"limit":51})),
+        ("game_inventory", json!({"limit":null})),
+        ("game_inventory", json!({"path":"PrivateDragon"})),
+        ("game_focus", json!({"question":"core.PrivateDragon"})),
+        ("game_focus", json!({"question":"PrivateDragon\n"})),
+        ("game_focus", json!({"question":false})),
+        (
+            "game_focus",
+            json!({"question":"PrivateDragon","force":true}),
+        ),
+    ] {
+        let rejected = client.call(tool, args);
+        assert_eq!(rejected["isError"], true, "{tool}");
+        assert!(!rejected.to_string().contains("PrivateDragon"));
+    }
+    let nested = client.call(
+        "propose_candidate",
+        json!({
+            "goal_id":"core.save_load","rva":rva,"evidence":[{"module_id":id,"rva":rva}]
+        }),
+    );
+    assert!(nested["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("main EXE only"));
+    let known = client.checked("game_focus", json!({"question":"Where is player health?"}));
+    assert_eq!(known["goal_id"], "rpg.health_damage");
+    assert_eq!(known["rivals"].as_array().unwrap().len(), 2, "{known}");
+    let question = json!({"question":"Where is PrivateDragon?"});
+    let custom = client.call("game_focus", question.clone());
+    assert!(!custom.to_string().to_lowercase().contains("privatedragon"));
+    let focus = &custom["structuredContent"];
+    assert_eq!(focus["created"], true);
+    assert_eq!(focus["outcome"], "abstain");
+    assert_eq!(client.checked("game_focus", question)["created"], false);
+    let first = client.checked("game_inventory", json!({"limit":1}));
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first["summary"]["installation_digest"],
+        ready["installation_digest"]
+    );
+    assert_eq!(first["next_offset"], 1);
+    let second = client.checked(
+        "game_inventory",
+        json!({"offset":first["next_offset"],"limit":1}),
+    );
+    assert_eq!(second["offset"], 1);
+    assert_ne!(first["rows"], second["rows"]);
+    for (tool, args) in [
+        ("game_start", json!({})),
+        ("goals_list", json!({})),
+        ("goal_brief", json!({"goal_id":focus["goal_id"]})),
+        ("game_inventory", json!({"limit":50})),
+    ] {
+        let reply = client.call(tool, args);
+        assert_ne!(reply["isError"], true, "{tool}");
+        assert!(
+            !reply.to_string().to_lowercase().contains("privatedragon"),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn stale_sessions_never_rebind_or_write() {
+    for change in ["exe", "acquired", "replaced", "project"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("installation");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let image = sledgehammer_scan::testing::call_graph_game().file;
+        let exe = root.join("Alpha.exe");
+        let dll = root.join("Game.dll");
+        std::fs::write(&exe, &image).unwrap();
+        if change == "replaced" {
+            std::fs::write(&dll, &image).unwrap();
+        }
+        let mut client = Client::launch(&root, &workspace);
+        let initial = client.start(json!({}));
+        let project = project_path(&workspace);
+        let goals = project.join("goals.json");
+        let before = std::fs::read(&goals).unwrap();
+        let mut replacement = image.clone();
+        replacement[2] ^= 1;
+        match change {
+            "exe" => std::fs::write(&exe, &replacement).unwrap(),
+            "project" => std::fs::write(project.join("project.json"), b"{}").unwrap(),
+            _ => std::fs::write(&dll, &replacement).unwrap(),
+        }
+        for (tool, args) in [
+            ("verify_candidates", json!({})),
+            ("game_focus", json!({"question":"PrivateDragon"})),
+            ("game_inventory", json!({})),
+            ("game_module", json!({"module_id":"m01"})),
+            ("goals_list", json!({})),
+        ] {
+            let reply = client.call(tool, args);
+            assert_eq!(reply["isError"], true, "{change} {tool}");
+            assert!(!reply.to_string().contains("PrivateDragon"));
+        }
+        let stale = client.start(json!({}));
+        assert_eq!(stale["status"], "stale", "{change}");
+        assert!(stale.get("companions").is_none());
+        assert!(stale.get("next_goals").is_none());
+        assert_eq!(std::fs::read(&goals).unwrap(), before);
+        if change == "exe" {
+            std::fs::write(&exe, &image).unwrap();
+            assert_eq!(client.start(json!({})), stale);
+        }
+        if matches!(change, "acquired" | "replaced") {
+            drop(client);
+            let fresh = Client::launch(&root, &workspace).start(json!({}));
+            assert_eq!(fresh["status"], "ready");
+            assert_eq!(fresh["inventory"]["build"], initial["inventory"]["build"]);
+            assert_ne!(fresh["installation_digest"], initial["installation_digest"]);
+        }
+    }
+}
+
+#[test]
+fn paused_retry_cannot_create_a_different_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("installation");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let image = sledgehammer_scan::testing::call_graph_game().file;
+    std::fs::write(root.join("Alpha.exe"), &image).unwrap();
+    assert_eq!(
+        Client::launch(&root, &workspace).start(json!({}))["status"],
+        "ready"
+    );
+    let run = RunDir::open_id(&project_path(&workspace), "game-1").unwrap();
+    run.set_flag(Flag::Pause, "fixture").unwrap();
+    let mut client = Client::launch(&root, &workspace);
+    assert_eq!(client.start(json!({}))["status"], "paused");
+    std::fs::write(root.join("New.dll"), &image).unwrap();
+    run.clear_flag(Flag::Pause).unwrap();
+    assert_eq!(client.start(json!({}))["status"], "stale");
+    assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 1);
 }
