@@ -216,7 +216,7 @@ fn rejects_conflicting_or_incomplete_options() {
 #[test]
 fn client_configs_are_portable_and_do_not_prepare() {
     let temp = tempfile::tempdir().unwrap();
-    for client in ["generic", "claude", "antigravity", "codex"] {
+    for client in ["generic", "claude", "gemini", "antigravity", "codex"] {
         let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
             .current_dir(temp.path())
             .args([

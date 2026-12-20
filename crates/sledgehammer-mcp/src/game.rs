@@ -20,7 +20,7 @@ use crate::goals_server::{offline_tools, GoalsConfig, GoalsServer};
 
 /// Directory mode has no project, live, or backend options.
 pub const USAGE: &str =
-    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|antigravity|generic]";
+    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|gemini|antigravity|generic]";
 const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, use game_focus for a private question or goal ID, game_inventory for capability pages and game_module for companion-only evidence. All ordinary goal tools use the main EXE only. Never transfer a companion RVA to a goal. Reconnect if stale. Then follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
 const STRATEGIES: [&str; 3] = ["struct_slice", "orthogonal_signature", "rival_elimination"];
 
@@ -529,7 +529,7 @@ fn client_config(
             entry["command"], entry["args"]
         )),
         "generic" => Ok(entry.to_string()),
-        "claude" | "antigravity" => {
+        "claude" | "gemini" | "antigravity" => {
             if client == "claude" {
                 entry["type"] = json!("stdio");
             }

@@ -741,6 +741,31 @@ fn project_persistence_and_cli_goals_commands_stay_clean_room() {
         .unwrap();
     save_to_project(&project, &catalog).unwrap();
 
+    // A flag in a value position must never silently turn off redaction.
+    let read = |args: &[&str]| {
+        let out = Command::new(bin)
+            .arg("goals")
+            .args(args)
+            .arg("--project")
+            .arg(&project)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let private = read(&["brief", "--goal", "ui.map.open"]);
+    let brief = read(&["brief", "--goal", "ui.map.open", "--redact"]);
+    let list = read(&["list", "--title", "--redact"]);
+    assert_eq!(brief["redacted"], true);
+    assert_eq!(list["redacted"], true);
+    assert!(!list.to_string().contains("Infinite Stamina"));
+    for marker in ["Verified map handler", "48 83 EC 28 B8 11 22 33 44"] {
+        assert!(private.to_string().contains(marker));
+        assert!(!brief.to_string().contains(marker));
+        assert!(!list.to_string().contains(marker));
+    }
+
     let verify = Command::new(bin)
         .args(["goals", "verify", "--project"])
         .arg(&project)

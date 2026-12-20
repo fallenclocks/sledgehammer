@@ -69,6 +69,8 @@ commands:
   score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
           score a finished run's approvals against the fixture's answer key: wrong
           approvals, how many were flagged, goals reached, spend and time
+  score   --inventory <capabilities.json> --key <private-answers.json>
+          owner-only local locator counts as JSON (exit 1 on wrong answers)
   score   --compare <score.json> --compare <score.json> [...]
           two or more saved scores side by side, as a Markdown table
 
@@ -730,6 +732,12 @@ fn fixture_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn score_command(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--inventory") {
+        let result = score::inventory::run(args)
+            .ok_or_else(|| "invalid private scoring inputs or mismatched pins".to_owned())?;
+        print(&result)?;
+        return Ok(i32::from(result["wrong"] != 0));
+    }
     let o = parse(
         args,
         &[

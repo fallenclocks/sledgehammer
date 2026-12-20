@@ -10,7 +10,7 @@ $mcp = '.\target\release\sledgehammer-mcp.exe'
 & $mcp --game-dir 'D:\Games\Example' --client-config generic
 ```
 
-`generic` prints a JSON object with `command` and `args` for a stdio host. Choose `codex` for a TOML table, or `claude` or `antigravity` for a JSON server entry. Those entries use the name `sledgehammer_game`. The command prints a local configuration without starting discovery or editing client settings. Keep its absolute paths private. Omit `--client-config` when launching the server itself.
+`generic` prints a JSON object with `command` and `args` for a stdio host. Choose `codex` for a TOML table, `gemini` for a Gemini CLI `mcpServers` entry, or `claude` or `antigravity` for the corresponding JSON entry. Those entries use the name `sledgehammer_game`. The command prints a local configuration without starting discovery or editing client settings. Keep its absolute paths private. Omit `--client-config` when launching the server itself.
 
 Try this prompt once connected.
 
