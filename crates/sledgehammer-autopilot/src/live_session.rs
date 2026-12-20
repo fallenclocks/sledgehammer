@@ -132,7 +132,7 @@ pub trait GameLink {
     /// No game answers, or the reply is not JSON.
     fn request(&mut self, req: &Value) -> Result<Value, String>;
 
-    /// Ends the game's session (`{"cmd":"end"}`): the recorder writes its last window
+    /// Ends the verified attachment with `guarded_end`. The recorder writes its last window
     /// and the harness closes the game.
     ///
     /// # Errors
