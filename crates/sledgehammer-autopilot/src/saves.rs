@@ -280,7 +280,7 @@ struct Walked {
 // handles are open. Open the reparse point itself and inspect the handle before
 // using a child path. On other platforms we still recheck every path component.
 #[derive(Default)]
-struct Directories {
+pub(crate) struct Directories {
     #[cfg(windows)]
     held: std::collections::BTreeMap<PathBuf, File>,
 }
@@ -325,7 +325,7 @@ impl Directories {
                 use std::os::windows::fs::OpenOptionsExt;
                 if !self.held.contains_key(part) {
                     let file = fs::OpenOptions::new()
-                        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+                        .access_mode(0x81) // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
                         .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, never DELETE
                         .custom_flags(0x0200_0000 | OPEN_REPARSE_POINT) // BACKUP_SEMANTICS
                         .open(part)
@@ -341,14 +341,14 @@ impl Directories {
         checked_path(path, true)
     }
 
-    fn ensure(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn ensure(&mut self, path: &Path) -> Result<(), String> {
         if !self.protect(path, true)? {
             return Err(format!("directory vanished: {}", path.display()));
         }
         Ok(())
     }
 
-    fn require(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn require(&mut self, path: &Path) -> Result<(), String> {
         if !self.protect(path, false)? {
             return Err(format!("missing directory: {}", path.display()));
         }
@@ -376,7 +376,7 @@ fn open_regular(path: &Path) -> Result<File, String> {
 
 // Check every existing component, including ancestors of missing folders.
 // On Windows a junction or other reparse point need not be a symlink.
-fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
+pub(crate) fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!("unsafe path: {}", path.display()));
     }

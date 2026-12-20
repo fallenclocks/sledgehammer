@@ -364,6 +364,10 @@ pub fn read_records(dir: &RunDir) -> Result<Vec<SessionRecord>, String> {
         else {
             continue;
         };
+        if entry.path() != record_path(dir, n) || !crate::saves::checked_path(&entry.path(), false)?
+        {
+            return Err("unsafe live session record".into());
+        }
         let bytes = read_limited(&entry.path(), MAX_RECORD_BYTES)?;
         let record: SessionRecord = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{}: {e}", entry.path().display()))?;
@@ -485,11 +489,21 @@ fn status_identity(status: &Value, sha: &str, pinned: Option<u32>) -> Option<u32
     .then_some(pid)
 }
 
+pub(crate) fn output_name(kind: LauncherKind, n: u32) -> String {
+    let stem = if kind == LauncherKind::Selftest {
+        "selftest"
+    } else {
+        "out"
+    };
+    format!("{stem}-{n}")
+}
+
 /// The session that is up.
 struct Active {
     record: SessionRecord,
     child: Option<Child>,
     _lock: RunLock,
+    _harvest_dirs: crate::saves::Directories,
     end_sent: bool,
     // Private to the driver. Neither identifier belongs in a session record.
     launch_pinned: bool,
@@ -688,7 +702,14 @@ impl LiveDriver {
             )));
         }
         let live = live_dir(ctx.dir);
-        std::fs::create_dir_all(&live).map_err(|e| failed(format!("{}: {e}", live.display())))?;
+        let mut harvest_dirs = crate::saves::Directories::default();
+        if kind == SessionKind::Harvest {
+            harvest_dirs.require(ctx.dir.path()).map_err(failed)?;
+            harvest_dirs.ensure(&live).map_err(failed)?;
+        } else {
+            std::fs::create_dir_all(&live)
+                .map_err(|e| failed(format!("{}: {e}", live.display())))?;
+        }
         let lock = try_lock_at(&live.join(SESSION_LOCK_FILE))
             .map_err(failed)?
             .ok_or_else(|| {
@@ -726,7 +747,13 @@ impl LiveDriver {
         )?;
 
         let records = read_records(ctx.dir).map_err(failed)?;
-        let n = records.iter().map(|r| r.n).max().unwrap_or(0) + 1;
+        let n = records
+            .iter()
+            .map(|r| r.n)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| LiveError::Refused("live session number overflow".into()))?;
         if n > MAX_SESSIONS {
             return Err(LiveError::Refused(format!(
                 "this run had {MAX_SESSIONS} live sessions; start a new run"
@@ -746,15 +773,19 @@ impl LiveDriver {
             owned = launch::for_mission(mission).map_err(LiveError::Refused)?;
             Some(owned.as_ref())
         };
-        let out_rel = launcher.map(|l| {
-            let stem = if l.kind() == LauncherKind::Selftest {
-                "selftest"
-            } else {
-                "out"
-            };
-            format!("{LIVE_DIR}/{stem}-{n}")
-        });
-        let out_dir = out_rel.as_ref().map(|r| ctx.dir.path().join(r));
+        let name = launcher.map(|l| output_name(l.kind(), n));
+        let out_rel = name.as_ref().map(|s| format!("{LIVE_DIR}/{s}"));
+        let out_dir = name.as_ref().map(|s| live.join(s));
+        // Refuse stale data before asking the owner. Creation below is still exclusive.
+        if kind == SessionKind::Harvest {
+            if let Some(out) = &out_dir {
+                if crate::saves::checked_path(out, true).map_err(failed)? {
+                    return Err(LiveError::Refused(
+                        "cannot create fresh harvest output: folder already exists".into(),
+                    ));
+                }
+            }
+        }
         let command = match (launcher, &out_dir) {
             (Some(l), Some(out)) => Some(
                 l.command(&LaunchRequest {
@@ -1012,8 +1043,14 @@ impl LiveDriver {
         let launch_id = command.as_ref().map(|_| launch_marker()).transpose()?;
         let child = match (&command, &out_dir) {
             (Some((program, args)), Some(out)) => {
-                std::fs::create_dir_all(out)
-                    .map_err(|e| failed(format!("{}: {e}", out.display())))?;
+                if kind == SessionKind::Harvest {
+                    std::fs::create_dir(out)
+                        .map_err(|e| failed(format!("cannot create fresh harvest output: {e}")))?;
+                    harvest_dirs.require(out).map_err(failed)?;
+                } else {
+                    std::fs::create_dir_all(out)
+                        .map_err(|e| failed(format!("{}: {e}", out.display())))?;
+                }
                 if !self
                     .world
                     .processes
@@ -1069,6 +1106,7 @@ impl LiveDriver {
             record,
             child,
             _lock: lock,
+            _harvest_dirs: harvest_dirs,
             end_sent: false,
             launch_pinned: launch_id.is_some(),
             launch_id,

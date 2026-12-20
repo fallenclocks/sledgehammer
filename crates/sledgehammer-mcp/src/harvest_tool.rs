@@ -21,13 +21,12 @@
 //! The tool is a live tool for the fence and the journal, but it needs no live session
 //! up: it starts its own, and it refuses when one is up already. It answers counts only.
 
-use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::harvest::{
-    earlier, merge_all, opaque_refusal, thinness, CatalogThinness, HarvestCounts, HarvestFile,
-    HARVEST_LINE, HARVEST_SCHEMA, HARVEST_TOOL,
+    earlier, merge_all, opaque_refusal, thinness, with_output, CatalogThinness, HarvestCounts,
+    HarvestFile, HARVEST_LINE, HARVEST_SCHEMA, HARVEST_TOOL,
 };
 use sledgehammer_autopilot::journal::{hash_value, NewEntry, Status};
 use sledgehammer_autopilot::launch::SessionKind;
@@ -125,14 +124,6 @@ fn reason_arg(args: &Value) -> Result<String, String> {
 /// The thin-catalog number without its definition (recon's `thin_catalog` has that).
 fn thin_json(t: &CatalogThinness) -> Value {
     json!({ "functions": t.functions, "named_or_anchored": t.named_or_anchored, "share": t.share })
-}
-
-/// A folder name from the session record that stays inside the run folder.
-fn inside(rel: &str) -> bool {
-    !rel.is_empty()
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 impl GoalsServer {
@@ -293,12 +284,10 @@ impl GoalsServer {
         }
 
         // The files the session left, checked against this EXE.
-        let out_rel = record
-            .selftest_out
-            .as_deref()
-            .filter(|r| inside(r))
-            .ok_or_else(|| Stopped::failed("the session names no output folder in the run"))?;
-        let found = crate::scan_recordings(&run_path.join(out_rel), &sha);
+        let found = with_output(&run_path, &up, &record, |path| {
+            crate::scan_recordings(path, &sha)
+        })
+        .map_err(Stopped::failed)?;
         let skipped = found.skipped.len();
         let Some(new) = found.harvest else {
             let wrong_build = found.skipped.iter().any(|s| s.contains("another build"));
@@ -332,12 +321,7 @@ impl GoalsServer {
         // The merge with the project's earlier harvests of this build, then the private file.
         let earlier = earlier(&run_path, &sha);
         let earlier_used = earlier.files.len();
-        let mut sources: Vec<String> = earlier
-            .files
-            .iter()
-            .flat_map(|f| f.sources.iter().cloned())
-            .collect();
-        sources.push(format!("session {n}: {files} harvest file(s)"));
+        let sources = earlier.sources_with(ctx.dir.id(), n, files);
         let merged = merge_all(earlier.files, new)
             .map_err(|e| Stopped::failed(format!("the harvests do not merge: {e}")))?;
         let after = HarvestCounts::of(&merged);

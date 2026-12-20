@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::fence::per_build_schema;
-use sledgehammer_autopilot::harvest::{HARVEST_LINE, HARVEST_SCHEMA};
+use sledgehammer_autopilot::harvest::{
+    earlier, file_path, with_output, HarvestFile, HARVEST_LINE, HARVEST_SCHEMA,
+};
 use sledgehammer_autopilot::journal::{Entry, Status, TOOL_CALL_STEP};
 use sledgehammer_autopilot::live_session;
 use sledgehammer_autopilot::recon::read_recon;
@@ -232,7 +234,13 @@ fn a_second_harvest_merges_with_the_first() {
     assert_eq!(names_found(&mut w, NAME_A), 1);
     assert_eq!(names_found(&mut w, NAME_B), 1);
     let v: Value = serde_json::from_slice(&fs::read(merged_file(&w)).unwrap()).unwrap();
-    assert_eq!(v["sources"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        v["sources"],
+        json!([
+            "run r1, session 1: 1 harvest file(s)",
+            "run r1, session 2: 1 harvest file(s)"
+        ])
+    );
     let records = live_session::read_records(&RunDir::open(w.run_dir()).unwrap()).unwrap();
     assert_eq!(records.len(), 2);
 }
@@ -467,4 +475,165 @@ fn only_the_reason_is_an_argument() {
     let why = w.refused("harvest_registries", &json!({}));
     assert!(why.contains("reason"), "{why}");
     assert!(!control(&w).join("launch-1.pid").exists());
+}
+
+fn static_file(w: &SimWorld) -> HarvestFile {
+    HarvestFile {
+        schema: HARVEST_SCHEMA.into(),
+        exe_sha256: w.exe.sha256.clone(),
+        sources: vec!["session 1: 1 harvest file(s)".into()],
+        harvest: harvest_with(&w.exe, NAME_A, "static"),
+    }
+}
+
+#[test]
+fn cumulative_sources_are_unique_across_real_run_roots_and_resume() {
+    let w = SimWorld::new("hv-roots", readable());
+    let first = RunDir::open(w.run_dir()).unwrap();
+    let mut file = static_file(&w);
+    let sha = &w.exe.sha256;
+    file.write(first.path()).unwrap();
+    let unrelated = first.path().parent().unwrap().join("unrelated");
+    fs::create_dir_all(unrelated.join("harvests")).unwrap();
+    fs::copy(file_path(first.path(), sha), file_path(&unrelated, sha)).unwrap();
+    assert!(file.write(&unrelated).is_err());
+    let mut state = first.read_state().unwrap();
+    for i in 2..=5 {
+        let run = RunDir::create(&w.project(), Some(&format!("r{i}"))).unwrap();
+        fs::copy(first.mission_path(), run.mission_path()).unwrap();
+        fs::copy(first.recon_path(), run.recon_path()).unwrap();
+        state.run_id = run.id().into();
+        run.write_state(&state).unwrap();
+        let prior = earlier(run.path(), sha);
+        assert_eq!(prior.files.len(), i - 1);
+        file.sources = prior.sources_with(run.id(), 1, 1);
+        assert_eq!(file.sources.len(), i);
+        assert_eq!(
+            file.sources[i - 1],
+            format!("run r{i}, session 1: 1 harvest file(s)")
+        );
+        file.write(run.path()).unwrap();
+        let resumed = earlier(run.path(), sha);
+        assert_eq!(resumed.sources_with(run.id(), 1, 1), file.sources);
+    }
+    assert_eq!(file.sources[0], "session 1: 1 harvest file(s)");
+    file.exe_sha256 = "../outside".into();
+    assert!(file.write(first.path()).is_err());
+}
+
+#[test]
+fn stale_output_is_never_reused() {
+    let mut w = SimWorld::new("hv-stale", readable());
+    let out = w.run_dir().join("live").join("out-1");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("harvest-old.json"),
+        serde_json::to_vec(&static_file(&w).harvest).unwrap(),
+    )
+    .unwrap();
+    let error = w.refused("harvest_registries", &json!({"reason": "stale output"}));
+    assert!(error.contains("fresh harvest output"), "{error}");
+    assert!(
+        live_session::read_records(&RunDir::open(w.run_dir()).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!w.run_dir().join("harvests").exists());
+}
+
+#[test]
+fn output_is_bound_to_the_launch_and_nested_selftest_is_allowed() {
+    let mut w = SimWorld::new("hv-nested", readable());
+    leave(&w, "harvest-a.json", &static_file(&w).harvest);
+    w.ok("harvest_registries", &json!({"reason":"synthetic launch"}));
+    let run = RunDir::open(w.run_dir()).unwrap();
+    let mut record = live_session::read_records(&run).unwrap().remove(0);
+    let up = json!({"session":1, "launcher":"selftest", "selftest_out":"live/selftest-1"});
+    record.launcher.kind = sledgehammer_autopilot::launch::LauncherKind::Selftest;
+    let out = run.path().join("live").join("selftest-1");
+    fs::create_dir_all(out.join("record")).unwrap();
+    fs::write(
+        out.join("record").join("harvest-a.json"),
+        serde_json::to_vec(&static_file(&w).harvest).unwrap(),
+    )
+    .unwrap();
+    for wrong in ["live/out-1", "live/selftest-2", "live/../harvests"] {
+        record.selftest_out = Some(wrong.into());
+        assert!(with_output(run.path(), &up, &record, |_| panic!("unexpected scan")).is_err());
+    }
+    record.selftest_out = Some("live/selftest-1".into());
+    let count = with_output(run.path(), &up, &record, |dir| {
+        #[cfg(windows)]
+        assert!(fs::rename(dir.join("record"), dir.join("redirected")).is_err());
+        sledgehammer_mcp::scan_recordings(dir, &w.exe.sha256).harvest_files
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    if link_directory(&w.project(), &out.join("record").join("redirect")) {
+        assert!(with_output(run.path(), &up, &record, |_| panic!("redirect scanned")).is_err());
+    }
+}
+
+fn link_directory(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(target, link) {
+        if error.raw_os_error() == Some(1314) {
+            return false;
+        }
+        panic!("{error}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+#[test]
+fn redirected_private_folder_is_neither_written_nor_merged() {
+    let w = SimWorld::new("hv-link", readable());
+    let file = static_file(&w);
+    let outside = w.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let dir = w.run_dir().join("harvests");
+    if !link_directory(&outside, &dir) {
+        return;
+    }
+    assert!(file.write(w.run_dir()).is_err());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::write(
+        file_path(w.run_dir(), &w.exe.sha256),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+    assert!(earlier(w.run_dir(), &w.exe.sha256).files.is_empty());
+}
+
+#[test]
+fn private_destination_must_be_a_regular_file_in_a_real_directory() {
+    let w = SimWorld::new("hv-invalid", readable());
+    let file = static_file(&w);
+    let dir = w.run_dir().join("harvests");
+    fs::write(&dir, b"keep").unwrap();
+    assert!(file.write(w.run_dir()).is_err());
+    assert_eq!(fs::read(&dir).unwrap(), b"keep");
+    fs::remove_file(&dir).unwrap();
+    let dest = file_path(w.run_dir(), &w.exe.sha256);
+    fs::create_dir_all(&dest).unwrap();
+    assert!(file.write(w.run_dir()).is_err());
+    assert_eq!(earlier(w.run_dir(), &w.exe.sha256).unusable.len(), 1);
+    fs::remove_dir(&dest).unwrap();
+    let target = w.root.join("private.json");
+    let bytes = serde_json::to_vec(&file).unwrap();
+    fs::write(&target, &bytes).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &dest) {
+        if error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{error}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &dest).unwrap();
+    assert!(file.write(w.run_dir()).is_err());
+    assert!(earlier(w.run_dir(), &w.exe.sha256).files.is_empty());
+    assert_eq!(fs::read(target).unwrap(), bytes);
 }
