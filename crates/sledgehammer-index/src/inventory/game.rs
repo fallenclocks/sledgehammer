@@ -135,14 +135,18 @@ fn rank(root: &Path, path: &Path, unity_data: &BTreeSet<String>) -> (Rank, &'sta
     (Rank::Ordinary, "eligible x64 executable")
 }
 
-// Compare drive and UNC prefixes lexically. Canonicalizing the requested file
-// would erase evidence of links before the inventory membership check.
+// Windows may spell an ancestor with a DOS short name (for example in
+// TEMP), while canonicalize returns the long, verbatim path. Resolve only
+// the installation prefix. The suffix must still match the inventory
+// exactly and pass open_file's component-by-component checks.
 #[cfg(windows)]
 fn windows_relative<'a>(root: &Path, exe: &'a Path) -> Option<&'a Path> {
     use std::path::Prefix::{Disk, VerbatimDisk, VerbatimUNC, UNC};
-    let mut base = root.components();
-    let mut file = exe.components();
-    let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (base.next(), file.next())
+    if !exe.is_absolute() {
+        return None;
+    }
+    let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
+        (root.components().next(), exe.components().next())
     else {
         return None;
     };
@@ -151,15 +155,37 @@ fn windows_relative<'a>(root: &Path, exe: &'a Path) -> Option<&'a Path> {
         (UNC(s, x) | VerbatimUNC(s, x), UNC(t, y) | VerbatimUNC(t, y)) if s == t && x == y => {}
         _ => return None,
     }
-    for component in base {
-        if !component
-            .as_os_str()
-            .eq_ignore_ascii_case(file.next()?.as_os_str())
-        {
+    let depth = exe
+        .components()
+        .count()
+        .checked_sub(root.components().count())?;
+    if depth == 0 {
+        return None;
+    }
+    let prefix = exe.ancestors().nth(depth)?;
+    if prefix != root {
+        // The caller may already reach the root through a junction. Only
+        // inspect the part introduced by the override, before resolving it.
+        // Drive/UNC prefixes were compared above, including verbatim forms.
+        let shared = prefix
+            .components()
+            .zip(root.components())
+            .skip(1)
+            // Case-sensitive directories can contain distinct case variants.
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1;
+        let changed = prefix.components().count() - shared;
+        for ancestor in prefix.ancestors().take(changed) {
+            if super::linked(&ancestor.symlink_metadata().ok()?) {
+                return None;
+            }
+        }
+        if prefix.canonicalize().ok()? != root.canonicalize().ok()? {
             return None;
         }
     }
-    Some(file.as_path())
+    exe.strip_prefix(prefix).ok()
 }
 
 fn requested(root: &Path, entries: &[Entry], exe: &Path) -> Result<PathBuf, String> {
@@ -334,6 +360,60 @@ mod tests {
         }
         fs::write(absolute, []).unwrap();
         assert!(game_selection(&root, &entries, Some(relative)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absolute_override_accepts_dos_ancestor_but_not_another_installation() {
+        let (_temp, base, _) = fixture(&[
+            "Installation Directory/Game/Support/Other.exe",
+            "Different Directory/Game/Support/Other.exe",
+        ]);
+        let root = base.join("Installation Directory/Game");
+        let canonical = root.canonicalize().unwrap();
+        let entries = scan(&root, &root.join("output")).unwrap();
+        let relative = Path::new("Support/Other.exe");
+        let outside = base.join("Different Directory/Game").join(relative);
+        assert!(game_selection(&canonical, &entries, Some(&outside)).is_err());
+
+        // The first long directory with this stem in a fresh directory
+        // gets INSTAL~1 on volumes with DOS short-name creation enabled.
+        let short = base.join("INSTAL~1/Game");
+        if short.exists() {
+            assert_eq!(short.canonicalize().unwrap(), canonical);
+            for install in [&root, &canonical, &short] {
+                for spelling in [&root, &short] {
+                    let choice = spelling.join(relative);
+                    assert_eq!(
+                        game_selection(install, &entries, Some(&choice))
+                            .unwrap()
+                            .selected
+                            .as_deref(),
+                        Some(relative)
+                    );
+                }
+            }
+        }
+        // Creating symlinks may require developer mode or elevated rights.
+        let alias = base.join("Alias");
+        if std::os::windows::fs::symlink_dir(base.join("Installation Directory"), &alias).is_ok() {
+            let linked = alias.join("Game").join(relative);
+            assert!(game_selection(&canonical, &entries, Some(&linked)).is_err());
+
+            // With the same alias already in the caller's root, a case
+            // difference below it introduces no new link.
+            let shared = alias.join("Game");
+            let choice = alias.join("game").join(relative);
+            if choice.is_file() {
+                assert_eq!(
+                    game_selection(&shared, &entries, Some(&choice))
+                        .unwrap()
+                        .selected
+                        .as_deref(),
+                    Some(relative)
+                );
+            }
+        }
     }
 
     #[test]
