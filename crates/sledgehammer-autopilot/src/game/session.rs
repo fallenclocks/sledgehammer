@@ -107,6 +107,7 @@ impl ReadyGame {
                 Ok(())
             })
             .map_err(|_| "Could not focus this goal.")?;
+        self.modules().add_focus(&mut value);
         value["build"] = json!(self.recon.exe_sha256);
         value["installation_digest"] = json!(self.installation_digest());
         value["module_id"] = json!("main");

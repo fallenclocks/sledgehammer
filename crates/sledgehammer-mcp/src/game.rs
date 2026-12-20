@@ -172,10 +172,12 @@ impl Active {
 // may ignore extra fields, losing the namespace of an otherwise valid RVA.
 fn has_companion_reference(value: &Value, build: &str) -> bool {
     match value {
-        Value::Object(fields) => fields.iter().any(|(key, value)| match key.as_str() {
-            "module_id" | "module" => value != "main",
-            "module_sha256" => value != build,
-            _ => has_companion_reference(value, build),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            match key.replace(['_', '-'], "").to_ascii_lowercase().as_str() {
+                "moduleid" | "module" => value != "main",
+                "modulesha256" => value != build,
+                _ => has_companion_reference(value, build),
+            }
         }),
         Value::Array(items) => items
             .iter()
@@ -301,6 +303,11 @@ impl GameServer {
             o.keys()
                 .all(|k| schema["inputSchema"]["properties"].get(k).is_some())
         }) {
+            if name == "propose_candidate"
+                && (args.get("module_id").is_some() || args.get("module_sha256").is_some())
+            {
+                return error("Goal tools use the main EXE only. Inspect companion addresses with game_module.");
+            }
             return error("Expected an object containing only listed arguments.");
         }
         if self.summary["status"] == "stale" {
@@ -709,6 +716,18 @@ mod tests {
     use serde_json::json;
     use sledgehammer_autopilot::{game::prepare, rundir::Flag};
     use sledgehammer_scan::testing::{PeBuilder, SCN_CODE};
+
+    #[test]
+    fn nested_module_aliases_do_not_match_incidental_text() {
+        let payload = json!({"owner":"moduleId", "summary":"module-sha256", "module_owner":"m01", "moduleId":"main", "Module_SHA256":"build"});
+        assert!(!super::has_companion_reference(&payload, "build"));
+        for key in ["moduleId", "MODULE-ID", "Module_SHA_256", "moduleSha256"] {
+            assert!(super::has_companion_reference(
+                &json!({"candidate":{"evidence":[{(key):"m01"}]}}),
+                "build"
+            ));
+        }
+    }
 
     #[test]
     fn pending_result_observes_new_owner_flags_before_delivery() {

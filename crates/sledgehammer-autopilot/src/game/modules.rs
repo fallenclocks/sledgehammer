@@ -7,6 +7,7 @@ use sledgehammer_discover::{
     cfg,
     engine_pack::identify::code_on_disk,
     flow,
+    goals_ops::{companion_focus, CompanionGraph, InspectionIndex},
     il2cpp::{self, Il2CppMetadataReport},
     inventory,
     module_index::ModuleIndex,
@@ -339,6 +340,8 @@ struct Native {
     bytes: Vec<u8>,
     index: ModuleIndex,
     api: ApiAnchorReport,
+    graph: std::sync::OnceLock<CompanionGraph>,
+    inspection: std::sync::OnceLock<InspectionIndex>,
 }
 
 fn metadata_details(report: &Il2CppMetadataReport, assembly: Option<&str>) -> Value {
@@ -423,30 +426,27 @@ impl Native {
             "functions": index.functions.len(), "classes": catalog.classes.len(),
             "api": api.counts, "unreal": unreal_clues(&index)
         });
-        Ok((Self { bytes, index, api }, details))
+        Ok((
+            Self {
+                bytes,
+                index,
+                api,
+                graph: Default::default(),
+                inspection: Default::default(),
+            },
+            details,
+        ))
     }
 
     fn inspect(&self, rva: u32) -> Option<Value> {
         let function = self.index.functions.get(&Rva(rva))?;
-        let graph = &self.index.harvest.graph;
-        let callers = graph
-            .calls
-            .iter()
-            .filter_map(|&(a, b)| (b == rva).then_some(a))
-            .take(PAGE)
-            .collect::<Vec<_>>();
-        let callees = graph
-            .calls
-            .iter()
-            .filter_map(|&(a, b)| (a == rva).then_some(b))
-            .take(PAGE)
-            .collect::<Vec<_>>();
-        let globals = graph
-            .globals
-            .iter()
-            .filter_map(|&(a, b)| (a == rva).then_some(b))
-            .take(PAGE)
-            .collect::<Vec<_>>();
+        let graph = self.graph.get_or_init(|| CompanionGraph::new(&self.index));
+        let inspection = self
+            .inspection
+            .get_or_init(|| InspectionIndex::new(&self.index));
+        let callers = graph.callers(rva).take(PAGE).collect::<Vec<_>>();
+        let callees = graph.callees(rva).take(PAGE).collect::<Vec<_>>();
+        let globals = graph.globals(rva).take(PAGE).collect::<Vec<_>>();
         let api = self
             .api
             .anchors
@@ -477,7 +477,7 @@ impl Native {
             json!({"issues":report.issues,"candidates":sites})
         });
         Some(
-            json!({"rva":rva,"origins":function.origins,"uncertain":function.uncertain(),"callers":callers,"callees":callees,"globals":globals,"api":api,"fields":fields,"verified":false}),
+            json!({"structural_context":inspection.context(&self.index,rva,globals.iter().copied()),"rva":rva,"origins":function.origins,"uncertain":function.uncertain(),"callers":callers,"callees":callees,"globals":globals,"api":api,"fields":fields,"verified":false}),
         )
     }
 }
@@ -491,6 +491,59 @@ pub struct ModuleReport {
     missing_metadata: bool,
 }
 impl ModuleReport {
+    /// Check a pinned identity before interpreting any module-relative address.
+    #[must_use]
+    pub fn matches_digest(&self, id: &str, sha: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.id == id && row.status == "indexed" && row.sha.as_deref() == Some(sha))
+    }
+    // Sidecar RVAs are never main-image citations, even when their numeric values coincide.
+    pub(super) fn add_focus(&self, report: &mut Value) {
+        if report["blocked"] == true || report["status"] == "held" {
+            report["companion_outcome"] = json!("abstain");
+            report["companion_tied"] = json!(false);
+            report["companion_clues"] = json!([]);
+            report["companion_next_step"] = report["next_step"].clone();
+            return;
+        }
+        let goal_id = report["goal_id"].as_str().unwrap_or_default();
+        let mut clues = Vec::new();
+        for row in self.rows.iter().filter(|row| row.status == "indexed") {
+            let (Some(native), Some(sha)) = (&row.native, &row.sha) else {
+                continue;
+            };
+            for mut clue in companion_focus(
+                &native.index,
+                native
+                    .graph
+                    .get_or_init(|| CompanionGraph::new(&native.index)),
+                goal_id,
+            ) {
+                clue["module_id"] = json!(row.id);
+                clue["module_sha256"] = json!(sha);
+                clue["inspect"] = json!({"tool":"game_module","args":{"module_id":row.id,"module_sha256":sha,"rva":clue["rva"]}});
+                clues.push(clue);
+            }
+        }
+        clues.sort_by_key(|clue| std::cmp::Reverse(clue["score"].as_u64()));
+        clues.truncate(6);
+        let tied = clues.len() > 1 && clues[0]["score"] == clues[1]["score"];
+        report["companion_tied"] = json!(tied);
+        report["companion_outcome"] = json!(if clues.is_empty() || tied {
+            "abstain"
+        } else {
+            "inspect"
+        });
+        report["companion_next_step"] = json!(if clues.is_empty() {
+            "No distinguishing evidence in indexed native companions."
+        } else if tied {
+            "Equal support. Compare callers using game_module for each tied function. Never transfer companion RVAs to main goals."
+        } else {
+            "Inspect the companion with game_module and compare callers against a negative control. Never transfer companion RVAs to main goals."
+        });
+        report["companion_clues"] = Value::Array(clues);
+    }
     /// Redacted modules, coverage status, skipped count and bounded evidence samples.
     #[must_use]
     pub fn summary(&self) -> Value {
@@ -639,6 +692,52 @@ mod tests {
             rva
         );
         assert_eq!(report.summary()["modules"][0]["details"]["unreal"], clues);
+    }
+    #[test]
+    fn companion_focus_stays_with_its_index() {
+        use sledgehammer_discover::catalog::{CatalogString, StringUse};
+        let d = root();
+        let game = call_graph_game();
+        fs::write(d.path().join("gamePrivate.dll"), &game.file).unwrap();
+        let mut modules = discover(&d).analyze().unwrap();
+        let rva = game.f[8];
+        let mut report = json!({"goal_id":"core.save_load","outcome":"abstain","clues":[]});
+        modules.add_focus(&mut report);
+        assert_eq!(report["companion_outcome"], "abstain");
+        let row = &mut Arc::get_mut(&mut modules.rows).unwrap()[0];
+        let index = &mut row.native.as_mut().unwrap().index;
+        index.harvest.catalog.strings.push(CatalogString {
+            text: "private/slot.sav".into(),
+            wide: false,
+            rva: Rva(0x9900),
+            uses: vec![StringUse {
+                insn: Rva(rva),
+                function: Some(Rva(rva)),
+            }],
+        });
+        modules.add_focus(&mut report);
+        let hit = &report["companion_clues"][0];
+        assert_eq!(
+            hit["inspect"]["args"],
+            json!({"module_id":"m01","module_sha256":hit["module_sha256"],"rva":rva})
+        );
+        assert_eq!(report["outcome"], "abstain");
+        assert_eq!(report["clues"], json!([]));
+        assert!(hit.get("source_ref").is_none());
+        assert!(!report.to_string().to_lowercase().contains("private"));
+        let inspected = modules.inspect("m01", rva).unwrap();
+        assert_eq!(inspected["module_sha256"], hit["module_sha256"]);
+        assert_eq!(
+            inspected["structural_context"]["file_categories"],
+            json!(["save"])
+        );
+        report["blocked"] = json!(true);
+        modules.add_focus(&mut report);
+        assert_eq!(report["companion_clues"], json!([]));
+        report["blocked"] = json!(false);
+        Arc::get_mut(&mut modules.rows).unwrap()[0].status = "opaque";
+        modules.add_focus(&mut report);
+        assert_eq!(report["companion_clues"], json!([]));
     }
     #[test]
     fn role_changes_are_part_of_the_project_key() {

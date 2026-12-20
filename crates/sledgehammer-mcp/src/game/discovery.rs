@@ -6,9 +6,10 @@ pub(super) fn tools() -> [Value; 3] {
     [
         json!({"name":"game_focus","description":"Focus a goal ID or private single-line question (up to 512 bytes). May create a local goal. Review rivals and abstentions before proposing a main EXE candidate.",
             "inputSchema":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":512}},"required":["question"],"additionalProperties":false}}),
-        json!({"name":"game_module","description":"Search a listed native companion by role, API, origin or address, or inspect a numeric RVA alone. Omit query to list functions. Results belong only to that companion and cannot be used as main EXE addresses.",
+        json!({"name":"game_module","description":"Search a listed native companion by role, API, origin or address, or inspect a numeric RVA. Pass module_sha256 to pin the module. Omit query to list functions. Results belong only to that companion and cannot be used as main EXE addresses.",
             "inputSchema":{"type":"object","properties":{
                 "module_id":{"type":"string","minLength":1},
+                "module_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
                 "query":{"type":"string","maxLength":256},
                 "rva":{"type":"integer","minimum":0,"maximum":u32::MAX},
                 "limit":{"type":"integer","minimum":1,"maximum":32}
@@ -41,9 +42,17 @@ impl Active {
             return error("Choose a native companion module_id from game_start.");
         };
         let modules = self.ready.modules();
+        if let Some(pin) = args.get("module_sha256") {
+            if !pin
+                .as_str()
+                .is_some_and(|sha| modules.matches_digest(id, sha))
+            {
+                return error("Companion digest mismatch. Refresh game_start and game_focus.");
+            }
+        }
         let result = if let Some(rva) = args.get("rva") {
             if args.get("query").is_some() || args.get("limit").is_some() {
-                return error("Inspect with module_id and rva alone.");
+                return error("Inspect with module_id, rva and optional module_sha256.");
             }
             rva.as_u64()
                 .and_then(|n| u32::try_from(n).ok())

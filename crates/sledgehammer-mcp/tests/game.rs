@@ -635,6 +635,28 @@ fn private_focus_companion_scope_and_inventory_pages() {
         assert_eq!(rejected["isError"], true, "{tool}");
         assert!(!rejected.to_string().contains("PrivateDragon"));
     }
+    let top = client.call(
+        "propose_candidate",
+        json!({"module_sha256":module["sha256"],"rva":rva}),
+    );
+    assert!(top["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("main EXE only"));
+    for payload in [
+        json!({"goal_id":"core.save_load","signatures":[{"moduleId":id,"rva":rva}]}),
+        json!({"goal_id":"core.save_load","rva":rva,"evidence":[{"moduleSha256":module["sha256"]}]}),
+        json!({"goal_id":"core.save_load","rva":rva,"evidence":[{"MODULE-ID":id}]}),
+    ] {
+        let result = client.call("propose_candidate", payload);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("main EXE only"),
+            "{result}"
+        );
+    }
     let nested = client.call(
         "propose_candidate",
         json!({
@@ -648,6 +670,12 @@ fn private_focus_companion_scope_and_inventory_pages() {
     let known = client.checked("game_focus", json!({"question":"Where is player health?"}));
     assert_eq!(known["goal_id"], "rpg.health_damage");
     assert_eq!(known["rivals"].as_array().unwrap().len(), 2, "{known}");
+    let pinned = known["companion_clues"][0]["inspect"]["args"].clone();
+    assert_eq!(pinned["module_sha256"], module["sha256"]);
+    assert_eq!(
+        client.checked("game_module", pinned.clone())["module_id"],
+        *id
+    );
     let question = json!({"question":"Where is PrivateDragon?"});
     let custom = client.call("game_focus", question.clone());
     assert!(!custom.to_string().to_lowercase().contains("privatedragon"));
@@ -681,6 +709,26 @@ fn private_focus_companion_scope_and_inventory_pages() {
             "{tool}"
         );
     }
+    drop(client);
+    image.file.push(2);
+    std::fs::write(root.join("PrivateDragon.dll"), &image.file).unwrap();
+    let mut replacement = Client::launch(&root, &workspace);
+    let current = replacement.start(json!({}));
+    let changed = &current["companions"]["modules"][0];
+    assert_eq!(changed["module_id"], *id);
+    assert_ne!(changed["sha256"], module["sha256"]);
+    let rejected = replacement.call("game_module", pinned.clone());
+    assert_eq!(rejected["isError"], true);
+    assert!(rejected["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("digest mismatch"));
+    let mut updated = pinned;
+    updated["module_sha256"] = changed["sha256"].clone();
+    assert_eq!(
+        replacement.checked("game_module", updated)["module_id"],
+        *id
+    );
 }
 
 #[test]

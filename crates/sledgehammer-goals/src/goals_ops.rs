@@ -10,7 +10,7 @@ mod focus;
 mod redaction;
 mod replicate;
 
-pub use focus::validate_focus_question;
+pub use focus::{companion_focus, validate_focus_question, CompanionGraph, InspectionIndex};
 pub use replicate::ReplicationReport;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -152,6 +152,7 @@ pub struct GoalWorkspace {
     live_watchpoints: Vec<WatchpointObservationBatch>,
     live_structures: Vec<StructureBatch>,
     catalog: GoalCatalog,
+    inspection: std::sync::OnceLock<InspectionIndex>,
     callers_by_rva: BTreeMap<u32, Vec<u32>>,
     callees_by_rva: BTreeMap<u32, Vec<u32>>,
     globals_read_by_rva: BTreeMap<u32, Vec<u32>>,
@@ -382,6 +383,7 @@ impl GoalWorkspace {
             live_watchpoints,
             live_structures,
             catalog,
+            inspection: std::sync::OnceLock::new(),
             callers_by_rva,
             callees_by_rva,
             globals_read_by_rva,
@@ -1167,19 +1169,21 @@ impl GoalWorkspace {
             .map(|g| format!("0x{g:X}"))
             .collect();
 
-        let raw_strings: Vec<&str> = self
-            .index
-            .harvest
-            .catalog
-            .strings
-            .iter()
-            .filter(|s| s.uses.iter().any(|u| u.function == Some(Rva(rva))))
-            .map(|s| s.text.as_str())
-            .collect();
+        let inspection = self
+            .inspection
+            .get_or_init(|| InspectionIndex::new(&self.index));
+        let raw_strings = inspection.strings(&self.index, rva);
+        let globals = self
+            .globals_read_by_rva
+            .get(&rva)
+            .into_iter()
+            .chain(self.globals_written_by_rva.get(&rva))
+            .flatten()
+            .copied();
         let strings = if self.redact {
-            json!({ "count": raw_strings.len(), "redacted": true })
+            json!({ "count": raw_strings.count(), "redacted": true })
         } else {
-            json!(raw_strings.into_iter().take(24).collect::<Vec<_>>())
+            json!(raw_strings.take(24).collect::<Vec<_>>())
         };
 
         let mut vtable_slots = Vec::new();
@@ -1285,6 +1289,7 @@ impl GoalWorkspace {
             "origins": indexed.map(|f| &f.origins),
             "label": self.label_for_rva(rva),
             "middleware": self.library_labels.contains_key(&rva),
+            "structural_context": inspection.context(&self.index, rva, globals),
             "callers": callers,
             "callees": callees,
             "globals_read": globals_read,

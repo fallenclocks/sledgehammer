@@ -67,7 +67,7 @@ try {
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
     $repository = 'https://github.com/fallenclocks/sledgehammer/blob/main'
-    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK') {
+    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS') {
         $text = Get-Content -LiteralPath "docs/$guide.md" -Raw -Encoding utf8
         $text = $text.Replace('](../crates/', "]($repository/crates/").Replace('](../scripts/', "]($repository/scripts/")
         $text = $text.Replace('](../examples/', "]($repository/examples/").Replace('](../README.md', "]($repository/README.md")
@@ -125,7 +125,7 @@ verification and rollback. Start sledgehammer-desktop.exe after verification.
 
 With the game closed, drop its folder on Home to review the setup.
 To start from an AI client, use sledgehammer-mcp.exe --game-dir "D:\Games\Example"
-or run .\sledgehammer-discover.exe game "D:\Games\Example" from PowerShell.
+or run .\sledgehammer-discover.exe game "D:\Games\Example" --question "How does this game save progress?" from PowerShell.
 See docs/AUTOPILOT.md for folder discovery and docs/DESKTOP.md for Desktop.
 
 For local activity, open a saved project and choose Assistant setup.

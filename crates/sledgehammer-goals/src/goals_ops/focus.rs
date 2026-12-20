@@ -102,14 +102,9 @@ fn matches_terms(text: &str, terms: &[&str]) -> bool {
 }
 
 fn question_role(question: &str) -> Option<&'static str> {
-    let words = question
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
-    if words.windows(3).any(|w| w == ["field", "of", "view"]) {
-        return Some("core.camera_transform");
-    }
+    let question = question
+        .split_once('?')
+        .map_or(question, |(first, _)| first);
     if matches_terms(
         question,
         &[
@@ -125,6 +120,14 @@ fn question_role(question: &str) -> Option<&'static str> {
         ],
     ) {
         return None;
+    }
+    let words = question
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    if words.windows(3).any(|w| w == ["field", "of", "view"]) {
+        return Some("core.camera_transform");
     }
     ROLES
         .iter()
@@ -196,6 +199,7 @@ struct Support {
     registry: bool,
     incidental: bool,
     api: bool,
+    contrary: bool,
 }
 
 impl GoalWorkspace {
@@ -263,10 +267,14 @@ impl GoalWorkspace {
             self.catalog = staged;
         }
         let goal = self.catalog.get(&id).ok_or("Goal unavailable.")?;
-        let mut ranked = self.focus_anchors(goal, 6).unwrap_or_default();
+        let blocked = !self.catalog.assess(goal).blocked_by.is_empty();
+        let mut ranked = if blocked || goal.status == GoalStatus::Held {
+            Vec::new()
+        } else {
+            self.focus_anchors(goal, 6).unwrap_or_default()
+        };
         let tied = ranked.len() > 1 && ranked[0]["score"] == ranked[1]["score"];
         let rivals = ranked.split_off(usize::from(!ranked.is_empty() && !tied));
-        let blocked = !self.catalog.assess(goal).blocked_by.is_empty();
         let next = if goal.status == GoalStatus::Held {
             "Review the existing hold with the owner before proceeding."
         } else if blocked {
@@ -307,151 +315,396 @@ impl GoalWorkspace {
         if goal.id.starts_with("custom.focus.") {
             return Some(Vec::new());
         }
-        let &(role, terms, _) = ROLES.iter().find(|r| r.0 == goal.id)?;
-        let api = match role {
-            "core.save_load" => Some("WriteFile"),
-            "core.asset_loader" => Some("ReadFile"),
-            _ => None,
-        };
-        let catalog = &self.index.harvest.catalog;
-        let mut support = BTreeMap::<u32, Support>::new();
-        for s in &catalog.strings {
-            let text = matches_terms(&s.text, terms);
-            let incidental = api.is_some()
-                && matches_terms(
-                    &s.text,
-                    &[
-                        "config",
-                        "settings",
-                        "log",
-                        "logs",
-                        "logging",
-                        "pref",
-                        "prefs",
-                        "preference",
-                        "screenshot",
-                        "screenshots",
-                        "ini",
-                        "telemetry",
-                        "report",
-                        "reports",
-                        "preferences",
-                        "configuration",
-                    ],
-                );
-            if !text && !incidental {
+        let mut hits = rank(&self.index, &goal.id, limit, Some(self), None)?;
+        for hit in &mut hits {
+            let rva = hit["rva"].as_u64()?;
+            hit["rva"] = json!(format!("0x{rva:X}"));
+            hit["source_ref"] = json!(format!("fn:0x{rva:08X}"));
+        }
+        Some(hits)
+    }
+}
+
+/// Score indexed companion functions only. Numeric RVAs belong to the supplied module.
+#[must_use]
+pub fn companion_focus(index: &ModuleIndex, graph: &CompanionGraph, goal_id: &str) -> Vec<Value> {
+    rank(index, goal_id, 6, None, Some(graph)).unwrap_or_default()
+}
+
+fn rank(
+    index: &ModuleIndex,
+    goal_id: &str,
+    limit: usize,
+    main: Option<&GoalWorkspace>,
+    companion: Option<&CompanionGraph>,
+) -> Option<Vec<Value>> {
+    let &(role, terms, _) = ROLES.iter().find(|r| r.0 == goal_id)?;
+    let eligible = |rva: u32| {
+        rva != 0
+            && index.functions.contains_key(&Rva(rva))
+            && main.is_none_or(|ws| !ws.library_labels.contains_key(&rva))
+    };
+    let api = match role {
+        "core.save_load" => Some("WriteFile"),
+        "core.asset_loader" => Some("ReadFile"),
+        _ => None,
+    };
+    let catalog = &index.harvest.catalog;
+    let mut support = BTreeMap::<u32, Support>::new();
+    for s in &catalog.strings {
+        let text = matches_terms(&s.text, terms);
+        let incidental = api.is_some() && incidental_category(&s.text).is_some();
+        if !text && !incidental {
+            continue;
+        }
+        for owner in s.uses.iter().filter_map(|u| u.function) {
+            let hit = support.entry(owner.0).or_default();
+            hit.text |= text;
+            hit.incidental |= incidental;
+        }
+    }
+    for entry in catalog.registries.iter().flat_map(|reg| &reg.entries) {
+        if matches!(&entry.name, EntryName::Text(t) if matches_terms(t,terms)) {
+            support.entry(entry.target.0).or_default().registry = true;
+        }
+    }
+    if let Some(symbol) = api {
+        for import in &catalog.imports {
+            if !is_file_transfer(&import.dll, &import.symbol) {
                 continue;
             }
-            for owner in s.uses.iter().filter_map(|u| u.function) {
-                let hit = support.entry(owner.0).or_default();
-                hit.text |= text;
-                hit.incidental |= incidental;
-            }
-        }
-        for entry in catalog.registries.iter().flat_map(|reg| &reg.entries) {
-            if matches!(&entry.name, EntryName::Text(t) if matches_terms(t,terms)) {
-                support.entry(entry.target.0).or_default().registry = true;
-            }
-        }
-        if let Some(symbol) = api {
-            for import in &catalog.imports {
-                if import.symbol != symbol
-                    || classify_import(&import.dll, symbol) != ApiCategory::FileIo
-                {
-                    continue;
-                }
-                for owner in import
-                    .uses
-                    .iter()
-                    .filter(|u| u.kind != ImportUseKind::AddressLoad)
-                    .filter_map(|u| u.function)
-                {
-                    support.entry(owner.0).or_default().api = true;
-                }
-            }
-        }
-        let mut ranked = Vec::new();
-        for (&rva, hit) in &support {
-            if rva == 0 || self.library_labels.contains_key(&rva) || hit.incidental {
-                continue;
-            }
-            let related = self
-                .callers_by_rva
-                .get(&rva)
-                .into_iter()
-                .chain(self.callees_by_rva.get(&rva))
-                .flatten()
-                .any(|other| {
-                    *other != rva
-                        && !self.library_labels.contains_key(other)
-                        && support
-                            .get(other)
-                            .is_some_and(|s| !s.incidental && (s.text || s.registry))
-                });
-            if !(hit.text || hit.registry || (hit.api && related)) {
-                continue;
-            }
-            let mut reasons = vec![role];
-            let mut score = 0;
-            if hit.text {
-                score += 30;
-                reasons.push("category_reference");
-            }
-            if hit.registry {
-                score += 40;
-                reasons.push("registry_target");
-            }
-            if related {
-                score += 10;
-                reasons.push("related_function");
-            }
-            if hit.api {
-                score += 60;
-                reasons.push(if api == Some("WriteFile") {
-                    "direct_WriteFile"
-                } else {
-                    "direct_ReadFile"
-                });
-            }
-            if self
-                .globals_written_by_rva
-                .get(&rva)
-                .is_some_and(|w| !w.is_empty())
-            {
-                score += 5;
-                reasons.push("global_write");
-            }
-            ranked.push((std::cmp::Reverse(score), rva, reasons));
-        }
-        ranked.sort_unstable();
-        let mut out = Vec::new();
-        for (std::cmp::Reverse(score), rva, reasons) in ranked.into_iter().take(limit) {
-            let mut signals = self
-                .anchor_queue
-                .items
+            for owner in import
+                .uses
                 .iter()
-                .find(|item| item.rva.0 == rva)
-                .map(|item| item.signals.clone())
-                .unwrap_or_default();
-            let hit = &support[&rva];
-            for (present, signal) in [
-                (hit.api, AnchorSignal::ApiBoundary),
-                (hit.registry, AnchorSignal::RegistryTarget),
-            ] {
-                if present && !signals.contains(&signal) {
-                    signals.push(signal);
+                .filter(|u| u.kind != ImportUseKind::AddressLoad)
+                .filter_map(|u| u.function)
+            {
+                let hit = support.entry(owner.0).or_default();
+                if import.symbol.starts_with(symbol) {
+                    hit.api = true;
+                } else {
+                    hit.contrary = true;
                 }
             }
-            if signals.is_empty() {
-                signals.push(AnchorSignal::Unanchored);
+        }
+    }
+    if support.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut ranked = Vec::new();
+    for (&rva, hit) in &support {
+        if !eligible(rva) || hit.incidental || (hit.contrary && !hit.api) {
+            continue;
+        }
+        let supports = |other: &u32| {
+            *other != rva
+                && eligible(*other)
+                && support
+                    .get(other)
+                    .is_some_and(|s| !s.incidental && !s.contrary && (s.text || s.registry))
+        };
+        let (related, writer) = if let Some(ws) = main {
+            (
+                ws.callers_by_rva
+                    .get(&rva)
+                    .into_iter()
+                    .chain(ws.callees_by_rva.get(&rva))
+                    .flatten()
+                    .any(supports),
+                ws.globals_written_by_rva.contains_key(&rva),
+            )
+        } else {
+            let graph = companion?;
+            (
+                graph
+                    .callers(rva)
+                    .chain(graph.callees(rva))
+                    .any(|other| supports(&other)),
+                graph.writers.contains(&rva),
+            )
+        };
+        if !(hit.text || hit.registry || (hit.api && related)) {
+            continue;
+        }
+        let mut reasons = vec![role];
+        let mut score = 0;
+        if hit.text {
+            score += 30;
+            reasons.push("category_reference");
+        }
+        if hit.registry {
+            score += 40;
+            reasons.push("registry_target");
+        }
+        if related {
+            score += 10;
+            reasons.push("related_function");
+        }
+        if hit.api {
+            score += 60;
+            reasons.push(if api == Some("WriteFile") {
+                "direct_WriteFile"
+            } else {
+                "direct_ReadFile"
+            });
+        }
+        if writer {
+            score += 5;
+            reasons.push("global_write");
+        }
+        ranked.push((std::cmp::Reverse(score), rva, reasons));
+    }
+    ranked.sort_unstable();
+    let mut out = Vec::new();
+    for (std::cmp::Reverse(score), rva, reasons) in ranked.into_iter().take(limit) {
+        let mut signals = main
+            .and_then(|ws| ws.anchor_queue.items.iter().find(|item| item.rva.0 == rva))
+            .map(|item| item.signals.clone())
+            .unwrap_or_default();
+        let hit = &support[&rva];
+        for (present, signal) in [
+            (hit.api, AnchorSignal::ApiBoundary),
+            (hit.registry, AnchorSignal::RegistryTarget),
+        ] {
+            if present && !signals.contains(&signal) {
+                signals.push(signal);
             }
-            out.push(json!({
-                "rva": format!("0x{rva:X}"),
-                "source_ref": format!("fn:0x{rva:08X}"),
+        }
+        if signals.is_empty() {
+            signals.push(AnchorSignal::Unanchored);
+        }
+        out.push(json!({
+                "rva": rva,
                 "score": score, "reasons": reasons, "signals": signals,
                 "label": role, "summary": "Structural inspection point only. Verify behavior independently."
             }));
+    }
+    Some(out)
+}
+
+fn is_file_transfer(dll: &str, symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "WriteFile" | "ReadFile" | "WriteFileEx" | "ReadFileEx"
+    ) && classify_import(dll, symbol) == ApiCategory::FileIo
+}
+
+fn incidental_category(text: &str) -> Option<&'static str> {
+    let groups: &[(&str, &[&str])] = &[
+        (
+            "preferences",
+            &[
+                "settings",
+                "config",
+                "configuration",
+                "ini",
+                "pref",
+                "prefs",
+                "preference",
+                "preferences",
+            ],
+        ),
+        ("logging", &["log", "logs", "logging"]),
+        (
+            "diagnostic",
+            &[
+                "report",
+                "reports",
+                "telemetry",
+                "diagnostic",
+                "diagnostics",
+                "crash",
+                "dump",
+            ],
+        ),
+        ("screenshot", &["screenshot", "screenshots"]),
+    ];
+    groups
+        .iter()
+        .find(|(_, terms)| matches_terms(text, terms))
+        .map(|g| g.0)
+}
+
+/// Sorted numeric adjacency lists for a native companion. Main images already own these maps.
+pub struct CompanionGraph {
+    calls: Vec<(u32, u32)>,
+    reverse: Vec<(u32, u32)>,
+    writers: BTreeSet<u32>,
+    globals: Vec<(u32, u32)>,
+}
+
+fn values(edges: &[(u32, u32)], owner: u32) -> impl Iterator<Item = u32> + '_ {
+    let start = edges.partition_point(|&(key, _)| key < owner);
+    edges[start..]
+        .iter()
+        .take_while(move |&&(key, _)| key == owner)
+        .map(|&(_, value)| value)
+}
+
+impl CompanionGraph {
+    /// Index one immutable companion.
+    #[must_use]
+    pub fn new(index: &ModuleIndex) -> Self {
+        let graph = &index.harvest.graph;
+        let mut calls = graph.calls.clone();
+        let mut reverse: Vec<_> = calls.iter().map(|&(a, b)| (b, a)).collect();
+        let mut globals = graph.globals.clone();
+        calls.sort_unstable();
+        reverse.sort_unstable();
+        globals.sort_unstable();
+        Self {
+            calls,
+            reverse,
+            globals,
+            writers: graph
+                .global_writes
+                .iter()
+                .map(|&(owner, _)| owner)
+                .collect(),
         }
-        Some(out)
+    }
+
+    /// Indexed callers.
+    pub fn callers(&self, rva: u32) -> impl Iterator<Item = u32> + '_ {
+        values(&self.reverse, rva)
+    }
+    /// Indexed callees.
+    pub fn callees(&self, rva: u32) -> impl Iterator<Item = u32> + '_ {
+        values(&self.calls, rva)
+    }
+    /// Indexed global references.
+    pub fn globals(&self, rva: u32) -> impl Iterator<Item = u32> + '_ {
+        values(&self.globals, rva)
+    }
+}
+
+/// Module-local inspection indexes. Strings remain in the private catalog.
+#[derive(Debug, Default)]
+pub struct InspectionIndex {
+    strings: Vec<(u32, u32)>,
+    directions: BTreeMap<u32, u8>,
+    owners: Vec<(u32, u32)>,
+    writes: Vec<(u32, u32)>,
+}
+
+impl InspectionIndex {
+    /// Index references once for an immutable module.
+    #[must_use]
+    pub fn new(index: &ModuleIndex) -> Self {
+        let graph = &index.harvest.graph;
+        let catalog = &index.harvest.catalog;
+        let mut out = Self::default();
+        for (position, s) in catalog.strings.iter().enumerate() {
+            let Ok(position) = u32::try_from(position) else {
+                break;
+            };
+            out.strings.extend(
+                s.uses
+                    .iter()
+                    .filter_map(|u| u.function.map(|r| (r.0, position))),
+            );
+        }
+        out.strings.sort_unstable();
+        out.strings.dedup();
+        for import in &catalog.imports {
+            if !is_file_transfer(&import.dll, &import.symbol) {
+                continue;
+            }
+            for owner in import
+                .uses
+                .iter()
+                .filter(|u| u.kind != ImportUseKind::AddressLoad)
+                .filter_map(|u| u.function)
+            {
+                *out.directions.entry(owner.0).or_default() |= if import.symbol.starts_with("Read")
+                {
+                    1
+                } else {
+                    2
+                };
+            }
+        }
+        out.owners = graph.globals.iter().map(|&(owner, g)| (g, owner)).collect();
+        out.owners.sort_unstable();
+        out.writes.clone_from(&graph.global_writes);
+        out.writes.sort_unstable();
+        out
+    }
+
+    pub(super) fn strings<'a>(
+        &'a self,
+        index: &'a ModuleIndex,
+        rva: u32,
+    ) -> impl Iterator<Item = &'a str> {
+        values(&self.strings, rva).filter_map(|i| {
+            index
+                .harvest
+                .catalog
+                .strings
+                .get(i as usize)
+                .map(|s| s.text.as_str())
+        })
+    }
+
+    /// Redacted categories and bounded shared references, without inferred data flow.
+    pub fn context(
+        &self,
+        index: &ModuleIndex,
+        rva: u32,
+        globals: impl Iterator<Item = u32>,
+    ) -> Value {
+        let mut categories = BTreeSet::new();
+        for text in self.strings(index, rva) {
+            if let Some(category) = incidental_category(text) {
+                categories.insert(category);
+            } else {
+                for (id, terms, _) in ROLES {
+                    if matches!(*id, "core.save_load" | "core.asset_loader")
+                        && matches_terms(text, terms)
+                    {
+                        categories.insert(if *id == "core.save_load" {
+                            "save"
+                        } else {
+                            "asset"
+                        });
+                    }
+                }
+            }
+        }
+        let bits = self.directions.get(&rva).copied().unwrap_or_default();
+        let mut directions = Vec::new();
+        if bits & 1 != 0 {
+            directions.push("read");
+        }
+        if bits & 2 != 0 {
+            directions.push("write");
+        }
+        let access = |owner, g| {
+            if self.writes.binary_search(&(owner, g)).is_ok() {
+                "write"
+            } else {
+                "read_or_address"
+            }
+        };
+        let shared: Vec<_> = globals
+            .take(16)
+            .flat_map(|g| values(&self.owners, g).map(move |owner| (owner, g)))
+            .filter(|&(owner, _)| owner != rva)
+            .take(16)
+            .map(|(owner, g)| {
+                json!({
+                    "global_rva": g,
+                    "access": access(rva, g),
+                    "other_rva": owner,
+                    "other_access": access(owner, g)
+                })
+            })
+            .collect();
+        json!({
+            "file_categories": categories,
+            "file_directions": directions,
+            "shared_globals": shared,
+            "scope": "Same-module observations only. No inferred data flow or independence."
+        })
     }
 }
