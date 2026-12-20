@@ -38,6 +38,7 @@ use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::recipe::{
     parse_addr, Expr, ScanType, Step, MUTATION_CHECK_LINE, RESTORE_FAILED_LINE,
 };
+use sledgehammer_autopilot::rundir::Flag;
 use sledgehammer_autopilot::screen::LIVE_STAGE;
 use sledgehammer_discover::approvals::{
     record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
@@ -58,7 +59,7 @@ const STEP: f64 = 7.0;
 const EXACT: f64 = 9_007_199_254_740_991.0;
 
 /// What a restore failure says to the model and the owner.
-const RESTORE_FAILED_TEXT: &str = "the original value could not be put back, so the test value may be left in the game. If the game saved while it was set, that save keeps it: restore the run's save backup with sledgehammer-autopilot saves restore --backup <id> (saves list shows the backups). The live session was ended and the run stops";
+const RESTORE_FAILED_TEXT: &str = "the original value could not be put back, so the test value may be left in the game. If the game saved while it was set, that save keeps it: restore the run's save backup with sledgehammer-autopilot saves restore --backup <id> (saves list shows the backups). The run stops";
 
 /// The type's range as a pair of numbers.
 fn range(ty: ScanType) -> (f64, f64) {
@@ -79,6 +80,25 @@ fn stored(ty: ScanType, v: f64) -> f64 {
         ScanType::F32 => f64::from(v as f32),
         _ => v,
     }
+}
+
+/// A rollback must be possible through the same numeric link before a trial starts.
+fn exact_original(value: &Value, ty: ScanType) -> Result<f64, String> {
+    let v = value.as_f64().ok_or("the game gave no value")?;
+    let (lo, hi) = range(ty);
+    if !(lo..=hi).contains(&v) || (!ty.is_float() && v.fract() != 0.0) || !same(stored(ty, v), v) {
+        return Err(format!(
+            "the original cannot be restored exactly as {}",
+            ty.as_str()
+        ));
+    }
+    Ok(v)
+}
+
+fn guard_clean(status: &Value) -> bool {
+    status["ok"] == true
+        && status.pointer("/session/input_guard/on") == Some(&Value::Bool(true))
+        && status.pointer("/session/input_guard/latched") == Some(&Value::Bool(false))
 }
 
 /// Whether two numbers read from the game are the same value (bit for bit; the game's
@@ -269,12 +289,6 @@ impl Runner<'_> {
             ))
         })?;
         rec.original = Some(original);
-        if !original.is_finite() {
-            rec.outcome = "read_failed";
-            return Err(Stop::failed(
-                "the address holds no finite number, so nothing was written",
-            ));
-        }
         self.fresh = None;
         let screen = self.read_value(&hunted)?;
         rec.screen_before = Some(screen);
@@ -331,37 +345,37 @@ impl Runner<'_> {
                 rec.restored = Some(false);
                 rec.restore_error = Some(e.clone());
                 rec.outcome = "restore_failed";
-                // A hazard seen meanwhile still ends the session through its own path.
-                let _ = self.server.settle_deferred_hazard();
                 return Err(self.restore_failed(goal));
             }
         }
 
         // The value is back: now the paths that end the session may run.
         let hazard = self.server.settle_deferred_hazard();
-        let latched = self.guard_latched();
+        let guard_failed = hazard.is_none() && self.guard_failed();
         let way = match (seen, after) {
             (Err(way), _) => Some(way),
             (Ok(()), Some(Err(way))) => Some(way),
             (Ok(()), _) => None,
         };
-        if latched || matches!(way, Some(Way::Guard)) {
-            // The driver's own path ends the session and pauses the run.
-            let _ = self.call("live_session_status", &json!({}));
+        if guard_failed || matches!(way, Some(Way::Guard)) {
             rec.outcome = "input_guard";
-            return Err(Stop::failed(
-                "the user-input guard latched during the check: the original value was restored first, the live session was ended and the run is paused",
-            ));
+            return Err(self.guard_stop());
         }
         if hazard.is_some() || matches!(way, Some(Way::Hazard)) {
             rec.outcome = "hazard";
-            return Err(Stop::failed(
-                "a hazard appeared on screen during the check: the original value was restored first, then the live session was ended and the run stops",
-            ));
+            let ended = hazard.as_ref().is_some_and(|h| h["ended"] == true);
+            return Err(Stop::failed(format!(
+                "a hazard appeared on screen during the check: the original value was restored first; the run stops; session end confirmed: {ended}"
+            )));
         }
         match way {
             None => {}
-            Some(Way::Stop(stop)) => {
+            Some(Way::Stop(mut stop)) => {
+                if stop.refused {
+                    if let Err(e) = self.end_existing(end_reason::ENDED, "mutation cancelled") {
+                        stop.why = format!("{}; session cleanup failed: {e}", stop.why);
+                    }
+                }
                 rec.outcome = if stop.refused { "refused" } else { "failed" };
                 return Err(Stop {
                     why: format!("{}; the original value was restored first", stop.why),
@@ -397,7 +411,13 @@ impl Runner<'_> {
                 (items, r.get("total").and_then(Value::as_u64).unwrap_or(0))
             }
             // A game process with no scan: a named address may still be one a watch found.
-            Err(_) if named.is_some() => (Vec::new(), 0),
+            Err(e)
+                if named.is_some()
+                    && !e.refused
+                    && e.why == "live_candidates failed: no scan yet: start with scan_first" =>
+            {
+                (Vec::new(), 0)
+            }
             Err(e) => return Err(e),
         };
         self.found.extend(items.iter().copied());
@@ -431,7 +451,7 @@ impl Runner<'_> {
             if i > 0 {
                 self.sleep(POLL);
             }
-            if self.guard_latched() {
+            if self.guard_failed() {
                 return Err(Way::Guard);
             }
             match self.read(0, &[value.to_owned()]) {
@@ -450,6 +470,15 @@ impl Runner<'_> {
                     }
                 }
                 Err(stop) => {
+                    if self.rollback_refused
+                        && self
+                            .server
+                            .autopilot
+                            .as_ref()
+                            .is_some_and(|m| m.mission().settings.input_pause)
+                    {
+                        return Err(Way::Guard);
+                    }
                     if !self.server.screen.deferred.is_empty() {
                         return Err(Way::Hazard);
                     }
@@ -486,25 +515,39 @@ impl Runner<'_> {
     /// A restore failed: the `restore_failed` line, a `hazard` line (the stop rules end
     /// the run on it), the session ended. The stop says what may be left in the game.
     fn restore_failed(&mut self, goal: &str) -> Stop {
-        if let Some(mode) = self.server.autopilot.as_ref() {
-            let _ = mode.journal().append(
-                NewEntry::new(LIVE_STAGE, RESTORE_FAILED_LINE, Status::Failed)
-                    .tool("run_recipe")
-                    .goal(Some(goal))
-                    .note("the test value may be left in the game"),
-            );
-            let _ = mode.journal().append(
-                NewEntry::new(LIVE_STAGE, HAZARD_STEP, Status::Done)
-                    .tool("run_recipe")
-                    .goal(Some(goal))
-                    .note("a mutation check could not restore the original value: the test value may be left in the game"),
-            );
+        let mut errors = Vec::new();
+        let note = "a mutation check could not restore the original value: the test value may be left in the game";
+        if let Some(mode) = self.server.autopilot.as_mut() {
+            mode.latch_stop(note);
+            if let Err(e) = mode.live_parts().0.dir.set_flag(Flag::Stop, note) {
+                errors.push(format!("stop flag: {e}"));
+            }
+            for (step, status) in [
+                (RESTORE_FAILED_LINE, Status::Failed),
+                (HAZARD_STEP, Status::Done),
+            ] {
+                if let Err(e) = mode.journal().append(
+                    NewEntry::new(LIVE_STAGE, step, status)
+                        .tool("run_recipe")
+                        .goal(Some(goal))
+                        .note(note),
+                ) {
+                    errors.push(format!("{step} journal: {e}"));
+                }
+            }
         }
-        let _ = self.server.end_live_session(
-            end_reason::RESTORE_FAILED,
-            "a mutation check could not restore the original value",
-        );
-        Stop::failed(RESTORE_FAILED_TEXT)
+        if let Err(e) = self.end_existing(end_reason::RESTORE_FAILED, note) {
+            errors.push(format!("session cleanup: {e}"));
+        }
+        // The rollback hazard above already stops all work. Do not send a
+        // second end to a session that may have changed.
+        self.server.screen.deferred.clear();
+        let mut why = RESTORE_FAILED_TEXT.to_owned();
+        for e in errors {
+            why.push_str("; ");
+            why.push_str(&e);
+        }
+        Stop::failed(why)
     }
 
     /// The pass: a confirmed replication attested to the tool.
@@ -542,9 +585,7 @@ impl Runner<'_> {
     fn link_read(&mut self, t: Target) -> Result<f64, String> {
         let session = self.server.live_session.as_mut().ok_or("no live session")?;
         let r = session.ask(&json!({ "cmd": "read", "addr": t.addr, "ty": t.ty.as_str() }))?;
-        r.get("value")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| "the game gave no value".to_owned())
+        exact_original(&r["value"], t.ty)
     }
 
     /// Writes a value, through the game's own link.
@@ -555,24 +596,84 @@ impl Runner<'_> {
             .map(|_| ())
     }
 
-    /// Whether the user-input guard has latched, asked of the game directly (the checked
-    /// path would end the session before the value is back).
-    fn guard_latched(&mut self) -> bool {
-        self.server
+    /// Read only during a trial. The driver must not end the session until rollback.
+    fn guard_failed(&mut self) -> bool {
+        if !self
+            .server
+            .autopilot
+            .as_ref()
+            .is_some_and(|m| m.mission().settings.input_pause)
+        {
+            return false;
+        }
+        !self
+            .server
             .live_session
             .as_mut()
             .and_then(|s| s.link_request(&json!({ "cmd": "status" })).ok())
-            .and_then(|st| {
-                st.pointer("/session/input_guard/latched")
-                    .and_then(Value::as_bool)
-            })
-            == Some(true)
+            .as_ref()
+            .is_some_and(guard_clean)
+    }
+
+    fn guard_stop(&mut self) -> Stop {
+        let mut why = "the user-input guard latched or could not be verified; the original value was restored first".to_owned();
+        if let Some(mode) = self.server.autopilot.as_mut() {
+            // The normal tool gate can already be stopped. Only run cleanup here.
+            let check = crate::live_driver::with_driver(
+                mode,
+                self.server.live_session.as_mut(),
+                |ctx, driver, link| driver.check_input_guard(ctx, link),
+            );
+            if let Err(e) = check {
+                why.push_str(&format!("; guard cleanup: {e}"));
+            }
+            // A second status can be clean after a lost answer. The first failure
+            // still invalidates this trial and requires pause and termination.
+            let dir = mode.live_parts().0.dir;
+            if !dir.flags().pause {
+                if let Err(e) = dir.set_flag(Flag::Pause, "mutation input guard unavailable") {
+                    mode.latch_stop("input guard pause could not be saved");
+                    why.push_str(&format!("; pause failed: {e}"));
+                }
+            }
+        }
+        if let Err(e) =
+            self.end_existing(end_reason::INPUT_GUARD_UNAVAILABLE, "mutation input guard")
+        {
+            why.push_str(&format!("; session cleanup: {e}"));
+        }
+        Stop::failed(why)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_requires_an_exact_original() {
+        for (ty, value) in [
+            (ScanType::I64, json!(9_007_199_254_740_993_i64)),
+            (ScanType::I32, json!(1.5)),
+            (ScanType::U8, json!(256)),
+            (ScanType::F32, json!(16_777_217)),
+        ] {
+            assert!(exact_original(&value, ty).is_err());
+        }
+        assert_eq!(exact_original(&json!(42), ScanType::I64).unwrap(), 42.0);
+    }
+
+    #[test]
+    fn only_an_explicit_clean_guard_is_clean() {
+        assert!(!guard_clean(&Value::Null));
+        assert!(!guard_clean(&json!({"ok": true})));
+        assert!(!guard_clean(
+            &json!({"ok": true,"session":{"input_guard":{"on":true}}})
+        ));
+        assert!(guard_clean(
+            &json!({"ok": true,"session":{"input_guard":{"on":true,"latched":false}}})
+        ));
+    }
 
     #[test]
     fn the_default_test_value_is_a_small_visible_step_inside_the_range() {

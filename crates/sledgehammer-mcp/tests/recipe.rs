@@ -533,3 +533,88 @@ fn run_recipe_needs_a_live_session() {
     assert!(w.game.cmds().is_empty());
     assert!(lines(&w.journal(), RECIPE_LINE).is_empty());
 }
+
+#[test]
+fn failed_fresh_identity_check_ends_the_new_session() {
+    let mut w = SimWorld::start("same-pid", SimOptions::default());
+    let original = w.game.pid();
+    let game = w.game.clone();
+    w.server.set_live_link(Box::new(move |req| {
+        let mut reply = game.answer(req)?;
+        if req["cmd"] == "status" {
+            reply["pid"] = json!(original);
+        }
+        Ok(reply)
+    }));
+    let mut recipe = starter(&mut w);
+    recipe["steps"][2]["until_at_most"] = json!(1);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert!(
+        out["why"].as_str().unwrap().contains("same game process"),
+        "{out}"
+    );
+    assert_eq!(w.game.generation(), 2);
+    assert!(w.game.with(|g| g.ended));
+    assert!(out["confirmations"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_disarm_reports_failure_and_ends_the_session() {
+    let mut w = SimWorld::start("disarm", SimOptions::default());
+    let game = w.game.clone();
+    w.server.set_live_link(Box::new(move |req| {
+        if req["cmd"] == "unwatch" {
+            return Err("synthetic disarm failure".into());
+        }
+        game.answer(req)
+    }));
+    let recipe = starter(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert!(
+        out["why"].as_str().unwrap().contains("disarm failure"),
+        "{out}"
+    );
+    assert!(w.game.with(|g| g.ended));
+}
+
+#[test]
+fn missing_second_offset_never_confirms_a_writer() {
+    let mut w = SimWorld::start("missing-offset", SimOptions::default());
+    let game = w.game.clone();
+    w.server.set_live_link(Box::new(move |req| {
+        let mut reply = game.answer(req)?;
+        if req["cmd"] == "hits" && game.generation() == 2 {
+            for hit in reply["hits"].as_array_mut().unwrap() {
+                hit["access"]["offset"] = Value::Null;
+            }
+        }
+        Ok(reply)
+    }));
+    let mut recipe = starter(&mut w);
+    recipe["steps"][2]["until_at_most"] = json!(1);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert_eq!(w.game.generation(), 2);
+    assert!(w.game.with(|g| g.ended));
+    assert!(out["confirmations"].as_array().unwrap().is_empty());
+    // First-pass promotion is independent. Only fresh confirmation must be absent.
+    assert!(!read_replications(&w.project()).unwrap().iter().any(|r| {
+        r.attested_by
+            .as_ref()
+            .is_some_and(|a| a.to_string().starts_with("tool:mcp-live-recipe-confirm@"))
+    }));
+}
+
+#[test]
+fn recipe_output_must_be_a_private_directory() {
+    let mut w = SimWorld::start("output-dir", SimOptions::default());
+    let recipe = starter(&mut w);
+    let path = w.run_dir().join("recipes");
+    fs::write(&path, b"not a directory").unwrap();
+    let (error, _) = run(&mut w, &recipe);
+    assert!(error);
+    assert_eq!(fs::read(path).unwrap(), b"not a directory");
+    assert!(w.game.played().is_empty());
+}

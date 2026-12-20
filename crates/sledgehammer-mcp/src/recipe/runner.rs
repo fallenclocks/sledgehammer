@@ -20,6 +20,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status};
+use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::recipe::{
     never_actions, route, Expr, Filter, Recipe, ScanType, Step, WatchKind, MAX_WATCHED,
     RECIPE_LINE, RECIPE_RESULT_SCHEMA, RECIPE_STEP_LINE, RESULTS_DIR,
@@ -268,6 +269,8 @@ struct Runner<'s> {
     ty: Option<ScanType>,
     watch: Option<Watch>,
     armed: bool,
+    confirming: bool,
+    rollback_refused: bool,
     promoted: Option<Promoted>,
     /// Addresses this game process's scan or watch found (the only ones a `mutate` step
     /// may write to).
@@ -293,6 +296,9 @@ pub(super) fn run(
     };
     let boot = boot_seconds(mode.mission());
     let run_path = mode.run_path().to_path_buf();
+    if let Err(e) = output_dir(&run_path) {
+        return Err(e).into();
+    }
     let recipe_json = json!(recipe);
     let started = match mode.journal().append(
         NewEntry::new(LIVE_STAGE, RECIPE_LINE, Status::Started)
@@ -324,6 +330,8 @@ pub(super) fn run(
         ty: None,
         watch: None,
         armed: false,
+        confirming: false,
+        rollback_refused: false,
         promoted: None,
         found: BTreeSet::new(),
         log: Vec::new(),
@@ -334,7 +342,7 @@ pub(super) fn run(
         hunt: action::Hunt::default(),
     };
     let t0 = sledgehammer_autopilot::now_ms();
-    let outcome = match refused {
+    let mut outcome = match refused {
         // The format's message names the step: `step 3 (action): ...`.
         Some(text) => Err(match text.split_once("): ") {
             Some((at, why)) if at.starts_with("step ") => Stop {
@@ -346,15 +354,58 @@ pub(super) fn run(
         }),
         None => r.all(),
     };
-    // A watch still armed when the recipe ends is disarmed (its hits are no use now).
+    // A cancelled call may already have reached the game. A failed disarm
+    // must not leave a watch running just because normal calls are now refused.
     if r.armed {
-        let _ = r.call("live_watch", &json!({ "stop": true }));
-        r.armed = false;
+        if let Err(e) = r.disarm() {
+            add_failure(&mut outcome, format!("watch cleanup failed: {}", e.text()));
+        }
+    }
+    if r.armed || (r.confirming && outcome.is_err()) {
+        if let Err(e) = r.end_existing(end_reason::ENDED, "recipe cleanup") {
+            add_failure(&mut outcome, format!("session cleanup failed: {e}"));
+        }
     }
     r.finish(&started, &run_path, &recipe_json, outcome, t0)
 }
 
+fn add_failure(outcome: &mut Result<(), Stop>, why: String) {
+    match outcome {
+        Ok(()) => *outcome = Err(Stop::failed(why)),
+        Err(stop) => stop.why = format!("{}; {why}", stop.why),
+    }
+}
+
 impl Runner<'_> {
+    /// Cleanup only. Use the driver even after the owner has halted new calls.
+    fn end_existing(&mut self, reason: &str, note: &str) -> Result<(), String> {
+        let mode = self.server.autopilot.as_mut().ok_or("no run")?;
+        if mode.live_parts().1.active_session().is_none() {
+            return Ok(());
+        }
+        let ended = self.server.end_live_session(reason, note)?;
+        let reply = &ended["game_reply"];
+        if reply["ok"] == false
+            || reply["ended"] == false
+            || (reply["ok"] != true && reply["ended"] != true)
+        {
+            return Err(format!("game end unconfirmed: {}", reply["error"]));
+        }
+        self.armed = false;
+        Ok(())
+    }
+
+    fn disarm(&mut self) -> Result<(), Stop> {
+        if self.armed {
+            let reply = self.call("live_watch", &json!({ "stop": true }))?;
+            if reply["armed"].as_u64() != Some(0) {
+                return Err(Stop::failed("the game did not confirm disarming the watch"));
+            }
+            self.armed = false;
+        }
+        Ok(())
+    }
+
     /// One call, the way the model's own calls go.
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value, Stop> {
         let goal = self.recipe.goal.clone();
@@ -365,6 +416,7 @@ impl Runner<'_> {
             texts: false,
         };
         let c = self.server.checked_call(tool, args, &line);
+        self.rollback_refused = c.refused_by == Some("rollback_gate");
         let text = || {
             c.result
                 .pointer("/content/0/text")
@@ -542,6 +594,7 @@ impl Runner<'_> {
             Step::ConfirmInFreshSession {} => {
                 let found = self.confirm()?;
                 self.note(path, s, found.clone());
+                self.confirming = false;
                 self.confirmations.push(found);
             }
             Step::Trials { .. }
@@ -828,14 +881,13 @@ impl Runner<'_> {
         let ty = self
             .ty
             .ok_or_else(|| Stop::failed("there is no scan: a memscan with a type comes first"))?;
-        if self.armed {
-            let _ = self.call("live_watch", &json!({ "stop": true }));
-        }
+        self.disarm()?;
+        // The reply may be lost after the game armed the watch.
+        self.armed = true;
         self.call(
             "live_watch",
             &json!({ "addrs": addrs, "type": ty.as_str(), "kind": kind.as_str() }),
         )?;
-        self.armed = true;
         self.addresses.push(json!({
             "pass": self.pass,
             "step": path,
@@ -933,6 +985,15 @@ impl Runner<'_> {
                 }
             },
         };
+        let writer = w
+            .writers
+            .get(&chosen)
+            .ok_or_else(|| Stop::failed("missing writer"))?;
+        if writer.offset.is_none() {
+            return Err(Stop::failed(
+                "the writer has no field offset; nothing was promoted",
+            ));
+        }
         let goal = self.recipe.goal.clone();
         let r = self.call(
             "live_promote_watchpoint",
@@ -948,7 +1009,6 @@ impl Runner<'_> {
                     .unwrap_or("no goal update")
             )));
         }
-        let writer = w.writers.get(&chosen).cloned();
         self.promoted = Some(Promoted {
             insn_rva: chosen,
             fn_rva: r
@@ -956,14 +1016,11 @@ impl Runner<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            form: writer
-                .as_ref()
-                .map_or_else(|| "field".to_owned(), |w| w.form.clone()),
-            offset: writer.as_ref().and_then(|w| w.offset),
-            base: writer.as_ref().and_then(|w| w.base.clone()),
+            form: writer.form.clone(),
+            offset: writer.offset,
+            base: writer.base.clone(),
         });
-        self.call("live_watch", &json!({ "stop": true }))?;
-        self.armed = false;
+        self.disarm()?;
         Ok(json!({
             "insn_rva": format!("{chosen:#x}"),
             "fn_rva": r.get("fn_rva"),
@@ -992,15 +1049,16 @@ impl Runner<'_> {
             .and_then(Value::as_str)
             .unwrap_or("trace")
             .to_owned();
+        let offset = p.offset.ok_or_else(|| {
+            Stop::failed("the promoted writer has no field offset; nothing was recorded")
+        })?;
         let old_pid = self.pid()?;
-        if self.armed {
-            let _ = self.call("live_watch", &json!({ "stop": true }));
-            self.armed = false;
-        }
+        self.disarm()?;
         self.call(
             "live_session_end",
             &json!({ "reason": format!("live recipe for {goal}: a fresh game process confirms the promoted writer") }),
         )?;
+        self.confirming = true;
         let up = self.call(
             "live_session_start",
             &json!({
@@ -1035,12 +1093,9 @@ impl Runner<'_> {
             .ok_or_else(|| Stop::failed("the second run had no watch"))?;
         let qualified = w.qualified();
         let same = w.writers.get(&p.insn_rva).filter(|x| {
-            qualified.contains(&p.insn_rva) && x.form == p.form && x.offset == p.offset
+            qualified.contains(&p.insn_rva) && x.form == p.form && x.offset == Some(offset)
         });
-        if self.armed {
-            self.call("live_watch", &json!({ "stop": true }))?;
-            self.armed = false;
-        }
+        self.disarm()?;
         let Some(same) = same.cloned() else {
             return Err(Stop::failed(format!(
                 "in the fresh game process {:#x} did not write the value on screen as [object + {}] in every round (qualified there: {}); nothing was recorded",
@@ -1057,7 +1112,7 @@ impl Runner<'_> {
                 }
             )));
         };
-        let offset = p.offset.unwrap_or(0);
+
         let attested_by = Attestation::tool(
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
             env!("CARGO_PKG_VERSION"),
@@ -1107,6 +1162,7 @@ impl Runner<'_> {
         let st = self.call("live_status", &json!({}))?;
         st.get("pid")
             .and_then(Value::as_u64)
+            .filter(|p| *p > 0 && u32::try_from(*p).is_ok())
             .ok_or_else(|| Stop::failed("the game did not report its process ID"))
     }
 
@@ -1228,6 +1284,20 @@ struct ResultFile<'a> {
     confirmations: &'a [Value],
 }
 
+fn output_dir(run: &Path) -> Result<std::path::PathBuf, String> {
+    let dir = run.join(RESULTS_DIR);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || sledgehammer_discover::inventory::linked(&meta) {
+        return Err("recipe output needs a private directory without links".into());
+    }
+    Ok(dir)
+}
+
 /// `<run>/recipes/<goal>-<n>.json` for the next `n`, and its name in the run folder.
 fn result_file(run: &Path, goal: &str) -> Result<(std::path::PathBuf, String), String> {
     let stem: String = goal
@@ -1241,8 +1311,7 @@ fn result_file(run: &Path, goal: &str) -> Result<(std::path::PathBuf, String), S
         })
         .take(100)
         .collect();
-    let dir = run.join(RESULTS_DIR);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = output_dir(run)?;
     for n in 1..10_000u32 {
         let name = format!("{stem}-{n}.json");
         let path = dir.join(&name);

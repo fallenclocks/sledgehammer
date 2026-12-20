@@ -95,6 +95,7 @@ pub struct AutopilotMode {
     server_lock: Option<RunLock>,
     /// The live session driver.
     live: LiveDriver,
+    latched_stop: Option<String>,
 }
 
 impl AutopilotMode {
@@ -148,6 +149,7 @@ impl AutopilotMode {
             fence,
             server_lock: None,
             live: LiveDriver::new(LiveWorld::system()),
+            latched_stop: None,
         })
     }
 
@@ -269,7 +271,17 @@ impl AutopilotMode {
         })
     }
 
+    /// A failed rollback must block subsequent work even if storage has failed.
+    pub(crate) fn latch_stop(&mut self, reason: &str) {
+        self.latched_stop = Some(reason.to_owned());
+    }
+
     fn halt(&mut self) -> Result<Option<Halt>, String> {
+        if let Some(reason) = &self.latched_stop {
+            return Ok(Some(Halt::Hazard {
+                reason: reason.clone(),
+            }));
+        }
         // A run that is over refuses every call, whatever its journal and flags say.
         let state = self.run.read_state()?;
         if matches!(state.status, RunStatus::Stopped | RunStatus::Finished) {
@@ -765,7 +777,19 @@ impl GoalsServer {
                 return Self::refuse(mode, &started, &refusal.to_string(), line, "fence");
             }
             if is_live_tool(name) && !starts_own_session(name, args) {
-                if let Some(text) = crate::live_driver::gate(mode, self.live_session.as_mut(), name)
+                if name == "read_screen" && self.screen.defer_hazard {
+                    // All admission checks still apply. A refusal must not end
+                    // the link needed to restore the original value.
+                    let check = crate::live_driver::with_driver(
+                        mode,
+                        self.live_session.as_mut(),
+                        |ctx, driver, link| driver.check_rollback_read(ctx, link),
+                    );
+                    if let Err(e) = check {
+                        return Self::refuse(mode, &started, &e.to_string(), line, "rollback_gate");
+                    }
+                } else if let Some(text) =
+                    crate::live_driver::gate(mode, self.live_session.as_mut(), name)
                 {
                     return Self::refuse(mode, &started, &text, line, "live_gate");
                 }

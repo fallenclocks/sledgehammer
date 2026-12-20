@@ -497,6 +497,65 @@ impl LiveDriver {
         self.active.as_ref().map(|a| a.record.n)
     }
 
+    /// Check a screen read while a trial value may still need rollback. Unlike
+    /// poll and check_input_guard, this cannot end the session. The caller must
+    /// roll back and settle any refusal before doing further work.
+    ///
+    /// # Errors
+    /// No matching, unexpired live session or its required guard is not clean.
+    pub fn check_rollback_read(
+        &mut self,
+        ctx: &RunContext<'_>,
+        link: &mut dyn GameLink,
+    ) -> Result<(), LiveError> {
+        let refuse = |why: &str| LiveError::Refused(why.to_owned());
+        if self.exited(ctx)?.is_some() {
+            return Err(refuse("the session exited during the mutation check"));
+        }
+        let record = &self
+            .active
+            .as_ref()
+            .ok_or_else(|| refuse("no live session"))?
+            .record;
+        let started = record
+            .started_ms
+            .ok_or_else(|| refuse("missing start time"))?;
+        let pid = record
+            .game_pid
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| refuse("missing game PID"))?;
+        let limit = u64::from(ctx.mission.live.session_minutes) * 60_000;
+        let deadline = started.saturating_add(limit);
+        if record.link_up_ms.is_none() || self.world.clock.now_ms() >= deadline {
+            return Err(refuse("the live session is unavailable or expired"));
+        }
+        let st = link
+            .request(&json!({"cmd":"status"}))
+            .map_err(|_| refuse("cannot verify session status during rollback"))?;
+        if st["ok"] != true
+            || st["pid"].as_u64() != Some(u64::from(pid))
+            || !st["exe_sha256"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&ctx.recon.exe_sha256))
+            || st.pointer("/session/ended") == Some(&Value::Bool(true))
+        {
+            return Err(refuse("the original game session cannot be verified"));
+        }
+        if ctx.mission.settings.input_pause
+            && (st.pointer("/session/input_guard/on") != Some(&Value::Bool(true))
+                || st.pointer("/session/input_guard/latched") != Some(&Value::Bool(false)))
+        {
+            return Err(refuse("the user-input guard latched or is unavailable"));
+        }
+        let flags = ctx.dir.flags();
+        if flags.stop || flags.pause || self.world.clock.now_ms() >= deadline {
+            return Err(refuse(
+                "the run was paused or stopped, or the session expired",
+            ));
+        }
+        Ok(())
+    }
+
     fn mask(&self, text: &str) -> String {
         crate::helper::redact_text(text, &self.world.names)
     }

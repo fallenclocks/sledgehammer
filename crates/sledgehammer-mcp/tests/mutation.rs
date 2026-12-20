@@ -329,6 +329,8 @@ fn the_value_is_restored_when_the_run_is_stopped_in_the_middle_of_the_check() {
     assert!(out["why"].as_str().unwrap().contains("stopped"), "{out}");
     assert_eq!(w.game.money(), BEFORE);
     assert_eq!(writes(&w), [f64::from(TEST), f64::from(BEFORE)]);
+    assert!(w.game.with(|g| g.ended));
+    assert!(position(&w, "write").unwrap() < position(&w, "end").unwrap());
     let journal = w.journal();
     let end = check_line(&journal);
     assert_eq!(
@@ -359,6 +361,8 @@ fn a_restore_the_game_refuses_stops_the_run_and_says_the_value_may_be_left_chang
     // The money still holds the test value: nothing could put it back.
     assert_eq!(w.game.money(), TEST);
 
+    assert!(w.run.dir().flags().stop);
+    fs::remove_file(w.run_dir().join("stop")).unwrap();
     let journal = w.journal();
     let failed = lines(&journal, RESTORE_FAILED_LINE);
     assert_eq!(failed.len(), 1);
@@ -456,4 +460,71 @@ fn a_step_that_needs_no_scan_names_an_address_and_reads_the_screen_first() {
         );
     }
     assert!(position(&w, "write").is_none());
+}
+
+#[test]
+fn missing_guard_during_a_trial_never_confirms_and_restores_before_cleanup() {
+    let opts = SimOptions {
+        input_pause: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("guard-missing", opts);
+    let game = w.game.clone();
+    w.server.set_live_link(Box::new(move |req| {
+        let mut reply = game.answer(req)?;
+        if req["cmd"] == "status" && game.with(|g| g.writes == 1) {
+            reply["session"]["input_guard"] = Value::Null;
+        }
+        Ok(reply)
+    }));
+    let (error, out) = run(&mut w, &recipe(&json!({"do":"mutate"})));
+    assert!(error, "{out}");
+    assert_eq!(writes(&w), [f64::from(TEST), f64::from(BEFORE)]);
+    assert!(w.run.dir().flags().pause);
+    assert!(w.game.with(|g| g.ended));
+    assert!(read_replications(&w.project()).unwrap().is_empty());
+}
+
+#[test]
+fn an_inexact_original_refuses_the_trial_before_any_write() {
+    let mut w = SimWorld::start("inexact", SimOptions::default());
+    let game = w.game.clone();
+    w.server.set_live_link(Box::new(move |req| {
+        if req["cmd"] == "read" {
+            return Ok(json!({"ok":true,"value":9_007_199_254_740_993_i64}));
+        }
+        game.answer(req)
+    }));
+    let (error, out) = run(&mut w, &recipe(&json!({"do":"mutate","type":"i64"})));
+    assert!(error, "{out}");
+    assert!(
+        out["why"].as_str().unwrap().contains("restored exactly"),
+        "{out}"
+    );
+    assert!(writes(&w).is_empty());
+}
+
+#[test]
+fn a_guard_trip_at_screen_admission_defers_end_until_rollback() {
+    let opts = SimOptions {
+        input_pause: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("guard-race", opts);
+    let game = w.game.clone();
+    let mut checks = 0;
+    w.server.set_live_link(Box::new(move |req| {
+        if req["cmd"] == "status" && game.with(|g| g.writes == 1) {
+            checks += 1;
+            if checks == 2 {
+                game.with(|g| g.guard = Some(json!({"on":true,"latched":true,"kind":"keyboard"})));
+            }
+        }
+        game.answer(req)
+    }));
+    let (error, out) = run(&mut w, &recipe(&json!({"do":"mutate"})));
+    assert!(error, "{out}");
+    assert_eq!(writes(&w), [f64::from(TEST), f64::from(BEFORE)]);
+    assert!(w.run.dir().flags().pause);
+    assert_eq!(w.game.with(|g| g.ended_with.clone()), [(1, BEFORE)]);
 }
