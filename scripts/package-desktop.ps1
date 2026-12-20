@@ -67,14 +67,14 @@ try {
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
     $repository = 'https://github.com/fallenclocks/sledgehammer/blob/main'
-    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK') {
+    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS') {
         $text = Get-Content -LiteralPath "docs/$guide.md" -Raw -Encoding utf8
         $text = $text.Replace('](../crates/', "]($repository/crates/").Replace('](../scripts/', "]($repository/scripts/")
         $text = $text.Replace('](../examples/', "]($repository/examples/").Replace('](../README.md', "]($repository/README.md")
         $text = $text.Replace('](AGREEMENT.md)', "]($repository/docs/AGREEMENT.md)")
         [IO.File]::WriteAllText((Join-Path $docs.FullName "$guide.md"), $text)
     }
-    python (Join-Path $PSScriptRoot 'desktop-notices.py') --manifest-path crates/sledgehammer-desktop/Cargo.toml --out (Join-Path $dest 'NOTICES.md')
+    python (Join-Path $PSScriptRoot 'desktop-notices.py') --manifest-path crates/sledgehammer-desktop/Cargo.toml --include Cargo.toml sledgehammer-mcp --out (Join-Path $dest 'NOTICES.md')
     if ($LASTEXITCODE) { throw 'Could not generate the third-party notices.' }
     $licenses = New-Item -ItemType Directory -Path (Join-Path $dest 'epaint_default_fonts-0.32.3')
     foreach ($notice in $notices) {
@@ -123,10 +123,10 @@ Sledgehammer developer workbench for Windows x64
 Extract the entire archive into a new directory. See docs/WORKBENCH.md for
 verification and rollback. Start sledgehammer-desktop.exe after verification.
 
-Choose an installed framework on Home, or open a framework directory with
-sledgehammer.toml. For an unlisted game, use Custom project. Select a game
-file and a new private project folder outside the installation and framework.
-Start offline run with the game closed. See docs/FRAMEWORKS.md and docs/DESKTOP.md.
+With the game closed, drop its folder on Home to review the setup.
+To start from an AI client, use sledgehammer-mcp.exe --game-dir "D:\Games\Example"
+or run .\sledgehammer-discover.exe game "D:\Games\Example" --question "How does this game save progress?" from PowerShell.
+See docs/AUTOPILOT.md for folder discovery and docs/DESKTOP.md for Desktop.
 
 For local activity, open a saved project and choose Assistant setup.
 Enable Show tool activity in Desktop and choose Run local check.

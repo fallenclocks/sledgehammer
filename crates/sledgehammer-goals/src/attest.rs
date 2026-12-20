@@ -20,9 +20,9 @@
 //!
 //! | Class | Examples | Tool-checked |
 //! | --- | --- | --- |
-//! | Semantic, self-describing | Registry name, engine pack recipe, live pack agreement | Yes |
-//! | Semantic, observed | Live watchpoint, action trace confirmed on held-out trials | Yes |
-//! | Structural | Two signature families verified on the build, decompile consistency, struct slice, rival elimination | Yes, for the address only |
+//! | Semantic, self-describing | Reserved for a verified registry or pack binding to the goal | No current producer |
+//! | Semantic, observed | Action trace confirmed on held-out trials | Yes |
+//! | Structural | Promoted watchpoint, two signature families verified on the build, decompile consistency, struct slice, rival elimination | Yes, for the address only |
 //! | Asserted | A proposer's anchor, an agent- or person-logged replication, an unattested record | No |
 //!
 //! A structural road proves that the address is found uniquely, not that it means what the
@@ -86,6 +86,8 @@ pub mod tool_names {
     pub const TRACE_RANK: &str = "goals-trace-rank";
     /// `goals trace confirm`: a frozen experiment evaluated on held-out recordings.
     pub const TRACE_CONFIRM: &str = "goals-trace-confirm";
+    /// Goal-bound held-out confirmation with locally reviewed freshness and labels.
+    pub const TRACE_CONFIRM_BOUND: &str = "goals-trace-confirm-reviewed";
     /// `propagate`: a type propagated from a typed seed through the call graph.
     pub const PROPAGATE: &str = "discover-propagate";
     /// The catalog's own check that a new proposal disagrees with a live or approved location.
@@ -386,10 +388,9 @@ pub enum RoadClass {
     /// The game describes the target itself: a registry name, an engine pack recipe, a live
     /// engine pack or registry walk.
     SemanticSelfDescribing,
-    /// The target was seen meaning what the goal says: a live watchpoint, an action trace
-    /// confirmed on held-out trials.
+    /// A goal-bound action trace confirmed the target on held-out trials.
     SemanticObserved,
-    /// The address is found uniquely, not what it means: signature families verified on the
+    /// Location evidence includes a promoted watchpoint, signature families verified on the
     /// build, decompile consistency, struct slice, rival elimination, a custom probe.
     Structural,
     /// Rests on a claim: a proposer's anchor, an agent- or person-logged replication, a record
@@ -435,12 +436,26 @@ pub fn evidence_road_class(kind: EvidenceKind, attested_by: Option<&Attestation>
     match kind {
         EvidenceKind::AiProposal => RoadClass::Asserted,
         EvidenceKind::StaticAnchor | EvidenceKind::GhidraPcode => RoadClass::Structural,
-        EvidenceKind::EnginePackDisk
-        | EvidenceKind::LivePackAgreement
-        | EvidenceKind::LiveRegistry => RoadClass::SemanticSelfDescribing,
-        EvidenceKind::LiveWatchpoint | EvidenceKind::LiveDifferential => {
+        EvidenceKind::LiveWatchpoint
+            if attested_by.is_some_and(|a| {
+                !a.is_legacy()
+                    && matches!(
+                        a.name(),
+                        tool_names::WATCH_PROMOTE | tool_names::MCP_WATCH_PROMOTE
+                    )
+            }) =>
+        {
+            // A hit identifies the writer. The caller chooses its role afterwards.
+            RoadClass::Structural
+        }
+        EvidenceKind::LiveDifferential
+            if attested_by
+                .is_some_and(|a| !a.is_legacy() && a.name() == tool_names::TRACE_CONFIRM_BOUND) =>
+        {
             RoadClass::SemanticObserved
         }
+        // No registry or pack verifier currently binds a semantic claim to a goal.
+        _ => RoadClass::Asserted,
     }
 }
 
@@ -461,10 +476,12 @@ pub fn replication_road_class(
         | ReplicationStrategy::OrthogonalSignature
         | ReplicationStrategy::RivalElimination
         | ReplicationStrategy::CustomProbe => RoadClass::Structural,
+        // The live tools also log a replication. Only their matching observation
+        // carries the subject and staleness checks. A log alone cannot replace it.
         ReplicationStrategy::LiveWatchpoint
         | ReplicationStrategy::LiveActionTrace
-        | ReplicationStrategy::LiveMutation => RoadClass::SemanticObserved,
-        ReplicationStrategy::LiveRegistryPack => RoadClass::SemanticSelfDescribing,
+        | ReplicationStrategy::LiveMutation
+        | ReplicationStrategy::LiveRegistryPack => RoadClass::Asserted,
     }
 }
 
@@ -852,6 +869,12 @@ mod tests {
 
     #[test]
     fn tool_attested_support_gets_the_design_road_classes() {
+        // The previous goal-bound producer predated local label review.
+        let old = Attestation::tool("goals-trace-confirm-bound", "1.0.0").unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveDifferential, Some(&old)),
+            RoadClass::Asserted
+        );
         let tool = tool();
         let by = Some(&tool);
         assert_eq!(
@@ -864,23 +887,23 @@ mod tests {
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::EnginePackDisk, by),
-            RoadClass::SemanticSelfDescribing
+            RoadClass::Asserted
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::LiveRegistry, by),
-            RoadClass::SemanticSelfDescribing
+            RoadClass::Asserted
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::LivePackAgreement, by),
-            RoadClass::SemanticSelfDescribing
+            RoadClass::Asserted
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::LiveWatchpoint, by),
-            RoadClass::SemanticObserved
+            RoadClass::Asserted
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::LiveDifferential, by),
-            RoadClass::SemanticObserved
+            RoadClass::Asserted
         );
         assert_eq!(
             evidence_road_class(EvidenceKind::AiProposal, by),
@@ -897,15 +920,15 @@ mod tests {
         }
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveWatchpoint, by),
-            RoadClass::SemanticObserved
+            RoadClass::Asserted
         );
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveActionTrace, by),
-            RoadClass::SemanticObserved
+            RoadClass::Asserted
         );
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveMutation, by),
-            RoadClass::SemanticObserved
+            RoadClass::Asserted
         );
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveMutation, None),
@@ -918,7 +941,7 @@ mod tests {
         assert_eq!(ReplicationStrategy::LiveMutation.as_str(), "live_mutation");
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveRegistryPack, by),
-            RoadClass::SemanticSelfDescribing
+            RoadClass::Asserted
         );
         assert!(RoadClass::Structural.is_tool_checked());
         assert!(!RoadClass::Structural.is_semantic());
@@ -1151,7 +1174,7 @@ mod tests {
             assert_eq!(got.as_deref(), expected, "{recorded_by} {strategy:?}");
             assert_eq!(
                 classify_replication(&rep).is_tool_checked(),
-                expected.is_some(),
+                expected.is_some() && matches!(strategy, T::GhidraPcode | T::OrthogonalSignature),
                 "{recorded_by} {strategy:?}"
             );
         }
@@ -1172,6 +1195,7 @@ mod tests {
             tool_names::LEGACY_WATCH_PROMOTE,
             tool_names::TRACE_RANK,
             tool_names::TRACE_CONFIRM,
+            tool_names::TRACE_CONFIRM_BOUND,
             tool_names::PROPAGATE,
             tool_names::CONFLICT_CHECK,
             tool_names::REPLICATE_STRUCT_SLICE,

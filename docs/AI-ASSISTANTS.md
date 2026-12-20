@@ -1,5 +1,48 @@
 # Optional assistants over stdio
 
+## Start with a game folder
+
+Use this mode when the AI you already have should investigate a Windows x64 single-player game. Close the game first. Run the following from a writable directory outside the installation. In a portable workbench, set `$mcp` to `'.\sledgehammer-mcp.exe'`.
+
+```powershell
+cargo build --release --locked -p sledgehammer-mcp
+$mcp = '.\target\release\sledgehammer-mcp.exe'
+& $mcp --game-dir 'D:\Games\Example' --client-config generic
+```
+
+`generic` prints a JSON object with `command` and `args` for a stdio host. Choose `codex` for a TOML table, `gemini` for a Gemini CLI `mcpServers` entry, or `claude` or `antigravity` for the corresponding JSON entry. Those entries use the name `sledgehammer_game`. The command prints a local configuration without starting discovery or editing client settings. Keep its absolute paths private. Omit `--client-config` when launching the server itself.
+
+For Gemini CLI, print the local entry with `& $mcp --game-dir 'D:\Games\Example' --client-config gemini`. Add the generated server entry to the client's existing `mcpServers` map. Keep other entries intact. Folder discovery requires no recordings or additional model account.
+
+Try this prompt once connected.
+
+> Use Sledgehammer on this closed game. How does it save progress? Stay offline. Check whether a competing explanation like settings writes fits the evidence. Report what you verified, what remains uncertain and the next test.
+
+The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
+
+- For `preparing`, wait `retry_after_ms` and call again with an empty object.
+- For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. A page request never starts indexing. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection, including across pauses and retries. Reconnect to switch executables.
+- For `ready`, follow `next_goals` and call `game_start({})` again to refresh after changes. Respect pauses and stops. Leave final decisions to the owner.
+
+After `ready`, use the following example calls one at a time. Substitute a listed native module and an RVA from its search results.
+
+```text
+game_focus({"question":"How does this game save progress?"})
+game_inventory({"offset":0,"limit":10})
+game_module({"module_id":"m01","query":"file_io","limit":5})
+game_module({"module_id":"m01","rva":4656})
+```
+
+`game_focus` accepts one line of 1–512 UTF-8 bytes or a goal ID in `question`. It focuses or adds a private goal. Use its `goal_id`, kind, clues and rivals. For `inspect`, follow any `structural_search` and compare callers and writes. For a held or blocked goal, abstain. Otherwise, check `companion_outcome`, `companion_tied` and `companion_next_step` separately. An EXE `abstain` can coexist with an inspectable DLL. Both `game_focus` and CLI `game --question` return `companion_clues` separately from the primary clues. Each companion clue identifies a `module_id`, `module_sha256` and integer `rva`. Use its `inspect.tool` and `inspect.args` for `game_module`. Preserve ties and explain missing evidence.
+
+EXE and DLL inspections expose `structural_context.file_categories`, `file_directions` and `shared_globals`. These show structural relationships only. Keep DLL addresses paired with their module IDs. Never submit them as EXE candidates.
+
+For an EXE lead, use `goal_brief`, `anchor_search` and `function_inspect`. Cite the observations and a specific rival or falsification test in `propose_candidate`. Run `verify_candidates` and `judge_goal` and follow any applicable `run_replication` suggestion. A unique match locates code. It cannot tell you whether a write saved progress. Report the uncertainty and suggest a controlled comparison of saves against settings changes. Leave unsupported or conflicting results for individual review.
+
+This mode can write private proposals, verifications, replication results and review requests. It masks game strings and names in evidence. Relative choice filenames, IDs (including older custom slugs), validated agent and tool names, approved import names, addresses, digests and structural observations are visible to your client, which may share results with its provider. Keep absolute paths, notes, game names, code and raw traces private. Launch, live control, approval, export and framework sync are unavailable here. [The folder workflow](AUTOPILOT.md#start-with-a-game-folder) also works through the CLI.
+
+## Open a read-only project
+
 Build the developer binary with `cargo build -p sledgehammer-mcp`. No assistant is required for discovery. The following PowerShell example assumes an existing private, offline project.
 
 ```powershell
@@ -76,13 +119,15 @@ $exe = "C:\Games\MyGame\MyGame.exe"
 - **Offline Discovery Mode (default):** Exposes 10 narrow, hypothesis-driven tools (`goals_list`, `goal_brief`, `anchor_search`, `function_inspect`, `struct_slice`, `decompile_target`, `propose_candidate`, `verify_candidates`, `plan_live_check`, `export_preview`). Proposals require both cited offline evidence (`static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`) and a non-trivial `counterevidence` check (naming a rival candidate ruled out or a falsification test) and only move goals to `Lead` (or `Held` on conflict); only explicit maintainer approval can mark a goal `Approved`.
 - **Live Guided Session Mode (`--live`):** Explicit opt-in that adds safe runtime tools (`live_status`, `live_pack_run`, `live_registries`, `live_scan`, `live_candidates`, `live_watch`, `live_hits`, `live_promote_watchpoint`, plus `session_*` when `--directions` is attached). Automatically refused whenever an attached engine pack declares `refuse_discovery_probes` (or does not list the recognized title), leaving all 10 offline tools available. Promoting a hardware watchpoint records `Observed Live` evidence on the matching goal and automatically runs static `struct_slice` fan-out to surface sibling struct fields.
 
+For a goal-bound trace, only the local owner can [review fresh recordings and labels](DIFFERENTIAL.md#owner-review-for-a-goal). An assistant must never attest. A comparison without matching review leaves the goal and replication log unchanged.
+
 **Who checked what:** Evidence and replication attempts carry `attested_by`. What a client logs with `propose_candidate` and `record_replication` is recorded as its own claim, `agent:<client>` (from `initialize` `clientInfo.name`, `agent:mcp` otherwise). The `goals` CLI records `person:cli` unless `--by` names someone else. `judge_goal` counts only roads that tool code checked (`tool:<name>@<version>`: `decompile_target`, `verify_candidates`, `run_replication`, `trace_confirm`, `live_promote_watchpoint` and their CLI twins) and lists claims apart as asserted roads. `run_replication` runs a struct slice, an orthogonal-signature check, a rival elimination or P-Code itself and records the outcome as a tool check; you pick the strategy, never the result. Labels starting with `tool:`, `auto:` or `model:` are refused from a client, and so is an `attested_by` or `recorded_by` argument that names anyone but the caller. `request_approval` signs its request `mcp` and refuses a `requested_by`, `attested_by` or `recorded_by` argument that says otherwise. `propose_candidate` refuses an `rva` or `fn_rva` that is not an address, and evidence whose `id`, `source_ref` or `summary` is longer than 64, 160 or 600 characters. A proposal adds evidence and never replaces it: an evidence `id` the caller names that is already on the goal is refused (unless the item is exactly the one already there, as when a cut call runs again), and no caller's item replaces one that tool code checked or a contradiction. A road counts only for the candidate it checked: `decompile_target` with `goal_id` attaches its receipt and logs a P-Code attempt naming the decompiled function only when that function is the goal's candidate or holds its field-offset candidate; an attempt logged before the goal had a candidate counts for none; and a field goal's roads count for the pair (offset, `fn_rva`) they were checked on. Older replication logs load unchanged: a P-Code attempt that names no decompiled function no longer counts (the P-Code evidence item the same decompile attached still counts for the function it names), and a field-goal attempt that names no function counts only while the candidate names none.
 
 **Context & privacy contract:** Local RTTI class names, referenced strings, and registry names are enabled by default for local dev sessions with an explicit notice in `initialize.result.serverInfo.privacy_notice`. Pass `--redact` to mask game strings, RTTI names, registry entries, counterevidence text, and field labels (counts, RVAs, and citations only). Raw executable bytes, disassembly dumps, decompiler C output, and benchmark answer keys (`*_addresses.json`, `oracle.json`) are always excluded regardless of `--redact`.
 
 ### Bundled Agent Skill & Zero-Config CLI Workflow (1-Prompt Offline Autopilot)
 
-Coding agents with terminal access (Claude Code, Codex, Antigravity) can run the exact same offline goal-discovery loop directly through `sledgehammer-discover goals` with zero MCP configuration or client restarts. Install the bundled progressive-disclosure skill (`skills/sledgehammer/SKILL.md`, `reference.md`, `examples.md`) once so your coding agent knows the full workflow automatically:
+Coding agents with terminal access can [start with a game folder](#start-with-a-game-folder) through `sledgehammer-discover game` and continue through `sledgehammer-discover goals` without MCP configuration. The bundled skill (`skills/sledgehammer/SKILL.md`, `reference.md` and `examples.md`) explains both entry points. The following example installs the skill and demonstrates the existing-project workflow.
 
 ```powershell
 $tool = ".\target\release\sledgehammer-discover.exe"

@@ -36,6 +36,10 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--json]
+          prepare a private offline goals project and print next steps
+          default .sledgehammer-local/games under the current directory
+          when inside the install, set --workspace to a folder outside it
   init    [--mission <file>] [--exe <game.exe>] [--project <dir>] [--framework <dir>]
           [--profile <id>] [--force]
           write a commented mission file (backend claude-code, live consent never)
@@ -52,6 +56,8 @@ commands:
           resume the newest paused or interrupted run, or start a new one
   status  [--mission <file>] [--run <id>]
   pause   [--mission <file>] [--run <id>]
+  resume  --mission <folder run>/mission.toml
+          clear an owner pause on a finished folder session. Stop is permanent.
   stop    [--mission <file>] [--run <id>]
   report  [--mission <file>] [--run <id>] [--json]
           the run's report: report.md (or report.json with --json), written into the run folder
@@ -84,6 +90,8 @@ commands:
   score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
           score a finished run's approvals against the fixture's answer key: wrong
           approvals, how many were flagged, goals reached, spend and time
+  score   --inventory <capabilities.json> --key <private-answers.json>
+          owner-only local locator counts as JSON (exit 1 on wrong answers)
   score   --compare <score.json> --compare <score.json> [...]
           two or more saved scores side by side, as a Markdown table
 
@@ -99,13 +107,15 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         return Err(USAGE.to_owned());
     };
     match command.as_str() {
+        "game" => game(rest),
         "init" => init(rest),
         "plan" => plan(rest),
         "read-screen" => crate::screen::command(rest),
         "run" => run_command(rest),
         "status" => status(rest),
-        "pause" => flag_command(rest, Flag::Pause),
-        "stop" => flag_command(rest, Flag::Stop),
+        "pause" => flag_command(rest, Some(Flag::Pause)),
+        "stop" => flag_command(rest, Some(Flag::Stop)),
+        "resume" => flag_command(rest, None),
         "report" => report(rest),
         "trust" => trust_command(rest),
         "revert" => revert(rest),
@@ -126,6 +136,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 /// Parsed options.
 #[derive(Debug, Default)]
 struct Opts {
+    workspace: Option<PathBuf>,
+    candidate_offset: Option<usize>,
+    question: Option<String>,
     mission: Option<PathBuf>,
     exe: Option<String>,
     project: Option<String>,
@@ -170,6 +183,15 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
         };
         match flag {
             "--mission" => o.mission = Some(PathBuf::from(value()?)),
+            "--question" => o.question = Some(value()?),
+            "--candidate-offset" => {
+                o.candidate_offset = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--candidate-offset needs a nonnegative integer")?,
+                )
+            }
+            "--workspace" => o.workspace = Some(value()?.into()),
             "--exe" => o.exe = Some(value()?),
             "--project" => o.project = Some(value()?),
             "--framework" => o.framework = Some(value()?),
@@ -210,7 +232,7 @@ fn mission_path(o: &Opts) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(MISSION_FILE))
 }
 
-fn tools_dir() -> Result<PathBuf, String> {
+pub(crate) fn tools_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
     exe.parent()
         .map(Path::to_path_buf)
@@ -221,6 +243,162 @@ fn print(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     println!("{text}");
     Ok(())
+}
+
+fn game_program(name: &str, diagnostics: &mut Vec<String>) -> Option<String> {
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = tools_dir().ok().and_then(|dir| {
+        let sibling = dir.join(&filename);
+        let meta = sibling.symlink_metadata().ok()?;
+        if !sibling.is_absolute()
+            || !meta.is_file()
+            || sledgehammer_discover::inventory::linked(&meta)
+        {
+            return None;
+        }
+        Some(sibling.to_str()?.to_owned())
+    });
+    if path.is_none() {
+        diagnostics.push(format!("To enable this handoff, place a trusted regular copy of {filename} beside sledgehammer-autopilot."));
+    }
+    path
+}
+
+fn game(args: &[String]) -> Result<i32, String> {
+    if args == ["--help"] || args == ["-h"] {
+        println!("{USAGE}");
+        return Ok(0);
+    }
+    let (root, flags) = args
+        .split_first()
+        .ok_or("game needs an installation directory")?;
+    if root.is_empty() || root.starts_with("--") {
+        return Err("game needs an installation directory".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items = flags.iter();
+    while let Some(flag) = items.next() {
+        if !seen.insert(flag) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        if flag != "--json"
+            && items
+                .next()
+                .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+        {
+            return Err(format!("expected one value for {flag}"));
+        }
+    }
+    let opts = parse(
+        flags,
+        &[
+            "--exe",
+            "--workspace",
+            "--json",
+            "--candidate-offset",
+            "--question",
+        ],
+    )?;
+    if opts.exe.is_some() && opts.candidate_offset.is_some() {
+        return Err("--exe and --candidate-offset cannot go together".into());
+    }
+    if let Some(question) = &opts.question {
+        sledgehammer_discover::goals_ops::validate_focus_question(question)?;
+        if opts.candidate_offset.is_some() {
+            return Err("--question and --candidate-offset cannot go together".into());
+        }
+    }
+    let prep = crate::game::prepare_page(
+        Path::new(root),
+        opts.exe.as_deref().map(Path::new),
+        opts.workspace.as_deref(),
+        opts.candidate_offset,
+    )?;
+    let mut output = prep.summary;
+    let mut diagnostics = Vec::new();
+    if let Some(mcp) = game_program("sledgehammer-mcp", &mut diagnostics) {
+        let mut argv = vec![
+            mcp,
+            "--game-dir".into(),
+            Path::new(root)
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string(),
+        ];
+        if let Some(selected) = output["selected"].as_str() {
+            argv.extend(["--exe".into(), selected.into()]);
+        }
+        let base = opts
+            .workspace
+            .unwrap_or_else(|| PathBuf::from(crate::game::DEFAULT_WORKSPACE));
+        let absolute = std::path::absolute(base).map_err(|e| e.to_string())?;
+        let resolved = absolute.canonicalize().unwrap_or(absolute);
+        argv.extend(["--workspace".into(), resolved.display().to_string()]);
+        output["mcp_argv"] = json!(argv);
+    }
+    output["local"] = prep.local;
+    if let Some(ready) = prep.ready {
+        let game = &ready.mission.game;
+        if let Some(question) = opts.question {
+            use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+            let _lock = ready
+                .run_dir
+                .try_lock_mcp()?
+                .ok_or("game tools already active")?;
+            ready.require_active()?;
+            let mut config = GoalWorkspaceConfig::offline(game.project.clone());
+            config.redact = true;
+            config.exe_path = Some(game.exe.clone());
+            let mut workspace = GoalWorkspace::open(config)?;
+            output["focus"] = ready.focus(&mut workspace, &question)?;
+            crate::game::refresh_summary(&mut output, &ready)?;
+        }
+        let id = output["focus"]["goal_id"]
+            .as_str()
+            .or_else(|| output["next_goals"][0]["id"].as_str());
+        if let Some(id) = id.filter(|_| output["status"] == "ready") {
+            if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
+                output["next_argv"] = json!([
+                    discover,
+                    "goals",
+                    "brief",
+                    "--project",
+                    game.project,
+                    "--exe",
+                    game.exe,
+                    "--goal",
+                    id,
+                    "--redact",
+                    "--json"
+                ]);
+            }
+        }
+    }
+    if !diagnostics.is_empty() {
+        output["local"]["handoff_diagnostics"] = json!(diagnostics);
+    }
+    // Put the schema first even when the list of candidates is long.
+    #[derive(serde::Serialize)]
+    struct Response {
+        schema: &'static str,
+        #[serde(flatten)]
+        fields: Value,
+    }
+    let code = if output["status"] == "ready" { 0 } else { 2 };
+    output
+        .as_object_mut()
+        .ok_or("expected a game response")?
+        .remove("schema");
+    let response = Response {
+        schema: crate::game::GAME_SCHEMA,
+        fields: output,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+    );
+    Ok(code)
 }
 
 fn init(args: &[String]) -> Result<i32, String> {
@@ -432,10 +610,45 @@ fn status(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn flag_command(args: &[String], flag: Flag) -> Result<i32, String> {
+fn flag_command(args: &[String], action: Option<Flag>) -> Result<i32, String> {
     let o = parse(args, &["--mission", "--run"])?;
-    let (_, dir) = pick_run(&o)?;
+    let (mission, dir) = pick_run(&o)?;
     let mut state = dir.read_state()?;
+    if state.status == RunStatus::Finished && dir.game_number().is_some() {
+        let source = o
+            .mission
+            .as_deref()
+            .ok_or("provide --mission for the folder session")?;
+        crate::game::owner_session(&mission, &dir, source)?;
+        let flags = dir.flags();
+        let word = match action {
+            Some(Flag::Stop) => "stop",
+            _ if flags.stop => return Err("the owner stopped this folder session".into()),
+            Some(Flag::Pause) => "pause",
+            None if flags.pause => "resume",
+            None => return Err("no owner pause to resume".into()),
+        };
+        if let Some(flag) = action {
+            dir.set_flag(
+                flag,
+                &format!("set by the owner with sledgehammer-autopilot {word}"),
+            )?;
+        } else {
+            dir.clear_flag(Flag::Pause)?;
+        }
+        let flags = dir.flags();
+        let status = if flags.stop {
+            "stopped"
+        } else if flags.pause {
+            "paused"
+        } else {
+            "ready"
+        };
+        print(&json!({"run_id":dir.id(), "flag":word, "status":status}))?;
+        return Ok(0);
+    }
+    let flag =
+        action.ok_or("resume requires a finished folder session. Use run for ordinary runs.")?;
     if !state.status.resumable() {
         return Err(format!(
             "run {} is already {}",
@@ -679,6 +892,12 @@ fn fixture_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn score_command(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--inventory") {
+        let result = score::inventory::run(args)
+            .ok_or_else(|| "invalid private scoring inputs or mismatched pins".to_owned())?;
+        print(&result)?;
+        return Ok(i32::from(result["wrong"] != 0));
+    }
     let o = parse(
         args,
         &[

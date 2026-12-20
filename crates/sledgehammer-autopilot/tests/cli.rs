@@ -156,6 +156,9 @@ fn an_interrupted_run_is_paused_resumed_or_stopped() {
     assert_eq!(dir.read_state().unwrap().status, RunStatus::Paused);
     assert!(dir.flags().pause);
 
+    assert_eq!(autopilot(&w.root, &["resume"]).status.code(), Some(1));
+    assert!(dir.flags().pause);
+
     // `run` resumes the paused run, clears the flag and finishes it.
     let out = autopilot(&w.root, &["run"]);
     let v = json_of(&out);

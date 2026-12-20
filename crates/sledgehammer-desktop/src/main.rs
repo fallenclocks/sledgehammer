@@ -40,6 +40,9 @@ const HELP: &str = "sledgehammer-desktop [--project PATH | --preset SLUG | --dem
 Queries require --smoke --project DIR. Screenshots are limited to Home and examples.";
 
 fn project_root(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() && !path.join("project.json").exists() {
+        return Err("Queries need a saved project folder or project.json. Use --smoke --inspect PATH to preview setup.".into());
+    }
     match runner::setup::classify(path)? {
         runner::setup::Route::Project(root) => Ok(root),
         runner::setup::Route::Setup(_) | runner::setup::Route::Choices(_) => Err("This is setup input. Open it in Desktop to create a project, or use --smoke --inspect PATH to preview setup. Queries need a saved project folder or project.json.".into()),

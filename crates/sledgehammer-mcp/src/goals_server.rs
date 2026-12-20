@@ -947,6 +947,16 @@ impl GoalsServer {
     }
 
     fn tool_trace_confirm(&mut self, args: &Value) -> Result<Value, String> {
+        if args.as_object().is_some_and(|obj| {
+            obj.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "recordings_dir" | "goal_id" | "plan" | "plan_path" | "auto_sig"
+                )
+            })
+        }) {
+            return Err("Unknown argument for trace_confirm. Owner review is available only through the local CLI.".into());
+        }
         let recordings_dir = Self::checked_recordings_dir(args)?;
         let goal_id = args
             .get("goal_id")
@@ -1220,7 +1230,7 @@ fn agent_from_client_info(params: &Value) -> Option<Attestation> {
     Attestation::agent(name.trim_end_matches('-')).ok()
 }
 
-fn offline_tools(redact: bool) -> Vec<Value> {
+pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
     let context_note = if redact {
         " Redacted mode is active: game strings/names are masked."
     } else {
@@ -1547,7 +1557,7 @@ fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "trace_confirm",
-            "description": format!("Evaluate a frozen held-out differential experiment against independent test `.shtrace` trials: `supported` upgrades the goal to ObservedLive + Confirmed replication, `rejected` attaches Contradictory evidence + Failed replication, and `insufficient_evidence` logs an Inconclusive replication.{context_note}"),
+            "description": format!("Compare held-out trials. Results are read-only unless the owner reviewed this exact plan and recording freshness with the local goals trace attest CLI. Only reviewed results update goals or log replications. MCP cannot supply owner review.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {

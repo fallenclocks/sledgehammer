@@ -45,6 +45,8 @@ pub const MCP_LOCK_FILE: &str = "mcp.lock";
 pub const LATEST: &str = "latest";
 /// Largest `state.json` accepted.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
+/// Predecessor whose delayed owner requests this game recovery accepts.
+pub(crate) const GAME_HANDOFF: &str = "game-handoff";
 
 /// Where a run stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +346,13 @@ impl RunDir {
         write_json_atomic(&self.state_path(), state)
     }
 
+    // Other valid Autopilot IDs, including game-01, are separate runs.
+    pub(crate) fn game_number(&self) -> Option<u32> {
+        let suffix = self.id.strip_prefix("game-")?;
+        let number = suffix.parse::<u32>().ok()?;
+        (number > 0 && suffix == number.to_string()).then_some(number)
+    }
+
     /// Which flags are set.
     #[must_use]
     pub fn flags(&self) -> Flags {
@@ -358,10 +367,34 @@ impl RunDir {
     /// # Errors
     /// The flag file cannot be written.
     pub fn set_flag(&self, flag: Flag, note: &str) -> Result<(), String> {
-        write_atomic(
-            &self.path.join(flag.file()),
-            format!("{} {note}\n", crate::now_ms()).as_bytes(),
-        )
+        let bytes = format!("{} {note}\n", crate::now_ms());
+        write_atomic(&self.path.join(flag.file()), bytes.as_bytes())?;
+        // A flag command can have resolved the old run just before recovery
+        // published its successor. Write first, then check for a handoff:
+        // either the successor sees our flag or we signal it here.
+        let Some(mut number) = self.game_number() else {
+            return Ok(());
+        };
+        while let Some(next) = number.checked_add(1) {
+            let path = self.path.with_file_name(format!("game-{next}"));
+            // Only a plain sibling explicitly accepting this predecessor is a
+            // destination. Never follow a path read from a workspace file.
+            let predecessor = match sledgehammer_discover::project::read_private(
+                &path,
+                Path::new(GAME_HANDOFF),
+                64,
+            ) {
+                Ok(id) => id,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.to_string()),
+            };
+            if predecessor != format!("game-{number}").as_bytes() {
+                return Err("invalid game recovery handoff".into());
+            }
+            write_atomic(&path.join(flag.file()), bytes.as_bytes())?;
+            number = next;
+        }
+        Ok(())
     }
 
     /// Clears a flag. Clearing a flag that is not set is fine.
@@ -497,6 +530,28 @@ mod tests {
         // 2024-02-29 and 2024-03-01.
         assert!(run_id(1_709_164_800_000, 1).starts_with("20240229T"));
         assert!(run_id(1_709_251_200_000, 1).starts_with("20240301T"));
+    }
+
+    #[test]
+    fn only_canonical_game_ids_forward_owner_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let create = |id| RunDir::create(project, Some(id)).unwrap();
+        let zero = create("game-0");
+        let other = create("game-01");
+        let first = create("game-1");
+        let next = create("game-2");
+        write_atomic(&next.path().join(GAME_HANDOFF), b"game-1").unwrap();
+        let latest = create("unrelated");
+        assert_eq!(zero.game_number(), None);
+        assert_eq!(other.game_number(), None);
+        other.set_flag(Flag::Stop, "other run").unwrap();
+        assert!(other.flags().stop);
+        assert!(!first.flags().stop && !next.flags().stop);
+        first.set_flag(Flag::Pause, "game owner").unwrap();
+        assert!(first.flags().pause && next.flags().pause);
+        assert!(!latest.flags().pause && !latest.flags().stop);
+        assert_eq!(RunDir::latest(project).unwrap(), Some(latest));
     }
 
     #[test]

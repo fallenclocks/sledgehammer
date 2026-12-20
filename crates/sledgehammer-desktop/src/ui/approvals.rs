@@ -27,7 +27,7 @@ const POLL_RATE: Duration = Duration::from_millis(950);
 const DEFAULT_BATCH_REASON: &str = "Approved verified Clear & Ready goals";
 /// Marker on a request whose meaning no tool-checked semantic road supports.
 const CLAIMED_MEANING: &str = "Meaning only claimed";
-const CLAIMED_MEANING_HINT: &str = "No tool-checked semantic road (live watchpoint, held-out action trace, registry or engine pack) supports what this goal means. Tool checks found the address; that it means what the goal says rests on the AI's claim.";
+const CLAIMED_MEANING_HINT: &str = "No held-out action trace confirms this role for the current goal and candidate. A signature or watchpoint can locate code without showing which behavior it implements.";
 
 /// `true` when no tool-checked semantic road supported the request's meaning when it was
 /// queued. Requests queued before attestation existed say nothing, so they count as claimed.

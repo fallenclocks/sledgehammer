@@ -271,6 +271,8 @@ In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally
 
 To validate the complete live-discovery loop without starting the 1 kHz thread-suspending stack sampler (which causes VEH collisions in engines such as Unreal Engine 5), `scripts/live-session.ps1 -WatchOnly` opens `\\.\pipe\sledgehammer-live` (`memscan` + `DR0..=DR3` hardware watchpoints) with kernel-checked `ReadProcessMemory` / `WriteProcessMemory`, TEB stack-bounds checks inside the single-step VEH, and full-FPS gameplay until exit.
 
+**Historical judge and batch results.** The watchpoint alone no longer qualifies for the high tier or batch approval. Current rules require a goal-bound action differential confirmed on fresh held-out trials after owner review of recordings and labels for the current revision, build and target.
+
 Measured locally on **Cyberpunk 2077** (`packs/redengine4.json`, `role: "rehearsal"`, native x64 single-player; all project state, session artifacts, and exported files stayed strictly under `.sledgehammer-local/m6-live-watchpoint/`):
 
 | Stage / Check | Measured result (Cyberpunk 2077 `-WatchOnly`, counts only) |

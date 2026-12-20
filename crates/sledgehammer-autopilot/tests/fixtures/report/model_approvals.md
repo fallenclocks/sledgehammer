@@ -11,7 +11,7 @@
 
 ## What needs the owner
 
-- Check core.save_load: road_error_above_ceiling:live_watchpoint (waiting).
+- Check core.save_load: road_error_above_ceiling:live_differential (waiting).
 - Confirm or reject the model's approval of core.save_load in the owner's batch.
 
 ## Spend
@@ -38,8 +38,8 @@
 
 | Goal | Flag | Tier | Standing | Judge | Roads | Flags | Reason |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| core.save_load | FLAGGED | contract | waiting | high_confidence_ready | evidence:live_watchpoint (semantic_observed, tool-checked) | road_error_above_ceiling:live_watchpoint | The watchpoint and the signatures agree on this build. |
-| core.frame_tick | ok | contract | confirmed | high_confidence_ready | evidence:live_watchpoint (semantic_observed, tool-checked) | none | The watchpoint and the signatures agree on this build. |
+| core.save_load | FLAGGED | contract | waiting | high_confidence_ready | evidence:live_differential (semantic_observed, tool-checked) | road_error_above_ceiling:live_differential | The held-out trace and the signatures agree on this build. |
+| core.frame_tick | ok | contract | confirmed | high_confidence_ready | evidence:live_differential (semantic_observed, tool-checked) | none | The held-out trace and the signatures agree on this build. |
 
 ### core.save_load
 
@@ -52,8 +52,8 @@
 - Rivals ruled out:
   - The helper next to it only clears buffers.
 - Roads:
-  - evidence:live_watchpoint (semantic_observed, attested by tool:goals-watch-promote@1.0.0)
-- Measured error: live_watchpoint 5000 ppm
+  - evidence:live_differential (semantic_observed, attested by tool:goals-trace-confirm-reviewed@1.0.0)
+- Measured error: live_differential 5000 ppm
 
 ### core.frame_tick
 
@@ -66,7 +66,7 @@
 - Rivals ruled out:
   - The helper next to it only clears buffers.
 - Roads:
-  - evidence:live_watchpoint (semantic_observed, attested by tool:goals-watch-promote@1.0.0)
+  - evidence:live_differential (semantic_observed, attested by tool:goals-trace-confirm-reviewed@1.0.0)
 
 ## Owner's list
 

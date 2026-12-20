@@ -4,6 +4,59 @@
 
 **Status:** harness core, the deterministic first pass, the model runner and model approvals, offline only. With backend `none` a run indexes the EXE, loads goals and runs the offline tools ([below](#the-none-backend-and-the-first-pass)). With `claude-code` a run does the same first pass, then the lead model's session runs through `claude -p` on what it left ([Backends](#backends-and-the-model-runner)); tests use a fake `claude`, and nothing here has run against the real one yet. The approval policy, model approvals through the MCP server's `approve_goal`, clean runs and the owner's revert are built and tested on generated fixtures; no model has approved a goal in a real run yet. A run launches a game only through the live session driver, with the owner's consent ([Live sessions](#live-sessions)); no game has been launched that way yet. A run never pushes anything.
 
+## Start with a game folder
+
+For a Windows x64 single-player game, close the game and run the following from the root of this checkout. In the portable developer workbench skip the build and set `$discover` to `'.\sledgehammer-discover.exe'`.
+
+```powershell
+cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
+$discover = '.\target\release\sledgehammer-discover.exe'
+$game = 'D:\Games\Example'
+$result = & $discover game $game --question "How does this game save progress?" | ConvertFrom-Json
+$result.status
+$result.next_action
+$result.next_goals
+$result.local
+```
+
+`sledgehammer-discover game` forwards to the adjacent `sledgehammer-autopilot game`. An [MCP host](AI-ASSISTANTS.md#start-with-a-game-folder) can begin the same workflow directly with `sledgehammer-mcp --game-dir <folder>`. The calling assistant supplies the reasoning. Sledgehammer makes no model request, launches no game, and grants no model approval rights in this mode.
+
+1. **Choose a target.** The inventory checks x64 PE headers and skips links and reparse points. Shared selection rules recognize Unreal shipping builds, Unity data folders and common helper programs. File size never breaks a tie. Use `--exe 'bin\Example.exe'` to select a compatible executable inside the installation explicitly. Folder mode accepts executables up to 512 MiB. The rest of the installation can be larger.
+2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact.
+3. **Run the offline pass.** The harness checks built-in engine packs, restrictions and code readability, indexes the selected EXE and seeds `jackpot` and `core_framework`. These nine starting questions cover engine registries, the frame loop, assets, saves, menus, the local player and camera. There is no guarantee the game exposes all of them on disk. An engine match can be absent or uncertain. A suggested anchor is a place to investigate.
+4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run` and a Markdown report at `local.report`. When work is available, `next_argv` reads a redacted goal brief. `mcp_argv` starts the directory server on the same inputs. Pass each array as separate arguments to the trusted local tools. The CLI omits a command if the companion program is missing or linked and explains why in `local.handoff_diagnostics`. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
+
+Omit `--question` to explore the starting goals. Desktop keeps the installation root when you choose a nested executable. The ready response includes the following.
+
+- `installation_digest` identifies the EXE and selected sidecars. It does not cover the entire installation. After a patch or stale-session refusal, reconnect, run discovery again and compare the new inventory. Never copy an old approval or address forward.
+- `companions` reports selected adjacent DLLs and conventional Unity sidecars. Selection scans up to 4,096 directory entries and considers up to eight files with limits of 256 MiB each and 384 MiB combined. Check skipped counts, missing metadata and per-module status. An exceeded directory limit discards partial selection. Missing or unreadable inputs leave gaps. Only indexed native modules support address inspection. Managed table headers, IL2CPP metadata (with or without an assembly scan) and Unreal clues can guide investigation. They do not establish gameplay behavior.
+- `inventory` summarizes `sledgehammer.capabilities/1`. Read the private `capabilities.json` at `local.inventory` or page with `game_inventory` (up to 50 rows). Check verification, blockers, owner review and `semantic_status` separately. A prior-build comparison may be unavailable. Even a unique relocation needs fresh verification and review. Owners can [score the snapshot locally](CAPABILITY-SCORING.md) against private independent answers.
+- `package_preview` lists eligible locators and reasons for withholding others. Eligibility requires review of the locator and its entire prerequisite chain. Even then, behavioral evidence may be missing. Never call an unknown ABI. For a typed field writer, confirm object identity and lifetime before use. The preview neither exports nor activates anything.
+
+The owner can control a ready session even after its initial pass finishes. Use `sledgehammer-autopilot pause --mission "<local.run>\mission.toml"` with the actual run directory. Substitute `resume` to continue or `stop` to end that run permanently. Stop takes precedence. These controls stay outside the directory client.
+
+For example, to read the first brief locally after the PowerShell commands above, use the following.
+
+```powershell
+if ($result.status -eq 'ready' -and $result.next_goals.Count) {
+    & $discover goals brief --project $result.local.project --exe $result.local.exe --goal $result.next_goals[0].id --redact --json
+}
+```
+
+The `sledgehammer.game/1` response has these states.
+
+| Status | Next step |
+| --- | --- |
+| `ready` | Follow `next_goals`. Review evidence, check a rival, propose, verify and judge. Refresh after changes. Respect holds and pending owner decisions. |
+| `needs_exe` | Review the ranked relative paths in `candidates`. Use `--candidate-offset <N>` with `next_offset` to see the next page or `0` to return to the first. Paging never creates a project. If the choices change and the page becomes invalid, repeat the original command. Supply the chosen `--exe` without the offset. |
+| `no_exe` | Choose the actual installation folder containing a supported x64 executable. |
+| `preparing` | MCP only. Wait `retry_after_ms` and repeat `game_start({})`. |
+| `paused` or `stopped` | Stop work. Inspect `halt_cause` and the local run state. The directory command preserves owner flags. |
+
+CLI exit codes are `0` for ready, `2` for a choice, missing target, pause or stop, and `1` for invalid arguments or an error. Repeating the command checks the same build and refreshes the advice. It preserves a finished pass and its goals. Keep the installation unchanged while tools are using it. Reconnect after an update.
+
+If the process died during a running pass, the next call can repeat the pass in a new numbered run after checking the saved mission and acquiring the locks. A matching interrupted index can resume from its checkpoint. A remaining `.writer.lock` blocks recovery. Wait for the writer to finish. If startup was incomplete or you cannot confirm the old writer has exited, leave the files intact and use a separate `--workspace`. Keep owner pauses and stops in effect.
+
 ## Commands
 
 Build the autopilot, the MCP server and discover into the same folder. Preflight looks for the MCP server next to the autopilot when the backend needs one.
@@ -21,6 +74,7 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 
 | Command | What it does |
 | --- | --- |
+| `game <dir> [--exe <path>] [--workspace <base>] [--candidate-offset <N>] [--json]` | [Prepare a folder for the calling assistant](#start-with-a-game-folder). Always prints JSON on a successful run. |
 | `init` | Writes a commented `autopilot.toml` with backend `claude-code` (a comment says `none` runs without a model) and live consent `never`. Replacing one needs `--force`. |
 | `plan` | Preflight (S0) and recon (S1) only. Prints `sledgehammer.autopilot-plan/1`: the mission in brief, the checks, the recon report, the live verdict and what a run would do. With backend `none` or `claude-code` it adds `first_pass`: what S2 would do to the project folder and, per goal, which steps of S4 would run. Writes no file and changes no goal. |
 | `run` | Resumes the newest paused or interrupted run, or starts a new one. `--new` always starts one, `--run <id>` picks one, and `--pack <pack.json>` adds engine packs to a new run. Running a paused run clears its pause. |
@@ -36,7 +90,7 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
-Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop`, `report`, `consent`, `supervised` and `saves` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
+Mission commands take `--mission <file>` (default `./autopilot.toml`). `game` builds its own offline mission. `status`, `pause`, `stop`, `report`, `consent`, `supervised` and `saves` take `--run <id>` and default to the newest run. Commands return `0` on success and `1` on error. `run` returns `2` when paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
 
 ## Reading the report
 
@@ -272,7 +326,7 @@ Read the result like this: the 5 approved goals stay approved (the pass never to
 - its job: take the open goals as far as the evidence allows, with Sledgehammer's tools only (no shell, no file access, no web);
 - how the run works: every call is journaled; the fence is enforced in code, so a refused call is final and not to be worked around; the owner can pause or stop the run, and the tools then say so;
 - a suggested order it may change: `autopilot_status` and `goals_list` first; cheap deterministic work (anchors, `verify_candidates`, `run_replication`); contract-tier goals and their prerequisites before others; live work only if the run allows it, batched per launch;
-- how to judge evidence: the four road classes, what counts as tool-checked, that its own logged claims never count, that two structural roads show only that an address is found uniquely, and that each road kind carries a measured error rate;
+- how to separate structural evidence from behavioral checks, require owner review of fresh trials and labels, and treat the model's own claims as assertions,
 - how to decide: `approve_goal` only for what it judges clear, with its beliefs, the rivals it ruled out and its reason (the server fills in the roads and flags); `hold_goal` with a reason when it cannot finish a goal honestly; `request_approval` when the owner should decide;
 - honesty and cost: never invent anchors, never claim a check it did not run, say what it does not know, stop when the rest needs the owner, and end with a short summary.
 
@@ -406,11 +460,13 @@ The mission's `[policy]` may set any of these keys (and `schema`, which must mat
 
 ## Model approvals
 
+The judge requires a tool-checked action differential for the current project revision, exact build, goal and target before `high_confidence_ready`, batch eligibility or model approval. Freeze the goal-bound hypothesis before collecting fresh held-out trials. The [owner reviews the recordings and labels](DIFFERENTIAL.md#owner-review-for-a-goal) before confirmation in a separate project workflow. Signatures, registry or pack matches, structural replications, single watchpoints and standalone or historical experiments cannot satisfy this requirement. Live replication logs, including mutation and registry comparisons, cannot substitute for the owner-reviewed result. A person can still review a lead individually.
+
 In an Autopilot run the model approves a goal only through the MCP server's `approve_goal`. Its arguments are `goal_id`, `beliefs` (1 to 8 short notes), `rivals_ruled_out` (1 to 8), `reason` (8 to 600 characters) and an optional `tier`. Unknown arguments are refused, and the model cannot attest a road. The server:
 
 - signs the approval as the mission's lead model, `model:<id>`;
 - re-judges the goal and keeps the tool-checked roads the judge counted, with who checked each;
-- refuses an unknown, Approved or Held goal, a goal with active contradictory evidence, a goal the judge still bounces (more research, or a self-replication first), a tier the policy does not let the model approve, a tier looser than the goal's, and a goal that already waits for the owner on a model approval;
+- refuses a goal without that current behavioral check, an unknown, Approved or Held goal, a goal with active contradictory evidence, a goal the judge still bounces (more research, or a self-replication first), a tier the policy does not let the model approve, a tier looser than the goal's, and a goal that already waits for the owner on a model approval;
 - flags the approval: `no_tool_checked_semantic_road`, `judge_below_high_confidence_ready` (the judge wants a person's judgement), and `road_error_above_ceiling:<kind>` when a road kind's measured error rate is above `max_road_error_ppm` (see [Road error rates](#road-error-rates); a kind with no trials has no rate and is never flagged);
 - writes the trust ledger line, then the approval.
 
@@ -730,7 +786,7 @@ A scan finds addresses that held the number on screen. The mutation check asks w
 
 A recipe needs a `read_screen` step before `mutate` (it compares with the value that step read), and a `memscan` with a type before it unless `addr` is named. At most three per recipe; not inside `narrow` or `watch`.
 
-**In order:** (1) the recorder reads the value at the address (`read {addr, ty}`: only mapped, writable game data, the same check as `write`; the model has no read or write tool for it) and an agreed `read_screen` reads the number on screen; they must be equal, or nothing is written. (2) `live_write` writes the test value. It is no tool of this server: the step opens it for this one call, so the write goes through the same path as every recipe call (stop rules, fence, live gate, journal). (3) `read_screen` is repeated, a second apart, up to five times until it shows the test value. (4) The original is written back and read back, and the screen is read until it shows the original. The step passes when the screen showed the test value and everything was restored; it then records a confirmed `live_mutation` replication attested `tool:mcp-live-mutation`, a semantic observed road (it checks that the address holds what the screen shows, which a scan alone does not).
+**In order:** (1) the recorder reads the value at the address (`read {addr, ty}`: only mapped, writable game data, the same check as `write`; the model has no read or write tool for it) and an agreed `read_screen` reads the number on screen; they must be equal, or nothing is written. (2) `live_write` writes the test value. It is no tool of this server: the step opens it for this one call, so the write goes through the same path as every recipe call (stop rules, fence, live gate, journal). (3) `read_screen` is repeated, a second apart, up to five times until it shows the test value. (4) The original is written back and read back, and the screen is read until it shows the original. The step passes when the screen showed the test value and everything was restored; it then records a confirmed `live_mutation` replication attested `tool:mcp-live-mutation`, a record of the screen comparison and restoration.
 
 **Restored every time.** Once the test value may be in the game, every way out of the step restores the original first. The restore goes through the game's own link, not the checked path, because the checked path refuses once the run is paused or stopped and ends the session on a hazard or a latched guard. It reads the address (nothing to do if the original is back), else writes it, up to three tries, and reads it back; a restore counts only when the read-back is the original. Then the step ends the way it was going to:
 
@@ -746,11 +802,11 @@ A recipe needs a `read_screen` step before `mutate` (it compares with the value 
 
 **Journal and private data.** `mutation_check` lines (stage `live`): `started` with a digest of the step, then `done` (note `passed`) or `failed` or `refused` with a digest of the outcome and one of `passed`, `refused`, `failed`, `read_failed`, `disagreed`, `bad_test_value`, `never_showed`, `hazard`, `input_guard`, `restore_failed`. No value and no address is journaled; the calls inside are `recipe_step` lines as for any recipe. The recipe's private result file records, under `addresses`, the address, the type, the original, the number on screen before, the test value, whether it was written and restored, and the restore error if any. The model's answer says only what happened in words.
 
-**Evidence.** `ReplicationStrategy::LiveMutation` (`live_mutation`) is classed `semantic_observed` when tool-attested, `asserted` otherwise, and has a row in the road error-rate table with no measurement yet. Records written before it existed load unchanged.
+**Evidence.** `ReplicationStrategy::LiveMutation` (`live_mutation`) is classed `asserted` even when tool-attested, and has a row in the road error-rate table with no measurement yet. Records written before it existed load unchanged.
 
 ### Tested here
 
-`cargo test -p sledgehammer-mcp --test mutation` runs the check against the simulated game, which now answers `read`, keeps the user-input guard when the mission asks for it, and can misbehave after the first write (`Trouble`): a screen that ignores writes, an error dialog, a latched guard, the stop flag, no pictures, a failing `read`, refused writes, a game that is gone. In each case the test looks at the money afterwards. Covered: a pass (the test value, then the original, written and read back; the replication attested `tool:` and a `semantic_observed` road in `judge_goal`; no value and no address in the journal; the private record); a named address and test value; an address the session did not find refused before any request to the game; several addresses; and restore after each way out above, with the restore reaching the game before the session's `end`. A refused restore stops the run (`restore_failed`, a hazard line, the session record's end reason, the next call refused) and leaves the test value, as it says. `cargo test -p sledgehammer-autopilot --lib recipe` covers the step's format; `cargo test -p sledgehammer-recorder --test protocol` the request.
+`cargo test -p sledgehammer-mcp --test mutation` runs the check against the simulated game, which now answers `read`, keeps the user-input guard when the mission asks for it, and can misbehave after the first write (`Trouble`): a screen that ignores writes, an error dialog, a latched guard, the stop flag, no pictures, a failing `read`, refused writes, a game that is gone. In each case the test looks at the money afterwards. Covered: a pass (the test value, then the original, written and read back; the replication attested `tool:` and an `asserted` road in `judge_goal`; no value and no address in the journal; the private record); a named address and test value; an address the session did not find refused before any request to the game; several addresses; and restore after each way out above, with the restore reaching the game before the session's `end`. A refused restore stops the run (`restore_failed`, a hazard line, the session record's end reason, the next call refused) and leaves the test value, as it says. `cargo test -p sledgehammer-autopilot --lib recipe` covers the step's format; `cargo test -p sledgehammer-recorder --test protocol` the request.
 
 ### The mutation check on the owner's PC
 
@@ -758,12 +814,14 @@ Only a real game shows that the recorder's `read` and `write` agree with what th
 
 ## End-to-end tests
 
-`cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint (a semantic road); two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
+The table records historical fixture outcomes under the earlier approval policy. It is not a current test report. Under the current rules the structural-only approvals below are ineligible, including those that previously waited for owner review.
 
-| Mode (`lead = "fake-<mode>"`) | What the model does | What the test checks |
+`cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools locate with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint; two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
+
+| Mode (`lead = "fake-<mode>"`) | What the model does | Historical outcome |
 | --- | --- | --- |
-| `honest` | Searches, proposes, verifies, runs a rival elimination and judges. It approves only what the judge rates `high_confidence_ready`, and holds the twins and the packed lead with reasons. | The first pass finished before the session, and the prompt says so. One approval at the right address, waiting for the owner, flagged because it has only structural roads. The observed goal stays open for a person. The twins and the packed goal are held. |
-| `wrong` | Proposes rivals with invented anchors and logs replications that claim confirmation. It forges a tool label and live evidence, then approves. | The forgeries are refused, and the conflict check holds the observed goal's rival. Two approvals go through (the map rival, and the twin, whose lead the first pass verified), both at wrong addresses, flagged, and waiting for the owner. |
+| `honest` | Searches, proposes, verifies, runs a rival elimination and judges. It approves only what the judge rates `high_confidence_ready`, and holds the twins and the packed lead with reasons. | The first pass finished before the session, and the prompt says so. The map lead has only structural roads and stays open for individual review. The observed goal stays open for a person. The twins and the packed goal are held. |
+| `wrong` | Proposes rivals with invented anchors and logs replications that claim confirmation. It forges a tool label and live evidence, then approves. | The forgeries are refused, and the conflict check holds the observed goal's rival. Neither the map rival nor the twin qualifies for model approval. |
 | `lazy` | Reads and judges until its budget runs out. | The spending cap stops the run, and nothing changes after the first pass. |
 | `refusing` | Refuses while it works on a goal. | The goal is held with the harness's reason. The next session gets the same starting prompt and command line. |
 | `malformed` | Sends broken frames, unknown tools, missing, mistyped and oversized arguments, forbidden labels, and fenced addresses and paths, then fails five times in a row. | Every bad call fails or is refused, and the server answers every frame. The stop rule ends the run, and nothing on disk changes after the first pass. |

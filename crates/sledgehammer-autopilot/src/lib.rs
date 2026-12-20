@@ -85,6 +85,7 @@ pub mod cli;
 pub mod consent;
 pub mod fence;
 pub mod fixture;
+pub mod game;
 pub mod harness;
 pub mod harvest;
 pub mod helper;

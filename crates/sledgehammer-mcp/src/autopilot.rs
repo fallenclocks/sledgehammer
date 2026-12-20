@@ -549,7 +549,7 @@ impl From<Result<Value, String>> for Ran {
 
 /// What the fence reads from the project for one call (see `GoalsServer::stored_fence`).
 #[derive(Debug, Default)]
-struct StoredFence {
+pub(crate) struct StoredFence {
     /// The call's top-level `rva` is a field offset.
     rva_is_offset: bool,
     /// The goals whose stored addresses the tool reads.
@@ -591,7 +591,7 @@ impl GoalsServer {
     /// whose stored addresses the fence checks (the named goal; for `verify_candidates`
     /// with no goal, every goal with a candidate). For `run_replication`, also the rivals
     /// the named goal's approval requests list, which the rival check reads.
-    fn stored_fence(&mut self, tool: &str, args: &Value) -> Result<StoredFence, String> {
+    pub(crate) fn stored_fence(&mut self, tool: &str, args: &Value) -> Result<StoredFence, String> {
         let mut out = StoredFence::default();
         if !GOAL_CODE_TOOLS.contains(&tool) {
             return Ok(out);
@@ -740,29 +740,7 @@ impl GoalsServer {
                 Ok(s) => s,
                 Err(e) => return Self::refuse(mode, &started, &e, line, "fence"),
             };
-            let call = ToolCall {
-                tool: name,
-                args,
-                live: is_live_tool(name),
-                rva_is_offset: stored.rva_is_offset,
-            };
-            let rivals = json!({ "approval_request_rivals": stored.rivals });
-            let checked = mode
-                .fence
-                .check(&call)
-                .and_then(|()| {
-                    stored
-                        .goals
-                        .iter()
-                        .try_for_each(|g| mode.fence.check_goal(g))
-                })
-                .and_then(|()| {
-                    mode.fence.check(&ToolCall {
-                        args: &rivals,
-                        rva_is_offset: false,
-                        ..call
-                    })
-                });
+            let checked = stored.check(&mode.fence, name, args);
             if let Err(refusal) = checked {
                 return Self::refuse(mode, &started, &refusal.to_string(), line, "fence");
             }
@@ -1040,5 +1018,32 @@ impl GoalsServer {
                 "approved as the owner's approval would be; the owner may revert it"
             },
         }))
+    }
+}
+
+impl StoredFence {
+    pub(crate) fn check(
+        &self,
+        fence: &Fence,
+        name: &str,
+        args: &Value,
+    ) -> Result<(), sledgehammer_autopilot::fence::FenceRefusal> {
+        let call = ToolCall {
+            tool: name,
+            args,
+            live: is_live_tool(name),
+            rva_is_offset: self.rva_is_offset,
+        };
+        let rivals = json!({ "approval_request_rivals": self.rivals });
+        fence
+            .check(&call)
+            .and_then(|()| self.goals.iter().try_for_each(|g| fence.check_goal(g)))
+            .and_then(|()| {
+                fence.check(&ToolCall {
+                    args: &rivals,
+                    rva_is_offset: false,
+                    ..call
+                })
+            })
     }
 }

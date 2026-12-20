@@ -761,7 +761,7 @@ pub const MAX_WALKED_FILES: usize = 100_000;
 
 /// Per-build JSON schema kinds (`sledgehammer.<kind>/`): the script's list plus the
 /// Autopilot files that describe one executable.
-pub const PER_BUILD_SCHEMAS: [&str; 57] = [
+pub const PER_BUILD_SCHEMAS: [&str; 62] = [
     "address-db",
     "address-package",
     "package-impact",
@@ -819,6 +819,11 @@ pub const PER_BUILD_SCHEMAS: [&str; 57] = [
     "live-recipe",
     "live-recipe-result",
     "autopilot-harvest",
+    "capabilities",
+    "capability-answers",
+    "trace-freeze",
+    "trace-label-review",
+    "game",
 ];
 
 /// Lines only a decompiler writes. One is enough. (Kept split in the source so this
@@ -1048,7 +1053,12 @@ fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
             "an answer key stays on the developer's machine",
         ));
     }
-    let (head, size) = match peek(full) {
+    let in_fixtures = lower.contains("/tests/fixtures/")
+        || lower.starts_with("tests/fixtures/")
+        || lower.starts_with("scripts/fixtures/");
+    let json = has_extension(&lower, "json") || has_extension(&lower, "jsonl");
+    let check_schema = json && !in_fixtures;
+    let (head, size) = match peek(full, check_schema) {
         Ok(v) => v,
         Err(e) => {
             out.push(finding(label, ContentProblem::Unreadable, &e));
@@ -1065,13 +1075,8 @@ fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
     if size > MAX_PUSH_FILE_BYTES {
         out.push(finding(label, ContentProblem::TooLarge, "over 1 MiB"));
     }
-    let in_fixtures = lower.contains("/tests/fixtures/")
-        || lower.starts_with("tests/fixtures/")
-        || lower.starts_with("scripts/fixtures/");
-    let json = has_extension(&lower, "json") || has_extension(&lower, "jsonl");
-    if json && !in_fixtures {
-        let first = &head[..head.len().min(4096)];
-        if let Some(kind) = per_build_schema(first) {
+    if check_schema {
+        if let Some(kind) = per_build_schema(&head) {
             out.push(finding(
                 label,
                 ContentProblem::PerBuildArtifact,
@@ -1079,18 +1084,24 @@ fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
             ));
         }
     }
-    let text = String::from_utf8_lossy(&head);
+    let text = String::from_utf8_lossy(&head[..head.len().min(TEXT_PEEK_BYTES)]);
     if let Some(why) = decompiled(&text) {
         out.push(finding(label, ContentProblem::DecompiledCode, &why));
     }
 }
 
-fn peek(path: &Path) -> Result<(Vec<u8>, u64), String> {
+fn peek(path: &Path, check_schema: bool) -> Result<(Vec<u8>, u64), String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut head = Vec::new();
-    file.take(TEXT_PEEK_BYTES as u64)
+    // A schema may follow all the rows. Larger files already fail the size check.
+    let limit = if check_schema && size <= MAX_PUSH_FILE_BYTES {
+        MAX_PUSH_FILE_BYTES
+    } else {
+        TEXT_PEEK_BYTES as u64
+    };
+    file.take(limit)
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
     Ok((head, size))

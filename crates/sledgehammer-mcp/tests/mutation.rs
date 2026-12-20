@@ -145,8 +145,7 @@ fn a_passing_check_writes_a_test_value_sees_it_and_restores_the_original() {
     assert_eq!(m["restored"], true);
     assert_eq!(m["outcome"], "passed");
 
-    // A confirmed live_mutation replication, attested by tool code: a semantic observed
-    // road the judge lists as tool-checked.
+    // The tool records its outcome. The journal alone cannot prove the goal's meaning.
     let reps = read_replications(&w.project()).unwrap();
     let rep = reps
         .iter()
@@ -168,7 +167,8 @@ fn a_passing_check_writes_a_test_value_sees_it_and_restores_the_original() {
         .iter()
         .find(|r| r["road"] == "replication:live_mutation")
         .unwrap_or_else(|| panic!("no live_mutation road: {judged}"));
-    assert_eq!(road["class"], "semantic_observed", "{judged}");
+    assert_eq!(road["class"], "asserted", "{judged}");
+    assert_eq!(judged["judgements"][0]["semantic_road_checked"], false);
     assert!(road["attested_by"]
         .as_str()
         .unwrap()

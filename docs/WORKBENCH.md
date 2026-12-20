@@ -35,6 +35,13 @@ for local development only. It contains no player installation, private project,
 credentials or client settings. Close the tools and return to the previous
 folder to roll back. Keep projects and earlier address packages separately.
 
+With the game closed, drop its folder on Home for a Desktop preview or
+run `.\sledgehammer-discover.exe game 'D:\Games\Example'` in the verified
+bundle. Keep `sledgehammer-autopilot.exe` beside Discover. You can also
+[start directly with an AI client](AI-ASSISTANTS.md#start-with-a-game-folder).
+Choose a stable private `--workspace` outside the bundle if you plan to
+move or replace it later.
+
 Each installed [framework manifest](FRAMEWORKS.md) supplies its own Home cards.
 For example, under **Red Dead Redemption 2** choose **Open project** when
 available or **Set up RAGE-EXT · Story Mode** for a new run.
@@ -70,7 +77,9 @@ generated truth. Build C withholds the setter. Reading still works with the
 optional setter absent, writing fails and the moved field remains available.
 Wrong builds and libraries fail. The drill opens each indexed project through
 headless Desktop, checks the Codex, Claude and Antigravity snippets against the pinned assistant,
-calls its two read-only tools and checks that approval is rejected. It never
+calls its two read-only tools and checks that approval is rejected. The folder
+check uses a generated nested game and a launcher, verifies the CLI's redacted
+brief, reopens the project in Desktop and checks the install stayed intact. It never
 executes the fixture images, installs snippets or contacts an AI provider.
 Cargo can fetch locked dependencies. Set `CARGO_NET_OFFLINE=true` for a warm cache.
 
@@ -117,8 +126,8 @@ The example stores C/project once and keeps both package histories.
 ## Package locally
 
 Run `./scripts/package-desktop.ps1 -Name Workbench-1` from the trusted source
-checkout. It builds the three locked release tools, gathers guides and font
-notices and creates a new directory and zip under `.sledgehammer-local`.
+checkout. It builds Desktop, Discover, MCP and Autopilot, gathers guides and
+dependency notices from both workspaces and creates a new directory and zip under `.sledgehammer-local`.
 Use a fresh name for each attempt. Only use `-SkipBuild` to reuse trusted
 release outputs you just built. An explicit `-ReleaseDir` requires that switch.
 Record the printed zip hash separately. Repeating the process does not promise

@@ -56,5 +56,14 @@ fn autopilot_is_forwarded_or_missing_with_a_clear_error() {
             std::fs::read_to_string(&seen).unwrap(),
             "run\n--mission\na b.toml\n"
         );
+        let out = Command::new(&exe)
+            .args(["game", "Game Folder", "--exe", "bin/Game.exe"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap(),
+            "game\nGame Folder\n--exe\nbin/Game.exe\n"
+        );
     }
 }

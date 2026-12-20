@@ -450,7 +450,7 @@ impl Desktop {
                             self.local = true;
                             self.guided.step = step;
                             if self.snapshot.is_none() {
-                                self.open(self.request.root.clone());
+                                self.open(self.request.root.join("project.json"));
                             }
                         }
                     }
@@ -504,7 +504,7 @@ impl Desktop {
                         &self.view_label(view, title),
                     ) {
                         if self.snapshot.is_none() {
-                            self.open(self.request.root.clone());
+                            self.open(self.request.root.join("project.json"));
                         } else {
                             self.switch(view);
                         }
@@ -708,7 +708,7 @@ impl Desktop {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reload   F5").clicked() {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     }
                 });
             });
@@ -758,7 +758,7 @@ impl Desktop {
                         }
                     }
                     goals::GuidedAction::ReloadProject => {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     }
                 }
             }
@@ -806,7 +806,7 @@ impl Desktop {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Reload   F5").clicked() {
-                    self.open(self.request.root.clone());
+                    self.open(self.request.root.join("project.json"));
                 }
             });
         });
@@ -891,7 +891,7 @@ impl eframe::App for Desktop {
                     p.reload();
                 } else if !self.runner.visible {
                     if self.local {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     } else if self.home {
                         self.show_home();
                     }
@@ -3948,6 +3948,25 @@ print(json.dumps({
         let goal_hard = fn_ids[1].clone();
 
         for (gid, rva) in [(&goal_clear, fn_rva_1), (&goal_hard, fn_rva_2)] {
+            let (id, kind, summary, by) = if gid == &goal_clear {
+                (
+                    format!("trace-heldout:{gid}:0x{rva:X}"),
+                    EvidenceKind::LiveDifferential,
+                    "Held-out action trace confirmed",
+                    Attestation::tool(
+                        sledgehammer_discover::attest::tool_names::TRACE_CONFIRM_BOUND,
+                        "1.0.0",
+                    )
+                    .unwrap(),
+                )
+            } else {
+                (
+                    format!("ev-{gid}"),
+                    EvidenceKind::StaticAnchor,
+                    "Direct anchor match",
+                    Attestation::agent("test-agent").unwrap(),
+                )
+            };
             cat.propose_lead(
                 gid,
                 GoalCandidate {
@@ -3967,16 +3986,16 @@ print(json.dumps({
                     ),
                 },
                 vec![EvidenceItem {
-                    id: format!("ev-{gid}"),
-                    kind: EvidenceKind::StaticAnchor,
+                    id,
+                    kind,
                     stance: EvidenceStance::Supporting,
-                    summary: "Direct anchor match".into(),
+                    summary: summary.into(),
                     source_ref: format!("fn:0x{rva:08X}"),
                     build: build.clone(),
                     project_revision: None,
                     target_value: Some(rva),
                     stale: false,
-                    attested_by: Some(sledgehammer_discover::attest::Attestation::agent("test-agent").unwrap()),
+                    attested_by: Some(by),
                 }],
             )
             .unwrap();
@@ -3985,7 +4004,7 @@ print(json.dumps({
         save_to_project(&root, &cat).unwrap();
 
         // Two tool-run structural checks corroborate the address (only tool-checked roads
-        // count), but nothing tool-checked supports what the goal means.
+        // count), alongside the held-out trace for the clear goal.
         for (strategy, tool) in [
             (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
             (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
@@ -4111,9 +4130,11 @@ print(json.dumps({
         find(&tree, "Suggested tests");
         find(&tree, "Clear & Ready (1) -- corroborated & verified");
         find(&tree, "Approve All 1 Clear");
-        // Both goals rest on structural roads only: their meaning is marked as claimed, on the
-        // collapsed Clear & Ready bar and on the decision card.
-        find(&tree, "1 with meaning only claimed");
+        // Only the decision card lacks semantic support.
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("1 with meaning only claimed")));
         find(&tree, "Meaning only claimed");
         find(&tree, "  - [rival_elimination -> inconclusive; an agent's claim (agent:mcp)] Indirect virtual dispatch could not distinguish two callers statically.");
         assert!(
@@ -4130,8 +4151,8 @@ print(json.dumps({
             .filter(|(_, n)| n.label().or(n.value()) == Some("Meaning only claimed"))
             .count();
         assert!(
-            claimed_markers >= 2,
-            "expected the marker on the decision card and in the Clear details, got {claimed_markers}"
+            claimed_markers == 1,
+            "expected the marker only on the decision card, got {claimed_markers}"
         );
         h.app.approvals.show_clear_details = false;
 

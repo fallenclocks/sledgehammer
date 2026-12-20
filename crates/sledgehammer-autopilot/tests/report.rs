@@ -34,16 +34,16 @@ use sledgehammer_discover::policy::{AutopilotPolicy, RoadErrorRates};
 use sledgehammer_discover::project::{self, IndexOptions};
 use sledgehammer_scan::{PeImage, TargetKind};
 
-/// Goals with a live watchpoint as their evidence.
+/// Goals with a held-out trace as their evidence.
 const SEMANTIC_A: &str = "core.frame_tick";
 const SEMANTIC_B: &str = "core.save_load";
 const SEMANTIC_C: &str = "core.pause_menu";
 /// A goal the static-only fixture never approves: the judge asks for a self-replication
 /// first, so it stays open.
 const STATIC_ONLY: &str = "custom.fifth";
-/// The measured error rate of a live watchpoint on the flagged fixture: above the default
+/// The measured error rate of a held-out trace on the flagged fixture: above the default
 /// ceiling of 1000 parts per million, so the approval carries a flag.
-const WATCHPOINT_PPM: u32 = 5_000;
+const TRACE_PPM: u32 = 5_000;
 
 /// A world with the generated EXE indexed and four goals with verified leads, and no
 /// approvals yet.
@@ -84,8 +84,8 @@ fn leads_world() -> World {
             )
         } else {
             (
-                EvidenceKind::LiveWatchpoint,
-                Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap(),
+                EvidenceKind::LiveDifferential,
+                Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
             )
         };
         catalog
@@ -107,7 +107,11 @@ fn leads_world() -> World {
                     ),
                 },
                 vec![EvidenceItem {
-                    id: "ev-1".into(),
+                    id: if id != STATIC_ONLY {
+                        format!("trace-heldout:{id}:0x{FN_RVA:X}")
+                    } else {
+                        "ev-1".into()
+                    },
                     kind,
                     stance: EvidenceStance::Supporting,
                     summary: "A fixture observation".into(),
@@ -301,7 +305,7 @@ fn snapshot(name: &str, json_value: &Value, md: &str) {
 }
 
 /// The approvals run: `run-b` finished with two model approvals, one confirmed by the
-/// owner and one flagged (its watchpoint's measured error is above the ceiling) and
+/// owner and one flagged (its held-out trace's measured error is above the ceiling) and
 /// waiting; `run-d` is paused with one approval waiting.
 fn approvals_world() -> (World, RunDir, RunDir) {
     let w = leads_world();
@@ -317,7 +321,7 @@ fn approvals_world() -> (World, RunDir, RunDir) {
         None,
     );
     let clean = RoadErrorRates::new();
-    let noisy = RoadErrorRates::from([("live_watchpoint".to_owned(), WATCHPOINT_PPM)]);
+    let noisy = RoadErrorRates::from([("live_differential".to_owned(), TRACE_PPM)]);
     for (goal, rates) in [(SEMANTIC_A, &clean), (SEMANTIC_B, &noisy)] {
         line(
             &b,
@@ -333,7 +337,7 @@ fn approvals_world() -> (World, RunDir, RunDir) {
             &w,
             "run-b",
             goal,
-            "The watchpoint and the signatures agree on this build.",
+            "The held-out trace and the signatures agree on this build.",
             rates,
         );
         assert!(waits, "{goal} waits: no clean runs yet");
@@ -633,16 +637,18 @@ fn a_goal_the_conflict_check_held_is_among_the_held_goals_with_its_reason() {
             SEMANTIC_A,
             None,
             EvidenceItem {
-                id: "ev-live".into(),
-                kind: EvidenceKind::LiveWatchpoint,
+                id: format!("trace-heldout:{SEMANTIC_A}:0x{FN_RVA:X}"),
+                kind: EvidenceKind::LiveDifferential,
                 stance: EvidenceStance::Supporting,
-                summary: "The watchpoint fired once per frame.".into(),
+                summary: "The held-out trace identified the frame tick.".into(),
                 source_ref: format!("fn:0x{FN_RVA:08X}"),
                 build: build.clone(),
                 project_revision: None,
                 target_value: Some(FN_RVA),
                 stale: false,
-                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+                attested_by: Some(
+                    Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
+                ),
             },
         )
         .unwrap();
