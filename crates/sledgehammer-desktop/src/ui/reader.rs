@@ -13,6 +13,7 @@ pub(super) enum Work {
     RefreshOverview(PathBuf),
     Revalidate(PathBuf, Box<Snapshot>),
     Open(PathBuf),
+    SelectExecutable(PathBuf, PathBuf, bool),
     DropIntoSetup(PathBuf, Option<Box<crate::profiles::Profile>>),
     Preset(String),
     Cards,
@@ -36,7 +37,10 @@ fn resolve(
     cache: &mut Option<data::Comparison>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Loaded, String> {
-    let into_setup = matches!(work, Work::DropIntoSetup(..));
+    let into_setup = matches!(
+        work,
+        Work::DropIntoSetup(..) | Work::SelectExecutable(_, _, true)
+    );
     let route = match work {
         Work::Read(q) => {
             return data::load_cancellable(&q, cache, cancelled)
@@ -72,6 +76,7 @@ fn resolve(
             );
         }
         Work::Cards => return Ok(Loaded::Cards(setup::cards())),
+        Work::SelectExecutable(root, relative, _) => setup::selected_executable(&root, &relative)?,
         Work::Open(path) => setup::classify(&path)?,
         Work::DropIntoSetup(path, profile) => setup::classify_drop(&path, profile.map(|p| *p))?,
         Work::Preset(slug) => setup::preset(&slug)?,

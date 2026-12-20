@@ -1,5 +1,8 @@
 //! Directory entry point for the offline harness and redacted goal tools.
 
+pub mod capabilities;
+pub mod modules;
+
 use crate::{
     fence::Fence,
     harness::{Run, RunOptions, PACKS_DIR},
@@ -209,6 +212,42 @@ fn build_digest(root: &Path, relative: &Path) -> Result<String, String> {
     reader_sha256(file, limit).map_err(|e| e.to_string())
 }
 
+fn folder_project(root: &Path, exe: &Path, build: &str, base: &Path) -> Result<PathBuf, String> {
+    let key = file_sha256(
+        serde_json::to_vec(&(root, exe, build))
+            .map_err(|e| e.to_string())?
+            .as_slice(),
+    );
+    output(root, base, &key[..24]).map_err(|e| e.to_string())
+}
+
+// Owner controls must target the current build's own generated run copy.
+pub(crate) fn owner_session(m: &Mission, dir: &RunDir, source: &Path) -> Result<(), String> {
+    let source = std::path::absolute(source).map_err(|e| e.to_string())?;
+    for component in source.ancestors() {
+        if inventory::linked(&fs::symlink_metadata(component).map_err(|e| e.to_string())?) {
+            return Err("linked mission path".into());
+        }
+    }
+    let root = m.install_root();
+    let exe = &m.game.exe;
+    let project = &m.game.project;
+    let base = project.parent().ok_or("invalid game workspace")?;
+    let relative = exe
+        .strip_prefix(&root)
+        .map_err(|_| "invalid installation")?;
+    let build = build_digest(&root, relative)?;
+    if folder_project(&root, exe, &build, base)? != *project
+        || offline(&root, exe, project)? != *m
+        || existing(m)?.as_ref() != Some(dir)
+        || source.canonicalize().map_err(|e| e.to_string())? != dir.mission_path()
+        || recon::read_recon(&dir.recon_path())?.exe_sha256 != build
+    {
+        return Err("expected the current game run's mission.toml".into());
+    }
+    Ok(())
+}
+
 fn existing(m: &Mission) -> Result<Option<RunDir>, String> {
     let project = &m.game.project;
     if !project.try_exists().map_err(|e| e.to_string())? {
@@ -380,12 +419,7 @@ pub fn prepare_page(
     }
     let build = build_digest(&root, &relative)?;
     let exe = root.join(relative);
-    let key = file_sha256(
-        serde_json::to_vec(&(&root, &exe, &build))
-            .map_err(|e| e.to_string())?
-            .as_slice(),
-    );
-    let project = output(&root, base, &key[..24]).map_err(|e| e.to_string())?;
+    let project = folder_project(&root, &exe, &build, base)?;
     let mission = offline(&root, &exe, &project)?;
     let mut opts = RunOptions::new(crate::cli::tools_dir()?);
     opts.run_id = Some("game-1".into());

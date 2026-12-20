@@ -47,12 +47,26 @@ fn prepare_reuse_and_update() {
     let journal = fs::read(ready.run_dir.journal_path()).unwrap();
     assert_eq!(start().ready.unwrap().run_dir, ready.run_dir);
     assert_eq!(fs::read(ready.run_dir.journal_path()).unwrap(), journal);
-    ready.run_dir.set_flag(Flag::Pause, "owner").unwrap();
+    let control = |command: &str| {
+        sledgehammer_autopilot::cli::run(&[
+            command.into(),
+            "--mission".into(),
+            ready.run_dir.mission_path().display().to_string(),
+        ])
+    };
+    assert!(control("resume").is_err());
+    control("pause").unwrap();
     refresh_summary(&mut first.summary, &ready).unwrap();
     assert_eq!(first.summary["status"], "paused");
     assert_eq!(first.summary["next_goals"], serde_json::json!([]));
     assert_eq!(start().summary["status"], "paused");
-    ready.run_dir.set_flag(Flag::Stop, "owner").unwrap();
+    control("resume").unwrap();
+    assert_eq!(start().summary["status"], "ready");
+    control("pause").unwrap();
+    control("stop").unwrap();
+    assert!(control("resume").is_err());
+    assert!(ready.run_dir.flags().pause);
+    assert_eq!(fs::read(ready.run_dir.journal_path()).unwrap(), journal);
     assert_eq!(start().summary["status"], "stopped");
     fs::write(exe, common::game_exe()).unwrap();
     assert_ne!(
@@ -106,6 +120,16 @@ fn interrupted_run_restarts_without_replacing_its_journal() {
     let new = start().run_dir;
     assert_ne!(new, old);
     assert_eq!(new, start().run_dir);
+    let stale = old.mission_path().display().to_string();
+    for command in ["pause", "resume", "stop"] {
+        assert!(sledgehammer_autopilot::cli::run(&[
+            command.into(),
+            "--mission".into(),
+            stale.clone()
+        ])
+        .is_err());
+    }
+    assert!(!new.flags().pause && !new.flags().stop);
     assert_eq!(fs::read(old.journal_path()).unwrap(), journal);
 
     // A flag command already holding an old RunDir can finish its atomic

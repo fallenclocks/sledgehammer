@@ -77,14 +77,24 @@ impl Desktop {
         let modal = egui::Modal::new("profile-choice".into()).show(ctx, |ui| {
             let size = ctx.screen_rect().size();
             ui.set_width((size.x - 64.).clamp(240., 520.));
-            ui.heading("Choose a profile");
-            muted(ui, "Select the profile to review in Project setup.");
+            let executables = forms.first().is_some_and(|s| s.executable_choice().is_some());
+            if executables {
+                ui.heading("Choose a game executable");
+                muted(ui, "Select the game file to review in Project setup. Paths are relative to the folder you opened.");
+            } else {
+                ui.heading("Choose a profile");
+                muted(ui, "Select the profile to review in Project setup.");
+            }
             cancel = ui.button("Cancel").clicked();
             egui::ScrollArea::vertical()
                 .max_height((size.y - 210.).clamp(90., 380.))
                 .show(ui, |ui| {
                     for (index, form) in forms.iter().enumerate() {
-                        let label = data::clipped(&form.choice_label());
+                        let label = if executables {
+                            form.choice_label()
+                        } else {
+                            data::clipped(&form.choice_label())
+                        };
                         let response = ui.add(egui::Button::new(label).wrap());
                         if response.gained_focus() {
                             response.scroll_to_me(None);
@@ -100,7 +110,13 @@ impl Desktop {
         } else if let Some(i) = selected {
             let (mut forms, drop) = self.choices.take().unwrap();
             let form = Box::new(forms.swap_remove(i));
-            if drop {
+            if let Some((root, relative)) = form.executable_choice() {
+                self.queue(Work::SelectExecutable(
+                    root.to_owned(),
+                    relative.to_owned(),
+                    drop,
+                ));
+            } else if drop {
                 if let Err(reason) = self.runner.configure_drop(form) {
                     self.open_error = Some(reason);
                 }

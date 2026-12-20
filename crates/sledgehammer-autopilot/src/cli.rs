@@ -46,6 +46,8 @@ commands:
           resume the newest paused or interrupted run, or start a new one
   status  [--mission <file>] [--run <id>]
   pause   [--mission <file>] [--run <id>]
+  resume  --mission <folder run>/mission.toml
+          clear an owner pause on a finished folder session. Stop is permanent.
   stop    [--mission <file>] [--run <id>]
   report  [--mission <file>] [--run <id>] [--json]
           the run's report: report.md (or report.json with --json), written into the run folder
@@ -87,8 +89,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "plan" => plan(rest),
         "run" => run_command(rest),
         "status" => status(rest),
-        "pause" => flag_command(rest, Flag::Pause),
-        "stop" => flag_command(rest, Flag::Stop),
+        "pause" => flag_command(rest, Some(Flag::Pause)),
+        "stop" => flag_command(rest, Some(Flag::Stop)),
+        "resume" => flag_command(rest, None),
         "report" => report(rest),
         "trust" => trust_command(rest),
         "revert" => revert(rest),
@@ -537,10 +540,45 @@ fn status(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn flag_command(args: &[String], flag: Flag) -> Result<i32, String> {
+fn flag_command(args: &[String], action: Option<Flag>) -> Result<i32, String> {
     let o = parse(args, &["--mission", "--run"])?;
-    let (_, dir) = pick_run(&o)?;
+    let (mission, dir) = pick_run(&o)?;
     let mut state = dir.read_state()?;
+    if state.status == RunStatus::Finished && dir.game_number().is_some() {
+        let source = o
+            .mission
+            .as_deref()
+            .ok_or("provide --mission for the folder session")?;
+        crate::game::owner_session(&mission, &dir, source)?;
+        let flags = dir.flags();
+        let word = match action {
+            Some(Flag::Stop) => "stop",
+            _ if flags.stop => return Err("the owner stopped this folder session".into()),
+            Some(Flag::Pause) => "pause",
+            None if flags.pause => "resume",
+            None => return Err("no owner pause to resume".into()),
+        };
+        if let Some(flag) = action {
+            dir.set_flag(
+                flag,
+                &format!("set by the owner with sledgehammer-autopilot {word}"),
+            )?;
+        } else {
+            dir.clear_flag(Flag::Pause)?;
+        }
+        let flags = dir.flags();
+        let status = if flags.stop {
+            "stopped"
+        } else if flags.pause {
+            "paused"
+        } else {
+            "ready"
+        };
+        print(&json!({"run_id":dir.id(), "flag":word, "status":status}))?;
+        return Ok(0);
+    }
+    let flag =
+        action.ok_or("resume requires a finished folder session. Use run for ordinary runs.")?;
     if !state.status.resumable() {
         return Err(format!(
             "run {} is already {}",
