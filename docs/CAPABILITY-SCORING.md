@@ -1,6 +1,6 @@
 # Owner-only capability scoring
 
-Keep the independent answer file private. The AI can use the separate redacted game_inventory view. Keep both local files outside version control and score locally after analysis. This comparison reads a saved snapshot and does not authenticate it, refresh evidence or grant approval.
+Use the [folder inventory](AUTOPILOT.md#start-with-a-game-folder) at `local.inventory`. Keep the independent answer file private. The AI can use the separate redacted game_inventory view. Keep both local files outside version control and score locally after analysis. This comparison reads a saved snapshot and does not authenticate it, refresh evidence or grant approval.
 
 ```text
 sledgehammer-autopilot score --inventory capabilities.json --key private-answers.json

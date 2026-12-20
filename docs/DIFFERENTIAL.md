@@ -2,7 +2,21 @@
 
 Automatic high confidence, batch eligibility and model approval require a tool-checked action differential bound to the current project revision, exact build, goal and target. The frozen prediction must be supported on fresh held-out trials. A registry or pack match, one watchpoint, signatures, repeated structural checks and unbound or historical experiments cannot establish behavior. A person may review a lead individually.
 
-In a separate goal-driven project session, use `trace_freeze` then `trace_confirm` (CLI `goals trace freeze` and `goals trace confirm`). Freeze the goal and candidate before collecting test trials. Keep the private project record in `trace-freezes/`. Choose a new private `--out` file outside the recordings and installation. Use the same recordings directory and fresh local test files created after the freeze. Compare the target action against matched controls and a plausible confounder. Report rejected or inconclusive results honestly. Standalone `freeze` and `compare` do not satisfy the goal check.
+## Owner review for a goal
+
+Folder discovery needs neither recordings nor a model account. For behavioral evidence, use a separate goal-driven project session. Standalone `freeze` and `compare` cannot satisfy this check.
+
+1. Freeze the goal and target with `goals trace freeze` or `trace_freeze` before collecting test trials. For CLI `--out`, choose a new private file outside the installation and recordings. Keep the project's private `trace-freezes/` record.
+2. Collect fresh local test files in the same recordings directory after freezing. Complete the plan's test data and labels. Keep the frozen prediction unchanged.
+3. **Owner only.** Before looking at the result, check the new recordings and every trial label against the actual actions, timing, sources, matched controls and competing trials. Verify freshness. Only the local owner may run the following command after that review. This records a declaration and cannot authenticate who reviewed the trials. There is no MCP equivalent.
+
+```text
+sledgehammer-discover goals trace attest --project <dir> --recordings <dir> --goal <id> --plan <completed.json> --confirm-fresh-labels --json
+```
+
+4. Run `goals trace confirm` or `trace_confirm` with the exact same completed plan, goal, project and recordings. Without matching review, `comparison_only=true` and `owner_confirmed=false` mean the comparison left the goal and replication log unchanged. Only a supported result can supply the required behavioral evidence.
+
+## Designing trials
 
 Choose one observable event. For instance, compare confirming a selection
 with reading the same panel and with cancelling the selection. Vary the
