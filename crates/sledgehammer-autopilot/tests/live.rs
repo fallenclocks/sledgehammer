@@ -959,6 +959,9 @@ fn the_self_test_is_started_with_its_own_arguments() {
         "-Scenario record -RecordMinutes 20 -HarvestSeconds 0 -AiSession".to_owned(),
         "-NoOpen -NoTranscribe".to_owned(),
     ] {
+        // The fake launcher must receive drive or UNC paths usable by PowerShell 5.1.
+        #[cfg(windows)]
+        let want = want.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "");
         assert!(args.contains(&want), "{want} not in {args}");
     }
     d.end(&l.ctx(), &mut link, end_reason::ENDED, "done")
