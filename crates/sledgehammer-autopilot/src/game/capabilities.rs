@@ -12,7 +12,7 @@ use sledgehammer_discover::{
 };
 use sledgehammer_scan::{is_valid_sha256, PeImage, Rva, SigError, TargetKind};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -459,6 +459,55 @@ fn current(
             "next_step":next,"activated":false
         }));
     }
+    // Only locally eligible roots start the queue. A missing parent, cycle or
+    // failed review leaves at least one prerequisite outstanding for each dependent.
+    let mut dependents: HashMap<&String, Vec<usize>> = HashMap::new();
+    let mut remaining = vec![0; cat.goals.len()];
+    let mut ready = VecDeque::new();
+    for (index, (goal, row)) in cat.goals.iter().zip(&rows).enumerate() {
+        if row["package_preview_eligible"] != true {
+            continue;
+        }
+        remaining[index] = goal.depends_on.len();
+        if goal.depends_on.is_empty() {
+            ready.push_back(index);
+        }
+        for parent in &goal.depends_on {
+            dependents.entry(parent).or_default().push(index);
+        }
+    }
+    let mut eligible = HashSet::new();
+    while let Some(index) = ready.pop_front() {
+        let id = &cat.goals[index].id;
+        eligible.insert(id);
+        if let Some(children) = dependents.remove(id) {
+            for child in children {
+                remaining[child] -= 1;
+                if remaining[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+    }
+    for (g, row) in cat.goals.iter().zip(&mut rows) {
+        let blocked: Vec<_> = g
+            .depends_on
+            .iter()
+            .filter(|id| !eligible.contains(*id))
+            .collect();
+        if !blocked.is_empty() {
+            row["blocked_by"] = json!(blocked);
+            if row["package_preview_eligible"] == true || row["blocker"] == "dependency" {
+                row["package_preview_eligible"] = json!(false);
+                row["structurally_reviewed"] = json!(false);
+                row["field_offset"] = Value::Null;
+                row["withheld_reason"] = json!("dependency");
+                row["blocker"] = json!("dependency");
+                row["next_step"] =
+                    json!("Verify prerequisite bindings and obtain current owner review.");
+            }
+        }
+    }
     rows
 }
 /// Rebuild from local, validated inputs. Does not change goals or approvals.
@@ -737,6 +786,137 @@ mod tests {
         }
         bytes
     }
+    #[test]
+    fn approval_stays_with_the_reviewed_binding() {
+        let f = fixture_exe();
+        let build = file_sha256(&f.bytes);
+        let image = PeImage::from_file_bytes(&f.bytes).unwrap();
+        let mut cat = GoalCatalog::new_empty(&build, None).unwrap();
+        seed(&mut cat);
+        let original = cat.get(ID).unwrap().clone();
+        let candidate = original.candidate.clone().unwrap();
+        let mut evidence = original.evidence[0].clone();
+        evidence.id = "corroboration".into();
+        cat.propose_lead(ID, candidate.clone(), vec![evidence.clone()])
+            .unwrap();
+        assert_eq!(cat.get(ID).unwrap().approval, original.approval);
+        assert_eq!(cat.get(ID).unwrap().candidate, original.candidate);
+
+        evidence.id = "alternate".into();
+        let mut different_signature = candidate.clone();
+        different_signature.signatures = vec![Signature::Pattern {
+            pattern: BytePattern::parse("48 83 EC 28 B8 40 30 20 10").unwrap(),
+            offset: 1,
+            rip: None,
+        }];
+        let mut signature_only = different_signature.clone();
+        signature_only.rva = None;
+        let mut missing_contract = candidate.clone();
+        missing_contract.contract = None;
+        for other in [signature_only, different_signature, missing_contract] {
+            let mut changed = cat.clone();
+            changed
+                .propose_lead(ID, other, vec![evidence.clone()])
+                .unwrap();
+            changed.verify_goal(ID, &image, &build).unwrap();
+            let g = changed.get(ID).unwrap();
+            assert_eq!(g.status, GoalStatus::Held);
+            assert!(g.approval.is_none());
+            assert_eq!(g.candidate, original.candidate);
+        }
+        let mut incomplete = cat.clone();
+        incomplete
+            .get_mut(ID)
+            .unwrap()
+            .candidate
+            .as_mut()
+            .unwrap()
+            .rva = None;
+        assert!(!incomplete.verify_goal(ID, &image, &build).unwrap().ok);
+        assert_eq!(incomplete.get(ID).unwrap().status, GoalStatus::Held);
+
+        evidence.kind = EvidenceKind::LiveDifferential;
+        let same = cat
+            .record_live_observation(ID, Some(candidate.clone()), evidence.clone())
+            .unwrap();
+        assert_eq!(same.approval, original.approval);
+        assert_eq!(same.candidate, original.candidate);
+        evidence.id = "alternate-live".into();
+        let mut other = candidate;
+        other.rva = Some(f.fn_script + 64);
+        evidence.target_value = other.rva;
+        let g = cat
+            .record_live_observation(ID, Some(other), evidence)
+            .unwrap();
+        assert_eq!(g.status, GoalStatus::Held);
+        assert!(g.approval.is_none());
+        assert_eq!(g.candidate, original.candidate);
+    }
+
+    #[test]
+    fn preview_requires_every_reviewed_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("install");
+        fs::create_dir(&root).unwrap();
+        let f = fixture_exe();
+        fs::write(root.join("Fixture.exe"), &f.bytes).unwrap();
+        let ready = super::super::prepare(
+            &root,
+            Some(Path::new("Fixture.exe")),
+            Some(&tmp.path().join("projects")),
+        )
+        .unwrap()
+        .ready
+        .unwrap();
+        let fence = Fence::new(&ready.mission, &ready.recon, &ready.mission.game.project);
+        let image = PeImage::from_file_bytes(&f.bytes).unwrap();
+        let mut cat = GoalCatalog::new_empty(&file_sha256(&f.bytes), None).unwrap();
+        seed(&mut cat);
+        let mut parent = cat.goals[0].clone();
+        parent.id = "parent".into();
+        let mut ancestor = parent.clone();
+        ancestor.id = "ancestor".into();
+        cat.goals[0].depends_on.push(parent.id.clone());
+        parent.depends_on.push(ancestor.id.clone());
+        // Child-first order exercises propagation against catalog order.
+        cat.goals.extend([parent, ancestor]);
+        let preview =
+            |cat: &GoalCatalog, model: HashSet<String>| current(cat, &model, &image, &fence, &[]);
+        let rows = preview(&cat, HashSet::new());
+        assert_eq!(package_preview(&rows)["eligible"], 3);
+        let mut reversed = cat.clone();
+        reversed.goals.reverse();
+        assert_eq!(
+            package_preview(&preview(&reversed, HashSet::new()))["eligible"],
+            3
+        );
+        let blocked = |rows: Vec<Value>| {
+            assert_eq!(rows[0]["withheld_reason"], "dependency");
+            assert_eq!(rows[0]["blocked_by"], json!(["parent"]));
+            assert_eq!(package_preview(&rows)["eligible"], 0);
+        };
+        blocked(preview(&cat, HashSet::from(["ancestor".into()])));
+        for dependency in ["missing", ID] {
+            let mut invalid = cat.clone();
+            invalid.goals[2].depends_on.push(dependency.into());
+            blocked(preview(&invalid, HashSet::new()));
+        }
+        let mut lead = cat.clone();
+        lead.goals[2].status = GoalStatus::Lead;
+        lead.goals[2].approval = None;
+        blocked(preview(&lead, HashSet::new()));
+        let mut unverified = cat.clone();
+        unverified.goals[2]
+            .candidate
+            .as_mut()
+            .unwrap()
+            .verified_build = None;
+        blocked(preview(&unverified, HashSet::new()));
+        cat.goals[2].candidate.as_mut().unwrap().rva = Some(f.fn_script + 64);
+        cat.goals[2].evidence[0].target_value = Some(f.fn_script + 64);
+        blocked(preview(&cat, HashSet::new()));
+    }
+
     #[test]
     fn model_standing_requires_human_review() {
         use ModelApprovalStanding::{Confirmed, Incomplete, Overturned, Stands, Waiting};

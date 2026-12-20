@@ -679,6 +679,20 @@ pub struct GoalCandidate {
     pub counterevidence: Option<String>,
 }
 
+impl GoalCandidate {
+    // Verification and counterevidence describe the binding, but do not identify it.
+    fn same_binding(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.rva == other.rva
+            && self.fn_rva == other.fn_rva
+            && self.signatures == other.signatures
+            && self.contract == other.contract
+            && self.field_spec == other.field_spec
+            && self.icf_shared == other.icf_shared
+            && self.hook_mechanism == other.hook_mechanism
+    }
+}
+
 /// Explicit maintainer sign-off record stored on an [`GoalStatus::Approved`] goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2040,6 +2054,7 @@ impl GoalCatalog {
     /// Attaches a proposed candidate locator + cited evidence to a goal.
     ///
     /// * Moves `Pending` → `Lead` (never directly to `ObservedLive` or `Approved`).
+    /// * A different locator or contract holds an approved goal and preserves its binding.
     /// * Never silently reopens a [`GoalStatus::Held`] goal.
     /// * If a new proposal conflicts with an existing `ObservedLive` or `Approved` candidate's
     ///   location, appends a [`EvidenceStance::Contradictory`] record and auto-holds the goal.
@@ -2077,6 +2092,11 @@ impl GoalCatalog {
 
         let prior_rva = goal.candidate.as_ref().and_then(|c| c.rva);
         let new_rva = candidate.rva;
+        let changed_approval = goal.status == GoalStatus::Approved
+            && !goal
+                .candidate
+                .as_ref()
+                .is_some_and(|old| old.same_binding(&candidate));
         let conflicts_with_live_or_approved =
             matches!(goal.status, GoalStatus::ObservedLive | GoalStatus::Approved)
                 && prior_rva.is_some()
@@ -2128,7 +2148,11 @@ impl GoalCatalog {
             goal.hold_reason = Some(format!(
                 "Conflicting candidate locations (0x{old_v:X} vs 0x{new_v:X}); inspect evidence before re-approving."
             ));
-        } else {
+        } else if changed_approval {
+            goal.approval = None;
+            goal.status = GoalStatus::Held;
+            goal.hold_reason = Some("Proposed locator or contract differs from the approved binding. Review the original candidate before reopening.".into());
+        } else if goal.status != GoalStatus::Approved {
             goal.candidate = Some(candidate);
             if goal.status == GoalStatus::Pending {
                 goal.status = GoalStatus::Lead;
@@ -2144,6 +2168,7 @@ impl GoalCatalog {
     ///
     /// * Supporting live evidence transitions `Pending` / `Lead` → `ObservedLive`.
     /// * Contradictory live evidence stays visible and auto-holds `ObservedLive` / `Approved`.
+    /// * A different locator or contract holds an approved goal and preserves its binding.
     /// * Never silently reopens a [`GoalStatus::Held`] goal.
     ///
     /// # Errors
@@ -2171,6 +2196,7 @@ impl GoalCatalog {
             .get_mut(goal_id)
             .ok_or_else(|| format!("unknown goal '{goal_id}'"))?;
 
+        let mut changed_approval = false;
         if let Some(mut cand) = candidate_update {
             if cand.kind != goal.kind {
                 return Err(format!(
@@ -2185,7 +2211,14 @@ impl GoalCatalog {
             if evidence.target_value.is_none() {
                 evidence.target_value = cand.rva;
             }
-            goal.candidate = Some(cand);
+            if goal.status == GoalStatus::Approved {
+                changed_approval = !goal
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|old| old.same_binding(&cand));
+            } else {
+                goal.candidate = Some(cand);
+            }
         } else if evidence.target_value.is_none() {
             evidence.target_value = goal.candidate.as_ref().and_then(|c| c.rva);
         }
@@ -2195,6 +2228,11 @@ impl GoalCatalog {
         append_evidence(goal, evidence)?;
 
         match stance {
+            EvidenceStance::Supporting if changed_approval => {
+                goal.approval = None;
+                goal.status = GoalStatus::Held;
+                goal.hold_reason = Some("Live observation proposed a different locator or contract. Review the approved binding.".into());
+            }
             EvidenceStance::Supporting => {
                 if goal.candidate.is_none() {
                     return Err(format!(
@@ -2317,6 +2355,8 @@ impl GoalCatalog {
                                         rva.0
                                     ));
                                 }
+                            } else if goal.status == GoalStatus::Approved {
+                                errors.push("approved candidate has no recorded target".into());
                             } else {
                                 cand.rva = Some(rva.0);
                             }
@@ -3240,6 +3280,58 @@ mod tests {
             cat.blocked_by(cat.get("player.health").unwrap()),
             vec!["engine.world"]
         );
+    }
+
+    #[test]
+    fn field_approval_includes_writer_and_type() {
+        let build = test_build();
+        let mut cat = GoalCatalog::new_empty(&build, None).unwrap();
+        cat.add_custom_goal(
+            Some("field"),
+            "Field",
+            "Synthetic field",
+            None,
+            Some(TargetKind::FieldOffset),
+        )
+        .unwrap();
+        let candidate = GoalCandidate {
+            kind: TargetKind::FieldOffset,
+            rva: Some(16),
+            fn_rva: Some(0x1000),
+            signatures: vec![],
+            contract: None,
+            field_spec: Some(GoalFieldSpec {
+                owner: "Player".into(),
+                value_type: FieldValueType::U32,
+            }),
+            hook_mechanism: None,
+            icf_shared: false,
+            verified_build: Some(build.clone()),
+            verification_errors: vec![],
+            counterevidence: None,
+        };
+        let g = cat.get_mut("field").unwrap();
+        g.status = GoalStatus::Approved;
+        g.candidate = Some(candidate.clone());
+        g.approval = Some(ApprovalRecord {
+            build: build.clone(),
+            reason: "Synthetic review".into(),
+            prior_hold_acknowledged: false,
+        });
+        for writer in [None, Some(0x2000), candidate.fn_rva] {
+            let mut changed = cat.clone();
+            let mut other = candidate.clone();
+            other.fn_rva = writer;
+            if writer == candidate.fn_rva {
+                other.field_spec.as_mut().unwrap().value_type = FieldValueType::I32;
+            }
+            let g = changed
+                .propose_lead("field", other, vec![sample_evidence(&build, "other")])
+                .unwrap();
+            assert_eq!(g.status, GoalStatus::Held);
+            assert!(g.approval.is_none());
+            assert_eq!(g.candidate.as_ref(), Some(&candidate));
+        }
     }
 
     #[test]
