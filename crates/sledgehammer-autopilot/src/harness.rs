@@ -119,6 +119,8 @@ pub struct Run {
     journal: Journal,
     tools_dir: PathBuf,
     min_free_bytes: u64,
+    // Set only after game startup verifies an interrupted S2 checkpoint.
+    pub(crate) resume_index: bool,
     _lock: RunLock,
 }
 
@@ -185,6 +187,7 @@ impl Run {
             mission: mission.clone(),
             tools_dir: opts.tools_dir.clone(),
             min_free_bytes: opts.min_free_bytes,
+            resume_index: false,
             _lock: lock,
         };
         run.journal.append(
@@ -242,6 +245,7 @@ impl Run {
             mission,
             tools_dir: opts.tools_dir.clone(),
             min_free_bytes: opts.min_free_bytes,
+            resume_index: false,
             _lock: lock,
         };
         let open = before.open_steps().len();

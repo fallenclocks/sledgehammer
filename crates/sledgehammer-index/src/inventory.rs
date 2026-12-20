@@ -322,3 +322,6 @@ pub fn select_exe(root: &Path, entries: &[Entry], exe: Option<&Path>) -> Result<
         }
     }
 }
+
+mod game;
+pub use game::{game_selection, GameCandidate, GameSelection};

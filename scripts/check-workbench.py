@@ -88,6 +88,65 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def resolved(path):
+    # Rust canonical paths on Windows may use the verbatim drive or UNC prefix.
+    value = str(path.resolve())
+    if os.name == "nt" and value.startswith("\\\\?\\"):
+        value = value[4:]
+        if value.startswith("UNC\\"):
+            value = "\\\\" + value[4:]
+    return Path(value)
+
+
+def check_brief_args(argv, discover, project, exe):
+    check(isinstance(argv, list) and len(argv) == 11 and all(isinstance(arg, str) for arg in argv)
+          and argv[1:4] == ["goals", "brief", "--project"] and argv[5] == "--exe"
+          and argv[7] == "--goal" and argv[8] and not argv[8].startswith("-")
+          and argv[9:] == ["--redact", "--json"], "unexpected game brief command")
+    for index, expected in ((0, discover), (4, project), (6, exe)):
+        actual = Path(argv[index])
+        check(actual.is_absolute() and resolved(actual) == resolved(expected), "unexpected game brief path")
+
+
+def game_folder(tmp, source, discover, desktop):
+    cwd = tmp / "Game check"
+    install = cwd / "Synthetic Game"
+    workspace = cwd / "Private workspace"
+    exe = install / "Sample" / "Binaries" / "Win64" / "Sample-Win64-Shipping.exe"
+    exe.parent.mkdir(parents=True)
+    for path in (exe, install / "Launcher.exe"):
+        path.write_bytes(source.read_bytes())
+
+    def snapshot():
+        return {p.relative_to(install): (p.stat().st_mtime_ns, digest(p) if p.is_file() else None)
+                for p in [install, *install.rglob("*")]}
+
+    before = snapshot()
+    setup = json.loads(run(desktop, "--smoke", "--inspect", install, cwd=cwd))
+    check(setup["exe"] == exe.name and setup["scope"] == "exe-only", "wrong Desktop game selection")
+    result = json.loads(run(discover, "game", install, "--workspace", workspace, cwd=cwd))
+    build = digest(source)
+    check(result["schema"] == "sledgehammer.game/1" and result["status"] == "ready"
+          and Path(result["selected"]) == exe.relative_to(install) and result["build"] == build,
+          "wrong game selection or build")
+    local = result["local"]
+    project, report = Path(local["project"]), Path(local["report"])
+    check(Path(local["exe"]).is_absolute() and resolved(Path(local["exe"])) == resolved(exe),
+          "wrong game executable")
+    for path in (project, report):
+        check(path.is_absolute() and resolved(path).is_relative_to(resolved(workspace))
+              and not resolved(path).is_relative_to(resolved(install)), "game output outside private workspace")
+    check(project.is_dir() and report.is_file() and report.stat().st_size > 0, "missing game project or report")
+    argv = result["next_argv"]
+    check_brief_args(argv, discover, project, exe)
+    brief = json.loads(run(discover, *argv[1:], cwd=cwd))
+    check(brief["redacted"] is True and brief["build"] == build, "wrong or unredacted game brief")
+    page = json.loads(run(desktop, "--smoke", "--project", project, cwd=cwd))
+    check(page["build"] == build and page["indexed"] > 0, "wrong Desktop game project")
+    check(snapshot() == before, "game installation changed")
+    print("Game folder passed", flush=True)
+
+
 def build_folder(folder):
     # D is a reviewed successor on the unchanged C executable.
     return folder.with_name("C") if folder.name == "D" else folder
@@ -245,7 +304,8 @@ def drill(tmp, target, fable, example):
         test, "--", "--exact", env=env)
     run("cargo", "build", "--locked", "-p", "sledgehammer-scan", "--example", "numeric_client",
         "--features", "address-package")
-    run("cargo", "build", "--locked", "-p", "sledgehammer-mcp", "-p", "sledgehammer-discover")
+    run("cargo", "build", "--locked", "-p", "sledgehammer-mcp", "-p", "sledgehammer-discover",
+        "-p", "sledgehammer-autopilot")
     # The Desktop is a workspace of its own; share this workspace's target directory.
     run("cargo", "build", "--locked", "--manifest-path", "crates/sledgehammer-desktop/Cargo.toml",
         "--target-dir", str(target.parent))
@@ -263,6 +323,7 @@ def drill(tmp, target, fable, example):
         check("1 passed" in result, "framework drill did not run")
         print("Fable-EXT passed")
     desktop = target / ("sledgehammer-desktop" + ext)
+    game_folder(tmp, fixtures / "A" / "sample.exe", target / ("sledgehammer-discover" + ext), desktop)
     for version in RELEASES:
         folder = fixtures / version
         package = folder / "package"

@@ -1,0 +1,667 @@
+//! Caller-driven, redacted offline discovery from a fixed installation directory.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use sledgehammer_autopilot::{
+    fence::Fence,
+    game::{prepare_page, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA},
+    rundir::{RunLock, RunStatus},
+};
+
+use crate::goals_server::{offline_tools, GoalsConfig, GoalsServer};
+
+/// Directory mode has no project, live, or backend options.
+pub const USAGE: &str =
+    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|antigravity|generic]";
+const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
+const STRATEGIES: [&str; 3] = ["struct_slice", "orthogonal_signature", "rival_elimination"];
+
+fn tools() -> Value {
+    let mut tools = vec![json!({
+        "name": "game_start", "description": INSTRUCTIONS,
+        "inputSchema": {"type":"object", "properties": {
+            "candidate_offset":{"type":"integer","minimum":0,"description":"After needs_exe, use next_offset for another page, or 0 for the first page. Omit exe."},
+            "exe":{"type":"string","minLength":1,"description":"Relative executable option returned by needs_exe."}
+        }, "additionalProperties":false}
+    })];
+    for mut tool in offline_tools(true) {
+        match tool["name"].as_str().unwrap_or_default() {
+            "goals_list" | "anchor_search" | "function_inspect" | "struct_slice" => {}
+            "goal_brief" => tool["description"] = json!("Inspect prerequisites, candidate addresses, evidence IDs and attestations, verification status, and starting anchors. Private notes and signatures are omitted."),
+            "propose_candidate" => tool["description"] = json!("Attach a candidate, cited evidence and counterevidence to a goal as your claim. Omit signatures for automatic synthesis. Adds evidence without replacing it and never approves the goal."),
+            "verify_candidates" => tool["description"] = json!("Verify one goal_id against the selected executable, or omit goal_id to verify all candidates. Returns counts, resolved values, and pass or hold status."),
+            "judge_goal" => tool["description"] = json!("Evaluate one goal or all open goals. Each judgement includes the readiness tier, semantic check status, request eligibility and suggested offline run_replication calls."),
+            "request_approval" => tool["description"] = json!("Ask the owner to review a goal. Returns a queued request ID or a bounced outcome with next steps. Never approves a goal."),
+            "check_approvals" => tool["description"] = json!("List queue counts, request IDs, goal IDs, tiers and owner decision outcomes without private notes."),
+            "run_replication" => {
+                tool["inputSchema"]["properties"]["strategy"]["enum"] = json!(STRATEGIES);
+                tool["description"] = json!("Run and record a built-in offline check against the goal candidate and selected executable.");
+            }
+            _ => continue,
+        }
+        tools.push(tool);
+    }
+    Value::Array(tools)
+}
+
+const BUSY: &str =
+    "Another MCP server is active for this project. Close it and retry game_start {}.";
+const FAILED: &str = "Offline preparation failed. Check the game folder, eligible executable and writable workspace, then retry game_start {}.";
+
+struct Active {
+    _lock: RunLock,
+    ready: ReadyGame,
+    goals: GoalsServer,
+    fence: Fence,
+}
+
+impl Active {
+    fn open(ready: ReadyGame) -> Result<Self, &'static str> {
+        let lock = ready
+            .run_dir
+            .try_lock_mcp()
+            .map_err(|_| FAILED)?
+            .ok_or(BUSY)?;
+        let game = &ready.mission.game;
+        let mut config = GoalsConfig::offline(game.project.clone());
+        config.exe_path = Some(game.exe.clone());
+        config.redact = true;
+        let goals = GoalsServer::open(config).map_err(|_| FAILED)?;
+        let fence = Fence::new(
+            &ready.mission,
+            &ready.recon,
+            &std::env::current_dir().map_err(|_| FAILED)?,
+        );
+        Ok(Self {
+            _lock: lock,
+            ready,
+            goals,
+            fence,
+        })
+    }
+
+    fn call(&mut self, params: &Value, name: &str, args: &Value) -> Value {
+        let run = &self.ready.run_dir;
+        let flags = run.flags();
+        if flags.stop
+            || flags.pause
+            || !run
+                .read_state()
+                .is_ok_and(|s| s.status == RunStatus::Finished)
+        {
+            return error("Run unavailable. Call game_start {} to check its status.");
+        }
+        // The goals API interprets an absent ID as a request to verify all.
+        // A malformed value must never silently broaden a write.
+        if name == "verify_candidates"
+            && args.get("goal_id").is_some_and(|id| {
+                !id.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s == s.trim())
+            })
+        {
+            return error(
+                "Provide a non-empty goal_id from goals_list, or omit it to verify all candidates.",
+            );
+        }
+        if name == "run_replication"
+            && !args["strategy"]
+                .as_str()
+                .is_some_and(|s| STRATEGIES.contains(&s))
+        {
+            return error("Choose a listed offline replication strategy.");
+        }
+        let Ok(stored) = self.goals.stored_fence(name, args) else {
+            return error("Cannot check stored evidence. Ask the owner to check the workspace.");
+        };
+        if stored.check(&self.fence, name, args).is_err() {
+            return error("Offline protections refused this call. Choose different evidence.");
+        }
+        let mut result = self.goals.run_tool(params);
+        if result["isError"] == true {
+            // Filesystem errors and arbitrary invalid values can contain private
+            // paths or game text. Only relay known validation diagnostics.
+            let reason = result["content"][0]["text"].as_str().unwrap_or_default();
+            if reason.starts_with("propose_candidate counterevidence rejected:")
+                || reason.starts_with("counterevidence (non-trivial")
+                || reason.starts_with("each evidence item requires")
+                || reason.starts_with("auto_sig requires rva")
+            {
+                return result;
+            }
+            return error(if reason.starts_with("unknown goal") {
+                "Unknown goal. Use an id from goals_list."
+            } else if reason.starts_with("evidence")
+                || reason.starts_with("propose_candidate requires")
+            {
+                "Provide cited evidence with a summary and source_ref. Omit ids or choose new, unique ids."
+            } else if reason.starts_with("invalid signatures") {
+                "Invalid signatures. Provide an rva and omit signatures for automatic synthesis."
+            } else {
+                "Goal tool failed. Check the listed argument schema and current goals."
+            });
+        }
+        // Rebuild both MCP representations from the same public projection.
+        let mut data = result["structuredContent"].take();
+        public_result(name, &mut data);
+        success(&data)
+    }
+}
+
+type Outcome = Result<(Value, Option<Active>), &'static str>;
+
+/// Owns one fixed launch configuration and at most one preparation worker.
+pub struct GameServer {
+    root: PathBuf,
+    exe: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    tools: Value,
+    initialize: Option<Value>,
+    pending: Option<Receiver<Outcome>>,
+    active: Option<Active>,
+    summary: Value,
+}
+
+impl GameServer {
+    /// Parse launch options without accessing the installation.
+    ///
+    /// # Errors
+    /// Rejects unknown, duplicate and incomplete options.
+    pub fn launch(args: &[String]) -> Result<Option<Self>, &'static str> {
+        let [mode, root, rest @ ..] = args else {
+            return Err(USAGE);
+        };
+        let valid = |s: &str| {
+            !s.trim().is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)
+        };
+        if mode != "--game-dir" || !valid(root) {
+            return Err(USAGE);
+        }
+        let mut exe = None;
+        let mut workspace = None;
+        let mut client = None;
+        for pair in rest.chunks(2) {
+            let [flag, value] = pair else {
+                return Err(USAGE);
+            };
+            if !valid(value) {
+                return Err(USAGE);
+            }
+            match flag.as_str() {
+                "--client-config" if client.is_none() => client = Some(value.as_str()),
+                "--exe" if exe.is_none() => exe = Some(PathBuf::from(value)),
+                "--workspace" if workspace.is_none() => workspace = Some(PathBuf::from(value)),
+                _ => return Err(USAGE),
+            }
+        }
+        if let Some(client) = client {
+            let base = workspace
+                .as_deref()
+                .unwrap_or_else(|| Path::new(DEFAULT_WORKSPACE));
+            let config = client_config(client, Path::new(root), exe.as_deref(), base)?;
+            println!("{config}");
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            root: root.into(),
+            exe,
+            workspace,
+            tools: tools(),
+            initialize: None,
+            pending: None,
+            active: None,
+            summary: Value::Null,
+        }))
+    }
+
+    /// Handle one JSON-RPC request. Notifications need no response.
+    pub fn handle(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id")?;
+        let params = &msg["params"];
+        let result = match msg["method"].as_str() {
+            Some("initialize") => {
+                self.initialize = Some(msg.clone());
+                if let Some(active) = &mut self.active {
+                    active.goals.handle(msg);
+                }
+                let mut init = crate::initialize(params, "game-dir", &self.tools);
+                init["instructions"] = json!(INSTRUCTIONS);
+                init["serverInfo"]["redacted"] = json!(true);
+                init["serverInfo"]["live_active"] = json!(false);
+                init
+            }
+            Some("ping") => json!({}),
+            Some("tools/list") => json!({"tools": self.tools}),
+            Some("tools/call") => self.call(params),
+            _ => {
+                return Some(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
+                )
+            }
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+
+    fn call(&mut self, params: &Value) -> Value {
+        let name = params["name"].as_str().unwrap_or_default();
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let Some(schema) = self
+            .tools
+            .as_array()
+            .and_then(|tools| tools.iter().find(|t| t["name"] == name))
+        else {
+            return error("Tool unavailable. Use tools/list.");
+        };
+        if !args.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| schema["inputSchema"]["properties"].get(k).is_some())
+        }) {
+            return error("Expected an object containing only listed arguments.");
+        }
+        if name == "game_start" {
+            return self.start(&args);
+        }
+        match &mut self.active {
+            Some(active) => active.call(params, name, &args),
+            None => error("Call game_start {} and wait for ready first."),
+        }
+    }
+
+    fn start(&mut self, args: &Value) -> Value {
+        let mut exe = self.exe.clone();
+        let mut offset = 0;
+        if let Some(value) = args.get("candidate_offset") {
+            let Some(n) = value.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+                return error("Use a nonnegative integer candidate_offset.");
+            };
+            if args.get("exe").is_some()
+                || self.pending.is_some()
+                || self.active.is_some()
+                || self.summary["status"] != "needs_exe"
+                || n as u64 >= self.summary["candidate_count"].as_u64().unwrap_or(0)
+            {
+                return error(
+                    "After needs_exe, pass a valid candidate_offset alone. Use next_offset or 0.",
+                );
+            }
+            offset = n;
+        }
+        if let Some(selection) = args.get("exe") {
+            let Some(path) = selection.as_str().map(Path::new) else {
+                return error("Expected a relative exe option.");
+            };
+            if exe.is_some()
+                || self.pending.is_some()
+                || self.active.is_some()
+                || self.summary["status"] != "needs_exe"
+                || !self.summary["candidates"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|c| c["path"] == *selection))
+                || !path.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return error(
+                    "Select a listed relative exe only after needs_exe, or call game_start {}.",
+                );
+            }
+            exe = Some(path.into());
+        }
+        if let Some(active) = &self.active {
+            return match refresh_summary(&mut self.summary, &active.ready) {
+                Ok(()) => success(&self.summary),
+                Err(_) => error("Cannot refresh guidance. Ask the owner to check the workspace."),
+            };
+        }
+        let pending = self.pending.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel();
+            let root = self.root.clone();
+            let workspace = self.workspace.clone();
+            std::thread::spawn(move || {
+                let outcome = prepare_page(&root, exe.as_deref(), workspace.as_deref(), offset)
+                    .map_err(|e| preparation_error(&e))
+                    .and_then(|p| Ok((p.summary, p.ready.map(Active::open).transpose()?)));
+                let _ = tx.send(outcome);
+            });
+            rx
+        });
+        let outcome = pending.recv_timeout(Duration::from_millis(250));
+        if matches!(outcome, Err(RecvTimeoutError::Timeout)) {
+            return success(
+                &json!({"schema":GAME_SCHEMA,"status":"preparing","retry_after_ms":1000,"next_action":"Wait one second, then call game_start {}."}),
+            );
+        }
+        self.pending = None;
+        let (summary, mut active) = match outcome {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(message)) => return error(message),
+            Err(_) => return error(FAILED),
+        };
+        if let (Some(session), Some(init)) = (&mut active, &self.initialize) {
+            session.goals.handle(init);
+        }
+        self.active = active;
+        self.summary = summary;
+        if self.summary["status"] == "needs_exe" {
+            self.summary["next_action"] = json!(if self.summary["next_offset"].is_number() {
+                "Ask the owner to choose a listed path and call game_start {exe: path}, or call game_start {candidate_offset: next_offset} for more choices."
+            } else {
+                "Ask the owner to choose a listed path and call game_start {exe: path}. Call game_start {candidate_offset: 0} to return to the first page."
+            });
+        }
+        success(&self.summary)
+    }
+}
+
+fn error(message: &str) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":message}]})
+}
+
+fn success(summary: &Value) -> Value {
+    json!({"structuredContent":summary,"content":[{"type":"text","text":summary.to_string()}]})
+}
+
+// Resolve relative launch paths against the caller's working directory without
+// following links or requiring that the installation already exists.
+fn client_config(
+    client: &str,
+    root: &Path,
+    exe: Option<&Path>,
+    workspace: &Path,
+) -> Result<String, &'static str> {
+    let absolute =
+        |path: &Path| std::path::absolute(path).map_err(|_| "Cannot resolve launch path.");
+    let command = std::env::current_exe().map_err(|_| "Cannot locate MCP executable.")?;
+    let root = absolute(root)?;
+    let workspace = absolute(workspace)?;
+    let safe = |p: &Path| {
+        p.to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or("Invalid launch path.")
+    };
+    let command = safe(&command)?;
+    let mut args = vec![
+        "--game-dir".to_owned(),
+        safe(&root)?,
+        "--workspace".to_owned(),
+        safe(&workspace)?,
+    ];
+    if let Some(exe) = exe {
+        // A relative choice is interpreted under the installation by prepare.
+        args.extend(["--exe".to_owned(), safe(exe)?]);
+    }
+    let mut entry = json!({"command":command,"args":args});
+    match client {
+        "codex" => Ok(format!(
+            "[mcp_servers.sledgehammer_game]\ncommand = {}\nargs = {}",
+            entry["command"], entry["args"]
+        )),
+        "generic" => Ok(entry.to_string()),
+        "claude" | "antigravity" => {
+            if client == "claude" {
+                entry["type"] = json!("stdio");
+            }
+            Ok(json!({"mcpServers":{"sledgehammer_game":entry}}).to_string())
+        }
+        _ => Err(USAGE),
+    }
+}
+
+fn preparation_error(reason: &str) -> &'static str {
+    if reason.starts_with("selected executable exceeds the offline index limit") {
+        "This executable exceeds the offline indexing size limit. Ask the owner to select a smaller compatible executable or another installation."
+    } else if reason == "game tools already active" {
+        BUSY
+    } else if reason == "game run already active" || reason == "game run state changed; retry" {
+        "A preparation is already running or changed state. Wait for it to finish and retry game_start {}."
+    } else if reason.contains(".writer.lock") {
+        "The index is locked. Wait for the indexer to finish and retry game_start {}. If it was interrupted, ask the owner to check the writer or choose a separate workspace."
+    } else if reason.contains("incomplete game bootstrap")
+        || reason.contains("does not match the offline game mission")
+        || reason.contains("interrupted")
+        || reason.contains("checkpoint")
+        || reason.contains("build mismatch")
+        || reason.contains("unexpected run")
+        || reason.contains("unrecognized game project")
+    {
+        "Cannot resume this offline checkpoint. Ask the owner to restart with a separate empty workspace. Keep the old project for review."
+    } else if reason.contains("workspace")
+        || reason.contains("installation")
+        || reason.contains("linked")
+    {
+        "Check the installation and choose a writable workspace outside it. Use plain directories without links or parent components."
+    } else {
+        FAILED
+    }
+}
+
+fn keep(value: &mut Value, keys: &[&str]) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|k, _| keys.contains(&k.as_str()));
+    }
+}
+
+fn each(value: &mut Value, key: &str, f: impl FnMut(&mut Value)) {
+    if let Some(items) = value.get_mut(key).and_then(Value::as_array_mut) {
+        items.iter_mut().for_each(f);
+    }
+}
+
+fn request_item(item: &mut Value) {
+    keep(
+        item,
+        &[
+            "id",
+            "goal_id",
+            "kind",
+            "tier",
+            "verified_on_build",
+            "signatures_count",
+        ],
+    );
+}
+
+fn judgement(item: &mut Value) {
+    // Build MCP calls from the judge's strategy choices. Its command hints
+    // target the CLI and may include tools outside this server's scope.
+    let goal_id = item["goal_id"].clone();
+    if let Some(choices) = item
+        .get_mut("suggested_replications")
+        .and_then(Value::as_array_mut)
+    {
+        choices.retain_mut(|choice| {
+            let Some(strategy) = choice["strategy"].as_str().filter(|s| STRATEGIES.contains(s)) else {
+                return false;
+            };
+            let why = match strategy {
+                "struct_slice" => "Check field offset and width against the surrounding layout.",
+                "orthogonal_signature" => "Check whether two different signature families each resolve uniquely to this candidate.",
+                "rival_elimination" => "Check whether competing candidates lack an anchor found on this candidate.",
+                _ => return false,
+            };
+            *choice = json!({"strategy":strategy,"why":why,"tool":"run_replication",
+                "arguments":{"goal_id":goal_id,"strategy":strategy}});
+            true
+        });
+    }
+    keep(
+        item,
+        &[
+            "goal_id",
+            "status",
+            "tier",
+            "candidate_rva",
+            "semantic_road_checked",
+            "replications_logged",
+            "can_submit_request",
+            "suggested_replications",
+        ],
+    );
+}
+
+fn assessment(item: &mut Value, status: &Value) {
+    each(item, "missing_evidence", |line| {
+        if line
+            .as_str()
+            .is_some_and(|s| s.starts_with("Locator verification error:"))
+        {
+            *line = json!("Locator verification failed. Revise the candidate and verify again.");
+        }
+    });
+    item["next_check"] = json!(match status.as_str() {
+        Some("held") => "Wait for the owner to review this hold.",
+        Some("approved") => "Choose another open goal.",
+        Some("pending") => "Check prerequisites and inspect the suggested anchors in goal_brief.",
+        _ if item["locator_verified_on_build"] == true =>
+            "Run judge_goal and use offline replication if needed. Only the owner can approve.",
+        _ => "Run verify_candidates for this goal.",
+    });
+}
+
+fn evidence(item: &mut Value) {
+    keep(
+        item,
+        &[
+            "id",
+            "kind",
+            "stance",
+            "target_value",
+            "stale",
+            "attested_by",
+        ],
+    );
+}
+
+// Approval files also hold owner notes, private evidence, and replication history.
+// Project only public fields, including on the nested snapshots in queued requests.
+fn public_result(name: &str, data: &mut Value) {
+    match name {
+        "request_approval" => {
+            keep(data, &["outcome", "deduplicated", "request", "judgement"]);
+            if let Some(request) = data.get_mut("request") {
+                request_item(request);
+            }
+            judgement(&mut data["judgement"]);
+            if data["outcome"] == "bounced" {
+                let judge = &data["judgement"];
+                data["next_action"] = json!(if judge["tier"] == "needs_more_research" {
+                    "Review goal_brief, address missing evidence, then run verify_candidates and judge_goal."
+                } else if judge["suggested_replications"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    "Try a suggested run_replication call, then run judge_goal again before requesting review."
+                } else {
+                    "No further offline checks are suggested. Ask the owner to review the evidence."
+                });
+            }
+        }
+        "check_approvals" => {
+            keep(
+                data,
+                &[
+                    "counts",
+                    "pending_clear",
+                    "pending_needs_decision",
+                    "stale_requests",
+                    "decided",
+                ],
+            );
+            for key in ["pending_clear", "pending_needs_decision", "stale_requests"] {
+                each(data, key, request_item);
+            }
+            each(data, "decided", |resolved| {
+                keep(resolved, &["request", "decision"]);
+                request_item(&mut resolved["request"]);
+                keep(
+                    &mut resolved["decision"],
+                    &["request_id", "goal_id", "decision"],
+                );
+            });
+        }
+        "judge_goal" => each(data, "judgements", judgement),
+        "run_replication" => {
+            keep(
+                &mut data["report"],
+                &[
+                    "strategy",
+                    "goal_id",
+                    "recorded",
+                    "outcome",
+                    "attempt_id",
+                    "attested_by",
+                ],
+            );
+            judgement(&mut data["judgement"]);
+        }
+        "goal_brief" => {
+            let status = data["goal"]["status"].clone();
+            assessment(&mut data["assessment"], &status);
+            let goal = &mut data["goal"];
+            keep(
+                goal,
+                &[
+                    "id",
+                    "title",
+                    "description",
+                    "domain",
+                    "kind",
+                    "playbook",
+                    "status",
+                    "depends_on",
+                    "candidate",
+                    "evidence",
+                ],
+            );
+            if let Some(candidate) = goal.get_mut("candidate") {
+                keep(
+                    candidate,
+                    &["kind", "rva", "fn_rva", "verified_build", "icf_shared"],
+                );
+            }
+            each(goal, "evidence", evidence);
+            each(data, "supporting_evidence", evidence);
+            each(data, "contradictory_evidence", evidence);
+        }
+        "goals_list" => each(data, "goals", |goal| {
+            goal["hold_reason"] = Value::Null;
+            let status = goal["status"].clone();
+            assessment(goal, &status);
+        }),
+        "propose_candidate" => {
+            data["hold_reason"] = Value::Null;
+            let status = data["status"].clone();
+            assessment(&mut data["assessment"], &status);
+        }
+        "verify_candidates" => each(data, "results", |row| {
+            keep(row, &["goal_id", "ok", "resolved_value", "auto_held"])
+        }),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preparation_error;
+
+    #[test]
+    fn recovery_advice_does_not_echo_paths() {
+        for (cause, expected) in [
+            (
+                "selected executable exceeds the offline index limit of 123 bytes",
+                "size limit",
+            ),
+            ("has a .writer.lock", "index is locked"),
+            ("unverified index checkpoint", "separate empty workspace"),
+            ("linked workspace ancestor", "plain directories"),
+        ] {
+            let message = preparation_error(&format!("{cause} C:/PRIVATE_SENTINEL"));
+            assert!(message.contains(expected));
+            assert!(!message.contains("PRIVATE_SENTINEL"));
+        }
+    }
+}

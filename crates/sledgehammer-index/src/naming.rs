@@ -21,13 +21,37 @@ use crate::catalog::{vtable_slots, Catalog, EntryName};
 /// Name book format version.
 pub const NAME_BOOK_FORMAT: u32 = 3;
 
+/// Hash an opened file incrementally, with the same encoding as [`file_sha256`].
+///
+/// # Errors
+/// The reader failed or supplied more than `limit` bytes.
+pub fn reader_sha256(mut reader: impl std::io::Read, limit: u64) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut remaining = limit;
+    let mut buffer = [0_u8; 16384];
+    loop {
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        remaining = remaining.checked_sub(n as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds size limit")
+        })?;
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex_digest(&hash.finalize()))
+}
+
 /// Lowercase SHA-256 of the exact file bytes, including any data after the PE sections.
 #[must_use]
 pub fn file_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a name rests on, from weakest to strongest.
@@ -782,4 +806,24 @@ pub fn unnamed_by_richness(
         .collect();
     v.sort_by_key(|(f, s)| (std::cmp::Reverse(*s), *f));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_sha256, reader_sha256};
+
+    #[test]
+    fn reader_sha256_enforces_the_inclusive_limit() {
+        assert_eq!(reader_sha256(&[][..], 0).unwrap(), file_sha256(&[]));
+        let bytes = vec![0x5a; 40_001];
+        let limit = bytes.len() as u64;
+        assert_eq!(
+            reader_sha256(&bytes[..], limit).unwrap(),
+            file_sha256(&bytes)
+        );
+        assert_eq!(
+            reader_sha256(&bytes[..], limit - 1).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 }

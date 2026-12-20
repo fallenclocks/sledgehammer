@@ -24,17 +24,20 @@ def smoke(archive):
         if sorted(manifest) != sorted(f"{digest(p)}  {name}" for name, p in files.items()):
             raise ValueError("Extracted files do not match SHA256SUMS")
         notices = files.get("NOTICES.md")
-        if notices is None or "## eframe " not in notices.read_text(encoding="utf-8"):
+        notice_text = notices.read_text(encoding="utf-8") if notices else ""
+        if not all(f"## {name} " in notice_text for name in ("eframe", "toml")):
             raise ValueError("Missing third-party notices")
-        tools = {f"sledgehammer-{tool}.exe" for tool in ("desktop", "discover", "mcp")}
+        tools = {f"sledgehammer-{tool}.exe" for tool in ("desktop", "discover", "mcp", "autopilot")}
         if {name for name in files if name.lower().endswith(".exe")} != tools:
             raise ValueError("Unexpected executable set")
         if any(name.startswith(("profiles/", "checkers/")) or name.endswith("/framework.json")
                for name in files):
             raise ValueError("Unexpected framework content")
-        for tool in ("discover", "mcp"):
+        for tool in ("discover", "mcp", "autopilot"):
             subprocess.run([root / f"sledgehammer-{tool}.exe", "--help"], cwd=root,
                            check=True, capture_output=True, timeout=30)
+        subprocess.run([root / "sledgehammer-discover.exe", "game", "--help"], cwd=root,
+                       check=True, capture_output=True, timeout=30)
         desktop = root / "sledgehammer-desktop.exe"
         subprocess.run([desktop, "--smoke", "--demo", "ledger"], cwd=root, check=True,
                        stdout=subprocess.DEVNULL, timeout=30)

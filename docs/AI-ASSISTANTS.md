@@ -1,5 +1,27 @@
 # Optional assistants over stdio
 
+## Start with a game folder
+
+Use this mode when the AI you already have should investigate a Windows x64 single-player game. Close the game first. Run the following from a writable directory outside the installation. In a portable workbench, set `$mcp` to `'.\sledgehammer-mcp.exe'`.
+
+```powershell
+cargo build --release --locked -p sledgehammer-mcp
+$mcp = '.\target\release\sledgehammer-mcp.exe'
+& $mcp --game-dir 'D:\Games\Example' --client-config generic
+```
+
+`generic` prints a JSON object with `command` and `args` for a stdio host. Choose `codex` for a TOML table, or `claude` or `antigravity` for a JSON server entry. Those entries use the name `sledgehammer_game`. The command prints a local configuration without starting discovery or editing client settings. Keep its absolute paths private. Omit `--client-config` when launching the server itself.
+
+Once connected, ask your assistant to **call game_start, investigate the available offline goals, and summarize verified leads, alternatives and unresolved questions**. The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
+
+- For `preparing`, wait `retry_after_ms` and call again with an empty object.
+- For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection.
+- For `ready`, follow `next_goals` and call `game_start({})` again to refresh after changes. Respect pauses and stops. Leave final decisions to the owner.
+
+This mode can write private proposals, verifications, replication results and review requests. It masks game strings and names in evidence. Relative executable paths, build identifiers, locations and goal information are visible to your client, which may share results with its provider. Live control, approval and framework sync are unavailable here. [The folder workflow](AUTOPILOT.md#start-with-a-game-folder) also works through the CLI.
+
+## Open a read-only project
+
 Build the developer binary with `cargo build -p sledgehammer-mcp`. No assistant is required for discovery. The following PowerShell example assumes an existing private, offline project.
 
 ```powershell
@@ -82,7 +104,7 @@ $exe = "C:\Games\MyGame\MyGame.exe"
 
 ### Bundled Agent Skill & Zero-Config CLI Workflow (1-Prompt Offline Autopilot)
 
-Coding agents with terminal access (Claude Code, Codex, Antigravity) can run the exact same offline goal-discovery loop directly through `sledgehammer-discover goals` with zero MCP configuration or client restarts. Install the bundled progressive-disclosure skill (`skills/sledgehammer/SKILL.md`, `reference.md`, `examples.md`) once so your coding agent knows the full workflow automatically:
+Coding agents with terminal access can [start with a game folder](#start-with-a-game-folder) through `sledgehammer-discover game` and continue through `sledgehammer-discover goals` without MCP configuration. The bundled skill (`skills/sledgehammer/SKILL.md`, `reference.md` and `examples.md`) explains both entry points. The following example installs the skill and demonstrates the existing-project workflow.
 
 ```powershell
 $tool = ".\target\release\sledgehammer-discover.exe"

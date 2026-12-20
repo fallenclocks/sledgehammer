@@ -28,7 +28,11 @@ Choose **Open existing…** (Ctrl+O), paste a path or browse, or drop the item i
 | Saved work | Project folder or its `project.json` | Read the active revision without indexing again |
 | Framework checkout | `sledgehammer.toml` or the folder containing it | Review setup, choose a profile if prompted, then select the installed game file |
 | Game with a registered profile | Game executable or the folder containing it | Match by filename and let you choose between profiles when necessary |
-| Other title | Its executable or Custom project | A file selects executable-only scope. Custom project starts with the full folder |
+| Other title | Game installation folder, executable or Custom project | A folder or file opens setup with **Selected EXE only**. Custom project starts with the full folder |
+
+Drop a game installation folder to look for a compatible x64 executable. Desktop checks game layouts such as Unreal Shipping and Unity and skips likely helpers. If several games look plausible, open the intended executable directly. Review the selection and destination before choosing **Start offline run**. For a nested executable, the entire dropped folder stays protected from project output and defines the scope of **Full folder**. Opening a folder does not launch the game or start a run.
+
+These copy actions appear only for an unregistered game folder with an automatically selected executable. Registered games keep their profile setup. **Copy AI prompt** requires Discover and Autopilot beside Desktop and supplies instructions for a terminal assistant. **Copy MCP config** only needs the MCP executable beside Desktop and supplies a stdio server entry. Both include private local paths. Review them before sharing. Running either starts or reopens the same separate offline project under the Desktop Projects folder in `games`. Copying alone does not launch or install anything.
 
 ### Does a framework need project.json?
 

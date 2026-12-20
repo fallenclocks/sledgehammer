@@ -447,7 +447,7 @@ impl Desktop {
                             self.local = true;
                             self.guided.step = step;
                             if self.snapshot.is_none() {
-                                self.open(self.request.root.clone());
+                                self.open(self.request.root.join("project.json"));
                             }
                         }
                     }
@@ -491,7 +491,7 @@ impl Desktop {
                         &self.view_label(view, title),
                     ) {
                         if self.snapshot.is_none() {
-                            self.open(self.request.root.clone());
+                            self.open(self.request.root.join("project.json"));
                         } else {
                             self.switch(view);
                         }
@@ -695,7 +695,7 @@ impl Desktop {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reload   F5").clicked() {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     }
                 });
             });
@@ -741,7 +741,7 @@ impl Desktop {
                         }
                     }
                     goals::GuidedAction::ReloadProject => {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     }
                 }
             }
@@ -789,7 +789,7 @@ impl Desktop {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Reload   F5").clicked() {
-                    self.open(self.request.root.clone());
+                    self.open(self.request.root.join("project.json"));
                 }
             });
         });
@@ -867,7 +867,7 @@ impl eframe::App for Desktop {
                     p.reload();
                 } else if !self.runner.visible {
                     if self.local {
-                        self.open(self.request.root.clone());
+                        self.open(self.request.root.join("project.json"));
                     } else if self.home {
                         self.show_home();
                     }

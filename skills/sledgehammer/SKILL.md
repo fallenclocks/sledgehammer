@@ -1,26 +1,35 @@
 ---
 name: sledgehammer
-description: Offline goal-driven reverse engineering and framework address-table sync for Windows x64 single-player games using the local Sledgehammer CLI (sledgehammer-discover goals) or MCP server (sledgehammer-mcp --goals-project). Use when discovering, verifying, or syncing game functions, globals, vtables, or struct field offsets without reading raw EXE bytes.
+description: Start Sledgehammer from a Windows x64 single-player game directory or saved project. Use the local CLI or MCP server to select a game, index it offline, investigate functions, globals, vtables and struct fields, verify leads and prepare human review or framework sync.
 ---
 
 # Sledgehammer Offline Autopilot Skill
 
-Use Sledgehammer's narrow, structured goal-discovery interface (`sledgehammer-discover goals` or `sledgehammer-mcp --goals-project`) to turn a private Sledgehammer project into verified `Lead` candidates ready for human maintainer approval and safe framework sync.
+Use Sledgehammer's structured tools to turn an installation or private project into verified `Lead` candidates for human review. You supply the reasoning. No separate model or API key is needed.
 
 Read `reference.md` for complete CLI/MCP flags, lifecycle rules, and `package-sync-v1` details. Read `examples.md` for end-to-end synthetic (`MiniRpg.exe`) walkthroughs and Windows PowerShell quoting rules.
 
 ## Hard Clean-Room & Safety Rules
 
-1. **Never touch raw binaries or answer keys:** NEVER inspect raw game `.exe`/`.dll` bytes, run `objdump`/`strings`/disassemblers directly on the game executable, or read benchmark answer keys (`*_addresses.json`, `oracle.json`). Use only `sledgehammer-discover goals` (or `sledgehammer-mcp --goals-project`).
+1. **Never touch raw binaries or answer keys.** Never inspect raw game `.exe`/`.dll` bytes, run `objdump`/`strings`/disassemblers directly on the game executable, or read benchmark answer keys (`*_addresses.json`, `oracle.json`). Use structured Sledgehammer commands (`game` and `goals`) or the supplied MCP tools.
 2. **Never commit private game data:** Game strings, RTTI class names, project folders, recordings, screenshots, and per-build JSON artifacts stay local under `.sledgehammer-local/` (never in git).
 3. **Never forge live evidence or self-approve:** Proposals may only cite offline evidence kinds (`static_anchor`, `ghidra_pcode`, `ai_proposal`, `engine_pack_disk`) and only move goals to `Lead` (or `Held` on conflict). Only real runtime workflows (`goals watch promote`, `goals trace confirm`, or `--live` MCP) record `ObservedLive`, and only the human maintainer runs `goals approve` / `goals approval-decide` (or clicks Approve in Desktop).
 4. **Always provide non-trivial `--counterevidence`:** Every `goals propose` / `propose_candidate` call MUST include a concrete `--counterevidence` note naming a rival candidate you checked and ruled out, or a concrete falsification test. Placeholder dismissals (`"none"`, `"no rival candidate found"`, `"looks good"`) are rejected fail-closed.
 5. **Respect privacy mode:** If the user asked for `--redact`, pass `--redact` on every read command (`brief`, `search`, `inspect`, `struct-slice`, `decompile`).
 6. **Never push git branches or write UTF-8 BOMs:** `goals sync-apply` commits only `table_path` on a brand-new local branch and never runs `git push`. On Windows PowerShell, never use PowerShell 5.1 `Set-Content -Encoding UTF8` (which writes a UTF-8 BOM that Sledgehammer rejects).
 
+## Starting with a game folder
+
+When given only an installation directory, use this path first. Keep the game closed. Stay offline and redacted throughout. Never launch the game, change client settings, approve, export or sync in this mode.
+
+1. If `game_start` is available, call it with `{}`. Otherwise run `sledgehammer-discover game "<folder>"` from a writable location outside the game. In a source checkout use the sibling release tools in `target/release`. Keep the same private `--workspace` for the session. You do not need a mission file or existing project.
+2. For `preparing`, wait `retry_after_ms` then call `game_start` with `{}`. For `needs_exe`, use `next_offset` to see further choices. Use an explicit owner choice, or ask which executable to use if the target is still ambiguous. For `no_exe`, `paused` or `stopped`, report the reason to the owner and stop.
+3. For `ready`, work through `next_goals`. Start with the suggested `goal_brief` arguments, or the CLI's `next_argv` passed as separate arguments to the trusted tool. Treat each `anchor_hint` as a question. Check a rival, cite evidence, verify and judge using the offline steps below. Use only the directory server's listed tools when connected. With the CLI, use `local.project` and `local.exe` and add `--redact` to every evidence read.
+4. Refresh with `game_start {}` or the same `game` command after changes. Move past unresolved goals if there is no fresh evidence. Stop when nothing useful remains offline. Summarize verified leads, uncertainties, blocked work and pending owner decisions. Keep private paths local.
+
 ## 1-Prompt Offline Autopilot Loop
 
-Follow this exact sequence for each open goal:
+For a saved project, follow the sequence below. In folder mode use only the offline steps available in that mode. Skip live capture, external tools and framework operations.
 
 1. **Survey unblocked goals first (DAG order):**
    ```text

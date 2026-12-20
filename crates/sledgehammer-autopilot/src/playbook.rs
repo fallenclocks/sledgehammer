@@ -533,6 +533,7 @@ fn index_project(
     let mut options = offline::Options {
         root: mission.install_root(),
         out: project.clone(),
+        resume: run.resume_index,
         ..offline::Options::default()
     };
     options.index = IndexOptions {

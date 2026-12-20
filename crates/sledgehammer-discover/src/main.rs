@@ -220,7 +220,10 @@ Private offline projects (share only the report's counts.json):
                                         approval-decide, watch, trace, plan, export-preview,
                                         export, sync-preview, sync-apply, agent-prompt,
                                         approve, hold (use `goals --help`)
-  autopilot <init|plan|run|status|pause|stop|report> [...]
+  game <directory> [--exe <path>] [--workspace <base>] [--candidate-offset <N>]
+                                        find the game, index it offline and return the
+                                        next steps for the calling AI (requires autopilot)
+  autopilot <game|init|plan|run|status|pause|stop|report> [...]
                                         run sledgehammer-autopilot (next to this program)
                                         with the same arguments and exit code: the
                                         Autopilot harness (use `autopilot --help`)
@@ -502,6 +505,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "goals" {
         return run_goals(rest);
+    }
+    if command == "game" {
+        return Ok(run_autopilot(args));
     }
     if command == "autopilot" {
         return Ok(run_autopilot(rest));
