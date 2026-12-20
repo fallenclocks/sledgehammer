@@ -93,6 +93,7 @@ struct Args {
     frames: usize,
     plugin: Option<PathBuf>,
     plugin_first: bool,
+    cohost: bool,
     expect_module: Option<String>,
     frame_ms: u64,
     save_every: u64,
@@ -106,6 +107,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut mode = None;
     let mut frames = 8usize;
     let mut plugin = None;
+    let mut cohost = false;
     let mut plugin_first = false;
     let mut expect_module = None;
     let mut frame_ms = 0u64;
@@ -136,6 +138,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .ok_or_else(|| format!("--frames needs a positive number, got '{v}'"))?;
             }
             "--plugin" => plugin = Some(PathBuf::from(value()?)),
+            "--cohost" => cohost = true,
             "--plugin-first" => plugin_first = true,
             "--show" => show = true,
             "--expect-module" => expect_module = Some(value()?),
@@ -190,6 +193,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         frames,
         plugin,
         plugin_first,
+        cohost,
         expect_module,
         frame_ms,
         save_every,
@@ -245,6 +249,26 @@ mod host {
         // SAFETY: `k32` is a NUL-terminated wide string and `handle` is writable.
         let size = unsafe { GetFileVersionInfoSizeW(k32.as_ptr(), &mut handle) };
         println!("dummy-dx12-host: GetFileVersionInfoSizeW(kernel32.dll) = {size}");
+    }
+
+    // The proxy keeps both test DLLs loaded. Call only their fixture exports, from
+    // the host thread after Present returns and outside loader lock.
+    fn finish_fixture(module: &str, export: windows::core::PCSTR) -> Result<(), String> {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: Both names are static, NUL-terminated fixture export names.
+        let code = unsafe {
+            let handle =
+                GetModuleHandleW(&HSTRING::from(module)).map_err(|e| format!("{module}: {e}"))?;
+            let address = GetProcAddress(handle, export)
+                .ok_or_else(|| format!("{module}: missing finish export"))?;
+            // SAFETY: Both S-11 exports have this exact signature.
+            let finish: extern "C" fn() -> i32 = std::mem::transmute(address);
+            finish()
+        };
+        if code != 0 {
+            return Err(format!("{module}: finish failed ({code})"));
+        }
+        Ok(())
     }
 
     fn check_module(name: &str) -> Result<(), String> {
@@ -403,10 +427,24 @@ mod host {
             p.unload()?;
         }
         targets::check(&[], "after unload")?;
+        let frames = dx12.frames_presented();
+        if args.cohost {
+            // Keep sampling through the last mark. Always drain the recorder,
+            // including when the writer failed.
+            let marks = finish_fixture(
+                "dummy_swapchain_plugin.dll",
+                windows::core::s!("cohost_marks_finish"),
+            );
+            let recorder = finish_fixture(
+                "sledgehammer_core.dll",
+                windows::core::s!("cohost_record_finish"),
+            );
+            marks.and(recorder)?;
+        }
+        drop(dx12);
         println!(
-            "dummy-dx12-host: {:?} passed after {} frames",
-            args.mode,
-            dx12.frames_presented()
+            "dummy-dx12-host: {:?} passed after {frames} frames",
+            args.mode
         );
         Ok(())
     }
@@ -459,6 +497,14 @@ mod tests {
         assert_eq!(hook.plugin, Some(PathBuf::from("x.dll")));
         let seh = parse_args(argv("--mode seh-crash --plugin f.dll --frames 4")).unwrap();
         assert_eq!((seh.mode, seh.frames), (Mode::SehCrash, 4));
+    }
+
+    #[test]
+    fn cohost_shutdown_is_opt_in_without_a_plugin() {
+        assert!(!parse_args(argv("--mode present")).unwrap().cohost);
+        let args = parse_args(argv("--mode present --cohost")).unwrap();
+        assert!(args.cohost);
+        assert!(args.plugin.is_none());
     }
 
     #[test]

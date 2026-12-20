@@ -884,6 +884,20 @@ impl TestCore {
         self.case(RECORD_SCRIPT, Status::from_ok(out.completed), &detail);
     }
 
+    /// Called by the dummy host after its final Present. Unlike ExitProcess,
+    /// this thread can join the pipe workers and wait for the trace footer.
+    pub(crate) fn finish_cohost(&mut self) -> Result<(), String> {
+        if let Some(live) = self.live.take() {
+            live.end_session();
+            drop(live); // LiveServer::drop stops and joins both workers.
+        }
+        let recorder = self.recorder.take().ok_or("missing recorder")?;
+        recorder.request_stop();
+        let _ = self.audio.take().map(AudioRecorder::stop);
+        recorder.stop().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn stop_recording(&mut self) {
         let started = Instant::now();
         let recorder = self.recorder.take();

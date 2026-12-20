@@ -90,11 +90,14 @@ const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 /// The window's extended style, likewise.
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0);
 
-/// The WARP device, queues and swapchain, plus the frames presented so far.
-pub struct WarpDx12Harness {
+struct HostWindow {
     hwnd: HWND,
     class_name: PCWSTR,
     hinstance: HINSTANCE,
+}
+
+/// The WARP device, queues and swapchain, plus the frames presented so far.
+pub struct WarpDx12Harness {
     device: ID3D12Device,
     copy_queue: ID3D12CommandQueue,
     direct_queue: ID3D12CommandQueue,
@@ -111,6 +114,8 @@ pub struct WarpDx12Harness {
     shown: bool,
     /// With `--money`: the swapchain's buffers as render targets, and the frames' state.
     bands: Option<MoneyBands>,
+    // Fields drop in declaration order. Keep the HWND alive through all COM releases.
+    window: HostWindow,
 }
 
 impl WarpDx12Harness {
@@ -265,9 +270,11 @@ impl WarpDx12Harness {
         };
 
         Ok(Self {
-            hwnd,
-            class_name,
-            hinstance,
+            window: HostWindow {
+                hwnd,
+                class_name,
+                hinstance,
+            },
             device,
             copy_queue,
             direct_queue,
@@ -292,11 +299,11 @@ impl WarpDx12Harness {
     pub fn show(&mut self) -> bool {
         self.shown = true;
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = ShowWindow(self.window.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.window.hwnd);
         }
         self.pump();
-        unsafe { GetForegroundWindow() == self.hwnd }
+        unsafe { GetForegroundWindow() == self.window.hwnd }
     }
 
     fn pump(&self) {
@@ -435,6 +442,11 @@ impl Drop for WarpDx12Harness {
         if !self.fence_event.is_invalid() {
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.fence_event) };
         }
+    }
+}
+
+impl Drop for HostWindow {
+    fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
         let _ = unsafe { UnregisterClassW(self.class_name, Some(self.hinstance)) };
     }
