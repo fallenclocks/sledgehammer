@@ -192,28 +192,30 @@ pub fn expand(
     env: &dyn Fn(&str) -> Option<String>,
     game_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let mut text = entry.to_owned();
-    for (token, folder) in [
-        ("{Documents}", &folders.documents),
-        ("{LocalAppData}", &folders.local_app_data),
-        ("{SavedGames}", &folders.saved_games),
-    ] {
-        if text.contains(token) {
-            let folder = folder
-                .as_ref()
-                .and_then(|f| f.to_str())
-                .ok_or_else(|| format!("{token} is unknown on this PC"))?;
-            text = text.replace(token, folder);
+    // Only syntax in the mission is interpreted. A substituted directory can
+    // itself contain percent signs, braces or text resembling another token.
+    let mut text = String::new();
+    let mut rest = entry;
+    while let Some(start) = rest.find(['{', '}']) {
+        text.push_str(&expand_env(&rest[..start], env)?);
+        let token = &rest[start..];
+        let end = token
+            .find('}')
+            .ok_or_else(|| format!("unclosed placeholder in {entry:?}"))?;
+        let folder = match &token[..=end] {
+            "{Documents}" => folders.documents.as_deref(),
+            "{LocalAppData}" => folders.local_app_data.as_deref(),
+            "{SavedGames}" => folders.saved_games.as_deref(),
+            "{GameDir}" => Some(game_dir),
+            _ => return Err(format!("unknown placeholder in {entry:?}")),
         }
+        .and_then(Path::to_str)
+        .ok_or_else(|| format!("{} is unknown on this PC", &token[..=end]))?;
+        text.push_str(folder);
+        rest = &token[end + 1..];
     }
-    let mut text = expand_env(&text, env)?;
-    if text.contains("{GameDir}") {
-        let dir = game_dir
-            .to_str()
-            .ok_or_else(|| "the install root is not valid UTF-8".to_owned())?;
-        text = text.replace("{GameDir}", dir);
-    }
-    if text.contains(['{', '}']) || !looks_absolute(&text) {
+    text.push_str(&expand_env(rest, env)?);
+    if !looks_absolute(&text) {
         return Err(format!("{entry:?} does not expand to an absolute path"));
     }
     Ok(PathBuf::from(verbatim_separators(text)))
@@ -273,6 +275,105 @@ struct Walked {
     size: u64,
 }
 
+// Hold each directory from the volume root down to the file's parent until
+// the operation ends. Windows refuses directory renames/deletions while these
+// handles are open. Open the reparse point itself and inspect the handle before
+// using a child path. On other platforms we still recheck every path component.
+#[derive(Default)]
+struct Directories {
+    #[cfg(windows)]
+    held: std::collections::BTreeMap<PathBuf, File>,
+}
+
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn ordinary(meta: &fs::Metadata, directory: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
+}
+
+impl Directories {
+    fn protect(&mut self, path: &Path, create: bool) -> Result<bool, String> {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!("unsafe directory: {}", path.display()));
+        }
+        for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            match fs::symlink_metadata(part) {
+                Ok(meta) if ordinary(&meta, true) => {}
+                Ok(_) => return Err(format!("unsafe directory: {}", part.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(false);
+                    }
+                    fs::create_dir(part).map_err(|e| format!("{}: {e}", part.display()))?;
+                }
+                Err(e) => return Err(format!("{}: {e}", part.display())),
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                if !self.held.contains_key(part) {
+                    let file = fs::OpenOptions::new()
+                        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+                        .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, never DELETE
+                        .custom_flags(0x0200_0000 | OPEN_REPARSE_POINT) // BACKUP_SEMANTICS
+                        .open(part)
+                        .map_err(|e| format!("{}: {e}", part.display()))?;
+                    self.held.insert(part.to_owned(), file);
+                }
+                let meta = self.held[part].metadata().map_err(|e| e.to_string())?;
+                if !ordinary(&meta, true) {
+                    return Err(format!("redirected directory: {}", part.display()));
+                }
+            }
+        }
+        checked_path(path, true)
+    }
+
+    fn ensure(&mut self, path: &Path) -> Result<(), String> {
+        if !self.protect(path, true)? {
+            return Err(format!("directory vanished: {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn require(&mut self, path: &Path) -> Result<(), String> {
+        if !self.protect(path, false)? {
+            return Err(format!("missing directory: {}", path.display()));
+        }
+        Ok(())
+    }
+}
+
+fn open_regular(path: &Path) -> Result<File, String> {
+    checked_path(path, false)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !ordinary(&file.metadata().map_err(|e| e.to_string())?, false) {
+        return Err(format!("unsafe save file: {}", path.display()));
+    }
+    Ok(file)
+}
+
 // Check every existing component, including ancestors of missing folders.
 // On Windows a junction or other reparse point need not be a symlink.
 fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
@@ -289,19 +390,7 @@ fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
             }
             Err(e) => return Err(format!("{}: {e}", part.display())),
         };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 {
-                return Err(format!("reparse point: {}", part.display()));
-            }
-        }
-        let wrong_type = if part == path && !directory {
-            !meta.is_file()
-        } else {
-            !meta.is_dir()
-        };
-        if wrong_type {
+        if !ordinary(&meta, part != path || directory) {
             return Err(format!("unexpected file type: {}", part.display()));
         }
     }
@@ -309,10 +398,11 @@ fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
 }
 
 /// Every regular file below `root`, to [`MAX_DEPTH`]; links are never followed.
-fn walk(root: &Path, budget: &mut usize) -> Result<Vec<Walked>, String> {
+fn walk(root: &Path, budget: &mut usize, pins: &mut Directories) -> Result<Vec<Walked>, String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
+        pins.require(&dir)?;
         let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -320,6 +410,7 @@ fn walk(root: &Path, budget: &mut usize) -> Result<Vec<Walked>, String> {
                 .file_type()
                 .map_err(|e| format!("{}: {e}", entry.path().display()))?;
             let path = entry.path();
+            safe_rel(entry.file_name().to_str().ok_or("non-UTF-8 save entry")?)?;
             if kind.is_dir() {
                 if depth >= MAX_DEPTH {
                     return Err(format!(
@@ -372,7 +463,7 @@ pub fn measure(dirs: &[SaveDir]) -> Result<u64, String> {
     for d in dirs {
         let path = d.expanded.as_ref().map_err(Clone::clone)?;
         if checked_path(path, true)? {
-            total = walk(path, &mut budget)?
+            total = walk(path, &mut budget, &mut Directories::default())?
                 .iter()
                 .fold(total, |t, f| t.saturating_add(f.size));
         }
@@ -439,7 +530,10 @@ pub fn saves_root(dir: &RunDir) -> PathBuf {
 
 /// Copies `from` to `to` (a new file) and returns the SHA-256 of what was copied.
 fn copy_hashed(from: &Path, to: &Path) -> Result<(u64, String), String> {
-    let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut src = open_regular(from)?;
+    if checked_path(to, false)? {
+        return Err(format!("copy target exists: {}", to.display()));
+    }
     let mut dst = File::create_new(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -470,7 +564,7 @@ fn hex(bytes: &[u8]) -> String {
 /// # Errors
 /// The file cannot be read.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -520,6 +614,9 @@ pub fn backup(
     now_ms: u64,
 ) -> Result<Manifest, BackupError> {
     let failed = BackupError::Failed;
+    let mut pins = Directories::default();
+    check_roots(dir, dirs, &mut pins).map_err(failed)?;
+    let mut destinations = BTreeSet::new();
     let mut budget = MAX_BACKUP_FILES;
     let mut plan: Vec<Planned<'_>> = Vec::new();
     let mut total = 0u64;
@@ -530,13 +627,16 @@ pub fn backup(
                 plan.push((i, d, None, Some("not there".into())))
             }
             Ok(path) => {
-                let files = walk(path, &mut budget).map_err(|e| {
+                let files = walk(path, &mut budget, &mut pins).map_err(|e| {
                     if budget == 0 {
                         BackupError::TooLarge(e)
                     } else {
                         BackupError::Failed(e)
                     }
                 })?;
+                for file in &files {
+                    reserve_destination(&mut destinations, &file.path).map_err(failed)?;
+                }
                 total = files.iter().fold(total, |t, f| t.saturating_add(f.size));
                 plan.push((i, d, Some(files), None));
             }
@@ -551,8 +651,7 @@ pub fn backup(
     }
 
     let root = saves_root(dir);
-    checked_path(&root, true).map_err(failed)?;
-    std::fs::create_dir_all(&root).map_err(|e| failed(format!("{}: {e}", root.display())))?;
+    pins.ensure(&root).map_err(failed)?;
     let mut counter = 1u32;
     let (id, folder) = loop {
         let id = run_id(now_ms, counter);
@@ -566,6 +665,7 @@ pub fn backup(
         }
     };
 
+    pins.require(&folder).map_err(failed)?;
     let mut folders = Vec::new();
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
@@ -588,14 +688,12 @@ pub fn backup(
             continue;
         };
         let target = folder.join(i.to_string());
-        std::fs::create_dir_all(&target)
-            .map_err(|e| failed(format!("{}: {e}", target.display())))?;
+        pins.ensure(&target).map_err(failed)?;
         let mut copied = Vec::with_capacity(files.len());
         for f in files {
             let to = join_rel(&target, &f.rel);
             if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| failed(format!("{}: {e}", parent.display())))?;
+                pins.ensure(parent).map_err(failed)?;
             }
             let (size, sha256) = copy_hashed(&f.path, &to).map_err(failed)?;
             if size != f.size || sha256_file(&to).map_err(failed)? != sha256 {
@@ -634,7 +732,12 @@ pub fn backup(
     if encoded.len() as u64 >= MAX_MANIFEST_BYTES {
         return Err(failed("save manifest exceeds its read limit".into()));
     }
-    crate::rundir::write_atomic(&folder.join(MANIFEST_FILE), &encoded).map_err(failed)?;
+    pins.require(&folder).map_err(failed)?;
+    let manifest_path = folder.join(MANIFEST_FILE);
+    if checked_path(&manifest_path, false).map_err(failed)? {
+        return Err(failed("manifest already exists".into()));
+    }
+    crate::rundir::write_atomic(&manifest_path, &encoded).map_err(failed)?;
     Ok(manifest)
 }
 
@@ -794,13 +897,47 @@ fn destination_key(path: &Path) -> Result<PathBuf, String> {
                 } else {
                     base.join(suffix)
                 };
-                return Ok(PathBuf::from(full.to_string_lossy().to_uppercase()));
+                return Ok(PathBuf::from(
+                    full.to_str().ok_or("non-UTF-8 save path")?.to_uppercase(),
+                ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", prefix.display())),
         }
     }
     Err(format!("no existing ancestor of {}", path.display()))
+}
+
+fn reserve_destination(used: &mut BTreeSet<PathBuf>, path: &Path) -> Result<(), String> {
+    let key = destination_key(path)?;
+    if key.ancestors().any(|p| used.contains(p))
+        || used
+            .range(key.clone()..)
+            .next()
+            .is_some_and(|p| p.starts_with(&key))
+    {
+        return Err(format!("overlapping save destination: {}", path.display()));
+    }
+    used.insert(key);
+    Ok(())
+}
+
+// The run and every save tree must be disjoint, even if a tree does not yet exist.
+fn check_roots(dir: &RunDir, dirs: &[SaveDir], pins: &mut Directories) -> Result<(), String> {
+    let mut used = BTreeSet::new();
+    pins.require(dir.path())?;
+    reserve_destination(&mut used, dir.path())?;
+    for d in dirs {
+        let root = d.expanded.as_ref().map_err(Clone::clone)?;
+        for c in root.components() {
+            if let Component::Normal(part) = c {
+                safe_rel(part.to_str().ok_or("non-UTF-8 save folder")?)?;
+            }
+        }
+        pins.protect(root, false)?;
+        reserve_destination(&mut used, root)?;
+    }
+    Ok(())
 }
 
 struct Replacement {
@@ -819,12 +956,17 @@ fn verify(path: &Path, hash: &str) -> Result<(), String> {
 }
 
 // A sibling temporary file keeps the final rename atomic even across volumes.
-fn stage(source: &Path, dest: &Path, hash: &str) -> Result<NamedTempFile, String> {
+fn stage(
+    source: &Path,
+    dest: &Path,
+    hash: &str,
+    pins: &mut Directories,
+) -> Result<NamedTempFile, String> {
     let parent = dest.parent().ok_or("no save parent")?;
-    checked_path(parent, true)?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    pins.require(source.parent().ok_or("no source parent")?)?;
+    pins.ensure(parent)?;
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    let mut src = File::open(source).map_err(|e| e.to_string())?;
+    let mut src = open_regular(source)?;
     std::io::copy(&mut src, &mut temp).map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     verify(temp.path(), hash)?;
@@ -842,24 +984,40 @@ impl Replacement {
         }
     }
 
-    fn undo(&self) -> Result<(), String> {
-        verify(&self.dest, &self.hash)?;
+    fn undo(&self, pins: &mut Directories) -> Result<(), String> {
+        verify(&self.dest, &self.hash).map_err(|e| format!("rollback conflict: {e}"))?;
         if let Some(hash) = &self.original {
             verify(&self.aside, hash)?;
-            stage(&self.aside, &self.dest, hash)?
-                .persist(&self.dest)
-                .map_err(|e| e.to_string())?;
-            verify(&self.dest, hash)
+            let original = stage(&self.aside, &self.dest, hash, pins)?;
+            self.restore_original(original, hash)
         } else {
             fs::remove_file(&self.dest).map_err(|e| e.to_string())
         }
     }
+
+    fn restore_original(&self, original: NamedTempFile, hash: &str) -> Result<(), String> {
+        verify(original.path(), hash)?;
+        // Staging may take a long time. Never overwrite a newer save on rollback.
+        verify(&self.dest, &self.hash).map_err(|e| format!("rollback conflict: {e}"))?;
+        original.persist(&self.dest).map_err(|e| e.to_string())?;
+        verify(&self.dest, hash)
+    }
 }
 
-fn commit(work: &[Replacement], staged: Vec<NamedTempFile>, recovery: &Path) -> Result<(), String> {
+fn commit(
+    work: &[Replacement],
+    staged: impl IntoIterator<Item = NamedTempFile>,
+    recovery: &Path,
+    pins: &mut Directories,
+) -> Result<(), String> {
     let mut done = 0;
     let result = (|| {
         for (item, temp) in work.iter().zip(staged) {
+            pins.require(item.dest.parent().ok_or("no destination parent")?)?;
+            verify(temp.path(), &item.hash)?;
+            if let Some(hash) = &item.original {
+                verify(&item.aside, hash)?;
+            }
             item.check_original()?;
             if item.original.is_some() {
                 temp.persist(&item.dest)
@@ -875,7 +1033,7 @@ fn commit(work: &[Replacement], staged: Vec<NamedTempFile>, recovery: &Path) -> 
     if let Err(error) = result {
         let mut failures = Vec::new();
         for item in work[..done].iter().rev() {
-            if let Err(e) = item.undo() {
+            if let Err(e) = item.undo(pins) {
                 failures.push(format!("{}: {e}", item.dest.display()));
             }
         }
@@ -912,12 +1070,18 @@ pub fn restore(
     processes: &dyn ProcessList,
     now_ms: u64,
 ) -> Result<Restored, String> {
+    let mut pins = Directories::default();
+    check_roots(dir, dirs, &mut pins)?;
     let live = crate::live_session::live_dir(dir);
     let lock = live.join(crate::live_session::SESSION_LOCK_FILE);
     checked_path(&lock, false)?;
-    fs::create_dir_all(&live).map_err(|e| e.to_string())?;
+    pins.ensure(&live)?;
     let _lock = crate::rundir::try_lock_at(&lock)?.ok_or("a live session or restore is active")?;
     require_closed(processes, exe_name)?;
+    if !crate::rundir::id_ok(id) || id.ends_with('.') {
+        return Err("invalid backup ID".into());
+    }
+    pins.require(&saves_root(dir).join(id))?;
     let m = read_manifest(dir, id)?;
     if m.folders.len() != dirs.len()
         || m.total_files > MAX_BACKUP_FILES
@@ -953,7 +1117,7 @@ pub fn restore(
             return Err("missing backup folder".into());
         }
         let mut budget = MAX_BACKUP_FILES;
-        let listing = walk(&copies, &mut budget)?;
+        let listing = walk(&copies, &mut budget, &mut pins)?;
         if listing.len() != folder.files.len() {
             return Err("incomplete backup file list".into());
         }
@@ -969,16 +1133,7 @@ pub fn restore(
             }
             verify(&actual.path, &f.sha256)?;
             let exists = checked_path(&dest, false)?;
-            let key = destination_key(&dest)?;
-            if key.ancestors().any(|p| destinations.contains(p))
-                || destinations
-                    .range(key.clone()..)
-                    .next()
-                    .is_some_and(|p: &PathBuf| p.starts_with(&key))
-            {
-                return Err(format!("duplicate destination: {}", dest.display()));
-            }
-            destinations.insert(key);
+            reserve_destination(&mut destinations, &dest)?;
             let original = exists.then(|| sha256_file(&dest)).transpose()?;
             work.push(Replacement {
                 dest,
@@ -994,20 +1149,22 @@ pub fn restore(
     }
     let replaced = work.iter().filter(|r| r.original.is_some()).count();
     if replaced > 0 {
+        pins.require(&root)?;
         fs::create_dir(&recovery).map_err(|e| format!("{}: {e}", recovery.display()))?;
+        pins.require(&recovery)?;
     }
     let mut staged = Vec::new();
     for item in &work {
-        staged.push(stage(&item.source, &item.dest, &item.hash)?);
+        staged.push(stage(&item.source, &item.dest, &item.hash, &mut pins)?);
         if let Some(hash) = &item.original {
             let parent = item.aside.parent().ok_or("no recovery parent")?;
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            pins.ensure(parent)?;
             copy_hashed(&item.dest, &item.aside)?;
             verify(&item.aside, hash)?;
         }
     }
     require_closed(processes, exe_name)?;
-    commit(&work, staged, &recovery)?;
+    commit(&work, staged, &recovery, &mut pins)?;
     Ok(Restored {
         backup: id.to_owned(),
         files: work.len(),
@@ -1100,6 +1257,35 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with(r"E:\OneDrive"));
+    }
+
+    #[test]
+    fn substituted_directories_are_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("user-{literal}-%OTHER%-{GameDir}");
+        fs::create_dir(&parent).unwrap();
+        let folders = KnownFolders {
+            documents: Some(parent.clone()),
+            ..Default::default()
+        };
+        for entry in ["{Documents}/Saves", "{GameDir}/Saves", "%BASE%/Saves"] {
+            let result = expand(
+                entry,
+                &folders,
+                &|key| (key == "BASE").then(|| parent.display().to_string()),
+                &parent,
+            )
+            .unwrap();
+            assert_eq!(result, parent.join("Saves"));
+        }
+        for bad in [
+            "{GameDir}/{Unknown}",
+            "{Documents}/oops}",
+            "{Documents}/{",
+            "{GameDir}/%MISSING%",
+        ] {
+            assert!(expand(bad, &folders, &|_| None, &parent).is_err());
+        }
     }
 
     #[test]
@@ -1201,8 +1387,8 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_commit_rolls_back_and_reports_missing_recovery() {
-        for lose_recovery in [false, true] {
+    fn interrupted_commit_rolls_back_or_reports_a_conflict() {
+        for conflict in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let first = root.join("one");
@@ -1210,9 +1396,7 @@ mod tests {
             let source = root.join("backup");
             fs::write(&first, "current").unwrap();
             fs::write(&source, "old").unwrap();
-            if !lose_recovery {
-                fs::copy(&first, &aside).unwrap();
-            }
+            fs::copy(&first, &aside).unwrap();
             let hash = sha256_file(&source).unwrap();
             let second = root.join("two");
             let work = [
@@ -1231,20 +1415,127 @@ mod tests {
                     hash: hash.clone(),
                 },
             ];
+            let mut pins = Directories::default();
             let staged = vec![
-                stage(&source, &first, &hash).unwrap(),
-                stage(&source, &second, &hash).unwrap(),
+                stage(&source, &first, &hash, &mut pins).unwrap(),
+                stage(&source, &second, &hash, &mut pins).unwrap(),
             ];
             fs::write(&second, "appeared").unwrap();
-            let err = commit(&work, staged, root).unwrap_err();
+            // Simulate an external write between the first and second rename.
+            let staged = staged.into_iter().enumerate().map(|(i, temp)| {
+                if i == 1 && conflict {
+                    fs::write(&first, "newer").unwrap();
+                }
+                temp
+            });
+            let err = commit(&work, staged, root, &mut pins).unwrap_err();
             assert_eq!(fs::read(second).unwrap(), b"appeared");
-            if lose_recovery {
+            if conflict {
                 assert!(
                     err.contains("rollback failed") && err.contains(&root.display().to_string())
                 );
+                assert_eq!(fs::read(&first).unwrap(), b"newer");
+                assert_eq!(fs::read(&work[0].aside).unwrap(), b"current");
             } else {
                 assert_eq!(fs::read(first).unwrap(), b"current");
             }
         }
+    }
+
+    #[test]
+    fn refuses_overlapping_roots_before_copying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        let root = tmp.path().join("saves");
+        fs::create_dir(&root).unwrap();
+        let save = |p: PathBuf| SaveDir {
+            given: p.display().to_string(),
+            expanded: Ok(p),
+        };
+        for other in [
+            root.clone(),
+            root.join("missing"),
+            tmp.path().join("SAVES"),
+            tmp.path().to_owned(),
+            dir.path().join("nested"),
+        ] {
+            let dirs = [save(root.clone()), save(other)];
+            assert!(backup(&dir, &dirs, None, 1).is_err());
+            assert!(!saves_root(&dir).exists());
+        }
+    }
+
+    #[test]
+    fn rollback_refuses_a_save_changed_while_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dest = root.join("save");
+        let aside = root.join("original");
+        fs::write(&dest, "restored").unwrap();
+        fs::write(&aside, "original").unwrap();
+        let item = Replacement {
+            dest: dest.clone(),
+            aside: aside.clone(),
+            source: root.join("backup"),
+            hash: sha256_file(&dest).unwrap(),
+            original: Some(sha256_file(&aside).unwrap()),
+        };
+        let hash = item.original.as_deref().unwrap();
+        let mut pins = Directories::default();
+        let temp = stage(&aside, &dest, hash, &mut pins).unwrap();
+        fs::write(&dest, "newer").unwrap();
+        assert!(item
+            .restore_original(temp, hash)
+            .unwrap_err()
+            .contains("conflict"));
+        assert_eq!(fs::read(dest).unwrap(), b"newer");
+        assert_eq!(fs::read(aside).unwrap(), b"original");
+    }
+
+    #[test]
+    fn unsafe_parents_are_rejected_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("file");
+        fs::write(&file, "keep").unwrap();
+        let mut pins = Directories::default();
+        assert!(pins.ensure(&file.join("child")).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = root.join("redirected");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, &link) {
+            if e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{e}");
+        }
+        assert!(pins.ensure(&link.join("child")).is_err());
+        assert!(!outside.join("child").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_parent_cannot_be_moved_before_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("player");
+        let src = tmp.path().join("backup");
+        fs::write(&src, "saved").unwrap();
+        let mut pins = Directories::default();
+        let temp = stage(
+            &src,
+            &parent.join("save"),
+            &sha256_file(&src).unwrap(),
+            &mut pins,
+        )
+        .unwrap();
+        let moved = tmp.path().join("moved");
+        assert!(fs::rename(&parent, &moved).is_err());
+        drop(temp);
+        drop(pins);
+        fs::rename(parent, moved).unwrap();
     }
 }
