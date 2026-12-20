@@ -262,7 +262,7 @@ fn a_clear_model_approval_ships_with_its_evidence_and_the_models_label() {
     assert_eq!(trace.class, RoadClass::SemanticObserved);
     assert_eq!(
         trace.attested_by.as_ref().unwrap().to_string(),
-        "tool:goals-trace-confirm-bound@1.0.0"
+        "tool:goals-trace-confirm-reviewed@1.0.0"
     );
     assert!(approval
         .roads

@@ -7,7 +7,8 @@
 //!   and require a non-trivial `--counterevidence` check.
 //! * **Pre-registered commitments (`trace_freeze`)** lock a candidate vs. rival hypothesis
 //!   before held-out test traces are collected.
-//! * **Held-out evaluations (`trace_confirm`)**:
+//! * Held-out comparisons are read-only until the owner reviews freshness and labels locally.
+//! * **Reviewed evaluations (`trace_confirm`)**:
 //!   * `"supported"` attaches [`EvidenceKind::LiveDifferential`] (`Supporting`), transitions the
 //!     goal to **`ObservedLive`** (optionally synthesizing & verifying signatures on `--exe`), and
 //!     logs a `Confirmed` [`ReplicationStrategy::LiveActionTrace`] attempt.
@@ -246,7 +247,7 @@ pub fn trace_rank(
             "attached_rva": format!("0x{rva:X}"),
             "status": status.as_str(),
             "verified": verified_res,
-            "note": "Training associations stop at Lead. Freeze a prediction (`goals trace freeze`) and confirm on fresh held-out test recordings (`goals trace confirm`) to promote to ObservedLive.",
+            "note": "Training associations stop at Lead. Freeze a prediction (`goals trace freeze`) and collect fresh held-out recordings. The owner must review their freshness and labels before confirmation can change the goal.",
         }))
     } else {
         None
@@ -268,6 +269,7 @@ const FREEZES: &str = "trace-freezes";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FreezeRecord {
+    schema: String,
     goal_id: String,
     build: String,
     revision: String,
@@ -348,6 +350,7 @@ fn save_freeze(
         Err(_) => {}
     }
     let record = FreezeRecord {
+        schema: "sledgehammer.trace-freeze/1".into(),
         goal_id: goal.into(),
         build: ws.build().into(),
         revision: ws.revision().into(),
@@ -376,7 +379,8 @@ fn read_freeze(
         .map_err(|_| "missing or unsafe project freeze record for this recordings directory; freeze a new prediction before recording tests")?;
     let record: FreezeRecord =
         serde_json::from_slice(&bytes).map_err(|_| "invalid project freeze record")?;
-    if record.commitment != commitment
+    if record.schema != "sledgehammer.trace-freeze/1"
+        || record.commitment != commitment
         || record.goal_id != goal
         || record.build != ws.build()
         || record.revision != ws.revision()
@@ -400,7 +404,7 @@ fn check_freeze(
     commitment: &str,
     found: &recordings::Import,
     tests: &[String],
-) -> Result<(), String> {
+) -> Result<FreezeRecord, String> {
     let record = read_freeze(ws, folder, goal, commitment)?;
     for digest in tests {
         let (session, _) = found
@@ -426,7 +430,7 @@ fn check_freeze(
             }
         }
     }
-    Ok(())
+    Ok(record)
 }
 
 /// Freezes a pre-registered candidate vs. rival hypothesis (`sledgehammer.experiment/1`)
@@ -496,8 +500,129 @@ pub fn trace_freeze(
     }))
 }
 
-/// Evaluates a frozen held-out action-trace experiment against independent test recordings,
-/// updating `<project>/goals.json` and logging the replication attempt to
+// This is a local owner's declaration, not proof of when gameplay occurred
+// or who ran the command. Neither file times nor label sources can supply it.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct LabelReview {
+    schema: String,
+    freeze_sha256: String,
+    trial_sha256: String,
+}
+
+impl LabelReview {
+    fn path(&self) -> Result<PathBuf, String> {
+        let key = file_sha256(&serde_json::to_vec(self).map_err(|e| e.to_string())?);
+        Ok(Path::new(FREEZES).join(format!("owner-{key}.json")))
+    }
+
+    fn matches(&self, root: &Path) -> Result<bool, String> {
+        match project::read_private(root, &self.path()?, 1024) {
+            Ok(bytes) => {
+                let saved: Self =
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid owner review")?;
+                if &saved != self {
+                    return Err("owner review does not match this trial".into());
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err("unsafe or unreadable owner review".into()),
+        }
+    }
+}
+
+fn prepare_review(
+    ws: &GoalWorkspace,
+    recordings_dir: &Path,
+    goal_id: &str,
+    frozen_test_bytes: &[u8],
+) -> Result<(Value, LabelReview), String> {
+    let build = ws.build().to_owned();
+    let revision = ws.revision().to_owned();
+    let plan_build = experiment::build(frozen_test_bytes)?;
+    if !plan_build.eq_ignore_ascii_case(&build) {
+        return Err(format!(
+            "experiment build ({}) does not match project build ({build})",
+            &plan_build[..12.min(plan_build.len())]
+        ));
+    }
+
+    let folder = plain_directory(recordings_dir)?;
+    let found = recordings::import(&folder, Some(&build));
+    let (eval, tests, trial_sha256) =
+        experiment::evaluate_for_goal(&found, frozen_test_bytes, goal_id, &revision)?;
+    let record = check_freeze(
+        ws,
+        &folder,
+        goal_id,
+        eval.pointer("/experiment/commitment")
+            .and_then(Value::as_str)
+            .ok_or("missing experiment identity")?,
+        &found,
+        &tests,
+    )?;
+
+    Ok((
+        eval,
+        LabelReview {
+            schema: "sledgehammer.trace-label-review/1".into(),
+            freeze_sha256: file_sha256(&serde_json::to_vec(&record).map_err(|e| e.to_string())?),
+            trial_sha256,
+        },
+    ))
+}
+
+/// Record the owner's explicit review of fresh collection and every trial label.
+/// Only the local owner CLI exposes this operation. It never changes a goal.
+///
+/// # Errors
+/// Rejects missing goals, invalid or stale experiments and unsafe receipt paths.
+pub fn trace_attest(
+    ws: &mut GoalWorkspace,
+    recordings_dir: &Path,
+    goal_id: &str,
+    frozen_test_bytes: &[u8],
+) -> Result<Value, String> {
+    ws.reload_goals()?;
+    if ws.catalog_mut().get(goal_id).is_none() {
+        return Err(format!("unknown goal '{goal_id}'"));
+    }
+    let (_, review) = prepare_review(ws, recordings_dir, goal_id, frozen_test_bytes)?;
+    if !review.matches(ws.project_dir())? {
+        let path = ws.project_dir().join(review.path()?);
+        publish_new(
+            &path,
+            &serde_json::to_vec(&review).map_err(|e| e.to_string())?,
+        )?;
+    }
+    Ok(
+        json!({"goal_id": goal_id, "owner_confirmed": true, "trial_sha256": review.trial_sha256,
+        "next_step": "Owner declaration recorded. Run goals trace confirm with this exact trial to apply the comparison."}),
+    )
+}
+
+// Keep caller-authored plan text, cohort names and per-trial data local in
+// redacted mode. Only the evaluator's verdict and numeric summary are public.
+fn evaluation_for_output(eval: &Value, redact: bool) -> Value {
+    if !redact {
+        return eval.clone();
+    }
+    json!({
+        "verdict": eval["verdict"],
+        "candidate_rva": eval["candidate_rva"].as_u64(),
+        "rival_rva": eval["rival_rva"].as_u64(),
+        "test": {
+            "margin": eval["test"]["margin"].as_f64(),
+            "candidate": {"score": eval["test"]["candidate"]["score"].as_f64()},
+            "rival": {"score": eval["test"]["rival"]["score"].as_f64()},
+        }
+    })
+}
+
+/// Evaluates a frozen action-trace experiment against selected test recordings,
+/// returning a read-only comparison unless the owner reviewed this exact trial.
+/// Reviewed trials update `<project>/goals.json` and log the replication attempt to
 /// `<project>/approvals/replications.jsonl`:
 ///
 /// * `"supported"` -> attaches `EvidenceKind::LiveDifferential` (`Supporting`), upgrades goal to
@@ -527,28 +652,17 @@ pub fn trace_confirm(
         .ok_or_else(|| format!("unknown goal '{goal_id}'"))?
         .clone();
 
-    let plan_build = experiment::build(frozen_test_bytes)?;
-    if !plan_build.eq_ignore_ascii_case(&build) {
-        return Err(format!(
-            "experiment build ({}) does not match project build ({build})",
-            &plan_build[..12.min(plan_build.len())]
-        ));
+    let (eval, review) = prepare_review(ws, recordings_dir, goal_id, frozen_test_bytes)?;
+    if !review.matches(&project_dir)? {
+        return Ok(json!({
+            "goal_id": goal.id, "build": build, "redacted": ws.redact(),
+            "verdict": eval["verdict"], "status": goal.status.as_str(),
+            "owner_confirmed": false, "comparison_only": true,
+            "verified": null, "replication_id": null,
+            "next_step": "No matching owner review. Ask the owner to verify fresh collection after freeze and all trial labels, then run goals trace attest locally with --confirm-fresh-labels. Repeat confirm with the same plan.",
+            "evaluation": evaluation_for_output(&eval, ws.redact()),
+        }));
     }
-
-    let folder = plain_directory(recordings_dir)?;
-    let found = recordings::import(&folder, Some(&build));
-    let (eval, tests) =
-        experiment::evaluate_for_goal(&found, frozen_test_bytes, goal_id, &revision)?;
-    check_freeze(
-        ws,
-        &folder,
-        goal_id,
-        eval.pointer("/experiment/commitment")
-            .and_then(Value::as_str)
-            .ok_or("missing experiment identity")?,
-        &found,
-        &tests,
-    )?;
 
     let verdict = eval
         .get("verdict")
@@ -783,8 +897,9 @@ pub fn trace_confirm(
         "rival_rva": format!("0x{rival_rva:X}"),
         "rival_label": ws.label_for_rva(rival_rva),
         "status": updated_status.as_str(),
+        "owner_confirmed": true, "comparison_only": false, "next_step": null,
         "verified": verified_res,
         "replication_id": rep_id,
-        "evaluation": eval,
+        "evaluation": evaluation_for_output(&eval, ws.redact()),
     }))
 }

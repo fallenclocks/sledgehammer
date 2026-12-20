@@ -23,7 +23,7 @@
       },
       "roads": [
         {
-          "attested_by": "tool:goals-trace-confirm-bound@1.0.0",
+          "attested_by": "tool:goals-trace-confirm-reviewed@1.0.0",
           "class": "semantic_observed",
           "road": "evidence:live_differential",
           "tool_checked": true
@@ -54,7 +54,7 @@
       "road_error_ppm": {},
       "roads": [
         {
-          "attested_by": "tool:goals-trace-confirm-bound@1.0.0",
+          "attested_by": "tool:goals-trace-confirm-reviewed@1.0.0",
           "class": "semantic_observed",
           "road": "evidence:live_differential",
           "tool_checked": true

@@ -1732,6 +1732,7 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
     let (train_sha, train_labels) = write_trace("train.shtrace", 0);
 
     let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.redact = true;
     cfg.exe_path = Some(tp.exe_path.clone());
     let mut server = GoalsServer::open(cfg).unwrap();
 
@@ -1795,7 +1796,7 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
             "goal_id": "ui.map.open",
             "proposal": {
                 "training": train_plan,
-                "hypothesis": "fn_map_open triggers specifically on world map open",
+                "hypothesis": "REVIEW_SENTINEL fn_map_open triggers specifically on world map open",
                 "alternative": "fn_player_update triggers on generic player actions",
                 "falsifier": "fn_map_open fails to beat fn_player_update on held-out test traces",
                 "candidate_rva": tp.fn_map_open,
@@ -1833,6 +1834,35 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
         assert_eq!(fs::read(tp.project_dir.join("goals.json")).unwrap(), before);
     }
 
+    let args = json!({"recordings_dir": recs.to_str().unwrap(), "goal_id": "ui.map.open", "plan": frozen, "auto_sig": true});
+    let unavailable = call_raw(&mut server, "trace_attest", args.clone());
+    assert_eq!(unavailable["isError"], true, "{unavailable}");
+    let mut forged = args.clone();
+    forged["confirm_fresh_labels"] = json!(true);
+    forged["REVIEW_SENTINEL"] = json!(true);
+    let denied = call_raw(&mut server, "trace_confirm", forged);
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert!(!denied.to_string().contains("REVIEW_SENTINEL"));
+    let preview = call_ok(&mut server, "trace_confirm", args);
+    assert!(!preview.to_string().contains("REVIEW_SENTINEL"));
+    assert_eq!(preview["evaluation"]["verdict"], "supported");
+    assert_eq!(preview["owner_confirmed"], false);
+    assert_eq!(preview["comparison_only"], true);
+    assert_eq!(preview["status"], "lead");
+    assert_eq!(fs::read(tp.project_dir.join("goals.json")).unwrap(), before);
+
+    // Simulate the separate local owner's review. MCP exposes no writing tool.
+    use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+    let mut owner =
+        GoalWorkspace::open(GoalWorkspaceConfig::offline(tp.project_dir.clone())).unwrap();
+    sledgehammer_discover::goals_trace::trace_attest(
+        &mut owner,
+        &recs,
+        "ui.map.open",
+        &serde_json::to_vec(&frozen).unwrap(),
+    )
+    .unwrap();
+
     let confirmed = call_ok(
         &mut server,
         "trace_confirm",
@@ -1843,6 +1873,9 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
             "auto_sig": true
         }),
     );
+    assert!(!confirmed.to_string().contains("REVIEW_SENTINEL"));
+    assert_eq!(confirmed["evaluation"], preview["evaluation"]);
+    assert_eq!(confirmed["owner_confirmed"], true);
     assert_eq!(confirmed["verdict"], "supported", "{confirmed}");
     assert_eq!(confirmed["status"], "observed_live", "{confirmed}");
     assert_eq!(confirmed["verified"]["ok"], true, "{confirmed}");

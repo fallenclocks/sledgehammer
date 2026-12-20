@@ -86,8 +86,8 @@ pub mod tool_names {
     pub const TRACE_RANK: &str = "goals-trace-rank";
     /// `goals trace confirm`: a frozen experiment evaluated on held-out recordings.
     pub const TRACE_CONFIRM: &str = "goals-trace-confirm";
-    /// Held-out confirmation bound to a goal and project revision at freeze time.
-    pub const TRACE_CONFIRM_BOUND: &str = "goals-trace-confirm-bound";
+    /// Goal-bound held-out confirmation with locally reviewed freshness and labels.
+    pub const TRACE_CONFIRM_BOUND: &str = "goals-trace-confirm-reviewed";
     /// `propagate`: a type propagated from a typed seed through the call graph.
     pub const PROPAGATE: &str = "discover-propagate";
     /// The catalog's own check that a new proposal disagrees with a live or approved location.
@@ -861,6 +861,12 @@ mod tests {
 
     #[test]
     fn tool_attested_support_gets_the_design_road_classes() {
+        // The previous goal-bound producer predated local label review.
+        let old = Attestation::tool("goals-trace-confirm-bound", "1.0.0").unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveDifferential, Some(&old)),
+            RoadClass::Asserted
+        );
         let tool = tool();
         let by = Some(&tool);
         assert_eq!(

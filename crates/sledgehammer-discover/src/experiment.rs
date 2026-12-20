@@ -31,7 +31,7 @@ struct Locked {
     project_revision: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Trial {
     schema: String,
@@ -138,7 +138,7 @@ pub fn evaluate(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     if doc["schema"] == 1 {
         return comparison::evaluate(found, bytes);
     }
-    evaluate_frozen(found, bytes, None).map(|(report, _)| report)
+    evaluate_frozen(found, bytes, None).map(|(report, _, _)| report)
 }
 
 pub(crate) fn evaluate_for_goal(
@@ -146,7 +146,7 @@ pub(crate) fn evaluate_for_goal(
     bytes: &[u8],
     goal: &str,
     revision: &str,
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<(Value, Vec<String>, String), String> {
     evaluate_frozen(found, bytes, Some((goal, revision)))
 }
 
@@ -154,7 +154,7 @@ fn evaluate_frozen(
     found: &Import,
     bytes: &[u8],
     scope: Option<(&str, &str)>,
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<(Value, Vec<String>, String), String> {
     let mut trial: Trial = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if trial.schema != "sledgehammer.experiment/1"
         || file_sha256(&encode(&trial.frozen)?) != trial.commitment
@@ -176,6 +176,9 @@ fn evaluate_frozen(
     {
         return Err("use fresh test recordings and test labels only".into());
     }
+    // Serialize the typed trial before merging training labels into the test set.
+    // This binds every label field, including defaulted uncertainty, to the review.
+    let trial_sha256 = file_sha256(&encode(&trial)?);
     let p = trial.frozen.prediction;
     validate(found, &p)?;
     let mut plan = json!(p.training);
@@ -187,5 +190,5 @@ fn evaluate_frozen(
     let mut result = comparison::evaluate(found, &encode(&plan)?)?;
     result["experiment"] = json!({"hypothesis":p.hypothesis,"alternative":p.alternative,
         "falsifier":p.falsifier,"commitment":trial.commitment,"input_sha256":file_sha256(bytes)});
-    Ok((result, trial.test))
+    Ok((result, trial.test, trial_sha256))
 }

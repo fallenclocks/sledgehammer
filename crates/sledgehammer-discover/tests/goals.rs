@@ -3494,6 +3494,80 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
     assert_eq!(fs::read(&log).ok(), log_before);
 
+    let compare = |plan: &Path| {
+        run_cli(&[
+            "goals",
+            "trace",
+            "confirm",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--json",
+        ])
+    };
+    let attest = |plan: &Path| {
+        run_cli(&[
+            "goals",
+            "trace",
+            "attest",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--confirm-fresh-labels",
+            "--json",
+        ])
+    };
+    let missing = Command::new(bin)
+        .args([
+            "goals",
+            "trace",
+            "attest",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            test_ok_plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--confirm-fresh-labels"));
+
+    // Rewriting archived bytes gives them fresh file times. Even a supported
+    // comparison and self-declared marker source cannot supply owner review.
+    fs::rename(recs.join("early.shtrace"), &early).unwrap();
+    fs::write(recs.join("rewritten.shtrace"), fs::read(&early).unwrap()).unwrap();
+    for label in old["labels"].as_array_mut().unwrap() {
+        label["source"] = json!("independent_marker");
+    }
+    fs::write(&old_plan, serde_json::to_vec(&old).unwrap()).unwrap();
+    for path in [&old_plan, &test_ok_plan] {
+        let preview = compare(path);
+        assert_eq!(preview["verdict"], "supported", "{preview}");
+        assert_eq!(preview["owner_confirmed"], false);
+        assert_eq!(preview["comparison_only"], true);
+        assert!(preview["replication_id"].is_null());
+        assert!(preview["next_step"].as_str().unwrap().contains("attest"));
+    }
+    let review = attest(&test_ok_plan);
+    assert_eq!(review["owner_confirmed"], true);
+    assert_eq!(attest(&test_ok_plan), review);
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
+
     let confirmed = run_cli(&[
         "goals",
         "trace",
@@ -3511,6 +3585,8 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         "--auto-sig",
         "--json",
     ]);
+    assert_eq!(confirmed["owner_confirmed"], true);
+    assert_eq!(confirmed["comparison_only"], false);
     assert_eq!(confirmed["verdict"], "supported", "{confirmed}");
     assert_eq!(confirmed["status"], "observed_live", "{confirmed}");
     assert_eq!(confirmed["verified"]["ok"], true, "{confirmed}");
@@ -3581,6 +3657,26 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         sledgehammer_discover::goals::GoalStatus::Approved
     );
 
+    let approved = fs::read(project.join("goals.json")).unwrap();
+    let reviewed_log = fs::read(&log).unwrap();
+    for (field, value) in [
+        ("role", json!("confounder")),
+        ("source", json!("independent_marker")),
+        ("uncertainty_ms", json!(1)),
+        ("cohort", json!("other")),
+        ("t_ms", json!(101)),
+    ] {
+        let mut altered = frozen_doc.clone();
+        altered["labels"][0][field] = value;
+        let edited = tmp.path().join("edited.json");
+        fs::write(&edited, serde_json::to_vec(&altered).unwrap()).unwrap();
+        let preview = compare(&edited);
+        assert_eq!(preview["owner_confirmed"], false, "{field}");
+        assert_eq!(preview["status"], "approved", "{field}");
+        assert_eq!(fs::read(project.join("goals.json")).unwrap(), approved);
+        assert_eq!(fs::read(&log).unwrap(), reviewed_log);
+    }
+
     // 5. Fresh held-out `test_missing.shtrace` where candidate wasn't sampled at leaf -> `insufficient_evidence` (Inconclusive replication, does not hold!).
     let (test_miss_sha, test_miss_labels) = write_trace("test_missing.shtrace", 2, 0, true);
     let mut miss_doc = frozen_out["frozen"].clone();
@@ -3592,6 +3688,7 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         serde_json::to_vec_pretty(&miss_doc).unwrap(),
     )
     .unwrap();
+    attest(&test_miss_plan);
     let inconclusive = run_cli(&[
         "goals",
         "trace",
@@ -3624,6 +3721,11 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     )
     .unwrap();
 
+    let preview = compare(&test_fail_plan);
+    assert_eq!(preview["verdict"], "rejected");
+    assert_eq!(preview["owner_confirmed"], false);
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), approved);
+    attest(&test_fail_plan);
     let rejected = run_cli(&[
         "goals",
         "trace",

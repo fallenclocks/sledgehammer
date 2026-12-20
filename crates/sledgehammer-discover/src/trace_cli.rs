@@ -1,4 +1,4 @@
-//! CLI handler for `sledgehammer-discover goals trace <readiness|rank|freeze|confirm>`.
+//! CLI handler for `sledgehammer-discover goals trace <readiness|rank|freeze|attest|confirm>`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 use sledgehammer_discover::{
     goals_ops::{GoalWorkspace, GoalWorkspaceConfig},
-    goals_trace::{trace_confirm, trace_freeze, trace_rank, trace_readiness},
+    goals_trace::{trace_attest, trace_confirm, trace_freeze, trace_rank, trace_readiness},
     offline::read_private_input,
 };
 
@@ -23,8 +23,11 @@ Actions:
                 [--limit N] [--attach-lead --counterevidence <text> [--exe <game.exe> --auto-sig]] [--redact] [--json]
   freeze      Lock a pre-registered candidate vs. rival prediction before test recordings
                 --project <dir> --recordings <dir> --goal <id> --proposal <proposal.json> [--out <frozen.json>] [--json]
-  confirm     Evaluate a frozen experiment on fresh held-out test traces (`supported` -> ObservedLive,
-              `rejected` -> Contradictory citation, `insufficient_evidence` -> Inconclusive replication)
+  attest      Owner only. Verify the sessions were recorded after freeze, not copied from an archive.
+              Check each action, negative and competing trial against its time, uncertainty, cohort and source.
+              This records your declaration. File timestamps and label sources cannot prove freshness or behavior.
+                --project <dir> --recordings <dir> --goal <id> --plan <frozen-test.json> --confirm-fresh-labels [--json]
+  confirm     Compare held-out trials. Only an exact owner-reviewed plan can change goals or log replications.
                 --project <dir> --recordings <dir> --goal <id> --plan <frozen-test.json>
                 [--exe <game.exe> [--auto-sig]] [--redact] [--json]";
 
@@ -53,6 +56,7 @@ pub(crate) fn run_goals_trace(rest: &[String]) -> Result<ExitCode, String> {
     let mut out_path: Option<PathBuf> = None;
     let mut exe_path: Option<PathBuf> = None;
     let mut limit: usize = 20;
+    let mut confirm_fresh_labels = false;
     let mut attach_lead = false;
     let mut auto_sig = false;
     let mut counterevidence: Option<String> = None;
@@ -111,6 +115,7 @@ pub(crate) fn run_goals_trace(rest: &[String]) -> Result<ExitCode, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --limit '{raw}'"))?;
             }
+            "--confirm-fresh-labels" if action == "attest" => confirm_fresh_labels = true,
             "--attach-lead" => attach_lead = true,
             "--auto-sig" => auto_sig = true,
             "--counterevidence" => {
@@ -160,6 +165,14 @@ pub(crate) fn run_goals_trace(rest: &[String]) -> Result<ExitCode, String> {
             let bytes = read_private_input(Path::new(&prop))?;
             trace_freeze(&mut ws, &recordings_dir, &gid, &bytes, out_path.as_deref())?
         }
+        "attest" => {
+            if !confirm_fresh_labels {
+                return Err("Owner review requires --confirm-fresh-labels. Verify collection after freeze and check every action, control, time, uncertainty, cohort and label source against the actual sessions.".into());
+            }
+            let gid = goal_id.ok_or("goals trace attest: requires --goal <id>")?;
+            let plan = plan_path.ok_or("goals trace attest: requires --plan <frozen-test.json>")?;
+            trace_attest(&mut ws, &recordings_dir, &gid, &read_private_input(&plan)?)?
+        }
         "confirm" => {
             let gid = goal_id.ok_or("goals trace confirm: requires --goal <id>")?;
             let plan =
@@ -169,7 +182,7 @@ pub(crate) fn run_goals_trace(rest: &[String]) -> Result<ExitCode, String> {
         }
         other => {
             return Err(format!(
-            "goals trace: unknown action '{other}' (expected readiness, rank, freeze, or confirm)"
+            "goals trace: unknown action '{other}' (expected readiness, rank, freeze, attest, or confirm)"
         ))
         }
     };

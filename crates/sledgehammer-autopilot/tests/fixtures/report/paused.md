@@ -47,7 +47,7 @@
 - Rivals ruled out:
   - The helper next to it only clears buffers.
 - Roads:
-  - evidence:live_differential (semantic_observed, attested by tool:goals-trace-confirm-bound@1.0.0)
+  - evidence:live_differential (semantic_observed, attested by tool:goals-trace-confirm-reviewed@1.0.0)
 
 ## Owner's list
 

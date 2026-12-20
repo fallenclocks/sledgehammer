@@ -1363,7 +1363,7 @@ fn approve_goal_keeps_the_evidence_and_refuses_what_it_may_not_approve() {
         .iter()
         .any(|road| road["road"] == "evidence:live_differential"
             && road["class"] == "semantic_observed"
-            && road["attested_by"] == "tool:goals-trace-confirm-bound@1.0.0"));
+            && road["attested_by"] == "tool:goals-trace-confirm-reviewed@1.0.0"));
     assert!(roads
         .iter()
         .all(|road| road["attested_by"].as_str().unwrap().starts_with("tool:")));
