@@ -94,10 +94,13 @@ impl GameLink for SessionLink<'_> {
         self.0.link_request(req)
     }
 
-    fn end(&mut self) -> Result<Value, String> {
-        self.0
-            .live_end()
-            .or_else(|_| self.0.link_request(&json!({ "cmd": "end" })))
+    fn end(&mut self, verified_status: &Value) -> Result<Value, String> {
+        // Never retry a failed end against an unverified replacement session.
+        if verified_status["session"].is_object() {
+            self.0.live_end()
+        } else {
+            self.0.link_request(&json!({ "cmd": "end" }))
+        }
     }
 }
 
@@ -269,7 +272,14 @@ pub(crate) fn gate(
         Err(e) => return Some(format!("{name} refused: {e}")),
     }
     // With `[settings] input_pause` the user-input guard is looked at on every live call.
-    match guard_text(mode, session) {
+    match guard_text(mode, session.as_deref_mut()) {
+        Ok(None) if matches!(name, "live_end" | "session_end") => {
+            with_driver(mode, session, |ctx, driver, link| {
+                driver.verify_end_target(ctx, link)
+            })
+            .err()
+            .map(|e| format!("{name} refused: {e}"))
+        }
         Ok(None) => None,
         Ok(Some((_, text))) => Some(format!("{name} refused: {text}")),
         Err(e) => Some(format!("{name} refused: {e}")),

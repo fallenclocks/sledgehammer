@@ -135,7 +135,7 @@ pub trait GameLink {
     ///
     /// # Errors
     /// See [`Self::request`].
-    fn end(&mut self) -> Result<Value, String> {
+    fn end(&mut self, _verified_status: &Value) -> Result<Value, String> {
         self.request(&json!({ "cmd": "end" }))
     }
 }
@@ -402,12 +402,46 @@ pub fn trust_target(dir: &RunDir, mission: &Mission) -> Result<(PathBuf, String)
 pub fn has_owner_yes_session(dir: &RunDir) -> Result<bool, String> {
     Ok(read_records(dir)?.iter().any(|r| {
         r.started_ms.is_some()
+            && r.ended_ms.is_some()
+            && if r.kind.has_link() {
+                r.link_up_ms.is_some()
+                    && !matches!(
+                        r.end_reason.as_deref(),
+                        None | Some(
+                            end_reason::WRONG_BUILD
+                                | end_reason::BOOT_TIMEOUT
+                                | end_reason::INPUT_GUARD_UNAVAILABLE
+                                | end_reason::LAUNCH_FAILED
+                                | end_reason::INTERRUPTED
+                        )
+                    )
+            } else {
+                r.end_reason.as_deref() == Some(end_reason::HARVEST_FINISHED)
+            }
             && r.consent.answer == Some(Answer::Yes)
             && r.consent
                 .by
                 .as_deref()
                 .is_some_and(|b| consent::person(b).is_ok())
     }))
+}
+
+fn end_confirmed(reply: &Value) -> bool {
+    reply["ok"] != false
+        && reply["ended"] != false
+        && (reply["ok"] == true || reply["ended"] == true)
+}
+
+fn status_identity(status: &Value, sha: &str, pinned: Option<u32>) -> Option<u32> {
+    let pid = u32::try_from(status.get("pid")?.as_u64()?).ok()?;
+    (pid != 0
+        && pinned.is_none_or(|expected| expected == pid)
+        && status["ok"] == true
+        && status
+            .get("exe_sha256")?
+            .as_str()?
+            .eq_ignore_ascii_case(sha))
+    .then_some(pid)
 }
 
 /// The session that is up.
@@ -422,6 +456,7 @@ struct Active {
 pub struct LiveDriver {
     world: LiveWorld,
     active: Option<Active>,
+    pause_unpersisted: bool,
 }
 
 impl std::fmt::Debug for LiveDriver {
@@ -446,6 +481,7 @@ impl LiveDriver {
         Self {
             world,
             active: None,
+            pause_unpersisted: false,
         }
     }
 
@@ -535,6 +571,7 @@ impl LiveDriver {
     ) -> Result<Value, LiveError> {
         let failed = |e: String| LiveError::Failed(e);
         self.poll(ctx, link)?;
+        self.check_flags(ctx)?;
         if let Some(a) = &self.active {
             return Err(LiveError::Refused(format!(
                 "live session {} is up already: end it with live_session_end before you start another",
@@ -729,7 +766,7 @@ impl LiveDriver {
             },
         };
         let ready = launcher.map(Launcher::ready).unwrap_or_default();
-        let mut findings = preflight::run(&PreflightInput {
+        let (mut findings, attach_pid) = preflight::run_with_pid(&PreflightInput {
             recon,
             install: &install,
             exe: &exe,
@@ -842,32 +879,36 @@ impl LiveDriver {
             reason,
             end_note: None,
             exit_code: None,
-            game_pid: None,
+            game_pid: attach_pid,
         };
         write_record(ctx.dir, &record).map_err(failed)?;
+        let check_permission = || -> Result<(), LiveError> {
+            if record.consent.basis == Basis::Standing {
+                let current = Situation {
+                    supervised_pass: trust::supervised_pass(&ledger, &game_key).unwrap_or(false),
+                    ..situation
+                };
+                if !matches!(
+                    consent::decide(&current, self.world.clock.as_ref()),
+                    Decision::Granted(_)
+                ) {
+                    return Err(LiveError::Refused(
+                        "standing consent changed during preflight or backup; nothing launched"
+                            .into(),
+                    ));
+                }
+            }
+            self.check_flags(ctx)
+        };
         let child = match (&command, &out_dir) {
             (Some((program, args)), Some(out)) => {
-                let spawned = std::fs::create_dir_all(out)
-                    .map_err(|e| format!("{}: {e}", out.display()))
-                    .and_then(|()| {
-                        launch::spawn(program, args, out, &live.join(format!("session-{n}.log")))
-                    });
+                std::fs::create_dir_all(out)
+                    .map_err(|e| failed(format!("{}: {e}", out.display())))?;
+                check_permission()?;
+                let spawned =
+                    launch::spawn(program, args, out, &live.join(format!("session-{n}.log")));
                 match spawned {
-                    Ok(c) => {
-                        self.log(
-                            ctx,
-                            LAUNCH_STEP,
-                            Status::Done,
-                            &format!(
-                                "{} launcher started (pid {}) for a {} session of at most {} minutes",
-                                word(&record.launcher.kind),
-                                c.id(),
-                                kind.as_str(),
-                                mission.live.session_minutes
-                            ),
-                        )?;
-                        Some(c)
-                    }
+                    Ok(c) => Some(c),
                     Err(e) => {
                         record.ended_ms = Some(self.world.clock.now_ms());
                         record.end_reason = Some(end_reason::LAUNCH_FAILED.to_owned());
@@ -881,13 +922,8 @@ impl LiveDriver {
                 }
             }
             _ => {
-                let pid = self
-                    .world
-                    .processes
-                    .find(&exe_name)
-                    .ok()
-                    .and_then(|p| p.first().copied());
-                record.game_pid = pid;
+                check_permission()?;
+                let pid = attach_pid;
                 self.log(
                     ctx,
                     LAUNCH_STEP,
@@ -901,7 +937,6 @@ impl LiveDriver {
             }
         };
         record.started_ms = Some(self.world.clock.now_ms());
-        write_record(ctx.dir, &record).map_err(failed)?;
         self.active = Some(Active {
             record,
             child,
@@ -909,16 +944,49 @@ impl LiveDriver {
             end_sent: false,
         });
 
-        // 6. The live link.
-        if !kind.has_link() {
-            self.log(
-                ctx,
-                BOOT_STEP,
-                Status::Done,
-                "a harvest-only self-test opens no live link; the session ends when its harvest finishes",
-            )?;
-        } else {
-            self.wait_for_link(ctx, link)?;
+        // Install ownership before any fallible post-spawn work. Even failures
+        // writing the first journal entry or record must reap our launcher.
+        let startup = (|| {
+            let a = self
+                .active
+                .as_ref()
+                .ok_or_else(|| failed("missing startup session".into()))?;
+            if let Some(c) = &a.child {
+                self.log(
+                    ctx,
+                    LAUNCH_STEP,
+                    Status::Done,
+                    &format!(
+                        "{} launcher started (pid {}) for a {} session of at most {} minutes",
+                        word(&a.record.launcher.kind),
+                        c.id(),
+                        kind.as_str(),
+                        mission.live.session_minutes
+                    ),
+                )?;
+            }
+            write_record(ctx.dir, &a.record).map_err(failed)?;
+            // 6. The live link.
+            if !kind.has_link() {
+                self.log(
+                    ctx,
+                    BOOT_STEP,
+                    Status::Done,
+                    "a harvest-only self-test opens no live link; the session ends when its harvest finishes",
+                )?;
+            } else {
+                self.wait_for_link(ctx, link)?;
+            }
+            self.check_flags(ctx)
+        })();
+        if let Err(error) = startup {
+            if self.active.is_some() {
+                if let Err(cleanup) = self.finish(ctx, end_reason::LAUNCH_FAILED, false, None, None)
+                {
+                    return Err(LiveError::Failed(format!("{error}; cleanup: {cleanup}")));
+                }
+            }
+            return Err(error);
         }
         let Some(a) = &self.active else {
             return Err(LiveError::Failed(
@@ -945,6 +1013,16 @@ impl LiveDriver {
         }))
     }
 
+    fn check_flags(&self, ctx: &RunContext<'_>) -> Result<(), LiveError> {
+        let flags = ctx.dir.flags();
+        if flags.stop || flags.pause || self.pause_unpersisted {
+            return Err(LiveError::Refused(
+                "the owner stopped or paused the run".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Waits for the link to answer `status` with this EXE's SHA-256, up to
     /// `[live] boot_seconds` after the launch. On a timeout, another build, or a game
     /// that exits first, the session is ended and recorded.
@@ -961,6 +1039,7 @@ impl LiveDriver {
         let deadline = started.saturating_add(ctx.mission.live.boot_seconds.saturating_mul(1000));
         let want = ctx.recon.exe_sha256.to_ascii_lowercase();
         loop {
+            self.check_flags(ctx)?;
             if let Some(code) = self.exited(ctx)? {
                 let ended = self.finish(
                     ctx,
@@ -979,24 +1058,15 @@ impl LiveDriver {
             }
             let last = match link.request(&json!({ "cmd": "status" })) {
                 Ok(st) if st.get("ok") == Some(&json!(true)) => {
-                    let sha = st
-                        .get("exe_sha256")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if sha == want {
+                    let pinned = self.active.as_ref().and_then(|a| a.record.game_pid);
+                    if let Some(pid) = status_identity(&st, &want, pinned) {
+                        self.check_flags(ctx)?;
                         let now = self.world.clock.now_ms();
-                        let pid = st
-                            .get("pid")
-                            .and_then(Value::as_u64)
-                            .and_then(|p| u32::try_from(p).ok());
                         let Some(a) = self.active.as_mut() else {
                             return Ok(());
                         };
                         a.record.link_up_ms = Some(now);
-                        if pid.is_some() {
-                            a.record.game_pid = pid;
-                        }
+                        a.record.game_pid = Some(pid);
                         write_record(ctx.dir, &a.record).map_err(LiveError::Failed)?;
                         self.log(
                             ctx,
@@ -1005,12 +1075,12 @@ impl LiveDriver {
                             &format!(
                                 "the live link answered with this EXE's hash after {} s{}",
                                 now.saturating_sub(started) / 1000,
-                                pid.map(|p| format!(" (game pid {p})")).unwrap_or_default()
+                                format_args!(" (game pid {pid})")
                             ),
                         )?;
                         return self.enable_input_guard(ctx, link);
                     }
-                    let why = "the game on the live link is another build than this run's EXE";
+                    let why = "the game on the live link is another build than this run's EXE or has a missing or mismatched PID";
                     self.log(ctx, BOOT_STEP, Status::Failed, why)?;
                     self.finish(ctx, end_reason::WRONG_BUILD, false, None, None)?;
                     return Err(LiveError::Failed(format!(
@@ -1074,12 +1144,12 @@ impl LiveDriver {
             "[settings] input_pause is on, but the user-input guard is unavailable ({})",
             self.mask(&why)
         );
-        self.log(ctx, INPUT_GUARD_STEP, Status::Failed, &why)?;
-        self.send_end_and_finish(
+        self.pause_and_end(
             ctx,
             link,
+            INPUT_GUARD_STEP,
             end_reason::INPUT_GUARD_UNAVAILABLE,
-            Some(why.clone()),
+            &why,
         )?;
         Err(LiveError::Failed(format!(
             "{why}; the session was ended before any input was sent. Turn input_pause off in the mission, or use a recorder that has the guard"
@@ -1091,8 +1161,7 @@ impl LiveDriver {
     /// the session (`foreign_input`) and returns what happened, so the caller can void
     /// the trial in progress. When the guard is no longer on, the session ends
     /// (`input_guard_unavailable`) and the call is refused. `Ok(None)`: nothing to
-    /// report (the setting is off, no session is up, or the game does not answer: the
-    /// next poll finds a game that exited).
+    /// report (the setting is off, no session is up, or the guard reports clean).
     ///
     /// # Errors
     /// [`LiveError::Refused`] when the guard went away; a record or the journal cannot be
@@ -1109,21 +1178,32 @@ impl LiveDriver {
         if !ctx.mission.settings.input_pause || !up {
             return Ok(None);
         }
-        let Ok(st) = link.request(&json!({ "cmd": "status" })) else {
-            return Ok(None);
+        let st = match link.request(&json!({ "cmd": "status" })) {
+            Ok(status) => status,
+            Err(_) if !self.poll(ctx, link)? => {
+                return Err(LiveError::Refused(
+                    "the session ended while checking the input guard".into(),
+                ));
+            }
+            Err(_) => Value::Null,
         };
-        let guard = st.pointer("/session/input_guard");
+        let pinned = self.active.as_ref().and_then(|a| a.record.game_pid);
+        let guard = status_identity(&st, &ctx.recon.exe_sha256, pinned)
+            .and_then(|_| st.pointer("/session/input_guard"))
+            .filter(|g| g["latched"].is_boolean());
         if guard.and_then(|g| g.get("on")) != Some(&json!(true)) {
             let why =
                 "the user-input guard is not on any more, and [settings] input_pause asks for it";
-            self.log(ctx, INPUT_GUARD_STEP, Status::Failed, why)?;
-            self.send_end_and_finish(
+            self.pause_and_end(
                 ctx,
                 link,
+                INPUT_GUARD_STEP,
                 end_reason::INPUT_GUARD_UNAVAILABLE,
-                Some(why.to_owned()),
+                why,
             )?;
-            return Err(LiveError::Refused(format!("{why}; the session was ended")));
+            return Err(LiveError::Refused(format!(
+                "{why}; the driver stopped the session"
+            )));
         }
         let Some(guard) = guard.filter(|g| g["latched"] == json!(true)) else {
             return Ok(None);
@@ -1143,12 +1223,13 @@ impl LiveDriver {
             )),
             if events == 1 { "" } else { "s" }
         );
-        self.log(ctx, FOREIGN_INPUT_STEP, Status::Done, &note)?;
-        ctx.dir
-            .set_flag(Flag::Pause, FOREIGN_INPUT_PAUSE_NOTE)
-            .map_err(LiveError::Failed)?;
-        let ended =
-            self.send_end_and_finish(ctx, link, end_reason::FOREIGN_INPUT, Some(note.clone()))?;
+        let ended = self.pause_and_end(
+            ctx,
+            link,
+            FOREIGN_INPUT_STEP,
+            end_reason::FOREIGN_INPUT,
+            &note,
+        )?;
         Ok(Some(ForeignInput {
             kind,
             first_ms,
@@ -1157,6 +1238,60 @@ impl LiveDriver {
             note,
             ended,
         }))
+    }
+
+    fn pause_and_end(
+        &mut self,
+        ctx: &RunContext<'_>,
+        link: &mut dyn GameLink,
+        step: &str,
+        reason: &str,
+        note: &str,
+    ) -> Result<Value, LiveError> {
+        let foreign = reason == end_reason::FOREIGN_INPUT;
+        let pause = ctx.dir.set_flag(
+            Flag::Pause,
+            if foreign {
+                FOREIGN_INPUT_PAUSE_NOTE
+            } else {
+                note
+            },
+        );
+        self.pause_unpersisted = pause.is_err();
+        let log = self.log(
+            ctx,
+            step,
+            if foreign {
+                Status::Done
+            } else {
+                Status::Failed
+            },
+            note,
+        );
+        let ended = self.send_end_and_finish(ctx, link, reason, Some(note.to_owned()));
+        let mut errors = Vec::new();
+        if let Err(e) = pause {
+            errors.push(format!("pause not saved: {e}"));
+        }
+        if let Err(e) = log {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = &ended {
+            errors.push(e.to_string());
+        }
+        if let Ok(out) = &ended {
+            if !end_confirmed(&out["game_reply"]) {
+                errors.push(format!(
+                    "game end unconfirmed: {}",
+                    out["game_reply"]["error"]
+                ));
+            }
+        }
+        if errors.is_empty() {
+            ended
+        } else {
+            Err(LiveError::Failed(format!("{note}; {}", errors.join("; "))))
+        }
     }
 
     /// The launcher's exit code when it has exited (`Some(None)` when it ended without
@@ -1340,6 +1475,32 @@ impl LiveDriver {
         .map(Some)
     }
 
+    /// Check the session identity before a separate MCP tool sends its own end.
+    ///
+    /// # Errors
+    /// The session is absent or its original PID and build cannot be confirmed.
+    pub fn verify_end_target(
+        &self,
+        ctx: &RunContext<'_>,
+        link: &mut dyn GameLink,
+    ) -> Result<Value, LiveError> {
+        let pid = self
+            .active
+            .as_ref()
+            .and_then(|a| a.record.game_pid)
+            .ok_or_else(|| LiveError::Refused("no linked game PID".into()))?;
+        let st = link
+            .request(&json!({"cmd":"status"}))
+            .map_err(|e| LiveError::Refused(self.mask(&e)))?;
+        status_identity(&st, &ctx.recon.exe_sha256, Some(pid))
+            .map(|_| st)
+            .ok_or_else(|| {
+                LiveError::Refused(
+                    "cannot verify the original session PID and build; end was not sent".into(),
+                )
+            })
+    }
+
     fn send_end_and_finish(
         &mut self,
         ctx: &RunContext<'_>,
@@ -1347,14 +1508,31 @@ impl LiveDriver {
         reason: &str,
         note: Option<String>,
     ) -> Result<Value, LiveError> {
-        let Some(a) = self.active.as_mut() else {
+        let Some(a) = self.active.as_ref() else {
             return Err(LiveError::Refused("no live session is up".into()));
         };
-        a.end_sent = true;
         let has_link = a.record.kind.has_link() && a.record.link_up_ms.is_some();
-        let reply = if has_link { Some(link.end()) } else { None };
-        self.wait_exit(ctx)?;
+        let reply = if has_link {
+            Some(
+                self.verify_end_target(ctx, link)
+                    .map_err(|e| e.to_string())
+                    .and_then(|status| link.end(&status)),
+            )
+        } else {
+            None
+        };
+        if let Some(a) = self.active.as_mut() {
+            a.end_sent = matches!(&reply, Some(Ok(v)) if end_confirmed(v));
+        }
+        let wait = if self.active.as_ref().is_some_and(|a| a.end_sent)
+            && reason != end_reason::INPUT_GUARD_UNAVAILABLE
+        {
+            self.wait_exit(ctx)
+        } else {
+            Ok(())
+        };
         let mut out = self.finish(ctx, reason, false, note, None)?;
+        wait?;
         if let Some(reply) = reply {
             out["game_reply"] = match reply {
                 Ok(v) => v,

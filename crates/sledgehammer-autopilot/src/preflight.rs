@@ -216,6 +216,11 @@ pub struct PreflightInput<'a> {
 /// Runs every check, in order. The launch may go ahead only when every finding is ok.
 #[must_use]
 pub fn run(input: &PreflightInput<'_>) -> Vec<Finding> {
+    run_with_pid(input).0
+}
+
+/// Keep the identity from the same process snapshot that passed preflight.
+pub(crate) fn run_with_pid(input: &PreflightInput<'_>) -> (Vec<Finding>, Option<u32>) {
     let mut out = Vec::new();
     let recon = input.recon;
     out.push(match recon.live.refused_because() {
@@ -338,7 +343,12 @@ pub fn run(input: &PreflightInput<'_>) -> Vec<Finding> {
         )
     });
 
-    out.push(match input.processes.find(input.exe_name) {
+    let processes = input.processes.find(input.exe_name);
+    let attach_pid = match processes.as_deref() {
+        Ok([pid]) if input.kind == SessionKind::Attach => Some(*pid),
+        _ => None,
+    };
+    out.push(match processes {
         Err(e) => Finding::new("single_instance", false, e),
         Ok(pids) if input.kind == SessionKind::Attach => match pids.len() {
             1 => Finding::new(
@@ -420,7 +430,7 @@ pub fn run(input: &PreflightInput<'_>) -> Vec<Finding> {
             "the free space on the run folder's drive cannot be read",
         ),
     });
-    out
+    (out, attach_pid)
 }
 
 /// The conditions in words, for notes.

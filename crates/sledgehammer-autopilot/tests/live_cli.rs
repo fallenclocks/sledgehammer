@@ -320,3 +320,27 @@ fn saves_are_listed_and_restored_from_the_command_line() {
         assert_eq!(autopilot(&w.root, args).status.code(), Some(1), "{args:?}");
     }
 }
+
+#[test]
+fn failed_startup_never_earns_standing_consent() {
+    let w = World::new("Game.exe");
+    let dir = new_run(&w);
+    let mut r = record(1, Some(consent::Answer::Yes), Some("person:owner"));
+    for reason in [
+        "wrong_build",
+        "boot_timeout",
+        "input_guard_unavailable",
+        "launch_failed",
+    ] {
+        r.end_reason = Some(reason.into());
+        write_record(&dir, &r);
+        assert!(
+            !live_session::has_owner_yes_session(&dir).unwrap(),
+            "{reason}"
+        );
+    }
+    r.end_reason = Some("crash".into());
+    r.link_up_ms = None;
+    write_record(&dir, &r);
+    assert!(!live_session::has_owner_yes_session(&dir).unwrap());
+}

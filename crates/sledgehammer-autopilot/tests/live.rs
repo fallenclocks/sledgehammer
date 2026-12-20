@@ -37,6 +37,7 @@ type Hook = Box<dyn FnMut(u64) + Send>;
 struct ClockState {
     now: AtomicU64,
     minutes: AtomicU32,
+    next_minutes: Mutex<Option<u32>>,
     hook: Mutex<Option<Hook>>,
 }
 
@@ -50,6 +51,7 @@ impl FakeClock {
         Self(Arc::new(ClockState {
             now: AtomicU64::new(1_800_000_000_000),
             minutes: AtomicU32::new(12 * 60),
+            next_minutes: Mutex::new(None),
             hook: Mutex::new(None),
         }))
     }
@@ -74,7 +76,11 @@ impl Clock for FakeClock {
     }
 
     fn local_minutes(&self) -> Result<u32, String> {
-        Ok(self.0.minutes.load(Ordering::SeqCst))
+        let minutes = self.0.minutes.load(Ordering::SeqCst);
+        if let Some(next) = self.0.next_minutes.lock().unwrap().take() {
+            self.0.minutes.store(next, Ordering::SeqCst);
+        }
+        Ok(minutes)
     }
 
     fn sleep(&self, d: Duration) {
@@ -1605,5 +1611,145 @@ fn a_guard_that_is_no_longer_on_ends_the_session_fail_closed() {
     assert_eq!(
         l.records()[0].end_reason.as_deref(),
         Some("input_guard_unavailable")
+    );
+}
+
+#[test]
+fn standing_permission_must_still_hold_after_backup() {
+    let l = Live::new("Game.exe", "standing");
+    l.supervised(SupervisedVerdict::Pass);
+    l.clock.set_local(6, 59);
+    *l.clock.0.next_minutes.lock().unwrap() = Some(7 * 60);
+    let why = refused(
+        l.driver()
+            .start(&l.ctx(), SessionKind::Trace, "trace", &mut l.link(0)),
+    );
+    assert!(why.contains("standing consent changed"), "{why}");
+    assert_eq!(l.launches(), 0);
+    assert!(l.records()[0].started_ms.is_none());
+}
+
+#[test]
+fn stop_during_boot_ends_the_launcher_immediately() {
+    let l = Live::new("Game.exe", "standing");
+    l.supervised(SupervisedVerdict::Pass);
+    l.clock.set_local(2, 30);
+    let stop = l.dir.path().join("stop");
+    l.clock
+        .on_sleep(move |_| fs::write(&stop, b"stop").unwrap());
+    let mut d = l.driver();
+    let mut link = l.link(usize::MAX);
+    let why = refused(d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link));
+    assert!(why.contains("stopped"), "{why}");
+    assert_eq!(link.statuses, 1);
+    assert_eq!(d.active_session(), None);
+    assert!(l.records()[0].ended_ms.is_some());
+}
+
+#[test]
+fn attach_never_adopts_or_ends_a_different_pid() {
+    let l = guarded(false);
+    l.procs.set(&[777]);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    assert!(d
+        .start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
+        .is_err());
+    assert_eq!(l.records()[0].game_pid, Some(777));
+    assert_eq!(link.ends, 0);
+    link.pid = 777;
+    d.start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
+        .unwrap();
+    link.pid = 778;
+    let result = d
+        .end(&l.ctx(), &mut link, end_reason::ENDED, "done")
+        .unwrap();
+    assert!(result["game_reply"]["error"].is_string());
+    assert_eq!(link.ends, 0);
+    assert_eq!(d.active_session(), None);
+}
+
+#[test]
+fn missing_guard_status_fails_closed_without_sending_an_unverified_end() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    link.up_after = usize::MAX;
+    assert!(d.check_input_guard(&l.ctx(), &mut link).is_err());
+    assert!(l.dir.flags().pause);
+    assert_eq!(d.active_session(), None);
+    assert_eq!(link.ends, 0);
+}
+
+#[test]
+fn foreign_input_still_ends_when_pause_cannot_be_written() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    link.guard.lock().unwrap()["latched"] = json!(true);
+    let pause = l.dir.path().join("pause");
+    fs::create_dir(&pause).unwrap();
+    let why = d
+        .check_input_guard(&l.ctx(), &mut link)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("pause not saved"), "{why}");
+    assert_eq!(link.ends, 1);
+    assert_eq!(d.active_session(), None);
+    fs::remove_dir(pause).unwrap();
+    assert!(refused(d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)).contains("paused"));
+}
+
+#[test]
+fn a_failed_journal_does_not_prevent_a_guard_shutdown() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    link.guard.lock().unwrap()["latched"] = json!(true);
+    let broken = Journal::new(l.dir.path().to_path_buf());
+    let ctx = RunContext {
+        journal: &broken,
+        ..l.ctx()
+    };
+    let error = d
+        .check_input_guard(&ctx, &mut link)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal"), "{error}");
+    assert_eq!(link.ends, 1);
+    assert!(l.dir.flags().pause);
+    assert_eq!(d.active_session(), None);
+}
+
+#[test]
+fn record_failure_after_spawn_releases_the_session_and_launcher() {
+    let l = Live::new("Game.exe", "standing");
+    l.supervised(SupervisedVerdict::Pass);
+    l.clock.set_local(2, 30);
+    let path = live_session::record_path(&l.dir, 1);
+    l.clock.on_sleep(move |_| {
+        fs::rename(&path, path.with_extension("saved")).unwrap();
+        fs::create_dir(&path).unwrap();
+    });
+    let mut d = l.driver();
+    let mut link = l.link(1);
+    assert!(d
+        .start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .is_err());
+    assert_eq!(link.statuses, 2);
+    assert_eq!(d.active_session(), None);
+    assert!(
+        try_lock_at(&live_session::live_dir(&l.dir).join("session.lock"))
+            .unwrap()
+            .is_some()
     );
 }
