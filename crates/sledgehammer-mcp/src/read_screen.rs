@@ -119,32 +119,35 @@ fn pid_of(session: &mut Session) -> Result<u64, String> {
 // Treat identifiers as relative on both hosts. Never turn an absolute path
 // or a device name supplied by the game into a directed-session look.
 fn file_name(file: &str) -> Result<String, String> {
-    if file.len() > 256
-        || file.chars().any(char::is_control)
-        || file.contains([':', '<', '>', '"', '|', '?', '*'])
-        || file.split(['/', '\\']).any(|part| {
-            let stem = part
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            part.is_empty()
-                || part.ends_with(['.', ' '])
-                || matches!(
-                    stem.as_str(),
-                    "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
-                )
-                || ["COM", "LPT"].iter().any(|prefix| {
-                    stem.strip_prefix(prefix).is_some_and(|n| {
-                        n.chars().count() == 1 && "0123456789\u{b9}\u{b2}\u{b3}".contains(n)
-                    })
-                })
-        })
+    use sledgehammer_recorder::shots::MAX_SHOTS;
+    const INVALID: &str = "invalid relative screen picture ID";
+    let (stem, sequence) = file
+        .strip_prefix("frames/")
+        .or_else(|| file.strip_prefix("frames\\"))
+        .and_then(|name| name.strip_suffix("-read-screen.jpg"))
+        .and_then(|name| name.rsplit_once('-'))
+        .ok_or(INVALID)?;
+    // The self-test uses its nonce as the trace stem. Keep the portable subset.
+    let upper = stem.to_ascii_uppercase();
+    let device = matches!(upper.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        );
+    if !(1..=64).contains(&stem.len())
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || device
+        || sequence.len() != 6
+        || !sequence.bytes().all(|b| b.is_ascii_digit())
+        || !sequence
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=MAX_SHOTS).contains(&n))
     {
-        return Err("invalid relative screen picture ID".into());
+        return Err(INVALID.into());
     }
-    Ok(file.replace('\\', "/"))
+    Ok(format!("frames/{stem}-{sequence}-read-screen.jpg"))
 }
 
 /// The live link and the run's journal, as a double read needs them.
@@ -541,8 +544,36 @@ mod tests {
 
     #[test]
     fn a_picture_keeps_its_name_and_never_a_folder_of_the_pc() {
-        assert_eq!(file_name(r"frames\s-1.jpg").unwrap(), "frames/s-1.jpg");
+        for stem in [
+            "s",
+            "abc123",
+            "selftest",
+            "mini-game_g1",
+            "1234567890abcdef1234567890abcdef",
+            &"a".repeat(64),
+        ] {
+            let id = format!("frames/{stem}-000001-read-screen.jpg");
+            assert_eq!(file_name(&id).unwrap(), id);
+            assert_eq!(file_name(&id.replace('/', "\\")).unwrap(), id);
+        }
+        assert!(file_name("frames/s-005000-read-screen.jpg").is_ok());
+        assert!(file_name(&format!("frames/{}-000001-read-screen.jpg", "a".repeat(65))).is_err());
         for name in [
+            "private/account.txt",
+            "frames/private-message.jpg",
+            "frames/s-000001-map.open.jpg",
+            "frames/s-000001-read-screen.jpg.txt",
+            "frames/s-000000-read-screen.jpg",
+            "frames/s-005001-read-screen.jpg",
+            "frames/s-00001-read-screen.jpg",
+            "frames/s-+00001-read-screen.jpg",
+            "frames/-000001-read-screen.jpg",
+            "frames/../s-000001-read-screen.jpg",
+            r"frames\..\s-000001-read-screen.jpg",
+            "frames/a\nb-000001-read-screen.jpg",
+            "frames/CoN-000001-read-screen.jpg",
+            "frames/lpt2-000001-read-screen.jpg",
+            "frames/COM1.txt-000001-read-screen.jpg",
             "",
             "a//b",
             "a/./b",
