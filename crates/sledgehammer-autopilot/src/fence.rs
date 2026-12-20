@@ -1017,7 +1017,7 @@ fn has_extension(lower: &str, ext: &str) -> bool {
 
 fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
     let lower = label.to_ascii_lowercase();
-    if lower.starts_with(".sledgehammer-local/") {
+    if lower.split('/').any(|part| part == ".sledgehammer-local") {
         out.push(finding(
             label,
             ContentProblem::LocalScratch,

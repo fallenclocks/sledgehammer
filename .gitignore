@@ -4,7 +4,7 @@
 
 # Local recon scratchpad: dumps, plaintext buffers, scratch databases.
 # Never commit anything from here (CLEAN_ROOM.md).
-/.sledgehammer-local/
+.sledgehammer-local/
 
 # Compiled native binaries, debug symbols and crash dumps
 *.exe

@@ -564,6 +564,7 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     pe.extend_from_slice(&[0x90; 62]);
     let (tmp, files) = repo_with(&[
         (".sledgehammer-local/run.json", b"{}".to_vec()),
+        ("crate/.sledgehammer-local/ai-session.json", b"{}".to_vec()),
         ("assets/level.pak", b"x".to_vec()),
         ("docs/shot.PNG", b"x".to_vec()),
         ("notes/readme.txt", pe),
@@ -584,6 +585,10 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     use ContentProblem as P;
     for (file, want) in [
         (".sledgehammer-local/run.json", vec![P::LocalScratch]),
+        (
+            "crate/.sledgehammer-local/ai-session.json",
+            vec![P::LocalScratch],
+        ),
         ("assets/level.pak", vec![P::BinaryFormat]),
         ("docs/shot.PNG", vec![P::Picture]),
         ("notes/readme.txt", vec![P::Executable]),
@@ -607,7 +612,7 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     let mut all = files.clone();
     all.push(PathBuf::from("gone/deleted.exe"));
     let findings = content_check(root, &all);
-    assert_eq!(findings.len(), 13, "{findings:#?}");
+    assert_eq!(findings.len(), 14, "{findings:#?}");
 
     // Paths that leave the repository are refused.
     for bad in ["../outside.txt", "/etc/hostname"] {

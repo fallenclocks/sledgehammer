@@ -23,7 +23,7 @@ while IFS= read -r -d '' f; do
   is_allowed "$f" && continue
   lower="${f,,}"
   case "$lower" in
-    .sledgehammer-local/*)
+    .sledgehammer-local/*|*/.sledgehammer-local/*)
       echo "::error file=$f::local recon scratch is tracked in git"; bad=1; continue ;;
     *.exe|*.dll|*.sys|*.pdb|*.dmp|*.mdmp|*.bin|*.pak|*.utoc|*.ucas|*.rpf|*.ysc|*.zip|*.7z|*.rar|*.minizip|*.tar.gz|*.tgz|*.tar|*.slt|*.modelbin|*.swatchbin|*.materialbin|*.shaderbin|*.pb|*.str|*.bxml|*.sqlite|*.sqlite3|*.db|*.key|*.pem|*.pfx|*.snk|*.gpr|*.rep|*.rep/*|*.jar|*.class|*.wav|*.shtrace|*.srt|*.vtt|*.shrt|*.map|*.obj|*.lib|*.exp|*.ilk)
       echo "::error file=$f::binary or game-format file is tracked in git"; bad=1 ;;
