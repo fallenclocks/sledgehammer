@@ -11,13 +11,11 @@
 //! until it reaches past the last trial, keeps a copy in that folder as the training
 //! recording, and labels the directed session's counted trials at their markers.
 //! `held_out` ends the session and starts a fresh one (the owner's consent again where the
-//! mission asks): `trace_confirm` checks only digests and label membership, so it would
-//! take a later copy of the training session's growing trace, which still holds the
-//! training trials. The held-out trials get a game process and a recording of their own;
-//! the copy of it and a copy of the training recording go to the new session's folder,
-//! and `confirm` reads them there.
+//! mission asks). Both sessions retain their own snapshots. Only the fresh held-out
+//! snapshot is copied back to the directory pinned at freeze, for local owner review.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -27,9 +25,9 @@ use sledgehammer_autopilot::action_hunt::{
     criteria, prediction, role_of, AFTER_MS, BEFORE_MS, DEFAULT_RANK_LIMIT, FILE_PREFIX, MIN_TRIALS,
 };
 use sledgehammer_autopilot::recipe::{Recipe, Step};
-use sledgehammer_autopilot::rundir::{write_atomic, write_json_atomic};
 use sledgehammer_autopilot::screen::UNKNOWN;
 use sledgehammer_discover::goals_ops::parse_rva_value;
+use sledgehammer_discover::inventory;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::run_directions::{Wish, UNKNOWN_STATE};
 use sledgehammer_trace::Trace;
@@ -55,6 +53,7 @@ pub(super) struct Hunt {
     rival: Option<u32>,
     frozen: Option<Value>,
     test: Option<Recording>,
+    pub(super) pending_review: bool,
 }
 
 /// A recording the trace tools read: a copy of a session's trace in that session's output
@@ -73,6 +72,17 @@ struct Recording {
 }
 
 impl Recording {
+    fn snapshot(&self) -> Result<Vec<u8>, Stop> {
+        let mut bytes = Vec::new();
+        inventory::open_file(&self.dir, Path::new(&self.file))
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .map_err(|e| Stop::failed(format!("cannot read action hunt recording: {e}")))?;
+        if file_sha256(&bytes) != self.sha256 {
+            return Err(Stop::failed("the recording changed before comparison"));
+        }
+        Ok(bytes)
+    }
+
     fn found(&self) -> Value {
         json!({
             "folder": self.rel,
@@ -104,6 +114,31 @@ impl<'a> ExperimentFile<'a> {
             labels: get("labels"),
         }
     }
+}
+
+// A concurrent hunt or a stale name must never replace an earlier snapshot or plan.
+fn save_new(path: &Path, bytes: &[u8]) -> Result<(), Stop> {
+    let absolute = std::path::absolute(path).map_err(|e| Stop::failed(e.to_string()))?;
+    for parent in absolute.ancestors().skip(1) {
+        let meta = std::fs::symlink_metadata(parent).map_err(|e| Stop::failed(e.to_string()))?;
+        if !meta.is_dir() || inventory::linked(&meta) {
+            return Err(Stop::failed(
+                "expected a private recording directory without links",
+            ));
+        }
+    }
+    std::fs::File::create_new(path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .map_err(|e| Stop::failed(format!("cannot save private action hunt file: {e}")))
+}
+
+fn save_plan(path: &Path, plan: &Value) -> Result<(), Stop> {
+    let bytes = serde_json::to_vec_pretty(&ExperimentFile::of(plan))
+        .map_err(|e| Stop::failed(e.to_string()))?;
+    save_new(path, &bytes)
 }
 
 fn hex(rva: u32) -> String {
@@ -177,14 +212,14 @@ pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
         return None;
     }
     match word {
-        "done" if recipe.steps.iter().any(|s| matches!(s, Step::Confirm {})) => Some(
-            "the goal has held-out action-trace evidence (LiveDifferential) and a LiveActionTrace replication; judge_goal shows where it stands",
+        "pending_owner_review" => Some(
+            "Leave the goal unchanged. Before seeing the outcome, the local owner must verify fresh recordings and every label, then run goals trace attest --confirm-fresh-labels and goals trace confirm with the same project, goal, training folder and completed plan. Never attest for the owner.",
         ),
         "done" => Some(
             "the hunt stopped where the recipe ends: freeze, held_out and confirm test the candidate on held-out trials",
         ),
         "failed" => Some(
-            "change the recipe where it stopped (more repeats, another wish, candidate_rva or rival_rva) and run it again; a candidate trace_confirm rejected keeps its contradicting evidence",
+            "change the recipe where it stopped (more repeats, another wish, candidate_rva or rival_rva) and run it again",
         ),
         _ => None,
     }
@@ -201,15 +236,7 @@ impl Runner<'_> {
                 rival_rva,
             } => self.freeze(candidate_rva.map(|r| r.0), rival_rva.map(|r| r.0))?,
             Step::HeldOut { repeats } => self.held_out(*repeats)?,
-            Step::Confirm {} => match self.confirm_hunt() {
-                Ok(found) => found,
-                Err((found, stop)) => {
-                    if !found.is_null() {
-                        self.note(path, s, found);
-                    }
-                    return Err(stop);
-                }
-            },
+            Step::Confirm {} => self.confirm_hunt()?,
             _ => return Err(Stop::failed("not a step of the action hunt")),
         };
         self.note(path, s, found);
@@ -517,8 +544,7 @@ impl Runner<'_> {
             .cloned()
             .ok_or_else(|| Stop::failed("trace_freeze gave no frozen experiment"))?;
         let file = format!("{}-experiment.json", train.stem);
-        write_json_atomic(&train.dir.join(&file), &ExperimentFile::of(&frozen))
-            .map_err(Stop::failed)?;
+        save_plan(&train.dir.join(&file), &frozen)?;
         self.vars.insert("candidate".into(), f64::from(candidate));
         self.vars.insert("rival".into(), f64::from(rival));
         self.hunt.candidate = Some(candidate);
@@ -605,95 +631,59 @@ impl Runner<'_> {
                 "the held-out recording is one the prediction already knew",
             ));
         }
-        // The comparison reads the training recording beside the held-out one.
-        let bytes = std::fs::read(train.dir.join(&train.file))
-            .map_err(|e| Stop::failed(format!("{}/{}: {e}", train.rel, train.file)))?;
-        if file_sha256(&bytes) != train.sha256 {
-            return Err(Stop::failed(
-                "the training recording changed after the freeze: nothing is confirmed",
-            ));
-        }
-        let copy = format!("{}-train.shtrace", test.stem);
-        write_atomic(&test.dir.join(&copy), &bytes).map_err(Stop::failed)?;
+        // Preserve both snapshots and publish the held-out bytes in the pinned folder.
+        train.snapshot()?;
+        let bytes = test.snapshot()?;
+        let copy = format!("{}-test.shtrace", train.stem);
+        save_new(&train.dir.join(&copy), &bytes)?;
         let found = json!({
             "session": up.get("session"),
             "new_process": true,
             "trials": trials,
             "recording": test.found(),
-            "training_copy": format!("{}/{copy}", test.rel),
+            "held_out_copy": format!("{}/{copy}", train.rel),
         });
         self.hunt.test = Some(test);
         Ok(found)
     }
 
-    /// `confirm`: `trace_confirm` on the held-out recording. Only `supported` passes; what
-    /// it found is noted either way.
-    fn confirm_hunt(&mut self) -> Result<Value, (Value, Stop)> {
-        let bare = |s: Stop| (Value::Null, s);
-        let (Some(frozen), Some(test)) = (self.hunt.frozen.clone(), self.hunt.test.clone()) else {
-            return Err(bare(Stop::failed(
+    /// Keep the owner blind to the comparison until the labels have been reviewed.
+    fn confirm_hunt(&mut self) -> Result<Value, Stop> {
+        let (Some(train), Some(mut experiment), Some(test)) =
+            (&self.hunt.train, self.hunt.frozen.clone(), &self.hunt.test)
+        else {
+            return Err(Stop::failed(
                 "there are no held-out trials: held_out comes first",
-            )));
+            ));
         };
-        let goal = self.recipe.goal.clone();
-        let mut experiment = frozen;
         experiment["test"] = json!([test.sha256]);
         experiment["labels"] = json!(test.labels);
-        let file = format!("{}-confirm.json", test.stem);
-        write_json_atomic(&test.dir.join(&file), &ExperimentFile::of(&experiment))
-            .map_err(|e| bare(Stop::failed(e)))?;
-        let r = self
-            .call(
-                "trace_confirm",
-                &json!({
-                    "goal_id": goal,
-                    "recordings_dir": arg_path(&test.dir).map_err(bare)?,
-                    "plan": experiment,
-                }),
-            )
-            .map_err(bare)?;
-        let verdict = r
-            .get("verdict")
-            .and_then(Value::as_str)
-            .unwrap_or("no verdict")
-            .to_owned();
-        let eval = r.get("evaluation").cloned().unwrap_or(Value::Null);
-        let reasons: Vec<String> = eval
-            .get("reasons")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        let rva = |k: &str| r.get(k).and_then(parse_rva_value).map(hex);
-        let found = json!({
-            "verdict": verdict,
-            "goal_status": r.get("status"),
-            "replication": r.get("replication_id"),
-            "candidate_rva": rva("candidate_rva"),
-            "rival_rva": rva("rival_rva"),
-            "test": {
-                "candidate_score": eval.pointer("/test/candidate/score"),
-                "rival_score": eval.pointer("/test/rival/score"),
-                "margin": eval.pointer("/test/margin"),
-                "trials": eval.pointer("/test/trials"),
-            },
-            "reasons": reasons,
-            "experiment_file": format!("{}/{file}", test.rel),
+        let file = format!("{}-confirm.json", train.stem);
+        save_plan(&train.dir.join(&file), &experiment)?;
+        let plan = format!("{}/{file}", train.rel);
+        let args = json!({
+            "goal_id": self.recipe.goal,
+            "recordings_dir": arg_path(&train.dir)?,
+            "plan": experiment,
         });
-        if verdict == "supported" {
-            return Ok(found);
+        let r = self.call("trace_confirm", &args)?;
+        if r["comparison_only"] != true
+            || r["owner_confirmed"] != false
+            || r.get("replication_id") != Some(&Value::Null)
+            || !r["verdict"].is_string()
+        {
+            return Err(Stop::failed(
+                "expected a comparison awaiting local owner review",
+            ));
         }
-        let why = format!(
-            "trace_confirm found {verdict} on the held-out trials{}: the goal was not promoted",
-            if reasons.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", reasons.join(", "))
-            }
-        );
-        Err((found, Stop::failed(why)))
+        self.hunt.pending_review = true;
+        Ok(json!({
+            "comparison_only": true,
+            "owner_confirmed": false,
+            "replication_id": null,
+            "goal_status": r["status"],
+            "experiment_file": plan,
+        }))
     }
 
     /// The session's trace as a recording of this hunt in the session's output folder
@@ -705,7 +695,7 @@ impl Runner<'_> {
         let labels = self.labels(w, &trace, &sha256)?;
         let stem = free_stem(&dir, &self.recipe.goal)?;
         let file = format!("{stem}-{what}.shtrace");
-        write_atomic(&dir.join(&file), &bytes).map_err(Stop::failed)?;
+        save_new(&dir.join(&file), &bytes)?;
         Ok(Recording {
             dir,
             rel,

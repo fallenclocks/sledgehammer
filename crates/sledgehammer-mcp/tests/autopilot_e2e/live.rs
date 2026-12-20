@@ -610,17 +610,18 @@ pub fn live_model_hunts_checks_and_harvests_in_the_simulated_game() {
         "the test value, then the original back"
     );
 
-    // The action hunt confirmed the function `map.open` runs, on held-out trials in a
-    // fresh process, and the wish's goal is observed live.
+    // The held-out comparison waits for owner review.
     let action = answer(&seen, "action_hunt");
-    assert_eq!(action["outcome"], "done", "{action}");
+    assert_eq!(action["outcome"], "pending_owner_review", "{action}");
     let confirm = found(&action, |s| s["do"] == "confirm");
-    assert_eq!(confirm["verdict"], "supported", "{confirm}");
+    assert_eq!(confirm["comparison_only"], true);
+    assert_eq!(confirm["owner_confirmed"], false);
+    assert!(confirm.get("verdict").is_none());
+    let rank = found(&action, |s| s["do"] == "rank");
     assert_eq!(
-        confirm["candidate_rva"],
+        rank["candidate_rva"],
         format!("{:#x}", w.exe.action_fn("map.open"))
     );
-    assert_eq!(confirm["goal_status"], "observed_live", "{confirm}");
 
     // The harvest merged its file, with the name the build has only at run time.
     let harvested = answer(&seen, "harvest");
@@ -842,19 +843,27 @@ pub fn live_dummy_host() {
     if action_ok {
         let action = answer(&seen, "action_hunt");
         let confirm = found(&action, |s| s["do"] == "confirm");
-        assert_eq!(confirm["verdict"], "supported", "{confirm}");
+        assert_eq!(action["outcome"], "pending_owner_review");
+        assert_eq!(confirm["comparison_only"], true);
+        assert_eq!(confirm["owner_confirmed"], false);
+        assert!(confirm.get("verdict").is_none());
+        let rank = found(&action, |s| s["do"] == "rank");
         let effect = logs
             .iter()
             .find_map(|(_, l)| l.effect_rva)
             .expect("the host names its spend effect");
-        assert_eq!(hex_u64(&confirm["candidate_rva"]), effect, "{confirm}");
-        summary.push(format!(
-            "action hunt confirmed {}",
-            confirm["candidate_rva"]
-        ));
+        assert_eq!(hex_u64(&rank["candidate_rva"]), effect, "{confirm}");
+        let path = run_dir.join(confirm["experiment_file"].as_str().unwrap());
+        let plan: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let freeze = found(&action, |s| s["do"] == "freeze");
+        assert_eq!(plan["commitment"], freeze["commitment"]);
+        assert_eq!(plan["frozen"]["prediction"]["candidate_rva"], effect);
+        assert_eq!(plan["frozen"]["goal_id"], wish);
+        assert_eq!(plan["test"].as_array().unwrap().len(), 1);
+        summary.push("action hunt awaiting owner review".to_owned());
     } else {
         println!(
-            "::notice::The action hunt for {wish} did not confirm the spend effect: {action_words}"
+            "::notice::The action hunt for {wish} did not complete the comparison: {action_words}"
         );
         summary.push(format!("action hunt not confirmed ({action_words})"));
     }

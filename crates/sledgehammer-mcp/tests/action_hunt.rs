@@ -78,6 +78,44 @@ fn found(out: &Value, step: &str) -> Value {
         .unwrap_or_else(|| panic!("no step {step}: {out}"))
 }
 
+/// Simulate the local owner's separate CLI calls on generated recordings only.
+fn review_fixture(w: &SimWorld, out: &Value, verdict: &str) {
+    use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+    use sledgehammer_discover::goals_trace::{trace_attest, trace_confirm};
+    assert_eq!(out["outcome"], "pending_owner_review");
+    let confirm = found(out, "5");
+    assert_eq!(confirm["comparison_only"], true);
+    assert_eq!(confirm["owner_confirmed"], false);
+    assert_eq!(confirm["goal_status"], "pending");
+    assert_eq!(confirm.get("replication_id"), Some(&Value::Null));
+    for key in ["verdict", "candidate_rva", "rival_rva", "test", "reasons"] {
+        assert!(confirm.get(key).is_none(), "{confirm}");
+    }
+    let dir = w.run_dir().join("live/out-1");
+    let file = w
+        .run_dir()
+        .join(confirm["experiment_file"].as_str().unwrap());
+    assert_eq!(file.parent().unwrap(), dir);
+    let plan = fs::read(file).unwrap();
+    let mut ws = GoalWorkspace::open(GoalWorkspaceConfig::offline(w.project())).unwrap();
+    let compared = trace_confirm(&mut ws, &dir, MAP_WISH, &plan, false).unwrap();
+    assert_eq!(compared["verdict"], verdict);
+    assert_eq!(compared["comparison_only"], true);
+    let g = goal(w, MAP_WISH);
+    assert_eq!(g["status"], "pending");
+    assert!(g["evidence"].as_array().unwrap().is_empty());
+    assert!(!read_replications(&w.project())
+        .unwrap()
+        .iter()
+        .any(|r| r.goal_id == MAP_WISH));
+    trace_attest(&mut ws, &dir, MAP_WISH, &plan).unwrap();
+    assert_eq!(goal(w, MAP_WISH), g);
+    let applied = trace_confirm(&mut ws, &dir, MAP_WISH, &plan, false).unwrap();
+    assert_eq!(applied["verdict"], verdict);
+    assert_eq!(applied["owner_confirmed"], true);
+    assert_eq!(applied["comparison_only"], false);
+}
+
 /// The labels of a frozen or confirmed experiment, by trace.
 fn label_traces(experiment: &Value) -> BTreeSet<String> {
     experiment["labels"]
@@ -170,7 +208,7 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
 
     let (error, out) = run(&mut w, &recipe);
     assert!(!error, "{out}");
-    assert_eq!(out["outcome"], "done", "{out}");
+    assert_eq!(out["outcome"], "pending_owner_review", "{out}");
     let target = hex(w.exe.action_fn("map.open"));
 
     // Two game processes, and the owner said yes to both sessions.
@@ -214,16 +252,8 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
         held["trials"]["counted"],
         json!({ "idle": 5, "map.open": 5, "shop.open": 5 })
     );
-    // confirm: supported, the goal observed live.
-    let confirm = found(&out, "5");
-    assert_eq!(confirm["verdict"], "supported", "{confirm}");
-    assert_eq!(confirm["candidate_rva"], target);
-    assert_eq!(confirm["rival_rva"], rival);
-    assert_eq!(confirm["goal_status"], "observed_live");
-
-    // The files: the training recording and the frozen experiment in the first session's
-    // folder; the held-out recording, the training copy and the confirmed experiment in
-    // the second's.
+    // The original snapshots stay in their sessions. The held-out copy and completed
+    // plan sit beside the frozen training snapshot.
     let out1 = w.run_dir().join("live").join("out-1");
     let out2 = w.run_dir().join("live").join("out-2");
     let stem = format!("action-hunt-{MAP_WISH}-1");
@@ -232,8 +262,8 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
     let test = fs::read(out2.join(format!("{stem}-test.shtrace"))).unwrap();
     assert_eq!(sha(&test), test_sha);
     assert_eq!(
-        fs::read(out2.join(format!("{stem}-train.shtrace"))).unwrap(),
-        train
+        fs::read(out1.join(format!("{stem}-test.shtrace"))).unwrap(),
+        test
     );
     // Held-out trials never feed the training commitment: the frozen experiment knows the
     // training recording alone, labels nothing but it, and the test recording is one it
@@ -250,7 +280,7 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
         BTreeSet::from([train_sha.clone()])
     );
     let confirmed: Value =
-        serde_json::from_slice(&fs::read(out2.join(format!("{stem}-confirm.json"))).unwrap())
+        serde_json::from_slice(&fs::read(out1.join(format!("{stem}-confirm.json"))).unwrap())
             .unwrap();
     assert_eq!(confirmed["commitment"], frozen["commitment"]);
     assert_eq!(confirmed["frozen"], frozen["frozen"]);
@@ -263,12 +293,12 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
         5
     );
     // A prediction frozen where the held-out recording lies knows it, so those trials can
-    // never confirm it: the model's own freeze over the second session's folder, then its
+    // never confirm it: the model's own freeze over the original pinned folder, then its
     // own confirm with the held-out trials.
-    let dir2 = out2.to_str().unwrap();
+    let pinned = out1.to_str().unwrap();
     let again = w.ok(
         "trace_freeze",
-        &json!({ "goal_id": MAP_WISH, "recordings_dir": dir2, "proposal": frozen["frozen"]["prediction"] }),
+        &json!({ "goal_id": MAP_WISH, "recordings_dir": pinned, "proposal": frozen["frozen"]["prediction"] }),
     );
     let mut late = again["frozen"].clone();
     assert!(
@@ -282,10 +312,11 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
     late["labels"] = confirmed["labels"].clone();
     let why = w.refused(
         "trace_confirm",
-        &json!({ "goal_id": MAP_WISH, "recordings_dir": dir2, "plan": late }),
+        &json!({ "goal_id": MAP_WISH, "recordings_dir": pinned, "plan": late }),
     );
     assert!(why.contains("use fresh test recordings"), "{why}");
 
+    review_fixture(&w, &out, "supported");
     // The goal: the map's function, held-out differential evidence and a LiveActionTrace
     // replication, both attested by tool code.
     let g = goal(&w, MAP_WISH);
@@ -303,7 +334,7 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
                 && e["stance"] == "supporting"
                 && e["attested_by"]
                     .as_str()
-                    .is_some_and(|a| a.starts_with("tool:goals-trace-confirm@"))),
+                    .is_some_and(|a| a.starts_with("tool:goals-trace-confirm-reviewed@"))),
         "{g}"
     );
     let reps = read_replications(&w.project()).unwrap();
@@ -313,10 +344,9 @@ fn an_action_hunt_confirms_the_function_on_held_out_trials_in_a_fresh_game_proce
         .expect("the confirmation's replication");
     assert_eq!(rep.strategy, ReplicationStrategy::LiveActionTrace);
     assert_eq!(rep.outcome, ReplicationOutcome::Confirmed);
-    assert!(rep
-        .attested_by
-        .as_ref()
-        .is_some_and(|a| a.to_string().starts_with("tool:goals-trace-confirm@")));
+    assert!(rep.attested_by.as_ref().is_some_and(|a| a
+        .to_string()
+        .starts_with("tool:goals-trace-confirm-reviewed@")));
 
     // The journal: the recipe's lines and one line pair per inner call, digests only;
     // no path and no function address in any note.
@@ -386,21 +416,12 @@ fn a_rival_that_runs_the_function_on_held_out_trials_rejects_it_and_nothing_is_p
     );
     let recipe = w.ok("recipe_starter", &json!({ "goal": MAP_WISH }))["recipe"].clone();
     let (error, out) = run(&mut w, &recipe);
-    assert!(error, "{out}");
-    assert_eq!(out["outcome"], "failed", "{out}");
-    let why = out["why"].as_str().unwrap();
-    assert!(
-        why.starts_with("step 5 (confirm): trace_confirm found rejected on the held-out trials"),
-        "{why}"
+    assert!(!error, "{out}");
+    assert_eq!(
+        found(&out, "2")["candidate_rva"],
+        hex(w.exe.action_fn("map.open"))
     );
-    assert!(why.contains("below_min_score"), "{why}");
-    assert!(why.ends_with("the goal was not promoted"), "{why}");
-    let target = hex(w.exe.action_fn("map.open"));
-    // Training ranked and froze the map's function; the held-out trials rejected it.
-    assert_eq!(found(&out, "2")["candidate_rva"], target);
-    let confirm = found(&out, "5");
-    assert_eq!(confirm["verdict"], "rejected", "{confirm}");
-    assert!(confirm["test"]["candidate_score"].as_f64().unwrap() < 0.5);
+    review_fixture(&w, &out, "rejected");
 
     // No promotion: no candidate on the goal, which is not observed live; the held-out
     // evaluation is contradicting evidence and a failed replication, attested by tool code.
@@ -416,7 +437,7 @@ fn a_rival_that_runs_the_function_on_held_out_trials_rejects_it_and_nothing_is_p
                 && e["stance"] == "contradictory"
                 && e["attested_by"]
                     .as_str()
-                    .is_some_and(|a| a.starts_with("tool:goals-trace-confirm@"))),
+                    .is_some_and(|a| a.starts_with("tool:goals-trace-confirm-reviewed@"))),
         "{g}"
     );
     assert!(!g["evidence"]
@@ -431,7 +452,7 @@ fn a_rival_that_runs_the_function_on_held_out_trials_rejects_it_and_nothing_is_p
     let journal = w.journal();
     assert_eq!(
         lines(&journal, RECIPE_LINE).last().unwrap().status,
-        Status::Failed
+        Status::Done
     );
 }
 

@@ -381,7 +381,7 @@ fn action_part(s: &mut Session, wish: &str, seen: &mut Seen) -> Result<String, S
         &format!("Find the function that runs when the game does what {wish} names."),
     )?;
     let hunt = seen.call(s, "action_hunt", "run_recipe", json!({ "recipe": recipe }));
-    if hunt.error || hunt.value["outcome"] != "done" {
+    if hunt.error || hunt.value["outcome"] != "pending_owner_review" {
         return Err(Stop::Failed(format!("run_recipe: {}", failure(&hunt))));
     }
     // held_out started a session of its own, which is still up.
@@ -394,5 +394,5 @@ fn action_part(s: &mut Session, wish: &str, seen: &mut Seen) -> Result<String, S
     if end.error {
         return Err(Stop::Failed(format!("live_session_end: {}", failure(&end))));
     }
-    Ok(format!("action hunt done for {wish}"))
+    Ok(format!("action hunt awaiting owner review for {wish}"))
 }

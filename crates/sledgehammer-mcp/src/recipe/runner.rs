@@ -1120,6 +1120,7 @@ impl Runner<'_> {
         t0: u64,
     ) -> Ran {
         let (word, status, why) = match &outcome {
+            Ok(()) if self.hunt.pending_review => ("pending_owner_review", Status::Done, None),
             Ok(()) => ("done", Status::Done, None),
             Err(s) if s.refused => ("refused", Status::Refused, Some(s.text())),
             Err(s) => ("failed", Status::Failed, Some(s.text())),
