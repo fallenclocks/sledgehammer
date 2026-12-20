@@ -787,7 +787,12 @@ pub fn judge_goal(
                 let class = if ev.kind.is_live()
                     && class.is_tool_checked()
                     && (!observation_matches(goal, ev)
-                        || ev.project_revision != catalog.project_revision)
+                        || ev.project_revision != catalog.project_revision
+                        || (class.is_semantic()
+                            && !catalog
+                                .project_revision
+                                .as_deref()
+                                .is_some_and(is_valid_sha256)))
                 {
                     RoadClass::Asserted
                 } else {
@@ -3085,6 +3090,16 @@ mod tests {
             assert!(!judgement.semantic_road_checked);
             assert_ne!(judgement.tier, JudgementTier::HighConfidenceReady);
         }
+        let mut unversioned = cat.clone();
+        unversioned.project_revision = None;
+        let mut goal = cat.get("core.frame_tick").unwrap().clone();
+        for ev in &mut goal.evidence {
+            ev.project_revision = None;
+        }
+        let judgement = judge_goal(&unversioned, &goal, &[]);
+        assert!(!judgement.semantic_road_checked);
+        assert_ne!(judgement.tier, JudgementTier::HighConfidenceReady);
+
         // A copied receipt cannot attest another role at the very same address.
         for change in [
             "goal", "target", "producer", "unbound", "build", "stale", "source", "revision",

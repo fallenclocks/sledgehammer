@@ -1806,6 +1806,9 @@ fn mcp_trace_readiness_rank_freeze_confirm_and_forbidden_paths() {
     let mut frozen = frozen_res["frozen"].clone();
 
     // 4. Add fresh held-out trace and call trace_confirm -> ObservedLive + verified + high_confidence_ready!
+    // Unlike separate CLI invocations these calls share a process. Leave a
+    // clock tick between registration and collection on coarse file systems.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     let (test_sha, test_labels) = write_trace("heldout.shtrace", 1);
     frozen["test"] = json!([test_sha]);
     frozen["labels"] = test_labels;

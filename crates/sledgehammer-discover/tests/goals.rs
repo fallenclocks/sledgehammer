@@ -3282,22 +3282,69 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     )
     .unwrap();
 
-    let frozen_out = run_cli(&[
-        "goals",
-        "trace",
-        "freeze",
-        "--project",
-        proj_s,
-        "--recordings",
-        recs_s,
-        "--goal",
-        "jackpot.script_registry",
-        "--proposal",
-        proposal_path.to_str().unwrap(),
-        "--out",
-        frozen_path.to_str().unwrap(),
-        "--json",
-    ]);
+    // This recording exists before registration but sits outside the imported folder.
+    let (early_sha, early_labels) = write_trace("early.shtrace", 7, 1, false);
+    let early = tmp.path().join("early.shtrace");
+    fs::rename(recs.join("early.shtrace"), &early).unwrap();
+
+    let freeze = |folder: &Path, dest: &Path| {
+        Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "freeze",
+                "--project",
+                proj_s,
+                "--recordings",
+                folder.to_str().unwrap(),
+                "--goal",
+                "jackpot.script_registry",
+                "--proposal",
+                proposal_path.to_str().unwrap(),
+                "--out",
+                dest.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let registrations = project.join("trace-freezes");
+    fs::write(&registrations, b"occupied").unwrap();
+    assert!(!freeze(&recs, &frozen_path).status.success());
+    assert!(!frozen_path.exists());
+    assert_eq!(fs::read(&registrations).unwrap(), b"occupied");
+    fs::remove_file(&registrations).unwrap();
+
+    let register = |folder: &Path, dest: &Path| -> Value {
+        let out = freeze(folder, dest);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let frozen_out = register(&recs, &frozen_path);
+    let first = fs::read_dir(&registrations)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&first).unwrap();
+    let repeated = register(&recs, &tmp.path().join("repeated.json"));
+    assert_eq!(repeated["frozen"], frozen_out["frozen"]);
+    assert_eq!(fs::read_dir(&registrations).unwrap().count(), 1);
+    assert_eq!(fs::read(&first).unwrap(), original);
+
+    let parallel = tmp.path().join("parallel-recordings");
+    fs::create_dir(&parallel).unwrap();
+    fs::copy(recs.join("train.shtrace"), parallel.join("train.shtrace")).unwrap();
+    let other = register(&parallel, &tmp.path().join("parallel.json"));
+    assert_eq!(other["commitment"], frozen_out["commitment"]);
+    assert_eq!(fs::read_dir(&registrations).unwrap().count(), 2);
+    assert_eq!(fs::read(&first).unwrap(), original);
+    assert!(!freeze(&parallel, &frozen_path).status.success());
     assert!(frozen_path.is_file());
     let mut frozen_doc = frozen_out["frozen"].clone();
 
@@ -3364,6 +3411,64 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
     assert_eq!(fs::read(&log).ok(), log_before);
 
+    let refuse = |project: &Path, recordings: &Path, plan: &Path, expected: &str| {
+        let result = Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "confirm",
+                "--project",
+                project.to_str().unwrap(),
+                "--recordings",
+                recordings.to_str().unwrap(),
+                "--goal",
+                "jackpot.script_registry",
+                "--plan",
+                plan.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{expected}: {error}"
+        );
+    };
+    let second = tmp.path().join("second-project");
+    opts.out = second.clone();
+    run(&opts, || false, |_| {}).unwrap();
+    fs::write(second.join("goals.json"), &goals_before).unwrap();
+    refuse(&second, &recs, &test_ok_plan, "project freeze record");
+    assert_eq!(fs::read(second.join("goals.json")).unwrap(), goals_before);
+    let elsewhere = tmp.path().join("other-recordings");
+    fs::create_dir(&elsewhere).unwrap();
+    for name in ["train.shtrace", "test_ok.shtrace"] {
+        fs::copy(recs.join(name), elsewhere.join(name)).unwrap();
+    }
+    refuse(&project, &elsewhere, &test_ok_plan, "recordings directory");
+
+    fs::rename(&early, recs.join("early.shtrace")).unwrap();
+    let mut old = frozen_doc.clone();
+    old["test"] = json!([early_sha]);
+    old["labels"] = early_labels;
+    let old_plan = tmp.path().join("early.json");
+    fs::write(&old_plan, serde_json::to_vec(&old).unwrap()).unwrap();
+    refuse(&project, &recs, &old_plan, "predates the freeze");
+    // Also check every copy of a verified session, not only the first locator.
+    let duplicate = recs.join("z-copy.shtrace");
+    fs::copy(recs.join("test_ok.shtrace"), &duplicate).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&duplicate)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    refuse(&project, &recs, &test_ok_plan, "predates the freeze");
+    fs::remove_file(duplicate).unwrap();
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
+
     let confirmed = run_cli(&[
         "goals",
         "trace",
@@ -3401,6 +3506,56 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         "{judged}"
     );
 
+    // The confirmed role now authorizes the batch, with an actual owner decision.
+    let queued = run_cli(&[
+        "goals",
+        "approval-request",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--summary",
+        "Confirmed dispatch on held-out action trials",
+        "--json",
+    ]);
+    assert_eq!(queued["request"]["semantic_road_checked"], true);
+    let batch = run_cli(&[
+        "goals",
+        "approval-decide",
+        "--project",
+        proj_s,
+        "--all-clear",
+        "--reason",
+        "Reviewed held-out dispatch results",
+        "--exe",
+        exe_s,
+        "--json",
+    ]);
+    assert_eq!(
+        batch["batch"]["approved"].as_array().unwrap().len(),
+        1,
+        "{batch}"
+    );
+    let queue = sledgehammer_discover::approvals::load_approval_queue(&project).unwrap();
+    assert_eq!(queue.decided.len(), 1);
+    assert_eq!(
+        queue.decided[0].request.id,
+        queued["request"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        queue.decided[0].decision.decision,
+        sledgehammer_discover::approvals::ApprovalDecision::Approved
+    );
+    assert_eq!(
+        open_or_init_project(&project)
+            .unwrap()
+            .0
+            .get("jackpot.script_registry")
+            .unwrap()
+            .status,
+        sledgehammer_discover::goals::GoalStatus::Approved
+    );
+
     // 5. Fresh held-out `test_missing.shtrace` where candidate wasn't sampled at leaf -> `insufficient_evidence` (Inconclusive replication, does not hold!).
     let (test_miss_sha, test_miss_labels) = write_trace("test_missing.shtrace", 2, 0, true);
     let mut miss_doc = frozen_out["frozen"].clone();
@@ -3430,7 +3585,7 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         inconclusive["verdict"], "insufficient_evidence",
         "{inconclusive}"
     );
-    assert_eq!(inconclusive["status"], "observed_live", "{inconclusive}");
+    assert_eq!(inconclusive["status"], "approved", "{inconclusive}");
 
     // 6. Fresh held-out `test_fail.shtrace` where candidate fires on confounder too (score 0.0) while rival wins (score 1.0) -> `rejected` auto-holds fail-closed!
     let (test_fail_sha, test_fail_labels) = write_trace("test_fail.shtrace", 3, 2, true);

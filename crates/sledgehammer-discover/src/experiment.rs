@@ -138,7 +138,7 @@ pub fn evaluate(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     if doc["schema"] == 1 {
         return comparison::evaluate(found, bytes);
     }
-    evaluate_frozen(found, bytes, None)
+    evaluate_frozen(found, bytes, None).map(|(report, _)| report)
 }
 
 pub(crate) fn evaluate_for_goal(
@@ -146,7 +146,7 @@ pub(crate) fn evaluate_for_goal(
     bytes: &[u8],
     goal: &str,
     revision: &str,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<String>), String> {
     evaluate_frozen(found, bytes, Some((goal, revision)))
 }
 
@@ -154,7 +154,7 @@ fn evaluate_frozen(
     found: &Import,
     bytes: &[u8],
     scope: Option<(&str, &str)>,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<String>), String> {
     let mut trial: Trial = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if trial.schema != "sledgehammer.experiment/1"
         || file_sha256(&encode(&trial.frozen)?) != trial.commitment
@@ -187,5 +187,5 @@ fn evaluate_frozen(
     let mut result = comparison::evaluate(found, &encode(&plan)?)?;
     result["experiment"] = json!({"hypothesis":p.hypothesis,"alternative":p.alternative,
         "falsifier":p.falsifier,"commitment":trial.commitment,"input_sha256":file_sha256(bytes)});
-    Ok(result)
+    Ok((result, trial.test))
 }
