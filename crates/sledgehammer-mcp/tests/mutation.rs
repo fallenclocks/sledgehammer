@@ -528,3 +528,56 @@ fn a_guard_trip_at_screen_admission_defers_end_until_rollback() {
     assert!(w.run.dir().flags().pause);
     assert_eq!(w.game.with(|g| g.ended_with.clone()), [(1, BEFORE)]);
 }
+
+#[test]
+fn owner_stop_on_a_clean_guard_restores_and_ends_without_a_foreign_input_pause() {
+    for at_capture in [false, true] {
+        let opts = SimOptions {
+            input_pause: true,
+            ..SimOptions::default()
+        };
+        let mut w = SimWorld::start(
+            if at_capture {
+                "stop-capture"
+            } else {
+                "stop-admission"
+            },
+            opts,
+        );
+        let game = w.game.clone();
+        let flag = w.run_dir().join("stop");
+        let mut checks = 0;
+        w.server.set_live_link(Box::new(move |req| {
+            let reply = game.answer(req)?;
+            if game.with(|g| g.writes == 1) {
+                if req["cmd"] == "status" {
+                    checks += 1;
+                }
+                if (at_capture && req["cmd"] == "screenshot") || (!at_capture && checks == 2) {
+                    fs::write(&flag, "synthetic stop").unwrap();
+                }
+            }
+            Ok(reply)
+        }));
+        let (error, out) = run(&mut w, &recipe(&json!({"do":"mutate"})));
+        assert!(error, "{out}");
+        assert_eq!(out["outcome"], "refused", "{out}");
+        assert_eq!(writes(&w), [f64::from(TEST), f64::from(BEFORE)]);
+        assert!(w.run.dir().flags().stop);
+        assert!(!w.run.dir().flags().pause);
+        assert_eq!(w.game.with(|g| g.ended_with.clone()), [(1, BEFORE)]);
+        let journal = w.journal();
+        assert!(lines(&journal, "foreign_input").is_empty());
+        assert_eq!(check_line(&journal).status, Status::Refused);
+        assert!(read_replications(&w.project()).unwrap().is_empty());
+        let cmds = w.game.cmds();
+        let first = cmds.iter().position(|c| c == "write").unwrap();
+        assert_eq!(
+            cmds[first..]
+                .iter()
+                .filter(|c| c.as_str() == "screenshot")
+                .count(),
+            usize::from(at_capture)
+        );
+    }
+}

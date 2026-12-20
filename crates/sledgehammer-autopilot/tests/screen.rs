@@ -252,6 +252,7 @@ struct Scripted {
     shots: Vec<Instant>,
     reads: usize,
     stop_after: Option<usize>,
+    stop_after_read: Option<usize>,
 }
 
 impl Scripted {
@@ -263,6 +264,7 @@ impl Scripted {
             shots: Vec::new(),
             reads: 0,
             stop_after: None,
+            stop_after_read: None,
         }
     }
 }
@@ -289,6 +291,9 @@ impl Eyes for Scripted {
     }
 
     fn keep_waiting(&mut self) -> Result<(), String> {
+        if self.stop_after_read == Some(self.reads) {
+            return Err("owner stopped during read".into());
+        }
         match self.stop_after {
             Some(n) if self.shots.len() >= n => Err("the owner paused the run".into()),
             _ => Ok(()),
@@ -493,6 +498,32 @@ fn a_wait_reads_again_until_the_screen_is_known_and_stops_when_told() {
     eyes.stop_after = Some(2);
     assert!(wait_for_known(&a, &mut eyes, Duration::from_secs(60)).is_err());
     assert_eq!(eyes.reads, 1);
+}
+
+#[test]
+fn cancellation_during_the_final_helper_invalidates_agreement_but_keeps_hazards() {
+    for hazard in [false, true] {
+        let hazards = if hazard {
+            json!(["online_prompt"])
+        } else {
+            json!([])
+        };
+        let mut eyes = Scripted::new(
+            two([WORLD, WORLD]),
+            vec![
+                answer("world", 0.95, &json!([]), &json!([])),
+                answer("world", 0.95, &json!([]), &hazards),
+            ],
+        );
+        eyes.stop_after_read = Some(2);
+        let read = wait_for_known(&ask(&[]), &mut eyes, Duration::from_secs(30));
+        if hazard {
+            assert_eq!(read.unwrap().last.verdict.hazards, ["online_prompt"]);
+        } else {
+            assert!(read.unwrap_err().contains("stopped"));
+        }
+        assert_eq!((eyes.shots.len(), eyes.reads), (2, 2));
+    }
 }
 
 #[test]

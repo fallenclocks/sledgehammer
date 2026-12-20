@@ -270,7 +270,7 @@ struct Runner<'s> {
     watch: Option<Watch>,
     armed: bool,
     confirming: bool,
-    rollback_refused: bool,
+    rollback_guard_failed: bool,
     promoted: Option<Promoted>,
     /// Addresses this game process's scan or watch found (the only ones a `mutate` step
     /// may write to).
@@ -331,7 +331,7 @@ pub(super) fn run(
         watch: None,
         armed: false,
         confirming: false,
-        rollback_refused: false,
+        rollback_guard_failed: false,
         promoted: None,
         found: BTreeSet::new(),
         log: Vec::new(),
@@ -416,7 +416,7 @@ impl Runner<'_> {
             texts: false,
         };
         let c = self.server.checked_call(tool, args, &line);
-        self.rollback_refused = c.refused_by == Some("rollback_gate");
+        self.rollback_guard_failed = c.refused_by == Some("rollback_guard");
         let text = || {
             c.result
                 .pointer("/content/0/text")

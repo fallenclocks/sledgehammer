@@ -371,10 +371,10 @@ impl Runner<'_> {
         match way {
             None => {}
             Some(Way::Stop(mut stop)) => {
-                if stop.refused {
-                    if let Err(e) = self.end_existing(end_reason::ENDED, "mutation cancelled") {
-                        stop.why = format!("{}; session cleanup failed: {e}", stop.why);
-                    }
+                // A failed journal append can mask a cancellation. Once the
+                // original is back, end the session on either failure path.
+                if let Err(e) = self.end_existing(end_reason::ENDED, "mutation cancelled") {
+                    stop.why = format!("{}; session cleanup failed: {e}", stop.why);
                 }
                 rec.outcome = if stop.refused { "refused" } else { "failed" };
                 return Err(Stop {
@@ -470,13 +470,7 @@ impl Runner<'_> {
                     }
                 }
                 Err(stop) => {
-                    if self.rollback_refused
-                        && self
-                            .server
-                            .autopilot
-                            .as_ref()
-                            .is_some_and(|m| m.mission().settings.input_pause)
-                    {
+                    if self.rollback_guard_failed {
                         return Err(Way::Guard);
                     }
                     if !self.server.screen.deferred.is_empty() {

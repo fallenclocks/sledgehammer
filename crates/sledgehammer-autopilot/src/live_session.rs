@@ -507,7 +507,11 @@ impl LiveDriver {
         &mut self,
         ctx: &RunContext<'_>,
         link: &mut dyn GameLink,
+        guard_failed: &mut bool,
     ) -> Result<(), LiveError> {
+        // Only an observed guard failure merits guard cleanup. Owner flags,
+        // expiry and lost session identity must not synthesize foreign input.
+        *guard_failed = false;
         let refuse = |why: &str| LiveError::Refused(why.to_owned());
         if self.exited(ctx)?.is_some() {
             return Err(refuse("the session exited during the mutation check"));
@@ -545,6 +549,7 @@ impl LiveDriver {
             && (st.pointer("/session/input_guard/on") != Some(&Value::Bool(true))
                 || st.pointer("/session/input_guard/latched") != Some(&Value::Bool(false)))
         {
+            *guard_failed = true;
             return Err(refuse("the user-input guard latched or is unavailable"));
         }
         let flags = ctx.dir.flags();

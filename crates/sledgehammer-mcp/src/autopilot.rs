@@ -780,13 +780,21 @@ impl GoalsServer {
                 if name == "read_screen" && self.screen.defer_hazard {
                     // All admission checks still apply. A refusal must not end
                     // the link needed to restore the original value.
+                    let mut guard_failed = false;
                     let check = crate::live_driver::with_driver(
                         mode,
                         self.live_session.as_mut(),
-                        |ctx, driver, link| driver.check_rollback_read(ctx, link),
+                        |ctx, driver, link| {
+                            driver.check_rollback_read(ctx, link, &mut guard_failed)
+                        },
                     );
                     if let Err(e) = check {
-                        return Self::refuse(mode, &started, &e.to_string(), line, "rollback_gate");
+                        let gate = if guard_failed {
+                            "rollback_guard"
+                        } else {
+                            "rollback_gate"
+                        };
+                        return Self::refuse(mode, &started, &e.to_string(), line, gate);
                     }
                 } else if let Some(text) =
                     crate::live_driver::gate(mode, self.live_session.as_mut(), name)
@@ -819,6 +827,9 @@ impl GoalsServer {
                 refused_by,
             };
         };
+        if name == "read_screen" {
+            self.screen.cancelled = false;
+        }
         let ran: Ran = match name {
             _ if gate.is_some() => {
                 let why = gate.unwrap_or_default();
@@ -860,7 +871,11 @@ impl GoalsServer {
             }
         };
         let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let status = ran.status.unwrap_or(if is_error(&ran.result) {
+        let cancelled = name == "read_screen" && self.screen.cancelled;
+        let refused_by = if cancelled { Some("halt") } else { refused_by };
+        let status = ran.status.unwrap_or(if cancelled {
+            Status::Refused
+        } else if is_error(&ran.result) {
             Status::Failed
         } else {
             Status::Done

@@ -70,6 +70,8 @@ pub(crate) struct ScreenGate {
     /// not end the session yet: the check restores the value first and then settles the
     /// hazard ([`GoalsServer::settle_deferred_hazard`]).
     pub(crate) defer_hazard: bool,
+    /// Admission was revoked during the current read, even if journaling failed.
+    pub(crate) cancelled: bool,
     /// The hazards a read saw while [`Self::defer_hazard`] held, not yet settled.
     pub(crate) deferred: Vec<String>,
     /// `live_write` is no tool of this server. The mutation check opens it for the one call
@@ -160,6 +162,7 @@ struct LiveEyes<'a> {
     calls: &'a mut u64,
     stamp: u64,
     observed: Vec<String>,
+    cancelled: bool,
 }
 
 impl Eyes for LiveEyes<'_> {
@@ -202,13 +205,12 @@ impl Eyes for LiveEyes<'_> {
     }
 
     fn keep_waiting(&mut self) -> Result<(), String> {
-        match self.mode.check_halt()? {
-            None => Ok(()),
-            Some(halt) => Err(format!(
-                "the run is {}: {}",
-                if halt.is_pause() { "paused" } else { "stopped" },
-                halt.reason()
-            )),
+        match self.mode.check_halt() {
+            Ok(None) => Ok(()),
+            _ => {
+                self.cancelled = true;
+                Err("screen read cancelled by the run stop checks".into())
+            }
         }
     }
 }
@@ -380,15 +382,18 @@ impl GoalsServer {
             calls: &mut self.screen.calls,
             stamp: sledgehammer_autopilot::now_ms(),
             observed: Vec::new(),
+            cancelled: false,
         };
         let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait));
         // A game that no longer answers counts as another process: nothing is confirmed,
         // and a hazard the reads saw still ends the session.
-        let same_process = waited.is_ok() && pid_of(eyes.session).ok() == Some(pid);
+        let cancelled = eyes.cancelled;
+        let same_process = !cancelled && waited.is_ok() && pid_of(eyes.session).ok() == Some(pid);
         let waited = match waited {
-            Ok(w) => w,
-            Err(_) => {
+            Ok(w) if !cancelled => w,
+            _ => {
                 let hazards = eyes.observed;
+                self.screen.cancelled = cancelled;
                 self.screen.confirmable = None;
                 if !hazards.is_empty() {
                     self.screen.deferred.extend(hazards);
@@ -396,9 +401,19 @@ impl GoalsServer {
                         self.settle_deferred_hazard();
                     }
                 }
-                let reason = "screen read interrupted or failed; nothing confirmed";
-                let _ =
-                    self.screen_journal(NewEntry::ending(&started, Status::Failed).note(reason));
+                let (status, reason) = if cancelled {
+                    self.screen.known_pid = None;
+                    (
+                        Status::Refused,
+                        "screen read cancelled by the run stop checks",
+                    )
+                } else {
+                    (
+                        Status::Failed,
+                        "screen read interrupted or failed; nothing confirmed",
+                    )
+                };
+                let _ = self.screen_journal(NewEntry::ending(&started, status).note(reason));
                 return Err(reason.into());
             }
         };

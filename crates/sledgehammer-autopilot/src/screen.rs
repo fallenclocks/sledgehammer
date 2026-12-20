@@ -613,6 +613,11 @@ pub fn read_once(ask: &Ask, eyes: &mut dyn Eyes, picture: &Picture) -> Result<Pi
         Outcome::NoAnswer => ReadOutcome::NoAnswer("no answer".into()),
         Outcome::Refused => ReadOutcome::Refused("refused".into()),
     };
+    // A stop while the helper was running invalidates its answer, including
+    // the final one. Always surface observed hazards so cleanup can run.
+    if !matches!(&outcome, ReadOutcome::Read(r) if !r.hazards.is_empty()) {
+        eyes.keep_waiting()?;
+    }
     Ok(PictureRead {
         file: picture.file.clone(),
         outcome,
