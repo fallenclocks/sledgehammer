@@ -73,7 +73,11 @@ fn world() -> World {
 
 fn evidence(w: &World, id: &str, kind: EvidenceKind, by: Attestation) -> EvidenceItem {
     EvidenceItem {
-        id: id.into(),
+        id: if kind == EvidenceKind::LiveDifferential {
+            format!("trace-heldout:{GOAL}:0x{:X}", w.fn_rva)
+        } else {
+            id.into()
+        },
         kind,
         stance: EvidenceStance::Supporting,
         summary: "Seen where the goal says it is".into(),
@@ -118,16 +122,16 @@ fn lead(w: &World, items: Vec<EvidenceItem>) {
     save_to_project(&w.project, &catalog).unwrap();
 }
 
-/// A lead whose meaning tool code observed (a promoted watchpoint): a semantic road.
+/// A lead whose meaning tool code observed (a held-out trace): a semantic road.
 fn semantic_lead(w: &World) {
-    let promote = Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap();
+    let confirmation = Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap();
     lead(
         w,
         vec![evidence(
             w,
-            "ev-watch",
-            EvidenceKind::LiveWatchpoint,
-            promote,
+            "ev-trace",
+            EvidenceKind::LiveDifferential,
+            confirmation,
         )],
     );
 }
@@ -193,7 +197,7 @@ fn approve(w: &World, ask: &Ask) -> Result<ModelApprovalOutcome, String> {
         tier: ask.tier,
         beliefs: &beliefs,
         rivals_ruled_out: &rivals,
-        reason: "The watchpoint and the signatures agree on one function.",
+        reason: "The held-out trace and the signatures agree on one function.",
         model: &model,
         run_id: "20261219T061530Z-01",
         game: "profile:mini-rpg",
@@ -250,15 +254,15 @@ fn a_clear_model_approval_ships_with_its_evidence_and_the_models_label() {
     assert!(!approval.waits_for_owner);
     assert_eq!(approval.clean_runs, 3);
     assert!(approval.road_error_ppm.is_empty());
-    let watch = approval
+    let trace = approval
         .roads
         .iter()
-        .find(|r| r.road == "evidence:live_watchpoint")
+        .find(|r| r.road == "evidence:live_differential")
         .unwrap();
-    assert_eq!(watch.class, RoadClass::SemanticObserved);
+    assert_eq!(trace.class, RoadClass::SemanticObserved);
     assert_eq!(
-        watch.attested_by.as_ref().unwrap().to_string(),
-        "tool:goals-watch-promote@1.0.0"
+        trace.attested_by.as_ref().unwrap().to_string(),
+        "tool:goals-trace-confirm-reviewed@1.0.0"
     );
     assert!(approval
         .roads
@@ -285,13 +289,13 @@ fn a_clear_model_approval_ships_with_its_evidence_and_the_models_label() {
 }
 
 #[test]
-fn an_approval_without_a_semantic_road_is_flagged_and_contract_tier_waits_for_the_batch() {
+fn structural_model_approval_requires_individual_review_even_after_clean_runs() {
     let w = world();
     structural_lead(&w);
     let outcome = approve(
         &w,
         &Ask {
-            clean_runs: 2,
+            clean_runs: 12,
             ..Ask::default()
         },
     )
@@ -300,20 +304,23 @@ fn an_approval_without_a_semantic_road_is_flagged_and_contract_tier_waits_for_th
     assert!(!approval.semantic_road_checked);
     assert_eq!(
         approval.flags,
-        vec![ApprovalFlag::NoToolCheckedSemanticRoad]
+        vec![
+            ApprovalFlag::NoToolCheckedSemanticRoad,
+            ApprovalFlag::JudgeBelowHighConfidenceReady
+        ]
     );
     assert!(approval.waits_for_owner);
     assert!(approval
         .wait_reason
         .as_deref()
         .unwrap()
-        .contains("until this game has 3 clean runs; it has 2"));
+        .contains("Individual owner review"));
     assert!(outcome.decision.is_none());
     // Nothing is approved yet; the request is in the owner's queue, marked as the model's.
     assert_eq!(status(&w), GoalStatus::Lead);
     let queue = load_approval_queue(&w.project).unwrap();
-    assert_eq!(queue.pending_clear.len(), 1);
-    assert!(queue.pending_clear[0].model_approval.is_some());
+    assert!(queue.pending_clear.is_empty());
+    assert!(queue.pending_needs_decision[0].model_approval.is_some());
     assert_eq!(
         model_approval_states(&w.project).unwrap()[0].standing,
         ModelApprovalStanding::Waiting
@@ -323,7 +330,7 @@ fn an_approval_without_a_semantic_road_is_flagged_and_contract_tier_waits_for_th
         .unwrap_err()
         .contains("already waits for the owner"));
 
-    // The owner's batch (Desktop's Approve All Clear) decides it.
+    // The batch must leave this for an individual decision.
     let img = PeImage::from_file_bytes(&w.exe).unwrap();
     let (report, _) = batch_approve_clear(
         &w.project,
@@ -334,7 +341,17 @@ fn an_approval_without_a_semantic_road_is_flagged_and_contract_tier_waits_for_th
         "desktop",
     )
     .unwrap();
-    assert_eq!(report.approved.len(), 1);
+    assert!(report.approved.is_empty());
+    decide_approval_request(
+        &w.project,
+        &outcome.request.id,
+        ApprovalDecision::Approved,
+        "Reviewed independently",
+        false,
+        Some((&img, &w.build)),
+        "desktop",
+    )
+    .unwrap();
     assert_eq!(status(&w), GoalStatus::Approved);
     assert_eq!(
         model_approval_states(&w.project).unwrap()[0].standing,
@@ -561,7 +578,7 @@ fn no_caller_writes_a_model_label() {
                 summary: "Two tool-checked roads agree.".into(),
                 counterevidence: None,
                 rival_options: Vec::new(),
-                testing_suggestions: Vec::new(),
+                testing_suggestions: vec!["Compare active ticks with paused frames.".into()],
                 requested_by: label.into(),
             },
         )
@@ -576,7 +593,7 @@ fn no_caller_writes_a_model_label() {
             summary: "Two tool-checked roads agree.".into(),
             counterevidence: None,
             rival_options: Vec::new(),
-            testing_suggestions: Vec::new(),
+            testing_suggestions: vec!["Compare active ticks with paused frames.".into()],
             requested_by: "cli".into(),
         },
     )

@@ -6,8 +6,11 @@
 //! in one module ensures zero-config CLI agents (Claude Code, Codex, Antigravity) and MCP
 //! clients share identical behavior, privacy controls, and hard exclusions.
 
+mod focus;
+mod redaction;
 mod replicate;
 
+pub use focus::{companion_focus, validate_focus_question, CompanionGraph, InspectionIndex};
 pub use replicate::ReplicationReport;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -66,7 +69,7 @@ pub const DECOMPILE_RECEIPT_SCHEMA: &str = "sledgehammer.decompile-receipt/1";
 pub const LOCAL_CONTEXT_PRIVACY_NOTICE: &str = "Local dev context is ON: this server shares this project's RTTI class names, referenced strings, and registry names with your connected MCP client (which may transmit them to its cloud model provider). Start with --redact for counts and citations only. Raw EXE bytes, disassembly dumps, and benchmark answer keys are always excluded.";
 
 /// Notice surfaced when `--redact` is active.
-pub const REDACTED_PRIVACY_NOTICE: &str = "Redacted mode is ON (--redact): game strings, RTTI names, registry names, and field labels are masked; responses contain structural counts, RVAs, and citations only. Raw EXE bytes, disassembly dumps, and benchmark answer keys are always excluded.";
+pub const REDACTED_PRIVACY_NOTICE: &str = "Redacted mode is ON (--redact): game strings, RTTI names, registry names, and field labels are masked; responses include structural counts, RVAs, citations and public goal IDs. Legacy custom IDs can contain title slugs. Raw EXE bytes, disassembly dumps, and benchmark answer keys are always excluded.";
 
 /// Longest evidence ID `propose_candidate` takes, in characters (an ID like a run's).
 const MAX_EVIDENCE_ID_CHARS: usize = 64;
@@ -149,6 +152,7 @@ pub struct GoalWorkspace {
     live_watchpoints: Vec<WatchpointObservationBatch>,
     live_structures: Vec<StructureBatch>,
     catalog: GoalCatalog,
+    inspection: std::sync::OnceLock<InspectionIndex>,
     callers_by_rva: BTreeMap<u32, Vec<u32>>,
     callees_by_rva: BTreeMap<u32, Vec<u32>>,
     globals_read_by_rva: BTreeMap<u32, Vec<u32>>,
@@ -379,6 +383,7 @@ impl GoalWorkspace {
             live_watchpoints,
             live_structures,
             catalog,
+            inspection: std::sync::OnceLock::new(),
             callers_by_rva,
             callees_by_rva,
             globals_read_by_rva,
@@ -547,15 +552,10 @@ impl GoalWorkspace {
         let goals: Vec<Value> = matching
             .into_iter()
             .map(|(g, assess, _)| {
-                let counterevidence = g.candidate.as_ref().and_then(|c| {
-                    c.counterevidence.as_deref().map(|note| {
-                        if self.redact {
-                            "[redacted]".to_owned()
-                        } else {
-                            note.to_owned()
-                        }
-                    })
-                });
+                if self.redact {
+                    return redaction::list_item(g, &assess);
+                }
+                let counterevidence = g.candidate.as_ref().and_then(|c| c.counterevidence.as_deref());
                 json!({
                     "id": g.id,
                     "title": g.title,
@@ -590,7 +590,7 @@ impl GoalWorkspace {
             "revision": self.revision,
             "mode": mode_label,
             "redacted": self.redact,
-            "live_refused_reason": self.probes_refused,
+            "live_refused_reason": self.probes_refused.as_deref().map(|r| if self.redact { "[redacted]" } else { r }),
             "counts": self.catalog.counts(),
             "goals": goals,
         }))
@@ -604,7 +604,7 @@ impl GoalWorkspace {
     pub fn goal_brief(&mut self, args: &Value) -> Result<Value, String> {
         self.reload_goals()?;
         let goal_id = str_arg(args, "goal_id")?;
-        let mut goal = self
+        let goal = self
             .catalog
             .get(goal_id)
             .ok_or_else(|| format!("unknown goal '{goal_id}'"))?
@@ -626,10 +626,27 @@ impl GoalWorkspace {
             })
             .collect();
         let suggested_anchors = self.suggested_anchors_for_goal(&goal, 8);
-        if self.redact {
-            redact_goal_for_output(&mut goal);
-        }
 
+        if self.redact {
+            let public = redaction::brief_goal(&goal);
+            let select = |stance| {
+                goal.evidence
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.stance == stance)
+                    .map(|(i, _)| &public["evidence"][i])
+                    .collect::<Vec<_>>()
+            };
+            return Ok(json!({
+                "build": self.build, "revision": self.revision, "redacted": true,
+                "goal": public, "depends_on": goal.depends_on,
+                "blocked_by": assess.blocked_by, "unblocks": assess.unblocks,
+                "prerequisites": prerequisites, "assessment": redaction::assessment(&goal, &assess),
+                "supporting_evidence": select(EvidenceStance::Supporting),
+                "contradictory_evidence": select(EvidenceStance::Contradictory),
+                "suggested_anchors": suggested_anchors,
+            }));
+        }
         let supporting: Vec<&EvidenceItem> = goal
             .evidence
             .iter()
@@ -660,6 +677,13 @@ impl GoalWorkspace {
     fn suggested_anchors_for_goal(&self, goal: &Goal, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
         let mut seen_rvas: BTreeSet<u32> = BTreeSet::new();
+        if let Some(hints) = self.focus_anchors(goal, limit) {
+            if !hints.is_empty()
+                || !matches!(goal.id.as_str(), "core.frame_tick" | "core.pause_menu")
+            {
+                return hints;
+            }
+        }
         let preferred_cats = preferred_api_categories_for_goal(goal);
 
         // Pass 1: Domain-matched API boundary items already ranked in the balanced anchor queue.
@@ -869,9 +893,10 @@ impl GoalWorkspace {
                         continue;
                     }
                 }
+                let apis = redaction::api_labels(&hit.apis, self.redact);
                 if let Some(ref q) = query_lower {
                     let rva_match = query_rva == Some(hit.rva.0);
-                    let api_match = hit.apis.iter().any(|a| a.to_ascii_lowercase().contains(q))
+                    let api_match = apis.iter().any(|a| a.to_ascii_lowercase().contains(q))
                         || hit.category.as_str().contains(q.as_str());
                     if !rva_match && !api_match {
                         continue;
@@ -884,7 +909,7 @@ impl GoalWorkspace {
                         "rva": format!("0x{:X}", hit.rva.0),
                         "category": hit.category.as_str(),
                         "min_hops": hit.min_hops,
-                        "apis": hit.apis,
+                        "apis": apis,
                         "source_ref": key,
                     }));
                 }
@@ -1144,19 +1169,21 @@ impl GoalWorkspace {
             .map(|g| format!("0x{g:X}"))
             .collect();
 
-        let raw_strings: Vec<&str> = self
-            .index
-            .harvest
-            .catalog
-            .strings
-            .iter()
-            .filter(|s| s.uses.iter().any(|u| u.function == Some(Rva(rva))))
-            .map(|s| s.text.as_str())
-            .collect();
+        let inspection = self
+            .inspection
+            .get_or_init(|| InspectionIndex::new(&self.index));
+        let raw_strings = inspection.strings(&self.index, rva);
+        let globals = self
+            .globals_read_by_rva
+            .get(&rva)
+            .into_iter()
+            .chain(self.globals_written_by_rva.get(&rva))
+            .flatten()
+            .copied();
         let strings = if self.redact {
-            json!({ "count": raw_strings.len(), "redacted": true })
+            json!({ "count": raw_strings.count(), "redacted": true })
         } else {
-            json!(raw_strings.into_iter().take(24).collect::<Vec<_>>())
+            json!(raw_strings.take(24).collect::<Vec<_>>())
         };
 
         let mut vtable_slots = Vec::new();
@@ -1184,7 +1211,7 @@ impl GoalWorkspace {
                 json!({
                     "category": a.category.as_str(),
                     "min_hops": a.min_hops,
-                    "apis": a.apis,
+                    "apis": redaction::api_labels(&a.apis, self.redact),
                     "hub_capped": a.hub_capped,
                 })
             });
@@ -1217,7 +1244,7 @@ impl GoalWorkspace {
             Some(json!({
                 "blocks": graph.blocks.len(),
                 "field_sites": field_sites,
-                "issues": report.issues,
+                "issues": (!self.redact).then_some(&report.issues),
             }))
         });
 
@@ -1242,7 +1269,7 @@ impl GoalWorkspace {
             .filter(|o| o.fn_rva == rva)
             .map(|o| {
                 json!({
-                    "id": o.id,
+                    "id": self.redact_text(&o.id),
                     "insn_rva": format!("0x{:X}", o.insn_rva),
                     "offset": format!("0x{:X}", o.offset),
                     "width": o.width,
@@ -1262,6 +1289,7 @@ impl GoalWorkspace {
             "origins": indexed.map(|f| &f.origins),
             "label": self.label_for_rva(rva),
             "middleware": self.library_labels.contains_key(&rva),
+            "structural_context": inspection.context(&self.index, rva, globals),
             "callers": callers,
             "callees": callees,
             "globals_read": globals_read,
@@ -1716,14 +1744,14 @@ impl GoalWorkspace {
                         "index": site.owner.index,
                         "global_rva": site.owner.global_rva.map(|g| format!("0x{g:X}")),
                         "type_name": site.owner.type_name.as_deref().map(|t| self.redact_text(t)),
-                        "evidence": site.owner.evidence,
+                        "evidence": (!self.redact).then_some(&site.owner.evidence),
                     },
                     "deref_path": site.deref_path,
                     "offset": site.offset,
                     "offset_hex": fmt_signed_hex(site.offset),
                     "indexed": site.indexed,
                     "alternatives_count": site.alternatives.len(),
-                    "limitations": site.limitations,
+                    "limitations": (!self.redact).then_some(&site.limitations),
                 })
             })
             .collect();
@@ -1740,7 +1768,7 @@ impl GoalWorkspace {
                     "indirect": call.indirect,
                     "arg_flows": call.arg_flows.iter().take(8).map(|af| json!({
                         "arg_index": af.arg_index,
-                        "source_kind": af.source_kind,
+                        "source_kind": (!self.redact).then_some(&af.source_kind),
                         "param_index": af.param_index,
                         "global_rva": af.global_rva.map(|g| format!("0x{g:X}")),
                         "deref_path": af.deref_path,
@@ -1757,12 +1785,12 @@ impl GoalWorkspace {
             "status": func.status,
             "reason": func.reason.as_deref().map(|r| if self.redact { "[redacted]".to_owned() } else { r.to_owned() }),
             "decompile_ms": func.decompile_ms,
-            "signature": signature_summary,
+            "signature": (!self.redact).then_some(&signature_summary),
             "field_access_count": func.sites.len(),
             "field_accesses": field_accesses,
             "call_count": func.calls.len(),
             "calls": calls,
-            "limitations": func.limitations,
+            "limitations": (!self.redact).then_some(&func.limitations),
         });
 
         let cache_hit = report.cache_hits > 0 && report.executed == 0;
@@ -1870,15 +1898,15 @@ impl GoalWorkspace {
             "build": self.build,
             "revision": self.revision,
             "rva": format!("0x{:X}", parsed.rva),
-            "analysis_mode": report.batch.settings.analysis_mode,
+            "analysis_mode": (!self.redact).then_some(&report.batch.settings.analysis_mode),
             "c_output": false,
             "cache_hit": cache_hit,
             "executed": report.executed > 0,
             "cache_key": report.cache_key,
-            "cache_path": cache_path,
+            "cache_path": (!self.redact).then_some(&cache_path),
             "receipt_sha256": receipt_sha256,
-            "provider": report.batch.provider,
-            "tool_version": report.batch.tool_version,
+            "provider": (!self.redact).then_some(&report.batch.provider),
+            "tool_version": (!self.redact).then_some(&report.batch.tool_version),
             "status": func.status,
             "redacted": self.redact,
             "function_summary": function_summary,
@@ -2183,8 +2211,8 @@ impl GoalWorkspace {
             "signatures_attached": sig_count,
             "auto_synthesized": auto_synthesized,
             "counterevidence": counterevidence_out,
-            "hold_reason": updated.hold_reason,
-            "assessment": assess,
+            "hold_reason": (!self.redact).then_some(&updated.hold_reason),
+            "assessment": if self.redact { redaction::assessment(&updated, &assess) } else { json!(assess) },
             "note": "Saved to goals.json. AI proposals only reach Lead (or Held on conflict); run verify_candidates and let the maintainer explicitly Approve.",
         }))
     }
@@ -3748,43 +3776,6 @@ pub fn redact_live_hits_value(value: &mut Value) {
                     access.insert("class".into(), json!("[redacted]"));
                 }
             }
-        }
-    }
-}
-
-/// Redacts game strings and RTTI class names embedded in a [`Goal`]'s candidate signatures or
-/// `class:` evidence citations before returning it in `--redact` mode.
-pub fn redact_goal_for_output(goal: &mut Goal) {
-    if let Some(cand) = &mut goal.candidate {
-        for sig in &mut cand.signatures {
-            match sig {
-                Signature::StringRef { string, .. } => *string = "[redacted]".to_owned(),
-                Signature::VtableSlot { type_name, .. } => *type_name = "[redacted]".to_owned(),
-                Signature::FieldDisp { string, .. } => {
-                    if string.is_some() {
-                        *string = Some("[redacted]".to_owned());
-                    }
-                }
-                Signature::FieldInsn {
-                    string, type_name, ..
-                } => {
-                    if string.is_some() {
-                        *string = Some("[redacted]".to_owned());
-                    }
-                    if type_name.is_some() {
-                        *type_name = Some("[redacted]".to_owned());
-                    }
-                }
-                Signature::Pattern { .. } => {}
-            }
-        }
-        if cand.counterevidence.is_some() {
-            cand.counterevidence = Some("[redacted]".to_owned());
-        }
-    }
-    for ev in &mut goal.evidence {
-        if ev.source_ref.starts_with("class:") {
-            ev.source_ref = "class:[redacted]".to_owned();
         }
     }
 }

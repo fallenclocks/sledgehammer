@@ -4,7 +4,7 @@
 //! approval resets the count.
 //!
 //! The project is generated: the scan crate's sample game, indexed offline, with leads that
-//! tool code checked (a promoted watchpoint) on several goals.
+//! tool code checked (a held-out trace) on several goals.
 
 use std::fs;
 use std::path::PathBuf;
@@ -107,17 +107,17 @@ fn proj() -> Proj {
                     ),
                 },
                 vec![EvidenceItem {
-                    id: "ev-watch".into(),
-                    kind: EvidenceKind::LiveWatchpoint,
+                    id: format!("trace-heldout:{id}:0x{fn_rva:X}"),
+                    kind: EvidenceKind::LiveDifferential,
                     stance: EvidenceStance::Supporting,
-                    summary: "A promoted watchpoint saw it".into(),
+                    summary: "A held-out trace saw it".into(),
                     source_ref: format!("fn:0x{fn_rva:08X}"),
                     build: build.clone(),
                     project_revision: None,
                     target_value: Some(fn_rva),
                     stale: false,
                     attested_by: Some(
-                        Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap(),
+                        Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
                     ),
                 }],
             )
@@ -183,7 +183,7 @@ fn approve(p: &Proj, run: &str, goal: &str) -> bool {
         tier: None,
         beliefs: &beliefs,
         rivals_ruled_out: &rivals,
-        reason: "A promoted watchpoint and the signatures agree.",
+        reason: "A held-out trace and the signatures agree.",
         model: &model,
         run_id: run,
         game: GAME,

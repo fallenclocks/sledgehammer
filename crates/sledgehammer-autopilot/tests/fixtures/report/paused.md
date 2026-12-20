@@ -34,7 +34,7 @@
 
 | Goal | Flag | Tier | Standing | Judge | Roads | Flags | Reason |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| core.pause_menu | ok | contract | waiting | high_confidence_ready | evidence:live_watchpoint (semantic_observed, tool-checked) | none | The pause menu flag is read on the screen. |
+| core.pause_menu | ok | contract | waiting | high_confidence_ready | evidence:live_differential (semantic_observed, tool-checked) | none | The pause menu flag is read on the screen. |
 
 ### core.pause_menu
 
@@ -47,7 +47,7 @@
 - Rivals ruled out:
   - The helper next to it only clears buffers.
 - Roads:
-  - evidence:live_watchpoint (semantic_observed, attested by tool:goals-watch-promote@1.0.0)
+  - evidence:live_differential (semantic_observed, attested by tool:goals-trace-confirm-reviewed@1.0.0)
 
 ## Owner's list
 

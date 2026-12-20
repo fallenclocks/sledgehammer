@@ -741,6 +741,31 @@ fn project_persistence_and_cli_goals_commands_stay_clean_room() {
         .unwrap();
     save_to_project(&project, &catalog).unwrap();
 
+    // A flag in a value position must never silently turn off redaction.
+    let read = |args: &[&str]| {
+        let out = Command::new(bin)
+            .arg("goals")
+            .args(args)
+            .arg("--project")
+            .arg(&project)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let private = read(&["brief", "--goal", "ui.map.open"]);
+    let brief = read(&["brief", "--goal", "ui.map.open", "--redact"]);
+    let list = read(&["list", "--title", "--redact"]);
+    assert_eq!(brief["redacted"], true);
+    assert_eq!(list["redacted"], true);
+    assert!(!list.to_string().contains("Infinite Stamina"));
+    for marker in ["Verified map handler", "48 83 EC 28 B8 11 22 33 44"] {
+        assert!(private.to_string().contains(marker));
+        assert!(!brief.to_string().contains(marker));
+        assert!(!list.to_string().contains(marker));
+    }
+
     let verify = Command::new(bin)
         .args(["goals", "verify", "--project"])
         .arg(&project)
@@ -2701,7 +2726,7 @@ fn cli_skill_install_status_and_print_work_atomically_without_bom() {
 }
 
 #[test]
-fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
+fn cli_goals_hitl_judge_self_replication_wait_and_individual_approval() {
     use std::thread;
     use std::time::Duration;
 
@@ -2934,7 +2959,7 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     );
 
     // The same kinds of check run by tool code count: two attested roads graduate the goal
-    // to `high_confidence_ready`. (This simulates tool code; the CLI cannot write these.)
+    // to `needs_human_judgement`. (This simulates tool code; the CLI cannot write these.)
     for (strategy, tool) in [
         (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
         (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
@@ -2965,7 +2990,7 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
         "--json",
     ]);
     let judgement = &judged["judgements"][0];
-    assert_eq!(judgement["tier"], "high_confidence_ready", "{judged}");
+    assert_eq!(judgement["tier"], "needs_human_judgement", "{judged}");
     assert_eq!(
         judgement["corroboration_roads"],
         json!(["replication:struct_slice", "replication:rival_elimination"])
@@ -3014,10 +3039,12 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
         "core.frame_tick",
         "--summary",
         "Frame tick corroborated by static anchor and rival elimination",
+        "--testing-suggestion",
+        "Compare active ticks with paused frames.",
         "--json",
     ]);
     assert_eq!(queued["outcome"], "queued");
-    assert_eq!(queued["request"]["tier"], "high_confidence_ready");
+    assert_eq!(queued["request"]["tier"], "needs_human_judgement");
     assert_eq!(queued["request"]["semantic_road_checked"], false);
     assert_eq!(
         queued["request"]["asserted_roads"],
@@ -3025,10 +3052,11 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
     );
     let req_id = queued["request"]["id"].as_str().unwrap().to_owned();
 
-    // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide --all-clear`!
+    // 4. `goals approvals --wait` blocks until another thread runs `goals approval-decide for this request`!
     let bin_bg = bin.to_owned();
     let proj_bg = proj_s.to_owned();
     let exe_bg = exe_s.to_owned();
+    let id_bg = req_id.clone();
     let decider = thread::spawn(move || {
         thread::sleep(Duration::from_millis(250));
         let out = Command::new(&bin_bg)
@@ -3037,18 +3065,21 @@ fn cli_goals_hitl_judge_self_replication_wait_and_batch_approve() {
                 "approval-decide",
                 "--project",
                 &proj_bg,
-                "--all-clear",
+                "--request-id",
+                &id_bg,
+                "--decision",
+                "approve",
                 "--exe",
                 &exe_bg,
                 "--reason",
-                "Approved clear batch on fixture build",
+                "Reviewed frame tick on fixture build",
                 "--json",
             ])
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "batch decide failed: {}",
+            "individual decision failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     });
@@ -3276,24 +3307,80 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     )
     .unwrap();
 
-    let frozen_out = run_cli(&[
-        "goals",
-        "trace",
-        "freeze",
-        "--project",
-        proj_s,
-        "--recordings",
-        recs_s,
-        "--goal",
-        "jackpot.script_registry",
-        "--proposal",
-        proposal_path.to_str().unwrap(),
-        "--out",
-        frozen_path.to_str().unwrap(),
-        "--json",
-    ]);
+    // This recording exists before registration but sits outside the imported folder.
+    let (early_sha, early_labels) = write_trace("early.shtrace", 7, 1, false);
+    let early = tmp.path().join("early.shtrace");
+    fs::rename(recs.join("early.shtrace"), &early).unwrap();
+
+    let freeze = |folder: &Path, dest: &Path| {
+        Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "freeze",
+                "--project",
+                proj_s,
+                "--recordings",
+                folder.to_str().unwrap(),
+                "--goal",
+                "jackpot.script_registry",
+                "--proposal",
+                proposal_path.to_str().unwrap(),
+                "--out",
+                dest.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let registrations = project.join("trace-freezes");
+    fs::write(&registrations, b"occupied").unwrap();
+    assert!(!freeze(&recs, &frozen_path).status.success());
+    assert!(!frozen_path.exists());
+    assert_eq!(fs::read(&registrations).unwrap(), b"occupied");
+    fs::remove_file(&registrations).unwrap();
+
+    let register = |folder: &Path, dest: &Path| -> Value {
+        let out = freeze(folder, dest);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let frozen_out = register(&recs, &frozen_path);
+    let first = fs::read_dir(&registrations)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&first).unwrap();
+    let repeated = register(&recs, &tmp.path().join("repeated.json"));
+    assert_eq!(repeated["frozen"], frozen_out["frozen"]);
+    assert_eq!(fs::read_dir(&registrations).unwrap().count(), 1);
+    assert_eq!(fs::read(&first).unwrap(), original);
+
+    let parallel = tmp.path().join("parallel-recordings");
+    fs::create_dir(&parallel).unwrap();
+    fs::copy(recs.join("train.shtrace"), parallel.join("train.shtrace")).unwrap();
+    let other = register(&parallel, &tmp.path().join("parallel.json"));
+    assert_eq!(other["commitment"], frozen_out["commitment"]);
+    assert_eq!(fs::read_dir(&registrations).unwrap().count(), 2);
+    assert_eq!(fs::read(&first).unwrap(), original);
+    assert!(!freeze(&parallel, &frozen_path).status.success());
     assert!(frozen_path.is_file());
     let mut frozen_doc = frozen_out["frozen"].clone();
+
+    // A standalone experiment remains usable outside goals, but a caller cannot
+    // choose a role for it after seeing the result.
+    let mut standalone = sledgehammer_discover::experiment::freeze(
+        &sledgehammer_discover::recordings::import(&recs, Some(&build)),
+        &serde_json::to_vec(&proposal).unwrap(),
+    )
+    .unwrap();
+    assert!(standalone["frozen"].get("goal_id").is_none());
 
     // 4. Write fresh held-out `test_ok.shtrace` and confirm -> `supported` upgrades to ObservedLive!
     let (test_ok_sha, test_ok_labels) = write_trace("test_ok.shtrace", 1, 1, false);
@@ -3305,6 +3392,181 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         serde_json::to_vec_pretty(&frozen_doc).unwrap(),
     )
     .unwrap();
+
+    assert_eq!(frozen_doc["frozen"]["goal_id"], "jackpot.script_registry");
+    let goals_before = fs::read(project.join("goals.json")).unwrap();
+    let log = project.join("approvals/replications.jsonl");
+    let log_before = fs::read(&log).ok();
+    standalone["test"] = frozen_doc["test"].clone();
+    standalone["labels"] = frozen_doc["labels"].clone();
+    let bytes = serde_json::to_vec(&standalone).unwrap();
+    let result = sledgehammer_discover::experiment::evaluate(
+        &sledgehammer_discover::recordings::import(&recs, Some(&build)),
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(result["verdict"], "supported");
+    let standalone_path = tmp.path().join("standalone.json");
+    fs::write(&standalone_path, bytes).unwrap();
+    for (goal, plan) in [
+        ("core.frame_tick", &test_ok_plan),
+        ("jackpot.script_registry", &standalone_path),
+    ] {
+        let replay = Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "confirm",
+                "--project",
+                proj_s,
+                "--recordings",
+                recs_s,
+                "--goal",
+                goal,
+                "--plan",
+                plan.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!replay.status.success());
+        let error = String::from_utf8_lossy(&replay.stderr);
+        assert!(error.contains("not frozen for goal"), "{error}");
+    }
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
+
+    let refuse = |project: &Path, recordings: &Path, plan: &Path, expected: &str| {
+        let result = Command::new(bin)
+            .args([
+                "goals",
+                "trace",
+                "confirm",
+                "--project",
+                project.to_str().unwrap(),
+                "--recordings",
+                recordings.to_str().unwrap(),
+                "--goal",
+                "jackpot.script_registry",
+                "--plan",
+                plan.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{expected}: {error}"
+        );
+    };
+    let second = tmp.path().join("second-project");
+    opts.out = second.clone();
+    run(&opts, || false, |_| {}).unwrap();
+    fs::write(second.join("goals.json"), &goals_before).unwrap();
+    refuse(&second, &recs, &test_ok_plan, "project freeze record");
+    assert_eq!(fs::read(second.join("goals.json")).unwrap(), goals_before);
+    let elsewhere = tmp.path().join("other-recordings");
+    fs::create_dir(&elsewhere).unwrap();
+    for name in ["train.shtrace", "test_ok.shtrace"] {
+        fs::copy(recs.join(name), elsewhere.join(name)).unwrap();
+    }
+    refuse(&project, &elsewhere, &test_ok_plan, "recordings directory");
+
+    fs::rename(&early, recs.join("early.shtrace")).unwrap();
+    let mut old = frozen_doc.clone();
+    old["test"] = json!([early_sha]);
+    old["labels"] = early_labels;
+    let old_plan = tmp.path().join("early.json");
+    fs::write(&old_plan, serde_json::to_vec(&old).unwrap()).unwrap();
+    refuse(&project, &recs, &old_plan, "predates the freeze");
+    // Also check every copy of a verified session, not only the first locator.
+    let duplicate = recs.join("z-copy.shtrace");
+    fs::copy(recs.join("test_ok.shtrace"), &duplicate).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&duplicate)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    refuse(&project, &recs, &test_ok_plan, "predates the freeze");
+    fs::remove_file(duplicate).unwrap();
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
+
+    let compare = |plan: &Path| {
+        run_cli(&[
+            "goals",
+            "trace",
+            "confirm",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--json",
+        ])
+    };
+    let attest = |plan: &Path| {
+        run_cli(&[
+            "goals",
+            "trace",
+            "attest",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--confirm-fresh-labels",
+            "--json",
+        ])
+    };
+    let missing = Command::new(bin)
+        .args([
+            "goals",
+            "trace",
+            "attest",
+            "--project",
+            proj_s,
+            "--recordings",
+            recs_s,
+            "--goal",
+            "jackpot.script_registry",
+            "--plan",
+            test_ok_plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--confirm-fresh-labels"));
+
+    // Rewriting archived bytes gives them fresh file times. Even a supported
+    // comparison and self-declared marker source cannot supply owner review.
+    fs::rename(recs.join("early.shtrace"), &early).unwrap();
+    fs::write(recs.join("rewritten.shtrace"), fs::read(&early).unwrap()).unwrap();
+    for label in old["labels"].as_array_mut().unwrap() {
+        label["source"] = json!("independent_marker");
+    }
+    fs::write(&old_plan, serde_json::to_vec(&old).unwrap()).unwrap();
+    for path in [&old_plan, &test_ok_plan] {
+        let preview = compare(path);
+        assert_eq!(preview["verdict"], "supported", "{preview}");
+        assert_eq!(preview["owner_confirmed"], false);
+        assert_eq!(preview["comparison_only"], true);
+        assert!(preview["replication_id"].is_null());
+        assert!(preview["next_step"].as_str().unwrap().contains("attest"));
+    }
+    let review = attest(&test_ok_plan);
+    assert_eq!(review["owner_confirmed"], true);
+    assert_eq!(attest(&test_ok_plan), review);
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
+    assert_eq!(fs::read(&log).ok(), log_before);
 
     let confirmed = run_cli(&[
         "goals",
@@ -3323,6 +3585,8 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         "--auto-sig",
         "--json",
     ]);
+    assert_eq!(confirmed["owner_confirmed"], true);
+    assert_eq!(confirmed["comparison_only"], false);
     assert_eq!(confirmed["verdict"], "supported", "{confirmed}");
     assert_eq!(confirmed["status"], "observed_live", "{confirmed}");
     assert_eq!(confirmed["verified"]["ok"], true, "{confirmed}");
@@ -3343,6 +3607,76 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         "{judged}"
     );
 
+    // The confirmed role now authorizes the batch, with an actual owner decision.
+    let queued = run_cli(&[
+        "goals",
+        "approval-request",
+        "--project",
+        proj_s,
+        "--goal",
+        "jackpot.script_registry",
+        "--summary",
+        "Confirmed dispatch on held-out action trials",
+        "--json",
+    ]);
+    assert_eq!(queued["request"]["semantic_road_checked"], true);
+    let batch = run_cli(&[
+        "goals",
+        "approval-decide",
+        "--project",
+        proj_s,
+        "--all-clear",
+        "--reason",
+        "Reviewed held-out dispatch results",
+        "--exe",
+        exe_s,
+        "--json",
+    ]);
+    assert_eq!(
+        batch["batch"]["approved"].as_array().unwrap().len(),
+        1,
+        "{batch}"
+    );
+    let queue = sledgehammer_discover::approvals::load_approval_queue(&project).unwrap();
+    assert_eq!(queue.decided.len(), 1);
+    assert_eq!(
+        queue.decided[0].request.id,
+        queued["request"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        queue.decided[0].decision.decision,
+        sledgehammer_discover::approvals::ApprovalDecision::Approved
+    );
+    assert_eq!(
+        open_or_init_project(&project)
+            .unwrap()
+            .0
+            .get("jackpot.script_registry")
+            .unwrap()
+            .status,
+        sledgehammer_discover::goals::GoalStatus::Approved
+    );
+
+    let approved = fs::read(project.join("goals.json")).unwrap();
+    let reviewed_log = fs::read(&log).unwrap();
+    for (field, value) in [
+        ("role", json!("confounder")),
+        ("source", json!("independent_marker")),
+        ("uncertainty_ms", json!(1)),
+        ("cohort", json!("other")),
+        ("t_ms", json!(101)),
+    ] {
+        let mut altered = frozen_doc.clone();
+        altered["labels"][0][field] = value;
+        let edited = tmp.path().join("edited.json");
+        fs::write(&edited, serde_json::to_vec(&altered).unwrap()).unwrap();
+        let preview = compare(&edited);
+        assert_eq!(preview["owner_confirmed"], false, "{field}");
+        assert_eq!(preview["status"], "approved", "{field}");
+        assert_eq!(fs::read(project.join("goals.json")).unwrap(), approved);
+        assert_eq!(fs::read(&log).unwrap(), reviewed_log);
+    }
+
     // 5. Fresh held-out `test_missing.shtrace` where candidate wasn't sampled at leaf -> `insufficient_evidence` (Inconclusive replication, does not hold!).
     let (test_miss_sha, test_miss_labels) = write_trace("test_missing.shtrace", 2, 0, true);
     let mut miss_doc = frozen_out["frozen"].clone();
@@ -3354,6 +3688,7 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         serde_json::to_vec_pretty(&miss_doc).unwrap(),
     )
     .unwrap();
+    attest(&test_miss_plan);
     let inconclusive = run_cli(&[
         "goals",
         "trace",
@@ -3372,7 +3707,7 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
         inconclusive["verdict"], "insufficient_evidence",
         "{inconclusive}"
     );
-    assert_eq!(inconclusive["status"], "observed_live", "{inconclusive}");
+    assert_eq!(inconclusive["status"], "approved", "{inconclusive}");
 
     // 6. Fresh held-out `test_fail.shtrace` where candidate fires on confounder too (score 0.0) while rival wins (score 1.0) -> `rejected` auto-holds fail-closed!
     let (test_fail_sha, test_fail_labels) = write_trace("test_fail.shtrace", 3, 2, true);
@@ -3386,6 +3721,11 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     )
     .unwrap();
 
+    let preview = compare(&test_fail_plan);
+    assert_eq!(preview["verdict"], "rejected");
+    assert_eq!(preview["owner_confirmed"], false);
+    assert_eq!(fs::read(project.join("goals.json")).unwrap(), approved);
+    attest(&test_fail_plan);
     let rejected = run_cli(&[
         "goals",
         "trace",
@@ -3876,16 +4216,18 @@ fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
                 ),
             },
             vec![EvidenceItem {
-                id: "ev-watch".into(),
-                kind: EvidenceKind::LiveWatchpoint,
+                id: format!("trace-heldout:{GOAL}:0x{fn_rva:X}"),
+                kind: EvidenceKind::LiveDifferential,
                 stance: EvidenceStance::Supporting,
-                summary: "A promoted watchpoint saw it".into(),
+                summary: "A held-out trace saw it".into(),
                 source_ref: format!("fn:0x{fn_rva:08X}"),
                 build: build.clone(),
                 project_revision: None,
                 target_value: Some(fn_rva),
                 stale: false,
-                attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
+                attested_by: Some(
+                    Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, "1.0.0").unwrap(),
+                ),
             }],
         )
         .unwrap();
@@ -3902,7 +4244,7 @@ fn goals_hold_takes_back_a_model_approval_with_a_dated_decision() {
             tier: None,
             beliefs: &beliefs,
             rivals_ruled_out: &rivals,
-            reason: "A promoted watchpoint and the signatures agree.",
+            reason: "A held-out trace and the signatures agree.",
             model: &model,
             run_id: "run-1",
             game: "profile:mini-rpg",

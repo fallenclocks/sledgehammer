@@ -27,6 +27,8 @@ def smoke(archive):
         notice_text = notices.read_text(encoding="utf-8") if notices else ""
         if not all(f"## {name} " in notice_text for name in ("eframe", "toml")):
             raise ValueError("Missing third-party notices")
+        if not all(f"docs/{guide}.md" in files for guide in ("CAPABILITY-SCORING", "DIFFERENTIAL", "COMPARISONS")):
+            raise ValueError("Missing offline scoring or evidence guides")
         tools = {f"sledgehammer-{tool}.exe" for tool in ("desktop", "discover", "mcp", "autopilot")}
         if {name for name in files if name.lower().endswith(".exe")} != tools:
             raise ValueError("Unexpected executable set")

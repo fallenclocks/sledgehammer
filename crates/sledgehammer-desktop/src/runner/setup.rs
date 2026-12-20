@@ -32,7 +32,17 @@ pub struct Setup {
 }
 
 impl Setup {
+    pub fn executable_choice(&self) -> Option<(&Path, &Path)> {
+        if self.kind != "executable-choice" {
+            return None;
+        }
+        Some((self.form.install.as_deref()?, Path::new(&self.form.exe)))
+    }
+
     pub fn choice_label(&self) -> String {
+        if let Some((_, relative)) = self.executable_choice() {
+            return relative.display().to_string();
+        }
         let Some(p) = &self.form.profile else {
             return "Custom project".into();
         };
@@ -1119,23 +1129,46 @@ fn unregistered_folder(
     });
     let selection = game_selection(root, &entries, None)?;
     let Some(relative) = selection.selected else {
-        let choices = selection
-            .candidates
-            .iter()
-            .take(8)
-            .map(|candidate| candidate.path.display().to_string())
-            .collect::<Vec<_>>();
-        return Err(if choices.is_empty() {
-            launcher.unwrap_or_else(|| "No compatible x64 executable found. Choose the game installation folder or open the game executable directly.".into())
-        } else if choices.len() == 1 {
-            format!(
+        if selection.candidates.is_empty() {
+            return Err(launcher.unwrap_or_else(|| "No compatible x64 executable found. Choose the game installation folder or open the game executable directly.".into()));
+        }
+        if selection.candidates.len() == 1 {
+            return Err(format!(
                 "{} looks like a helper. Open the game executable directly.",
-                choices[0]
-            )
-        } else {
-            format!("Open the game executable directly. Desktop could not choose automatically among {}.", choices.join(", "))
-        });
+                selection.candidates[0].path.display()
+            ));
+        }
+        return executable_choices(root, selection.candidates.into_iter().map(|c| c.path));
     };
+    selected_executable(root, &relative)
+}
+
+// Setup and AI handoff require UTF-8. Skip unsupported paths without
+// converting a remaining candidate (possibly a helper) into an automatic pick.
+fn executable_choices(
+    root: &Path,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<Route, String> {
+    let choices: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| path.into_os_string().into_string().ok())
+        .map(|exe| Setup {
+            kind: "executable-choice",
+            form: Form {
+                install: Some(root.to_owned()),
+                exe,
+                ..Default::default()
+            },
+        })
+        .collect();
+    if choices.is_empty() {
+        return Err("No executable has a supported UTF-8 path. Choose another game folder.".into());
+    }
+    Ok(Route::Choices(choices))
+}
+
+pub fn selected_executable(root: &Path, relative: &Path) -> Result<Route, String> {
+    sledgehammer_discover::inventory::open_file(root, relative).map_err(|e| e.to_string())?;
     let exe = root.join(relative);
     let setup = build_with_suggestion(
         None,
@@ -1156,6 +1189,18 @@ pub fn describe(route: &Route) -> Value {
                 "destination": dir,
                 "ready": true,
                 "next": "Open saved report."
+            })
+        }
+        Route::Choices(options)
+            if options
+                .first()
+                .is_some_and(|s| s.executable_choice().is_some()) =>
+        {
+            json!({
+                "kind":"needs_exe", "ready":false,
+                "candidate_count":options.len(),
+                "candidates":options.iter().take(8).map(Setup::choice_label).collect::<Vec<_>>(),
+                "next":"Choose an executable in Desktop to review setup."
             })
         }
         Route::Choices(options) => json!({
@@ -1630,15 +1675,60 @@ exclude_exes=["Launch.exe"]
     }
 
     #[test]
+    #[cfg(any(windows, unix))]
+    fn ambiguous_folder_skips_unrepresentable_paths_without_auto_selecting() {
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff])
+        };
+        let root = Path::new("install");
+        let bad = PathBuf::from(invalid).join("Game.exe");
+        let good = Path::new("bin/Helper.exe");
+        let Route::Choices(options) =
+            executable_choices(root, [bad.clone(), good.to_owned()]).unwrap()
+        else {
+            panic!("owner must choose")
+        };
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].executable_choice(), Some((root, good)));
+        assert!(executable_choices(root, [bad]).is_err());
+    }
+
+    #[test]
     fn ambiguous_folder_names_relative_choices() {
         let tmp = tempfile::tempdir().unwrap();
         let bytes = sledgehammer_scan::testing::call_graph_game().file;
-        for name in ["First.exe", "Second.exe"] {
-            fs::write(tmp.path().join(name), &bytes).unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for index in 0..12 {
+            fs::write(bin.join(format!("Game{index:02}.exe")), &bytes).unwrap();
         }
-        let message = installation(tmp.path()).err().unwrap();
-        assert!(message.contains("First.exe") && message.contains("Second.exe"));
-        assert!(!message.contains(&tmp.path().display().to_string()));
+        let route = installation(tmp.path()).unwrap();
+        let preview = describe(&route);
+        assert_eq!(preview["candidate_count"], 12);
+        assert_eq!(preview["candidates"].as_array().unwrap().len(), 8);
+        assert!(!preview
+            .to_string()
+            .contains(&tmp.path().display().to_string()));
+        let Route::Choices(choices) = route else {
+            panic!()
+        };
+        let (root, relative) = choices[11].executable_choice().unwrap();
+        assert_eq!(root, tmp.path());
+        assert_eq!(relative, Path::new("bin/Game11.exe"));
+        let Route::Setup(setup) = selected_executable(root, relative).unwrap() else {
+            panic!()
+        };
+        assert_eq!(setup.form.install.as_deref(), Some(root));
+        assert_eq!(Path::new(&setup.form.exe), root.join(relative));
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 12);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
     #[test]

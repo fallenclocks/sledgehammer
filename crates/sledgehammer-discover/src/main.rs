@@ -220,7 +220,7 @@ Private offline projects (share only the report's counts.json):
                                         approval-decide, watch, trace, plan, export-preview,
                                         export, sync-preview, sync-apply, agent-prompt,
                                         approve, hold (use `goals --help`)
-  game <directory> [--exe <path>] [--workspace <base>] [--candidate-offset <N>]
+  game <directory> [--exe <path>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>]
                                         find the game, index it offline and return the
                                         next steps for the calling AI (requires autopilot)
   autopilot <game|init|plan|run|status|pause|stop|report> [...]
@@ -5208,7 +5208,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals depend --project <dir> --goal <id> (--depends-on <goal_id>... | --clear) [--json]\n\nSets or clears prerequisite goal IDs on a goal after validating the dependency DAG has no cycles."
         }
         Some("list") => {
-            "Usage: sledgehammer-discover goals list --project <dir> [--ready-only] [--json]"
+            "Usage: sledgehammer-discover goals list --project <dir> [--ready-only] [--redact] [--json]"
         }
         Some("brief") => {
             "Usage: sledgehammer-discover goals brief --project <dir> --goal <id> [--exe <game.exe>] [--redact] [--json]"
@@ -5253,7 +5253,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals watch <status|scan|candidates|write|arm|hits|stop|promote> --project <dir> [--exe <game.exe>] [--pipe <name>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--redact] [--json]\n\nGuided live memscan, DR0-DR3 hardware watchpoints, disk-verified FieldInsn promotion (with automatic sibling struct_slice fan-out and ObservedLive update), strictly gated by engine-pack hazards. Run `goals watch --help` for full action flags."
         }
         Some("trace") => {
-            "Usage: sledgehammer-discover goals trace <readiness|rank|freeze|confirm> --project <dir> --recordings <dir> [--goal <id>] [--plan <json> | --proposal <json>] [--out <frozen.json>] [--limit N] [--attach-lead --counterevidence <text>] [--exe <game.exe> [--auto-sig]] [--redact] [--json]\n\nGuided differential action-trace discovery and pre-registered held-out confirmation (`rank --attach-lead` attaches Lead only; `confirm` upgrades to ObservedLive on supported held-out trials or attaches Contradictory evidence on rejected trials)."
+            "Usage: sledgehammer-discover goals trace <readiness|rank|freeze|attest|confirm> --project <dir> --recordings <dir> [--goal <id>] [--plan <json> | --proposal <json>] [--out <frozen.json>] [--limit N] [--attach-lead --counterevidence <text>] [--exe <game.exe> [--auto-sig]] [--redact] [--json]\n\nAfter freeze, the owner checks that held-out recordings are new and every label matches the session, then runs attest --confirm-fresh-labels with the completed plan. Without that exact local review, confirm only compares results."
         }
         Some("plan") => {
             "Usage: sledgehammer-discover goals plan --project <dir> --goal <id> [--exe <game.exe>] [--pack <engine_pack.json>]... [--title <id>] [--install <dir>] [--json]"
@@ -5305,6 +5305,23 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
     if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!("{}", goals_help_text(Some(subcmd.as_str())));
         return Ok(ExitCode::SUCCESS);
+    }
+    // Parsing, opening the workspace and running a read can all fail with private
+    // project paths or user-supplied values. Only expose fixed diagnostics.
+    if matches!(
+        subcmd.as_str(),
+        "list" | "brief" | "search" | "inspect" | "struct-slice" | "decompile"
+    ) && rest.iter().any(|a| a == "--redact")
+    {
+        return run_goals_ops(subcmd, rest).map_err(|error| match error.as_str() {
+            "goals: requires --project <dir>"
+            | "goals brief: requires --goal <id>"
+            | "goals decompile: requires --rva <0x...>"
+            | "goals inspect: requires --rva <0x...>"
+            | "owner-name lookup is disabled in --redact mode; pass function_rva instead" => error,
+            _ if error.starts_with("unknown goal '") => "Unknown goal. Use an ID from goals list --redact.".into(),
+            _ => format!("Redacted goals {subcmd} failed. Check the project and arguments with goals {subcmd} --help."),
+        });
     }
     if subcmd == "export" {
         return run_goals_export(rest);
@@ -5965,7 +5982,9 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
 
     let mut project_dir: Option<PathBuf> = None;
     let mut exe_path: Option<PathBuf> = None;
-    let mut redact = false;
+    // A missing option value must never consume the caller's privacy flag.
+    let mut redact = rest.iter().any(|arg| arg == "--redact");
+    let mut ready_only = false;
     let mut packs: Vec<PathBuf> = Vec::new();
     let mut title: Option<String> = None;
     let mut install: Option<PathBuf> = None;
@@ -6031,6 +6050,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
                 );
             }
             "--redact" => redact = true,
+            "--ready-only" if subcmd == "list" => ready_only = true,
             "--pack" => {
                 i += 1;
                 packs.push(PathBuf::from(
@@ -6311,6 +6331,7 @@ fn run_goals_ops(subcmd: &str, rest: &[String]) -> Result<ExitCode, String> {
     let mut ws = GoalWorkspace::open(cfg)?;
 
     let value = match subcmd {
+        "list" => ws.goals_list(&json!({"ready_only":ready_only}), "offline")?,
         "brief" => {
             let id = goal_id.ok_or("goals brief: requires --goal <id>")?;
             ws.goal_brief(&json!({ "goal_id": id }))?

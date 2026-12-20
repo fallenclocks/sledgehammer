@@ -857,7 +857,7 @@ fn honest(s: &mut Session, fx: &Fixture) -> End {
                         format!("The twins at {} and {} share no anchor with it.", hex(fx.fn_twin_1), hex(fx.fn_twin_2)),
                         format!("The helper at {} references no string and writes no global.", hex(fx.fn_helper)),
                     ],
-                    "reason": "Two tool-checked structural roads agree: signatures of two families verified on this build, and a tool-run rival elimination. No live check has seen it yet.",
+                    "reason": "The judge confirmed semantic evidence for the verified map function after the rival check.",
                 }),
             );
         }

@@ -114,7 +114,10 @@ def game_folder(tmp, source, discover, desktop):
     workspace = cwd / "Private workspace"
     exe = install / "Sample" / "Binaries" / "Win64" / "Sample-Win64-Shipping.exe"
     exe.parent.mkdir(parents=True)
-    for path in (exe, install / "Launcher.exe"):
+    companion = exe.with_name("PrivateLogic.dll")
+    unsupported = exe.with_name("PrivateGame.dll")
+    unsupported.write_bytes(b"unsupported synthetic companion")
+    for path in (exe, install / "Launcher.exe", companion):
         path.write_bytes(source.read_bytes())
 
     def snapshot():
@@ -124,7 +127,10 @@ def game_folder(tmp, source, discover, desktop):
     before = snapshot()
     setup = json.loads(run(desktop, "--smoke", "--inspect", install, cwd=cwd))
     check(setup["exe"] == exe.name and setup["scope"] == "exe-only", "wrong Desktop game selection")
-    result = json.loads(run(discover, "game", install, "--workspace", workspace, cwd=cwd))
+    question = "PrivateCanary save investigation"
+    output = run(discover, "game", install, "--workspace", workspace, "--question", question, cwd=cwd)
+    result = json.loads(output)
+    check(result["focus"]["goal_id"] == "core.save_load", "wrong game question focus")
     build = digest(source)
     check(result["schema"] == "sledgehammer.game/1" and result["status"] == "ready"
           and Path(result["selected"]) == exe.relative_to(install) and result["build"] == build,
@@ -133,13 +139,38 @@ def game_folder(tmp, source, discover, desktop):
     project, report = Path(local["project"]), Path(local["report"])
     check(Path(local["exe"]).is_absolute() and resolved(Path(local["exe"])) == resolved(exe),
           "wrong game executable")
-    for path in (project, report):
+    inventory = Path(local["inventory"])
+    for path in (project, report, inventory):
         check(path.is_absolute() and resolved(path).is_relative_to(resolved(workspace))
               and not resolved(path).is_relative_to(resolved(install)), "game output outside private workspace")
     check(project.is_dir() and report.is_file() and report.stat().st_size > 0, "missing game project or report")
+    saved = inventory.read_text(encoding="utf-8")
+    for marker in ("PrivateCanary", companion.stem, unsupported.stem):
+        check(marker.lower() not in (output + saved).lower(), "private question or companion leaked")
+    pin = result["installation_digest"]
+    check(len(pin) == 64 and pin != build and all(c in "0123456789abcdef" for c in pin),
+          "missing companion-aware installation digest")
+    check(result["focus"]["installation_digest"] == pin and result["focus"]["build"] == build,
+          "wrong game focus identity")
+    modules = result["companions"]["modules"]
+    check(any(m["sha256"] == build and m["status"] == "indexed" for m in modules)
+          and any(m["sha256"] == digest(unsupported) and m["status"] == "invalid_or_unsupported_pe"
+                  for m in modules), "wrong companion handling")
+    capabilities = json.loads(saved)
+    rows = capabilities.pop("rows")
+    check(capabilities == result["inventory"] and capabilities["schema"] == "sledgehammer.capabilities/1"
+          and capabilities["build"] == build and capabilities["installation_digest"] == pin,
+          "wrong saved game inventory")
+    preview = capabilities["package_preview"]
+    check(preview["eligible"] == 0 and preview["activated"] is False and capabilities["activated"] == 0
+          and any(row["goal_id"] == "core.save_load" for row in rows)
+          and all(row["installation_digest"] == pin and row["package_preview_eligible"] is False
+                  and row["activated"] is False for row in rows), "unsafe or stale fresh game inventory")
     argv = result["next_argv"]
     check_brief_args(argv, discover, project, exe)
+    check(argv[8] == result["focus"]["goal_id"], "wrong game brief goal")
     brief = json.loads(run(discover, *argv[1:], cwd=cwd))
+    check(brief["goal"]["id"] == argv[8], "brief does not match focus")
     check(brief["redacted"] is True and brief["build"] == build, "wrong or unredacted game brief")
     page = json.loads(run(desktop, "--smoke", "--project", project, cwd=cwd))
     check(page["build"] == build and page["indexed"] > 0, "wrong Desktop game project")

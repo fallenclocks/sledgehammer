@@ -12,7 +12,7 @@ For a Windows x64 single-player game, close the game and run the following from 
 cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
 $discover = '.\target\release\sledgehammer-discover.exe'
 $game = 'D:\Games\Example'
-$result = & $discover game $game | ConvertFrom-Json
+$result = & $discover game $game --question "How does this game save progress?" | ConvertFrom-Json
 $result.status
 $result.next_action
 $result.next_goals
@@ -25,6 +25,15 @@ $result.local
 2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact.
 3. **Run the offline pass.** The harness checks built-in engine packs, restrictions and code readability, indexes the selected EXE and seeds `jackpot` and `core_framework`. These nine starting questions cover engine registries, the frame loop, assets, saves, menus, the local player and camera. There is no guarantee the game exposes all of them on disk. An engine match can be absent or uncertain. A suggested anchor is a place to investigate.
 4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run` and a Markdown report at `local.report`. When work is available, `next_argv` reads a redacted goal brief. `mcp_argv` starts the directory server on the same inputs. Pass each array as separate arguments to the trusted local tools. The CLI omits a command if the companion program is missing or linked and explains why in `local.handoff_diagnostics`. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
+
+Omit `--question` to explore the starting goals. Desktop keeps the installation root when you choose a nested executable. The ready response includes the following.
+
+- `installation_digest` identifies the EXE and selected sidecars. It does not cover the entire installation. After a patch or stale-session refusal, reconnect, run discovery again and compare the new inventory. Never copy an old approval or address forward.
+- `companions` reports selected adjacent DLLs and conventional Unity sidecars. Selection scans up to 4,096 directory entries and considers up to eight files with limits of 256 MiB each and 384 MiB combined. Check skipped counts, missing metadata and per-module status. An exceeded directory limit discards partial selection. Missing or unreadable inputs leave gaps. Only indexed native modules support address inspection. Managed table headers, IL2CPP metadata (with or without an assembly scan) and Unreal clues can guide investigation. They do not establish gameplay behavior.
+- `inventory` summarizes `sledgehammer.capabilities/1`. Read the private `capabilities.json` at `local.inventory` or page with `game_inventory` (up to 50 rows). Check verification, blockers, owner review and `semantic_status` separately. A prior-build comparison may be unavailable. Even a unique relocation needs fresh verification and review. Owners can [score the snapshot locally](CAPABILITY-SCORING.md) against private independent answers.
+- `package_preview` lists eligible locators and reasons for withholding others. Eligibility requires review of the locator and its entire prerequisite chain. Even then, behavioral evidence may be missing. Never call an unknown ABI. For a typed field writer, confirm object identity and lifetime before use. The preview neither exports nor activates anything.
+
+The owner can control a ready session even after its initial pass finishes. Use `sledgehammer-autopilot pause --mission "<local.run>\mission.toml"` with the actual run directory. Substitute `resume` to continue or `stop` to end that run permanently. Stop takes precedence. These controls stay outside the directory client.
 
 For example, to read the first brief locally after the PowerShell commands above, use the following.
 
@@ -310,7 +319,7 @@ Read the result like this: the 5 approved goals stay approved (the pass never to
 - its job: take the open goals as far as the evidence allows, with Sledgehammer's tools only (no shell, no file access, no web);
 - how the run works: every call is journaled; the fence is enforced in code, so a refused call is final and not to be worked around; the owner can pause or stop the run, and the tools then say so;
 - a suggested order it may change: `autopilot_status` and `goals_list` first; cheap deterministic work (anchors, `verify_candidates`, `run_replication`); contract-tier goals and their prerequisites before others; live work only if the run allows it, batched per launch;
-- how to judge evidence: the four road classes, what counts as tool-checked, that its own logged claims never count, that two structural roads show only that an address is found uniquely, and that each road kind carries a measured error rate;
+- how to separate structural evidence from behavioral checks, require owner review of fresh trials and labels, and treat the model's own claims as assertions,
 - how to decide: `approve_goal` only for what it judges clear, with its beliefs, the rivals it ruled out and its reason (the server fills in the roads and flags); `hold_goal` with a reason when it cannot finish a goal honestly; `request_approval` when the owner should decide;
 - honesty and cost: never invent anchors, never claim a check it did not run, say what it does not know, stop when the rest needs the owner, and end with a short summary.
 
@@ -364,11 +373,13 @@ The mission's `[policy]` may set any of these keys (and `schema`, which must mat
 
 ## Model approvals
 
+The judge requires a tool-checked action differential for the current project revision, exact build, goal and target before `high_confidence_ready`, batch eligibility or model approval. Freeze the goal-bound hypothesis before collecting fresh held-out trials. The [owner reviews the recordings and labels](DIFFERENTIAL.md#owner-review-for-a-goal) before confirmation in a separate project workflow. Signatures, registry or pack matches, structural replications, single watchpoints and standalone or historical experiments cannot satisfy this requirement. A person can still review a lead individually.
+
 In an Autopilot run the model approves a goal only through the MCP server's `approve_goal`. Its arguments are `goal_id`, `beliefs` (1 to 8 short notes), `rivals_ruled_out` (1 to 8), `reason` (8 to 600 characters) and an optional `tier`. Unknown arguments are refused, and the model cannot attest a road. The server:
 
 - signs the approval as the mission's lead model, `model:<id>`;
 - re-judges the goal and keeps the tool-checked roads the judge counted, with who checked each;
-- refuses an unknown, Approved or Held goal, a goal with active contradictory evidence, a goal the judge still bounces (more research, or a self-replication first), a tier the policy does not let the model approve, a tier looser than the goal's, and a goal that already waits for the owner on a model approval;
+- refuses a goal without that current behavioral check, an unknown, Approved or Held goal, a goal with active contradictory evidence, a goal the judge still bounces (more research, or a self-replication first), a tier the policy does not let the model approve, a tier looser than the goal's, and a goal that already waits for the owner on a model approval;
 - flags the approval: `no_tool_checked_semantic_road`, `judge_below_high_confidence_ready` (the judge wants a person's judgement), and `road_error_above_ceiling:<kind>` when a road kind's measured error rate is above `max_road_error_ppm` (see [Road error rates](#road-error-rates); a kind with no trials has no rate and is never flagged);
 - writes the trust ledger line, then the approval.
 
@@ -434,9 +445,11 @@ Every row must be `source = "local"` with a `source_name` that says where the co
 
 ## End-to-end tests
 
-`cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint (a semantic road); two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
+The table records historical fixture outcomes under the earlier approval policy. It is not a current test report. Under the current rules the structural-only approvals below are ineligible, including those that previously waited for owner review.
 
-| Mode (`lead = "fake-<mode>"`) | What the model does | What the test checks |
+`cargo test -p sledgehammer-mcp --test autopilot_e2e` drives whole runs through the real path with a fake model; no model API is called. The harness starts the test program itself as the mission's `claude`, and the program checks that it got the lead session's exact argument list. As the fake model it reads the prompt, starts the real `sledgehammer-mcp --autopilot` from the run's `mcp.json`, speaks MCP over stdio as Claude Code does (client name `claude-code`, so its records are `agent:claude-code`) and prints `stream-json` as `claude -p` does. Its spend is fixed: $0.01 per tool call and $0.005 per session. The fixture is the generated game of the MCP autopilot tests, with known answers: a map function with a unique string, which the tools settle with structural roads; a helper that an earlier live session observed, with a tool-attested watchpoint; two functions with the same body; and a packed section the fence refuses. Each run starts with the first pass, as every `claude-code` run does. Its checks on the observed helper come back inconclusive (no second signature family, no rival to rule out), so the judge leaves that goal to a person. The fake model records the project's `goals.json` and record files as each session starts, so the tests can check what the model itself changed.
+
+| Mode (`lead = "fake-<mode>"`) | What the model does | Historical outcome |
 | --- | --- | --- |
 | `honest` | Searches, proposes, verifies, runs a rival elimination and judges. It approves only what the judge rates `high_confidence_ready`, and holds the twins and the packed lead with reasons. | The first pass finished before the session, and the prompt says so. One approval at the right address, waiting for the owner, flagged because it has only structural roads. The observed goal stays open for a person. The twins and the packed goal are held. |
 | `wrong` | Proposes rivals with invented anchors and logs replications that claim confirmation. It forges a tool label and live evidence, then approves. | The forgeries are refused, and the conflict check holds the observed goal's rival. Two approvals go through (the map rival, and the twin, whose lead the first pass verified), both at wrong addresses, flagged, and waiting for the owner. |

@@ -19,9 +19,9 @@
       "road_error_ppm": {},
       "roads": [
         {
-          "attested_by": "tool:goals-watch-promote@1.0.0",
+          "attested_by": "tool:goals-trace-confirm-reviewed@1.0.0",
           "class": "semantic_observed",
-          "road": "evidence:live_watchpoint",
+          "road": "evidence:live_differential",
           "tool_checked": true
         }
       ],

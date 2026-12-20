@@ -32,7 +32,7 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
-  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--json]
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--json]
           prepare a private offline goals project and print next steps
           default .sledgehammer-local/games under the current directory
           when inside the install, set --workspace to a folder outside it
@@ -46,6 +46,8 @@ commands:
           resume the newest paused or interrupted run, or start a new one
   status  [--mission <file>] [--run <id>]
   pause   [--mission <file>] [--run <id>]
+  resume  --mission <folder run>/mission.toml
+          clear an owner pause on a finished folder session. Stop is permanent.
   stop    [--mission <file>] [--run <id>]
   report  [--mission <file>] [--run <id>] [--json]
           the run's report: report.md (or report.json with --json), written into the run folder
@@ -67,6 +69,8 @@ commands:
   score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
           score a finished run's approvals against the fixture's answer key: wrong
           approvals, how many were flagged, goals reached, spend and time
+  score   --inventory <capabilities.json> --key <private-answers.json>
+          owner-only local locator counts as JSON (exit 1 on wrong answers)
   score   --compare <score.json> --compare <score.json> [...]
           two or more saved scores side by side, as a Markdown table
 
@@ -87,8 +91,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "plan" => plan(rest),
         "run" => run_command(rest),
         "status" => status(rest),
-        "pause" => flag_command(rest, Flag::Pause),
-        "stop" => flag_command(rest, Flag::Stop),
+        "pause" => flag_command(rest, Some(Flag::Pause)),
+        "stop" => flag_command(rest, Some(Flag::Stop)),
+        "resume" => flag_command(rest, None),
         "report" => report(rest),
         "trust" => trust_command(rest),
         "revert" => revert(rest),
@@ -108,6 +113,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 struct Opts {
     workspace: Option<PathBuf>,
     candidate_offset: Option<usize>,
+    question: Option<String>,
     mission: Option<PathBuf>,
     exe: Option<String>,
     project: Option<String>,
@@ -146,6 +152,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
         };
         match flag {
             "--mission" => o.mission = Some(PathBuf::from(value()?)),
+            "--question" => o.question = Some(value()?),
             "--candidate-offset" => {
                 o.candidate_offset = Some(
                     value()?
@@ -247,10 +254,22 @@ fn game(args: &[String]) -> Result<i32, String> {
     }
     let opts = parse(
         flags,
-        &["--exe", "--workspace", "--json", "--candidate-offset"],
+        &[
+            "--exe",
+            "--workspace",
+            "--json",
+            "--candidate-offset",
+            "--question",
+        ],
     )?;
     if opts.exe.is_some() && opts.candidate_offset.is_some() {
         return Err("--exe and --candidate-offset cannot go together".into());
+    }
+    if let Some(question) = &opts.question {
+        sledgehammer_discover::goals_ops::validate_focus_question(question)?;
+        if opts.candidate_offset.is_some() {
+            return Err("--question and --candidate-offset cannot go together".into());
+        }
     }
     let prep = crate::game::prepare_page(
         Path::new(root),
@@ -283,8 +302,25 @@ fn game(args: &[String]) -> Result<i32, String> {
     }
     output["local"] = prep.local;
     if let Some(ready) = prep.ready {
-        let game = ready.mission.game;
-        if let Some(id) = output["next_goals"][0]["id"].as_str() {
+        let game = &ready.mission.game;
+        if let Some(question) = opts.question {
+            use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+            let _lock = ready
+                .run_dir
+                .try_lock_mcp()?
+                .ok_or("game tools already active")?;
+            ready.require_active()?;
+            let mut config = GoalWorkspaceConfig::offline(game.project.clone());
+            config.redact = true;
+            config.exe_path = Some(game.exe.clone());
+            let mut workspace = GoalWorkspace::open(config)?;
+            output["focus"] = ready.focus(&mut workspace, &question)?;
+            crate::game::refresh_summary(&mut output, &ready)?;
+        }
+        let id = output["focus"]["goal_id"]
+            .as_str()
+            .or_else(|| output["next_goals"][0]["id"].as_str());
+        if let Some(id) = id.filter(|_| output["status"] == "ready") {
             if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
                 output["next_argv"] = json!([
                     discover,
@@ -537,10 +573,45 @@ fn status(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn flag_command(args: &[String], flag: Flag) -> Result<i32, String> {
+fn flag_command(args: &[String], action: Option<Flag>) -> Result<i32, String> {
     let o = parse(args, &["--mission", "--run"])?;
-    let (_, dir) = pick_run(&o)?;
+    let (mission, dir) = pick_run(&o)?;
     let mut state = dir.read_state()?;
+    if state.status == RunStatus::Finished && dir.game_number().is_some() {
+        let source = o
+            .mission
+            .as_deref()
+            .ok_or("provide --mission for the folder session")?;
+        crate::game::owner_session(&mission, &dir, source)?;
+        let flags = dir.flags();
+        let word = match action {
+            Some(Flag::Stop) => "stop",
+            _ if flags.stop => return Err("the owner stopped this folder session".into()),
+            Some(Flag::Pause) => "pause",
+            None if flags.pause => "resume",
+            None => return Err("no owner pause to resume".into()),
+        };
+        if let Some(flag) = action {
+            dir.set_flag(
+                flag,
+                &format!("set by the owner with sledgehammer-autopilot {word}"),
+            )?;
+        } else {
+            dir.clear_flag(Flag::Pause)?;
+        }
+        let flags = dir.flags();
+        let status = if flags.stop {
+            "stopped"
+        } else if flags.pause {
+            "paused"
+        } else {
+            "ready"
+        };
+        print(&json!({"run_id":dir.id(), "flag":word, "status":status}))?;
+        return Ok(0);
+    }
+    let flag =
+        action.ok_or("resume requires a finished folder session. Use run for ordinary runs.")?;
     if !state.status.resumable() {
         return Err(format!(
             "run {} is already {}",
@@ -661,6 +732,12 @@ fn fixture_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn score_command(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--inventory") {
+        let result = score::inventory::run(args)
+            .ok_or_else(|| "invalid private scoring inputs or mismatched pins".to_owned())?;
+        print(&result)?;
+        return Ok(i32::from(result["wrong"] != 0));
+    }
     let o = parse(
         args,
         &[

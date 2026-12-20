@@ -7,16 +7,21 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::{
     fence::Fence,
-    game::{prepare_page, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA},
+    game::{
+        prepare_page_pinned, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA,
+        STALE_SESSION,
+    },
     rundir::{RunLock, RunStatus},
 };
+
+mod discovery;
 
 use crate::goals_server::{offline_tools, GoalsConfig, GoalsServer};
 
 /// Directory mode has no project, live, or backend options.
 pub const USAGE: &str =
-    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|antigravity|generic]";
-const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
+    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|gemini|antigravity|generic]";
+const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, use game_focus for a private question or goal ID, game_inventory for capability pages and game_module for companion-only evidence. All ordinary goal tools use the main EXE only. Never transfer a companion RVA to a goal. Reconnect if stale. Then follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
 const STRATEGIES: [&str; 3] = ["struct_slice", "orthogonal_signature", "rival_elimination"];
 
 fn tools() -> Value {
@@ -27,6 +32,7 @@ fn tools() -> Value {
             "exe":{"type":"string","minLength":1,"description":"Relative executable option returned by needs_exe."}
         }, "additionalProperties":false}
     })];
+    tools.extend(discovery::tools());
     for mut tool in offline_tools(true) {
         match tool["name"].as_str().unwrap_or_default() {
             "goals_list" | "anchor_search" | "function_inspect" | "struct_slice" => {}
@@ -47,6 +53,7 @@ fn tools() -> Value {
     Value::Array(tools)
 }
 
+const STALE: &str = "The installation or project changed. Reconnect to prepare a new session.";
 const BUSY: &str =
     "Another MCP server is active for this project. Close it and retry game_start {}.";
 const FAILED: &str = "Offline preparation failed. Check the game folder, eligible executable and writable workspace, then retry game_start {}.";
@@ -93,6 +100,17 @@ impl Active {
                 .is_ok_and(|s| s.status == RunStatus::Finished)
         {
             return error("Run unavailable. Call game_start {} to check its status.");
+        }
+        match name {
+            "game_focus" => return self.focus(args),
+            "game_module" => return self.module(args),
+            "game_inventory" => return self.inventory(args),
+            _ => {}
+        }
+        if has_companion_reference(args, &self.ready.recon.exe_sha256) {
+            return error(
+                "Goal tools use the main EXE only. Inspect companion addresses with game_module.",
+            );
         }
         // The goals API interprets an absent ID as a request to verify all.
         // A malformed value must never silently broaden a write.
@@ -147,6 +165,24 @@ impl Active {
         let mut data = result["structuredContent"].take();
         public_result(name, &mut data);
         success(&data)
+    }
+}
+
+// Check nested evidence and signature objects too. The ordinary goal parser
+// may ignore extra fields, losing the namespace of an otherwise valid RVA.
+fn has_companion_reference(value: &Value, build: &str) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            match key.replace(['_', '-'], "").to_ascii_lowercase().as_str() {
+                "moduleid" | "module" => value != "main",
+                "modulesha256" => value != build,
+                _ => has_companion_reference(value, build),
+            }
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| has_companion_reference(item, build)),
+        _ => false,
     }
 }
 
@@ -267,15 +303,45 @@ impl GameServer {
             o.keys()
                 .all(|k| schema["inputSchema"]["properties"].get(k).is_some())
         }) {
+            if name == "propose_candidate"
+                && (args.get("module_id").is_some() || args.get("module_sha256").is_some())
+            {
+                return error("Goal tools use the main EXE only. Inspect companion addresses with game_module.");
+            }
             return error("Expected an object containing only listed arguments.");
+        }
+        if self.summary["status"] == "stale" {
+            return if name == "game_start" {
+                success(&self.summary)
+            } else {
+                error(STALE)
+            };
         }
         if name == "game_start" {
             return self.start(&args);
         }
-        match &mut self.active {
-            Some(active) => active.call(params, name, &args),
-            None => error("Call game_start {} and wait for ready first."),
+        let Some(active) = &mut self.active else {
+            return error("Call game_start {} and wait for ready first.");
+        };
+        // Focus and inventory revalidate internally before accessing the project.
+        // Only repeat the expensive digest check on failure to distinguish stale
+        // sessions from ordinary input errors.
+        let validates = matches!(name, "game_focus" | "game_inventory");
+        if !validates && active.ready.check_current().is_err() {
+            self.invalidate();
+            return error(STALE);
         }
+        let reply = active.call(params, name, &args);
+        if validates && reply["isError"] == true && active.ready.check_current().is_err() {
+            self.invalidate();
+            return error(STALE);
+        }
+        reply
+    }
+
+    fn invalidate(&mut self) {
+        self.active = None;
+        self.summary = json!({"schema":GAME_SCHEMA,"status":"stale","next_action":STALE});
     }
 
     fn start(&mut self, args: &Value) -> Value {
@@ -326,9 +392,10 @@ impl GameServer {
             let root = self.root.clone();
             let exe = self.exe.clone();
             let workspace = self.workspace.clone();
+            let digest = self.summary["installation_digest"].as_str().map(str::to_owned);
             std::thread::spawn(move || {
-                let outcome = prepare_page(&root, exe.as_deref(), workspace.as_deref(), offset)
-                    .map_err(|e| if offset.is_some() {
+                let outcome = prepare_page_pinned(&root, exe.as_deref(), workspace.as_deref(), offset, digest.as_deref())
+                    .map_err(|e| if e == STALE_SESSION { STALE } else if offset.is_some() {
                         "Cannot list this page. The installation may have changed. Call game_start {} to reassess the folder before choosing."
                     } else {
                         preparation_error(&e)
@@ -350,9 +417,19 @@ impl GameServer {
         self.pending = None;
         let Prepared { summary, active } = match outcome {
             Ok(Ok(prepared)) => prepared,
+            Ok(Err(STALE)) => {
+                self.invalidate();
+                return success(&self.summary);
+            }
             Ok(Err(message)) => return error(message),
             Err(_) => return error(FAILED),
         };
+        if self.summary["installation_digest"].is_string()
+            && self.summary["installation_digest"] != summary["installation_digest"]
+        {
+            self.invalidate();
+            return success(&self.summary);
+        }
         if self.exe.is_none() {
             self.exe = summary["selected"].as_str().map(PathBuf::from);
         }
@@ -379,9 +456,36 @@ impl GameServer {
     // Read the current state at delivery, just as on subsequent refreshes.
     fn current_summary(&mut self) -> Value {
         if let Some(active) = &self.active {
-            if refresh_summary(&mut self.summary, &active.ready).is_err() {
+            // A paused refresh skips inventory and its normal validation.
+            let flags = active.ready.run_dir.flags();
+            if (flags.pause || flags.stop) && active.ready.check_current().is_err() {
+                self.invalidate();
+                return success(&self.summary);
+            }
+            if let Err(reason) = refresh_summary(&mut self.summary, &active.ready) {
+                if reason == STALE_SESSION || active.ready.check_current().is_err() {
+                    self.invalidate();
+                    return success(&self.summary);
+                }
                 return error("Cannot refresh guidance. Ask the owner to check the workspace.");
             }
+        }
+        if matches!(self.summary["status"].as_str(), Some("paused" | "stopped")) {
+            let mut halted = self.summary.clone();
+            keep(
+                &mut halted,
+                &[
+                    "schema",
+                    "status",
+                    "selected",
+                    "halt_cause",
+                    "actionable_count",
+                    "next_goals",
+                    "next_action",
+                    "installation_digest",
+                ],
+            );
+            return success(&halted);
         }
         success(&self.summary)
     }
@@ -432,7 +536,7 @@ fn client_config(
             entry["command"], entry["args"]
         )),
         "generic" => Ok(entry.to_string()),
-        "claude" | "antigravity" => {
+        "claude" | "gemini" | "antigravity" => {
             if client == "claude" {
                 entry["type"] = json!("stdio");
             }
@@ -536,39 +640,6 @@ fn judgement(item: &mut Value) {
     );
 }
 
-fn assessment(item: &mut Value, status: &Value) {
-    each(item, "missing_evidence", |line| {
-        if line
-            .as_str()
-            .is_some_and(|s| s.starts_with("Locator verification error:"))
-        {
-            *line = json!("Locator verification failed. Revise the candidate and verify again.");
-        }
-    });
-    item["next_check"] = json!(match status.as_str() {
-        Some("held") => "Wait for the owner to review this hold.",
-        Some("approved") => "Choose another open goal.",
-        Some("pending") => "Check prerequisites and inspect the suggested anchors in goal_brief.",
-        _ if item["locator_verified_on_build"] == true =>
-            "Run judge_goal and use offline replication if needed. Only the owner can approve.",
-        _ => "Run verify_candidates for this goal.",
-    });
-}
-
-fn evidence(item: &mut Value) {
-    keep(
-        item,
-        &[
-            "id",
-            "kind",
-            "stance",
-            "target_value",
-            "stale",
-            "attested_by",
-        ],
-    );
-}
-
 // Approval files also hold owner notes, private evidence, and replication history.
 // Project only public fields, including on the nested snapshots in queued requests.
 fn public_result(name: &str, data: &mut Value) {
@@ -631,45 +702,7 @@ fn public_result(name: &str, data: &mut Value) {
             );
             judgement(&mut data["judgement"]);
         }
-        "goal_brief" => {
-            let status = data["goal"]["status"].clone();
-            assessment(&mut data["assessment"], &status);
-            let goal = &mut data["goal"];
-            keep(
-                goal,
-                &[
-                    "id",
-                    "title",
-                    "description",
-                    "domain",
-                    "kind",
-                    "playbook",
-                    "status",
-                    "depends_on",
-                    "candidate",
-                    "evidence",
-                ],
-            );
-            if let Some(candidate) = goal.get_mut("candidate") {
-                keep(
-                    candidate,
-                    &["kind", "rva", "fn_rva", "verified_build", "icf_shared"],
-                );
-            }
-            each(goal, "evidence", evidence);
-            each(data, "supporting_evidence", evidence);
-            each(data, "contradictory_evidence", evidence);
-        }
-        "goals_list" => each(data, "goals", |goal| {
-            goal["hold_reason"] = Value::Null;
-            let status = goal["status"].clone();
-            assessment(goal, &status);
-        }),
-        "propose_candidate" => {
-            data["hold_reason"] = Value::Null;
-            let status = data["status"].clone();
-            assessment(&mut data["assessment"], &status);
-        }
+        // The redacted workspace projects list, brief and proposal responses for both CLI and MCP.
         "verify_candidates" => each(data, "results", |row| {
             keep(row, &["goal_id", "ok", "resolved_value", "auto_held"])
         }),
@@ -685,7 +718,28 @@ mod tests {
     use sledgehammer_scan::testing::{PeBuilder, SCN_CODE};
 
     #[test]
+    fn nested_module_aliases_do_not_match_incidental_text() {
+        let payload = json!({"owner":"moduleId", "summary":"module-sha256", "module_owner":"m01", "moduleId":"main", "Module_SHA256":"build"});
+        assert!(!super::has_companion_reference(&payload, "build"));
+        for key in ["moduleId", "MODULE-ID", "Module_SHA_256", "moduleSha256"] {
+            assert!(super::has_companion_reference(
+                &json!({"candidate":{"evidence":[{(key):"m01"}]}}),
+                "build"
+            ));
+        }
+    }
+
+    #[test]
     fn pending_result_observes_new_owner_flags_before_delivery() {
+        pending_result(false);
+    }
+
+    #[test]
+    fn pending_result_rejects_a_new_companion_before_delivery() {
+        pending_result(true);
+    }
+
+    fn pending_result(change: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("install");
         std::fs::create_dir(&root).unwrap();
@@ -708,6 +762,13 @@ mod tests {
             active: Ok(Some(active)),
         }))
         .unwrap();
+        if change {
+            std::fs::write(root.join("new.dll"), b"synthetic").unwrap();
+            let delivered = server.start(&json!({}));
+            assert_eq!(delivered["structuredContent"]["status"], "stale");
+            assert!(delivered["structuredContent"].get("inventory").is_none());
+            return;
+        }
         run.set_flag(Flag::Pause, "fixture").unwrap();
         let delivered = server.start(&json!({}));
         assert_eq!(delivered["structuredContent"]["status"], "paused");

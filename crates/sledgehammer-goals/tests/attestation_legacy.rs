@@ -105,12 +105,12 @@ fn legacy_mapping_trusts_only_the_shapes_tool_code_wrote() {
             (
                 "trace-heldout:fixture.live:0x3000",
                 tool("goals-trace-confirm"),
-                RoadClass::SemanticObserved
+                RoadClass::Asserted
             ),
             (
                 "wp:fixture.live:0x3044",
                 tool("watch-promote"),
-                RoadClass::SemanticObserved
+                RoadClass::Asserted
             ),
             (
                 "prop:h1:0x00004000:p0",
@@ -145,9 +145,9 @@ fn legacy_mapping_trusts_only_the_shapes_tool_code_wrote() {
             ("mcp", None, false),
             // `auto:decompile` never logged a custom probe: asserted.
             ("auto:decompile", None, false),
-            ("auto:trace_confirm", tool("goals-trace-confirm"), true),
-            ("auto:watch_promote", tool("goals-watch-promote"), true),
-            ("auto:mcp_watch_promote", tool("mcp-watch-promote"), true),
+            ("auto:trace_confirm", tool("goals-trace-confirm"), false),
+            ("auto:watch_promote", tool("goals-watch-promote"), false),
+            ("auto:mcp_watch_promote", tool("mcp-watch-promote"), false),
         ]
     );
 }
@@ -158,7 +158,7 @@ fn judge_counts_legacy_tool_roads_and_lists_legacy_claims_as_asserted() {
     let (_, rows) = load_replications();
 
     let tool = judge(&catalog, &rows, "fixture.tool_roads");
-    assert_eq!(tool.tier, JudgementTier::HighConfidenceReady);
+    assert_eq!(tool.tier, JudgementTier::NeedsHumanJudgement);
     assert_eq!(
         tool.corroboration_roads,
         vec![
@@ -200,13 +200,13 @@ fn judge_counts_legacy_tool_roads_and_lists_legacy_claims_as_asserted() {
     assert!(!claimed.semantic_road_checked);
 
     let live = judge(&catalog, &rows, "fixture.live");
-    assert_eq!(live.tier, JudgementTier::HighConfidenceReady);
+    assert_eq!(live.tier, JudgementTier::NeedsHumanJudgement);
     assert_eq!(
-        live.corroboration_roads,
+        live.asserted_roads,
         vec!["evidence:live_watchpoint", "evidence:live_differential"]
     );
-    assert!(live.asserted_roads.is_empty());
-    assert!(live.semantic_road_checked);
+    assert!(live.corroboration_roads.is_empty());
+    assert!(!live.semantic_road_checked);
 
     let mixed = judge(&catalog, &rows, "fixture.mixed");
     assert_eq!(mixed.tier, JudgementTier::NeedsMoreResearch);

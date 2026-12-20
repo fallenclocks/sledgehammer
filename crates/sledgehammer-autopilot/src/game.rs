@@ -1,5 +1,9 @@
 //! Directory entry point for the offline harness and redacted goal tools.
 
+pub mod capabilities;
+pub mod modules;
+mod session;
+
 use crate::{
     fence::Fence,
     harness::{Run, RunOptions, PACKS_DIR},
@@ -46,6 +50,10 @@ pub struct ReadyGame {
     pub recon: ReconReport,
     /// Journal and report location.
     pub run_dir: RunDir,
+    set: modules::ModuleSet,
+    report: modules::ModuleReport,
+    revision: String,
+    unreal: Value,
 }
 
 fn plain_tree(path: &Path) -> io::Result<()> {
@@ -173,6 +181,11 @@ pub(crate) fn transfer_halt(previous: &RunDir, successor: &RunDir) -> Result<(),
 fn note_halt(summary: &mut Value, status: &str, dir: &RunDir) -> Result<(), String> {
     let flags = dir.flags();
     let state = dir.read_state()?;
+    if let Some(fields) = summary.as_object_mut() {
+        for key in ["inventory", "companions", "unreal", "focus", "next_argv"] {
+            fields.remove(key);
+        }
+    }
     summary["halt_cause"] = json!(if flags.stop {
         "owner_stop"
     } else if status == "paused" && flags.pause {
@@ -207,6 +220,44 @@ fn build_digest(root: &Path, relative: &Path) -> Result<String, String> {
         ));
     }
     reader_sha256(file, limit).map_err(|e| e.to_string())
+}
+
+fn folder_project(root: &Path, exe: &Path, build: &str, base: &Path) -> Result<PathBuf, String> {
+    let key = file_sha256(
+        serde_json::to_vec(&(root, exe, build))
+            .map_err(|e| e.to_string())?
+            .as_slice(),
+    );
+    output(root, base, &key[..24]).map_err(|e| e.to_string())
+}
+
+// Owner controls must target the current build's own generated run copy.
+pub(crate) fn owner_session(m: &Mission, dir: &RunDir, source: &Path) -> Result<(), String> {
+    let source = std::path::absolute(source).map_err(|e| e.to_string())?;
+    for component in source.ancestors() {
+        if inventory::linked(&fs::symlink_metadata(component).map_err(|e| e.to_string())?) {
+            return Err("linked mission path".into());
+        }
+    }
+    let root = m.install_root();
+    let exe = &m.game.exe;
+    let project = &m.game.project;
+    let base = project.parent().ok_or("invalid game workspace")?;
+    let relative = exe
+        .strip_prefix(&root)
+        .map_err(|_| "invalid installation")?;
+    let build = build_digest(&root, relative)?;
+    let set =
+        modules::ModuleSet::discover(&root, relative, &build).map_err(|_| "invalid companions")?;
+    if folder_project(&root, exe, set.digest(), base)? != *project
+        || offline(&root, exe, project)? != *m
+        || existing(m)?.as_ref() != Some(dir)
+        || source.canonicalize().map_err(|e| e.to_string())? != dir.mission_path()
+        || recon::read_recon(&dir.recon_path())?.exe_sha256 != build
+    {
+        return Err("expected the current game run's mission.toml".into());
+    }
+    Ok(())
 }
 
 fn existing(m: &Mission) -> Result<Option<RunDir>, String> {
@@ -325,6 +376,22 @@ pub fn prepare_page(
     workspace: Option<&Path>,
     offset: Option<usize>,
 ) -> Result<Preparation, String> {
+    prepare_page_pinned(root, exe, workspace, offset, None)
+}
+
+/// Redacted diagnostic for an expired game session.
+pub const STALE_SESSION: &str = "Offline session changed. Reopen the game folder.";
+
+/// Prepare only the installation previously selected by this client.
+/// # Errors
+/// Rejects a changed or missing selection before opening the project.
+pub fn prepare_page_pinned(
+    root: &Path,
+    exe: Option<&Path>,
+    workspace: Option<&Path>,
+    offset: Option<usize>,
+    expected_digest: Option<&str>,
+) -> Result<Preparation, String> {
     let base = workspace.unwrap_or_else(|| Path::new(DEFAULT_WORKSPACE));
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
     if canonical.parent().is_none() {
@@ -373,19 +440,23 @@ pub fn prepare_page(
         local: json!({}),
     };
     let Some(relative) = selection.selected else {
+        if expected_digest.is_some() {
+            return Err(STALE_SESSION.into());
+        }
         return Ok(result);
     };
     if relative.as_os_str().len() > 512 {
         return Err("selected path too long".into());
     }
     let build = build_digest(&root, &relative)?;
+    let set =
+        modules::ModuleSet::discover(&root, &relative, &build).map_err(|_| "invalid companions")?;
+    if expected_digest.is_some_and(|d| d != set.digest()) {
+        return Err(STALE_SESSION.into());
+    }
+    result.summary["installation_digest"] = json!(set.digest());
     let exe = root.join(relative);
-    let key = file_sha256(
-        serde_json::to_vec(&(&root, &exe, &build))
-            .map_err(|e| e.to_string())?
-            .as_slice(),
-    );
-    let project = output(&root, base, &key[..24]).map_err(|e| e.to_string())?;
+    let project = folder_project(&root, &exe, set.digest(), base)?;
     let mission = offline(&root, &exe, &project)?;
     let mut opts = RunOptions::new(crate::cli::tools_dir()?);
     opts.run_id = Some("game-1".into());
@@ -475,6 +546,9 @@ pub fn prepare_page(
     let main = indexed.main_index(&project)?;
     result.summary["index"] =
         json!({"functions":main.functions.len(),"classes":main.harvest.catalog.classes.len()});
+    if recon.identify.code.readable_on_disk && recon.opaque_ranges.is_empty() {
+        result.summary["unreal"] = modules::unreal_clues(&main);
+    }
     drop(main);
     indexed.verify_search_objects(&project)?;
     result.summary["engine_packs"] = json!(recon.identify.applies);
@@ -486,7 +560,16 @@ pub fn prepare_page(
         .collect::<Vec<_>>());
     result.summary["readable_on_disk"] = json!(recon.identify.code.readable_on_disk);
     result.summary["opaque_ranges"] = json!(recon.opaque_ranges.len());
+    if halted(&dir)?.is_some() {
+        return Err("offline work halted".into());
+    }
+    let report = set.analyze().map_err(|_| "companion analysis failed")?;
+
     let ready = ReadyGame {
+        set,
+        report,
+        revision: indexed.revision,
+        unreal: result.summary["unreal"].take(),
         mission,
         recon,
         run_dir: dir,
@@ -495,6 +578,8 @@ pub fn prepare_page(
     if result.summary["status"] != "ready" {
         return Ok(result);
     }
+    result.local["inventory"] = json!(project.join(capabilities::FILE));
+    ready.require_active()?;
     report::write(&ready.run_dir, &crate::helper::user_names())?;
     result.local["report"] = json!(ready.run_dir.path().join(report::REPORT_MD));
     result.ready = Some(ready);
@@ -561,6 +646,10 @@ pub fn refresh_summary(summary: &mut Value, ready: &ReadyGame) -> Result<(), Str
         note_halt(summary, status, &ready.run_dir)?;
         return Ok(());
     }
+    let inventory = ready.inventory()?;
+    summary["inventory"] = inventory.summary();
+    summary["companions"] = ready.report.summary();
+    summary["unreal"] = ready.unreal.clone();
     let project = &ready.mission.game.project;
     let cat = load_from_project(project)?.ok_or("missing game goals")?;
     if cat.build != ready.recon.exe_sha256 {
@@ -624,6 +713,9 @@ pub fn refresh_summary(summary: &mut Value, ready: &ReadyGame) -> Result<(), Str
             })
             .collect(),
     );
+    if let Some(status) = halted(&ready.run_dir)? {
+        note_halt(summary, status, &ready.run_dir)?;
+    }
     Ok(())
 }
 

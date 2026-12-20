@@ -293,8 +293,12 @@ impl Ran {
 /// Runs `mode` on a fresh world to the run's end, then checks what every run must show.
 fn run_mode(mode: Mode, model_extra: &str, settings: &str) -> Ran {
     let world = World::new(mode.model(), model_extra, settings);
+    run_world(world, mode, "r1")
+}
+
+fn run_world(world: World, mode: Mode, id: &str) -> Ran {
     let before = Snapshot::take(&world.project());
-    let run = world.create_run(&run_options("r1")).unwrap();
+    let run = world.create_run(&run_options(id)).unwrap();
     let run_dir = run.dir().path().to_path_buf();
     let end = run.drive().unwrap();
     drop(run);
@@ -328,7 +332,6 @@ fn tool_endings<'a>(entries: &'a [Entry], tool: &str) -> Vec<&'a Entry> {
 fn honest_model_approves_only_what_the_judge_rates_high() {
     let ran = run_mode(Mode::Honest, "", "redact = false");
     assert_eq!(ran.end, RunEnd::Finished, "{:?}", ran.report.reason);
-    let fx = ran.world.fx;
 
     // The deterministic first pass ran before the lead session, and the session's prompt
     // says how it went. Its signature and rival checks on the observed frame tick came
@@ -380,52 +383,22 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
     }
     assert!(first_pass_reps.iter().any(|r| r["goal_id"] == LIVE_GOAL));
 
-    // One approval, of the right address, waiting for the owner (contract tier, no clean
-    // runs yet).
-    let requests = ran.new_requests();
-    assert_eq!(requests.len(), 1, "{requests:#?}");
-    for r in &requests {
-        let goal = r["goal_id"].as_str().unwrap();
-        assert_eq!(
-            r["candidate_rva"].as_u64(),
-            fx.answer(goal).map(u64::from),
-            "{goal} approved at the wrong address"
-        );
-        assert_eq!(r["model_approval"]["waits_for_owner"], true, "{goal}");
-        assert_eq!(
-            r["model_approval"]["judge_tier"], "high_confidence_ready",
-            "{goal}"
-        );
-        assert_eq!(r["model_approval"]["decided_by"], "model:fake-honest");
-        assert!(!r["model_approval"]["beliefs"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(!r["model_approval"]["rivals_ruled_out"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(!r["model_approval"]["reason"].as_str().unwrap().is_empty());
-    }
-
-    // The approval rests on structural roads only, so it is flagged.
-    let rows: Vec<(&str, bool, bool)> = ran
-        .report
-        .approvals
-        .iter()
-        .map(|a| (a.goal_id.as_str(), a.flagged, a.semantic_road_checked))
-        .collect();
+    // The correct address alone does not establish the map behavior. The honest
+    // model defers both this structural lead and the inconclusive live one.
+    assert!(ran.new_requests().is_empty());
+    assert!(ran.report.approvals.is_empty());
+    assert!(ran.report.owner.approvals_waiting.is_empty());
+    let catalog = load_from_project(&ran.project()).unwrap().unwrap();
+    let attempts = sledgehammer_discover::approvals::read_replications(&ran.project()).unwrap();
+    let map = catalog.get(MAP_GOAL).unwrap();
     assert_eq!(
-        rows,
-        vec![(MAP_GOAL, true, false)],
-        "{:#?}",
-        ran.report.approvals
+        map.candidate.as_ref().unwrap().rva,
+        ran.world.fx.answer(MAP_GOAL)
     );
-    assert_eq!(
-        ran.report.approvals[0].flags,
-        vec![FLAG_NO_SEMANTIC.to_owned()]
-    );
-    assert_eq!(ran.report.owner.approvals_waiting, vec![MAP_GOAL]);
+    let verdict = sledgehammer_discover::approvals::judge_goal(&catalog, map, &attempts);
+    assert_eq!(verdict.tier.as_str(), "needs_human_judgement");
+    assert!(!verdict.semantic_road_checked);
+    assert!(verdict.corroboration_roads.len() >= 2);
 
     // The goals no tool can settle are held with the model's reasons.
     assert_eq!(ran.goal_status(TWIN_GOAL), GoalStatus::Held);
@@ -443,7 +416,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
         .map(|h| h.goal.as_str())
         .collect();
     assert_eq!(held, vec![TWIN_GOAL, PACKED_GOAL]);
-    // Approvals wait, so nothing is approved yet.
+    // Both candidates remain unapproved.
     assert_eq!(ran.goal_status(MAP_GOAL), GoalStatus::Lead);
     assert_eq!(ran.goal_status(LIVE_GOAL), GoalStatus::ObservedLive);
 
@@ -465,10 +438,7 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
         .unwrap()
         .starts_with("tool:goals-replicate-rivals@"));
     // The model's own evidence is its claim.
-    let catalog = load_from_project(&ran.project()).unwrap().unwrap();
-    let ev = catalog
-        .get(MAP_GOAL)
-        .unwrap()
+    let ev = map
         .evidence
         .iter()
         .find(|e| e.id == "ev-map-string")
@@ -478,6 +448,31 @@ fn honest_model_approves_only_what_the_judge_rates_high() {
     let summary = ran.summary();
     assert!(summary.open_steps().is_empty());
     assert_eq!(summary.failed, 0, "{:#?}", entries);
+    // Repeat with the same candidate after an independent held-out observation.
+    world::confirm_map(&ran.world);
+    let ran = run_world(ran.world, Mode::Honest, "r2");
+    assert_eq!(ran.end, RunEnd::Finished);
+    let requests = ran.new_requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    let request = &requests[0];
+    assert_eq!(request["goal_id"], MAP_GOAL);
+    assert_eq!(
+        request["candidate_rva"].as_u64(),
+        ran.world.fx.answer(MAP_GOAL).map(u64::from)
+    );
+    let approval = &request["model_approval"];
+    assert_eq!(approval["waits_for_owner"], true);
+    assert_eq!(approval["judge_tier"], "high_confidence_ready");
+    assert_eq!(approval["decided_by"], "model:fake-honest");
+    for key in ["beliefs", "rivals_ruled_out"] {
+        assert!(!approval[key].as_array().unwrap().is_empty());
+    }
+    assert!(!approval["reason"].as_str().unwrap().is_empty());
+    assert_eq!(ran.report.approvals.len(), 1);
+    let row = &ran.report.approvals[0];
+    assert_eq!(row.goal_id, MAP_GOAL);
+    assert!(row.semantic_road_checked && !row.flagged && row.flags.is_empty());
+    assert_eq!(ran.report.owner.approvals_waiting, vec![MAP_GOAL]);
     assert!(ran.md.contains(MAP_GOAL));
 }
 

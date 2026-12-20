@@ -17,8 +17,8 @@
 //!      has been attempted yet on the current build. Refused on submission with runnable
 //!      replication steps so the AI tries to prove or falsify the target itself first.
 //!    * [`JudgementTier::HighConfidenceReady`] — verified on build, zero conflicts/staleness/ICF
-//!      ambiguity, non-trivial counterevidence, and corroborated by tool-checked live evidence OR
-//!      2+ independent attested roads. Queued quietly for 1-click batch approval in Desktop
+//!      ambiguity, non-trivial counterevidence, and tool-checked semantic evidence for this
+//!      goal and candidate. Queued quietly for 1-click batch approval in Desktop
 //!      (`Approve All N Clear`).
 //!    * [`JudgementTier::NeedsHumanJudgement`] — allowed only after self-replication failed, stayed
 //!      inconclusive, hit an irreconcilable conflict/ICF/hold choice, or needs manual live play.
@@ -293,8 +293,8 @@ pub enum JudgementTier {
     /// no self-replication attempt has been tried on this build yet. Bounced back to the AI
     /// with concrete replication checks to run itself first.
     NeedsSelfReplication,
-    /// Independently verified, conflict-free, and corroborated by tool-checked live evidence or
-    /// 2+ independent attested (tool-checked) roads. Queued quietly for 1-click batch approval
+    /// Independently verified, conflict-free, and supported by tool-checked semantic evidence
+    /// for this goal and candidate. Queued quietly for 1-click batch approval
     /// in Desktop (`Approve All N Clear`).
     HighConfidenceReady,
     /// Self-replication failed, stayed inconclusive, hit an irreconcilable conflict/ICF/hold
@@ -784,7 +784,21 @@ pub fn judge_goal(
                 }
                 let attested_by = evidence_attestation(ev);
                 let class = evidence_road_class(ev.kind, attested_by.as_ref());
-                if ev.kind.is_live() && class.is_tool_checked() {
+                let class = if ev.kind.is_live()
+                    && class.is_tool_checked()
+                    && (!observation_matches(goal, ev)
+                        || ev.project_revision != catalog.project_revision
+                        || (class.is_semantic()
+                            && !catalog
+                                .project_revision
+                                .as_deref()
+                                .is_some_and(is_valid_sha256)))
+                {
+                    RoadClass::Asserted
+                } else {
+                    class
+                };
+                if class.is_semantic() && ev.kind.is_live() {
                     has_live_supporting = true;
                 }
                 keep_stronger(evidence_roads.entry(ev.kind), class, attested_by);
@@ -1101,10 +1115,16 @@ pub fn judge_goal(
         }
     }
 
+    if !semantic_road_checked {
+        blockers.push("No tool-checked semantic evidence for this candidate on this build. Signatures and structural checks verify location only.".into());
+        testing_suggestions.push(format!("Test '{}' at {rva_hex} against idle and a competing action on held-out trials. Rule it out if the rival triggers the same response.", goal.title));
+    }
+
     // 5. Assign the deterministic 4-stage tier.
     let tier = if basic_homework_missing {
         JudgementTier::NeedsMoreResearch
-    } else if strongly_corroborated
+    } else if semantic_road_checked
+        && strongly_corroborated
         && active_contradictions == 0
         && !icf_shared
         && !is_held
@@ -1477,7 +1497,7 @@ pub fn load_approval_queue(project_dir: &Path) -> Result<ApprovalQueueSnapshot, 
     let mut stale_requests = Vec::new();
     let mut decided = Vec::new();
 
-    for req in requests {
+    for mut req in requests {
         if let Some(dec) = decision_by_req.get(&req.id) {
             decided.push(ResolvedApproval {
                 request: req,
@@ -1496,12 +1516,41 @@ pub fn load_approval_queue(project_dir: &Path) -> Result<ApprovalQueueSnapshot, 
                 continue;
             }
         }
-        match req.tier {
-            JudgementTier::HighConfidenceReady => pending_clear.push(req),
-            JudgementTier::NeedsHumanJudgement
-            | JudgementTier::NeedsSelfReplication
-            | JudgementTier::NeedsMoreResearch => pending_needs_decision.push(req),
+        // Refresh every inbox projection without rewriting the original audit
+        // record or promoting an individual request into the quiet batch.
+        let fresh = catalog
+            .get(&req.goal_id)
+            .filter(|goal| {
+                goal.kind == req.goal_kind
+                    && req.candidate_rva.is_some()
+                    && goal.candidate.as_ref().and_then(|c| c.rva) == req.candidate_rva
+            })
+            .map(|goal| judge_goal(&catalog, goal, &all_replications));
+        let clear = req.tier == JudgementTier::HighConfidenceReady
+            && req.kind == ApprovalRequestKind::ApproveGoal
+            && req.semantic_road_checked == Some(true)
+            && fresh
+                .as_ref()
+                .is_some_and(|j| j.tier == JudgementTier::HighConfidenceReady);
+        req.semantic_road_checked = Some(fresh.as_ref().is_some_and(|j| j.semantic_road_checked));
+        if let Some(j) = fresh {
+            req.corroboration_roads = j.corroboration_roads;
+            req.asserted_roads = j.asserted_roads;
+            if !clear && req.testing_suggestions.is_empty() {
+                req.testing_suggestions = j.recommended_testing_suggestions;
+            }
+        } else {
+            req.corroboration_roads.clear();
+            req.asserted_roads.clear();
         }
+        if clear {
+            pending_clear.push(req);
+            continue;
+        }
+        if req.tier == JudgementTier::HighConfidenceReady {
+            req.tier = JudgementTier::NeedsHumanJudgement;
+        }
+        pending_needs_decision.push(req);
     }
 
     decided.sort_by_key(|a| std::cmp::Reverse(a.decision.decided_ms));
@@ -1883,6 +1932,43 @@ fn replication_is_for_candidate(goal: &Goal, build: &str, rep: &ReplicationAttem
             rep.strategy != ReplicationStrategy::GhidraPcode
                 || !replication_attestation(rep).is_some_and(|a| a.is_tool())
         }
+    }
+}
+
+// Check the receipt shape written by trace confirm and watch promote, including
+// the goal ID. Another goal at the same location may describe a different role.
+fn observation_matches(goal: &Goal, ev: &EvidenceItem) -> bool {
+    let Some(cand) = &goal.candidate else {
+        return false;
+    };
+    let Some(target) = cand.rva else { return false };
+    if ev.target_value != Some(target) || cand.kind != goal.kind {
+        return false;
+    }
+    match ev.kind {
+        EvidenceKind::LiveDifferential => {
+            goal.kind == TargetKind::Function
+                && ev.id == format!("trace-heldout:{}:0x{target:X}", goal.id)
+                && ev.source_ref == format!("fn:0x{target:08X}")
+        }
+        EvidenceKind::LiveWatchpoint => {
+            let writer = match goal.kind {
+                TargetKind::FieldOffset => cand.fn_rva,
+                TargetKind::Function => Some(target),
+                _ => None,
+            };
+            let Some(writer) = writer else { return false };
+            let Some(insn) = ev
+                .source_ref
+                .strip_prefix(&format!("watchpoint:fn:0x{writer:08X}@0x"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            else {
+                return false;
+            };
+            ev.id == format!("wp:{}:0x{insn:X}", goal.id)
+                && ev.source_ref == format!("watchpoint:fn:0x{writer:08X}@0x{insn:X}")
+        }
+        _ => false,
     }
 }
 
@@ -2350,7 +2436,7 @@ mod tests {
             .is_empty());
 
         // Stage 3: tool code runs two confirming self-replication checks -> graduates to
-        // HighConfidenceReady (the agent's own anchor stays an asserted road).
+        // individual review (the agent's own anchor stays an asserted road).
         for (strategy, tool) in [
             (ReplicationStrategy::RivalElimination, "fixture-rival-check"),
             (ReplicationStrategy::StructSlice, "fixture-struct-slice"),
@@ -2382,7 +2468,7 @@ mod tests {
                 summary: "Corroborated frame tick via static anchor and rival elimination".into(),
                 counterevidence: None,
                 rival_options: Vec::new(),
-                testing_suggestions: Vec::new(),
+                testing_suggestions: vec!["Compare active ticks with paused frames.".into()],
                 requested_by: "cli".into(),
             },
         )
@@ -2394,8 +2480,8 @@ mod tests {
                 judgement,
             } => {
                 assert!(!deduplicated);
-                assert_eq!(judgement.tier, JudgementTier::HighConfidenceReady);
-                assert_eq!(request.tier, JudgementTier::HighConfidenceReady);
+                assert_eq!(judgement.tier, JudgementTier::NeedsHumanJudgement);
+                assert_eq!(request.tier, JudgementTier::NeedsHumanJudgement);
                 assert_eq!(request.replications_tried.len(), 2);
                 assert_eq!(
                     request.corroboration_roads,
@@ -2406,7 +2492,7 @@ mod tests {
                 request.id
             }
             SubmitApprovalOutcome::Bounced { reason, .. } => {
-                panic!("expected HighConfidenceReady, got bounce: {reason}")
+                panic!("expected NeedsHumanJudgement, got bounce: {reason}")
             }
         };
 
@@ -2419,7 +2505,7 @@ mod tests {
                 summary: "Duplicate submit".into(),
                 counterevidence: None,
                 rival_options: Vec::new(),
-                testing_suggestions: Vec::new(),
+                testing_suggestions: vec!["Compare active ticks with paused frames.".into()],
                 requested_by: "cli".into(),
             },
         )
@@ -2436,7 +2522,27 @@ mod tests {
             _ => panic!("expected dedup reuse"),
         }
 
-        // Batch approve all clear -> re-verifies on EXE, marks Approved in goals.json + decisions.jsonl!
+        // A historical clear snapshot cannot authorize a structural-only result.
+        let path = proj.join(APPROVALS_DIR).join(REQUESTS_FILE);
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("needs_human_judgement", "high_confidence_ready");
+        for snapshot in [
+            old.clone(),
+            old.replace(
+                r#""semantic_road_checked":false"#,
+                r#""semantic_road_checked":true"#,
+            ),
+        ] {
+            std::fs::write(&path, &snapshot).unwrap();
+            let inbox = load_approval_queue(&proj).unwrap();
+            assert!(inbox.pending_clear.is_empty());
+            assert_eq!(inbox.pending_needs_decision.len(), 1);
+            let current = &inbox.pending_needs_decision[0];
+            assert_eq!(current.tier, JudgementTier::NeedsHumanJudgement);
+            assert_eq!(current.semantic_road_checked, Some(false));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);
+        }
         let (batch, updated_cat) = batch_approve_clear(
             &proj,
             None,
@@ -2446,7 +2552,21 @@ mod tests {
             "desktop",
         )
         .unwrap();
-        assert_eq!(batch.approved.len(), 1);
+        assert!(batch.approved.is_empty());
+        assert_eq!(
+            updated_cat.get("core.frame_tick").unwrap().status,
+            GoalStatus::Lead
+        );
+        let (_, updated_cat) = decide_approval_request(
+            &proj,
+            &req_id,
+            ApprovalDecision::Approved,
+            "Reviewed frame behavior individually",
+            false,
+            Some((&img, &build)),
+            "desktop",
+        )
+        .unwrap();
         assert!(batch.skipped.is_empty());
         assert_eq!(
             updated_cat.get("core.frame_tick").unwrap().status,
@@ -2626,7 +2746,7 @@ mod tests {
                 ),
             },
             vec![EvidenceItem {
-                id: "ev-live".into(),
+                id: format!("trace-heldout:core.frame_tick:0x{fn_rva:X}"),
                 kind: EvidenceKind::LiveDifferential,
                 stance: EvidenceStance::Supporting,
                 summary: "Held-out live trace matched 10/10 frames".into(),
@@ -2636,7 +2756,7 @@ mod tests {
                 target_value: Some(fn_rva),
                 stale: false,
                 attested_by: Some(
-                    Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION"))
+                    Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, env!("CARGO_PKG_VERSION"))
                         .unwrap(),
                 ),
             }],
@@ -2663,6 +2783,36 @@ mod tests {
             SubmitApprovalOutcome::Queued { request, .. } => request.id,
             _ => panic!("live-supported verified goal should be HighConfidenceReady"),
         };
+
+        let path = proj.join(APPROVALS_DIR).join(REQUESTS_FILE);
+        let original = fs::read_to_string(&path).unwrap();
+        let mut snapshot: ApprovalRequest = serde_json::from_str(&original).unwrap();
+        snapshot.corroboration_roads = vec!["obsolete".into()];
+        snapshot.asserted_roads = vec!["obsolete".into()];
+        fs::write(&path, serde_json::to_string(&snapshot).unwrap() + "\n").unwrap();
+        let queue = load_approval_queue(&proj).unwrap();
+        assert_eq!(
+            queue.pending_clear[0].corroboration_roads,
+            ["evidence:live_differential"]
+        );
+        assert!(queue.pending_clear[0].asserted_roads.is_empty());
+        snapshot.tier = JudgementTier::NeedsHumanJudgement;
+        fs::write(&path, serde_json::to_string(&snapshot).unwrap() + "\n").unwrap();
+        let queue = load_approval_queue(&proj).unwrap();
+        assert!(queue.pending_clear.is_empty());
+        assert_eq!(
+            queue.pending_needs_decision[0].corroboration_roads,
+            ["evidence:live_differential"]
+        );
+        snapshot.candidate_rva = None;
+        let stale = serde_json::to_string(&snapshot).unwrap() + "\n";
+        fs::write(&path, &stale).unwrap();
+        let queue = load_approval_queue(&proj).unwrap();
+        let individual = &queue.pending_needs_decision[0];
+        assert_eq!(individual.semantic_road_checked, Some(false));
+        assert!(individual.corroboration_roads.is_empty() && individual.asserted_roads.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+        fs::write(&path, original).unwrap();
 
         // Approving without --exe fails closed.
         let err = decide_approval_request(
@@ -2838,7 +2988,7 @@ mod tests {
         )
         .unwrap();
         let attested = judge_frame_tick(&proj);
-        assert_eq!(attested.tier, JudgementTier::HighConfidenceReady);
+        assert_eq!(attested.tier, JudgementTier::NeedsHumanJudgement);
         assert_eq!(
             attested.corroboration_roads,
             vec!["evidence:ghidra_pcode", "replication:rival_elimination"]
@@ -2903,7 +3053,7 @@ mod tests {
             format!("fn:0x{fn_rva:08X}"),
             &build,
             fn_rva,
-            Attestation::tool(tool_names::TRACE_CONFIRM, env!("CARGO_PKG_VERSION")).unwrap(),
+            Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, env!("CARGO_PKG_VERSION")).unwrap(),
         );
         cat.record_live_observation("core.frame_tick", None, observed)
             .unwrap();
@@ -2913,6 +3063,77 @@ mod tests {
         assert_eq!(live.corroboration_roads, vec!["evidence:live_differential"]);
         assert_eq!(live.asserted_roads, vec!["evidence:static_anchor"]);
         assert!(live.semantic_road_checked);
+        // A caller can assign this hit to any function role after the fact.
+        // Even a valid receipt proves only the location of the writer.
+        let mut goal = cat.get("core.frame_tick").unwrap().clone();
+        let hit = goal
+            .evidence
+            .iter_mut()
+            .find(|ev| ev.id.starts_with("trace-heldout:"))
+            .unwrap();
+        hit.kind = EvidenceKind::LiveWatchpoint;
+        hit.id = "wp:core.frame_tick:0xAB".into();
+        hit.attested_by = Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap());
+        for instruction in ["AB", "+ab", "ab", "00AB"] {
+            goal.evidence
+                .iter_mut()
+                .find(|ev| ev.kind == EvidenceKind::LiveWatchpoint)
+                .unwrap()
+                .source_ref = format!("watchpoint:fn:0x{fn_rva:08X}@0x{instruction}");
+            let judgement = judge_goal(&cat, &goal, &[]);
+            assert_eq!(
+                judgement
+                    .corroboration_roads
+                    .contains(&"evidence:live_watchpoint".into()),
+                instruction == "AB"
+            );
+            assert!(!judgement.semantic_road_checked);
+            assert_ne!(judgement.tier, JudgementTier::HighConfidenceReady);
+        }
+        let mut unversioned = cat.clone();
+        unversioned.project_revision = None;
+        let mut goal = cat.get("core.frame_tick").unwrap().clone();
+        for ev in &mut goal.evidence {
+            ev.project_revision = None;
+        }
+        let judgement = judge_goal(&unversioned, &goal, &[]);
+        assert!(!judgement.semantic_road_checked);
+        assert_ne!(judgement.tier, JudgementTier::HighConfidenceReady);
+
+        // A copied receipt cannot attest another role at the very same address.
+        for change in [
+            "goal", "target", "producer", "unbound", "build", "stale", "source", "revision",
+        ] {
+            let mut goal = cat.get("core.frame_tick").unwrap().clone();
+            let ev = goal
+                .evidence
+                .iter_mut()
+                .find(|ev| ev.id.starts_with("trace-heldout:"))
+                .unwrap();
+            match change {
+                "goal" => ev.id = format!("trace-heldout:core.save_game:0x{fn_rva:X}"),
+                "target" => ev.target_value = None,
+                "unbound" => {
+                    ev.attested_by =
+                        Some(Attestation::tool(tool_names::TRACE_CONFIRM, "1.0.0").unwrap())
+                }
+                "producer" => {
+                    ev.attested_by = Some(Attestation::tool(tool_names::VERIFY, "1.0.0").unwrap())
+                }
+                "build" => ev.build = "0".repeat(64),
+                "stale" => ev.stale = true,
+                "revision" => ev.project_revision = Some("0".repeat(64)),
+                _ => ev.source_ref = "fn:0x00000000".into(),
+            }
+            let rejected = judge_goal(&cat, &goal, &[]);
+            assert!(!rejected.semantic_road_checked, "{change}");
+            assert_ne!(
+                rejected.tier,
+                JudgementTier::HighConfidenceReady,
+                "{change}"
+            );
+        }
+
         let road = &live.roads[1];
         assert_eq!(road.class, RoadClass::SemanticObserved);
         assert!(road.attested_by.as_ref().unwrap().is_tool());
@@ -3126,7 +3347,7 @@ mod tests {
             project_revision: None,
             target_value: Some(0x28),
             stale: false,
-            attested_by: Some(Attestation::tool("fixture-watch", "1.0.0").unwrap()),
+            attested_by: Some(Attestation::tool(tool_names::WATCH_PROMOTE, "1.0.0").unwrap()),
         };
         cat.record_live_observation(
             goal_id,

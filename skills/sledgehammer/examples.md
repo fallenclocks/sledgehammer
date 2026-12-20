@@ -202,7 +202,7 @@ sledgehammer-discover goals approval-request \
   --summary "Watchpoint-confirmed f32 health field at PlayerCharacter+0x130 with unique FieldInsn." \
   --json
 
-# 3. Wait for the human maintainer to click Approve in Desktop (or run `goals approval-decide --all-clear`)
+# 3. Wait for individual review in Desktop. A watchpoint alone cannot qualify for --all-clear.
 sledgehammer-discover goals approvals \
   --project .sledgehammer-local/minirpg/project \
   --wait --timeout-secs 600 --json

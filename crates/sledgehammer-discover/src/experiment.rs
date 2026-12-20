@@ -25,9 +25,13 @@ struct Prediction {
 struct Locked {
     prediction: Prediction,
     known_traces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_revision: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Trial {
     schema: String,
@@ -91,6 +95,23 @@ fn validate(found: &Import, p: &Prediction) -> Result<(), String> {
 /// # Errors
 /// Insufficient evidence, invalid rival or invalid prediction.
 pub fn freeze(found: &Import, bytes: &[u8]) -> Result<Value, String> {
+    freeze_scoped(found, bytes, None)
+}
+
+pub(crate) fn freeze_for_goal(
+    found: &Import,
+    bytes: &[u8],
+    goal: &str,
+    revision: &str,
+) -> Result<Value, String> {
+    freeze_scoped(found, bytes, Some((goal, revision)))
+}
+
+fn freeze_scoped(
+    found: &Import,
+    bytes: &[u8],
+    scope: Option<(&str, &str)>,
+) -> Result<Value, String> {
     let prediction: Prediction = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     validate(found, &prediction)?;
     let mut known_traces: Vec<_> = found
@@ -101,6 +122,8 @@ pub fn freeze(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     let frozen = Locked {
         prediction,
         known_traces,
+        goal_id: scope.map(|(goal, _)| goal.to_owned()),
+        project_revision: scope.map(|(_, revision)| revision.to_owned()),
     };
     Ok(
         json!({"schema":"sledgehammer.experiment/1","commitment":file_sha256(&encode(&frozen)?),"frozen":frozen,"test":[],"labels":[]}),
@@ -115,11 +138,35 @@ pub fn evaluate(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     if doc["schema"] == 1 {
         return comparison::evaluate(found, bytes);
     }
+    evaluate_frozen(found, bytes, None).map(|(report, _, _)| report)
+}
+
+pub(crate) fn evaluate_for_goal(
+    found: &Import,
+    bytes: &[u8],
+    goal: &str,
+    revision: &str,
+) -> Result<(Value, Vec<String>, String), String> {
+    evaluate_frozen(found, bytes, Some((goal, revision)))
+}
+
+fn evaluate_frozen(
+    found: &Import,
+    bytes: &[u8],
+    scope: Option<(&str, &str)>,
+) -> Result<(Value, Vec<String>, String), String> {
     let mut trial: Trial = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if trial.schema != "sledgehammer.experiment/1"
         || file_sha256(&encode(&trial.frozen)?) != trial.commitment
     {
         return Err("experiment schema or commitment mismatch".into());
+    }
+    if let Some((goal, revision)) = scope {
+        if trial.frozen.goal_id.as_deref() != Some(goal)
+            || trial.frozen.project_revision.as_deref() != Some(revision)
+        {
+            return Err(format!("experiment was not frozen for goal '{goal}' on this project revision; freeze a new prediction before collecting test recordings"));
+        }
     }
     if trial
         .test
@@ -129,6 +176,9 @@ pub fn evaluate(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     {
         return Err("use fresh test recordings and test labels only".into());
     }
+    // Serialize the typed trial before merging training labels into the test set.
+    // This binds every label field, including defaulted uncertainty, to the review.
+    let trial_sha256 = file_sha256(&encode(&trial)?);
     let p = trial.frozen.prediction;
     validate(found, &p)?;
     let mut plan = json!(p.training);
@@ -140,5 +190,5 @@ pub fn evaluate(found: &Import, bytes: &[u8]) -> Result<Value, String> {
     let mut result = comparison::evaluate(found, &encode(&plan)?)?;
     result["experiment"] = json!({"hypothesis":p.hypothesis,"alternative":p.alternative,
         "falsifier":p.falsifier,"commitment":trial.commitment,"input_sha256":file_sha256(bytes)});
-    Ok(result)
+    Ok((result, trial.test, trial_sha256))
 }
