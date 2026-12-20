@@ -605,13 +605,9 @@ fn read_screen_reads_twice_agrees_on_a_known_screen_and_journals_digests() {
     );
     assert_eq!(out["reads"].as_array().unwrap().len(), 2);
     assert!((out["cost_usd"].as_f64().unwrap() - 0.0008).abs() < 1e-9);
-    // The latest picture goes to the model as an image; no full path of the PC does.
-    assert_eq!(r["content"][1]["type"], "image");
-    assert_eq!(r["content"][1]["mimeType"], "image/jpeg");
-    assert!(r["content"][1]["data"]
-        .as_str()
-        .unwrap()
-        .starts_with("/9j/"));
+    // Pictures are sent only to the screens helper.
+    assert_eq!(r["content"].as_array().unwrap().len(), 1);
+    assert!(!r.to_string().contains("/9j/"));
     assert!(out.get("jpeg_base64").is_none());
     let text = r["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -741,7 +737,9 @@ fn waiting_for_a_known_screen_sends_nothing_but_pictures() {
 
     // A screen that stays unknown: the wait ends, and nothing is confirmed.
     fx.game.with(|w| w.screen = "loading");
-    let out = fx.ok("read_screen", &json!({ "wait_for_known_s": 3 }));
+    let reply = fx.call("read_screen", &json!({ "wait_for_known_s": 3 }));
+    assert!(!reply.to_string().contains("/9j/"));
+    let out = &reply["structuredContent"];
     assert_eq!(out["agreed"], false, "{out}");
     assert_eq!(out["state"], "unknown", "{out}");
     let why = fx.refused("session_confirm", &json!({ "state": "title" }));
@@ -750,10 +748,53 @@ fn waiting_for_a_known_screen_sends_nothing_but_pictures() {
 }
 
 #[test]
+fn failed_helper_returns_neither_an_image_nor_failure_details() {
+    let mut fx = world("invalid-read");
+    fs::write(fx.run_dir().join("fake-claude").join("screens"),
+        "200 30 30 {\"state\":\"private-state\",\"confidence\":\"invalid\",\"values\":[],\"hazards\":[]}\n").unwrap();
+    let reply = fx.call("read_screen", &json!({}));
+    assert_eq!(
+        reply["structuredContent"]["reads"][0]["outcome"], "no_answer",
+        "{reply}"
+    );
+    let log = fs::read_to_string(fx.run.journal().path()).unwrap();
+    for private in ["private-state", "$.confidence", "/9j/", "jpeg_base64"] {
+        assert!(!reply.to_string().contains(private) && !log.contains(private));
+    }
+}
+
+#[test]
+fn hazard_survives_a_failed_helper_journal_append() {
+    let mut fx = world("hazard-journal");
+    fx.game.with(|w| w.screen = "online");
+    // The outer call, screen step and helper start are recorded. The helper end fails.
+    let seq = fx.journal().last().unwrap().seq + 4;
+    fx.server
+        .set_autopilot_crash_at(Some(journal::CrashAt { seq, torn: false }));
+    let result = fx.call("read_screen", &json!({}));
+    assert_eq!(result["isError"], true);
+    assert!(!result.to_string().contains("/9j/"));
+    fx.server.set_autopilot_crash_at(None);
+    assert_eq!(fx.helper_runs(), 1);
+    for tool in [
+        "live_session_start",
+        "run_recipe",
+        "harvest_registries",
+        "session_act",
+    ] {
+        let why = fx.refused(tool, &json!({}));
+        assert!(why.contains("online_prompt"), "{tool}: {why}");
+    }
+    assert!(!fx.game.input_sent());
+}
+
+#[test]
 fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     let mut fx = world("hazard");
     fx.game.with(|w| w.screen = "online");
-    let out = fx.ok("read_screen", &json!({}));
+    let reply = fx.call("read_screen", &json!({}));
+    assert!(!reply.to_string().contains("/9j/"));
+    let out = &reply["structuredContent"];
     assert_eq!(out["hazards"], json!(["online_prompt"]), "{out}");
     assert_eq!(out["agreed"], false);
     assert_eq!(out["live_session"]["ended"], true, "{out}");
@@ -795,7 +836,9 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
         w.screen = "online";
         w.gone_after_shots = Some(1);
     });
-    let out = fx.ok("read_screen", &json!({}));
+    let reply = fx.call("read_screen", &json!({}));
+    assert!(!reply.to_string().contains("/9j/"));
+    let out = &reply["structuredContent"];
     assert_eq!(out["hazards"], json!(["online_prompt"]), "{out}");
     assert_eq!(out["agreed"], false);
     // The game no longer answers `end`; the driver still ends the session (the

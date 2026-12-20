@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{helpers_for_mission, ModelBackend};
 use sledgehammer_autopilot::helper::HelperAnswer;
 use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status, HAZARD_STEP};
-use sledgehammer_autopilot::lead::call_helper_in;
+use sledgehammer_autopilot::lead::call_helper_observed;
 use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::mission::Backend;
 use sledgehammer_autopilot::screen::{
@@ -63,7 +63,7 @@ pub(crate) struct ScreenGate {
     /// The state `read_screen` agreed on for the latest picture, with its game process.
     confirmable: Option<(u64, String)>,
     /// The hazards that ended the live session; every later live tool is refused.
-    hazard: Option<String>,
+    pub(crate) hazard: Option<String>,
     /// Helper calls made, for their IDs.
     calls: u64,
     /// While a mutation check holds a test value in the game, a hazard a read sees does
@@ -116,14 +116,35 @@ fn pid_of(session: &mut Session) -> Result<u64, String> {
         })
 }
 
-/// A picture's name as the game gave it, never a full path of the PC.
-fn file_name(file: &str) -> String {
-    let rooted = file.starts_with(['/', '\\']) || file.get(1..2) == Some(":");
-    if rooted {
-        file.rsplit(['/', '\\']).next().unwrap_or("").to_owned()
-    } else {
-        file.to_owned()
+// Treat identifiers as relative on both hosts. Never turn an absolute path
+// or a device name supplied by the game into a directed-session look.
+fn file_name(file: &str) -> Result<String, String> {
+    if file.len() > 256
+        || file.chars().any(char::is_control)
+        || file.contains([':', '<', '>', '"', '|', '?', '*'])
+        || file.split(['/', '\\']).any(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            part.is_empty()
+                || part.ends_with(['.', ' '])
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+                )
+                || ["COM", "LPT"].iter().any(|prefix| {
+                    stem.strip_prefix(prefix).is_some_and(|n| {
+                        n.chars().count() == 1 && "0123456789\u{b9}\u{b2}\u{b3}".contains(n)
+                    })
+                })
+        })
+    {
+        return Err("invalid relative screen picture ID".into());
     }
+    Ok(file.replace('\\', "/"))
 }
 
 /// The live link and the run's journal, as a double read needs them.
@@ -135,6 +156,7 @@ struct LiveEyes<'a> {
     redact: bool,
     calls: &'a mut u64,
     stamp: u64,
+    observed: Vec<String>,
 }
 
 impl Eyes for LiveEyes<'_> {
@@ -144,7 +166,7 @@ impl Eyes for LiveEyes<'_> {
             .live_screenshot(&json!({ "label": "read-screen" }))?;
         let text = |key: &str| shot.get(key).and_then(Value::as_str).unwrap_or("");
         Ok(Picture {
-            file: file_name(text("file")),
+            file: file_name(text("file"))?,
             jpeg_base64: text("jpeg_base64").to_owned(),
             blank: shot.get("blank").and_then(Value::as_bool) == Some(true),
         })
@@ -157,13 +179,22 @@ impl Eyes for LiveEyes<'_> {
             self.model,
             picture,
         );
-        call_helper_in(
+        call_helper_observed(
             self.mode.journal(),
             LIVE_STAGE,
             self.redact,
             self.backend,
             &call,
             READ_TIMEOUT,
+            |answer| {
+                if let Some(read) = answer
+                    .answer
+                    .as_ref()
+                    .and_then(|a| screen::Read::parse(a).ok())
+                {
+                    self.observed = read.hazards;
+                }
+            },
         )
     }
 
@@ -209,7 +240,7 @@ impl GoalsServer {
         if self.autopilot.is_none() || !self.advertises(name) {
             return Ok(());
         }
-        let live_tool = name.starts_with("live_") || name.starts_with("session_") || name == TOOL;
+        let live_tool = crate::autopilot::hazard_blocks(name);
         if let Some(seen) = &self.screen.hazard {
             if live_tool {
                 return Err(format!(
@@ -345,21 +376,31 @@ impl GoalsServer {
             redact,
             calls: &mut self.screen.calls,
             stamp: sledgehammer_autopilot::now_ms(),
+            observed: Vec::new(),
         };
         let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait));
         // A game that no longer answers counts as another process: nothing is confirmed,
         // and a hazard the reads saw still ends the session.
-        let same_process = pid_of(eyes.session).ok() == Some(pid);
+        let same_process = waited.is_ok() && pid_of(eyes.session).ok() == Some(pid);
         let waited = match waited {
             Ok(w) => w,
-            Err(e) => {
+            Err(_) => {
+                let hazards = eyes.observed;
                 self.screen.confirmable = None;
-                let _ = self.screen_journal(NewEntry::ending(&started, Status::Failed).note(&e));
-                return Err(e);
+                if !hazards.is_empty() {
+                    self.screen.deferred.extend(hazards);
+                    if !self.screen.defer_hazard {
+                        self.settle_deferred_hazard();
+                    }
+                }
+                let reason = "screen read interrupted or failed; nothing confirmed";
+                let _ =
+                    self.screen_journal(NewEntry::ending(&started, Status::Failed).note(reason));
+                return Err(reason.into());
             }
         };
         let verdict = &waited.last.verdict;
-        let mut out = waited.to_json(false);
+        let mut out = waited.to_json();
         if verdict.agreed && same_process {
             self.screen.known_pid = Some(pid);
             self.screen.confirmable = Some((pid, verdict.state.clone()));
@@ -383,8 +424,8 @@ impl GoalsServer {
         }
         // The last picture is the directed session's latest look.
         if let Some(session) = self.live_session.as_mut() {
-            if let Err(e) = session.directed_looked(&waited.last.latest.file) {
-                out["session_error"] = json!(e);
+            if session.directed_looked(&waited.last.latest.file).is_err() {
+                out["session_error"] = json!("could not record the latest look");
             }
         }
         let hazards = verdict.hazards.clone();
@@ -437,11 +478,13 @@ impl GoalsServer {
                     },
                     waited.rounds,
                     waited.cost_usd,
-                    out["why"].as_str().unwrap_or("")
+                    if verdict.hazards.is_empty() {
+                        "screen check"
+                    } else {
+                        "hazard"
+                    }
                 )),
         )?;
-        // The latest picture also goes to the model, as an image.
-        out["jpeg_base64"] = json!(waited.last.latest.jpeg_base64);
         Ok(out)
     }
 
@@ -498,13 +541,23 @@ mod tests {
 
     #[test]
     fn a_picture_keeps_its_name_and_never_a_folder_of_the_pc() {
-        assert_eq!(
-            file_name("frames/s-000001-read-screen.jpg"),
-            "frames/s-000001-read-screen.jpg"
-        );
-        assert_eq!(file_name("C:\\run\\frames\\s-1.jpg"), "s-1.jpg");
-        assert_eq!(file_name("/tmp/run/s-1.jpg"), "s-1.jpg");
-        assert_eq!(file_name("\\\\host\\share\\s-1.jpg"), "s-1.jpg");
+        assert_eq!(file_name(r"frames\s-1.jpg").unwrap(), "frames/s-1.jpg");
+        for name in [
+            "",
+            "a//b",
+            "a/./b",
+            "../x",
+            r"frames\..\x",
+            "NUL.jpg",
+            "a/COM1.jpg",
+            r"frames\lpt2",
+            "x:stream",
+            r"C:\run\s.jpg",
+            "/tmp/run/s.jpg",
+            r"\\host\share\s.jpg",
+        ] {
+            assert!(file_name(name).is_err(), "{name}");
+        }
     }
 
     #[test]

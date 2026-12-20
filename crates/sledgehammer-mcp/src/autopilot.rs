@@ -477,6 +477,15 @@ fn is_live_tool(name: &str) -> bool {
         || name == sledgehammer_autopilot::harvest::HARVEST_TOOL
 }
 
+/// Cleanup remains available even when a hazard ended the run.
+pub(crate) fn hazard_blocks(name: &str) -> bool {
+    is_live_tool(name) && !is_cleanup(name)
+}
+
+fn is_cleanup(name: &str) -> bool {
+    matches!(name, "live_session_end" | "session_end" | "live_end")
+}
+
 /// Whether a call starts its own game and so needs no live session up: the harvest tool,
 /// and `run_recipe` with a recipe made of harvest steps alone (the format keeps those apart
 /// from every other step).
@@ -694,6 +703,12 @@ impl GoalsServer {
         } else {
             "unknown_tool".to_owned()
         };
+        let hazard = self
+            .screen
+            .hazard
+            .as_ref()
+            .filter(|_| hazard_blocks(name))
+            .map(|seen| format!("read_screen saw {seen} on screen; further live work is blocked"));
         let started = match mode.journal.append(
             NewEntry::new(line.stage, line.step, Status::Started)
                 .tool(&journal_name)
@@ -702,16 +717,21 @@ impl GoalsServer {
         ) {
             Ok(e) => e,
             Err(e) => {
+                if is_cleanup(name) {
+                    self.shutdown_live();
+                }
+                let why = hazard.unwrap_or_else(|| format!("the run journal cannot be written ({e}); end your session so the harness can resume the run"));
                 return Checked {
-                    result: error_result(&format!(
-                        "the run journal cannot be written ({e}), so nothing ran; end your session so the harness can resume the run"
-                    )),
+                    result: error_result(&why),
                     status: Status::Failed,
                     refused_by: None,
-                }
+                };
             }
         };
 
+        if let Some(why) = hazard {
+            return Self::refuse(mode, &started, &why, line, "screen_gate");
+        }
         if name != "autopilot_status" {
             let halt = match mode.halt() {
                 Ok(h) => h,
@@ -719,7 +739,7 @@ impl GoalsServer {
                     reason: format!("the run journal cannot be read: {e}"),
                 }),
             };
-            if let Some(halt) = halt {
+            if let Some(halt) = halt.filter(|_| !is_cleanup(name)) {
                 let verb = if halt.is_pause() { "paused" } else { "stopped" };
                 let text = format!(
                     "the run is {verb}: {}. Nothing ran. End your session now; {}",
@@ -833,7 +853,7 @@ impl GoalsServer {
         if let Some(note) = ran.note {
             end = end.note(note);
         } else if status != Status::Done {
-            if !line.texts {
+            if !line.texts || name == "read_screen" {
                 end = end.note(status.as_str());
             } else if let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) {
                 end = end.note(text);

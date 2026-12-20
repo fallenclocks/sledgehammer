@@ -355,29 +355,19 @@ impl PictureRead {
         matches!(&self.outcome, ReadOutcome::Read(r) if r.hazards.is_empty())
     }
 
-    /// As JSON; the values only with `with_values`.
+    /// Per-picture diagnostics never expose individual readings.
     #[must_use]
-    pub fn to_json(&self, with_values: bool) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut v = json!({ "picture": self.file });
         match &self.outcome {
             ReadOutcome::Read(r) => {
                 v["outcome"] = json!("answer");
-                v["state"] = json!(r.state);
                 v["confidence"] = json!(r.confidence);
                 v["hazards"] = json!(r.hazards);
-                if with_values {
-                    v["values"] = r.values.iter().map(SeenValue::to_json).collect();
-                }
             }
             ReadOutcome::Blank => v["outcome"] = json!("blank"),
-            ReadOutcome::NoAnswer(why) => {
-                v["outcome"] = json!("no_answer");
-                v["reason"] = json!(why);
-            }
-            ReadOutcome::Refused(why) => {
-                v["outcome"] = json!("refused");
-                v["reason"] = json!(why);
-            }
+            ReadOutcome::NoAnswer(_) => v["outcome"] = json!("no_answer"),
+            ReadOutcome::Refused(_) => v["outcome"] = json!("refused"),
         }
         if let Some(c) = self.cost_usd {
             v["cost_usd"] = json!(c);
@@ -407,12 +397,7 @@ pub struct Verdict {
 /// Compares two reads of the value `ask`.
 fn same_value(ask: &AskValue, a: &SeenValue, b: &SeenValue) -> Result<(), String> {
     let ty = ask.ty.as_deref();
-    let differ = || {
-        format!(
-            "value {} reads {:?} in one picture and {:?} in the other",
-            ask.id, a.shown, b.shown
-        )
-    };
+    let differ = || format!("the two reads disagree on value {}", ask.id);
     if let Some(ty) = ty.filter(|t| INTEGER_TYPES.contains(t) || FLOAT_TYPES.contains(t)) {
         let (Some(x), Some(y)) = (a.number, b.number) else {
             return Err(format!(
@@ -429,7 +414,7 @@ fn same_value(ask: &AskValue, a: &SeenValue, b: &SeenValue) -> Result<(), String
             };
             for n in [x, y] {
                 if n.fract() != 0.0 || n < lo || n > hi {
-                    return Err(format!("value {} reads {n}, which is no {ty}", ask.id));
+                    return Err(format!("value {} is no {ty}", ask.id));
                 }
             }
             return if x == y { Ok(()) } else { Err(differ()) };
@@ -489,11 +474,8 @@ pub fn judge(ask: &Ask, reads: &[PictureRead]) -> Verdict {
         v
     };
     for r in reads {
-        if let ReadOutcome::Refused(why) = &r.outcome {
-            return not(
-                out,
-                format!("the screens helper refused to read {}: {why}. It is not asked again in this call", r.file),
-            );
+        if let ReadOutcome::Refused(_) = &r.outcome {
+            return not(out, "the screens helper refused the read".into());
         }
     }
     if !out.hazards.is_empty() {
@@ -502,16 +484,13 @@ pub fn judge(ask: &Ask, reads: &[PictureRead]) -> Verdict {
     }
     for r in reads {
         match &r.outcome {
-            ReadOutcome::NoAnswer(why) => {
-                return not(
-                    out,
-                    format!("the screens helper gave no answer for {}: {why}", r.file),
-                )
+            ReadOutcome::NoAnswer(_) => {
+                return not(out, "the screens helper gave no usable answer".into())
             }
             ReadOutcome::Blank => {
                 return not(
                     out,
-                    format!("{} is one flat colour (a black or loading screen, or a game in exclusive full screen): it reads as unknown and was not sent", r.file),
+                    "the picture is one flat colour and was not sent".into(),
                 )
             }
             _ => {}
@@ -525,41 +504,30 @@ pub fn judge(ask: &Ask, reads: &[PictureRead]) -> Verdict {
     };
     let (sa, sb) = (listed(ask, a), listed(ask, b));
     if sa != sb {
-        return not(
-            out,
-            format!("the two reads disagree on the state: {sa} and then {sb}"),
-        );
+        return not(out, "the two reads disagree on the state".into());
     }
     if sa == UNKNOWN {
-        let mut named: Vec<&str> = [a, b]
-            .iter()
-            .map(|r| r.state.as_str())
-            .filter(|s| *s != UNKNOWN)
-            .collect();
-        named.dedup();
-        let extra = if named.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " (the helper named {}, which is no listed state)",
-                named.join(" and ")
-            )
-        };
         return not(
             out,
-            format!("both reads say the screen is none of the listed states{extra}"),
+            "both reads say the screen is none of the listed states".into(),
         );
     }
     if confidence < MIN_CONFIDENCE {
         return not(
             out,
-            format!("both reads say {sa}, but one is only {confidence:.2} sure; {MIN_CONFIDENCE} is needed"),
+            format!("one read is only {confidence:.2} sure; {MIN_CONFIDENCE} is needed"),
         );
     }
     for v in &ask.values {
         let (Some(x), Some(y)) = (a.value(&v.id), b.value(&v.id)) else {
             return not(out, format!("value {} was not read in both pictures", v.id));
         };
+        if [a, b]
+            .iter()
+            .any(|r| r.values.iter().filter(|item| item.id == v.id).count() != 1)
+        {
+            return not(out, "a requested value appeared more than once".into());
+        }
         if let Err(why) = same_value(v, x, y) {
             return not(out, why);
         }
@@ -567,7 +535,17 @@ pub fn judge(ask: &Ask, reads: &[PictureRead]) -> Verdict {
     out.values = ask
         .values
         .iter()
-        .filter_map(|v| b.value(&v.id).cloned())
+        .filter_map(|v| {
+            let first = a.value(&v.id)?;
+            let mut value = b.value(&v.id)?.clone();
+            if first.shown != value.shown && value.number.is_some() {
+                value.shown.clear();
+            }
+            if first.unit != value.unit {
+                value.unit.clear();
+            }
+            Some(value)
+        })
         .collect();
     out.state = sa.to_owned();
     out.agreed = true;
@@ -594,7 +572,7 @@ pub trait Eyes {
     /// model problem is an answer of its own.
     fn read(&mut self, ask: &Ask, picture: &Picture) -> Result<HelperAnswer, String>;
 
-    /// Asked before every further double read of a wait: `Err` ends the wait with the
+    /// Asked before each capture and helper dispatch. An error ends the wait with the
     /// reason (the run's stop rules, the owner's flags).
     ///
     /// # Errors
@@ -616,19 +594,24 @@ pub fn read_once(ask: &Ask, eyes: &mut dyn Eyes, picture: &Picture) -> Result<Pi
             cost_usd: None,
         });
     }
-    let answer = eyes.read(ask, picture)?;
+    eyes.keep_waiting()?;
+    let answer = eyes
+        .read(ask, picture)
+        .map_err(|_| "the screen helper call failed")?;
     let outcome = match answer.outcome {
         Outcome::Answer => match answer.answer.as_ref().map(Read::parse) {
-            Some(Ok(read)) => ReadOutcome::Read(read),
-            Some(Err(why)) => ReadOutcome::NoAnswer(why),
-            None => ReadOutcome::NoAnswer("the answer is empty".into()),
+            Some(Ok(mut read)) => {
+                if !ask.is_state(&read.state) {
+                    read.state = UNKNOWN.into();
+                }
+                read.values
+                    .retain(|v| ask.values.iter().any(|requested| requested.id == v.id));
+                ReadOutcome::Read(read)
+            }
+            _ => ReadOutcome::NoAnswer("invalid screen answer".into()),
         },
-        Outcome::NoAnswer => {
-            ReadOutcome::NoAnswer(answer.reason.clone().unwrap_or_else(|| "no answer".into()))
-        }
-        Outcome::Refused => {
-            ReadOutcome::Refused(answer.reason.clone().unwrap_or_else(|| "refused".into()))
-        }
+        Outcome::NoAnswer => ReadOutcome::NoAnswer("no answer".into()),
+        Outcome::Refused => ReadOutcome::Refused("refused".into()),
     };
     Ok(PictureRead {
         file: picture.file.clone(),
@@ -673,7 +656,8 @@ impl DoubleRead {
 /// # Errors
 /// A picture cannot be taken, or [`Eyes::read`] failed.
 pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String> {
-    let first = eyes.shoot()?;
+    eyes.keep_waiting()?;
+    let first = eyes.shoot().map_err(|_| "screen capture failed")?;
     let taken = Instant::now();
     let read = read_once(ask, eyes, &first)?;
     let mut reads = vec![read];
@@ -686,7 +670,8 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
         });
     }
     std::thread::sleep(MIN_GAP.saturating_sub(taken.elapsed()));
-    let second = eyes.shoot()?;
+    eyes.keep_waiting()?;
+    let second = eyes.shoot().map_err(|_| "screen capture failed")?;
     reads.push(read_once(ask, eyes, &second)?);
     let verdict = judge(ask, &reads);
     Ok(DoubleRead {
@@ -710,10 +695,9 @@ pub struct Waited {
 }
 
 impl Waited {
-    /// The answer of `read_screen` and of the `read-screen` command; per-read values only
-    /// with `read_values`.
+    /// Only an agreed verdict can disclose values.
     #[must_use]
-    pub fn to_json(&self, read_values: bool) -> Value {
+    pub fn to_json(&self) -> Value {
         let v = &self.last.verdict;
         let mut out = json!({
             "state": v.state,
@@ -723,12 +707,12 @@ impl Waited {
             "hazards": v.hazards,
             "why": v.why,
             "pictures": self.last.reads.iter().map(|r| r.file.as_str()).collect::<Vec<_>>(),
-            "reads": self.last.reads.iter().map(|r| r.to_json(read_values)).collect::<Vec<_>>(),
+            "reads": self.last.reads.iter().map(PictureRead::to_json).collect::<Vec<_>>(),
             "rounds": self.rounds,
             "cost_usd": self.cost_usd,
         });
-        if let Some(why) = &self.stopped {
-            out["stopped"] = json!(why);
+        if self.stopped.is_some() {
+            out["stopped"] = json!("the run stopped waiting");
         }
         out
     }
@@ -954,6 +938,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     let last = if count == 2 {
         double_read(&ask, &mut eyes)?
     } else {
+        eyes.keep_waiting()?;
         let picture = eyes.shoot()?;
         let read = read_once(&ask, &mut eyes, &picture)?;
         let reads = vec![read];
@@ -970,7 +955,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         cost_usd: cost,
         stopped: None,
     };
-    let mut out = waited.to_json(true);
+    let mut out = waited.to_json();
     out["schema"] = json!(READ_SCREEN_OUTPUT_SCHEMA);
     out["model"] = json!(m.model.screens);
     out["directions"] = json!({ "id": d.id, "version": d.version });

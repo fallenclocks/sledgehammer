@@ -213,6 +213,11 @@ fn an_answer_off_its_schema_is_no_answer_and_a_refusal_is_never_asked_again() {
     .unwrap();
     assert_eq!(off.outcome, Outcome::NoAnswer);
     assert!(off.reason.unwrap().contains("$.confidence"));
+    let log = fs::read_to_string(run.journal().path()).unwrap();
+    assert!(
+        !log.contains("$.confidence"),
+        "helper failure details must stay private"
+    );
     let refused = call_helper(
         &run,
         backend.as_ref(),
@@ -353,7 +358,7 @@ fn reads_that_differ_confirm_nothing_and_say_why() {
     let ok = |state: &str, c: f64, m: f64| answer(state, c, &json!([money(m)]), &json!([]));
     let (agreed, why) = verdict_of(&a, ok("world", 0.95, 5.0), ok("map", 0.95, 5.0));
     assert!(
-        !agreed && why.contains("disagree on the state: world and then map"),
+        !agreed && why.contains("disagree on the state") && !why.contains("world"),
         "{why}"
     );
     let (agreed, why) = verdict_of(&a, ok("world", 0.95, 1250.0), ok("world", 0.95, 1280.0));
@@ -386,7 +391,7 @@ fn reads_that_differ_confirm_nothing_and_say_why() {
     // A screen the list does not hold is unknown, whatever the helper called it.
     let (agreed, why) = verdict_of(&a, ok("inventory", 0.99, 5.0), ok("inventory", 0.99, 5.0));
     assert!(
-        !agreed && why.contains("none of the listed states") && why.contains("inventory"),
+        !agreed && why.contains("none of the listed states") && !why.contains("inventory"),
         "{why}"
     );
     let (agreed, _) = verdict_of(&a, ok("unknown", 0.99, 5.0), ok("unknown", 0.99, 5.0));
@@ -473,7 +478,7 @@ fn a_wait_reads_again_until_the_screen_is_known_and_stops_when_told() {
         t0.elapsed() >= Duration::from_secs(4),
         "two pauses between three rounds"
     );
-    let out = waited.to_json(false);
+    let out = waited.to_json();
     assert_eq!(out["pictures"], json!(["s4.jpg", "s5.jpg"]));
     assert_eq!(out["rounds"], 3);
     assert!(out["reads"][0].get("values").is_none());
@@ -483,12 +488,44 @@ fn a_wait_reads_again_until_the_screen_is_known_and_stops_when_told() {
     let waited = wait_for_known(&a, &mut eyes, Duration::ZERO).unwrap();
     assert_eq!((waited.rounds, waited.last.verdict.agreed), (1, false));
 
-    // The run's flags end a wait.
+    // A stop between capture and dispatch keeps the second picture local.
     let mut eyes = Scripted::new(pictures, vec![unknown(); 6]);
     eyes.stop_after = Some(2);
-    let waited = wait_for_known(&a, &mut eyes, Duration::from_secs(60)).unwrap();
-    assert_eq!(waited.rounds, 1);
-    assert_eq!(waited.stopped.as_deref(), Some("the owner paused the run"));
+    assert!(wait_for_known(&a, &mut eyes, Duration::from_secs(60)).is_err());
+    assert_eq!(eyes.reads, 1);
+}
+
+#[test]
+fn a_single_round_checks_before_capture_and_before_each_send() {
+    for stop in 0..=2 {
+        let mut eyes = Scripted::new(
+            two([WORLD, WORLD]),
+            vec![answer("world", 0.95, &json!([]), &json!([])); 2],
+        );
+        eyes.stop_after = Some(stop);
+        assert!(wait_for_known(&ask(&[]), &mut eyes, Duration::ZERO).is_err());
+        assert_eq!(eyes.shots.len(), stop);
+        assert_eq!(eyes.reads, usize::from(stop == 2));
+    }
+}
+
+#[test]
+fn individual_readings_and_unrequested_data_stay_private() {
+    let values = |n| json!([money(n),{"id":"unasked","shown":"secret","unit":"","number":null}]);
+    let mut eyes = Scripted::new(
+        two([WORLD, WORLD]),
+        vec![
+            answer("world", 0.95, &values(123456.0), &json!([])),
+            answer("world", 0.95, &values(987654.0), &json!([])),
+        ],
+    );
+    let out = wait_for_known(&ask(&["player.money"]), &mut eyes, Duration::ZERO)
+        .unwrap()
+        .to_json();
+    assert_eq!(out["agreed"], false);
+    for forbidden in ["123456", "987654", "unasked", "secret", "/9j/"] {
+        assert!(!out.to_string().contains(forbidden), "{out}");
+    }
 }
 
 #[test]
@@ -598,7 +635,7 @@ fn the_owners_check_reads_two_pictures_as_a_double_read_and_needs_yes() {
     );
     assert_eq!(v["pictures"], json!(["menu-1.jpg", "menu-2.jpg"]));
     assert_eq!(v["values"][0]["number"], 1250.0);
-    assert_eq!(v["reads"][1]["values"][0]["id"], "player.money");
+    assert!(v["reads"][1].get("values").is_none());
     assert_eq!(v["directions"], json!({ "id": "mini", "version": 3 }));
     assert!((v["cost_usd"].as_f64().unwrap() - 0.0008).abs() < 1e-9);
     assert!(c.control.join("1.args").exists() && !c.control.join("2.args").exists());
@@ -614,7 +651,9 @@ fn the_owners_check_reads_two_pictures_as_a_double_read_and_needs_yes() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["agreed"], false);
-    assert_eq!(v["reads"][0]["state"], "title");
+    assert_eq!(v["state"], "unknown");
+    assert!(v["reads"][0].get("state").is_none());
+    assert!(!v.to_string().contains("player.money"));
     assert!(v["why"]
         .as_str()
         .unwrap()

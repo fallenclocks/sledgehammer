@@ -375,6 +375,23 @@ pub fn call_helper_in(
     call: &HelperCall,
     timeout: Duration,
 ) -> Result<HelperAnswer, String> {
+    call_helper_observed(journal, stage, redact, backend, call, timeout, |_| {})
+}
+
+/// Observe a helper result before recording it, so a failed journal append cannot
+/// hide a screen hazard from the live session driver.
+///
+/// # Errors
+/// See [`call_helper_in`]. A failed append still fails the call.
+pub fn call_helper_observed(
+    journal: &journal::Journal,
+    stage: &str,
+    redact: bool,
+    backend: &dyn ModelBackend,
+    call: &HelperCall,
+    timeout: Duration,
+    observe: impl FnOnce(&HelperAnswer),
+) -> Result<HelperAnswer, String> {
     call.check()?;
     let input = if redact {
         helper::redact_value(&call.input, &helper::user_names())
@@ -400,8 +417,12 @@ pub fn call_helper_in(
         input,
         timeout,
     });
+    observe(&answer);
     let (status, note) = match answer.outcome {
         Outcome::Answer => (Status::Done, format!("call {}: answer", call.id)),
+        Outcome::NoAnswer if call.helper == helper::READ_SCREEN_HELPER => {
+            (Status::Failed, format!("call {}: no_answer", call.id))
+        }
         Outcome::NoAnswer => (
             Status::Failed,
             format!(
