@@ -265,14 +265,18 @@ fn a_supervised_verdict_needs_a_session_the_owner_said_yes_to() {
 #[test]
 fn saves_are_listed_and_restored_from_the_command_line() {
     let w = World::new("Game.exe");
-    let dir = new_run(&w);
     let saves_dir = w.root.join("docs").join("Saves");
+    w.write_mission(&format!(
+        "[live]\nsave_dirs = [{:?}]\n",
+        saves_dir.display().to_string()
+    ));
+    let dir = new_run(&w);
     fs::create_dir_all(&saves_dir).unwrap();
     fs::write(saves_dir.join("one.sav"), b"first").unwrap();
     let m = saves::backup(
         &dir,
         &[SaveDir {
-            given: "{Documents}/Saves".into(),
+            given: saves_dir.display().to_string(),
             expanded: Ok(saves_dir.clone()),
         }],
         Some(1),

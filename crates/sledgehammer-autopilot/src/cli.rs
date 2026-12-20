@@ -810,11 +810,20 @@ fn saves_command(args: &[String]) -> Result<i32, String> {
                 .backup
                 .clone()
                 .ok_or("saves restore needs --backup <id>")?;
-            let (_, dir) = pick_run(&o)?;
+            let (owner, dir) = pick_run(&o)?;
             let run_mission = Mission::load(&dir.mission_path())?;
+            let folders = saves::KnownFolders::system();
+            let env = |key: &str| std::env::var(key).ok();
+            let dirs = saves::save_dirs(&owner, &folders, &env);
+            if owner.game.exe != run_mission.game.exe
+                || dirs != saves::save_dirs(&run_mission, &folders, &env)
+            {
+                return Err("run and owner missions disagree on game or save folders".into());
+            }
             let restored = saves::restore(
                 &dir,
                 &id,
+                &dirs,
                 &run_mission.exe_name(),
                 &preflight::SystemProcesses,
                 crate::now_ms(),

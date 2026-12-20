@@ -8,27 +8,29 @@
 //!   `{Documents}` (the Documents folder, following a move to OneDrive), `{LocalAppData}`,
 //!   `{SavedGames}`, `%VAR%`, then `{GameDir}` (the install root).
 //! * A save folder that is not there is recorded, not an error: a game that never saved
-//!   has none. A folder that does not expand to an absolute path is recorded the same way.
+//!   has none. An unresolved folder refuses the backup.
 //! * A backup over [`MAX_BACKUP_BYTES`] refuses the launch before anything is copied.
 //! * `sledgehammer-autopilot saves list` shows the backups; `saves restore --backup <id>`
-//!   copies one back. A restore refuses while the game runs, moves every file it would
+//!   copies one back. A restore refuses while the game runs, copies every file it would
 //!   overwrite into `<run>/saves/<backup-id>.replaced-<time>/` first, and checks every
 //!   SHA-256 of the backup before it starts and of the restored files after.
 //!
 //! No MCP tool restores saves. Saves never leave the run folder: the content check
 //! refuses them in a push ([`crate::fence::content_check`]).
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::mission::{looks_absolute, Mission};
 use crate::preflight::ProcessList;
-use crate::rundir::{read_limited, run_id, write_json_atomic, RunDir};
+use crate::rundir::{read_limited, run_id, RunDir};
 
 /// Schema identifier of a backup's manifest.
 pub const SAVE_BACKUP_SCHEMA: &str = "sledgehammer.autopilot-save-backup/1";
@@ -271,6 +273,41 @@ struct Walked {
     size: u64,
 }
 
+// Check every existing component, including ancestors of missing folders.
+// On Windows a junction or other reparse point need not be a symlink.
+fn checked_path(path: &Path, directory: bool) -> Result<bool, String> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("unsafe path: {}", path.display()));
+    }
+    let mut exists = true;
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = match fs::symlink_metadata(part) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                exists = false;
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", part.display())),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(format!("reparse point: {}", part.display()));
+            }
+        }
+        let wrong_type = if part == path && !directory {
+            !meta.is_file()
+        } else {
+            !meta.is_dir()
+        };
+        if wrong_type {
+            return Err(format!("unexpected file type: {}", part.display()));
+        }
+    }
+    Ok(exists)
+}
+
 /// Every regular file below `root`, to [`MAX_DEPTH`]; links are never followed.
 fn walk(root: &Path, budget: &mut usize) -> Result<Vec<Walked>, String> {
     let mut out = Vec::new();
@@ -284,10 +321,16 @@ fn walk(root: &Path, budget: &mut usize) -> Result<Vec<Walked>, String> {
                 .map_err(|e| format!("{}: {e}", entry.path().display()))?;
             let path = entry.path();
             if kind.is_dir() {
-                if depth < MAX_DEPTH {
-                    stack.push((path, depth + 1));
+                if depth >= MAX_DEPTH {
+                    return Err(format!(
+                        "save tree exceeds depth {MAX_DEPTH}: {}",
+                        path.display()
+                    ));
                 }
+                checked_path(&path, true)?;
+                stack.push((path, depth + 1));
             } else if kind.is_file() {
+                checked_path(&path, false)?;
                 if *budget == 0 {
                     return Err(format!(
                         "the save folders hold more than {MAX_BACKUP_FILES} files"
@@ -305,7 +348,13 @@ fn walk(root: &Path, budget: &mut usize) -> Result<Vec<Walked>, String> {
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("/");
+                safe_rel(&rel)?;
+                if join_rel(root, &rel) != path {
+                    return Err("save path cannot be represented in the manifest".into());
+                }
                 out.push(Walked { rel, path, size });
+            } else {
+                return Err(format!("unsupported save entry: {}", path.display()));
             }
         }
     }
@@ -321,12 +370,11 @@ pub fn measure(dirs: &[SaveDir]) -> Result<u64, String> {
     let mut budget = MAX_BACKUP_FILES;
     let mut total = 0u64;
     for d in dirs {
-        if let Ok(path) = &d.expanded {
-            if path.is_dir() {
-                total = walk(path, &mut budget)?
-                    .iter()
-                    .fold(total, |t, f| t.saturating_add(f.size));
-            }
+        let path = d.expanded.as_ref().map_err(Clone::clone)?;
+        if checked_path(path, true)? {
+            total = walk(path, &mut budget)?
+                .iter()
+                .fold(total, |t, f| t.saturating_add(f.size));
         }
     }
     Ok(total)
@@ -392,7 +440,7 @@ pub fn saves_root(dir: &RunDir) -> PathBuf {
 /// Copies `from` to `to` (a new file) and returns the SHA-256 of what was copied.
 fn copy_hashed(from: &Path, to: &Path) -> Result<(u64, String), String> {
     let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    let mut dst = File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut dst = File::create_new(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
@@ -477,10 +525,9 @@ pub fn backup(
     let mut total = 0u64;
     for (i, d) in dirs.iter().enumerate() {
         match &d.expanded {
-            Err(why) => plan.push((i, d, None, Some(why.clone()))),
-            Ok(path) if !path.exists() => plan.push((i, d, None, Some("not there".into()))),
-            Ok(path) if !path.is_dir() => {
-                plan.push((i, d, None, Some("not a folder".into())));
+            Err(why) => return Err(failed(why.clone())),
+            Ok(path) if !checked_path(path, true).map_err(failed)? => {
+                plan.push((i, d, None, Some("not there".into())))
             }
             Ok(path) => {
                 let files = walk(path, &mut budget).map_err(|e| {
@@ -504,6 +551,7 @@ pub fn backup(
     }
 
     let root = saves_root(dir);
+    checked_path(&root, true).map_err(failed)?;
     std::fs::create_dir_all(&root).map_err(|e| failed(format!("{}: {e}", root.display())))?;
     let mut counter = 1u32;
     let (id, folder) = loop {
@@ -550,6 +598,12 @@ pub fn backup(
                     .map_err(|e| failed(format!("{}: {e}", parent.display())))?;
             }
             let (size, sha256) = copy_hashed(&f.path, &to).map_err(failed)?;
+            if size != f.size || sha256_file(&to).map_err(failed)? != sha256 {
+                return Err(failed(format!(
+                    "save changed or copy failed: {}",
+                    f.path.display()
+                )));
+            }
             total_bytes += size;
             total_files += 1;
             copied.push(BackedUpFile {
@@ -576,7 +630,11 @@ pub fn backup(
         total_files,
         folders,
     };
-    write_json_atomic(&folder.join(MANIFEST_FILE), &manifest).map_err(failed)?;
+    let encoded = serde_json::to_vec_pretty(&manifest).map_err(|e| failed(e.to_string()))?;
+    if encoded.len() as u64 >= MAX_MANIFEST_BYTES {
+        return Err(failed("save manifest exceeds its read limit".into()));
+    }
+    crate::rundir::write_atomic(&folder.join(MANIFEST_FILE), &encoded).map_err(failed)?;
     Ok(manifest)
 }
 
@@ -585,10 +643,11 @@ pub fn backup(
 /// # Errors
 /// The id is not a backup's, or its manifest is missing or invalid.
 pub fn read_manifest(dir: &RunDir, id: &str) -> Result<Manifest, String> {
-    if !crate::rundir::id_ok(id) {
+    if !crate::rundir::id_ok(id) || id.ends_with('.') {
         return Err(format!("{id:?} is not a backup id"));
     }
     let path = saves_root(dir).join(id).join(MANIFEST_FILE);
+    checked_path(&path, false)?;
     let bytes = read_limited(&path, MAX_MANIFEST_BYTES)
         .map_err(|e| format!("backup {id} has no readable manifest: {e}"))?;
     let m: Manifest =
@@ -675,7 +734,28 @@ pub fn list(dir: &RunDir) -> Result<Vec<BackupBrief>, String> {
 fn safe_rel(rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if rel.is_empty()
-        || rel.contains('\\')
+        || rel.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+        || rel.chars().any(char::is_control)
+        || rel.split('/').count() > MAX_DEPTH + 1
+        || rel.split('/').any(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_uppercase();
+            part.is_empty()
+                || part.ends_with(['.', ' '])
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                || ["COM", "LPT"].iter().any(|p| {
+                    stem.strip_prefix(p).is_some_and(|n| {
+                        n.chars().count() == 1 && "0123456789\u{b9}\u{b2}\u{b3}".contains(n)
+                    })
+                })
+        })
         || !p.components().all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(format!(
@@ -703,118 +783,239 @@ pub struct Restored {
     pub skipped: Vec<String>,
 }
 
-/// One save folder of a restore: where it goes, and each file with its copy in the backup.
-type RestoreFolder<'a> = (PathBuf, Vec<(&'a BackedUpFile, PathBuf)>);
+// Normalize aliases in the existing prefix even if the save itself is missing.
+fn destination_key(path: &Path) -> Result<PathBuf, String> {
+    for prefix in path.ancestors() {
+        match fs::canonicalize(prefix) {
+            Ok(base) => {
+                let suffix = path.strip_prefix(prefix).map_err(|e| e.to_string())?;
+                let full = if suffix.as_os_str().is_empty() {
+                    base
+                } else {
+                    base.join(suffix)
+                };
+                return Ok(PathBuf::from(full.to_string_lossy().to_uppercase()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", prefix.display())),
+        }
+    }
+    Err(format!("no existing ancestor of {}", path.display()))
+}
 
-/// Copies backup `id` back into the save folders it came from.
+struct Replacement {
+    dest: PathBuf,
+    source: PathBuf,
+    aside: PathBuf,
+    hash: String,
+    original: Option<String>,
+}
+
+fn verify(path: &Path, hash: &str) -> Result<(), String> {
+    if !checked_path(path, false)? || sha256_file(path)? != hash {
+        return Err(format!("{} does not match its SHA-256", path.display()));
+    }
+    Ok(())
+}
+
+// A sibling temporary file keeps the final rename atomic even across volumes.
+fn stage(source: &Path, dest: &Path, hash: &str) -> Result<NamedTempFile, String> {
+    let parent = dest.parent().ok_or("no save parent")?;
+    checked_path(parent, true)?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut src = File::open(source).map_err(|e| e.to_string())?;
+    std::io::copy(&mut src, &mut temp).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    verify(temp.path(), hash)?;
+    Ok(temp)
+}
+
+impl Replacement {
+    fn check_original(&self) -> Result<(), String> {
+        match &self.original {
+            Some(hash) => verify(&self.dest, hash),
+            None if checked_path(&self.dest, false)? => {
+                Err(format!("{} appeared during restore", self.dest.display()))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn undo(&self) -> Result<(), String> {
+        verify(&self.dest, &self.hash)?;
+        if let Some(hash) = &self.original {
+            verify(&self.aside, hash)?;
+            stage(&self.aside, &self.dest, hash)?
+                .persist(&self.dest)
+                .map_err(|e| e.to_string())?;
+            verify(&self.dest, hash)
+        } else {
+            fs::remove_file(&self.dest).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn commit(work: &[Replacement], staged: Vec<NamedTempFile>, recovery: &Path) -> Result<(), String> {
+    let mut done = 0;
+    let result = (|| {
+        for (item, temp) in work.iter().zip(staged) {
+            item.check_original()?;
+            if item.original.is_some() {
+                temp.persist(&item.dest)
+            } else {
+                temp.persist_noclobber(&item.dest)
+            }
+            .map_err(|e| format!("{}: {e}", item.dest.display()))?;
+            done += 1;
+            verify(&item.dest, &item.hash)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for item in work[..done].iter().rev() {
+            if let Err(e) = item.undo() {
+                failures.push(format!("{}: {e}", item.dest.display()));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(format!(
+                "{error}; rollback failed: {}; recover originals from {}",
+                failures.join(", "),
+                recovery.display()
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn require_closed(processes: &dyn ProcessList, exe_name: &str) -> Result<(), String> {
+    if !processes.find(exe_name)?.is_empty() {
+        return Err(format!(
+            "{exe_name} runs: close the game before restoring its saves"
+        ));
+    }
+    Ok(())
+}
+
+/// Restore only to folders independently expanded from the owner's mission.
 ///
 /// # Errors
-/// The game runs (or the process list cannot be read), the backup is incomplete or a
-/// backed-up file does not match its SHA-256, a file cannot be moved or copied, or a
-/// restored file does not match its SHA-256.
+/// Refuses an active session, unsafe paths, incomplete backups or failed copies.
 pub fn restore(
     dir: &RunDir,
     id: &str,
+    dirs: &[SaveDir],
     exe_name: &str,
     processes: &dyn ProcessList,
     now_ms: u64,
 ) -> Result<Restored, String> {
-    let running = processes.find(exe_name)?;
-    if !running.is_empty() {
-        return Err(format!(
-            "{exe_name} runs (pid {}): close the game before restoring its saves",
-            running
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
+    let live = crate::live_session::live_dir(dir);
+    let lock = live.join(crate::live_session::SESSION_LOCK_FILE);
+    checked_path(&lock, false)?;
+    fs::create_dir_all(&live).map_err(|e| e.to_string())?;
+    let _lock = crate::rundir::try_lock_at(&lock)?.ok_or("a live session or restore is active")?;
+    require_closed(processes, exe_name)?;
     let m = read_manifest(dir, id)?;
-    let backup_dir = saves_root(dir).join(id);
-    // Every file of the backup first: a damaged backup restores nothing.
-    let mut work: BTreeMap<usize, RestoreFolder<'_>> = BTreeMap::new();
-    let mut skipped = Vec::new();
-    for folder in &m.folders {
-        let Some(target) = folder.expanded.as_deref().filter(|_| folder.found) else {
-            skipped.push(folder.given.clone());
-            continue;
-        };
-        if !looks_absolute(target) {
-            return Err(format!(
-                "the manifest's folder {target:?} is not an absolute path"
-            ));
-        }
-        let mut files = Vec::new();
-        for f in &folder.files {
-            let rel = safe_rel(&f.path)?;
-            let copy = backup_dir.join(folder.index.to_string()).join(&rel);
-            let sha = sha256_file(&copy)?;
-            if sha != f.sha256 {
-                return Err(format!(
-                    "backup {id} is damaged: {} does not match its SHA-256; nothing was restored",
-                    f.path
-                ));
-            }
-            files.push((f, rel));
-        }
-        work.insert(folder.index, (PathBuf::from(target), files));
+    if m.folders.len() != dirs.len()
+        || m.total_files > MAX_BACKUP_FILES
+        || m.total_bytes > MAX_BACKUP_BYTES
+    {
+        return Err("unexpected backup folders or totals".into());
     }
-
     let stamp = run_id(now_ms, 1);
-    let replaced_root = saves_root(dir).join(format!("{id}.replaced-{stamp}"));
-    let mut replaced = 0usize;
-    let mut restored = 0usize;
+    let root = saves_root(dir);
+    let backup = root.join(id);
+    let recovery = root.join(format!("{id}.replaced-{stamp}"));
+    let mut skipped = Vec::new();
+    let mut work = Vec::new();
+    let mut destinations = BTreeSet::new();
     let mut bytes = 0u64;
-    let mut mismatched = Vec::new();
-    for (index, (target, files)) in &work {
-        for (f, rel) in files {
-            let dest = target.join(rel);
-            if std::fs::symlink_metadata(&dest).is_ok() {
-                let aside = replaced_root.join(index.to_string()).join(rel);
-                if let Some(parent) = aside.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-                move_file(&dest, &aside)?;
-                replaced += 1;
+    for (i, (folder, d)) in m.folders.iter().zip(dirs).enumerate() {
+        let target = d.expanded.as_ref().map_err(Clone::clone)?;
+        if folder.index != i
+            || folder.given != d.given
+            || folder.expanded.as_deref() != target.to_str()
+            || !target.is_absolute()
+            || target.to_str().is_none()
+            || !folder.found && !folder.files.is_empty()
+        {
+            return Err("backup folder does not match the mission".into());
+        }
+        if !folder.found {
+            skipped.push(d.given.clone());
+            continue;
+        }
+        let copies = backup.join(i.to_string());
+        if !checked_path(&copies, true)? {
+            return Err("missing backup folder".into());
+        }
+        let mut budget = MAX_BACKUP_FILES;
+        let listing = walk(&copies, &mut budget)?;
+        if listing.len() != folder.files.len() {
+            return Err("incomplete backup file list".into());
+        }
+        for (f, actual) in folder.files.iter().zip(listing) {
+            let rel = safe_rel(&f.path)?;
+            let dest = target.join(&rel);
+            if actual.rel != f.path || actual.size != f.size {
+                return Err("backup file list or size changed before SHA-256 verification".into());
             }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            bytes = bytes.saturating_add(f.size);
+            if bytes > MAX_BACKUP_BYTES || work.len() >= MAX_BACKUP_FILES {
+                return Err("backup exceeds limits".into());
             }
-            let from = backup_dir.join(index.to_string()).join(rel);
-            let (size, _) = copy_hashed(&from, &dest)?;
-            bytes += size;
-            restored += 1;
-            if sha256_file(&dest)? != f.sha256 {
-                mismatched.push(f.path.clone());
+            verify(&actual.path, &f.sha256)?;
+            let exists = checked_path(&dest, false)?;
+            let key = destination_key(&dest)?;
+            if key.ancestors().any(|p| destinations.contains(p))
+                || destinations
+                    .range(key.clone()..)
+                    .next()
+                    .is_some_and(|p: &PathBuf| p.starts_with(&key))
+            {
+                return Err(format!("duplicate destination: {}", dest.display()));
             }
+            destinations.insert(key);
+            let original = exists.then(|| sha256_file(&dest)).transpose()?;
+            work.push(Replacement {
+                dest,
+                source: actual.path,
+                aside: recovery.join(i.to_string()).join(rel),
+                hash: f.sha256.clone(),
+                original,
+            });
         }
     }
-    if !mismatched.is_empty() {
-        return Err(format!(
-            "restored files do not match the backup: {}",
-            mismatched.join(", ")
-        ));
+    if bytes != m.total_bytes || work.len() != m.total_files {
+        return Err("backup totals disagree".into());
     }
+    let replaced = work.iter().filter(|r| r.original.is_some()).count();
+    if replaced > 0 {
+        fs::create_dir(&recovery).map_err(|e| format!("{}: {e}", recovery.display()))?;
+    }
+    let mut staged = Vec::new();
+    for item in &work {
+        staged.push(stage(&item.source, &item.dest, &item.hash)?);
+        if let Some(hash) = &item.original {
+            let parent = item.aside.parent().ok_or("no recovery parent")?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            copy_hashed(&item.dest, &item.aside)?;
+            verify(&item.aside, hash)?;
+        }
+    }
+    require_closed(processes, exe_name)?;
+    commit(&work, staged, &recovery)?;
     Ok(Restored {
         backup: id.to_owned(),
-        files: restored,
+        files: work.len(),
         bytes,
         replaced,
         replaced_dir: (replaced > 0).then(|| format!("{SAVES_DIR}/{id}.replaced-{stamp}")),
         skipped,
     })
-}
-
-/// Moves a file: a rename, or a copy and a removal across drives.
-fn move_file(from: &Path, to: &Path) -> Result<(), String> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(from, to).map_err(|e| format!("{} -> {}: {e}", from.display(), to.display()))?;
-    std::fs::remove_file(from).map_err(|e| format!("{}: {e}", from.display()))
 }
 
 #[cfg(test)]
@@ -914,8 +1115,136 @@ mod tests {
     #[test]
     fn manifest_paths_must_stay_inside() {
         assert!(safe_rel("a/b.sav").is_ok());
-        for bad in ["", "../x", "/abs", "a/../../x", "a\\b"] {
+        for bad in [
+            "",
+            "../x",
+            "/abs",
+            "a/../../x",
+            "a\\b",
+            "a//b",
+            "a/./b",
+            "slot:stream",
+            "NUL.sav",
+            "x.",
+            "x ",
+        ] {
             assert!(safe_rel(bad).is_err(), "{bad}");
+        }
+    }
+
+    struct StartsOnSecondCheck(std::cell::Cell<bool>);
+    impl ProcessList for StartsOnSecondCheck {
+        fn find(&self, _: &str) -> Result<Vec<u32>, String> {
+            Ok(if self.0.replace(true) {
+                vec![1]
+            } else {
+                vec![]
+            })
+        }
+    }
+
+    #[test]
+    fn trusted_roots_lock_and_final_process_check_protect_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        let root = tmp.path().join("player");
+        fs::create_dir(&root).unwrap();
+        let save = root.join("one");
+        fs::write(&save, "old").unwrap();
+        let dirs = [SaveDir {
+            given: "player".into(),
+            expanded: Ok(root),
+        }];
+        let mut m = backup(&dir, &dirs, None, 1).unwrap();
+        fs::write(&save, "current").unwrap();
+        let restore_error = || {
+            restore(
+                &dir,
+                &m.id,
+                &dirs,
+                "fixture",
+                &StartsOnSecondCheck(false.into()),
+                2,
+            )
+            .unwrap_err()
+        };
+        let live = crate::live_session::live_dir(&dir);
+        fs::create_dir_all(&live).unwrap();
+        let lock = crate::rundir::try_lock_at(&live.join(crate::live_session::SESSION_LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(restore_error().contains("active"));
+        drop(lock);
+        assert!(restore_error().contains("close the game"));
+        let manifest = saves_root(&dir).join(&m.id).join(MANIFEST_FILE);
+        m.folders[0].expanded = Some(tmp.path().display().to_string());
+        crate::rundir::write_json_atomic(&manifest, &m).unwrap();
+        assert!(restore_error().contains("mission"));
+        assert_eq!(fs::read(save).unwrap(), b"current");
+        assert!(!tmp.path().join("one").exists());
+    }
+
+    #[test]
+    fn refuses_non_directory_and_excessive_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("saves");
+        let dirs = [SaveDir {
+            given: "saves".into(),
+            expanded: Ok(root.clone()),
+        }];
+        fs::write(&root, "file").unwrap();
+        assert!(measure(&dirs).is_err());
+        fs::remove_file(&root).unwrap();
+        let deep = (0..=MAX_DEPTH).fold(root, |p, _| p.join("a"));
+        fs::create_dir_all(deep).unwrap();
+        assert!(measure(&dirs).unwrap_err().contains("depth"));
+    }
+
+    #[test]
+    fn interrupted_commit_rolls_back_and_reports_missing_recovery() {
+        for lose_recovery in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let first = root.join("one");
+            let aside = root.join("original");
+            let source = root.join("backup");
+            fs::write(&first, "current").unwrap();
+            fs::write(&source, "old").unwrap();
+            if !lose_recovery {
+                fs::copy(&first, &aside).unwrap();
+            }
+            let hash = sha256_file(&source).unwrap();
+            let second = root.join("two");
+            let work = [
+                Replacement {
+                    dest: first.clone(),
+                    aside: aside.clone(),
+                    original: Some(sha256_file(&first).unwrap()),
+                    source: source.clone(),
+                    hash: hash.clone(),
+                },
+                Replacement {
+                    dest: second.clone(),
+                    aside,
+                    original: None,
+                    source: source.clone(),
+                    hash: hash.clone(),
+                },
+            ];
+            let staged = vec![
+                stage(&source, &first, &hash).unwrap(),
+                stage(&source, &second, &hash).unwrap(),
+            ];
+            fs::write(&second, "appeared").unwrap();
+            let err = commit(&work, staged, root).unwrap_err();
+            assert_eq!(fs::read(second).unwrap(), b"appeared");
+            if lose_recovery {
+                assert!(
+                    err.contains("rollback failed") && err.contains(&root.display().to_string())
+                );
+            } else {
+                assert_eq!(fs::read(first).unwrap(), b"current");
+            }
         }
     }
 }

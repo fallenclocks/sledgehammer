@@ -977,7 +977,7 @@ fn the_self_test_is_started_with_its_own_arguments() {
 fn a_backup_records_every_file_and_restores_with_hashes() {
     let l = Live::new("Game.exe", "ask");
     let saves_dir = l.docs.join("Game").join("Saves");
-    let dirs = vec![
+    let mut dirs = vec![
         SaveDir {
             given: "{Documents}/Game/Saves".into(),
             expanded: Ok(saves_dir.clone()),
@@ -991,11 +991,12 @@ fn a_backup_records_every_file_and_restores_with_hashes() {
             expanded: Err("%NOPE% is not set".into()),
         },
     ];
+    assert!(saves::backup(&l.dir, &dirs, None, 1_000).is_err());
+    dirs.pop();
     let m = saves::backup(&l.dir, &dirs, None, 1_000).unwrap();
     assert_eq!(m.schema, saves::SAVE_BACKUP_SCHEMA);
     assert_eq!((m.total_files, m.total_bytes), (2, 13 + 4096));
-    assert!(m.folders[0].found && !m.folders[1].found && !m.folders[2].found);
-    assert!(m.folders[2].note.as_deref().unwrap().contains("NOPE"));
+    assert!(m.folders[0].found && !m.folders[1].found);
     let profile = m.folders[0]
         .files
         .iter()
@@ -1016,11 +1017,19 @@ fn a_backup_records_every_file_and_restores_with_hashes() {
     // Not while the game runs.
     let running = FakeProcesses::default();
     running.set(&[9]);
-    let err = saves::restore(&l.dir, &m.id, "Game.exe", &running, 2_000).unwrap_err();
+    let err = saves::restore(&l.dir, &m.id, &dirs, "Game.exe", &running, 2_000).unwrap_err();
     assert!(err.contains("close the game"), "{err}");
     assert_eq!(fs::read(saves_dir.join("profile.sav")).unwrap(), b"newer");
 
-    let r = saves::restore(&l.dir, &m.id, "Game.exe", &FakeProcesses::default(), 2_000).unwrap();
+    let r = saves::restore(
+        &l.dir,
+        &m.id,
+        &dirs,
+        "Game.exe",
+        &FakeProcesses::default(),
+        2_000,
+    )
+    .unwrap();
     assert_eq!((r.files, r.replaced), (2, 1));
     assert_eq!(
         fs::read(saves_dir.join("profile.sav")).unwrap(),
@@ -1037,7 +1046,7 @@ fn a_backup_records_every_file_and_restores_with_hashes() {
         fs::read(aside.join("0").join("profile.sav")).unwrap(),
         b"newer"
     );
-    assert_eq!(r.skipped.len(), 2);
+    assert_eq!(r.skipped.len(), 1);
 
     // A damaged backup restores nothing.
     let copy = saves::saves_root(&l.dir)
@@ -1046,8 +1055,15 @@ fn a_backup_records_every_file_and_restores_with_hashes() {
         .join("profile.sav");
     fs::write(&copy, b"tampered").unwrap();
     fs::write(saves_dir.join("profile.sav"), b"newest").unwrap();
-    let err =
-        saves::restore(&l.dir, &m.id, "Game.exe", &FakeProcesses::default(), 3_000).unwrap_err();
+    let err = saves::restore(
+        &l.dir,
+        &m.id,
+        &dirs,
+        "Game.exe",
+        &FakeProcesses::default(),
+        3_000,
+    )
+    .unwrap_err();
     assert!(err.contains("SHA-256") || err.contains("sha"), "{err}");
     assert_eq!(fs::read(saves_dir.join("profile.sav")).unwrap(), b"newest");
 }
