@@ -12,11 +12,11 @@
 //!   `scripts/selftest/tests/`.
 //!
 //! What both check: the value hunt promoted one instruction and the confirmation matched,
-//! the mutation check passed and the money is back, the action hunt confirmed the
-//! function (or why not), the harvest merged, every live session ended with a reason and
-//! none crashed, the journal holds no value and no address, the labels stay truthful,
-//! the report builds and the run finished. On a failure the test prints the journal, the
-//! session records, the launcher logs and what the model saw.
+//! the mutation check passed and the money is back, the action hunt reached
+//! pending owner review (or reported why it stopped), the harvest merged, every live
+//! session ended with a reason and none crashed. The journal holds no value or address,
+//! the labels stay truthful, the report builds and the run finishes. On failure the test
+//! prints the journal, session records, launcher logs and what the model saw.
 
 use std::fs;
 use std::path::{Path, PathBuf};
