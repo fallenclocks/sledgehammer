@@ -1264,6 +1264,44 @@ fn the_time_limit_ends_a_session_and_a_harvest_ends_itself() {
 }
 
 #[test]
+fn a_failed_harvest_spawn_reserves_its_output_before_retry() {
+    let l = Live::new("Game.exe", "ask");
+    l.answer_on_sleep("yes", "person:owner");
+    let mut driver = l.driver();
+    let mut link = l.link(usize::MAX);
+    let live = live_session::live_dir(&l.dir);
+    // Fail launch::spawn while opening the log, after creating the session output.
+    let blocked_log = live.join("session-1.log");
+    fs::create_dir_all(&blocked_log).unwrap();
+    let error = driver
+        .start(&l.ctx(), SessionKind::Harvest, "first", &mut link)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("launcher could not be started"),
+        "{error}"
+    );
+    assert_eq!(
+        l.records()[0].end_reason.as_deref(),
+        Some(end_reason::LAUNCH_FAILED)
+    );
+    let stale = live.join("out-1").join("harvest-old.json");
+    fs::write(&stale, b"old").unwrap();
+    fs::remove_dir(blocked_log).unwrap();
+
+    l.control("exit_ms", "150");
+    let up = driver
+        .start(&l.ctx(), SessionKind::Harvest, "retry", &mut link)
+        .unwrap();
+    assert_eq!(up["selftest_out"], "live/out-2");
+    let status = wait_until_down(&l, &mut driver, &mut link);
+    assert_eq!(
+        status["last_session"]["end_reason"],
+        end_reason::HARVEST_FINISHED
+    );
+    assert_eq!(fs::read(stale).unwrap(), b"old");
+}
+
+#[test]
 fn a_launcher_that_ignores_end_is_ended_with_its_process_tree() {
     let l = Live::new("Game.exe", "ask");
     l.answer_on_sleep("yes", "person:owner");

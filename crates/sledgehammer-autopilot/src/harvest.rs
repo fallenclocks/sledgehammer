@@ -196,7 +196,21 @@ fn same_root(actual: &Path, declared: &Path) -> bool {
         }
         let mut a = actual.components();
         let mut b = declared.components();
-        prefix(&mut a) == prefix(&mut b) && a.eq(b)
+        // OsStr folds ASCII without lossy conversion or expanding Unicode names.
+        let same_volume = match (prefix(&mut a), prefix(&mut b)) {
+            (Some(Prefix::Disk(x)), Some(Prefix::Disk(y))) => x.eq_ignore_ascii_case(&y),
+            (Some(Prefix::UNC(host, share)), Some(Prefix::UNC(other_host, other_share))) => {
+                host.eq_ignore_ascii_case(other_host) && share.eq_ignore_ascii_case(other_share)
+            }
+            _ => false,
+        };
+        same_volume
+            && a.all(|part| match (part, b.next()) {
+                (Component::RootDir, Some(Component::RootDir)) => true,
+                (Component::Normal(x), Some(Component::Normal(y))) => x.eq_ignore_ascii_case(y),
+                _ => false,
+            })
+            && b.next().is_none()
     }
     #[cfg(not(windows))]
     {
@@ -427,6 +441,25 @@ mod tests {
             Path::new(r"\\?\C:\project\autopilot\runs"),
             Path::new("D:/project/autopilot/runs")
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_matching_folds_case_but_preserves_volumes_and_components() {
+        let drive = Path::new(r"\\?\C:\Project\Autopilot\Runs");
+        assert!(same_root(drive, Path::new("c:/project/AUTOPILOT/runs")));
+        let unc = Path::new(r"\\?\UNC\SERVER\Share\Project\Runs");
+        assert!(same_root(unc, Path::new(r"\\Server\SHARE\project\runs")));
+        for other in [
+            r"\\other\share\project\runs",
+            r"\\server\other\project\runs",
+            r"\\server\share\project\runs-extra",
+            r"\\server\share\project\runs\extra",
+            r"\\server\share\project",
+            r"\\server\share\project\..\runs",
+        ] {
+            assert!(!same_root(unc, Path::new(other)), "{other}");
+        }
     }
 
     fn range(name: &str) -> RvaRange {
