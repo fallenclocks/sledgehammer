@@ -357,6 +357,58 @@ fn typed_writer(g: &Goal, image: &PeImage<'_>) -> bool {
         })
 }
 
+fn eligible_chain(
+    cat: &GoalCatalog,
+    locally_eligible: impl Fn(usize, &Goal) -> bool,
+) -> HashSet<&String> {
+    // Only locally eligible roots start the queue. A missing parent, cycle or
+    // failed review leaves at least one prerequisite outstanding for each dependent.
+    let mut dependents: HashMap<&String, Vec<usize>> = HashMap::new();
+    let mut remaining = vec![0; cat.goals.len()];
+    let mut ready = VecDeque::new();
+    for (index, goal) in cat.goals.iter().enumerate() {
+        if !locally_eligible(index, goal) {
+            continue;
+        }
+        remaining[index] = goal.depends_on.len();
+        if goal.depends_on.is_empty() {
+            ready.push_back(index);
+        }
+        for parent in &goal.depends_on {
+            dependents.entry(parent).or_default().push(index);
+        }
+    }
+    let mut eligible = HashSet::new();
+    while let Some(index) = ready.pop_front() {
+        let id = &cat.goals[index].id;
+        eligible.insert(id);
+        if let Some(children) = dependents.remove(id) {
+            for child in children {
+                remaining[child] -= 1;
+                if remaining[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+    }
+    eligible
+}
+
+// The prior image is unavailable. Only consider saved review and locator records here.
+fn prior_reviewed<'a>(cat: &'a GoalCatalog, model: &HashSet<String>) -> HashSet<&'a String> {
+    eligible_chain(cat, |_, g| {
+        reviewed(cat, g, model)
+            && g.candidate.as_ref().is_some_and(|c| {
+                !c.signatures.is_empty()
+                    && (g.kind != TargetKind::FieldOffset
+                        || (c.fn_rva.is_some()
+                            && c.field_spec
+                                .as_ref()
+                                .is_some_and(|spec| !spec.owner.trim().is_empty())))
+            })
+    })
+}
+
 fn current(
     cat: &GoalCatalog,
     model: &HashSet<String>,
@@ -459,36 +511,9 @@ fn current(
             "next_step":next,"activated":false
         }));
     }
-    // Only locally eligible roots start the queue. A missing parent, cycle or
-    // failed review leaves at least one prerequisite outstanding for each dependent.
-    let mut dependents: HashMap<&String, Vec<usize>> = HashMap::new();
-    let mut remaining = vec![0; cat.goals.len()];
-    let mut ready = VecDeque::new();
-    for (index, (goal, row)) in cat.goals.iter().zip(&rows).enumerate() {
-        if row["package_preview_eligible"] != true {
-            continue;
-        }
-        remaining[index] = goal.depends_on.len();
-        if goal.depends_on.is_empty() {
-            ready.push_back(index);
-        }
-        for parent in &goal.depends_on {
-            dependents.entry(parent).or_default().push(index);
-        }
-    }
-    let mut eligible = HashSet::new();
-    while let Some(index) = ready.pop_front() {
-        let id = &cat.goals[index].id;
-        eligible.insert(id);
-        if let Some(children) = dependents.remove(id) {
-            for child in children {
-                remaining[child] -= 1;
-                if remaining[child] == 0 {
-                    ready.push_back(child);
-                }
-            }
-        }
-    }
+    let eligible = eligible_chain(cat, |index, _| {
+        rows[index]["package_preview_eligible"] == true
+    });
     for (g, row) in cat.goals.iter().zip(&mut rows) {
         let blocked: Vec<_> = g
             .depends_on
@@ -497,10 +522,11 @@ fn current(
             .collect();
         if !blocked.is_empty() {
             row["blocked_by"] = json!(blocked);
+            row["candidate_rva"] = Value::Null;
+            row["field_offset"] = Value::Null;
             if row["package_preview_eligible"] == true || row["blocker"] == "dependency" {
                 row["package_preview_eligible"] = json!(false);
                 row["structurally_reviewed"] = json!(false);
-                row["field_offset"] = Value::Null;
                 row["withheld_reason"] = json!("dependency");
                 row["blocker"] = json!("dependency");
                 row["next_step"] =
@@ -627,11 +653,12 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
     let prior = previous(project, root, exe);
     let mut truncated = false;
     if let Some(old) = &prior {
+        let eligible = prior_reviewed(&old.cat, &old.model);
         for g in old
             .cat
             .goals
             .iter()
-            .filter(|g| reviewed(&old.cat, g, &old.model))
+            .filter(|g| eligible.contains(&g.id))
             .take(MAX_PATCH + 1)
         {
             if rows.len() - cat.goals.len() == MAX_PATCH {
@@ -891,19 +918,26 @@ mod tests {
             3
         );
         let blocked = |rows: Vec<Value>| {
+            assert!(rows[0]["candidate_rva"].is_null());
+            assert!(rows[0]["field_offset"].is_null());
             assert_eq!(rows[0]["withheld_reason"], "dependency");
             assert_eq!(rows[0]["blocked_by"], json!(["parent"]));
             assert_eq!(package_preview(&rows)["eligible"], 0);
         };
-        blocked(preview(&cat, HashSet::from(["ancestor".into()])));
+        assert_eq!(prior_reviewed(&cat, &HashSet::new()).len(), 3);
+        let model = HashSet::from(["ancestor".into()]);
+        assert!(prior_reviewed(&cat, &model).is_empty());
+        blocked(preview(&cat, model));
         for dependency in ["missing", ID] {
             let mut invalid = cat.clone();
             invalid.goals[2].depends_on.push(dependency.into());
+            assert!(prior_reviewed(&invalid, &HashSet::new()).is_empty());
             blocked(preview(&invalid, HashSet::new()));
         }
         let mut lead = cat.clone();
         lead.goals[2].status = GoalStatus::Lead;
         lead.goals[2].approval = None;
+        assert!(prior_reviewed(&lead, &HashSet::new()).is_empty());
         blocked(preview(&lead, HashSet::new()));
         let mut unverified = cat.clone();
         unverified.goals[2]
@@ -911,6 +945,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .verified_build = None;
+        assert!(prior_reviewed(&unverified, &HashSet::new()).is_empty());
         blocked(preview(&unverified, HashSet::new()));
         cat.goals[2].candidate.as_mut().unwrap().rva = Some(f.fn_script + 64);
         cat.goals[2].evidence[0].target_value = Some(f.fn_script + 64);
