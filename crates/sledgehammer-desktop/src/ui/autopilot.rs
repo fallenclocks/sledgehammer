@@ -52,8 +52,16 @@ pub(super) struct Panel {
     snap: Option<RunSnapshot>,
     pub(super) texture: Option<(String, egui::TextureHandle)>,
     picture_error: Option<String>,
-    confirm_stop: bool,
+    confirm_stop: Option<String>,
     notice: Option<String>,
+}
+
+fn consent_verb(kind: &str) -> &'static str {
+    if kind == "attach" {
+        "attach to"
+    } else {
+        "launch"
+    }
 }
 
 fn money(usd: f64) -> String {
@@ -125,7 +133,7 @@ impl Panel {
             snap: None,
             texture: None,
             picture_error: None,
-            confirm_stop: false,
+            confirm_stop: None,
             notice: None,
         }
     }
@@ -140,7 +148,7 @@ impl Panel {
         self.snap = None;
         self.texture = None;
         self.picture_error = None;
-        self.confirm_stop = false;
+        self.confirm_stop = None;
         self.notice = None;
     }
 
@@ -181,8 +189,54 @@ impl Panel {
         ctx.request_repaint_after(self.next.saturating_duration_since(Instant::now()));
     }
 
+    fn clear_run(&mut self) {
+        self.generation += 1;
+        self.snap = None;
+        self.consent = Consent::None;
+        self.texture = None;
+        self.picture_error = None;
+        self.confirm_stop = None;
+        self.notice = None;
+        self.refresh_soon();
+    }
+
+    fn current(&self, id: &str) -> bool {
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        if let Some(selected) = self.selected.as_deref() {
+            return selected == id;
+        }
+        run::latest(root)
+            .or_else(|| run::list_runs(root).into_iter().next())
+            .as_deref()
+            == Some(id)
+    }
+
     fn take(&mut self, ctx: &Context, out: Out) {
+        if out.generation != self.generation {
+            return;
+        }
         let reading = out.reading;
+        let incoming = reading.snapshot.run_id.as_deref();
+        if incoming.is_some_and(|id| !self.current(id)) {
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !reading.snapshot.runs.contains(id))
+            {
+                self.selected = None;
+            }
+            self.clear_run();
+            return;
+        }
+        if self.snap.as_ref().and_then(|s| s.run_id.as_deref()) != incoming {
+            self.snap = None;
+            self.confirm_stop = None;
+            self.texture = None;
+            self.picture_error = None;
+            self.notice = None;
+        }
         self.visible = reading.snapshot.has_runs;
         self.consent = reading.snapshot.consent.clone();
         if !out.full {
@@ -235,33 +289,56 @@ impl Panel {
     /// The line the Overview shows while a consent request is open.
     pub(super) fn ask_line(&self) -> Option<String> {
         match (&self.consent, self.consent.stage(run::now_ms())) {
-            (Consent::Request(req, _), Stage::Open(_)) => {
-                Some(format!("Autopilot asks to launch {}", req.game))
-            }
+            (Consent::Request(req, _), Stage::Open(_)) => Some(format!(
+                "Autopilot asks to {} {}",
+                consent_verb(&req.kind),
+                req.game
+            )),
             _ => None,
         }
     }
 
     fn run_dir(&self) -> Option<PathBuf> {
         let id = self.snap.as_ref()?.run_id.as_ref()?;
-        Some(run::runs_root(self.root.as_ref()?).join(id))
+        let root = self.root.as_ref()?;
+        self.current(id).then(|| run::runs_root(root).join(id))
     }
 
     fn flag(&mut self, flag: Flag, set: bool) {
-        let Some(dir) = self.run_dir() else { return };
+        let Some(dir) = self.run_dir() else {
+            self.clear_run();
+            return;
+        };
+        self.generation += 1;
+        if flag == Flag::Stop
+            && self.confirm_stop.as_deref() != dir.file_name().and_then(|n| n.to_str())
+        {
+            self.confirm_stop = None;
+            return;
+        }
         let done = if set {
             run::set_flag(&dir, flag)
         } else {
             run::clear_flag(&dir, flag)
         };
         self.notice = done.err();
-        self.confirm_stop = false;
+        self.confirm_stop = None;
         self.refresh_soon();
     }
 
     pub(super) fn answer(&mut self, request_id: &str, yes: bool) {
-        let Some(dir) = self.run_dir() else { return };
-        match run::answer_consent(&dir, request_id, yes, run::now_ms()) {
+        let Some(dir) = self.run_dir() else {
+            self.clear_run();
+            return;
+        };
+        self.generation += 1;
+        let Consent::Request(req, None) = &self.consent else {
+            return;
+        };
+        if req.id != request_id {
+            return;
+        }
+        match run::answer_seen(&dir, req, yes) {
             Ok(answer) => {
                 self.notice = None;
                 if let Consent::Request(_, slot) = &mut self.consent {
@@ -285,7 +362,7 @@ impl Panel {
         if let Some(note) = self.notice.clone() {
             ui.colored_label(WARNING, note);
         }
-        self.consent_card(ui, now);
+
         let Some(snap) = self.snap.clone() else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -300,6 +377,7 @@ impl Panel {
             );
             return None;
         };
+        self.consent_card(ui, now);
         self.run_card(ui, &snap, &run_id, now);
         now_card(ui, &snap);
         goals_card(ui, catalog, &snap);
@@ -331,11 +409,7 @@ impl Panel {
                     .inner_margin(14)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        let verb = if req.kind == "attach" {
-                            "attach to"
-                        } else {
-                            "launch"
-                        };
+                        let verb = consent_verb(&req.kind);
                         ui.label(
                             RichText::new(format!("Autopilot asks to {verb} {}", req.game))
                                 .font(semibold(ui, 18.))
@@ -367,7 +441,12 @@ impl Panel {
                         ui.label(format!("Game: {}", req.game));
                         ui.label(format!("Kind: {}", req.kind));
                         if !req.launch_conditions.is_empty() {
-                            ui.label(format!("Launch conditions: {}", req.launch_conditions));
+                            let label = if req.kind == "attach" {
+                                "Attach"
+                            } else {
+                                "Launch"
+                            };
+                            ui.label(format!("{label} conditions: {}", req.launch_conditions));
                         }
                         if !req.basis.is_empty() {
                             ui.label(format!("Basis: {}", req.basis));
@@ -376,7 +455,7 @@ impl Panel {
                         ui.label(&req.reason);
                         if matches!(stage, Stage::Open(_)) {
                             ui.horizontal_wrapped(|ui| {
-                                if primary(ui, &format!("Yes, launch {}", req.game)).clicked() {
+                                if primary(ui, &format!("Yes, {verb} {}", req.game)).clicked() {
                                     clicked = Some(true);
                                 }
                                 if ui.button("No").clicked() {
@@ -415,11 +494,7 @@ impl Panel {
                             };
                             if ui.selectable_label(id == run_id, text).clicked() && id != run_id {
                                 self.selected = (i != 0).then(|| id.clone());
-                                self.snap = None;
-                                self.consent = Consent::None;
-                                self.texture = None;
-                                self.confirm_stop = false;
-                                self.refresh_soon();
+                                self.clear_run();
                             }
                         }
                     });
@@ -473,7 +548,7 @@ impl Panel {
             muted(ui, "Stop is set. The run halts at its next check.");
             return;
         }
-        if self.confirm_stop {
+        if self.confirm_stop.is_some() && self.confirm_stop == snap.run_id {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Stop this run for good?")
@@ -484,7 +559,7 @@ impl Panel {
                     self.flag(Flag::Stop, true);
                 }
                 if ui.button("Cancel").clicked() {
-                    self.confirm_stop = false;
+                    self.confirm_stop = None;
                 }
             });
             return;
@@ -507,7 +582,7 @@ impl Panel {
                 .on_hover_text("Stop is final: a stopped run is never resumed.")
                 .clicked()
             {
-                self.confirm_stop = true;
+                self.confirm_stop.clone_from(&snap.run_id);
             }
         });
     }
@@ -523,7 +598,7 @@ impl Panel {
                 }
                 Part::Ok(s) => {
                     ui.label(format!("Session {}, {}", s.n, s.kind));
-                    if !s.launcher.is_empty() {
+                    if s.kind != "attach" && !s.launcher.is_empty() {
                         ui.label(format!("Launcher: {}", s.launcher));
                     }
                     let by = if s.consent_by.is_empty() {
@@ -809,5 +884,60 @@ impl Desktop {
             });
         ui.add_space(6.);
         open
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    #[test]
+    fn selection_and_latest_changes_invalidate_delayed_readings_and_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let runs = run::runs_root(root);
+        for id in ["first", "second"] {
+            std::fs::create_dir_all(runs.join(id)).unwrap();
+        }
+        let latest = runs.join("latest");
+        std::fs::write(&latest, "first").unwrap();
+        let ctx = Context::default();
+        let mut panel = Panel::new(&ctx);
+        panel.refresh_now(&ctx, root, true);
+        let mut reader = run::Reader::default();
+        let delayed = Out {
+            generation: panel.generation,
+            full: true,
+            reading: reader.read(root, None, true),
+        };
+        panel.confirm_stop = Some("first".into());
+        std::fs::write(&latest, "second").unwrap();
+        panel.take(&ctx, delayed);
+        assert!(panel.snap.is_none());
+        assert!(panel.confirm_stop.is_none());
+        panel.refresh_now(&ctx, root, true);
+        assert_eq!(panel.run_dir(), Some(runs.join("second")));
+        panel.confirm_stop = Some("second".into());
+        std::fs::write(&latest, "first").unwrap();
+        panel.take(
+            &ctx,
+            Out {
+                generation: panel.generation,
+                full: false,
+                reading: reader.read(root, None, false),
+            },
+        );
+        assert!(panel.run_dir().is_none());
+        assert!(panel.confirm_stop.is_none());
+        let stale = Out {
+            generation: panel.generation,
+            full: true,
+            reading: reader.read(root, None, true),
+        };
+        panel.selected = Some("second".into());
+        panel.clear_run();
+        panel.take(&ctx, stale);
+        assert!(panel.snap.is_none());
+        assert!(matches!(panel.consent, Consent::None));
     }
 }

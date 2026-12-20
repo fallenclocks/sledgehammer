@@ -105,12 +105,12 @@ fn request(id: &str, expires_in_ms: i64) -> String {
     let now = i64::try_from(run::now_ms()).unwrap();
     json!({
         "schema": "sledgehammer.autopilot-consent-request/1",
-        "id": id, "created_ms": now - 1000,
+        "id": id, "created_ms": now - 10_000,
         "expires_ms": now + expires_in_ms,
-        "session": "1", "kind": "launch", "game": "Mini RPG",
+        "session": 1, "kind": "trace", "game": "Mini RPG",
         "reason": "I need a live trace to settle the frame tick.",
-        "launch_conditions": ["single player only", "no input before a known screen"],
-        "basis": "mission consent: ask",
+        "launch_conditions": ["gate_preflight", "no_online_flags"],
+        "basis": "ask",
     })
     .to_string()
 }
@@ -240,11 +240,8 @@ fn an_open_consent_request_is_answered_by_a_click_and_only_once() {
     find(&tree, "Autopilot asks to launch Mini RPG");
     find(&tree, "The model's reason");
     find(&tree, "I need a live trace to settle the frame tick.");
-    find(
-        &tree,
-        "Launch conditions: single player only; no input before a known screen",
-    );
-    find(&tree, "Basis: mission consent: ask");
+    find(&tree, "Launch conditions: gate_preflight; no_online_flags");
+    find(&tree, "Basis: ask");
     assert!(has_part(&tree, "Time left: 10 min 00 s") || has_part(&tree, "Time left: 9 min 5"));
     // Nothing is written without a click.
     assert!(!f.run.join("consent-answer.json").exists());
@@ -308,10 +305,10 @@ fn an_expired_request_is_shown_without_buttons_and_never_answered() {
     write(&f.run.join("consent-request.json"), &request("req-10", -1));
     h.app.autopilot.answer("req-10", true);
     assert!(!f.run.join("consent-answer.json").exists());
-    // An answer for another request does not close this one.
+    // A conflicting answer must never be overwritten.
     write(
         &f.run.join("consent-answer.json"),
-        &json!({"request_id": "old", "answer": "yes", "by": "person:owner", "at_ms": 1})
+        &json!({"schema": "sledgehammer.autopilot-consent-answer/1", "request_id": "old", "answer": "yes", "by": "person:owner", "at_ms": 1})
             .to_string(),
     );
     write(
@@ -319,7 +316,8 @@ fn an_expired_request_is_shown_without_buttons_and_never_answered() {
         &request("req-11", 60_000),
     );
     let tree = h.sync();
-    find(&tree, "Yes, launch Mini RPG");
+    assert!(!has(&tree, "Yes, launch Mini RPG"));
+    assert!(run::answer_consent(&f.run, "req-11", true, run::now_ms()).is_err());
 }
 
 #[test]
@@ -638,4 +636,130 @@ fn a_run_can_be_picked_from_the_list_newest_first() {
     find(&tree, "Finished, stage S4, working the open goals");
     find(&tree, "Why: all goals done");
     find(&tree, "This run is over.");
+}
+
+#[test]
+fn attach_labels_and_changed_target_are_checked_before_answering() {
+    let f = project();
+    make_run(&f, 20.);
+    let path = f.run.join("consent-request.json");
+    let mut req: serde_json::Value = serde_json::from_str(&request("attach-1", 60_000)).unwrap();
+    req["kind"] = json!("attach");
+    write(&path, &req.to_string());
+    let mut h = open(&f);
+    h.sync();
+    assert_eq!(
+        h.app.autopilot.ask_line().as_deref(),
+        Some("Autopilot asks to attach to Mini RPG")
+    );
+    let tree = h.view();
+    find(&tree, "Autopilot asks to attach to Mini RPG");
+    find(&tree, "Yes, attach to Mini RPG");
+    assert!(!has_part(&tree, "Yes, launch"));
+    req["game"] = json!("Changed target");
+    write(&path, &req.to_string());
+    h.app.autopilot.answer("attach-1", true);
+    assert!(!f.run.join("consent-answer.json").exists());
+}
+
+#[test]
+fn invalid_consent_fields_and_answer_conflicts_fail_closed() {
+    let f = project();
+    make_run(&f, 20.);
+    let path = f.run.join("consent-request.json");
+    let reply = f.run.join("consent-answer.json");
+    let mut req: serde_json::Value = serde_json::from_str(&request("req", 60_000)).unwrap();
+    req["created_ms"] = json!(100);
+    req["expires_ms"] = json!(200);
+    for (key, value) in [
+        ("schema", json!("other")),
+        ("id", json!("bad id")),
+        ("id", json!("x".repeat(129))),
+        ("created_ms", json!(null)),
+        ("expires_ms", json!(100)),
+        ("expires_ms", json!(86_400_101)),
+        ("session", json!(0)),
+        ("session", json!("1")),
+        ("session", json!(4294967296_u64)),
+        ("game", json!("  ")),
+        ("kind", json!("launch")),
+        ("basis", json!("standing")),
+        ("launch_conditions", json!([1])),
+        ("reason", json!(false)),
+        ("extra", json!(1)),
+    ] {
+        let mut bad = req.clone();
+        bad[key] = value;
+        write(&path, &bad.to_string());
+        assert!(
+            matches!(run::read_consent(&f.run).stage(140), run::Stage::Error(_)),
+            "{key}"
+        );
+        assert!(run::answer_consent(&f.run, "req", true, 140).is_err());
+        assert!(!reply.exists());
+    }
+    write(&path, &req.to_string());
+    assert!(matches!(
+        run::read_consent(&f.run).stage(99),
+        run::Stage::Error(_)
+    ));
+    for (id, now) in [("req", 99), ("req", 200), ("other", 150)] {
+        assert!(run::answer_consent(&f.run, id, true, now).is_err());
+    }
+    for (key, value) in [
+        ("schema", json!("unknown")),
+        ("request_id", json!("other")),
+        ("answer", json!("maybe")),
+        ("at_ms", json!(99)),
+        ("at_ms", json!(200)),
+        ("by", json!("agent:owner")),
+        ("by", json!("person:")),
+        ("by", json!("owner")),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = json!({"schema":"sledgehammer.autopilot-consent-answer/1","request_id":"req", "answer":"yes", "by":"person:owner", "at_ms":120});
+        bad[key] = value;
+        write(&reply, &bad.to_string());
+        assert!(
+            matches!(run::read_consent(&f.run).stage(150), run::Stage::Error(_)),
+            "{key}"
+        );
+        assert!(run::answer_consent(&f.run, "req", false, 150).is_err());
+        assert_eq!(fs::read_to_string(&reply).unwrap(), bad.to_string());
+    }
+    write(
+        &reply,
+        &json!({"request_id":"req", "answer":"yes", "by":"person:owner", "at_ms":120}).to_string(),
+    );
+    assert!(matches!(run::read_consent(&f.run), run::Consent::Bad(_)));
+    fs::remove_file(&reply).unwrap();
+    let lock = fs::File::create(f.run.join("consent.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(run::answer_consent(&f.run, "req", false, 150)
+        .unwrap_err()
+        .contains("busy"));
+    assert!(!reply.exists());
+    drop(lock);
+    run::answer_consent(&f.run, "req", false, 100).unwrap();
+    assert!(run::answer_consent(&f.run, "req", true, 101).is_err());
+    assert!(
+        matches!(run::read_consent(&f.run).stage(101), run::Stage::Answered(a) if a.answer == "no")
+    );
+}
+
+#[test]
+fn changing_latest_while_confirming_stop_cannot_stop_either_run() {
+    let f = project();
+    make_run(&f, 20.);
+    let mut h = open(&f);
+    h.view();
+    h.click("Stop");
+    let other = run::runs_root(&f.root).join("new-run");
+    write(&other.join("state.json"), r#"{"status":"running"}"#);
+    write(&run::runs_root(&f.root).join("latest"), "new-run");
+    h.click("Stop");
+    assert!(!f.run.join("stop").exists());
+    assert!(!other.join("stop").exists());
+    let tree = h.sync();
+    assert!(!has(&tree, "Stop this run for good?"));
 }

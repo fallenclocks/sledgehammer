@@ -12,6 +12,7 @@ publish = false
 ships = "developer"
 
 [dependencies]
+tempfile = "3"
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["package-signing"] }
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
 png = "0.18"
@@ -25,7 +26,6 @@ rfd = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
-tempfile = "3"
 
 # A workspace of its own, like fuzz/: the GUI stack and its lockfile stay out of the
 # one the player crates build with. Build it with

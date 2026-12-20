@@ -1,11 +1,9 @@
 //! The Autopilot run folder, read and answered for the Desktop panel. No UI here.
 //!
 //! A run lives in `<project>/autopilot/runs/<run-id>/` (see the Autopilot's `rundir`). The
-//! Desktop does not link the Autopilot crate: it reads those files as plain JSON, tolerantly
-//! (unknown fields ignored, a missing file is "not yet", a malformed one is an error line,
-//! never a panic), with a size bound on every read. It writes three things only: the `pause`
-//! and `stop` flags and `consent-answer.json`, each through a temporary file in the same
-//! folder renamed into place, as the Autopilot's own CLI does.
+//! Desktop reads bounded JSON directly. Display data tolerates unknown fields, while
+//! consent requires a supported request and owner answer. Flag writes use a temporary
+//! file and rename. Consent shares the CLI lock and publishes without overwriting.
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -98,21 +96,62 @@ pub fn runs_root(project: &Path) -> PathBuf {
     project.join("autopilot").join("runs")
 }
 
+// Check every component before opening files or enumerating private run data.
+// A directory junction on Windows can look like a normal directory.
+fn plain_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Err(std::io::Error::other(
+            "Refusing a parent path in a run folder",
+        ));
+    }
+    let absolute = std::path::absolute(dir)?;
+    for parent in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || sledgehammer_discover::inventory::linked(&meta) {
+            return Err(std::io::Error::other(
+                "Refusing a linked or invalid run folder",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn plain_path(path: &Path) -> std::io::Result<()> {
+    plain_dir(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("missing parent"))?,
+    )?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !sledgehammer_discover::inventory::linked(&m) => Ok(()),
+        Ok(_) => Err(std::io::Error::other(
+            "Refusing a linked or invalid run file",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the project has a runs folder (a link does not count).
 #[must_use]
 pub fn has_runs(project: &Path) -> bool {
-    fs::symlink_metadata(runs_root(project)).is_ok_and(|m| m.is_dir())
+    plain_dir(&runs_root(project)).is_ok()
 }
 
 /// Run IDs, newest first (IDs sort by time).
 #[must_use]
 pub fn list_runs(project: &Path) -> Vec<String> {
+    if !has_runs(project) {
+        return Vec::new();
+    }
     let Ok(dir) = fs::read_dir(runs_root(project)) else {
         return Vec::new();
     };
     let mut ids: Vec<String> = dir
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_dir() && !sledgehammer_discover::inventory::linked(&m))
+        })
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| id_ok(n))
         .collect();
@@ -126,12 +165,12 @@ pub fn list_runs(project: &Path) -> Vec<String> {
 pub fn latest(project: &Path) -> Option<String> {
     let bytes = read_small(&runs_root(project).join("latest"), 256).ok()??;
     let id = String::from_utf8(bytes).ok()?.trim().to_owned();
-    (id_ok(&id) && fs::symlink_metadata(runs_root(project).join(&id)).is_ok_and(|m| m.is_dir()))
-        .then_some(id)
+    (id_ok(&id) && plain_dir(&runs_root(project).join(&id)).is_ok()).then_some(id)
 }
 
 /// A file of at most `limit` bytes: `Ok(None)` when it is not there.
 fn read_small(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    plain_path(path).map_err(|e| e.to_string())?;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -362,6 +401,7 @@ impl Tail {
     /// # Errors
     /// The journal cannot be read.
     pub fn read(&mut self) -> Result<(), String> {
+        plain_path(&self.path).map_err(|e| e.to_string())?;
         for _ in 0..2 {
             let len = match fs::symlink_metadata(&self.path) {
                 Ok(m) if m.is_file() => m.len(),
@@ -593,7 +633,7 @@ pub struct ConsentRequest {
     pub expires_ms: u64,
     /// The live session it is for.
     pub session: String,
-    /// What it asks for (`launch`, `attach`, ...).
+    /// Session kind (trace, watch, harvest or attach).
     pub kind: String,
     /// The game.
     pub game: String,
@@ -653,7 +693,19 @@ impl Consent {
             Self::None => Stage::NoRequest,
             Self::Bad(e) => Stage::Error(e.clone()),
             Self::Request(req, answer) => match answer {
-                Some(a) if a.request_id == req.id => Stage::Answered(a.clone()),
+                Some(a)
+                    if a.request_id == req.id
+                        && (req.created_ms..req.expires_ms).contains(&a.at_ms)
+                        && a.at_ms <= now =>
+                {
+                    Stage::Answered(a.clone())
+                }
+                Some(_) => {
+                    Stage::Error("Answer does not match this request and time window.".into())
+                }
+                None if now < req.created_ms => {
+                    Stage::Error("The request is dated in the future.".into())
+                }
                 _ if now >= req.expires_ms => Stage::Expired,
                 _ => Stage::Open(req.expires_ms - now),
             },
@@ -661,41 +713,109 @@ impl Consent {
     }
 }
 
+fn request_id(v: &Value) -> Result<&str, String> {
+    v.as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .ok_or_else(|| "Invalid consent request ID.".into())
+}
+
 fn consent_request(v: &Value) -> Result<ConsentRequest, String> {
-    let id = v
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-        .ok_or("consent-request.json has no usable id")?;
-    let expires_ms = num(v, "expires_ms").ok_or("consent-request.json has no expires_ms")?;
+    if v["schema"] != "sledgehammer.autopilot-consent-request/1"
+        || v.as_object().is_none_or(|o| o.len() != 10)
+    {
+        return Err("Unsupported consent request schema or fields.".into());
+    }
+    let id = request_id(&v["id"])?;
+    let created_ms = num(v, "created_ms").ok_or("Missing request creation time.")?;
+    let expires_ms = num(v, "expires_ms").ok_or("Missing request expiry.")?;
+    if !(1..=86_400_000).contains(&expires_ms.saturating_sub(created_ms)) {
+        return Err("Invalid consent request window.".into());
+    }
+    let session = num(v, "session")
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or("Invalid session number.")?;
+    let kind = v["kind"]
+        .as_str()
+        .filter(|k| matches!(*k, "trace" | "watch" | "harvest" | "attach"))
+        .ok_or("Unsupported session kind.")?;
+    let game = v["game"]
+        .as_str()
+        .filter(|g| !g.trim().is_empty() && !g.chars().any(char::is_control))
+        .ok_or("Missing or invalid game name.")?;
+    let reason = v["reason"].as_str().ok_or("Missing request reason.")?;
+    let basis = v["basis"]
+        .as_str()
+        .filter(|b| {
+            matches!(
+                *b,
+                "ask"
+                    | "standing outside quiet hours"
+                    | "standing without a supervised run"
+                    | "standing, but attach is always asked"
+            )
+        })
+        .ok_or("Invalid consent basis.")?;
+    if !v["launch_conditions"].as_array().is_some_and(|items| {
+        items.iter().all(|x| {
+            matches!(
+                x.as_str(),
+                Some(
+                    "gate_preflight"
+                        | "no_online_flags"
+                        | "story_mode_only"
+                        | "firewall_block"
+                        | "ask_owner_first"
+                        | "quiet_hours_only"
+                )
+            )
+        })
+    }) {
+        return Err("Invalid launch conditions.".into());
+    }
     Ok(ConsentRequest {
         id: id.to_owned(),
-        created_ms: num(v, "created_ms").unwrap_or(0),
+        created_ms,
         expires_ms,
-        session: text(v, "session", 40).unwrap_or_default(),
-        kind: text(v, "kind", 40).unwrap_or_default(),
-        game: text(v, "game", 80).unwrap_or_else(|| "the game".into()),
-        reason: text(v, "reason", WORDS_CHARS).unwrap_or_default(),
-        launch_conditions: text(v, "launch_conditions", WORDS_CHARS).unwrap_or_default(),
-        basis: text(v, "basis", WORDS_CHARS).unwrap_or_default(),
+        session: session.to_string(),
+        kind: kind.to_owned(),
+        game: game.to_owned(),
+        reason: clean(reason, WORDS_CHARS),
+        launch_conditions: words(&v["launch_conditions"], WORDS_CHARS),
+        basis: basis.to_owned(),
     })
 }
 
 fn consent_answer(v: &Value) -> Result<ConsentAnswer, String> {
-    let request_id = v
-        .get("request_id")
-        .and_then(Value::as_str)
-        .ok_or("consent-answer.json has no request_id")?;
-    let answer = v
-        .get("answer")
-        .and_then(Value::as_str)
+    use sledgehammer_discover::attest::{parse_untrusted, AttestationForm};
+    if v["schema"] != "sledgehammer.autopilot-consent-answer/1"
+        || v.as_object().is_none_or(|o| o.len() != 5)
+    {
+        return Err("Unsupported consent answer schema or fields.".into());
+    }
+    let request_id = request_id(&v["request_id"])?;
+    let answer = v["answer"]
+        .as_str()
         .filter(|a| matches!(*a, "yes" | "no"))
-        .ok_or("consent-answer.json: answer is not yes or no")?;
+        .ok_or("The consent answer must be yes or no.")?;
+    let by = v["by"]
+        .as_str()
+        .filter(|b| {
+            b.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("person:"))
+                && parse_untrusted(b).is_ok_and(|a| a.form() == AttestationForm::Person)
+        })
+        .ok_or("The consent answer must name a person.")?;
     Ok(ConsentAnswer {
         request_id: request_id.to_owned(),
         answer: answer.to_owned(),
-        by: text(v, "by", 80).unwrap_or_default(),
-        at_ms: num(v, "at_ms").unwrap_or(0),
+        by: by.to_owned(),
+        at_ms: num(v, "at_ms").ok_or("Missing consent answer time.")?,
     })
 }
 
@@ -718,25 +838,37 @@ pub fn read_consent(dir: &Path) -> Consent {
             Err(e) => return Consent::Bad(e),
         },
     };
+    if answer.as_ref().is_some_and(|a| {
+        a.request_id != request.id || !(request.created_ms..request.expires_ms).contains(&a.at_ms)
+    }) {
+        return Consent::Bad("The answer does not match this request and time window.".into());
+    }
     Consent::Request(Box::new(request), answer)
 }
 
 /// Writes `bytes` to `path` through a temporary file in the same folder, renamed into place.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("no name")?;
-    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), now_ms()));
-    let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    result.map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    let publish = || -> std::io::Result<()> {
+        plain_path(path)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        check()?;
+        plain_path(path)?;
+        if name == "consent-answer.json" {
+            tmp.persist_noclobber(path).map_err(|e| e.error)?;
+        } else {
+            tmp.persist(path).map_err(|e| e.error)?;
+        }
+        Ok(())
+    };
+    publish().map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Answers the open consent request of run folder `dir`: the owner's click.
@@ -746,23 +878,54 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 ///
 /// # Errors
 /// Why nothing was written.
+#[cfg(test)]
 pub fn answer_consent(
     dir: &Path,
     request_id: &str,
     yes: bool,
     now: u64,
 ) -> Result<ConsentAnswer, String> {
+    answer_checked(dir, request_id, None, yes, || now)
+}
+
+pub(crate) fn answer_seen(
+    dir: &Path,
+    seen: &ConsentRequest,
+    yes: bool,
+) -> Result<ConsentAnswer, String> {
+    answer_checked(dir, &seen.id, Some(seen), yes, now_ms)
+}
+
+fn answer_checked(
+    dir: &Path,
+    request_id: &str,
+    seen: Option<&ConsentRequest>,
+    yes: bool,
+    clock: impl Fn() -> u64,
+) -> Result<ConsentAnswer, String> {
+    let path = dir.join("consent.lock");
+    plain_path(&path).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Consent is busy. Refresh and try again.")?;
     match read_consent(dir) {
         Consent::None => Err("There is no consent request any more.".into()),
         Consent::Bad(e) => Err(e),
         Consent::Request(req, answer) => {
-            if req.id != request_id {
+            if req.id != request_id || seen.is_some_and(|s| s != req.as_ref()) {
                 return Err("The request changed. Look at the new one first.".into());
             }
-            if answer.as_ref().is_some_and(|a| a.request_id == req.id) {
+            if answer.is_some() {
                 return Err("This request is already answered.".into());
             }
-            if now >= req.expires_ms {
+            let now = clock();
+            if !(req.created_ms..req.expires_ms).contains(&now) {
                 return Err("This request has expired. It was not answered.".into());
             }
             let made = ConsentAnswer {
@@ -780,7 +943,16 @@ pub fn answer_consent(
             });
             let mut bytes = serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?;
             bytes.push(b'\n');
-            write_atomic(&dir.join("consent-answer.json"), &bytes)?;
+            write_atomic(&dir.join("consent-answer.json"), &bytes, || {
+                if !matches!(read_consent(dir), Consent::Request(current, None) if current == req)
+                    || !(req.created_ms..req.expires_ms).contains(&clock())
+                {
+                    return Err(std::io::Error::other(
+                        "The request changed or expired. Refresh before answering.",
+                    ));
+                }
+                Ok(())
+            })?;
             Ok(made)
         }
     }
@@ -810,7 +982,7 @@ impl Flag {
 /// The file cannot be written.
 pub fn set_flag(dir: &Path, flag: Flag) -> Result<(), String> {
     let line = format!("{} by {OWNER} from Desktop\n", now_ms());
-    write_atomic(&dir.join(flag.file()), line.as_bytes())
+    write_atomic(&dir.join(flag.file()), line.as_bytes(), || Ok(()))
 }
 
 /// Clears a flag (Resume). A flag that is not set is fine.
@@ -818,6 +990,7 @@ pub fn set_flag(dir: &Path, flag: Flag) -> Result<(), String> {
 /// # Errors
 /// The file exists and cannot be removed.
 pub fn clear_flag(dir: &Path, flag: Flag) -> Result<(), String> {
+    plain_path(&dir.join(flag.file())).map_err(|e| e.to_string())?;
     match fs::remove_file(dir.join(flag.file())) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -828,7 +1001,8 @@ pub fn clear_flag(dir: &Path, flag: Flag) -> Result<(), String> {
 /// Whether a flag is set.
 #[must_use]
 pub fn flag_set(dir: &Path, flag: Flag) -> bool {
-    fs::symlink_metadata(dir.join(flag.file())).is_ok()
+    plain_path(&dir.join(flag.file())).is_ok()
+        && fs::symlink_metadata(dir.join(flag.file())).is_ok()
 }
 
 /// `live/session-<n>.json`, in brief.
@@ -889,14 +1063,33 @@ fn session_view(v: &Value, n: u64) -> SessionView {
     }
 }
 
+// A partial scan cannot establish which session or recipe is current.
+fn recent_entries(folder: &Path) -> Result<Vec<fs::DirEntry>, String> {
+    if let Err(e) = plain_dir(folder) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Vec::new());
+        }
+        return Err(e.to_string());
+    }
+    let entries = fs::read_dir(folder)
+        .map_err(|e| e.to_string())?
+        .take(2001)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    if entries.len() > 2000 {
+        return Err("Too many entries to determine the newest file.".into());
+    }
+    Ok(entries)
+}
+
 fn read_session(dir: &Path) -> Part<SessionView> {
     let live = dir.join("live");
-    let Ok(entries) = fs::read_dir(&live) else {
-        return Part::Missing;
+    let entries = match recent_entries(&live) {
+        Ok(entries) => entries,
+        Err(e) => return Part::Bad(e),
     };
     let newest = entries
-        .flatten()
-        .take(2000)
+        .into_iter()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let n: u64 = name
@@ -930,13 +1123,16 @@ pub struct RecipeBrief {
 
 fn read_recipe(dir: &Path) -> Part<RecipeBrief> {
     let folder = dir.join("recipes");
-    let Ok(entries) = fs::read_dir(&folder) else {
-        return Part::Missing;
+    let entries = match recent_entries(&folder) {
+        Ok(entries) => entries,
+        Err(e) => return Part::Bad(e),
     };
     let newest = entries
-        .flatten()
-        .take(2000)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .into_iter()
+        .filter(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_file() && !sledgehammer_discover::inventory::linked(&m))
+        })
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             name.ends_with(".json").then_some(())?;
@@ -996,6 +1192,11 @@ fn picture_base(run: &Path, rel: &str) -> Result<PathBuf, String> {
     {
         return Err("The picture folder is not inside the run folder. Refused.".into());
     }
+    if let Err(e) = plain_dir(&run.join(rel)) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.to_string());
+        }
+    }
     let root = fs::canonicalize(run).map_err(|e| e.to_string())?;
     let Ok(base) = fs::canonicalize(run.join(rel)) else {
         return Ok(root.join("\0missing"));
@@ -1032,14 +1233,20 @@ pub fn newest_picture(run: &Path, selftest_out: Option<&str>) -> PictureSource {
     let mut best: Option<(u64, String, PathBuf)> = None;
     let mut stack = vec![(base, 0_u8)];
     while let Some((folder, depth)) = stack.pop() {
+        if plain_dir(&folder).is_err() {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
         let in_frames = folder.file_name().is_some_and(|n| n == "frames");
         for entry in entries.flatten().take(5000) {
-            let Ok(kind) = entry.file_type() else {
+            let Ok(kind) = entry.metadata() else {
                 continue;
             };
+            if sledgehammer_discover::inventory::linked(&kind) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if kind.is_dir() && depth < 3 {
                 stack.push((entry.path(), depth + 1));
@@ -1213,6 +1420,7 @@ pub struct Reader {
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
+    plain_path(path).ok()?;
     let m = fs::symlink_metadata(path).ok()?;
     Some((m.len(), m.modified().ok()))
 }
@@ -1512,5 +1720,70 @@ mod tests {
         fs::create_dir_all(run.join("real")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("outside"), run.join("real/link")).unwrap();
         assert_eq!(newest_picture(&run, Some("real")), PictureSource::None);
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn a_truncated_scan_never_reports_a_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("session-1.json"), b"{}").unwrap();
+        for n in 0..2000 {
+            File::create(live.join(format!("other-{n}"))).unwrap();
+        }
+        assert!(matches!(read_session(dir.path()), Part::Bad(_)));
+    }
+
+    #[test]
+    fn publishing_never_replaces_an_answer_that_appeared_during_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consent-answer.json");
+        assert!(write_atomic(&path, b"new", || fs::write(&path, b"existing")).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"existing");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_run_ancestors_refuse_reads_and_controls() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as link;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        let run = outside.join("runs/run");
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir(&project).unwrap();
+        let linked = link(&outside, project.join("autopilot"));
+        #[cfg(windows)]
+        if linked
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(1314))
+        {
+            return;
+        }
+        linked.unwrap();
+        let redirected = runs_root(&project).join("run");
+        fs::write(run.join("pause"), b"owner").unwrap();
+        assert!(!has_runs(&project));
+        assert!(list_runs(&project).is_empty());
+        assert!(matches!(read_consent(&redirected), Consent::Bad(_)));
+        assert!(answer_consent(&redirected, "req", true, 100).is_err());
+        assert!(!run.join("consent.lock").exists());
+        assert!(set_flag(&redirected, Flag::Stop).is_err());
+        assert!(!run.join("stop").exists());
+        assert!(clear_flag(&redirected, Flag::Pause).is_err());
+        assert!(run.join("pause").is_file());
+        for name in ["live", "recipes"] {
+            link(&outside, run.join(name)).unwrap();
+        }
+        assert!(matches!(read_session(&run), Part::Bad(_)));
+        assert!(matches!(read_recipe(&run), Part::Bad(_)));
     }
 }
