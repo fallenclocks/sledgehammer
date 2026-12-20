@@ -489,10 +489,17 @@ mod windows_impl {
             let block = RelayBlock::near(one as *const () as usize).expect("block");
             let stub = block.relay(one as *const () as usize).expect("stub");
             let stop = Arc::new(AtomicBool::new(false));
+            // Require a validated call between the first and second retargets,
+            // even when the writer would otherwise finish before the caller starts.
+            let (start, started) = std::sync::mpsc::channel();
+            let (ready, called) = std::sync::mpsc::channel();
             let caller = {
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
-                    let mut calls = 0u64;
+                    started.recv().expect("first retarget");
+                    assert_eq!(call_stub(stub), 2);
+                    ready.send(()).expect("writer waiting");
+                    let mut calls = 1u64;
                     while !stop.load(Ordering::Relaxed) {
                         let got = call_stub(stub);
                         assert!(got == 1 || got == 2, "stub returned {got}");
@@ -510,6 +517,10 @@ mod windows_impl {
                         one as *const () as usize
                     },
                 );
+                if i == 0 {
+                    start.send(()).expect("caller waiting");
+                    called.recv().expect("first call");
+                }
             }
             stop.store(true, Ordering::Relaxed);
             assert!(caller.join().expect("caller thread") > 0);

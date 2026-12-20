@@ -1178,7 +1178,7 @@ fn agent_from_client_info(params: &Value) -> Option<Attestation> {
     Attestation::agent(name.trim_end_matches('-')).ok()
 }
 
-fn offline_tools(redact: bool) -> Vec<Value> {
+pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
     let context_note = if redact {
         " Redacted mode is active: game strings/names are masked."
     } else {

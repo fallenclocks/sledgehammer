@@ -32,6 +32,10 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--json]
+          prepare a private offline goals project and print next steps
+          default .sledgehammer-local/games under the current directory
+          when inside the install, set --workspace to a folder outside it
   init    [--mission <file>] [--exe <game.exe>] [--project <dir>] [--framework <dir>]
           [--profile <id>] [--force]
           write a commented mission file (backend claude-code, live consent never)
@@ -78,6 +82,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         return Err(USAGE.to_owned());
     };
     match command.as_str() {
+        "game" => game(rest),
         "init" => init(rest),
         "plan" => plan(rest),
         "run" => run_command(rest),
@@ -101,6 +106,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 /// Parsed options.
 #[derive(Debug, Default)]
 struct Opts {
+    workspace: Option<PathBuf>,
+    candidate_offset: Option<usize>,
     mission: Option<PathBuf>,
     exe: Option<String>,
     project: Option<String>,
@@ -139,6 +146,14 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
         };
         match flag {
             "--mission" => o.mission = Some(PathBuf::from(value()?)),
+            "--candidate-offset" => {
+                o.candidate_offset = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--candidate-offset needs a nonnegative integer")?,
+                )
+            }
+            "--workspace" => o.workspace = Some(value()?.into()),
             "--exe" => o.exe = Some(value()?),
             "--project" => o.project = Some(value()?),
             "--framework" => o.framework = Some(value()?),
@@ -173,7 +188,7 @@ fn mission_path(o: &Opts) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(MISSION_FILE))
 }
 
-fn tools_dir() -> Result<PathBuf, String> {
+pub(crate) fn tools_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
     exe.parent()
         .map(Path::to_path_buf)
@@ -184,6 +199,133 @@ fn print(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     println!("{text}");
     Ok(())
+}
+
+fn game_program(name: &str, diagnostics: &mut Vec<String>) -> Option<String> {
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = tools_dir().ok().and_then(|dir| {
+        let sibling = dir.join(&filename);
+        let meta = sibling.symlink_metadata().ok()?;
+        if !sibling.is_absolute()
+            || !meta.is_file()
+            || sledgehammer_discover::inventory::linked(&meta)
+        {
+            return None;
+        }
+        Some(sibling.to_str()?.to_owned())
+    });
+    if path.is_none() {
+        diagnostics.push(format!("To enable this handoff, place a trusted regular copy of {filename} beside sledgehammer-autopilot."));
+    }
+    path
+}
+
+fn game(args: &[String]) -> Result<i32, String> {
+    if args == ["--help"] || args == ["-h"] {
+        println!("{USAGE}");
+        return Ok(0);
+    }
+    let (root, flags) = args
+        .split_first()
+        .ok_or("game needs an installation directory")?;
+    if root.is_empty() || root.starts_with("--") {
+        return Err("game needs an installation directory".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items = flags.iter();
+    while let Some(flag) = items.next() {
+        if !seen.insert(flag) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        if flag != "--json"
+            && items
+                .next()
+                .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+        {
+            return Err(format!("expected one value for {flag}"));
+        }
+    }
+    let opts = parse(
+        flags,
+        &["--exe", "--workspace", "--json", "--candidate-offset"],
+    )?;
+    if opts.exe.is_some() && opts.candidate_offset.is_some() {
+        return Err("--exe and --candidate-offset cannot go together".into());
+    }
+    let prep = crate::game::prepare_page(
+        Path::new(root),
+        opts.exe.as_deref().map(Path::new),
+        opts.workspace.as_deref(),
+        opts.candidate_offset,
+    )?;
+    let mut output = prep.summary;
+    let mut diagnostics = Vec::new();
+    if let Some(mcp) = game_program("sledgehammer-mcp", &mut diagnostics) {
+        let mut argv = vec![
+            mcp,
+            "--game-dir".into(),
+            Path::new(root)
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string(),
+        ];
+        if let Some(selected) = output["selected"].as_str() {
+            argv.extend(["--exe".into(), selected.into()]);
+        }
+        let base = opts
+            .workspace
+            .unwrap_or_else(|| PathBuf::from(crate::game::DEFAULT_WORKSPACE));
+        let absolute = std::path::absolute(base).map_err(|e| e.to_string())?;
+        let resolved = absolute.canonicalize().unwrap_or(absolute);
+        argv.extend(["--workspace".into(), resolved.display().to_string()]);
+        output["mcp_argv"] = json!(argv);
+    }
+    output["local"] = prep.local;
+    if let Some(ready) = prep.ready {
+        let game = ready.mission.game;
+        if let Some(id) = output["next_goals"][0]["id"].as_str() {
+            if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
+                output["next_argv"] = json!([
+                    discover,
+                    "goals",
+                    "brief",
+                    "--project",
+                    game.project,
+                    "--exe",
+                    game.exe,
+                    "--goal",
+                    id,
+                    "--redact",
+                    "--json"
+                ]);
+            }
+        }
+    }
+    if !diagnostics.is_empty() {
+        output["local"]["handoff_diagnostics"] = json!(diagnostics);
+    }
+    // Put the schema first even when the list of candidates is long.
+    #[derive(serde::Serialize)]
+    struct Response {
+        schema: &'static str,
+        #[serde(flatten)]
+        fields: Value,
+    }
+    let code = if output["status"] == "ready" { 0 } else { 2 };
+    output
+        .as_object_mut()
+        .ok_or("expected a game response")?
+        .remove("schema");
+    let response = Response {
+        schema: crate::game::GAME_SCHEMA,
+        fields: output,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+    );
+    Ok(code)
 }
 
 fn init(args: &[String]) -> Result<i32, String> {

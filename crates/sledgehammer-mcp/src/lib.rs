@@ -51,6 +51,7 @@ pub mod assistant;
 pub mod autopilot;
 mod directed;
 mod evidence;
+pub mod game;
 pub mod goals_server;
 mod live;
 pub mod research;

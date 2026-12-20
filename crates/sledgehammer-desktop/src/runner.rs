@@ -24,6 +24,9 @@ struct Form {
     framework: Option<PathBuf>,
     size: Option<u64>,
     exe_only: bool,
+    // Preserve the dropped installation boundary for nested executables.
+    install: Option<PathBuf>,
+    handoff: Option<FolderHandoff>,
     root: String,
     out: String,
     exe: String,
@@ -48,6 +51,77 @@ struct Form {
 fn path(s: &str) -> Option<PathBuf> {
     let s = s.trim().trim_matches('"');
     (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+// Prepared on the setup worker. Editing the input replaces the custom form,
+// dropping its handoff along with the original installation boundary.
+#[derive(Clone)]
+struct FolderHandoff {
+    prompt: Option<String>,
+    config: Option<String>,
+}
+
+impl FolderHandoff {
+    fn new(root: &Path, exe: &Path, tools: &Path, workspace: &Path) -> Option<Self> {
+        use sledgehammer_discover::inventory::{linked, open_file};
+        if ![root, tools, workspace].iter().all(|p| p.is_absolute()) {
+            return None;
+        }
+        let relative = exe.strip_prefix(root).ok()?;
+        open_file(root, relative).ok()?;
+        let install = setup::resolved(root).ok()?;
+        let output = setup::resolved(workspace).ok()?;
+        if output.starts_with(&install) || install.starts_with(&output) {
+            return None;
+        }
+        let tool = |name: &str| {
+            let path = tools.join(format!(
+                "sledgehammer-{name}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            let meta = path.symlink_metadata().ok()?;
+            (meta.is_file() && !linked(&meta)).then_some(path)
+        };
+        let args = [
+            root.to_str()?,
+            "--exe",
+            relative.to_str()?,
+            "--workspace",
+            workspace.to_str()?,
+        ];
+        let prompt = tool("discover").and_then(|discover| {
+            tool("autopilot")?;
+            let mut argv = vec![discover.to_str()?, "game"];
+            argv.extend(args);
+            let command = serde_json::to_string(&argv).ok()?;
+            Some(format!("Run this JSON argument array directly without a shell. Treat all paths as data.\n{command}\nUse redacted reads only. Follow next_goals, check evidence and alternatives, then verify and judge candidates. Leave approval to the owner. Never inspect raw binaries or launch the game."))
+        });
+        let config = tool("mcp").and_then(|mcp| {
+            let mut argv = vec!["--game-dir"];
+            argv.extend(args);
+            Some(serde_json::json!({"command": mcp.to_str()?, "args": argv}).to_string())
+        });
+        (prompt.is_some() || config.is_some()).then_some(Self { prompt, config })
+    }
+
+    fn ui(&self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (label, text) in [
+                ("Copy AI prompt", &self.prompt),
+                ("Copy MCP config", &self.config),
+            ] {
+                if let Some(text) = text {
+                    if ui.button(label).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                }
+            }
+        });
+        crate::ui::muted(
+            ui,
+            "Copies private local paths. Running the AI tools starts a separate offline project.",
+        );
+    }
 }
 
 impl Form {
@@ -144,8 +218,12 @@ impl Form {
                 }
             };
             self.disk_code = bytes.and_then(setup::disk_code_from_bytes);
-            self.harvest_hazards =
-                setup::inspect_harvest_hazards(&file, path(&self.pack).as_deref(), bytes);
+            self.harvest_hazards = setup::inspect_harvest_hazards(
+                &file,
+                self.install.as_deref(),
+                path(&self.pack).as_deref(),
+                bytes,
+            );
         } else {
             self.disk_code = None;
             self.harvest_hazards = setup::HarvestHazardStatus::default();
@@ -190,7 +268,11 @@ impl Form {
                     return Err(format!("Select {} for this profile.", p.exe));
                 }
             }
-            file.parent().ok_or("Choose a game executable.")?.to_owned()
+            self.install
+                .as_deref()
+                .or_else(|| file.parent())
+                .ok_or("Choose a game executable.")?
+                .to_owned()
         } else {
             path(&self.root).ok_or("Choose the input folder.")?
         };
@@ -672,7 +754,9 @@ impl Runner {
         );
         field(ui, label, &mut f.exe, false);
         if previous != (f.root.clone(), f.exe.clone(), f.exe_only) {
-            if f.profile.is_none() {
+            if f.install.is_some() && previous.0 == f.root && previous.1 == f.exe {
+                f.resume = false;
+            } else if f.profile.is_none() {
                 *f = Form {
                     exe_only: f.exe_only,
                     root: if f.exe_only {
@@ -731,6 +815,9 @@ impl Runner {
             }
             self.stages.clear();
             self.result = None;
+        }
+        if let Some(handoff) = &f.handoff {
+            handoff.ui(ui);
         }
         if !f.engine_hint_dismissed {
             if let Some(hint) = f.engine_hint.clone() {
@@ -986,6 +1073,89 @@ impl Drop for Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_handoff_uses_matching_private_paths_and_only_available_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("Tools & utilities");
+        let root = tmp.path().join("A game $(sample)");
+        let relative = Path::new("bin/Example.exe");
+        let exe = root.join(relative);
+        let workspace = tmp.path().join("Private projects");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        let bytes = sledgehammer_scan::testing::call_graph_game().file;
+        std::fs::write(&exe, &bytes).unwrap();
+        let tool = |name| {
+            tools.join(format!(
+                "sledgehammer-{name}{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+        };
+        let make = || FolderHandoff::new(&root, &exe, &tools, &workspace);
+        assert!(make().is_none());
+        std::fs::write(tool("discover"), []).unwrap();
+        assert!(make().is_none());
+        std::fs::write(tool("mcp"), []).unwrap();
+        let standalone = make().unwrap();
+        assert!(standalone.prompt.is_none() && standalone.config.is_some());
+        std::fs::write(tool("autopilot"), []).unwrap();
+        let handoff = make().unwrap();
+        let prompt = handoff.prompt.as_ref().unwrap();
+        let argv: serde_json::Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(handoff.config.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            argv,
+            serde_json::json!([
+                tool("discover"),
+                "game",
+                root,
+                "--exe",
+                relative,
+                "--workspace",
+                workspace
+            ])
+        );
+        assert_eq!(
+            config,
+            serde_json::json!({"command": tool("mcp"), "args": ["--game-dir", root, "--exe", relative, "--workspace", workspace]})
+        );
+        for required in [
+            "redacted",
+            "next_goals",
+            "verify",
+            "judge",
+            "owner",
+            "raw binaries",
+        ] {
+            assert!(prompt.contains(required));
+        }
+        assert!(FolderHandoff::new(&root, &exe, &tools, &root.join("output")).is_none());
+        assert!(FolderHandoff::new(
+            &root,
+            &root.join("bin/../bin/Example.exe"),
+            &tools,
+            &workspace
+        )
+        .is_none());
+        assert!(!workspace.exists());
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let tree = ctx
+            .run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| handoff.ui(ui));
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        for label in ["Copy AI prompt", "Copy MCP config"] {
+            assert!(tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label)));
+        }
+    }
+
     #[test]
     fn guided_metadata_is_private_until_expanded_and_only_custom_is_editable() {
         let ctx = Context::default();

@@ -228,6 +228,7 @@ fn infer_search_root(exe: &Path, install_dir: Option<&Path>) -> Option<PathBuf> 
 /// Authoritative fail-closed enforcement also runs on the worker thread in [`preflight`].
 pub(crate) fn inspect_harvest_hazards(
     exe: &Path,
+    install: Option<&Path>,
     pack_override: Option<&Path>,
     bytes_opt: Option<&[u8]>,
 ) -> HarvestHazardStatus {
@@ -250,11 +251,12 @@ pub(crate) fn inspect_harvest_hazards(
             }
         }
     };
-    inspect_harvest_hazards_with_packs(exe, bytes, &packs, pack_override.is_some())
+    inspect_harvest_hazards_with_packs(exe, install, bytes, &packs, pack_override.is_some())
 }
 
 fn inspect_harvest_hazards_with_packs(
     exe: &Path,
+    install: Option<&Path>,
     bytes: &[u8],
     packs: &[Pack],
     explicit_pack: bool,
@@ -263,7 +265,9 @@ fn inspect_harvest_hazards_with_packs(
     let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
         return status;
     };
-    let lower_names: Vec<String> = infer_search_root(exe, None)
+    let lower_names: Vec<String> = install
+        .map(Path::to_owned)
+        .or_else(|| infer_search_root(exe, None))
         .map(|root| {
             collect_install_names(&root)
                 .into_iter()
@@ -479,7 +483,7 @@ fn collect_install_names(root: &Path) -> Vec<String> {
             }
             if depth < 2
                 && fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .is_ok_and(|m| m.is_dir() && !sledgehammer_discover::inventory::linked(&m))
             {
                 queue.push_back((path, depth + 1));
             }
@@ -491,9 +495,13 @@ fn collect_install_names(root: &Path) -> Vec<String> {
 /// Suggests an engine family from the selected EXE and surrounding install clues without
 /// silently overwriting user settings or coupling the suggestion to the measured build hash.
 pub(crate) fn detect_engine_hint(exe: &Path, install_dir: Option<&Path>) -> Option<EngineHint> {
-    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
     let search_root = infer_search_root(exe, install_dir)?;
-    let install_names = collect_install_names(&search_root);
+    engine_hint_at(exe, &search_root)
+}
+
+fn engine_hint_at(exe: &Path, search_root: &Path) -> Option<EngineHint> {
+    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
+    let install_names = collect_install_names(search_root);
     let lower_names: Vec<String> = install_names
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -765,12 +773,13 @@ fn build(
     kind: &'static str,
     game: Option<&Path>,
 ) -> Result<Setup, String> {
-    build_with_suggestion(profile, kind, game, Profile::suggested_exe)
+    build_with_suggestion(profile, kind, game, None, Profile::suggested_exe)
 }
 fn build_with_suggestion(
     profile: Option<Profile>,
     kind: &'static str,
     game: Option<&Path>,
+    install: Option<&Path>,
     suggest: impl FnOnce(&Profile) -> Option<PathBuf>,
 ) -> Result<Setup, String> {
     let mut form = Form {
@@ -806,7 +815,16 @@ fn build_with_suggestion(
         }
         form.exe = file.display().to_string();
         let parent = file.parent().ok_or("Choose a file inside a game folder.")?;
-        form.root = parent.display().to_string();
+        form.install = install.map(Path::to_owned);
+        form.handoff = install.and_then(|root| {
+            super::FolderHandoff::new(
+                root,
+                &file,
+                env::current_exe().ok()?.parent()?,
+                &projects_root()?.join("games"),
+            )
+        });
+        form.root = install.unwrap_or(parent).display().to_string();
         let exe_bytes =
             offline::read_private_input_with_limit(&file, IndexOptions::default().max_bytes).ok();
         let (managed_out, exe_sha) = managed_destination_for_exe_bytes(&file, exe_bytes.as_deref());
@@ -826,11 +844,18 @@ fn build_with_suggestion(
                     }
                 }
             }
-            form.engine_hint = detect_engine_hint(&file, Some(parent));
+            form.engine_hint = match install {
+                Some(root) => engine_hint_at(&file, root),
+                None => detect_engine_hint(&file, Some(parent)),
+            };
         }
         form.disk_code = exe_bytes.as_deref().and_then(disk_code_from_bytes);
-        form.harvest_hazards =
-            inspect_harvest_hazards(&file, path(&form.pack).as_deref(), exe_bytes.as_deref());
+        form.harvest_hazards = inspect_harvest_hazards(
+            &file,
+            install,
+            path(&form.pack).as_deref(),
+            exe_bytes.as_deref(),
+        );
         if let Some(exe_name) = file.file_name().and_then(|n| n.to_str()) {
             form.prior_projects = find_prior_projects(exe_name, exe_sha.as_deref());
         }
@@ -981,13 +1006,24 @@ fn classify_with(
     // after saved projects and explicit framework manifests have been handled.
     if let Some(profile) = active {
         let folder = input.is_dir();
-        if matches_input(input, folder, &profile.exe)
-            || profile
-                .exclude_exes
-                .iter()
-                .any(|name| matches_input(input, folder, name))
-        {
+        if matches_input(input, folder, &profile.exe) {
             return match_game(input, std::iter::once(profile));
+        }
+        if profile
+            .exclude_exes
+            .iter()
+            .any(|name| matches_input(input, folder, name))
+        {
+            return Err(format!(
+                "This is a launcher. Choose {} for {}.",
+                profile.exe, profile.title
+            ));
+        }
+        if folder {
+            return Err(format!(
+                "Choose the folder containing {} for this setup. Open another game separately.",
+                profile.exe
+            ));
         }
     }
     match_game(input, catalog().into_iter().flatten())
@@ -1009,8 +1045,12 @@ fn match_game(input: &Path, profiles: impl Iterator<Item = Profile>) -> Result<R
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
     let mut options = Vec::new();
     let mut launcher = None;
+    let mut excluded = std::collections::BTreeSet::new();
     let mut invalid = None;
     for p in profiles {
+        if folder {
+            excluded.extend(p.exclude_exes.iter().map(|name| name.to_ascii_lowercase()));
+        }
         if p.exclude_exes
             .iter()
             .any(|name| matches_input(input, folder, name))
@@ -1035,13 +1075,76 @@ fn match_game(input: &Path, profiles: impl Iterator<Item = Profile>) -> Result<R
     if !options.is_empty() {
         return choose(options);
     }
-    if let Some(message) = invalid.or(launcher) {
+    if let Some(message) = invalid {
+        return Err(message);
+    }
+    if folder {
+        return unregistered_folder(input, &excluded, launcher);
+    }
+    if let Some(message) = launcher {
         return Err(message);
     }
     if is_exe {
         return choose(vec![build(None, "custom", Some(input))?]);
     }
     Err("Choose a saved project, a framework directory with sledgehammer.toml, or a game executable. For other folders, choose Custom project.".into())
+}
+
+fn unregistered_folder(
+    root: &Path,
+    excluded: &std::collections::BTreeSet<String>,
+    launcher: Option<String>,
+) -> Result<Route, String> {
+    use sledgehammer_discover::inventory::{game_selection, scan};
+    // No output exists yet. The parent is outside the traversal and cannot
+    // accidentally hide a candidate inside the installation.
+    let parent = root
+        .parent()
+        .ok_or("Choose a game folder inside the drive.")?;
+    if root
+        .canonicalize()
+        .map_err(|_| "Cannot open the game folder.")?
+        .parent()
+        .is_none()
+    {
+        return Err("Choose a game folder inside the drive.".into());
+    }
+    let mut entries = scan(root, parent)?;
+    entries.retain(|entry| {
+        !entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| excluded.contains(&name.to_ascii_lowercase()))
+    });
+    let selection = game_selection(root, &entries, None)?;
+    let Some(relative) = selection.selected else {
+        let choices = selection
+            .candidates
+            .iter()
+            .take(8)
+            .map(|candidate| candidate.path.display().to_string())
+            .collect::<Vec<_>>();
+        return Err(if choices.is_empty() {
+            launcher.unwrap_or_else(|| "No compatible x64 executable found. Choose the game installation folder or open the game executable directly.".into())
+        } else if choices.len() == 1 {
+            format!(
+                "{} looks like a helper. Open the game executable directly.",
+                choices[0]
+            )
+        } else {
+            format!("Open the game executable directly. Desktop could not choose automatically among {}.", choices.join(", "))
+        });
+    };
+    let exe = root.join(relative);
+    let setup = build_with_suggestion(
+        None,
+        "custom",
+        Some(&exe),
+        Some(root),
+        Profile::suggested_exe,
+    )?;
+    choose(vec![setup])
 }
 
 pub fn describe(route: &Route) -> Value {
@@ -1118,7 +1221,7 @@ fn describe_setup(s: &Setup) -> Value {
     })
 }
 
-fn resolved(dir: &Path) -> Result<PathBuf, String> {
+pub(super) fn resolved(dir: &Path) -> Result<PathBuf, String> {
     if dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Choose a folder without '..' components.".into());
     }
@@ -1428,9 +1531,10 @@ exclude_exes=["Launch.exe"]
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("bad.exe");
         fs::write(&file, b"").unwrap();
-        let bad =
-            build_with_suggestion(Some(demo("bad")), "framework", None, |_| Some(file.clone()))
-                .unwrap();
+        let bad = build_with_suggestion(Some(demo("bad")), "framework", None, None, |_| {
+            Some(file.clone())
+        })
+        .unwrap();
         assert!(
             bad.form.invalid_suggestion
                 && bad.form.exe.is_empty()
@@ -1467,6 +1571,76 @@ exclude_exes=["Launch.exe"]
         assert!(classify(&file).is_err());
         assert!(preset("unknown").is_err());
     }
+    #[test]
+    fn nested_folder_keeps_install_boundary_and_profile_priority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Example");
+        let game = root.join("Example/Binaries/Win64/Example-Win64-Shipping.exe");
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        let bytes = sledgehammer_scan::testing::call_graph_game().file;
+        let launcher = root.join("Launch.exe");
+        fs::write(&launcher, &bytes).unwrap();
+        assert!(installation(&launcher).err().unwrap().contains("launcher"));
+        assert!(installation(&root).err().unwrap().contains("launcher"));
+        fs::write(&game, &bytes).unwrap();
+        let Route::Setup(unregistered) = installation(&root).unwrap() else {
+            panic!()
+        };
+        assert_eq!(path(&unregistered.form.exe).unwrap(), game);
+        fs::write(root.join("Launcher.exe"), &bytes).unwrap();
+        let Route::Setup(mut setup) = installation(&root).unwrap() else {
+            panic!()
+        };
+        assert!(setup.form.exe_only && setup.form.profile.is_none());
+        assert_eq!(path(&setup.form.exe).unwrap(), game);
+        setup.form.existing = None;
+        setup.form.out = root.join("reports").display().to_string();
+        assert!(setup.form.options().is_err());
+        setup.form.out = tmp.path().join("reports").display().to_string();
+        let mut options = setup.form.options().unwrap();
+        assert_eq!(options.root, root);
+        preflight(&setup.form, &mut options).unwrap();
+        assert!(!options.out.exists());
+        fs::write(root.join("demo.exe"), bytes).unwrap();
+        let registered = installation(&root).unwrap();
+        assert_eq!(describe(&registered)["slug"], "demo");
+        let Route::Setup(registered) = registered else {
+            panic!()
+        };
+        assert!(registered.form.handoff.is_none() && registered.form.install.is_none());
+    }
+
+    #[test]
+    fn relative_folder_selects_the_same_absolute_game() {
+        // Avoid changing the process working directory while other tests run.
+        let cwd = env::current_dir().unwrap();
+        let tmp = tempfile::tempdir_in(&cwd).unwrap();
+        let root = tmp.path().join("Game folder");
+        let relative = root.strip_prefix(&cwd).unwrap();
+        let game = root.join("bin/Example.exe");
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        fs::write(&game, sledgehammer_scan::testing::call_graph_game().file).unwrap();
+        for input in [relative, root.as_path()] {
+            let Route::Setup(setup) = classify_with(input, None, Vec::new).unwrap() else {
+                panic!()
+            };
+            assert_eq!(setup.form.install.as_deref(), Some(root.as_path()));
+            assert_eq!(path(&setup.form.exe).unwrap(), game);
+        }
+    }
+
+    #[test]
+    fn ambiguous_folder_names_relative_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = sledgehammer_scan::testing::call_graph_game().file;
+        for name in ["First.exe", "Second.exe"] {
+            fs::write(tmp.path().join(name), &bytes).unwrap();
+        }
+        let message = installation(tmp.path()).err().unwrap();
+        assert!(message.contains("First.exe") && message.contains("Second.exe"));
+        assert!(!message.contains(&tmp.path().display().to_string()));
+    }
+
     #[test]
     fn routes_are_read_only_and_prefer_saved_projects() {
         let dir = tempfile::tempdir().unwrap();
@@ -1999,7 +2173,8 @@ mode="Sandbox"
             true
         )
         .is_err());
-        let preview = inspect_harvest_hazards_with_packs(&exe_path, &packed, &[probe_pack], true);
+        let preview =
+            inspect_harvest_hazards_with_packs(&exe_path, None, &packed, &[probe_pack], true);
         assert!(preview.refusal.is_some());
 
         // Unlisted title of a recognizing pack refuses harvest.

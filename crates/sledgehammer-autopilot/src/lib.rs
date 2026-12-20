@@ -63,6 +63,7 @@ pub mod backend;
 pub mod cli;
 pub mod fence;
 pub mod fixture;
+pub mod game;
 pub mod harness;
 pub mod helper;
 pub mod journal;

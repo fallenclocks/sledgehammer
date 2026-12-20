@@ -11,6 +11,19 @@ workbench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workbench)
 
 
+class GameGate(unittest.TestCase):
+    def test_only_expected_redacted_brief_is_allowed(self):
+        root = Path("game check").resolve()
+        discover, project, exe = root / "discover", root / "project", root / "target.exe"
+        argv = [str(discover), "goals", "brief", "--project", str(project), "--exe",
+                str(exe), "--goal", "sample", "--redact", "--json"]
+        workbench.check_brief_args(argv, discover, project, exe)
+        for index, value in ((0, str(exe)), (2, "approve"), (4, str(root)), (6, str(discover)),
+                             (8, "--live"), (9, "--verbose")):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                workbench.check_brief_args(argv[:index] + [value] + argv[index + 1:], discover, project, exe)
+
+
 class NumericGate(unittest.TestCase):
     def setUp(self):
         self.truth = {"health.get": 100, "health.set": 200, "health.value": 40}

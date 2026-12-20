@@ -4,6 +4,50 @@
 
 **Status:** harness core, the deterministic first pass, the model runner and model approvals, offline only. With backend `none` a run indexes the EXE, loads goals and runs the offline tools ([below](#the-none-backend-and-the-first-pass)). With `claude-code` a run does the same first pass, then the lead model's session runs through `claude -p` on what it left ([Backends](#backends-and-the-model-runner)); tests use a fake `claude`, and nothing here has run against the real one yet. The approval policy, model approvals through the MCP server's `approve_goal`, clean runs and the owner's revert are built and tested on generated fixtures; no model has approved a goal in a real run yet. A run does not launch the game or push anything.
 
+## Start with a game folder
+
+For a Windows x64 single-player game, close the game and run the following from the root of this checkout. In the portable developer workbench skip the build and set `$discover` to `'.\sledgehammer-discover.exe'`.
+
+```powershell
+cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
+$discover = '.\target\release\sledgehammer-discover.exe'
+$game = 'D:\Games\Example'
+$result = & $discover game $game | ConvertFrom-Json
+$result.status
+$result.next_action
+$result.next_goals
+$result.local
+```
+
+`sledgehammer-discover game` forwards to the adjacent `sledgehammer-autopilot game`. An [MCP host](AI-ASSISTANTS.md#start-with-a-game-folder) can begin the same workflow directly with `sledgehammer-mcp --game-dir <folder>`. The calling assistant supplies the reasoning. Sledgehammer makes no model request, launches no game, and grants no model approval rights in this mode.
+
+1. **Choose a target.** The inventory checks x64 PE headers and skips links and reparse points. Shared selection rules recognize Unreal shipping builds, Unity data folders and common helper programs. File size never breaks a tie. Use `--exe 'bin\Example.exe'` to select a compatible executable inside the installation explicitly. Folder mode accepts executables up to 512 MiB. The rest of the installation can be larger.
+2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact.
+3. **Run the offline pass.** The harness checks built-in engine packs, restrictions and code readability, indexes the selected EXE and seeds `jackpot` and `core_framework`. These nine starting questions cover engine registries, the frame loop, assets, saves, menus, the local player and camera. There is no guarantee the game exposes all of them on disk. An engine match can be absent or uncertain. A suggested anchor is a place to investigate.
+4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run` and a Markdown report at `local.report`. When work is available, `next_argv` reads a redacted goal brief. `mcp_argv` starts the directory server on the same inputs. Pass each array as separate arguments to the trusted local tools. The CLI omits a command if the companion program is missing or linked and explains why in `local.handoff_diagnostics`. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
+
+For example, to read the first brief locally after the PowerShell commands above, use the following.
+
+```powershell
+if ($result.status -eq 'ready' -and $result.next_goals.Count) {
+    & $discover goals brief --project $result.local.project --exe $result.local.exe --goal $result.next_goals[0].id --redact --json
+}
+```
+
+The `sledgehammer.game/1` response has these states.
+
+| Status | Next step |
+| --- | --- |
+| `ready` | Follow `next_goals`. Review evidence, check a rival, propose, verify and judge. Refresh after changes. Respect holds and pending owner decisions. |
+| `needs_exe` | Review the ranked relative paths in `candidates`. Use `--candidate-offset <N>` with `next_offset` to see the next page or `0` to return to the first. Paging never creates a project. If the choices change and the page becomes invalid, repeat the original command. Supply the chosen `--exe` without the offset. |
+| `no_exe` | Choose the actual installation folder containing a supported x64 executable. |
+| `preparing` | MCP only. Wait `retry_after_ms` and repeat `game_start({})`. |
+| `paused` or `stopped` | Stop work. Inspect `halt_cause` and the local run state. The directory command preserves owner flags. |
+
+CLI exit codes are `0` for ready, `2` for a choice, missing target, pause or stop, and `1` for invalid arguments or an error. Repeating the command checks the same build and refreshes the advice. It preserves a finished pass and its goals. Keep the installation unchanged while tools are using it. Reconnect after an update.
+
+If the process died during a running pass, the next call can repeat the pass in a new numbered run after checking the saved mission and acquiring the locks. A matching interrupted index can resume from its checkpoint. A remaining `.writer.lock` blocks recovery. Wait for the writer to finish. If startup was incomplete or you cannot confirm the old writer has exited, leave the files intact and use a separate `--workspace`. Keep owner pauses and stops in effect.
+
 ## Commands
 
 Build the autopilot, the MCP server and discover into the same folder. Preflight looks for the MCP server next to the autopilot when the backend needs one.
@@ -21,6 +65,7 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 
 | Command | What it does |
 | --- | --- |
+| `game <dir> [--exe <path>] [--workspace <base>] [--candidate-offset <N>] [--json]` | [Prepare a folder for the calling assistant](#start-with-a-game-folder). Always prints JSON on a successful run. |
 | `init` | Writes a commented `autopilot.toml` with backend `claude-code` (a comment says `none` runs without a model) and live consent `never`. Replacing one needs `--force`. |
 | `plan` | Preflight (S0) and recon (S1) only. Prints `sledgehammer.autopilot-plan/1`: the mission in brief, the checks, the recon report, the live verdict and what a run would do. With backend `none` or `claude-code` it adds `first_pass`: what S2 would do to the project folder and, per goal, which steps of S4 would run. Writes no file and changes no goal. |
 | `run` | Resumes the newest paused or interrupted run, or starts a new one. `--new` always starts one, `--run <id>` picks one, and `--pack <pack.json>` adds engine packs to a new run. Running a paused run clears its pause. |
@@ -33,7 +78,7 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
-Every command takes `--mission <file>` (default `./autopilot.toml`). `status`, `pause`, `stop` and `report` take `--run <id>` (default: the newest run). Exit codes: `0` done, `1` error, `2` the run paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
+Mission commands take `--mission <file>` (default `./autopilot.toml`). `game` builds its own offline mission. `status`, `pause`, `stop` and `report` take `--run <id>` and default to the newest run. Commands return `0` on success and `1` on error. `run` returns `2` when paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
 
 ## Reading the report
 

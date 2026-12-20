@@ -53,6 +53,16 @@ const USAGE: &str =
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|v| v == "--game-dir") {
+        return match sledgehammer_mcp::game::GameServer::launch(&args) {
+            Ok(Some(mut server)) => serve(|msg| server.handle(msg).into_iter().collect()),
+            Ok(None) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().is_some_and(|v| v == "--research-only") {
         return match activity::research(&args[1..]) {
             Ok(code) => code,
@@ -126,6 +136,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
+                eprintln!("       {}", sledgehammer_mcp::game::USAGE);
                 eprintln!("       sledgehammer-mcp --goals-project <dir> [--exe <game.exe>] [--redact] [--live [--live-pipe <name>] [--free-play]] [--pack <pack.json>]... [--directions <directions.json>] [--title <id>] [--install <dir>] [--autopilot <run-dir>] [--desktop-activity codex|claude|antigravity|local-check] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --assistant-project <dir> [--pin <digest> [--desktop-activity codex|claude|antigravity|local-check]] [--describe | --client-config codex|claude|antigravity]");
                 eprintln!("       sledgehammer-mcp --research-only [--desktop-activity codex|claude|antigravity] --project <dir> [--recordings <dir> (--differential|--comparison) <plan.json>] [--patch-report <report.json>] [--struct-diff <diff.json>] [--object-graph <graph.json>]");

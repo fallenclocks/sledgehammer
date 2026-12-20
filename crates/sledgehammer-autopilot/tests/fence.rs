@@ -603,6 +603,7 @@ fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
         fixture::FIXTURE_KEY_SCHEMA,
         score::SCORE_SCHEMA,
         cli::PLAN_SCHEMA,
+        sledgehammer_autopilot::game::GAME_SCHEMA,
     ] {
         let kind = schema
             .strip_prefix("sledgehammer.")

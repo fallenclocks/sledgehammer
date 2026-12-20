@@ -1,4 +1,4 @@
-"""Write the third-party notices of the crates the Desktop links, from the lockfile.
+"""Write the third-party notices of the Desktop and optional companion tools, from their lockfiles.
 
 Run from the repository root. It needs the crate sources that Cargo has fetched,
 because the licence texts are read from them. Dev-dependencies are left out.
@@ -31,24 +31,34 @@ def reachable(meta, root_name):
     return sorted((by_id[i] for i in seen if i not in roots), key=lambda p: (p["name"], p["version"]))
 
 
+def dependencies(roots, target):
+    packages = {}
+    for manifest, name in roots:
+        meta = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target,
+             "--manifest-path", manifest]))
+        for pkg in reachable(meta, name):
+            if pkg["source"] is not None:
+                packages[(pkg["name"], pkg["version"], pkg["source"])] = pkg
+    return [packages[key] for key in sorted(packages)]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--package", default="sledgehammer-desktop")
     ap.add_argument("--manifest-path", default="Cargo.toml")
     ap.add_argument("--target", default="x86_64-pc-windows-msvc")
+    ap.add_argument("--include", nargs=2, action="append", default=[], metavar=("MANIFEST", "PACKAGE"),
+                    help="also include this tool's locked dependencies (repeatable)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    meta = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", a.target,
-         "--manifest-path", a.manifest_path]))
+    roots = [(a.manifest_path, a.package), *a.include]
     out = ["# Third-party notices", "",
            "Crates linked into the Sledgehammer developer tools, generated from Cargo.lock.",
            "Each entry names the licence the crate declares and carries the licence and",
            "notice files shipped in its source.", ""]
     count = 0
-    for pkg in reachable(meta, a.package):
-        if pkg["source"] is None:  # a path crate of this repository
-            continue
+    for pkg in dependencies(roots, a.target):
         if not pkg.get("license") and not pkg.get("license_file"):
             raise SystemExit(f"{pkg['name']} {pkg['version']} declares no licence")
         count += 1

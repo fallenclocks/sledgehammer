@@ -22,6 +22,23 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 ## Finding things in a game
 
+### Start with a game folder
+
+Close the game and give the AI you already use the installation folder. From this checkout, build the developer tools once and run the following in PowerShell.
+
+```powershell
+cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
+.\target\release\sledgehammer-discover.exe game "D:\Games\Example"
+```
+
+Sledgehammer looks for the main Windows x64 executable, checks engine packs and restrictions, indexes the selected build and returns a private report path and the next goals to investigate. It reuses the same project on repeat visits. If a choice is ambiguous, use `--exe` with one of the listed paths. Folder mode uses the offline indexer's 512 MiB executable limit.
+
+An AI with [stdio MCP support](docs/AI-ASSISTANTS.md#start-with-a-game-folder) can start directly with `sledgehammer-mcp --game-dir "D:\Games\Example"` and call `game_start`. No separate model account, mission file or prepared project is required. The calling AI can inspect leads, test them and queue them for your review. [Folder discovery](docs/AUTOPILOT.md#start-with-a-game-folder) stays offline and leaves the game files untouched.
+
+In the [Windows workbench](docs/WORKBENCH.md), drop an unregistered game folder on Desktop. When Desktop identifies a single target, choose **Copy AI prompt** for a terminal assistant or **Copy MCP config** for a stdio client. Both include private local paths.
+
+### Open Desktop or an existing project
+
 Use [Open from Home](docs/DESKTOP.md#open-from-home) for a saved project, installed executable or framework checkout. Framework authors can add a [`sledgehammer.toml`](docs/FRAMEWORKS.md) at the root of their own repository. Desktop reads the file to build setup cards, match executables and find optional metadata. Try the [fictional Mini EXT starter](examples/mini-ext/README.md) without installing a game.
 
 Try [Sledgehammer Desktop](docs/DESKTOP.md) with a generated investigation. The examples work offline without a game or an AI account. The [Windows workbench guide](docs/WORKBENCH.md) covers packaging, checks and rollback.
