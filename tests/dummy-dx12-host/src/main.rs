@@ -203,6 +203,36 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// Keep graphics alive until both co-host workers have finished, including on
+/// early returns from the scenario. Preserve errors in the order they occurred.
+#[cfg(any(windows, test))]
+fn run_fixture<G, T>(
+    cohost: bool,
+    scenario: impl FnOnce(&mut Option<G>) -> Result<T, String>,
+    finish_marks: impl FnOnce() -> Result<(), String>,
+    finish_recorder: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    let mut graphics = None;
+    let mut result = scenario(&mut graphics);
+    if cohost {
+        // Keep sampling through the last mark, even if the scenario failed.
+        for error in [finish_marks(), finish_recorder()]
+            .into_iter()
+            .filter_map(Result::err)
+        {
+            match &mut result {
+                Ok(_) => result = Err(error),
+                Err(prior) => {
+                    prior.push_str("; ");
+                    prior.push_str(&error);
+                }
+            }
+        }
+    }
+    drop(graphics);
+    result
+}
+
 #[cfg(windows)]
 mod host {
     #![allow(unsafe_code)]
@@ -345,6 +375,35 @@ mod host {
         }
         crate::crash::install();
         touch_version_import();
+        let frames = super::run_fixture(
+            args.cohost,
+            |graphics| run_scenario(args, graphics),
+            || {
+                finish_fixture(
+                    "dummy_swapchain_plugin.dll",
+                    windows::core::s!("cohost_marks_finish"),
+                )
+            },
+            || {
+                finish_fixture(
+                    "sledgehammer_core.dll",
+                    windows::core::s!("cohost_record_finish"),
+                )
+            },
+        )?;
+        if let Some(frames) = frames {
+            println!(
+                "dummy-dx12-host: {:?} passed after {frames} frames",
+                args.mode
+            );
+        }
+        Ok(())
+    }
+
+    fn run_scenario(
+        args: &Args,
+        graphics: &mut Option<WarpDx12Harness>,
+    ) -> Result<Option<u64>, String> {
         crate::lifecycle::configure(args.save_every, args.log_every)?;
         if let Some(name) = &args.expect_module {
             check_module(name)?;
@@ -354,14 +413,14 @@ mod host {
         crate::primitives::check_layout()?;
 
         if args.mode == Mode::Rtti {
-            return crate::rtti::run();
+            return crate::rtti::run().map(|()| None);
         }
 
         let load = || args.plugin.as_deref().map(Plugin::load).transpose();
         let early = if args.plugin_first { load()? } else { None };
         // --money: a heap allocation of its own, which the frames and SPACE share.
         let money = args.money.map(crate::money::leak);
-        let mut dx12 = WarpDx12Harness::create(money)?;
+        let dx12 = graphics.insert(WarpDx12Harness::create(money)?);
         if let Some(money) = money {
             print_money_start(money)?;
         }
@@ -373,7 +432,7 @@ mod host {
 
         match args.mode {
             Mode::Present => {
-                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
             }
             Mode::HdrResize => {
                 let steps = [
@@ -396,25 +455,19 @@ mod host {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     ),
                 ];
-                present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 for (w, h, format, colorspace) in steps {
                     dx12.resize_format(w, h, format, colorspace)?;
                     println!("dummy-dx12-host: resized to {w}x{h} format {}", format.0);
-                    present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
+                    present(dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 }
             }
             Mode::Hook => {
                 targets::check(HOOKED, "after plugin load")?;
-                present(
-                    &mut dx12,
-                    args.frames,
-                    args.frame_ms,
-                    plugin.as_ref(),
-                    HOOKED,
-                )?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), HOOKED)?;
             }
             Mode::SehCrash => {
-                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
                 return Err(format!(
                     "presented {} frames but the plugin never faulted",
                     dx12.frames_presented()
@@ -427,26 +480,7 @@ mod host {
             p.unload()?;
         }
         targets::check(&[], "after unload")?;
-        let frames = dx12.frames_presented();
-        if args.cohost {
-            // Keep sampling through the last mark. Always drain the recorder,
-            // including when the writer failed.
-            let marks = finish_fixture(
-                "dummy_swapchain_plugin.dll",
-                windows::core::s!("cohost_marks_finish"),
-            );
-            let recorder = finish_fixture(
-                "sledgehammer_core.dll",
-                windows::core::s!("cohost_record_finish"),
-            );
-            marks.and(recorder)?;
-        }
-        drop(dx12);
-        println!(
-            "dummy-dx12-host: {:?} passed after {frames} frames",
-            args.mode
-        );
-        Ok(())
+        Ok(Some(dx12.frames_presented()))
     }
 }
 
@@ -478,6 +512,60 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohost_drains_both_workers_before_releasing_graphics_on_failure() {
+        use std::cell::RefCell;
+
+        struct Graphics<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Graphics<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("drop graphics");
+            }
+        }
+
+        for failure in ["present", "after unload"] {
+            let events = RefCell::new(Vec::new());
+            let result = run_fixture(
+                true,
+                |graphics| {
+                    *graphics = Some(Graphics(&events));
+                    events.borrow_mut().push(failure);
+                    Err::<(), _>(failure.to_owned())
+                },
+                || {
+                    events.borrow_mut().push("marks");
+                    Err("writer failed".into())
+                },
+                || {
+                    events.borrow_mut().push("recorder");
+                    Err("sampler failed".into())
+                },
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                format!("{failure}; writer failed; sampler failed")
+            );
+            assert_eq!(
+                events.into_inner(),
+                [failure, "marks", "recorder", "drop graphics"]
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_errors_fail_a_successful_cohost_scenario_only() {
+        let run = |cohost| {
+            run_fixture(
+                cohost,
+                |_: &mut Option<()>| Ok(100),
+                || Err("marks".into()),
+                || Err("recorder".into()),
+            )
+        };
+        assert_eq!(run(true).unwrap_err(), "marks; recorder");
+        assert_eq!(run(false).unwrap(), 100);
+    }
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
