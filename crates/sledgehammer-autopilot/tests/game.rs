@@ -107,6 +107,21 @@ fn interrupted_run_restarts_without_replacing_its_journal() {
     assert_ne!(new, old);
     assert_eq!(new, start().run_dir);
     assert_eq!(fs::read(old.journal_path()).unwrap(), journal);
+
+    // A flag command already holding an old RunDir can finish its atomic
+    // write after the driver has published and checked the successor.
+    old.set_flag(Flag::Pause, "delayed owner pause").unwrap();
+    assert!(new.flags().pause);
+    assert_eq!(
+        prepare(&root, None, Some(&base)).unwrap().summary["status"],
+        "paused"
+    );
+    old.set_flag(Flag::Stop, "delayed owner stop").unwrap();
+    assert!(new.flags().stop);
+    assert_eq!(
+        prepare(&root, None, Some(&base)).unwrap().summary["status"],
+        "stopped"
+    );
 }
 
 #[test]
@@ -134,18 +149,69 @@ fn cli_handoff_uses_absolute_paths_and_redacted_goal_reads() {
     let root = tmp.path().join("Private Game");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("Game.exe"), common::game_exe()).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sledgehammer-autopilot"))
-        .current_dir(tmp.path())
-        .args(["game", "Private Game", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["status"], "ready");
+    let tools = tmp.path().join("Private Tools");
+    let decoys = tmp.path().join("Decoys");
+    fs::create_dir(&tools).unwrap();
+    fs::create_dir(&decoys).unwrap();
+    let name = |tool: &str| format!("sledgehammer-{tool}{}", std::env::consts::EXE_SUFFIX);
+    let binary = tools.join(name("autopilot"));
+    fs::copy(env!("CARGO_BIN_EXE_sledgehammer-autopilot"), &binary).unwrap();
+    for tool in ["discover", "mcp"] {
+        fs::write(decoys.join(name(tool)), []).unwrap();
+    }
+    let invoke = |extra: &[&str]| {
+        std::process::Command::new(&binary)
+            .current_dir(tmp.path())
+            .env("PATH", &decoys)
+            .args(["game", "Private Game", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let conflict = invoke(&["--exe", "Game.exe", "--candidate-offset", "0"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--exe and --candidate-offset"));
+    let run = || {
+        let output = invoke(&[]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["status"], "ready");
+        value
+    };
+    let alone = run();
+    assert!(alone.get("mcp_argv").is_none() && alone.get("next_argv").is_none());
+    let warnings = alone["local"]["handoff_diagnostics"].to_string();
+    for tool in ["discover", "mcp"] {
+        assert!(warnings.contains(&name(tool)));
+    }
+    let discover = tools.join(name("discover"));
+    let server = tools.join(name("mcp"));
+    fs::write(&discover, []).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(decoys.join(name("mcp")), &server).unwrap();
+    #[cfg(windows)]
+    fs::create_dir(&server).unwrap();
+    let partial = run();
+    assert!(partial.get("mcp_argv").is_none() && partial.get("next_argv").is_some());
+    #[cfg(unix)]
+    fs::remove_file(&server).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&server).unwrap();
+    fs::write(&server, []).unwrap();
+    let value = run();
+    assert!(value["local"].get("handoff_diagnostics").is_none());
+    for (key, expected) in [("mcp_argv", server), ("next_argv", discover)] {
+        let path = Path::new(value[key][0].as_str().unwrap());
+        assert!(path.is_absolute());
+        assert_eq!(
+            path.canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+    }
     let mcp = value["mcp_argv"].as_array().unwrap();
     assert!(Path::new(mcp[2].as_str().unwrap()).is_absolute());
     assert!(Path::new(mcp.last().unwrap().as_str().unwrap()).is_absolute());
@@ -238,7 +304,7 @@ fn ambiguous_candidates_are_pageable_without_side_effects() {
     for n in 0..14 {
         fs::write(root.join(format!("Program{n:02}.exe")), &bytes).unwrap();
     }
-    let page = |offset| prepare_page(&root, None, Some(&base), offset);
+    let page = |offset| prepare_page(&root, None, Some(&base), Some(offset));
     let first = page(0).unwrap().summary;
     assert_eq!(first["candidate_count"], 14);
     assert_eq!(first["candidates"].as_array().unwrap().len(), 12);
@@ -250,7 +316,15 @@ fn ambiguous_candidates_are_pageable_without_side_effects() {
     assert!(last["next_offset"].is_null());
     assert!(page(14).is_err());
     assert!(page(usize::MAX).is_err());
-    assert!(prepare_page(&root, Some(Path::new("Program13.exe")), Some(&base), 12).is_err());
+    for offset in [0, 12] {
+        assert!(prepare_page(
+            &root,
+            Some(Path::new("Program13.exe")),
+            Some(&base),
+            Some(offset)
+        )
+        .is_err());
+    }
     assert!(!base.exists());
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sledgehammer-autopilot"))
         .current_dir(tmp.path())
@@ -260,6 +334,15 @@ fn ambiguous_candidates_are_pageable_without_side_effects() {
     assert_eq!(output.status.code(), Some(2));
     let cli: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(cli["candidates"], last["candidates"]);
+
+    // A request for the first page can race with an installation update.
+    for n in 1..14 {
+        fs::remove_file(root.join(format!("Program{n:02}.exe"))).unwrap();
+    }
+    assert!(page(0).is_err());
+    fs::remove_file(root.join("Program00.exe")).unwrap();
+    assert!(page(0).is_err());
+    assert!(!base.exists());
 }
 
 #[test]

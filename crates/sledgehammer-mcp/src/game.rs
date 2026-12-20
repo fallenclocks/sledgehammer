@@ -150,7 +150,13 @@ impl Active {
     }
 }
 
-type Outcome = Result<(Value, Option<Active>), &'static str>;
+// Keep the selection even if opening the goals server loses the writer lock.
+struct Prepared {
+    summary: Value,
+    active: Result<Option<Active>, &'static str>,
+}
+
+type Outcome = Result<Prepared, &'static str>;
 
 /// Owns one fixed launch configuration and at most one preparation worker.
 pub struct GameServer {
@@ -273,13 +279,13 @@ impl GameServer {
     }
 
     fn start(&mut self, args: &Value) -> Value {
-        let mut exe = self.exe.clone();
-        let mut offset = 0;
+        let mut offset = None;
         if let Some(value) = args.get("candidate_offset") {
             let Some(n) = value.as_u64().and_then(|v| usize::try_from(v).ok()) else {
                 return error("Use a nonnegative integer candidate_offset.");
             };
-            if args.get("exe").is_some()
+            if self.exe.is_some()
+                || args.get("exe").is_some()
                 || self.pending.is_some()
                 || self.active.is_some()
                 || self.summary["status"] != "needs_exe"
@@ -289,13 +295,13 @@ impl GameServer {
                     "After needs_exe, pass a valid candidate_offset alone. Use next_offset or 0.",
                 );
             }
-            offset = n;
+            offset = Some(n);
         }
         if let Some(selection) = args.get("exe") {
             let Some(path) = selection.as_str().map(Path::new) else {
                 return error("Expected a relative exe option.");
             };
-            if exe.is_some()
+            if self.exe.is_some()
                 || self.pending.is_some()
                 || self.active.is_some()
                 || self.summary["status"] != "needs_exe"
@@ -308,22 +314,29 @@ impl GameServer {
                     "Select a listed relative exe only after needs_exe, or call game_start {}.",
                 );
             }
-            exe = Some(path.into());
+            // Bind an accepted choice before starting work. A failed attempt
+            // must not turn a retry into automatic selection of a different EXE.
+            self.exe = Some(path.into());
         }
-        if let Some(active) = &self.active {
-            return match refresh_summary(&mut self.summary, &active.ready) {
-                Ok(()) => success(&self.summary),
-                Err(_) => error("Cannot refresh guidance. Ask the owner to check the workspace."),
-            };
+        if self.active.is_some() {
+            return self.current_summary();
         }
         let pending = self.pending.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel();
             let root = self.root.clone();
+            let exe = self.exe.clone();
             let workspace = self.workspace.clone();
             std::thread::spawn(move || {
                 let outcome = prepare_page(&root, exe.as_deref(), workspace.as_deref(), offset)
-                    .map_err(|e| preparation_error(&e))
-                    .and_then(|p| Ok((p.summary, p.ready.map(Active::open).transpose()?)));
+                    .map_err(|e| if offset.is_some() {
+                        "Cannot list this page. The installation may have changed. Call game_start {} to reassess the folder before choosing."
+                    } else {
+                        preparation_error(&e)
+                    })
+                    .map(|p| Prepared {
+                        summary: p.summary,
+                        active: p.ready.map(Active::open).transpose(),
+                    });
                 let _ = tx.send(outcome);
             });
             rx
@@ -335,10 +348,17 @@ impl GameServer {
             );
         }
         self.pending = None;
-        let (summary, mut active) = match outcome {
+        let Prepared { summary, active } = match outcome {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(message)) => return error(message),
             Err(_) => return error(FAILED),
+        };
+        if self.exe.is_none() {
+            self.exe = summary["selected"].as_str().map(PathBuf::from);
+        }
+        let mut active = match active {
+            Ok(session) => session,
+            Err(message) => return error(message),
         };
         if let (Some(session), Some(init)) = (&mut active, &self.initialize) {
             session.goals.handle(init);
@@ -351,6 +371,17 @@ impl GameServer {
             } else {
                 "Ask the owner to choose a listed path and call game_start {exe: path}. Call game_start {candidate_offset: 0} to return to the first page."
             });
+        }
+        self.current_summary()
+    }
+
+    // A completed worker may sit in the channel while the owner pauses or stops.
+    // Read the current state at delivery, just as on subsequent refreshes.
+    fn current_summary(&mut self) -> Value {
+        if let Some(active) = &self.active {
+            if refresh_summary(&mut self.summary, &active.ready).is_err() {
+                return error("Cannot refresh guidance. Ask the owner to check the workspace.");
+            }
         }
         success(&self.summary)
     }
@@ -412,8 +443,10 @@ fn client_config(
 }
 
 fn preparation_error(reason: &str) -> &'static str {
-    if reason.starts_with("selected executable exceeds the offline index limit") {
-        "This executable exceeds the offline indexing size limit. Ask the owner to select a smaller compatible executable or another installation."
+    if reason.starts_with("--exe must select an eligible executable") {
+        "The selected executable is unavailable. Restore it and retry game_start {}, or restart the connection to choose another executable."
+    } else if reason.starts_with("selected executable exceeds the offline index limit") {
+        "This executable exceeds the offline indexing size limit. Ask the owner to reconnect and select a smaller compatible executable or another installation."
     } else if reason == "game tools already active" {
         BUSY
     } else if reason == "game run already active" || reason == "game run state changed; retry" {
@@ -646,14 +679,48 @@ fn public_result(name: &str, data: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::preparation_error;
+    use super::{preparation_error, Active, GameServer, Prepared};
+    use serde_json::json;
+    use sledgehammer_autopilot::{game::prepare, rundir::Flag};
+    use sledgehammer_scan::testing::{PeBuilder, SCN_CODE};
+
+    #[test]
+    fn pending_result_observes_new_owner_flags_before_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("install");
+        std::fs::create_dir(&root).unwrap();
+        let image = PeBuilder::new()
+            .section(".text", SCN_CODE, vec![0x90, 0xc3])
+            .build_file();
+        std::fs::write(root.join("Alpha.exe"), image).unwrap();
+        let workspace = temp.path().join("workspace");
+        let mut server = GameServer::launch(&["--game-dir".into(), root.to_str().unwrap().into()])
+            .unwrap()
+            .unwrap();
+        let prepared = prepare(&root, None, Some(&workspace)).unwrap();
+        let active = Active::open(prepared.ready.unwrap()).unwrap();
+        let run = active.ready.run_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        server.pending = Some(rx);
+        assert_eq!(prepared.summary["status"], "ready");
+        tx.send(Ok(Prepared {
+            summary: prepared.summary,
+            active: Ok(Some(active)),
+        }))
+        .unwrap();
+        run.set_flag(Flag::Pause, "fixture").unwrap();
+        let delivered = server.start(&json!({}));
+        assert_eq!(delivered["structuredContent"]["status"], "paused");
+        assert_eq!(delivered["structuredContent"]["next_goals"], json!([]));
+        assert_eq!(delivered["structuredContent"]["actionable_count"], 0);
+    }
 
     #[test]
     fn recovery_advice_does_not_echo_paths() {
         for (cause, expected) in [
             (
                 "selected executable exceeds the offline index limit of 123 bytes",
-                "size limit",
+                "size limit. Ask the owner to reconnect and select a smaller compatible executable",
             ),
             ("has a .writer.lock", "index is locked"),
             ("unverified index checkpoint", "separate empty workspace"),

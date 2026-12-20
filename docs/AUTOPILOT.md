@@ -24,7 +24,7 @@ $result.local
 1. **Choose a target.** The inventory checks x64 PE headers and skips links and reparse points. Shared selection rules recognize Unreal shipping builds, Unity data folders and common helper programs. File size never breaks a tie. Use `--exe 'bin\Example.exe'` to select a compatible executable inside the installation explicitly. Folder mode accepts executables up to 512 MiB. The rest of the installation can be larger.
 2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact.
 3. **Run the offline pass.** The harness checks built-in engine packs, restrictions and code readability, indexes the selected EXE and seeds `jackpot` and `core_framework`. These nine starting questions cover engine registries, the frame loop, assets, saves, menus, the local player and camera. There is no guarantee the game exposes all of them on disk. An engine match can be absent or uncertain. A suggested anchor is a place to investigate.
-4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run` and a Markdown report at `local.report`. When work is available, `next_argv` is a redacted goal brief command. `mcp_argv` starts the directory server on the same inputs. Pass each array as separate arguments to the trusted local tools. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
+4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run` and a Markdown report at `local.report`. When work is available, `next_argv` reads a redacted goal brief. `mcp_argv` starts the directory server on the same inputs. Pass each array as separate arguments to the trusted local tools. The CLI omits a command if the companion program is missing or linked and explains why in `local.handoff_diagnostics`. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
 
 For example, to read the first brief locally after the PowerShell commands above, use the following.
 
@@ -39,7 +39,7 @@ The `sledgehammer.game/1` response has these states.
 | Status | Next step |
 | --- | --- |
 | `ready` | Follow `next_goals`. Review evidence, check a rival, propose, verify and judge. Refresh after changes. Respect holds and pending owner decisions. |
-| `needs_exe` | Review the ranked relative paths in `candidates`. When `next_offset` is a number, use `--candidate-offset <N>` to see the next page. Supply the chosen `--exe` without the offset. No project is created before selection. |
+| `needs_exe` | Review the ranked relative paths in `candidates`. Use `--candidate-offset <N>` with `next_offset` to see the next page or `0` to return to the first. Paging never creates a project. If the choices change and the page becomes invalid, repeat the original command. Supply the chosen `--exe` without the offset. |
 | `no_exe` | Choose the actual installation folder containing a supported x64 executable. |
 | `preparing` | MCP only. Wait `retry_after_ms` and repeat `game_start({})`. |
 | `paused` or `stopped` | Stop work. Inspect `halt_cause` and the local run state. The directory command preserves owner flags. |

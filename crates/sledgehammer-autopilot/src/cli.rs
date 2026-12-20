@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 #[derive(Debug, Default)]
 struct Opts {
     workspace: Option<PathBuf>,
-    candidate_offset: usize,
+    candidate_offset: Option<usize>,
     mission: Option<PathBuf>,
     exe: Option<String>,
     project: Option<String>,
@@ -147,9 +147,11 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
         match flag {
             "--mission" => o.mission = Some(PathBuf::from(value()?)),
             "--candidate-offset" => {
-                o.candidate_offset = value()?
-                    .parse()
-                    .map_err(|_| "--candidate-offset needs a nonnegative integer")?
+                o.candidate_offset = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--candidate-offset needs a nonnegative integer")?,
+                )
             }
             "--workspace" => o.workspace = Some(value()?.into()),
             "--exe" => o.exe = Some(value()?),
@@ -199,13 +201,23 @@ fn print(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn game_program(name: &str) -> Result<String, String> {
-    let sibling = tools_dir()?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    Ok(if sibling.is_file() {
-        sibling.display().to_string()
-    } else {
-        name.into()
-    })
+fn game_program(name: &str, diagnostics: &mut Vec<String>) -> Option<String> {
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = tools_dir().ok().and_then(|dir| {
+        let sibling = dir.join(&filename);
+        let meta = sibling.symlink_metadata().ok()?;
+        if !sibling.is_absolute()
+            || !meta.is_file()
+            || sledgehammer_discover::inventory::linked(&meta)
+        {
+            return None;
+        }
+        Some(sibling.to_str()?.to_owned())
+    });
+    if path.is_none() {
+        diagnostics.push(format!("To enable this handoff, place a trusted regular copy of {filename} beside sledgehammer-autopilot."));
+    }
+    path
 }
 
 fn game(args: &[String]) -> Result<i32, String> {
@@ -237,6 +249,9 @@ fn game(args: &[String]) -> Result<i32, String> {
         flags,
         &["--exe", "--workspace", "--json", "--candidate-offset"],
     )?;
+    if opts.exe.is_some() && opts.candidate_offset.is_some() {
+        return Err("--exe and --candidate-offset cannot go together".into());
+    }
     let prep = crate::game::prepare_page(
         Path::new(root),
         opts.exe.as_deref().map(Path::new),
@@ -244,43 +259,51 @@ fn game(args: &[String]) -> Result<i32, String> {
         opts.candidate_offset,
     )?;
     let mut output = prep.summary;
-    let mut argv = vec![
-        game_program("sledgehammer-mcp")?,
-        "--game-dir".into(),
-        Path::new(root)
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .display()
-            .to_string(),
-    ];
-    if let Some(selected) = output["selected"].as_str() {
-        argv.extend(["--exe".into(), selected.into()]);
+    let mut diagnostics = Vec::new();
+    if let Some(mcp) = game_program("sledgehammer-mcp", &mut diagnostics) {
+        let mut argv = vec![
+            mcp,
+            "--game-dir".into(),
+            Path::new(root)
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string(),
+        ];
+        if let Some(selected) = output["selected"].as_str() {
+            argv.extend(["--exe".into(), selected.into()]);
+        }
+        let base = opts
+            .workspace
+            .unwrap_or_else(|| PathBuf::from(crate::game::DEFAULT_WORKSPACE));
+        let absolute = std::path::absolute(base).map_err(|e| e.to_string())?;
+        let resolved = absolute.canonicalize().unwrap_or(absolute);
+        argv.extend(["--workspace".into(), resolved.display().to_string()]);
+        output["mcp_argv"] = json!(argv);
     }
-    let base = opts
-        .workspace
-        .unwrap_or_else(|| PathBuf::from(crate::game::DEFAULT_WORKSPACE));
-    let absolute = std::path::absolute(base).map_err(|e| e.to_string())?;
-    let resolved = absolute.canonicalize().unwrap_or(absolute);
-    argv.extend(["--workspace".into(), resolved.display().to_string()]);
-    output["mcp_argv"] = json!(argv);
     output["local"] = prep.local;
     if let Some(ready) = prep.ready {
         let game = ready.mission.game;
         if let Some(id) = output["next_goals"][0]["id"].as_str() {
-            output["next_argv"] = json!([
-                game_program("sledgehammer-discover")?,
-                "goals",
-                "brief",
-                "--project",
-                game.project,
-                "--exe",
-                game.exe,
-                "--goal",
-                id,
-                "--redact",
-                "--json"
-            ]);
+            if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
+                output["next_argv"] = json!([
+                    discover,
+                    "goals",
+                    "brief",
+                    "--project",
+                    game.project,
+                    "--exe",
+                    game.exe,
+                    "--goal",
+                    id,
+                    "--redact",
+                    "--json"
+                ]);
+            }
         }
+    }
+    if !diagnostics.is_empty() {
+        output["local"]["handoff_diagnostics"] = json!(diagnostics);
     }
     // Put the schema first even when the list of candidates is long.
     #[derive(serde::Serialize)]

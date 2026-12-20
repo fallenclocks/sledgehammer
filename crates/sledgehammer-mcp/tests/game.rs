@@ -460,3 +460,91 @@ fn pages_choices_before_selecting_an_executable() {
     assert_eq!(ready["status"], "ready");
     assert_eq!(ready["selected"], *chosen);
 }
+
+#[test]
+fn retry_after_halt_or_failed_choice_stays_on_the_same_executable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("installation");
+    let workspace = temp.path().join("private");
+    std::fs::create_dir(&root).unwrap();
+    let image = PeBuilder::new()
+        .section(".text", SCN_CODE, vec![0x90, 0xc3])
+        .build_file();
+    let alpha = root.join("Alpha.exe");
+    std::fs::write(&alpha, &image).unwrap();
+    let mut initial = Client::launch(&root, &workspace);
+    assert_eq!(initial.start(json!({}))["status"], "ready");
+    drop(initial);
+    let project = std::fs::read_dir(&workspace)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let run = RunDir::open_id(&project, "game-1").unwrap();
+
+    run.set_flag(Flag::Pause, "fixture").unwrap();
+    let mut automatic = Client::launch(&root, &workspace);
+    assert_eq!(automatic.start(json!({}))["status"], "paused");
+    std::fs::write(root.join("Bravo.exe"), &image).unwrap();
+    run.clear_flag(Flag::Pause).unwrap();
+    let resumed = automatic.start(json!({}));
+    assert_eq!(resumed["selected"], "Alpha.exe");
+    assert_eq!(resumed["status"], "ready");
+    drop(automatic);
+
+    run.set_flag(Flag::Stop, "fixture").unwrap();
+    let mut explicit = Client::launch(&root, &workspace);
+    assert_eq!(explicit.start(json!({}))["status"], "needs_exe");
+    assert_eq!(
+        explicit.start(json!({"exe":"Alpha.exe"}))["status"],
+        "stopped"
+    );
+    assert_eq!(explicit.start(json!({}))["status"], "stopped");
+    assert_eq!(
+        explicit.call("game_start", json!({"exe":"Bravo.exe"}))["isError"],
+        true
+    );
+    drop(explicit);
+    run.clear_flag(Flag::Stop).unwrap();
+
+    let mut retry = Client::launch(&root, &workspace);
+    assert_eq!(retry.start(json!({}))["status"], "needs_exe");
+    // Invalidate one generated image after selection options have been listed.
+    std::fs::write(&alpha, b"fixture").unwrap();
+    assert_eq!(
+        retry.poll_start(json!({"exe":"Alpha.exe"}))["isError"],
+        true
+    );
+    assert_eq!(retry.poll_start(json!({}))["isError"], true);
+    assert_eq!(
+        retry.call("game_start", json!({"exe":"Bravo.exe"}))["isError"],
+        true
+    );
+    std::fs::write(&alpha, &image).unwrap();
+    assert_eq!(retry.start(json!({}))["selected"], "Alpha.exe");
+}
+
+#[test]
+fn explicit_first_page_never_prepares_a_newly_unique_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("installation");
+    let workspace = temp.path().join("private");
+    std::fs::create_dir(&root).unwrap();
+    let image = PeBuilder::new()
+        .section(".text", SCN_CODE, vec![0x90, 0xc3])
+        .build_file();
+    std::fs::write(root.join("Alpha.exe"), &image).unwrap();
+    std::fs::write(root.join("Bravo.exe"), &image).unwrap();
+    let mut client = Client::launch(&root, &workspace);
+    assert_eq!(client.start(json!({}))["status"], "needs_exe");
+    std::fs::write(root.join("Bravo.exe"), b"fixture").unwrap();
+    let reply = client.poll_start(json!({"candidate_offset":0}));
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("game_start {}"));
+    assert!(!workspace.exists());
+    assert_eq!(client.start(json!({}))["selected"], "Alpha.exe");
+}

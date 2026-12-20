@@ -7,7 +7,7 @@ use crate::{
     policy,
     recon::{self, ReconReport},
     report,
-    rundir::{RunDir, RunStatus},
+    rundir::{write_atomic, Flag, RunDir, RunStatus, GAME_HANDOFF},
 };
 use serde_json::{json, Value};
 use sledgehammer_discover::{
@@ -152,8 +152,22 @@ fn halted(dir: &RunDir) -> Result<Option<&'static str>, String> {
     })
 }
 
-fn game_number(dir: &RunDir) -> Option<u32> {
-    dir.id().strip_prefix("game-")?.parse().ok()
+// Pair publication with RunDir::set_flag. A delayed flag writer follows the
+// handoff; earlier flags are copied before the successor can become resumable.
+pub(crate) fn transfer_halt(previous: &RunDir, successor: &RunDir) -> Result<(), String> {
+    write_atomic(
+        &successor.path().join(GAME_HANDOFF),
+        previous.id().as_bytes(),
+    )?;
+    if let Some(status) = halted(previous)? {
+        let flag = if status == "stopped" {
+            Flag::Stop
+        } else {
+            Flag::Pause
+        };
+        successor.set_flag(flag, "owner request during game recovery")?;
+    }
+    Ok(())
 }
 
 fn note_halt(summary: &mut Value, status: &str, dir: &RunDir) -> Result<(), String> {
@@ -213,7 +227,7 @@ fn existing(m: &Mission) -> Result<Option<RunDir>, String> {
     {
         return Err(incomplete.into());
     }
-    if game_number(&dir).is_none() {
+    if dir.game_number().is_none() {
         return Err("unexpected run in the game workspace".into());
     }
     if Mission::load(&dir.mission_path())? != *m
@@ -297,10 +311,11 @@ pub fn prepare(
     exe: Option<&Path>,
     workspace: Option<&Path>,
 ) -> Result<Preparation, String> {
-    prepare_page(root, exe, workspace, 0)
+    prepare_page(root, exe, workspace, None)
 }
 
-/// Select a game or show up to twelve ambiguous candidates at a zero-based offset.
+/// Select a game with `None`. An explicit zero-based offset only lists ambiguous
+/// candidates, even when a changed installation now has one clear choice.
 ///
 /// # Errors
 /// As for [prepare], or an offset outside an ambiguous candidate list.
@@ -308,7 +323,7 @@ pub fn prepare_page(
     root: &Path,
     exe: Option<&Path>,
     workspace: Option<&Path>,
-    offset: usize,
+    offset: Option<usize>,
 ) -> Result<Preparation, String> {
     let base = workspace.unwrap_or_else(|| Path::new(DEFAULT_WORKSPACE));
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
@@ -319,9 +334,10 @@ pub fn prepare_page(
     let root = canonical;
     let selection = inventory::game_selection(&root, &entries, exe)?;
     let count = selection.candidates.len();
-    if offset != 0 && (selection.selected.is_some() || offset >= count) {
+    if offset.is_some_and(|n| selection.selected.is_some() || n >= count) {
         return Err("candidate offset outside the ambiguous candidate list".into());
     }
+    let offset = offset.unwrap_or_default();
     let end = (offset + 12).min(count);
     let next = (selection.selected.is_none() && end < count).then_some(end);
     let candidates: Vec<_> = selection.candidates[offset..end]
@@ -391,15 +407,27 @@ pub fn prepare_page(
             if load_from_project(&project)?.is_some_and(|cat| cat.build != build) {
                 return Err("interrupted goal build mismatch".into());
             }
-            let next = game_number(&dir)
+            let next = dir
+                .game_number()
                 .and_then(|n| n.checked_add(1))
                 .ok_or("invalid game run number")?;
             opts.run_id = Some(format!("game-{next}"));
-            let mut run = Run::create(&mission, &opts)?;
-            run.resume_index = resume_index;
-            run.drive()?;
-            fresh = true;
-            run.dir().clone()
+            // Checkpoint verification can take long enough for an owner to
+            // signal the old run. Keep it current if that already happened.
+            if halted(&dir)?.is_some() {
+                dir
+            } else {
+                if dir.read_state()?.status != RunStatus::Running
+                    || RunDir::latest(&project)?.as_ref() != Some(&dir)
+                {
+                    return Err("game run state changed; retry".into());
+                }
+                let mut run = Run::create_game_successor(&mission, &opts, &dir)?;
+                run.resume_index = resume_index;
+                run.drive()?;
+                fresh = true;
+                run.dir().clone()
+            }
         }
         Some(dir) => dir,
         None => {
@@ -597,4 +625,49 @@ pub fn refresh_summary(summary: &mut Value, ready: &ReadyGame) -> Result<(), Str
             .collect(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::{CrashAt, CRASHED};
+
+    #[test]
+    fn successor_has_owner_halt_before_its_first_journal_write() {
+        for flag in [Flag::Pause, Flag::Stop] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let root = base.join("install");
+            let project = base.join("project");
+            let mission = offline(&root, &root.join("Game.exe"), &project).unwrap();
+            let mut opts = RunOptions::new(base);
+            opts.run_id = Some("game-1".into());
+            let previous = Run::create(&mission, &opts).unwrap();
+            let _mcp = previous.dir().try_lock_mcp().unwrap().unwrap();
+            previous.dir().set_flag(Flag::Pause, "owner").unwrap();
+            if flag == Flag::Stop {
+                previous.dir().set_flag(Flag::Stop, "owner").unwrap();
+            }
+            opts.run_id = Some("game-2".into());
+            opts.crash_at = Some(CrashAt { seq: 1, torn: true });
+            let error = Run::create_game_successor(&mission, &opts, previous.dir()).unwrap_err();
+            assert_eq!(error, CRASHED);
+            drop(previous);
+            let latest = existing(&mission).unwrap().unwrap();
+            assert_eq!(latest.id(), "game-2");
+            assert_eq!(
+                halted(&latest).unwrap(),
+                Some(if flag == Flag::Stop {
+                    "stopped"
+                } else {
+                    "paused"
+                })
+            );
+            assert_eq!(
+                fs::read(latest.path().join(GAME_HANDOFF)).unwrap(),
+                b"game-1"
+            );
+            assert!(!latest.recon_path().exists());
+        }
+    }
 }

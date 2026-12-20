@@ -15,7 +15,7 @@ $mcp = '.\target\release\sledgehammer-mcp.exe'
 Once connected, ask your assistant to **call game_start, investigate the available offline goals, and summarize verified leads, alternatives and unresolved questions**. The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
 
 - For `preparing`, wait `retry_after_ms` and call again with an empty object.
-- For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection.
+- For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. A page request never starts indexing. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection, including across pauses and retries. Reconnect to switch executables.
 - For `ready`, follow `next_goals` and call `game_start({})` again to refresh after changes. Respect pauses and stops. Leave final decisions to the owner.
 
 This mode can write private proposals, verifications, replication results and review requests. It masks game strings and names in evidence. Relative executable paths, build identifiers, locations and goal information are visible to your client, which may share results with its provider. Live control, approval and framework sync are unavailable here. [The folder workflow](AUTOPILOT.md#start-with-a-game-folder) also works through the CLI.

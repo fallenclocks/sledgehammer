@@ -135,6 +135,23 @@ impl Run {
     /// ceiling ([`crate::policy::run_policy`]), the project's `goals.json` cannot be read,
     /// the run folder cannot be made, a pack does not check, or a file cannot be written.
     pub fn create(mission: &Mission, opts: &RunOptions) -> Result<Self, String> {
+        Self::create_inner(mission, opts, None)
+    }
+
+    // The caller holds both locks on the interrupted game run.
+    pub(crate) fn create_game_successor(
+        mission: &Mission,
+        opts: &RunOptions,
+        previous: &RunDir,
+    ) -> Result<Self, String> {
+        Self::create_inner(mission, opts, Some(previous))
+    }
+
+    fn create_inner(
+        mission: &Mission,
+        opts: &RunOptions,
+        previous: Option<&RunDir>,
+    ) -> Result<Self, String> {
         let mut packs = Vec::new();
         for file in &opts.extra_packs {
             let bytes = read_limited(
@@ -168,6 +185,11 @@ impl Run {
         }
         write_atomic(&dir.mission_path(), mission_toml.as_bytes())?;
         crate::policy::write_run_policy(&dir, &policy)?;
+        // A crash before this completes must leave an incomplete bootstrap,
+        // never a resumable successor without its predecessor's owner flags.
+        if let Some(previous) = previous {
+            crate::game::transfer_halt(previous, &dir)?;
+        }
         let now = crate::now_ms();
         dir.write_state(&RunState {
             schema: STATE_SCHEMA.to_owned(),
