@@ -99,11 +99,20 @@ pub fn runs_root(project: &Path) -> PathBuf {
 // Check every component before opening files or enumerating private run data.
 // A directory junction on Windows can look like a normal directory.
 fn plain_dir(dir: &Path) -> std::io::Result<()> {
-    if dir.components().any(|c| c == Component::ParentDir) {
-        return Err(std::io::Error::other(
-            "Refusing a parent path in a run folder",
-        ));
+    // Project paths supplied by the owner may contain "..". Check the prefix
+    // before each ascent too, since Windows absolute paths fold these components.
+    for prefix in dir
+        .ancestors()
+        .filter(|p| p.components().next_back() == Some(Component::ParentDir))
+    {
+        if let Some(before) = prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
+            check_directory_chain(before)?;
+        }
     }
+    check_directory_chain(dir)
+}
+
+fn check_directory_chain(dir: &Path) -> std::io::Result<()> {
     let absolute = std::path::absolute(dir)?;
     for parent in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let meta = fs::symlink_metadata(parent)?;
@@ -114,6 +123,39 @@ fn plain_dir(dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+// Keep the directories open through the entire owner operation. On Windows
+// denying delete sharing prevents renaming or replacing an ancestor after validation.
+fn guard_control_dir(dir: &Path) -> std::io::Result<Vec<File>> {
+    plain_dir(dir)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let absolute = std::path::absolute(dir)?;
+        let mut guards = Vec::new();
+        for parent in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(parent)?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() || sledgehammer_discover::inventory::linked(&meta) {
+                return Err(std::io::Error::other(
+                    "Refusing a redirected control folder",
+                ));
+            }
+            guards.push(file);
+        }
+        Ok(guards)
+    }
+    #[cfg(not(windows))]
+    Ok(Vec::new())
 }
 
 fn plain_path(path: &Path) -> std::io::Result<()> {
@@ -748,7 +790,12 @@ fn consent_request(v: &Value) -> Result<ConsentRequest, String> {
         .as_str()
         .filter(|g| !g.trim().is_empty() && !g.chars().any(char::is_control))
         .ok_or("Missing or invalid game name.")?;
-    let reason = v["reason"].as_str().ok_or("Missing request reason.")?;
+    // Preserve the exact text for comparison on click. The driver masks reasons
+    // to 300 characters and emits only the six defined launch conditions.
+    let reason = v["reason"]
+        .as_str()
+        .filter(|r| r.chars().count() <= 300 && !r.chars().any(char::is_control))
+        .ok_or("Invalid request reason.")?;
     let basis = v["basis"]
         .as_str()
         .filter(|b| {
@@ -762,19 +809,20 @@ fn consent_request(v: &Value) -> Result<ConsentRequest, String> {
         })
         .ok_or("Invalid consent basis.")?;
     if !v["launch_conditions"].as_array().is_some_and(|items| {
-        items.iter().all(|x| {
-            matches!(
-                x.as_str(),
-                Some(
-                    "gate_preflight"
-                        | "no_online_flags"
-                        | "story_mode_only"
-                        | "firewall_block"
-                        | "ask_owner_first"
-                        | "quiet_hours_only"
+        items.len() <= 6
+            && items.iter().all(|x| {
+                matches!(
+                    x.as_str(),
+                    Some(
+                        "gate_preflight"
+                            | "no_online_flags"
+                            | "story_mode_only"
+                            | "firewall_block"
+                            | "ask_owner_first"
+                            | "quiet_hours_only"
+                    )
                 )
-            )
-        })
+            })
     }) {
         return Err("Invalid launch conditions.".into());
     }
@@ -785,7 +833,7 @@ fn consent_request(v: &Value) -> Result<ConsentRequest, String> {
         session: session.to_string(),
         kind: kind.to_owned(),
         game: game.to_owned(),
-        reason: clean(reason, WORDS_CHARS),
+        reason: reason.to_owned(),
         launch_conditions: words(&v["launch_conditions"], WORDS_CHARS),
         basis: basis.to_owned(),
     })
@@ -843,6 +891,18 @@ pub fn read_consent(dir: &Path) -> Consent {
     }) {
         return Consent::Bad("The answer does not match this request and time window.".into());
     }
+    if answer.is_none() {
+        for flag in [Flag::Pause, Flag::Stop] {
+            match fs::symlink_metadata(dir.join(flag.file())) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Consent::Bad(
+                        "Consent is unavailable while pause or stop is set or unreadable.".into(),
+                    )
+                }
+            }
+        }
+    }
     Consent::Request(Box::new(request), answer)
 }
 
@@ -855,6 +915,7 @@ fn write_atomic(
     let dir = path.parent().ok_or("no folder")?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("no name")?;
     let publish = || -> std::io::Result<()> {
+        let _guards = guard_control_dir(dir)?;
         plain_path(path)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(bytes)?;
@@ -903,6 +964,7 @@ fn answer_checked(
     yes: bool,
     clock: impl Fn() -> u64,
 ) -> Result<ConsentAnswer, String> {
+    let _guards = guard_control_dir(dir).map_err(|e| e.to_string())?;
     let path = dir.join("consent.lock");
     plain_path(&path).map_err(|e| e.to_string())?;
     let lock = OpenOptions::new()
@@ -945,7 +1007,7 @@ fn answer_checked(
             bytes.push(b'\n');
             write_atomic(&dir.join("consent-answer.json"), &bytes, || {
                 if !matches!(read_consent(dir), Consent::Request(current, None) if current == req)
-                    || !(req.created_ms..req.expires_ms).contains(&clock())
+                    || !(now..req.expires_ms).contains(&clock())
                 {
                     return Err(std::io::Error::other(
                         "The request changed or expired. Refresh before answering.",
@@ -990,6 +1052,7 @@ pub fn set_flag(dir: &Path, flag: Flag) -> Result<(), String> {
 /// # Errors
 /// The file exists and cannot be removed.
 pub fn clear_flag(dir: &Path, flag: Flag) -> Result<(), String> {
+    let _guards = guard_control_dir(dir).map_err(|e| e.to_string())?;
     plain_path(&dir.join(flag.file())).map_err(|e| e.to_string())?;
     match fs::remove_file(dir.join(flag.file())) {
         Ok(()) => Ok(()),
@@ -1726,6 +1789,59 @@ mod tests {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    #[test]
+    fn project_parent_components_work_without_allowing_session_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("nested/../project");
+        fs::create_dir(tmp.path().join("nested")).unwrap();
+        let actual = runs_root(&tmp.path().join("project")).join("run");
+        fs::create_dir_all(&actual).unwrap();
+        assert_eq!(list_runs(&project), ["run"]);
+        let run = runs_root(&project).join("run");
+        set_flag(&run, Flag::Pause).unwrap();
+        assert!(actual.join("pause").exists());
+        clear_flag(&run, Flag::Pause).unwrap();
+        assert!(!actual.join("pause").exists());
+        assert!(picture_base(&run, "../outside").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pins_the_run_and_its_parents_during_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("autopilot");
+        let run = root.join("runs/run");
+        fs::create_dir_all(&run).unwrap();
+        let moved = tmp.path().join("moved");
+        write_atomic(&run.join("stop"), b"stop", || {
+            assert!(fs::rename(&root, &moved).is_err());
+            assert!(fs::rename(&run, &moved).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(run.join("stop")).unwrap(), b"stop");
+        fs::rename(&root, &moved).unwrap();
+    }
+
+    #[test]
+    fn backward_clock_or_expiry_during_publication_leaves_no_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("consent-request.json");
+        let request = serde_json::json!({
+            "schema":"sledgehammer.autopilot-consent-request/1", "id":"test",
+            "session":1, "kind":"trace", "created_ms":100, "expires_ms":200,
+            "game":"Dummy", "reason":"Check", "launch_conditions":[], "basis":"ask"
+        });
+        fs::write(path, request.to_string()).unwrap();
+        for second in [149, 200] {
+            let clock = std::cell::Cell::new(150);
+            assert!(
+                answer_checked(tmp.path(), "test", None, true, || clock.replace(second)).is_err()
+            );
+            assert!(!tmp.path().join("consent-answer.json").exists());
+        }
+    }
 
     #[test]
     fn a_truncated_scan_never_reports_a_current_session() {

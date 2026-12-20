@@ -686,6 +686,9 @@ fn invalid_consent_fields_and_answer_conflicts_fail_closed() {
         ("basis", json!("standing")),
         ("launch_conditions", json!([1])),
         ("reason", json!(false)),
+        ("reason", json!("x".repeat(301))),
+        ("reason", json!("check\nthis")),
+        ("launch_conditions", json!(vec!["gate_preflight"; 7])),
         ("extra", json!(1)),
     ] {
         let mut bad = req.clone();
@@ -762,4 +765,29 @@ fn changing_latest_while_confirming_stop_cannot_stop_either_run() {
     assert!(!other.join("stop").exists());
     let tree = h.sync();
     assert!(!has(&tree, "Stop this run for good?"));
+}
+
+#[test]
+fn a_changed_reason_or_owner_flag_blocks_a_pending_answer() {
+    let f = project();
+    make_run(&f, 20.);
+    let path = f.run.join("consent-request.json");
+    let mut req: serde_json::Value = serde_json::from_str(&request("req", 60_000)).unwrap();
+    req["reason"] = json!("x".repeat(300));
+    write(&path, &req.to_string());
+    let run::Consent::Request(seen, None) = run::read_consent(&f.run) else {
+        panic!("expected a valid request")
+    };
+    req["reason"] = json!(format!("{} ", "x".repeat(299)));
+    write(&path, &req.to_string());
+    assert!(run::answer_seen(&f.run, &seen, true).is_err());
+    req["reason"] = json!(seen.reason);
+    write(&path, &req.to_string());
+    for flag in [run::Flag::Pause, run::Flag::Stop] {
+        run::set_flag(&f.run, flag).unwrap();
+        assert!(matches!(run::read_consent(&f.run), run::Consent::Bad(_)));
+        assert!(run::answer_seen(&f.run, &seen, true).is_err());
+        assert!(!f.run.join("consent-answer.json").exists());
+        run::clear_flag(&f.run, flag).unwrap();
+    }
 }
