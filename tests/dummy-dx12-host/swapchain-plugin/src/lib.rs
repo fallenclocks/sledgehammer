@@ -265,6 +265,31 @@ pub unsafe extern "C" fn sh_dummy_plugin_entry(
     status::OK
 }
 
+#[cfg(any(windows, test))]
+type MarksWorker = std::thread::JoinHandle<std::io::Result<()>>;
+
+#[cfg(windows)]
+static MARKS: std::sync::Mutex<Option<MarksWorker>> = std::sync::Mutex::new(None);
+
+#[cfg(any(windows, test))]
+fn join_marks(worker: Option<MarksWorker>) -> std::io::Result<()> {
+    worker
+        .ok_or_else(|| std::io::Error::other("missing marks writer"))?
+        .join()
+        .map_err(|_| std::io::Error::other("marks writer panicked"))?
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn cohost_marks_finish() -> i32 {
+    let Ok(mut slot) = MARKS.lock() else { return 1 };
+    if let Err(e) = join_marks(slot.take()) {
+        eprintln!("S-11 marks: {e}");
+        return 2;
+    }
+    0
+}
+
 /// Companion-core bootstrap export for S-11 co-hosting tests (`sledgehammer-proxy`).
 ///
 /// When loaded alongside `sledgehammer_core.dll` via `sledgehammer-companions.txt` or
@@ -298,29 +323,36 @@ pub extern "C" fn cohost_marks_bootstrap() -> i32 {
         .unwrap_or(60);
     let wait_trace = std::env::var("SH_COHOST_MARKS_WAIT_TRACE").ok();
 
-    std::thread::spawn(move || {
+    let Ok(mut slot) = MARKS.lock() else { return 1 };
+    if slot.is_some() {
+        return 1;
+    }
+    let worker = std::thread::Builder::new().spawn(move || -> std::io::Result<()> {
         use std::io::Write;
         use std::time::{Duration, Instant};
         use windows::Win32::System::Performance::{
             QueryPerformanceCounter, QueryPerformanceFrequency,
         };
 
-        let qpc_freq = || -> u64 {
+        let qpc_freq = || -> std::io::Result<u64> {
             let mut f = 0i64;
             // SAFETY: `f` is valid writable storage for `QueryPerformanceFrequency`.
-            let _ = unsafe { QueryPerformanceFrequency(&mut f) };
-            f.max(1) as u64
+            unsafe { QueryPerformanceFrequency(&mut f) }.map_err(std::io::Error::other)?;
+            Ok(f as u64)
         };
-        let qpc_now = || -> u64 {
+        let qpc_now = || -> std::io::Result<u64> {
             let mut c = 0i64;
             // SAFETY: `c` is valid writable storage for `QueryPerformanceCounter`.
-            let _ = unsafe { QueryPerformanceCounter(&mut c) };
-            c.max(0) as u64
+            unsafe { QueryPerformanceCounter(&mut c) }.map_err(std::io::Error::other)?;
+            Ok(c as u64)
         };
 
         if let Some(trace_path) = wait_trace.filter(|s| !s.trim().is_empty()) {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "waiting for trace"));
+                }
                 if std::fs::metadata(&trace_path).is_ok_and(|m| m.len() > 0) {
                     break;
                 }
@@ -330,40 +362,49 @@ pub extern "C" fn cohost_marks_bootstrap() -> i32 {
         std::thread::sleep(Duration::from_millis(delay_ms));
         let path = std::path::PathBuf::from(&out_path);
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        let Ok(mut file) = std::fs::File::create(&path) else {
-            return;
-        };
-        let freq = qpc_freq();
+        let mut file = std::fs::File::create(&path)?;
+        let freq = qpc_freq()?;
         let header = format!(
             "{{\"schema\":\"sledgehammer.action-marks/1\",\"exe_sha256\":\"{exe_sha256}\",\"qpc_frequency\":{freq},\"directions\":\"{directions}\",\"directions_version\":1,\"origin\":\"cohost-test\"}}\n"
         );
-        if file.write_all(header.as_bytes()).is_err() {
-            return;
-        }
+        file.write_all(header.as_bytes())?;
         let mut frame: u64 = 1;
         for trial in 1..=trials {
             for step in ["baseline_begin", "baseline_end", "begin", "end"] {
-                let qpc = qpc_now();
+                let qpc = qpc_now()?;
                 let line = format!(
                     "{{\"action\":\"{action}\",\"trial\":{trial},\"step\":\"{step}\",\"qpc\":{qpc},\"frame\":{frame}}}\n"
                 );
-                if file.write_all(line.as_bytes()).is_err() {
-                    return;
-                }
-                let _ = file.flush();
+                file.write_all(line.as_bytes())?;
+                file.flush()?;
                 frame += 1;
                 std::thread::sleep(Duration::from_millis(step_ms));
             }
         }
+        Ok(())
     });
+    let Ok(worker) = worker else { return 2 };
+    *slot = Some(worker);
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_must_finish_once_and_report_write_errors() {
+        let mut worker = Some(std::thread::spawn(|| Ok(())));
+        join_marks(worker.take()).unwrap();
+        assert!(join_marks(worker.take()).is_err());
+        let failed = std::thread::spawn(|| Err(std::io::Error::other("write failed")));
+        assert_eq!(
+            join_marks(Some(failed)).unwrap_err().to_string(),
+            "write failed"
+        );
+    }
 
     fn seen() -> Seen {
         Seen {

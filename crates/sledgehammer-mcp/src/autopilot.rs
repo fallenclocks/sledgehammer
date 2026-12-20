@@ -11,7 +11,10 @@
 //!   and `stop` flags and the stop rules (an error that tells the model to end its
 //!   session), then the fence, runs the tool, and journals `done`, `failed` or
 //!   `refused` with digests of the call's input and output;
-//! * adds `autopilot_status`, `hold_goal` and `approve_goal`.
+//! * adds `autopilot_status`, `hold_goal` and `approve_goal`;
+//! * when the fence allows live play, adds the live session tools
+//!   (`crate::live_driver`), and refuses every other live tool until a session started
+//!   through them is up.
 //!
 //! `approve_goal` is the only way a model approves a goal. The server signs the approval as
 //! the mission's lead model (`model:<id>`), follows the run's policy (`policy.json`, see
@@ -29,6 +32,7 @@ use sledgehammer_autopilot::fence::{Fence, ToolCall, FIELD_OFFSET_TOOL, GOAL_COD
 use sledgehammer_autopilot::journal::{
     hash_value, CrashAt, Entry, Follower, Journal, NewEntry, Status, TOOL_CALL_STEP,
 };
+use sledgehammer_autopilot::live_session::{LiveDriver, LiveError, LiveWorld, RunContext};
 use sledgehammer_autopilot::mission::{normalize, Mission};
 use sledgehammer_autopilot::policy::{
     measured_road_error_ppm_for, read_run_policy, run_policy, run_policy_path, RunPolicy,
@@ -89,6 +93,9 @@ pub struct AutopilotMode {
     /// The run's MCP server lock, once [`Self::lock_run`] took it; held until the process
     /// ends.
     server_lock: Option<RunLock>,
+    /// The live session driver.
+    live: LiveDriver,
+    latched_stop: Option<String>,
 }
 
 impl AutopilotMode {
@@ -141,7 +148,27 @@ impl AutopilotMode {
             recon,
             fence,
             server_lock: None,
+            live: LiveDriver::new(LiveWorld::system()),
+            latched_stop: None,
         })
+    }
+
+    /// The run's context and its live session driver.
+    pub(crate) fn live_parts(&mut self) -> (RunContext<'_>, &mut LiveDriver) {
+        (
+            RunContext {
+                dir: &self.run,
+                mission: &self.mission,
+                recon: &self.recon,
+                journal: &self.journal,
+            },
+            &mut self.live,
+        )
+    }
+
+    /// Replaces the live session driver's world (tests).
+    pub(crate) fn set_live_world(&mut self, world: LiveWorld) {
+        self.live = LiveDriver::new(world);
     }
 
     /// Takes the run's MCP server lock ([`MCP_LOCK_FILE`]) for the rest of this process's
@@ -167,6 +194,11 @@ impl AutopilotMode {
                 )
             })?;
         self.server_lock = Some(lock);
+        // A live session whose server died is marked interrupted before this one serves.
+        let (ctx, driver) = self.live_parts();
+        driver
+            .recover(&ctx)
+            .map_err(|e| format!("--autopilot: live sessions: {e}"))?;
         Ok(())
     }
 
@@ -198,6 +230,31 @@ impl AutopilotMode {
         &self.fence
     }
 
+    /// Recon's thin-catalog number (null for a recon report written before it existed).
+    pub(crate) fn thin_catalog_json(&self) -> Value {
+        json!(self.recon.thin_catalog)
+    }
+
+    /// The run's journal (`read_screen` journals its step and helper calls in it).
+    pub(crate) const fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// The run folder (helper calls run in it).
+    pub(crate) fn run_path(&self) -> &Path {
+        self.run.path()
+    }
+
+    /// Sleeps on the live session driver's clock (a recipe's watch waits for hits).
+    pub(crate) fn live_sleep(&self, d: std::time::Duration) {
+        self.live.world().clock.sleep(d);
+    }
+
+    /// Whether the run is paused or stopped now (a long `read_screen` wait asks).
+    pub(crate) fn check_halt(&mut self) -> Result<Option<Halt>, String> {
+        self.halt()
+    }
+
     /// What `initialize` reports about the run.
     #[must_use]
     pub fn server_info(&self) -> Value {
@@ -206,10 +263,25 @@ impl AutopilotMode {
             "live_allowed": self.fence.live_allowed(),
             "live_refused_because": self.fence.live().refused_because(),
             "journal": "every tool call is journaled; when a call says the run is paused or stopped, end the session",
+            "live_sessions": if self.fence.live_allowed() {
+                "live tools work only while a session started with live_session_start is up"
+            } else {
+                "no live play in this run"
+            },
         })
     }
 
+    /// A failed rollback must block subsequent work even if storage has failed.
+    pub(crate) fn latch_stop(&mut self, reason: &str) {
+        self.latched_stop = Some(reason.to_owned());
+    }
+
     fn halt(&mut self) -> Result<Option<Halt>, String> {
+        if let Some(reason) = &self.latched_stop {
+            return Ok(Some(Halt::Hazard {
+                reason: reason.clone(),
+            }));
+        }
         // A run that is over refuses every call, whatever its journal and flags say.
         let state = self.run.read_state()?;
         if matches!(state.status, RunStatus::Stopped | RunStatus::Finished) {
@@ -277,6 +349,7 @@ impl AutopilotMode {
             "flags": self.run.flags(),
             "journal": { "lines": summary.entries, "open_steps": summary.open_steps().len() },
             "fence": self.fence.summary(),
+            "thin_catalog": self.thin_catalog_json(),
             "approvals": self.approvals(),
         }))
     }
@@ -395,16 +468,104 @@ impl ApproveArgs {
     }
 }
 
-fn error_result(text: &str) -> Value {
+pub(crate) fn error_result(text: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
-fn ok_result(v: Value) -> Value {
+pub(crate) fn ok_result(v: Value) -> Value {
     json!({ "content": [{ "type": "text", "text": v.to_string() }], "structuredContent": v })
 }
 
+/// `true` for an MCP result that is an error.
+pub(crate) fn is_error(result: &Value) -> bool {
+    result.get("isError").and_then(Value::as_bool) == Some(true)
+}
+
 fn is_live_tool(name: &str) -> bool {
-    name.starts_with("live_") || name.starts_with("session_")
+    name.starts_with("live_")
+        || name.starts_with("session_")
+        || name == "read_screen"
+        || name == "run_recipe"
+        || name == sledgehammer_autopilot::harvest::HARVEST_TOOL
+}
+
+/// Cleanup remains available even when a hazard ended the run.
+pub(crate) fn hazard_blocks(name: &str) -> bool {
+    is_live_tool(name) && !is_cleanup(name)
+}
+
+fn is_cleanup(name: &str) -> bool {
+    matches!(name, "live_session_end" | "session_end" | "live_end")
+}
+
+/// Whether a call starts its own game and so needs no live session up: the harvest tool,
+/// and `run_recipe` with a recipe made of harvest steps alone (the format keeps those apart
+/// from every other step).
+fn starts_own_session(name: &str, args: &Value) -> bool {
+    match name {
+        n if n == sledgehammer_autopilot::harvest::HARVEST_TOOL => true,
+        "run_recipe" => args
+            .get("recipe")
+            .and_then(|r| sledgehammer_autopilot::recipe::Recipe::from_value(r).ok())
+            .is_some_and(|r| r.is_harvest()),
+        _ => false,
+    }
+}
+
+/// How [`GoalsServer::checked_call`] journals one call.
+pub(crate) struct Line<'a> {
+    /// The journal stage.
+    pub(crate) stage: &'a str,
+    /// The journal step: `tool_call` for the model's own calls.
+    pub(crate) step: &'a str,
+    /// The goal the call is about.
+    pub(crate) goal: Option<&'a str>,
+    /// Whether an error's or a refusal's text goes into the line's note (the model's own
+    /// calls, as before). A recipe's steps note only what refused or failed them, never a
+    /// text that may hold an address or a value.
+    pub(crate) texts: bool,
+}
+
+/// What one call through [`GoalsServer::checked_call`] came to.
+pub(crate) struct Checked {
+    /// The MCP result.
+    pub(crate) result: Value,
+    /// How its journal line ended.
+    pub(crate) status: Status,
+    /// What refused it, when a rule did: `halt`, `fence`, `live_gate`, `screen_gate` or
+    /// `driver`. A screen-gate refusal ends its line `failed` (a miss toward the stop
+    /// rule, as it always was); the others end `refused`.
+    pub(crate) refused_by: Option<&'static str>,
+}
+
+/// What a tool's own code answered, before the journal's last line.
+pub(crate) struct Ran {
+    /// The MCP result.
+    pub(crate) result: Value,
+    /// The line's status, when the tool decides it (a recipe that ran but failed);
+    /// otherwise an error result is `failed` and anything else `done`.
+    pub(crate) status: Option<Status>,
+    /// The line's note, when the tool decides it.
+    pub(crate) note: Option<String>,
+}
+
+impl Ran {
+    fn plain(result: Value) -> Self {
+        Self {
+            result,
+            status: None,
+            note: None,
+        }
+    }
+}
+
+impl From<Result<Value, String>> for Ran {
+    fn from(r: Result<Value, String>) -> Self {
+        Self::plain(match r {
+            Ok(v) => ok_result(v),
+            Err(e) => error_result(&e),
+        })
+    }
 }
 
 /// What the fence reads from the project for one call (see `GoalsServer::stored_fence`).
@@ -510,9 +671,39 @@ impl GoalsServer {
             .and_then(Value::as_str)
             .filter(|g| !g.is_empty() && g.len() <= 200 && !g.chars().any(char::is_control))
             .map(str::to_owned);
-        let stored = self.stored_fence(&name, &args);
-        let Some(mode) = self.autopilot.as_mut() else {
+        if self.autopilot.is_none() {
             return self.run_tool(params);
+        }
+        let line = Line {
+            stage: stage_for_tool(&name),
+            step: TOOL_CALL_STEP,
+            goal: goal.as_deref(),
+            texts: true,
+        };
+        self.checked_call(&name, &args, &line).result
+    }
+
+    /// One tool call in autopilot mode, through the one path every call takes: the
+    /// journal's `started` line, the halt and stop rules, the fence, the live gate, the
+    /// screen gate, the tool, and the journal's last line. The model's own calls come here
+    /// (`tool_call` lines), and so does every call a live recipe makes (`recipe_step`
+    /// lines): nothing a recipe does goes around a rule.
+    pub(crate) fn checked_call(&mut self, name: &str, args: &Value, line: &Line<'_>) -> Checked {
+        let params = json!({ "name": name, "arguments": args });
+        let stored = self.stored_fence(name, args);
+        let live_offered = self.offers_live_sessions();
+        let Some(mode) = self.autopilot.as_mut() else {
+            let result = self.run_tool(&params);
+            let status = if is_error(&result) {
+                Status::Failed
+            } else {
+                Status::Done
+            };
+            return Checked {
+                result,
+                status,
+                refused_by: None,
+            };
         };
 
         // The tool name goes into the journal only when it is a plain word.
@@ -520,24 +711,39 @@ impl GoalsServer {
             && name.len() <= 64
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            name.clone()
+            name.to_owned()
         } else {
             "unknown_tool".to_owned()
         };
+        let hazard = self
+            .screen
+            .hazard
+            .as_ref()
+            .filter(|_| hazard_blocks(name))
+            .map(|seen| format!("read_screen saw {seen} on screen. This hazard blocks live work."));
         let started = match mode.journal.append(
-            NewEntry::new(stage_for_tool(&name), TOOL_CALL_STEP, Status::Started)
+            NewEntry::new(line.stage, line.step, Status::Started)
                 .tool(&journal_name)
-                .goal(goal.as_deref())
-                .inputs(hash_value(&args)),
+                .goal(line.goal)
+                .inputs(hash_value(args)),
         ) {
             Ok(e) => e,
             Err(e) => {
-                return error_result(&format!(
-                    "the run journal cannot be written ({e}), so nothing ran; end your session so the harness can resume the run"
-                ))
+                if is_cleanup(name) {
+                    self.shutdown_live();
+                }
+                let why = hazard.unwrap_or_else(|| format!("the run journal cannot be written ({e}); end your session so the harness can resume the run"));
+                return Checked {
+                    result: error_result(&why),
+                    status: Status::Failed,
+                    refused_by: None,
+                };
             }
         };
 
+        if let Some(why) = hazard {
+            return Self::refuse(mode, &started, &why, line, "screen_gate");
+        }
         if name != "autopilot_status" {
             let halt = match mode.halt() {
                 Ok(h) => h,
@@ -545,7 +751,7 @@ impl GoalsServer {
                     reason: format!("the run journal cannot be read: {e}"),
                 }),
             };
-            if let Some(halt) = halt {
+            if let Some(halt) = halt.filter(|_| !is_cleanup(name)) {
                 let verb = if halt.is_pause() { "paused" } else { "stopped" };
                 let text = format!(
                     "the run is {verb}: {}. Nothing ran. End your session now; {}",
@@ -556,7 +762,7 @@ impl GoalsServer {
                         "the run will not resume."
                     }
                 );
-                return Self::refuse(mode, &started, &text);
+                return Self::refuse(mode, &started, &text, line, "halt");
             }
             // The arguments, then what the tool reads from the project: the stored
             // addresses of the goals whose code it reads, and the rivals it takes from the
@@ -564,66 +770,183 @@ impl GoalsServer {
             // works inside an opaque range either.
             let stored = match stored {
                 Ok(s) => s,
-                Err(e) => return Self::refuse(mode, &started, &e),
+                Err(e) => return Self::refuse(mode, &started, &e, line, "fence"),
             };
-            let checked = stored.check(&mode.fence, &name, &args);
+            let checked = stored.check(&mode.fence, name, args);
             if let Err(refusal) = checked {
-                return Self::refuse(mode, &started, &refusal.to_string());
+                return Self::refuse(mode, &started, &refusal.to_string(), line, "fence");
+            }
+            if is_live_tool(name) && !starts_own_session(name, args) {
+                if name == "read_screen" && self.screen.defer_hazard {
+                    // All admission checks still apply. A refusal must not end
+                    // the link needed to restore the original value.
+                    let mut guard_failed = false;
+                    let check = crate::live_driver::with_driver(
+                        mode,
+                        self.live_session.as_mut(),
+                        |ctx, driver, link| {
+                            driver.check_rollback_read(ctx, link, &mut guard_failed)
+                        },
+                    );
+                    if let Err(e) = check {
+                        let gate = if guard_failed {
+                            "rollback_guard"
+                        } else {
+                            "rollback_gate"
+                        };
+                        return Self::refuse(mode, &started, &e.to_string(), line, gate);
+                    }
+                } else if let Some(text) =
+                    crate::live_driver::gate(mode, self.live_session.as_mut(), name)
+                {
+                    return Self::refuse(mode, &started, &text, line, "live_gate");
+                }
             }
         }
 
+        // The screen gate, for the tools the server's own dispatch runs (it checks them
+        // there as well; the check changes nothing a second time). Its refusal ends the
+        // line `failed`, as it always has, so it counts as a miss toward the stop rule;
+        // the caller still learns which rule it was.
+        let served = !matches!(name, "autopilot_status" | "hold_goal" | "approve_goal")
+            && !crate::live_driver::is_session_tool(name)
+            && !crate::recipe::RECIPE_TOOL_NAMES.contains(&name)
+            && name != sledgehammer_autopilot::harvest::HARVEST_TOOL;
+        let gate = if served {
+            self.screen_gate(name, args).err()
+        } else {
+            None
+        };
+        let refused_by = gate.as_ref().map(|_| "screen_gate");
+
         let t0 = Instant::now();
-        let result = match name.as_str() {
-            "autopilot_status" => match mode.status() {
-                Ok(v) => ok_result(v),
-                Err(e) => error_result(&e),
-            },
-            "hold_goal" => match self.hold_goal(&args) {
-                Ok(v) => ok_result(v),
-                Err(e) => error_result(&e),
-            },
-            "approve_goal" => match self.approve_goal(&args) {
-                Ok(v) => ok_result(v),
-                Err(e) => error_result(&e),
-            },
-            _ => self.run_tool(params),
+        let Some(mode) = self.autopilot.as_mut() else {
+            return Checked {
+                result: error_result("autopilot mode ended"),
+                status: Status::Failed,
+                refused_by,
+            };
+        };
+        if name == "read_screen" {
+            self.screen.cancelled = false;
+        }
+        let ran: Ran = match name {
+            _ if gate.is_some() => {
+                let why = gate.unwrap_or_default();
+                Ran {
+                    result: error_result(&why),
+                    status: Some(Status::Failed),
+                    note: Some(if line.texts {
+                        why
+                    } else {
+                        "refused by the screen gate".to_owned()
+                    }),
+                }
+            }
+            "autopilot_status" => mode.status().into(),
+            "hold_goal" => self.hold_goal(args).into(),
+            "approve_goal" => self.approve_goal(args).into(),
+            "recipe_starter" => self.tool_recipe_starter(args).into(),
+            "run_recipe" => self.tool_run_recipe(args),
+            sledgehammer_autopilot::harvest::HARVEST_TOOL => self.tool_harvest_registries(args),
+            n if crate::live_driver::is_session_tool(n) => {
+                match crate::live_driver::call(
+                    mode,
+                    self.live_session.as_mut(),
+                    n,
+                    args,
+                    live_offered,
+                ) {
+                    Ok(v) => Ok(v).into(),
+                    Err(LiveError::Refused(text)) => {
+                        return Self::refuse(mode, &started, &text, line, "driver")
+                    }
+                    Err(LiveError::Failed(text)) => Err(text).into(),
+                }
+            }
+            _ => {
+                let result = self.run_tool(&params);
+                self.follow_game_end(name, &result);
+                Ran::plain(result)
+            }
         };
         let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let failed = result.get("isError").and_then(Value::as_bool) == Some(true);
+        let cancelled = name == "read_screen" && self.screen.cancelled;
+        let refused_by = if cancelled { Some("halt") } else { refused_by };
+        let status = ran.status.unwrap_or(if cancelled {
+            Status::Refused
+        } else if is_error(&ran.result) {
+            Status::Failed
+        } else {
+            Status::Done
+        });
+        let result = ran.result;
         let output = result
             .get("structuredContent")
             .or_else(|| result.get("content"))
             .cloned()
             .unwrap_or(Value::Null);
-        let mut end =
-            NewEntry::ending(&started, if failed { Status::Failed } else { Status::Done })
-                .outputs(hash_value(&output))
-                .ms(ms);
-        if failed {
-            if let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) {
+        let mut end = NewEntry::ending(&started, status)
+            .outputs(hash_value(&output))
+            .ms(ms);
+        if let Some(note) = ran.note {
+            end = end.note(note);
+        } else if status != Status::Done {
+            if !line.texts || name == "read_screen" {
+                end = end.note(status.as_str());
+            } else if let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) {
                 end = end.note(text);
             }
         }
         let Some(mode) = self.autopilot.as_mut() else {
-            return result;
+            return Checked {
+                result,
+                status,
+                refused_by,
+            };
         };
         match mode.journal.append(end) {
-            Ok(_) => result,
-            Err(e) => error_result(&format!(
-                "the tool ran, but the run journal cannot be written ({e}); end your session so the harness can resume the run"
-            )),
+            Ok(_) => Checked {
+                result,
+                status,
+                refused_by,
+            },
+            Err(e) => Checked {
+                result: error_result(&format!(
+                    "the tool ran, but the run journal cannot be written ({e}); end your session so the harness can resume the run"
+                )),
+                status: Status::Failed,
+                refused_by,
+            },
         }
     }
 
-    fn refuse(mode: &mut AutopilotMode, started: &Entry, text: &str) -> Value {
-        match mode
+    fn refuse(
+        mode: &mut AutopilotMode,
+        started: &Entry,
+        text: &str,
+        line: &Line<'_>,
+        by: &'static str,
+    ) -> Checked {
+        // A recipe's step notes only what refused it: the text may hold an address.
+        let note = if line.texts {
+            text.to_owned()
+        } else {
+            format!("refused by the {}", by.replace('_', " "))
+        };
+        let result = match mode
             .journal
-            .append(NewEntry::ending(started, Status::Refused).note(text))
+            .append(NewEntry::ending(started, Status::Refused).note(note))
         {
             Ok(_) => error_result(text),
             Err(e) => error_result(&format!(
                 "{text} (and the run journal cannot be written: {e})"
             )),
+        };
+        Checked {
+            result,
+            status: Status::Refused,
+            refused_by: Some(by),
         }
     }
 

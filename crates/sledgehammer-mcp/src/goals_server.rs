@@ -157,11 +157,13 @@ pub struct GoalsServer {
     pub(crate) workspace: GoalWorkspace,
     live_requested: bool,
     activity_client: Option<Client>,
-    live_session: Option<Session>,
+    pub(crate) live_session: Option<Session>,
     /// Who the client's own records (`propose_candidate`, `record_replication`) are attested
     /// as: `agent:<client>` from `initialize` `clientInfo.name`, `agent:mcp` until then.
     agent: Attestation,
     pub(crate) autopilot: Option<AutopilotMode>,
+    /// What `read_screen` knows of the screen, in autopilot mode.
+    pub(crate) screen: crate::read_screen::ScreenGate,
 }
 
 impl GoalsServer {
@@ -248,6 +250,7 @@ impl GoalsServer {
             live_session,
             agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
             autopilot,
+            screen: crate::read_screen::ScreenGate::default(),
         })
     }
 
@@ -330,6 +333,18 @@ impl GoalsServer {
         if self.autopilot.is_some() && AUTOPILOT_TOOL_NAMES.contains(&name) {
             return true;
         }
+        if self.offers_live_sessions() && crate::live_driver::is_session_tool(name) {
+            return true;
+        }
+        if name == crate::read_screen::TOOL {
+            return self.read_screen_offered();
+        }
+        if crate::recipe::RECIPE_TOOL_NAMES.contains(&name) {
+            return self.recipes_offered();
+        }
+        if crate::harvest_tool::HARVEST_TOOL_NAMES.contains(&name) {
+            return self.offers_live_sessions();
+        }
         if self.is_live_active() {
             if LIVE_TOOL_NAMES.contains(&name) {
                 return true;
@@ -357,6 +372,10 @@ impl GoalsServer {
         let mut list = offline_tools(self.workspace.redact());
         if self.autopilot.is_some() {
             list.extend(autopilot::tools());
+        }
+        if self.offers_live_sessions() {
+            list.extend(crate::live_driver::tools());
+            list.push(crate::harvest_tool::tool());
         }
         if self.is_live_active() {
             if let Some(session) = &self.live_session {
@@ -394,6 +413,12 @@ impl GoalsServer {
                     list.extend(directed::tools(dir));
                 }
             }
+        }
+        if self.read_screen_offered() {
+            list.push(self.read_screen_tool());
+        }
+        if self.recipes_offered() {
+            list.extend(crate::recipe::tools());
         }
         Value::Array(list)
     }
@@ -490,6 +515,12 @@ impl GoalsServer {
                 "isError": true,
             });
         }
+        if let Err(why) = self.screen_gate(name, &args) {
+            return json!({
+                "content": [{ "type": "text", "text": why }],
+                "isError": true,
+            });
+        }
 
         let live_active = self.is_live_active();
         let mode_label = self.mode_label();
@@ -511,9 +542,20 @@ impl GoalsServer {
             "trace_rank" => self.tool_trace_rank(&args),
             "trace_freeze" => self.tool_trace_freeze(&args),
             "trace_confirm" => self.tool_trace_confirm(&args),
-            "plan_live_check" => self.workspace.plan_live_check(&args, live_active),
+            "plan_live_check" => self
+                .workspace
+                .plan_live_check(&args, live_active)
+                .map(|plan| self.plan_with_recipe(plan)),
             "export_preview" => self.workspace.export_preview(),
             "live_promote_watchpoint" => self.tool_live_promote_watchpoint(&args),
+            "read_screen" if self.read_screen_offered() => self.tool_read_screen(&args),
+            // Never offered to a model: only the mutation check's own write, while it holds
+            // the door open (`ScreenGate::write_open`), runs through the checked path.
+            "live_write" if self.screen.write_open => self
+                .live_session
+                .as_mut()
+                .ok_or_else(|| "live session is not active".to_owned())
+                .and_then(|s| s.live_write(&args)),
             other if self.advertises(other) => self.delegate_live_tool(other, &args),
             other => Err(format!("unknown or disabled tool '{other}'")),
         };
@@ -1370,6 +1412,7 @@ pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
                             "live_watchpoint",
                             "live_action_trace",
                             "live_registry_pack",
+                            "live_mutation",
                             "custom_probe"
                         ]
                     },

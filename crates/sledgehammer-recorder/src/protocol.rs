@@ -79,6 +79,15 @@ pub enum Request {
         /// The new value.
         value: f64,
     },
+    /// Reads one value at one address, with the checks of `write` (mapped, writable game
+    /// data): the mutation check reads a value before it writes one and again after it
+    /// restores it.
+    Read {
+        /// Address.
+        addr: u64,
+        /// What it is stored as.
+        ty: ValueType,
+    },
     /// Arms hardware watchpoints on every game thread (replacing any) and clears hits.
     Watch {
         /// At most four.
@@ -138,9 +147,41 @@ pub enum Request {
         #[serde(default)]
         inline: bool,
     },
+    /// AI-run session: turns the user-input guard on or off. While it is on, any
+    /// keyboard or mouse input that Autopilot did not send latches the guard, and the
+    /// session sends no input again; `status` reports it as `session.input_guard`. The
+    /// reply is the guard's state. Fails when the hook cannot be installed. Turning it
+    /// off never clears a latch.
+    InputGuard {
+        /// On or off.
+        on: bool,
+    },
     /// AI-run session: the session is over. Any play in progress is stopped, the
     /// recorder writes its last window and the harness closes the game.
     End,
+    /// Autopilot only. A separate command prevents an older recorder from
+    /// ignoring new fields on the standalone end command.
+    GuardedEnd {
+        /// The process originally verified by the driver.
+        pid: u32,
+        /// Its build.
+        exe_sha256: String,
+        /// Identity installed when this session was attached.
+        attachment_id: String,
+        /// Child-only handoff, absent for an independently started game.
+        launch_id: Option<String>,
+    },
+    /// Enable the input guard only for the verified Autopilot attachment.
+    GuardedInputGuard {
+        /// The process originally verified by the driver.
+        pid: u32,
+        /// Its build.
+        exe_sha256: String,
+        /// Identity installed when this session was attached.
+        attachment_id: String,
+        /// Child-only handoff, absent for an independently started game.
+        launch_id: Option<String>,
+    },
 }
 
 /// One distinct place that touched a watched address.

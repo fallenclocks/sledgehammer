@@ -1,0 +1,61 @@
+{
+  "schema": "sledgehammer.run-directions/1",
+  "id": "dummy-money",
+  "version": 1,
+  "maintained_in": "fallenclocks/sledgehammer",
+  "game": { "pack": "", "title": "dummy-dx12-host", "exe": "dummy-dx12-host.exe" },
+  "mode": "The dummy host started with --money 4321, presenting frames in its own window, as CI runs it for the Autopilot live run. It has no menus and no modes; every launch starts with 4321. SPACE spends and E looks; no other key does anything.",
+  "never": [],
+  "limits": { "max_minutes": 10, "max_actions": 200 },
+  "states": [
+    {
+      "id": "hud",
+      "looks_like": "The host's window, in five vertical bands of equal width: a green band (RGB 30, 180, 60) on the left, then the money's four digits as grey bands, darker for 0 and lighter for 9."
+    }
+  ],
+  "start": "hud",
+  "actions": [
+    {
+      "id": "spend",
+      "from": "hud",
+      "to": "hud",
+      "steps": [{ "press": "SPACE" }],
+      "settle_ms": 300,
+      "note": "SPACE spends 20 when the money is at least 20 and does nothing below that. 4321 lasts 216 spends, more than a session's 200 actions, so every spend in a session drops the money by 20."
+    },
+    {
+      "id": "idle",
+      "from": "hud",
+      "to": "hud",
+      "steps": [],
+      "settle_ms": 300,
+      "note": "The matched negative: the same wait with no input."
+    },
+    {
+      "id": "look",
+      "from": "hud",
+      "to": "hud",
+      "steps": [{ "press": "E" }],
+      "settle_ms": 300,
+      "note": "E changes nothing on screen, but the host runs a function of its own for 300 ms after it: the competing action, whose function must not be taken for the spend's."
+    }
+  ],
+  "wishes": [
+    {
+      "id": "host.spend",
+      "action": "spend",
+      "repeats": 5,
+      "negative": "idle",
+      "competing": ["look"],
+      "note": "The code the host runs after each spend, and never at idle."
+    }
+  ],
+  "values": [
+    {
+      "id": "player.money",
+      "shown": "The four grey bands right of the green band: the money's thousands, hundreds, tens and ones, each a grey of level digit * 25 + 10.",
+      "type": "i32",
+      "changes": [{ "action": "spend", "op": "decreased_by", "by": 20 }]
+    }
+  ]
+}

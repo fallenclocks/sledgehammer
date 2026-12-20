@@ -79,6 +79,8 @@ const MAX_JOURNALS: usize = 50;
 const NO_DIRECTIONS: &str =
     "this server has no run directions: the developer starts sledgehammer-mcp with --directions <file>";
 const ENDED: &str = "the session has ended";
+const VOID_WORDS: &str =
+    "foreign input: the owner touched the controls during the trial, so it is void";
 const HOW: &str = "Loop: session_look, session_confirm (the state the picture shows, or unknown), session_next, session_act (it answers with the picture after the action), session_confirm, and so on. session_score reads the result of a wish at any time; session_end ends the session. Only listed actions are sent, one at a time, each from the state you last confirmed.";
 
 /// What the model said the picture after an action shows, against the directions.
@@ -128,6 +130,10 @@ pub struct TrialRecord {
     /// The model's note on what it saw.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Foreign input (the user-input guard) voided the trial: it never counts, whatever
+    /// the picture shows, and no score or trace experiment uses it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voided: bool,
 }
 
 /// The record of one directed session.
@@ -156,8 +162,19 @@ pub struct Journal {
     pub wishes: Vec<String>,
     /// The session was ended.
     pub ended: bool,
+    /// A state of the directions has been confirmed in this session. Until then no
+    /// recovery action (one that may start anywhere) is offered or sent: the owner brings
+    /// the game to a listed state. Kept here so a resumed session keeps it; journals
+    /// written before it existed read as `false` and are judged by their trials.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub state_known: bool,
     /// Every action sent, in order.
     pub trials: Vec<TrialRecord>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +257,7 @@ fn trial_script(d: &Directions, a: &Action, n: usize) -> Result<(Script, u64, bo
 
 /// When each trial's marker was written, by the trace: the `script` event with the
 /// action's ID between the start of the trial's play and the start of the next one.
-fn marker_times(trace: &Trace, trials: &[TrialRecord]) -> Vec<Option<u64>> {
+pub(crate) fn marker_times(trace: &Trace, trials: &[TrialRecord]) -> Vec<Option<u64>> {
     trials
         .iter()
         .enumerate()
@@ -310,6 +327,7 @@ impl Directed {
             seed: 0,
             wishes: Vec::new(),
             ended: false,
+            state_known: false,
             trials: Vec::new(),
         };
         Self {
@@ -549,6 +567,12 @@ impl Directed {
                         self.legal_words(Some(at))
                     ))
                 }
+                None if !self.journal.state_known => {
+                    return Err(format!(
+                        "{id} starts in state {}, and the state of the game is not known: session_look, then session_confirm",
+                        a.from,
+                    ))
+                }
                 None => {
                     return Err(format!(
                         "{id} starts in state {}, and the state of the game is not known: session_look, then session_confirm. From an unknown screen: {}",
@@ -557,6 +581,12 @@ impl Directed {
                     ))
                 }
             }
+        } else if !self.journal.state_known {
+            // F7: a recovery key such as Esc is sent only once a state has been known.
+            return Err(format!(
+                "{id} is a recovery action, and no state of these directions has been confirmed in this session yet, so the state of the game is not known: the owner must bring the game to one of the listed states ({}). Then session_look and session_confirm",
+                self.state_ids()
+            ));
         }
         if let Some(why) = self.over_budget(None) {
             return Err(format!("{why}: session_score, then session_end"));
@@ -581,10 +611,23 @@ impl Directed {
             verdict: None,
             counted: false,
             note: String::new(),
+            voided: false,
         });
         self.pending = Some(n);
         self.fresh_look = false;
         n
+    }
+
+    /// Voids the trial in progress, if there is one: it never counts. Returns a line about
+    /// it for the model.
+    fn void_pending(&mut self) -> Option<String> {
+        let t = &mut self.journal.trials[self.pending?];
+        t.voided = true;
+        t.counted = false;
+        Some(format!(
+            "trial {} ({}) of the directed session is void and will not count in session_score",
+            t.n, t.action
+        ))
     }
 
     /// Takes the model's answer for the picture it has not judged yet.
@@ -599,7 +642,9 @@ impl Directed {
                 Some(s) if s == t.expected => Verdict::AsExpected,
                 Some(_) => Verdict::Elsewhere,
             };
-            let not_counted = if verdict == Verdict::Observed {
+            let not_counted = if t.voided {
+                Some(VOID_WORDS.to_owned())
+            } else if verdict == Verdict::Observed {
                 Some("the action has no fixed end state, so it is no trial".to_owned())
             } else if verdict != Verdict::AsExpected {
                 Some(format!(
@@ -657,6 +702,9 @@ impl Directed {
             // A look with no action before it: the start, or the developer has put
             // the game back.
             self.misses = 0;
+        }
+        if saw.is_some() {
+            self.journal.state_known = true;
         }
         self.lost = saw.is_none();
         self.believed = saw;
@@ -764,6 +812,16 @@ impl Directed {
                     "the state of the game is not known yet: look, then say which state the picture shows",
                 );
             }
+            if !self.journal.state_known {
+                // F7: no recovery key before a state has been known.
+                return step(
+                    "stop",
+                    format!(
+                        "the screen is none of the states, and no state has been confirmed in this session, so no recovery action is sent. The owner must bring the game to one of the listed states ({}); then session_look and session_confirm start it",
+                        self.state_ids()
+                    ),
+                );
+            }
             return match self.d.legal(None).first() {
                 Some(recover) => Self::act(
                     recover,
@@ -841,6 +899,16 @@ impl Directed {
 
     /// Goes on from the journal an earlier run of the server left for this recording.
     fn resume(&mut self, old: Journal) {
+        // A journal written before `state_known` existed: a trial sent from a confirmed
+        // state, or one whose picture showed a listed state, says one was known.
+        self.journal.state_known = old.state_known
+            || old.trials.iter().any(|t| {
+                t.from.is_some()
+                    || matches!(
+                        t.verdict,
+                        Some(Verdict::AsExpected | Verdict::Observed | Verdict::Elsewhere)
+                    )
+            });
         self.journal.trials = old.trials;
         self.journal.ended = old.ended;
         // Whatever the earlier run believed, this one has not seen the game yet.
@@ -929,6 +997,68 @@ impl Session {
         ))
     }
 
+    /// The run directions bound to this session, if any (`read_screen` reads by them).
+    pub(crate) fn directions(&self) -> Option<&Directions> {
+        self.directed.as_ref().map(|dir| &dir.d)
+    }
+
+    /// Every action of the directed session so far, as its journal holds it (the action
+    /// hunt of a live recipe labels its recordings with the counted ones).
+    pub(crate) fn directed_trials(&self) -> Option<&[TrialRecord]> {
+        self.directed
+            .as_ref()
+            .map(|dir| dir.journal.trials.as_slice())
+    }
+
+    /// Why `read_screen` may not take its pictures now: a trial's play has not ended,
+    /// and `session_look` waits for it.
+    pub(crate) fn directed_play_running(&self) -> Option<String> {
+        let dir = self.directed.as_ref()?;
+        let t = &dir.journal.trials[dir.pending?];
+        t.completed.is_none().then(|| {
+            format!(
+                "the play of trial {} ({}) has not ended: session_look waits for it and takes its picture, then read_screen reads the screen",
+                t.n, t.action
+            )
+        })
+    }
+
+    /// `read_screen` took the picture the model judges next, as `session_look` would
+    /// have (its first contact opens the session journal the same way).
+    ///
+    /// # Errors
+    /// The session has ended, the game is not in an AI session, or the journal cannot
+    /// be opened.
+    pub(crate) fn directed_looked(&mut self, file: &str) -> Result<(), String> {
+        let Some(dir) = self.directed.as_ref() else {
+            return Ok(());
+        };
+        if dir.journal.ended {
+            return Err(ENDED.into());
+        }
+        if dir.journal_path.is_none() {
+            let game = self.game_session()?;
+            self.open_journal(&game)?;
+        }
+        let dir = self.dir()?;
+        dir.fresh_look = true;
+        if let Some(i) = dir.pending {
+            dir.journal.trials[i].picture = Some(file.to_owned());
+        }
+        self.write_journal()
+    }
+
+    /// Foreign input (the user-input guard) ended the live session: voids the trial of a
+    /// directed session that was in progress and writes its journal. Returns the line
+    /// about it, when there was a trial.
+    pub(crate) fn directed_void_foreign_input(&mut self) -> Option<String> {
+        let line = self.directed.as_mut()?.void_pending();
+        // The session is over already: a journal that cannot be written changes
+        // nothing about the trial being void in memory.
+        let _ = self.write_journal();
+        line
+    }
+
     /// The game ended the session (`live_end` or `session_end`).
     pub(crate) fn directed_ended(&mut self) {
         if let Some(dir) = self.directed.as_mut() {
@@ -937,6 +1067,30 @@ impl Session {
         // The game is gone or going: a journal that cannot be written now is not
         // worth failing the end for.
         let _ = self.write_journal();
+    }
+
+    /// A new game process in the same server (a fresh live session of an Autopilot
+    /// run): once the last one ended, the directed session starts over with the same
+    /// directions, nothing believed, and a journal of its own for the new recording.
+    pub(crate) fn directed_new_game(&mut self) {
+        let Some(dir) = self.directed.as_mut() else {
+            return;
+        };
+        if !dir.journal.ended {
+            return;
+        }
+        let (sha256, exe, exe_sha256) = (
+            dir.journal.directions_sha256.clone(),
+            dir.journal.exe.clone(),
+            dir.journal.exe_sha256.clone(),
+        );
+        *dir = Directed::new(
+            dir.d.clone(),
+            sha256,
+            &exe,
+            &exe_sha256,
+            dir.warnings.clone(),
+        );
     }
 
     fn write_journal(&mut self) -> Result<(), String> {
@@ -1536,13 +1690,7 @@ impl Session {
             }
         }
         // `live_end` marks the session ended and writes the journal when it works.
-        let ended = self.live_end();
-        let dir = self.dir()?;
-        if let (Err(e), true) = (&ended, dir.journal.trials.is_empty()) {
-            // Nothing was sent from here: say why the game did not end.
-            return Err(e.clone());
-        }
-        self.directed_ended();
+        let ended = self.live_end()?;
         let dir = self.dir()?;
         let mut out = json!({
             "ended": true,
@@ -1552,14 +1700,7 @@ impl Session {
             "journal": dir.journal_path.as_ref().map(|p| p.display().to_string()),
             "next": "the session is over: the developer's harness closes the game and copies the trace and the pictures to its run folder. The journal holds every action with its time and verdict; session_score and the trace_* tools still read what was loaded here",
         });
-        match ended {
-            Ok(v) => out["trace"] = v.get("trace").cloned().unwrap_or(Value::Null),
-            Err(e) => {
-                out["game"] = json!(format!(
-                    "the game could not be told ({e}): if it is still running, the developer closes it"
-                ));
-            }
-        }
+        out["trace"] = ended.get("trace").cloned().unwrap_or(Value::Null);
         Ok(out)
     }
 }
@@ -1753,16 +1894,21 @@ mod tests {
     #[test]
     fn nothing_is_sent_from_a_state_nobody_confirmed_or_out_of_turn() {
         let mut dir = session();
-        // Before the first look: only what may start anywhere.
+        // Before the first look: nothing, not even what may start anywhere (F7).
         assert_eq!(dir.next()["do"], "session_look");
         let why = dir.may_act("map.open").unwrap_err();
         assert!(
-            why.contains("the state of the game is not known") && why.contains("back"),
+            why.contains("the state of the game is not known") && !why.contains("back"),
             "{why}"
         );
-        assert!(dir.may_act("back").is_ok());
+        let why = dir.may_act("back").unwrap_err();
+        assert!(
+            why.contains("recovery action") && why.contains("listed states"),
+            "{why}"
+        );
         assert!(dir.may_act("fire").unwrap_err().contains("not an action"));
         look_and_confirm(&mut dir, Some("world"));
+        assert!(dir.may_act("back").is_ok());
         let why = dir.may_act("map.close").unwrap_err();
         assert!(
             why.contains("starts in state map")
@@ -1909,15 +2055,43 @@ mod tests {
         assert_eq!(dir.targets[0].state, TargetState::GivenUp);
         assert_ne!(dir.next()["do"], "stop");
 
-        // Unknown screens: the recovery action is offered, and after five actions in
-        // a row that ended somewhere else nothing more is sent.
+        // An unknown screen before any known state (F7): no recovery key is offered or
+        // sent; the session stops until the owner brings the game to a listed state.
         let mut dir = session();
+        look_and_confirm(&mut dir, None);
+        let next = dir.next();
+        assert_eq!(next["do"], "stop", "{next}");
+        let why = next["why"].as_str().unwrap();
+        assert!(
+            why.contains("no state has been confirmed")
+                && why.contains("bring the game to one of the listed states")
+                && why.contains("(world, map)"),
+            "{why}"
+        );
+        assert!(dir.may_act("back").unwrap_err().contains("recovery action"));
+        assert!(dir.journal.trials.is_empty());
+        // Unknown again: still nothing.
+        look_and_confirm(&mut dir, None);
+        assert_eq!(dir.next()["do"], "stop");
+        // The owner brings the game to a listed state: a look and a named state start it.
+        look_and_confirm(&mut dir, Some("world"));
+        assert_eq!(dir.next()["do"], "session_act");
+        assert!(dir.journal.state_known);
+    }
+
+    #[test]
+    fn after_a_known_state_an_unknown_screen_gets_the_recovery_action_until_five_misses() {
+        let mut dir = session();
+        look_and_confirm(&mut dir, Some("world"));
+        // The game wanders off to a screen the directions do not describe.
         look_and_confirm(&mut dir, None);
         let next = dir.next();
         assert_eq!(
             (next["do"].as_str(), next["action"].as_str()),
-            (Some("session_act"), Some("back"))
+            (Some("session_act"), Some("back")),
+            "{next}"
         );
+        assert!(dir.may_act("back").is_ok());
         for i in 0..MAX_MISSES {
             sent(&mut dir, "back", u64::from(i) * 3000);
             let out = dir.confirm(None, String::new());
@@ -1932,6 +2106,37 @@ mod tests {
         look_and_confirm(&mut dir, Some("world"));
         assert_eq!(dir.misses, 0);
         assert_eq!(dir.next()["do"], "session_act");
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_whether_a_state_was_known() {
+        let mut dir = session();
+        look_and_confirm(&mut dir, Some("world"));
+        let text = serde_json::to_string(&dir.journal).unwrap();
+        assert!(text.contains(r#""state_known":true"#), "{text}");
+        let mut again = session();
+        again.resume(serde_json::from_str(&text).unwrap());
+        look_and_confirm(&mut again, None);
+        assert_eq!(again.next()["action"], "back");
+
+        // A journal from before the field: its trials say whether a state was known.
+        let fresh = session();
+        let text = serde_json::to_string(&fresh.journal).unwrap();
+        assert!(!text.contains("state_known"), "{text}");
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        let mut known = session();
+        look_and_confirm(&mut known, Some("world"));
+        sent(&mut known, "map.open", 1000);
+        known.confirm(Some("map".into()), String::new());
+        v["trials"] = serde_json::to_value(&known.journal.trials).unwrap();
+        let mut resumed = session();
+        resumed.resume(serde_json::from_value(v).unwrap());
+        assert!(resumed.journal.state_known);
+        let mut blank = session();
+        blank.resume(serde_json::from_str(&text).unwrap());
+        assert!(!blank.journal.state_known);
+        look_and_confirm(&mut blank, None);
+        assert_eq!(blank.next()["do"], "stop");
     }
 
     #[test]

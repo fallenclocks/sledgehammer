@@ -128,6 +128,47 @@ pub fn is_forbidden_answer_key_path(path: &Path) -> bool {
         || lower.ends_with(".oracle.json")
 }
 
+/// A function's callers, its callees, and the globals it reads and writes, from the
+/// index's call graph.
+type GraphMaps = (
+    BTreeMap<u32, Vec<u32>>,
+    BTreeMap<u32, Vec<u32>>,
+    BTreeMap<u32, Vec<u32>>,
+    BTreeMap<u32, Vec<u32>>,
+);
+
+fn graph_maps(index: &ModuleIndex) -> GraphMaps {
+    let mut callers_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut callees_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(caller, callee) in &index.harvest.graph.calls {
+        callees_by_rva.entry(caller).or_default().push(callee);
+        callers_by_rva.entry(callee).or_default().push(caller);
+    }
+    let write_set: BTreeSet<(u32, u32)> =
+        index.harvest.graph.global_writes.iter().copied().collect();
+    let mut globals_read_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut globals_written_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(fn_rva, global_rva) in &index.harvest.graph.globals {
+        if write_set.contains(&(fn_rva, global_rva)) {
+            globals_written_by_rva
+                .entry(fn_rva)
+                .or_default()
+                .push(global_rva);
+        } else {
+            globals_read_by_rva
+                .entry(fn_rva)
+                .or_default()
+                .push(global_rva);
+        }
+    }
+    (
+        callers_by_rva,
+        callees_by_rva,
+        globals_read_by_rva,
+        globals_written_by_rva,
+    )
+}
+
 /// Loaded offline goal-discovery workspace over a verified Sledgehammer project.
 pub struct GoalWorkspace {
     project_dir: PathBuf,
@@ -336,29 +377,8 @@ impl GoalWorkspace {
             }
         }
 
-        let mut callers_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut callees_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for &(caller, callee) in &index.harvest.graph.calls {
-            callees_by_rva.entry(caller).or_default().push(callee);
-            callers_by_rva.entry(callee).or_default().push(caller);
-        }
-        let write_set: BTreeSet<(u32, u32)> =
-            index.harvest.graph.global_writes.iter().copied().collect();
-        let mut globals_read_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut globals_written_by_rva: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for &(fn_rva, global_rva) in &index.harvest.graph.globals {
-            if write_set.contains(&(fn_rva, global_rva)) {
-                globals_written_by_rva
-                    .entry(fn_rva)
-                    .or_default()
-                    .push(global_rva);
-            } else {
-                globals_read_by_rva
-                    .entry(fn_rva)
-                    .or_default()
-                    .push(global_rva);
-            }
-        }
+        let (callers_by_rva, callees_by_rva, globals_read_by_rva, globals_written_by_rva) =
+            graph_maps(&index);
 
         Ok(Self {
             project_dir,
@@ -389,6 +409,67 @@ impl GoalWorkspace {
             globals_read_by_rva,
             globals_written_by_rva,
         })
+    }
+
+    /// The harvest the workspace's index is built from: the file's own, or the one
+    /// [`Self::use_harvest`] loaded.
+    #[must_use]
+    pub fn harvest(&self) -> &sledgehammer_index::live::Harvest {
+        &self.index.harvest
+    }
+
+    /// Loads a harvest taken of the running game in place of the index's own, so the
+    /// offline tools (`anchor_search`, `function_inspect`, `struct_slice`, the briefs)
+    /// see the names and registries it holds. Only this open workspace changes: the
+    /// project on disk is not touched. The caller merged it with the harvests before it.
+    ///
+    /// # Errors
+    /// No `--exe` was given, the harvest is of another build or inconsistent, or the
+    /// EXE no longer indexes.
+    pub fn use_harvest(
+        &mut self,
+        harvest: sledgehammer_index::live::Harvest,
+    ) -> Result<(), String> {
+        let bytes = self
+            .exe_bytes
+            .as_deref()
+            .ok_or("loading a harvest needs the game's EXE (--exe)")?;
+        harvest.check(&self.build)?;
+        let index = ModuleIndex::decode_with_harvest(bytes, harvest)?;
+        if index.sha256 != self.build {
+            return Err("the EXE does not match the project's build".to_owned());
+        }
+        let api_anchors = build_api_anchors(
+            &index.harvest.catalog,
+            &index.harvest.call_graph(),
+            &AnchorOptions::default(),
+        );
+        let live_pack_refs: Vec<&PackRun> = self.live_packs.iter().collect();
+        let live_reg_refs: Vec<&LiveRegistriesReport> = self.live_registries.iter().collect();
+        let live_wp_refs: Vec<&WatchpointObservationBatch> = self.live_watchpoints.iter().collect();
+        let (anchor_queue, _) = anchor_queue::build_anchor_queue(
+            &anchor_queue::AnchorQueueInputs {
+                index: &index,
+                api_anchors: &api_anchors,
+                reflection: self.reflection.as_ref(),
+                disk_pack: self.disk_pack.as_ref(),
+                live_pack_runs: &live_pack_refs,
+                live_registries: &live_reg_refs,
+                watchpoints: &live_wp_refs,
+                library_labels: &self.library_labels,
+                disk_coverage: None,
+            },
+            &AnchorQueueOptions::default(),
+        );
+        let (callers, callees, read, written) = graph_maps(&index);
+        self.index = index;
+        self.api_anchors = api_anchors;
+        self.anchor_queue = anchor_queue;
+        self.callers_by_rva = callers;
+        self.callees_by_rva = callees;
+        self.globals_read_by_rva = read;
+        self.globals_written_by_rva = written;
+        Ok(())
     }
 
     /// Canonical project directory.

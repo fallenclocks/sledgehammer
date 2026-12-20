@@ -40,6 +40,14 @@
 //! * [`backend`], [`runner`], [`lead`], [`prompt`] and [`helper`] are the model runner:
 //!   the `none` and `claude-code` backends, the lead session and its outcomes, the
 //!   starting prompt with its journal-built summary, and checked helper calls.
+//! * [`screen`] reads the game's screen: the screens helper's input, the double read
+//!   that alone may call a screen known, the wait for a known screen while the game
+//!   boots, and the owner's `read-screen` check (`sledgehammer.autopilot-read-screen/1`).
+//! * [`recipe`] is the live recipe format (`sledgehammer.live-recipe/1`): a value hunt as
+//!   steps the model can change, checked against the run directions, and the starter
+//!   recipe for a value the directions list. The MCP server's `run_recipe` runs them.
+//!   [`action_hunt`] adds the action hunt's steps (trials with the idle and rival actions,
+//!   rank, freeze, held-out trials, confirm) and the starter for a goal a wish names.
 //! * [`report`] builds a run's report from its folder and the project: `report.json`
 //!   (`sledgehammer.autopilot-report/2`) and `report.md`, with flagged approvals first.
 //!   It compares the goals with `goals-at-start.json`
@@ -47,37 +55,58 @@
 //!   creates the run.
 //! * [`fixture`] and [`score`] are the lead-model comparison: a generated game with an
 //!   answer key, and a scorer that reads a finished run's approvals against the key.
-//! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `run`, `status`,
-//!   `pause`, `stop`, `report`, `trust`, `revert`, `calibrate`, `fixture`, `score`);
-//!   `sledgehammer-discover autopilot ...`
+//! * [`live_session`] is the live session driver, the only path from a run to a running
+//!   game: the live verdict, [`consent`] (`never`, `ask`, `standing` with quiet hours and
+//!   a supervised pass), the [`preflight`] just before the launch, the [`saves`] backup,
+//!   the [`launch`] (the self-test or the owner's program, or an attach), and the wait
+//!   for the game's live link. It writes `live/session-<n>.json`
+//!   (`sledgehammer.autopilot-live-session/1`); the MCP server's `live_session_*` tools
+//!   drive it.
+//! * [`harvest`] is the rule and the private file of Autopilot's live harvests: never of a
+//!   build with opaque code, merged per build into `harvests/<sha-prefix>.json`
+//!   (`sledgehammer.autopilot-harvest/1`), and the thin-catalog number recon reports. The
+//!   MCP server's `harvest_registries` takes them.
+//! * [`cli`] is the `sledgehammer-autopilot` command (`init`, `plan`, `read-screen`, `run`,
+//!   `status`, `pause`, `stop`, `report`, `trust`, `revert`, `consent`, `supervised`,
+//!   `saves`, `calibrate`, `fixture`, `score`); `sledgehammer-discover autopilot ...`
 //!   forwards to it.
 //!
-//! Nothing here launches a game. Only the `claude-code` backend starts `claude`, and only
-//! when a run asks for it; tests use a fake one. Run folders hold private project
-//! facts and stay on the developer's machine.
+//! Only the session driver launches a game, and only through the fence's live verdict,
+//! the owner's consent and the preflight; tests use a fake launcher. Only the
+//! `claude-code` backend starts `claude`, and only when a run asks for it; tests use a
+//! fake one. Run folders hold private project facts and stay on the developer's machine.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod action_hunt;
 pub mod backend;
 pub mod cli;
+pub mod consent;
 pub mod fence;
 pub mod fixture;
 pub mod game;
 pub mod harness;
+pub mod harvest;
 pub mod helper;
 pub mod journal;
+pub mod launch;
 pub mod lead;
+pub mod live_session;
 pub mod mission;
 pub mod playbook;
 pub mod policy;
+pub mod preflight;
 pub mod prompt;
+pub mod recipe;
 pub mod recon;
 pub mod report;
 pub mod roads;
 pub mod rundir;
 pub mod runner;
+pub mod saves;
 pub mod score;
+pub mod screen;
 pub mod stop;
 pub mod trust;
 
@@ -87,10 +116,12 @@ pub mod trust;
 #[must_use]
 pub fn stage_for_tool(tool: &str) -> &'static str {
     match tool {
-        "plan_live_check" => "S5",
+        "plan_live_check" | "recipe_starter" => "S5",
         "trace_confirm" => "S7",
         "request_approval" | "check_approvals" | "hold_goal" | "approve_goal" => "S8",
         "export_preview" => "S9",
+        "read_screen" | "run_recipe" => "S6",
+        "harvest_registries" => "S2",
         "autopilot_status" => journal::RUN_STAGE,
         t if t.starts_with("live_") || t.starts_with("session_") => "S6",
         _ => "S4",

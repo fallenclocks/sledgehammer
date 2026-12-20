@@ -62,7 +62,7 @@ impl FenceRule {
                 "recon's live verdict and the tool layer (live tools refused unless the verdict allows); the session driver keeps the launch conditions (AP-11)"
             }
             Self::ProtectedCode => {
-                "the tool layer: no RVA inside an opaque executable section, no path into the install folder other than the EXE"
+                "the tool layer: no RVA inside an opaque executable section, no live harvest of a build with any opaque section, no path into the install folder other than the EXE"
             }
             Self::NoGameDataInPush => "fence::content_check before any push, and scripts/content-guard.sh in CI",
             Self::HonestEvidence => {
@@ -474,6 +474,16 @@ impl Fence {
                 ),
             });
         }
+        // A live harvest copies the game's module out of memory: never for a build with
+        // opaque code (the copy is the restored code), whatever the arguments say.
+        if call.tool == crate::harvest::HARVEST_TOOL {
+            if let Some(reason) = crate::harvest::opaque_refusal(&self.opaque) {
+                return Err(FenceRefusal {
+                    rule: FenceRule::ProtectedCode,
+                    reason,
+                });
+            }
+        }
         self.walk(call, call.args, true)
     }
 
@@ -751,7 +761,7 @@ pub const MAX_WALKED_FILES: usize = 100_000;
 
 /// Per-build JSON schema kinds (`sledgehammer.<kind>/`): the script's list plus the
 /// Autopilot files that describe one executable.
-pub const PER_BUILD_SCHEMAS: [&str; 54] = [
+pub const PER_BUILD_SCHEMAS: [&str; 62] = [
     "address-db",
     "address-package",
     "package-impact",
@@ -801,6 +811,14 @@ pub const PER_BUILD_SCHEMAS: [&str; 54] = [
     "autopilot-fixture-key",
     "autopilot-score",
     "autopilot-plan",
+    "autopilot-consent-request",
+    "autopilot-consent-answer",
+    "autopilot-live-session",
+    "autopilot-save-backup",
+    "autopilot-read-screen",
+    "live-recipe",
+    "live-recipe-result",
+    "autopilot-harvest",
     "capabilities",
     "capability-answers",
     "trace-freeze",
@@ -999,7 +1017,7 @@ fn has_extension(lower: &str, ext: &str) -> bool {
 
 fn check_file(full: &Path, label: &str, out: &mut Vec<ContentFinding>) {
     let lower = label.to_ascii_lowercase();
-    if lower.starts_with(".sledgehammer-local/") {
+    if lower.split('/').any(|part| part == ".sledgehammer-local") {
         out.push(finding(
             label,
             ContentProblem::LocalScratch,

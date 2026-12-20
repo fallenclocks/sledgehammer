@@ -4,7 +4,11 @@
 //!   answers `no_answer`. A run with it spends nothing.
 //! * [`ClaudeCodeBackend`] runs `claude -p` ([`crate::runner`]). The lead session talks
 //!   to the Sledgehammer MCP server named in `<run>/mcp.json` ([`McpSpec`]); a helper
-//!   call gets no tools at all.
+//!   call gets no tools at all. A helper call with pictures streams them in as image
+//!   blocks of one user message ([`crate::runner::helper_image_args`]).
+//! * [`ClaudeCodeHelpers`] runs helper calls only, with no lead session and no MCP
+//!   server: the MCP server's `read_screen` and the owner's `read-screen` check
+//!   ([`helpers_for_mission`]).
 //! * `api` and `local` are not built yet; [`for_mission`] says so.
 
 use std::path::{Path, PathBuf};
@@ -16,8 +20,9 @@ use crate::helper::{self, HelperAnswer, HelperCall, RawHelper, MAX_ANSWER_BYTES}
 use crate::mission::{Backend, Effort, Mission};
 use crate::rundir::write_atomic;
 use crate::runner::{
-    classify, feed_collect, feed_stream, helper_args, lead_args, resolve_claude, run_process,
-    Collected, SessionOutcome, SessionReport, StreamState, MCP_SERVER_NAME,
+    classify, feed_collect, feed_stream, helper_args, helper_image_args, image_user_line,
+    lead_args, resolve_claude, run_process, Collected, SessionOutcome, SessionReport, StreamState,
+    MCP_SERVER_NAME,
 };
 
 /// The MCP config the lead session loads, in the run folder.
@@ -46,6 +51,10 @@ pub struct McpSpec {
     pub packs: Vec<PathBuf>,
     /// Whether the server redacts its output (`--redact`).
     pub redact: bool,
+    /// Live play, when the fence's live verdict allows it and consent is not `never`:
+    /// `--live --free-play`, the run directions and the pack they name
+    /// ([`crate::live_session::mcp_live`]).
+    pub live: Option<crate::live_session::McpLive>,
 }
 
 impl McpSpec {
@@ -69,6 +78,18 @@ impl McpSpec {
         }
         if self.redact {
             args.push("--redact".into());
+        }
+        if let Some(live) = &self.live {
+            args.push("--live".into());
+            args.push("--free-play".into());
+            for pack in live.packs.iter().filter(|p| !self.packs.contains(p)) {
+                args.push("--pack".into());
+                args.push(path(pack));
+            }
+            if let Some(directions) = &live.directions {
+                args.push("--directions".into());
+                args.push(path(directions));
+            }
         }
         args.push("--autopilot".into());
         args.push(path(&self.run_dir));
@@ -238,41 +259,164 @@ impl ModelBackend for ClaudeCodeBackend {
     }
 
     fn helper_call(&self, req: &HelperRequest) -> HelperAnswer {
-        let call = &req.call;
-        let Some(schema_json) = helper::schema(&call.answer_schema) else {
-            return HelperAnswer::no_answer(call, "unknown answer schema");
-        };
-        // Compact, so the argument is one line.
-        let compact = serde_json::from_str::<Value>(schema_json)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|_| schema_json.to_owned());
-        let args = helper_args(&call.model, &compact, &self.run_dir.join(EMPTY_MCP_FILE));
-        let prompt = helper::prompt_for(call, &req.input);
+        claude_helper_call(&self.claude, &self.run_dir, req)
+    }
+}
+
+/// The empty MCP config of helper calls ([`EMPTY_MCP_FILE`]).
+const EMPTY_MCP: &[u8] = b"{\n  \"mcpServers\": {}\n}\n";
+
+/// The `claude-code` backend for helper calls alone: no lead session, no MCP server. The
+/// MCP server's `read_screen` and the owner's `read-screen` check use it.
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeHelpers {
+    claude: PathBuf,
+    dir: PathBuf,
+}
+
+impl ClaudeCodeHelpers {
+    /// Helpers that run `claude` in `dir`, where the empty MCP config is written.
+    ///
+    /// # Errors
+    /// The config file cannot be written.
+    pub fn new(claude: PathBuf, dir: &Path) -> Result<Self, String> {
+        write_atomic(&dir.join(EMPTY_MCP_FILE), EMPTY_MCP)?;
+        Ok(Self {
+            claude,
+            dir: dir.to_path_buf(),
+        })
+    }
+}
+
+impl ModelBackend for ClaudeCodeHelpers {
+    fn name(&self) -> &'static str {
+        "claude-code"
+    }
+
+    fn lead_session(&self, _req: &LeadRequest) -> SessionReport {
+        SessionReport::bare(
+            SessionOutcome::Crash("this backend runs helper calls only".into()),
+            0,
+        )
+    }
+
+    fn helper_call(&self, req: &HelperRequest) -> HelperAnswer {
+        claude_helper_call(&self.claude, &self.dir, req)
+    }
+}
+
+/// The backend for helper calls outside a lead session, working in `dir` (a run folder,
+/// or a folder of the owner's check).
+///
+/// # Errors
+/// The `api` and `local` backends (not built yet), or `claude` cannot be found, or the
+/// empty MCP config cannot be written.
+pub fn helpers_for_mission(mission: &Mission, dir: &Path) -> Result<Box<dyn ModelBackend>, String> {
+    match mission.model.backend {
+        Backend::None => Ok(Box::new(NoneBackend)),
+        Backend::ClaudeCode => {
+            let claude = resolve_claude(mission.model.claude.as_deref())?;
+            Ok(Box::new(ClaudeCodeHelpers::new(claude, dir)?))
+        }
+        other => Err(format!(
+            "the {} backend is not built yet; use none or claude-code",
+            other.as_str()
+        )),
+    }
+}
+
+/// One helper call through `claude`, run in `dir` (which holds [`EMPTY_MCP_FILE`]).
+fn claude_helper_call(claude: &Path, dir: &Path, req: &HelperRequest) -> HelperAnswer {
+    let call = &req.call;
+    let Some(schema_json) = helper::schema(&call.answer_schema) else {
+        return HelperAnswer::no_answer(call, "unknown answer schema");
+    };
+    // Compact, so the argument is one line.
+    let compact = serde_json::from_str::<Value>(schema_json)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| schema_json.to_owned());
+    let empty_mcp = dir.join(EMPTY_MCP_FILE);
+    let prompt = helper::prompt_for(call, &req.input);
+    let killed = || {
+        HelperAnswer::no_answer(
+            call,
+            format!(
+                "the helper call ran past {} s and was killed",
+                req.timeout.as_secs()
+            ),
+        )
+    };
+    if !call.images.is_empty() {
+        let args = helper_image_args(&call.model, &compact, &empty_mcp);
+        let line = image_user_line(&prompt, &call.images);
         let out = run_process(
-            &self.claude,
+            claude,
             &args,
-            &self.run_dir,
-            prompt.as_bytes(),
+            dir,
+            line.as_bytes(),
             req.timeout,
-            Collected::default(),
-            feed_collect,
+            StreamState::default(),
+            feed_stream,
         );
-        let out = match out {
+        let mut out = match out {
             Ok(o) => o,
             Err(e) => return HelperAnswer::no_answer(call, e),
         };
         if out.timed_out {
-            return HelperAnswer::no_answer(
-                call,
-                format!(
-                    "the helper call ran past {} s and was killed",
-                    req.timeout.as_secs()
-                ),
-            );
+            return killed();
         }
-        let (raw, cost) = read_helper_output(&out.sink, out.exit_ok, &out.stderr);
-        helper::finish(call, raw, cost)
+        out.sink.finish();
+        let (raw, cost) = read_helper_stream(&out.sink, out.exit_ok, &out.stderr);
+        return helper::finish(call, raw, cost);
     }
+    let args = helper_args(&call.model, &compact, &empty_mcp);
+    let out = run_process(
+        claude,
+        &args,
+        dir,
+        prompt.as_bytes(),
+        req.timeout,
+        Collected::default(),
+        feed_collect,
+    );
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return HelperAnswer::no_answer(call, e),
+    };
+    if out.timed_out {
+        return killed();
+    }
+    let (raw, cost) = read_helper_output(&out.sink, out.exit_ok, &out.stderr);
+    helper::finish(call, raw, cost)
+}
+
+/// Reads the `stream-json` output of a helper call with pictures: the answer is in the
+/// `result` line, as with [`read_helper_output`]; a refusal may also show only in an
+/// assistant message's stop reason.
+fn read_helper_stream(
+    state: &StreamState,
+    exit_ok: Option<bool>,
+    stderr: &str,
+) -> (RawHelper, Option<f64>) {
+    let Some(result) = &state.result else {
+        if state.refusal {
+            return (RawHelper::Refused("the model refused".into()), None);
+        }
+        let why = if exit_ok == Some(true) {
+            "the helper's stream ended without a result".to_owned()
+        } else {
+            format!(
+                "the helper failed: {}",
+                stderr.lines().next().unwrap_or("no output")
+            )
+        };
+        return (RawHelper::Nothing(why), None);
+    };
+    let (raw, cost) = read_result(result);
+    if state.refusal {
+        return (RawHelper::Refused("the model refused".into()), cost);
+    }
+    (raw, cost)
 }
 
 /// Reads the single JSON object `claude -p --output-format json` prints. The answer is
@@ -310,6 +454,11 @@ fn read_helper_output(
             .unwrap_or(Value::Null),
         other => other.clone(),
     };
+    read_result(&result)
+}
+
+/// The answer and the cost of one `result` object.
+fn read_result(result: &Value) -> (RawHelper, Option<f64>) {
     let cost = result
         .get("total_cost_usd")
         .and_then(Value::as_f64)
@@ -353,6 +502,7 @@ pub fn for_mission(
     tools_dir: &Path,
     run_dir: &Path,
     packs: Vec<PathBuf>,
+    live: Option<crate::live_session::McpLive>,
 ) -> Result<Box<dyn ModelBackend>, String> {
     match mission.model.backend {
         Backend::None => Ok(Box::new(NoneBackend)),
@@ -367,6 +517,7 @@ pub fn for_mission(
                 install: mission.install_root(),
                 packs,
                 redact: mission.settings.redact,
+                live,
             };
             Ok(Box::new(ClaudeCodeBackend::new(claude, mcp)?))
         }

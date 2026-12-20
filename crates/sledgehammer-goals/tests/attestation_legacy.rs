@@ -211,3 +211,31 @@ fn judge_counts_legacy_tool_roads_and_lists_legacy_claims_as_asserted() {
     let mixed = judge(&catalog, &rows, "fixture.mixed");
     assert_eq!(mixed.tier, JudgementTier::NeedsMoreResearch);
 }
+
+#[test]
+fn a_log_without_live_mutation_loads_beside_one_that_has_it() {
+    // The old log, and one line of the new strategy appended: both load, the old rows keep
+    // their strategies, and even a tool's mutation record remains an assertion.
+    let (raw, old) = load_replications();
+    assert!(old
+        .iter()
+        .all(|r| r.strategy != sledgehammer_goals::approvals::ReplicationStrategy::LiveMutation));
+    let mut line: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    line["id"] = "rep-1765000000099-99".into();
+    line["strategy"] = "live_mutation".into();
+    line["attested_by"] = "tool:mcp-live-mutation@1.0.0".into();
+    let project = tempfile::tempdir().unwrap();
+    let approvals = project.path().join(APPROVALS_DIR);
+    fs::create_dir_all(&approvals).unwrap();
+    fs::write(approvals.join(REPLICATIONS_FILE), format!("{raw}{line}\n")).unwrap();
+    let rows = read_replications(project.path()).unwrap();
+    assert_eq!(rows.len(), old.len() + 1);
+    assert_eq!(rows[..old.len()], old[..]);
+    let new = rows.last().unwrap();
+    assert!(new.attested_by.is_some());
+    assert_eq!(classify_replication(new), RoadClass::Asserted);
+    // The same record without its attestation is only a claim.
+    let mut claimed = new.clone();
+    claimed.attested_by = None;
+    assert_eq!(classify_replication(&claimed), RoadClass::Asserted);
+}

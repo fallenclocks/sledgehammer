@@ -310,6 +310,7 @@ pub fn judge_road_kinds() -> Vec<String> {
         ReplicationStrategy::LiveWatchpoint,
         ReplicationStrategy::LiveActionTrace,
         ReplicationStrategy::LiveRegistryPack,
+        ReplicationStrategy::LiveMutation,
         ReplicationStrategy::CustomProbe,
     ] {
         kinds.insert(strategy.as_str().to_owned());

@@ -429,19 +429,28 @@ impl RunDir {
     }
 
     fn try_lock_file(&self, name: &str) -> Result<Option<RunLock>, String> {
-        let path = self.path.join(name);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        match fs4::FileExt::try_lock(&file) {
-            Ok(()) => Ok(Some(RunLock { file })),
-            Err(fs4::TryLockError::WouldBlock) => Ok(None),
-            Err(fs4::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
-        }
+        try_lock_at(&self.path.join(name))
+    }
+}
+
+/// Takes the lock file at `path` without waiting, creating it when needed. `Ok(None)`
+/// when another process holds it. The operating system releases it when the process
+/// ends, however it ends.
+///
+/// # Errors
+/// The lock file cannot be opened or locked for another reason.
+pub fn try_lock_at(path: &Path) -> Result<Option<RunLock>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match fs4::FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(RunLock { file })),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(fs4::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
 }
 

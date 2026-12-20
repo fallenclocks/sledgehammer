@@ -59,6 +59,9 @@ fn requests_read_as_json_lines() {
     let r: Request =
         serde_json::from_str(r#"{"cmd":"watch","specs":[{"addr":4096,"len":4}]}"#).unwrap();
     assert!(matches!(r, Request::Watch { specs } if specs[0].kind == WatchKind::Write));
+    let r: Request = serde_json::from_str(r#"{"cmd":"read","addr":4096,"ty":"i32"}"#).unwrap();
+    assert!(matches!(r, Request::Read { addr: 4096, ty } if ty == ValueType::I32));
+    assert!(serde_json::from_str::<Request>(r#"{"cmd":"read","addr":4096}"#).is_err());
     let r: Request = serde_json::from_str(
         r#"{"cmd":"scan_first","ty":"f32","filter":{"op":"range","value":[1,500]}}"#,
     )
@@ -114,6 +117,28 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
         (r#"{"cmd":"play_status"}"#, Request::PlayStatus),
         (r#"{"cmd":"play_stop"}"#, Request::PlayStop),
         (r#"{"cmd":"end"}"#, Request::End),
+        (
+            r#"{"cmd":"guarded_end","pid":42,"exe_sha256":"abc","attachment_id":"g2","launch_id":null}"#,
+            Request::GuardedEnd {
+                pid: 42,
+                exe_sha256: "abc".into(),
+                attachment_id: "g2".into(),
+                launch_id: None,
+            },
+        ),
+        (
+            r#"{"cmd":"guarded_input_guard","pid":42,"exe_sha256":"abc","attachment_id":"g2","launch_id":null}"#,
+            Request::GuardedInputGuard {
+                pid: 42,
+                exe_sha256: "abc".into(),
+                attachment_id: "g2".into(),
+                launch_id: None,
+            },
+        ),
+        (
+            r#"{"cmd":"input_guard","on":true}"#,
+            Request::InputGuard { on: true },
+        ),
         (
             r#"{"cmd":"screenshot"}"#,
             Request::Screenshot {

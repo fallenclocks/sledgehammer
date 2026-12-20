@@ -505,6 +505,7 @@ fn a_strategy_that_cannot_run_records_nothing_and_a_live_one_is_refused() {
         ReplicationStrategy::LiveWatchpoint,
         ReplicationStrategy::LiveActionTrace,
         ReplicationStrategy::LiveRegistryPack,
+        ReplicationStrategy::LiveMutation,
         ReplicationStrategy::CustomProbe,
     ] {
         assert!(ws.run_replication("t.rival.ok", strategy, &[]).is_err());

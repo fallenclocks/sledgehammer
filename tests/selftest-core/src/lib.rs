@@ -60,6 +60,14 @@ pub extern "C" fn sledgehammer_bootstrap() -> i32 {
     sledgehammer_seh::ffi_boundary(-1, boot::bootstrap)
 }
 
+/// Explicit normal-thread shutdown for the synthetic S-11 host only.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn cohost_record_finish() -> i32 {
+    sledgehammer_seh::ffi_boundary(-1, boot::finish_cohost)
+}
+
 #[cfg(windows)]
 mod boot {
     use std::sync::{Arc, OnceLock};
@@ -103,6 +111,17 @@ mod boot {
             ..BootOptions::default()
         };
         StagedBoot::new(opts, TestCore::new(root, plan, plan_error))
+    }
+
+    pub(super) fn finish_cohost() -> i32 {
+        let Some(boot) = BOOT.get() else { return 1 };
+        let result = boot.with_framework(TestCore::finish_cohost);
+        boot.shutdown();
+        if let Err(e) = result {
+            eprintln!("S-11 recorder: {e}");
+            return 2;
+        }
+        0
     }
 
     pub(super) fn bootstrap() -> i32 {

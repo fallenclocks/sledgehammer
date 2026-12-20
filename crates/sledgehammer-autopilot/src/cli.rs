@@ -10,16 +10,20 @@ use serde_json::{json, Value};
 use sledgehammer_discover::attest::{parse_untrusted, AttestationForm, CLI_DEFAULT_PERSON};
 use sledgehammer_discover::model_approval::{revert_model_approval, revertable_model_approval};
 
+use crate::consent;
 use crate::harness::{resumable_run, Run, RunOptions, HALT_STEP};
 use crate::helper::user_names;
 use crate::journal::{self, NewEntry, Status, Summary, RUN_STAGE};
+use crate::live_session;
 use crate::mission::{self, Backend, Mission, MISSION_FILE};
 use crate::playbook;
 use crate::policy::{run_policy, RunPolicy};
+use crate::preflight;
 use crate::recon::{self, MIN_FREE_BYTES};
 use crate::report;
 use crate::roads;
 use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
+use crate::saves;
 use crate::score;
 use crate::stop::{self, StopInputs};
 use crate::trust::{self, TrustEvent};
@@ -42,6 +46,12 @@ commands:
   plan    [--mission <file>] [--pack <pack.json>]...
           preflight and recon only: what a run would do and whether it may go live;
           writes nothing and changes no goal
+  read-screen --picture <jpg> [--picture <jpg>] [--directions <file>] [--values <ids>]
+          [--mission <file>] [--yes]
+          the owner's check of the screens helper on their own screenshots: one picture
+          is read once, two are a double read; prints the answer
+          (sledgehammer.autopilot-read-screen/1). With claude-code the pictures leave
+          this PC and the reads cost money, so it needs --yes; none reads nothing
   run     [--mission <file>] [--new | --run <id>] [--pack <pack.json>]...
           resume the newest paused or interrupted run, or start a new one
   status  [--mission <file>] [--run <id>]
@@ -56,6 +66,17 @@ commands:
   revert  --goal <id> --reason <text> [--by <label>] [--mission <file>]
           the owner reverts the model's approval of a goal: the goal is held, the revert
           is recorded, and the game's clean runs reset to zero
+  consent --request <id> --yes | --no [--mission <file>] [--run <id>] [--by <label>]
+          answer the run's open request to launch or attach to the game (default by
+          person:owner); an expired or answered request cannot be answered
+  supervised --pass | --fail [--note <text>] [--mission <file>] [--run <id>] [--by <label>]
+          the owner's verdict on a run in which they watched live play they said yes
+          to; standing consent launches unasked only after a pass
+  saves   list [--mission <file>] [--run <id>]
+          the run's save backups
+  saves   restore --backup <id> [--mission <file>] [--run <id>]
+          copy a backup back while the game is closed; files it overwrites are moved
+          aside first, and every SHA-256 is checked
   calibrate [--out <file>] [--check]
           measure the road error rates on generated fixtures and print the table
           (sledgehammer.road-calibration/1); --out writes it, --check exits 1 when the
@@ -89,6 +110,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "game" => game(rest),
         "init" => init(rest),
         "plan" => plan(rest),
+        "read-screen" => crate::screen::command(rest),
         "run" => run_command(rest),
         "status" => status(rest),
         "pause" => flag_command(rest, Some(Flag::Pause)),
@@ -97,6 +119,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         "report" => report(rest),
         "trust" => trust_command(rest),
         "revert" => revert(rest),
+        "consent" => consent_command(rest),
+        "supervised" => supervised_command(rest),
+        "saves" => saves_command(rest),
         "calibrate" => calibrate(rest),
         "fixture" => fixture_command(rest),
         "score" => score_command(rest),
@@ -126,6 +151,7 @@ struct Opts {
     goal: Option<String>,
     reason: Option<String>,
     by: Option<String>,
+    request: Option<String>,
     out: Option<PathBuf>,
     check: bool,
     rates: bool,
@@ -134,6 +160,12 @@ struct Opts {
     lead: Option<String>,
     effort: Option<String>,
     compare: Vec<PathBuf>,
+    yes: bool,
+    no: bool,
+    pass: bool,
+    fail: bool,
+    note: Option<String>,
+    backup: Option<String>,
 }
 
 /// Parses `args`, allowing only the flags in `allowed`.
@@ -171,6 +203,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--force" => o.force = true,
             "--goal" => o.goal = Some(value()?),
             "--reason" => o.reason = Some(value()?),
+            "--request" => o.request = Some(value()?),
             "--by" => o.by = Some(value()?),
             "--out" => o.out = Some(PathBuf::from(value()?)),
             "--check" => o.check = true,
@@ -180,6 +213,12 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--lead" => o.lead = Some(value()?),
             "--effort" => o.effort = Some(value()?),
             "--compare" => o.compare.push(PathBuf::from(value()?)),
+            "--yes" => o.yes = true,
+            "--no" => o.no = true,
+            "--pass" => o.pass = true,
+            "--fail" => o.fail = true,
+            "--note" => o.note = Some(value()?),
+            "--backup" => o.backup = Some(value()?),
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
@@ -563,6 +602,7 @@ fn status(args: &[String]) -> Result<i32, String> {
         "stage": state.stage,
         "reason": state.reason,
         "driver_running": driven,
+        "consent_request": consent::unanswered(&dir)?.filter(|r| (r.created_ms..r.expires_ms).contains(&crate::now_ms())),
         "flags": flags,
         "spend_usd": summary.cost_usd(),
         "cap_usd": run_mission.settings.model_usd,
@@ -659,11 +699,151 @@ fn trust_command(args: &[String]) -> Result<i32, String> {
     let mission = Mission::load(&mission_path(&o))?;
     let policy = run_policy(&mission)?;
     let game = trust::clean_runs(&policy.trust_ledger, &policy.game)?;
+    let supervised = trust::supervised_runs(&policy.trust_ledger, &policy.game)?;
+    let standing = trust::supervised_pass(&policy.trust_ledger, &policy.game)?;
     print(&json!({
         "policy": policy_brief(&policy),
         "trust": game,
+        "supervised_runs": supervised
+            .iter()
+            .map(|e| json!({
+                "run_id": e.run_id,
+                "verdict": e.verdict,
+                "by": e.by,
+                "at_ms": e.at_ms,
+                "note": e.reason,
+            }))
+            .collect::<Vec<_>>(),
+        "standing_consent_earned": standing,
     }))?;
     Ok(0)
+}
+
+fn consent_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(
+        args,
+        &["--mission", "--run", "--yes", "--no", "--by", "--request"],
+    )?;
+    let answer = match (o.yes, o.no) {
+        (true, false) => consent::Answer::Yes,
+        (false, true) => consent::Answer::No,
+        _ => return Err("consent needs --yes or --no".into()),
+    };
+    let who = consent::person_from_cli(o.by.as_deref().unwrap_or(consent::DEFAULT_BY))?;
+    let (_, dir) = pick_run(&o)?;
+    let expected = o
+        .request
+        .as_deref()
+        .ok_or("consent needs --request <id> from status")?;
+    let (request, written) =
+        consent::answer_open_request(&dir, expected, answer, &who, crate::now_ms)?;
+    print(&json!({
+        "run_id": dir.id(),
+        "request_id": request.id,
+        "game": request.game,
+        "kind": request.kind,
+        "session": request.session,
+        "answer": written.answer,
+        "by": written.by,
+        "note": match written.answer {
+            consent::Answer::Yes => "the run launches once its preflight passes",
+            consent::Answer::No => "nothing launches for this request",
+        },
+    }))?;
+    Ok(0)
+}
+
+fn supervised_command(args: &[String]) -> Result<i32, String> {
+    let o = parse(
+        args,
+        &["--mission", "--run", "--pass", "--fail", "--note", "--by"],
+    )?;
+    let verdict = match (o.pass, o.fail) {
+        (true, false) => trust::SupervisedVerdict::Pass,
+        (false, true) => trust::SupervisedVerdict::Fail,
+        _ => return Err("supervised needs --pass or --fail".into()),
+    };
+    let note = o
+        .note
+        .as_deref()
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "));
+    if note.as_ref().is_some_and(|n| n.chars().count() > 600) {
+        return Err("--note must be at most 600 characters".into());
+    }
+    let who = consent::person_from_cli(o.by.as_deref().unwrap_or(consent::DEFAULT_BY))?;
+    let (_, dir) = pick_run(&o)?;
+    if !live_session::has_owner_yes_session(&dir)? {
+        return Err(format!(
+            "run {} had no live session that an owner's yes started: a supervised run is one you watched after saying yes",
+            dir.id()
+        ));
+    }
+    let run_mission = Mission::load(&dir.mission_path())?;
+    let (ledger, game) = live_session::trust_target(&dir, &run_mission)?;
+    trust::append(
+        &ledger,
+        &TrustEvent::supervised(
+            &game,
+            &run_mission.game.project,
+            dir.id(),
+            verdict,
+            &who,
+            note.as_deref().filter(|n| !n.is_empty()),
+        ),
+    )?;
+    print(&json!({
+        "run_id": dir.id(),
+        "game": game,
+        "verdict": verdict,
+        "by": who,
+        "standing_consent_earned": trust::supervised_pass(&ledger, &game)?,
+    }))?;
+    Ok(0)
+}
+
+fn saves_command(args: &[String]) -> Result<i32, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("saves needs list or restore".into());
+    };
+    match sub.as_str() {
+        "list" => {
+            let o = parse(rest, &["--mission", "--run"])?;
+            let (_, dir) = pick_run(&o)?;
+            print(&json!({
+                "run_id": dir.id(),
+                "backups": saves::list(&dir)?,
+            }))?;
+            Ok(0)
+        }
+        "restore" => {
+            let o = parse(rest, &["--mission", "--run", "--backup"])?;
+            let id = o
+                .backup
+                .clone()
+                .ok_or("saves restore needs --backup <id>")?;
+            let (owner, dir) = pick_run(&o)?;
+            let run_mission = Mission::load(&dir.mission_path())?;
+            let folders = saves::KnownFolders::system();
+            let env = |key: &str| std::env::var(key).ok();
+            let dirs = saves::save_dirs(&owner, &folders, &env);
+            if owner.game.exe != run_mission.game.exe
+                || dirs != saves::save_dirs(&run_mission, &folders, &env)
+            {
+                return Err("run and owner missions disagree on game or save folders".into());
+            }
+            let restored = saves::restore(
+                &dir,
+                &id,
+                &dirs,
+                &run_mission.exe_name(),
+                &preflight::SystemProcesses,
+                crate::now_ms(),
+            )?;
+            print(&json!({ "run_id": dir.id(), "restored": restored }))?;
+            Ok(0)
+        }
+        other => Err(format!("saves {other:?}: use list or restore")),
+    }
 }
 
 fn calibrate(args: &[String]) -> Result<i32, String> {

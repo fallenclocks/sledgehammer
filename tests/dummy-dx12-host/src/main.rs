@@ -4,7 +4,8 @@
 //! hook, SEH and swapchain code can be tested on a hosted runner with no real game.
 //!
 //! Modes (`--mode`):
-//! - `present`: target self-check, then presents `--frames` frames (default 8).
+//! - `present`: target self-check, then presents `--frames` frames (default 8); with
+//!   `--money`, every frame draws the money (below).
 //! - `hdr-resize`: presents through SDR -> HDR10 -> scRGB -> SDR swapchain resizes.
 //! - `hook`: loads `--plugin` (the hook fixture), checks the hooked results while
 //!   presenting, unloads it and checks the targets are restored.
@@ -26,6 +27,16 @@
 //! of its window. A shown window that is asked to close ends the run normally.
 //! The plugin is loaded after the device and swapchain exist, like a mod loaded late;
 //! `--plugin-first` loads it before them, like a proxy loaded at startup.
+//! `--money <n>` (0 to 9999, `--mode present` only) gives the Autopilot live run in CI
+//! something to find, with known answers (see `money.rs`): the money lives in a heap
+//! allocation of its own; the window's client area is 640 by 360, and every frame
+//! clears it as five vertical bands of 128 pixels, the screen colour (30, 180, 60) and
+//! then the money's four digits as greys of level `digit * 25 + 10`; SPACE spends 20
+//! when there is at least 20, and for 300 ms after a spend every frame runs
+//! `spend_effect`; E (a look) changes nothing, and for 300 ms after it every frame runs
+//! `look_effect`. At start the host prints `money <n> at 0x<address>`,
+//! `spend effect at rva 0x<rva>` and `look effect at rva 0x<rva>`, and
+//! `money <old> -> <new>` whenever the value a frame draws is not the last frame's.
 //! The exe imports `version.dll` statically, so a `version.dll` proxy placed next to
 //! it is loaded at startup.
 //!
@@ -39,6 +50,7 @@ mod crash;
 mod dx12;
 #[cfg(windows)]
 mod lifecycle;
+mod money;
 #[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
@@ -81,23 +93,28 @@ struct Args {
     frames: usize,
     plugin: Option<PathBuf>,
     plugin_first: bool,
+    cohost: bool,
     expect_module: Option<String>,
     frame_ms: u64,
     save_every: u64,
     log_every: u64,
     show: bool,
+    /// `--money <n>`: the money the host starts with (`--mode present` only).
+    money: Option<i32>,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut mode = None;
     let mut frames = 8usize;
     let mut plugin = None;
+    let mut cohost = false;
     let mut plugin_first = false;
     let mut expect_module = None;
     let mut frame_ms = 0u64;
     let mut save_every = 0u64;
     let mut log_every = 0u64;
     let mut show = false;
+    let mut money = None;
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let (key, inline) = match flag.split_once('=') {
@@ -121,6 +138,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .ok_or_else(|| format!("--frames needs a positive number, got '{v}'"))?;
             }
             "--plugin" => plugin = Some(PathBuf::from(value()?)),
+            "--cohost" => cohost = true,
             "--plugin-first" => plugin_first = true,
             "--show" => show = true,
             "--expect-module" => expect_module = Some(value()?),
@@ -145,6 +163,16 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     log_every = n;
                 }
             }
+            "--money" => {
+                let v = value()?;
+                let max = crate::money::MAX_MONEY;
+                money = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|n| (0..=max).contains(n))
+                        .ok_or_else(|| format!("--money needs 0 to {max}, got '{v}'"))?,
+                );
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -155,24 +183,64 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if plugin_first && plugin.is_none() {
         return Err("--plugin-first needs --plugin <dll>".into());
     }
+    // The bands need the swapchain's buffers, which the other modes resize or leave
+    // to a plugin's checks.
+    if money.is_some() && mode != Mode::Present {
+        return Err("--money goes with --mode present only".into());
+    }
     Ok(Args {
         mode,
         frames,
         plugin,
         plugin_first,
+        cohost,
         expect_module,
         frame_ms,
         save_every,
         log_every,
         show,
+        money,
     })
+}
+
+/// Keep graphics alive until both co-host workers have finished, including on
+/// early returns from the scenario. Preserve errors in the order they occurred.
+#[cfg(any(windows, test))]
+fn run_fixture<G, T>(
+    cohost: bool,
+    scenario: impl FnOnce(&mut Option<G>) -> Result<T, String>,
+    finish_marks: impl FnOnce() -> Result<(), String>,
+    finish_recorder: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    let mut graphics = None;
+    let mut result = scenario(&mut graphics);
+    if cohost {
+        // Keep sampling through the last mark, even if the scenario failed.
+        for error in [finish_marks(), finish_recorder()]
+            .into_iter()
+            .filter_map(Result::err)
+        {
+            match &mut result {
+                Ok(_) => result = Err(error),
+                Err(prior) => {
+                    prior.push_str("; ");
+                    prior.push_str(&error);
+                }
+            }
+        }
+    }
+    drop(graphics);
+    result
 }
 
 #[cfg(windows)]
 mod host {
     #![allow(unsafe_code)]
 
-    use windows::core::{w, HSTRING};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -213,6 +281,26 @@ mod host {
         println!("dummy-dx12-host: GetFileVersionInfoSizeW(kernel32.dll) = {size}");
     }
 
+    // The proxy keeps both test DLLs loaded. Call only their fixture exports, from
+    // the host thread after Present returns and outside loader lock.
+    fn finish_fixture(module: &str, export: windows::core::PCSTR) -> Result<(), String> {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: Both names are static, NUL-terminated fixture export names.
+        let code = unsafe {
+            let handle =
+                GetModuleHandleW(&HSTRING::from(module)).map_err(|e| format!("{module}: {e}"))?;
+            let address = GetProcAddress(handle, export)
+                .ok_or_else(|| format!("{module}: missing finish export"))?;
+            // SAFETY: Both S-11 exports have this exact signature.
+            let finish: extern "C" fn() -> i32 = std::mem::transmute(address);
+            finish()
+        };
+        if code != 0 {
+            return Err(format!("{module}: finish failed ({code})"));
+        }
+        Ok(())
+    }
+
     fn check_module(name: &str) -> Result<(), String> {
         // SAFETY: Only queries whether a module of that name is loaded.
         match unsafe { GetModuleHandleW(&HSTRING::from(name)) } {
@@ -222,6 +310,31 @@ mod host {
             }
             Err(e) => Err(format!("expected module {name} to be loaded: {e}")),
         }
+    }
+
+    /// With `--money`, before the first frame: where the money lives, and where
+    /// `spend_effect` and `look_effect` are in the EXE (their addresses less the
+    /// module's base).
+    fn print_money_start(money: &AtomicI32) -> Result<(), String> {
+        // SAFETY: A null name returns the EXE's own module handle; nothing is freed.
+        let base = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map_err(|e| format!("GetModuleHandleW(EXE) failed: {e}"))?
+            .0 as usize;
+        let effect = (crate::money::spend_effect as fn() -> u64) as usize;
+        let rva = effect
+            .checked_sub(base)
+            .ok_or("spend_effect lies below the EXE's base")?;
+        let look = (crate::money::look_effect as fn() -> u64) as usize;
+        let look_rva = look
+            .checked_sub(base)
+            .ok_or("look_effect lies below the EXE's base")?;
+        let start =
+            crate::money::start_line(money.load(Ordering::Acquire), money.as_ptr() as usize);
+        let mut out = std::io::stdout();
+        let _ = out.write_all(start.as_bytes());
+        let _ = out.write_all(crate::money::effect_line(rva).as_bytes());
+        let _ = out.write_all(crate::money::look_effect_line(look_rva).as_bytes());
+        Ok(())
     }
 
     fn present(
@@ -262,6 +375,35 @@ mod host {
         }
         crate::crash::install();
         touch_version_import();
+        let frames = super::run_fixture(
+            args.cohost,
+            |graphics| run_scenario(args, graphics),
+            || {
+                finish_fixture(
+                    "dummy_swapchain_plugin.dll",
+                    windows::core::s!("cohost_marks_finish"),
+                )
+            },
+            || {
+                finish_fixture(
+                    "sledgehammer_core.dll",
+                    windows::core::s!("cohost_record_finish"),
+                )
+            },
+        )?;
+        if let Some(frames) = frames {
+            println!(
+                "dummy-dx12-host: {:?} passed after {frames} frames",
+                args.mode
+            );
+        }
+        Ok(())
+    }
+
+    fn run_scenario(
+        args: &Args,
+        graphics: &mut Option<WarpDx12Harness>,
+    ) -> Result<Option<u64>, String> {
         crate::lifecycle::configure(args.save_every, args.log_every)?;
         if let Some(name) = &args.expect_module {
             check_module(name)?;
@@ -271,12 +413,18 @@ mod host {
         crate::primitives::check_layout()?;
 
         if args.mode == Mode::Rtti {
-            return crate::rtti::run();
+            return crate::rtti::run().map(|()| None);
         }
 
         let load = || args.plugin.as_deref().map(Plugin::load).transpose();
         let early = if args.plugin_first { load()? } else { None };
-        let mut dx12 = WarpDx12Harness::create()?;
+        // --money: a heap allocation of its own, which the frames and SPACE share.
+        let money = args.money.map(crate::money::leak);
+        let dx12 = graphics.insert(WarpDx12Harness::create(money)?);
+        if let Some(money) = money {
+            crate::money::register_hud();
+            print_money_start(money)?;
+        }
         if args.show {
             let in_front = dx12.show();
             println!("dummy-dx12-host: window shown, in front: {in_front}");
@@ -285,7 +433,7 @@ mod host {
 
         match args.mode {
             Mode::Present => {
-                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
             }
             Mode::HdrResize => {
                 let steps = [
@@ -308,25 +456,19 @@ mod host {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     ),
                 ];
-                present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 for (w, h, format, colorspace) in steps {
                     dx12.resize_format(w, h, format, colorspace)?;
                     println!("dummy-dx12-host: resized to {w}x{h} format {}", format.0);
-                    present(&mut dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
+                    present(dx12, 2, args.frame_ms, plugin.as_ref(), &[])?;
                 }
             }
             Mode::Hook => {
                 targets::check(HOOKED, "after plugin load")?;
-                present(
-                    &mut dx12,
-                    args.frames,
-                    args.frame_ms,
-                    plugin.as_ref(),
-                    HOOKED,
-                )?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), HOOKED)?;
             }
             Mode::SehCrash => {
-                present(&mut dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
+                present(dx12, args.frames, args.frame_ms, plugin.as_ref(), &[])?;
                 return Err(format!(
                     "presented {} frames but the plugin never faulted",
                     dx12.frames_presented()
@@ -339,12 +481,7 @@ mod host {
             p.unload()?;
         }
         targets::check(&[], "after unload")?;
-        println!(
-            "dummy-dx12-host: {:?} passed after {} frames",
-            args.mode,
-            dx12.frames_presented()
-        );
-        Ok(())
+        Ok(Some(dx12.frames_presented()))
     }
 }
 
@@ -377,6 +514,60 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cohost_drains_both_workers_before_releasing_graphics_on_failure() {
+        use std::cell::RefCell;
+
+        struct Graphics<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Graphics<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("drop graphics");
+            }
+        }
+
+        for failure in ["present", "after unload"] {
+            let events = RefCell::new(Vec::new());
+            let result = run_fixture(
+                true,
+                |graphics| {
+                    *graphics = Some(Graphics(&events));
+                    events.borrow_mut().push(failure);
+                    Err::<(), _>(failure.to_owned())
+                },
+                || {
+                    events.borrow_mut().push("marks");
+                    Err("writer failed".into())
+                },
+                || {
+                    events.borrow_mut().push("recorder");
+                    Err("sampler failed".into())
+                },
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                format!("{failure}; writer failed; sampler failed")
+            );
+            assert_eq!(
+                events.into_inner(),
+                [failure, "marks", "recorder", "drop graphics"]
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_errors_fail_a_successful_cohost_scenario_only() {
+        let run = |cohost| {
+            run_fixture(
+                cohost,
+                |_: &mut Option<()>| Ok(100),
+                || Err("marks".into()),
+                || Err("recorder".into()),
+            )
+        };
+        assert_eq!(run(true).unwrap_err(), "marks; recorder");
+        assert_eq!(run(false).unwrap(), 100);
+    }
+
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
     }
@@ -395,6 +586,14 @@ mod tests {
         assert_eq!(hook.plugin, Some(PathBuf::from("x.dll")));
         let seh = parse_args(argv("--mode seh-crash --plugin f.dll --frames 4")).unwrap();
         assert_eq!((seh.mode, seh.frames), (Mode::SehCrash, 4));
+    }
+
+    #[test]
+    fn cohost_shutdown_is_opt_in_without_a_plugin() {
+        assert!(!parse_args(argv("--mode present")).unwrap().cohost);
+        let args = parse_args(argv("--mode present --cohost")).unwrap();
+        assert!(args.cohost);
+        assert!(args.plugin.is_none());
     }
 
     #[test]
@@ -441,6 +640,54 @@ mod tests {
         );
         assert!(parse_args(argv("--mode present --frame-ms 5000")).is_err());
         assert!(parse_args(argv("--mode present --frame-ms x")).is_err());
+    }
+
+    #[test]
+    fn money_is_four_digits() {
+        assert_eq!(parse_args(argv("--mode present")).unwrap().money, None);
+        for (flag, want) in [
+            ("--money 4321", 4321),
+            ("--money=0", 0),
+            ("--money 9999", 9999),
+            ("--money 20", 20),
+        ] {
+            let a = parse_args(argv(&format!("--mode present {flag}"))).unwrap();
+            assert_eq!(a.money, Some(want), "{flag}");
+        }
+        // The Autopilot profile's arguments (scripts/selftest/tests/dummy-autopilot.psd1).
+        let a = parse_args(argv(
+            "--mode present --frames 60000 --frame-ms 10 --show --money 4321",
+        ))
+        .unwrap();
+        assert_eq!(
+            (a.mode, a.frames, a.frame_ms, a.show, a.money),
+            (Mode::Present, 60000, 10, true, Some(4321))
+        );
+        for bad in [
+            "--money 10000",
+            "--money -1",
+            "--money x",
+            "--money 4.5",
+            "--money=",
+            "--money",
+        ] {
+            let err = parse_args(argv(&format!("--mode present {bad}"))).unwrap_err();
+            assert!(err.contains("--money"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn money_goes_with_present_only() {
+        for mode in [
+            "--mode hdr-resize",
+            "--mode rtti",
+            "--mode hook --plugin h.dll",
+            "--mode seh-crash --plugin f.dll",
+        ] {
+            let err = parse_args(argv(&format!("{mode} --money 4321"))).unwrap_err();
+            assert_eq!(err, "--money goes with --mode present only", "{mode}");
+        }
+        assert!(parse_args(argv("--mode present --money 4321 --plugin p.dll")).is_ok());
     }
 
     #[test]

@@ -114,6 +114,60 @@ pub fn helper_args(model: &str, schema_json: &str, empty_mcp_config: &Path) -> V
     args
 }
 
+/// The argument list of a helper call that carries pictures: the same answer, tools and
+/// MCP config as [`helper_args`], but the message goes in on stdin as one `stream-json`
+/// line ([`image_user_line`]) and the answer comes back as a `stream-json` stream whose
+/// `result` line holds it.
+///
+/// Claude Code 2.1.353 (`claude --help`): `--input-format stream-json` is "realtime
+/// streaming input" and works only with `--print`; `--output-format stream-json` needs
+/// `--verbose` with `--print`.
+#[must_use]
+pub fn helper_image_args(model: &str, schema_json: &str, empty_mcp_config: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--model".into(),
+        model.to_owned(),
+        "--json-schema".into(),
+        schema_json.to_owned(),
+        "--mcp-config".into(),
+        empty_mcp_config.display().to_string(),
+    ];
+    args.extend(lockdown_args());
+    args
+}
+
+/// The one stdin line of a helper call with pictures: a user message whose content is the
+/// prompt as a text block, then each picture as a base64 JPEG image block, ending in a
+/// newline. stdin is closed after it, so the session takes one turn and exits.
+///
+/// The shape is the Agent SDK's `SDKUserMessage` (`@anthropic-ai/claude-agent-sdk`
+/// 0.3.353, `sdk.d.ts`): `type: "user"`, `message`, an Anthropic Messages API user message
+/// whose content is an array of content blocks (text, image, ...), and
+/// `parent_tool_use_id: null`.
+#[must_use]
+pub fn image_user_line(text: &str, images_base64: &[String]) -> String {
+    // Written by hand so the keys keep this order: `type` first, as Claude Code's own
+    // examples write them.
+    let quoted = |s: &str| Value::String(s.to_owned()).to_string();
+    let mut blocks = vec![format!(r#"{{"type":"text","text":{}}}"#, quoted(text))];
+    blocks.extend(images_base64.iter().map(|data| {
+        format!(
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":{}}}}}"#,
+            quoted(data)
+        )
+    }));
+    format!(
+        "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{}]}},\"parent_tool_use_id\":null}}\n",
+        blocks.join(",")
+    )
+}
+
 /// Finds the `claude` program: `spec` as a path when it has a folder part, otherwise a
 /// name looked up on `PATH` (with `.exe` and `.cmd` tried too on Windows).
 ///
@@ -289,7 +343,7 @@ pub fn run_process<S: Send + 'static>(
 /// tree from the child, so it runs while the child is still there); on Unix the child leads
 /// its own process group ([`run_process`]) and the group gets `SIGKILL` through the `kill`
 /// command. The child is then killed directly too, in case the tree kill could not run.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     let pid = child.id().to_string();
     #[cfg(windows)]
     let mut tree = {
@@ -583,6 +637,7 @@ fn first_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn stream(lines: &[&str]) -> StreamState {
         let mut s = StreamState::default();
@@ -599,6 +654,58 @@ mod tests {
 
     fn outcome(s: &StreamState, exit: Option<bool>) -> SessionReport {
         classify(s, exit, false, "", 60, 5)
+    }
+
+    #[test]
+    fn a_helper_call_with_pictures_streams_one_user_line_in() {
+        let args = helper_image_args("haiku", "{}", Path::new("run/mcp-empty.json"));
+        assert_eq!(
+            args[..12],
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "haiku",
+                "--json-schema",
+                "{}",
+                "--mcp-config",
+                "run/mcp-empty.json"
+            ]
+        );
+        assert_eq!(args[12..], lockdown_args()[..]);
+        let line = image_user_line(
+            "look \"here\"",
+            &["/9j/AAAA".to_owned(), "/9j/BBBB".to_owned()],
+        );
+        assert!(
+            line.ends_with('\n') && line.matches('\n').count() == 1,
+            "{line}"
+        );
+        assert!(
+            line.starts_with(r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"look \"here\""},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/AAAA"}},"#),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("]},\"parent_tool_use_id\":null}\n"),
+            "{line}"
+        );
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": [
+                    { "type": "text", "text": "look \"here\"" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "/9j/AAAA" } },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "/9j/BBBB" } }
+                ] },
+                "parent_tool_use_id": null
+            })
+        );
     }
 
     #[test]

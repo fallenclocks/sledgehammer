@@ -127,6 +127,11 @@ fn scan_then_watch_names_the_writer() {
     ask(&json!({ "cmd": "write", "addr": addr, "ty": "i32", "value": 77 }));
     // SAFETY: Reads our own box.
     assert_eq!(unsafe { std::ptr::read_volatile(&raw const *boxed) }, 77);
+    // Reading it from the link gives the same number, and an unmapped address is refused.
+    let r = ask(&json!({ "cmd": "read", "addr": addr, "ty": "i32" }));
+    assert_eq!(r["value"], 77.0, "{r}");
+    let r = exchange(&json!({ "cmd": "read", "addr": 0x10, "ty": "i32" }));
+    assert_eq!(r["ok"], false, "{r}");
 
     // A thread that writes the value when told to.
     let go = Arc::new(AtomicBool::new(false));

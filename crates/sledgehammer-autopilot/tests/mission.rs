@@ -44,7 +44,10 @@ fn every_section_parses() {
     let m = parse(
         "framework = \"../fw\"\nprofile = \"main-game\"\ninstall = \"game\"\n\
          [goals]\nsources = [\"framework_wish\", \"starter_pack\"]\nstarter_packs = [\"rpg_starter\", \"jackpot\"]\nbreadth = true\n\
-         [live]\nconsent = \"standing\"\nquiet_hours = \"01:00-07:00\"\n\
+         [live]\nconsent = \"standing\"\nquiet_hours = \"01:00-07:00\"\nselftest = \"../selftest\"\n\
+         game_profile = \"rdr2\"\ndirections = \"directions.json\"\n\
+         save_dirs = [\"{Documents}\\\\Rockstar Games\\\\Red Dead Redemption 2\\\\Profiles\", \"saves\"]\n\
+         session_minutes = 30\nask_wait_seconds = 120\nboot_seconds = 200\n\
          [model]\nbackend = \"claude-code\"\nlead = \"claude-opus-5-5\"\n\
          [settings]\nmodel_usd = 12.5\nsave_backup = false\ninput_pause = true\nredact = false\n\
          [package]\nsync = \"apply-local\"\npush_branch = true\n",
@@ -53,6 +56,30 @@ fn every_section_parses() {
     let fw = base().parent().unwrap().join("fw");
     assert_eq!(m.game.framework.as_deref(), Some(fw.as_path()));
     assert_eq!(m.live.consent, Consent::Standing);
+    assert_eq!(
+        m.live.selftest.as_deref(),
+        Some(base().parent().unwrap().join("selftest").as_path())
+    );
+    assert_eq!(m.live.game_profile.as_deref(), Some("rdr2"));
+    assert_eq!(
+        m.live.directions.as_deref(),
+        Some(base().join("directions.json").as_path())
+    );
+    assert_eq!(
+        m.live.save_dirs,
+        vec![
+            r"{Documents}\Rockstar Games\Red Dead Redemption 2\Profiles".to_owned(),
+            base().join("saves").to_str().unwrap().to_owned(),
+        ]
+    );
+    assert_eq!(
+        (
+            m.live.session_minutes,
+            m.live.ask_wait_seconds,
+            m.live.boot_seconds
+        ),
+        (30, 120, 200)
+    );
     assert_eq!(m.model.backend, Backend::ClaudeCode);
     assert!((m.settings.model_usd - 12.5).abs() < f64::EPSILON);
     assert_eq!(m.package.sync, SyncMode::ApplyLocal);
@@ -187,4 +214,148 @@ fn effort_is_optional_and_only_the_five_levels_parse() {
     ] {
         assert!(parse(bad).is_err(), "accepted {bad}");
     }
+}
+
+#[test]
+fn live_play_needs_a_way_to_start_the_game_and_its_save_folders() {
+    // Defaults: nothing to start, the session numbers of the order.
+    let m = parse("").unwrap();
+    assert!(!m.live.may_launch());
+    assert_eq!(
+        (
+            m.live.session_minutes,
+            m.live.ask_wait_seconds,
+            m.live.boot_seconds
+        ),
+        (20, 600, 300)
+    );
+    assert!(m.live.save_dirs.is_empty());
+
+    // ask and standing need a launcher or the self-test, and save folders while
+    // save_backup is on.
+    let err = parse("[live]\nconsent = \"ask\"\n").unwrap_err();
+    assert!(
+        err.contains("selftest") && err.contains("launcher"),
+        "{err}"
+    );
+    let err = parse("[live]\nconsent = \"ask\"\nlauncher = \"go.exe\"\n").unwrap_err();
+    assert!(
+        err.contains("save_dirs") && err.contains("save_backup = false"),
+        "{err}"
+    );
+    let m = parse(
+        "[live]\nconsent = \"ask\"\nlauncher = \"go.exe\"\n[settings]\nsave_backup = false\n",
+    )
+    .unwrap();
+    assert!(m.live.may_launch());
+    assert_eq!(
+        m.live.launcher.as_deref(),
+        Some(base().join("go.exe").as_path())
+    );
+    let m = parse(
+        "[live]\nconsent = \"ask\"\nselftest = \"st\"\ngame_profile = \"cyberpunk\"\n\
+         save_dirs = [\"{SavedGames}/CD Projekt Red/Cyberpunk 2077\", \"%APPDATA%/Game\", \"{GameDir}/saves\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        m.live.selftest.as_deref(),
+        Some(base().join("st").as_path())
+    );
+    assert_eq!(m.live.save_dirs.len(), 3);
+    // A .psd1 profile is resolved against the mission's folder.
+    let m = parse(
+        "[live]\nconsent = \"ask\"\nselftest = \"st\"\ngame_profile = \"profiles/mine.psd1\"\n[settings]\nsave_backup = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        m.live.game_profile.as_deref(),
+        base().join("profiles").join("mine.psd1").to_str()
+    );
+
+    let ok = "[live]\nconsent = \"ask\"\nlauncher = \"go.exe\"\n";
+    for (extra, why) in [
+        (
+            "[live]\nselftest = \"st\"\n",
+            "selftest without game_profile",
+        ),
+        (
+            "[live]\nselftest = \"st\"\ngame_profile = \"cyberpunk\"\nlauncher = \"go.exe\"\n",
+            "selftest and launcher",
+        ),
+        ("[live]\ngame_profile = \"forza\"\n", "unknown game profile"),
+        ("[live]\nlauncher = \"<program>\"\n", "launcher placeholder"),
+        ("[live]\nlauncher = \"\"\n", "empty launcher"),
+        ("[live]\ndirections = \"  \"\n", "empty directions"),
+        ("[live]\nsession_minutes = 0\n", "no minutes"),
+        ("[live]\nsession_minutes = 241\n", "too many minutes"),
+        ("[live]\nask_wait_seconds = 0\n", "no wait"),
+        ("[live]\nboot_seconds = 0\n", "no boot time"),
+        ("[live]\nboot_seconds = 3601\n", "too long a boot"),
+        (
+            "[live]\nsave_dirs = [\"<save folder>\"]\n",
+            "save placeholder",
+        ),
+        (
+            "[live]\nsave_dirs = [\"TODO: find it\"]\n",
+            "TODO save folder",
+        ),
+        (
+            "[live]\nsave_dirs = [\"{Desktop}/x\"]\n",
+            "unknown save placeholder",
+        ),
+        (
+            "[live]\nsave_dirs = [\"saves/{GameDir}\"]\n",
+            "placeholder inside",
+        ),
+        ("[live]\nsave_dirs = [\"\"]\n", "empty save folder"),
+        (
+            "[live]\nsave_dirs = [\"a\", \"a\"]\n",
+            "the same folder twice",
+        ),
+        ("[live]\nsurprise = true\n", "unknown live key"),
+    ] {
+        assert!(parse(extra).is_err(), "accepted {why}: {extra}");
+    }
+    let many: Vec<String> = (0..17).map(|i| format!("\"{{Documents}}/s{i}\"")).collect();
+    let err = parse(&format!("{ok}save_dirs = [{}]\n", many.join(", "))).unwrap_err();
+    assert!(err.contains("more than"), "{err}");
+
+    // The run's copy keeps every key.
+    let m = parse(&format!(
+        "{ok}directions = \"d.json\"\nsave_dirs = [\"{{Documents}}/My Games/G\"]\nsession_minutes = 5\n"
+    ))
+    .unwrap();
+    let copy = m.to_toml().unwrap();
+    assert_eq!(
+        Mission::parse(copy.as_bytes(), &std::env::temp_dir()).unwrap(),
+        m
+    );
+}
+
+#[test]
+fn the_template_shows_the_live_keys_with_guessed_save_folders() {
+    let t = template(None, None, None, None);
+    for key in [
+        "# selftest",
+        "# game_profile",
+        "# launcher",
+        "# directions",
+        "save_dirs",
+        "# session_minutes",
+        "# ask_wait_seconds",
+        "# boot_seconds",
+        "{Documents}",
+        "{SavedGames}",
+        "Cyberpunk 2077",
+        "Red Dead Redemption 2",
+        "Guesses",
+    ] {
+        assert!(t.contains(key), "the template lacks {key}");
+    }
+    // Filled in, it still parses with consent never.
+    let filled = template(Some("C:/Games/X/x.exe"), Some("D:/sh/x"), None, None);
+    assert!(!Mission::parse(filled.as_bytes(), &base())
+        .unwrap()
+        .live
+        .may_launch());
 }

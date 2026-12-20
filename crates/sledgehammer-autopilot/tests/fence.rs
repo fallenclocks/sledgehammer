@@ -35,8 +35,9 @@ fn rules(r: &ReconReport) -> Vec<LiveRule> {
     r.live.refusals.iter().map(|x| x.rule).collect()
 }
 
+/// Consent ask, with a way to start the game and a save folder, as a mission needs them.
 fn ask() -> &'static str {
-    "[live]\nconsent = \"ask\"\n"
+    "[live]\nconsent = \"ask\"\nlauncher = \"launch.exe\"\nsave_dirs = [\"{Documents}/Saves\"]\n"
 }
 
 #[test]
@@ -249,6 +250,44 @@ fn tools_are_refused_inside_opaque_code() {
         ..call("propose_candidate", &offset)
     };
     assert!(fence.check(&field).is_err());
+}
+
+/// The line of Autopilot's harvest: a live harvest copies the game's module out of memory,
+/// which on a build with opaque code is the restored code. The fence refuses the tool for a
+/// build with any opaque range, whatever the arguments say, and not for a readable one.
+#[test]
+fn a_live_harvest_is_refused_for_a_build_with_any_opaque_code() {
+    let w = World::new("Game.exe");
+    w.write_mission(ask());
+    let m = w.mission();
+    let mut r = recon_of(&w, &[]);
+    assert!(r.live.allowed && !r.opaque_ranges.is_empty());
+    let args = json!({ "reason": "the catalog is thin" });
+    let live_call = ToolCall {
+        live: true,
+        ..call("harvest_registries", &args)
+    };
+    let fence = Fence::new(&m, &r, &w.root);
+    let err = fence.check(&live_call).unwrap_err();
+    assert_eq!(err.rule, FenceRule::ProtectedCode);
+    assert!(err.reason.contains(".packed"), "{}", err.reason);
+    assert!(
+        err.reason.contains("never takes a live harvest"),
+        "{}",
+        err.reason
+    );
+    // Other live tools do not care about the harvest's rule.
+    fence
+        .check(&ToolCall {
+            live: true,
+            ..call("live_status", &json!({}))
+        })
+        .unwrap();
+
+    // The same build with its opaque ranges gone (readable code) may be harvested.
+    r.opaque_ranges.clear();
+    let fence = Fence::new(&m, &r, &w.root);
+    fence.check(&live_call).unwrap();
 }
 
 #[test]
@@ -525,6 +564,7 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     pe.extend_from_slice(&[0x90; 62]);
     let (tmp, files) = repo_with(&[
         (".sledgehammer-local/run.json", b"{}".to_vec()),
+        ("crate/.sledgehammer-local/ai-session.json", b"{}".to_vec()),
         ("assets/level.pak", b"x".to_vec()),
         ("docs/shot.PNG", b"x".to_vec()),
         ("notes/readme.txt", pe),
@@ -545,6 +585,10 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     use ContentProblem as P;
     for (file, want) in [
         (".sledgehammer-local/run.json", vec![P::LocalScratch]),
+        (
+            "crate/.sledgehammer-local/ai-session.json",
+            vec![P::LocalScratch],
+        ),
         ("assets/level.pak", vec![P::BinaryFormat]),
         ("docs/shot.PNG", vec![P::Picture]),
         ("notes/readme.txt", vec![P::Executable]),
@@ -568,7 +612,7 @@ fn the_content_check_refuses_each_kind_of_game_data() {
     let mut all = files.clone();
     all.push(PathBuf::from("gone/deleted.exe"));
     let findings = content_check(root, &all);
-    assert_eq!(findings.len(), 13, "{findings:#?}");
+    assert_eq!(findings.len(), 14, "{findings:#?}");
 
     // Paths that leave the repository are refused.
     for bad in ["../outside.txt", "/etc/hostname"] {
@@ -628,8 +672,15 @@ fn the_content_check_keeps_the_scripts_lists() {
 /// in the fence and in CI's script; only the mission and the run state are not.
 #[test]
 fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
-    use sledgehammer_autopilot::{cli, fixture, playbook, policy, recon, report, score, trust};
+    use sledgehammer_autopilot::{
+        cli, consent, fixture, harvest, live_session, playbook, policy, recipe, recon, report,
+        saves, score, trust,
+    };
     for schema in [
+        consent::CONSENT_REQUEST_SCHEMA,
+        consent::CONSENT_ANSWER_SCHEMA,
+        live_session::LIVE_SESSION_SCHEMA,
+        saves::SAVE_BACKUP_SCHEMA,
         recon::RECON_SCHEMA,
         report::REPORT_SCHEMA,
         report::GOALS_AT_START_SCHEMA,
@@ -639,6 +690,9 @@ fn every_autopilot_file_of_a_build_is_a_per_build_kind() {
         fixture::FIXTURE_KEY_SCHEMA,
         score::SCORE_SCHEMA,
         cli::PLAN_SCHEMA,
+        recipe::RECIPE_SCHEMA,
+        recipe::RECIPE_RESULT_SCHEMA,
+        harvest::HARVEST_SCHEMA,
         sledgehammer_autopilot::game::GAME_SCHEMA,
     ] {
         let kind = schema

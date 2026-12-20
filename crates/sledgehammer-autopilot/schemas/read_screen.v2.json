@@ -1,0 +1,43 @@
+{
+  "title": "read_screen answer, version 2",
+  "description": "One state ID from the input's list or unknown, how sure, the values asked for as shown, and every hazard on screen.",
+  "type": "object",
+  "properties": {
+    "state": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "values": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "shown": { "type": "string", "maxLength": 200 },
+          "number": { "type": ["number", "null"] },
+          "unit": { "type": "string", "maxLength": 32 }
+        },
+        "required": ["id", "shown", "number", "unit"],
+        "additionalProperties": false
+      }
+    },
+    "hazards": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "enum": [
+          "online_mode",
+          "online_prompt",
+          "store_or_purchase",
+          "account_sign_in",
+          "anti_cheat_or_protection_warning",
+          "error_or_crash_dialog",
+          "save_or_load_prompt",
+          "other_warning"
+        ]
+      }
+    }
+  },
+  "required": ["state", "confidence", "values", "hazards"],
+  "additionalProperties": false
+}

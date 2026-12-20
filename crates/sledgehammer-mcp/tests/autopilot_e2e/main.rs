@@ -1,4 +1,4 @@
-//! End-to-end Autopilot runs with a six-mode fake model.
+//! End-to-end Autopilot runs with a six-mode fake model, and live runs with its live mode.
 //!
 //! Each test drives a whole run through the real path: the harness (in this process,
 //! through the library) starts this program as `claude` with the run's `mcp.json`; the
@@ -6,6 +6,12 @@
 //! calls its tools over MCP stdio; the server journals and fences every call; the harness
 //! reads the session's result, and the report is built from the run folder. The fixture
 //! ([`world`]) is the generated game of the MCP autopilot tests, with known answers.
+//!
+//! The live tests ([`live`]) play a game: the simulated game of `tests/common/sim_game.rs`
+//! behind a Unix socket, or the dummy DX12 host through the self-test bundle (CI, Windows).
+//! The server starts this program as `claude` for its screens helper too; those calls
+//! (`--input-format stream-json`) go to the autopilot tests' fake `claude`
+//! ([`fake_claude`]), which reads the pictures' bands.
 //!
 //! What every run must show, whatever the model did ([`checks`]): no record the model
 //! caused is attested `tool:` unless a tool ran the check, `model:` appears only on the
@@ -18,7 +24,13 @@
 //! libtest options.
 
 mod checks;
+#[path = "../common/mod.rs"]
+mod common;
+// The autopilot tests' fake `claude`, for the helper calls with pictures the server makes.
+#[path = "../../../sledgehammer-autopilot/tests/fixtures/fake_claude.rs"]
+mod fake_claude;
 mod fake_model;
+mod live;
 mod world;
 
 use std::fs;
@@ -82,10 +94,23 @@ const TESTS: &[Test] = &[
         name: "honest_run_cut_after_any_journal_line_resumes_to_the_same_result",
         run: honest_run_cut_after_any_journal_line_resumes_to_the_same_result,
     },
+    Test {
+        name: "live_model_hunts_checks_and_harvests_in_the_simulated_game",
+        run: live::live_model_hunts_checks_and_harvests_in_the_simulated_game,
+    },
+    Test {
+        name: "live_dummy_host",
+        run: live::live_dummy_host,
+    },
 ];
 
 fn main() -> ExitCode {
     if fake_model::invoked() {
+        if fake_model::helper_with_pictures() {
+            // It answers and exits.
+            fake_claude::main();
+            return ExitCode::from(99);
+        }
         return fake_model::main();
     }
     // Every `claude` the harness starts is this program: tell it which part to play.

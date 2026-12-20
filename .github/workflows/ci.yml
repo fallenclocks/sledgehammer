@@ -239,47 +239,49 @@ jobs:
 
           # S-11: co-host recorder core + companion marks core through one proxy DLL and
           # verify trace + action-marks share one QPC clock via `sledgehammer-discover import-marks`.
-          Write-Host "::group::S-11 co-hosted recorder + action-marks session"
-          $cohost = Join-Path ([System.IO.Path]::GetTempPath()) "sh-ci-cohost-$PID"
-          New-Item -ItemType Directory -Force "$cohost/Sledgehammer/_bin", "$cohost/Sledgehammer/_selftest", "$cohost/Sledgehammer/_runtime/traces" | Out-Null
-          Copy-Item $host_exe "$cohost/dummy-dx12-host.exe"
-          Copy-Item (Join-Path $bin "sledgehammer_proxy_dll.dll") "$cohost/version.dll"
-          Copy-Item (Join-Path $bin "sledgehammer_core.dll") "$cohost/Sledgehammer/_bin/sledgehammer_core.dll"
-          Copy-Item $swapchain "$cohost/Sledgehammer/_bin/dummy_swapchain_plugin.dll"
-          $utf8 = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText("$cohost/sledgehammer-companions.txt", "Sledgehammer/_bin/dummy_swapchain_plugin.dll|cohost_marks_bootstrap`n", $utf8)
-          [System.IO.File]::WriteAllText("$cohost/Sledgehammer/_selftest/plan.json", '{"nonce":"cohost","scenario":"record","exe":"dummy-dx12-host.exe","live_frames":100,"record_window_ms":50,"expect_game_opens":false}', $utf8)
-          [System.IO.File]::WriteAllText("$cohost/directions.json", '{"schema":"sledgehammer.run-directions/1","id":"fable","version":1,"maintained_in":"ci","game":{"pack":"forzatech","title":"fable","exe":"dummy-dx12-host.exe"},"mode":"Single player CI","never":[],"limits":{"max_minutes":5,"max_actions":100},"states":[{"id":"world","looks_like":"world"}],"start":"world","actions":[{"id":"idle","from":"world","to":"world","steps":[],"settle_ms":100},{"id":"buy_item","from":"world","to":"world","steps":[{"press":"E"}],"settle_ms":100}],"wishes":[],"values":[]}', $utf8)
-          $cohostTrace = "$cohost/Sledgehammer/_runtime/traces/cohost.shtrace"
-          $cohostMarks = "$cohost/marks.jsonl"
-          $cohostPlan = "$cohost/diff-plan.json"
-          $env:SH_COHOST_MARKS_OUT = $cohostMarks
-          $env:SH_COHOST_MARKS_WAIT_TRACE = $cohostTrace
-          $env:SH_COHOST_MARKS_EXE_SHA256 = (Get-FileHash "$cohost/dummy-dx12-host.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $env:SH_COHOST_MARKS_DELAY_MS = "150"
-          $env:SH_COHOST_MARKS_STEP_MS = "50"
-          $env:SH_COHOST_MARKS_TRIALS = "5"
-          Push-Location $cohost
-          try {
-            & "$cohost/dummy-dx12-host.exe" --mode present --frames 100 --frame-ms 40 --expect-module sledgehammer_core.dll
-            $cohostRc = $LASTEXITCODE
-          } finally {
-            Pop-Location
-            Remove-Item Env:SH_COHOST_MARKS_OUT, Env:SH_COHOST_MARKS_WAIT_TRACE, Env:SH_COHOST_MARKS_EXE_SHA256, Env:SH_COHOST_MARKS_DELAY_MS, Env:SH_COHOST_MARKS_STEP_MS, Env:SH_COHOST_MARKS_TRIALS -ErrorAction SilentlyContinue
+          foreach ($iteration in 1..3) {
+            Write-Host "::group::S-11 [$iteration/3] co-hosted recorder + action-marks session"
+            $cohost = Join-Path ([System.IO.Path]::GetTempPath()) "sh-ci-cohost-$PID-$iteration"
+            New-Item -ItemType Directory -Force "$cohost/Sledgehammer/_bin", "$cohost/Sledgehammer/_selftest", "$cohost/Sledgehammer/_runtime/traces" | Out-Null
+            Copy-Item $host_exe "$cohost/dummy-dx12-host.exe"
+            Copy-Item (Join-Path $bin "sledgehammer_proxy_dll.dll") "$cohost/version.dll"
+            Copy-Item (Join-Path $bin "sledgehammer_core.dll") "$cohost/Sledgehammer/_bin/sledgehammer_core.dll"
+            Copy-Item $swapchain "$cohost/Sledgehammer/_bin/dummy_swapchain_plugin.dll"
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText("$cohost/sledgehammer-companions.txt", "Sledgehammer/_bin/dummy_swapchain_plugin.dll|cohost_marks_bootstrap`n", $utf8)
+            [System.IO.File]::WriteAllText("$cohost/Sledgehammer/_selftest/plan.json", '{"nonce":"cohost","scenario":"record","exe":"dummy-dx12-host.exe","live_frames":100,"record_window_ms":50,"expect_game_opens":false}', $utf8)
+            [System.IO.File]::WriteAllText("$cohost/directions.json", '{"schema":"sledgehammer.run-directions/1","id":"fable","version":1,"maintained_in":"ci","game":{"pack":"forzatech","title":"fable","exe":"dummy-dx12-host.exe"},"mode":"Single player CI","never":[],"limits":{"max_minutes":5,"max_actions":100},"states":[{"id":"world","looks_like":"world"}],"start":"world","actions":[{"id":"idle","from":"world","to":"world","steps":[],"settle_ms":100},{"id":"buy_item","from":"world","to":"world","steps":[{"press":"E"}],"settle_ms":100}],"wishes":[],"values":[]}', $utf8)
+            $cohostTrace = "$cohost/Sledgehammer/_runtime/traces/cohost.shtrace"
+            $cohostMarks = "$cohost/marks.jsonl"
+            $cohostPlan = "$cohost/diff-plan.json"
+            $env:SH_COHOST_MARKS_OUT = $cohostMarks
+            $env:SH_COHOST_MARKS_WAIT_TRACE = $cohostTrace
+            $env:SH_COHOST_MARKS_EXE_SHA256 = (Get-FileHash "$cohost/dummy-dx12-host.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $env:SH_COHOST_MARKS_DELAY_MS = "150"
+            $env:SH_COHOST_MARKS_STEP_MS = "50"
+            $env:SH_COHOST_MARKS_TRIALS = "5"
+            Push-Location $cohost
+            try {
+              & "$cohost/dummy-dx12-host.exe" --mode present --cohost --frames 100 --frame-ms 40 --expect-module sledgehammer_core.dll
+              $cohostRc = $LASTEXITCODE
+            } finally {
+              Pop-Location
+              Remove-Item Env:SH_COHOST_MARKS_OUT, Env:SH_COHOST_MARKS_WAIT_TRACE, Env:SH_COHOST_MARKS_EXE_SHA256, Env:SH_COHOST_MARKS_DELAY_MS, Env:SH_COHOST_MARKS_STEP_MS, Env:SH_COHOST_MARKS_TRIALS -ErrorAction SilentlyContinue
+            }
+            if ($cohostRc -ne 0) { throw "S-11 co-host session exited $cohostRc" }
+            if (-not (Test-Path $cohostTrace)) { throw "S-11 co-host session missing trace $cohostTrace" }
+            if (-not (Test-Path $cohostMarks)) { throw "S-11 co-host session missing marks $cohostMarks" }
+            $discover = Join-Path $bin "sledgehammer-discover.exe"
+            $importOut = & $discover import-marks --marks $cohostMarks --trace $cohostTrace --directions "$cohost/directions.json" --action buy_item --before-ms 50 --after-ms 100 --out $cohostPlan --json
+            if ($LASTEXITCODE -ne 0) { throw "S-11 import-marks failed with exit code $LASTEXITCODE" }
+            Write-Host $importOut
+            $importJson = $importOut | ConvertFrom-Json
+            if (-not $importJson.trace_had_qpc_anchor -or $importJson.positive_trials -ne 5 -or $importJson.negative_trials -ne 5) {
+              throw "S-11 import-marks unexpected result: $importOut"
+            }
+            Remove-Item -Recurse -Force $cohost -ErrorAction SilentlyContinue
+            Write-Host "::endgroup::"
           }
-          if ($cohostRc -ne 0) { throw "S-11 co-host session exited $cohostRc" }
-          if (-not (Test-Path $cohostTrace)) { throw "S-11 co-host session missing trace $cohostTrace" }
-          if (-not (Test-Path $cohostMarks)) { throw "S-11 co-host session missing marks $cohostMarks" }
-          $discover = Join-Path $bin "sledgehammer-discover.exe"
-          $importOut = & $discover import-marks --marks $cohostMarks --trace $cohostTrace --directions "$cohost/directions.json" --action buy_item --before-ms 50 --after-ms 100 --out $cohostPlan --json
-          if ($LASTEXITCODE -ne 0) { throw "S-11 import-marks failed with exit code $LASTEXITCODE" }
-          Write-Host $importOut
-          $importJson = $importOut | ConvertFrom-Json
-          if (-not $importJson.trace_had_qpc_anchor -or $importJson.positive_trials -ne 5 -or $importJson.negative_trials -ne 5) {
-            throw "S-11 import-marks unexpected result: $importOut"
-          }
-          Remove-Item -Recurse -Force $cohost -ErrorAction SilentlyContinue
-          Write-Host "::endgroup::"
           exit 0
 
   proxy-exports:
@@ -623,6 +625,47 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$b/tools" | Out-Null
           Copy-Item target/release/sledgehammer-discover.exe, target/release/sledgehammer-mcp.exe "$b/tools"
           Write-Output "commit $env:GITHUB_SHA" | Set-Content "$b/BUILD.txt"
+      - name: Autopilot live run in the dummy host
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = "Stop"
+          # A whole Autopilot run with a live part, as an owner starts one: the harness
+          # starts the end-to-end test program as claude (the fake model's live mode); it
+          # hunts the host's money and checks it with a mutation check, tries the action
+          # hunt and takes a harvest, all through the real sledgehammer-mcp, whose session
+          # driver starts the host through this bundle's selftest.ps1 with Windows
+          # PowerShell 5.1, as Record-<game>.cmd does. The test answers the consent
+          # questions as the owner and checks the run against what the host prints
+          # (crates/sledgehammer-mcp/tests/autopilot_e2e/live.rs).
+          $env:SH_AUTOPILOT_DUMMY_BUNDLE = (Resolve-Path "selftest-bundle").Path
+          $env:SH_AUTOPILOT_DUMMY_GAME = Join-Path $env:RUNNER_TEMP "dummy-game"
+          # The bundle holds what the session driver runs.
+          foreach ($f in "selftest.ps1", "selftest-lib.ps1", "bin/version.dll", "bin/sledgehammer_core.dll", "bin/sledgehammer-crashwatch.exe") {
+            if (-not (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_BUNDLE $f))) { throw "the self-test bundle has no $f" }
+          }
+          # Windows PowerShell 5.1 reads its scripts.
+          $ps = Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe"
+          foreach ($f in "selftest.ps1", "selftest-lib.ps1") {
+            $script = Join-Path $env:SH_AUTOPILOT_DUMMY_BUNDLE $f
+            & $ps -NoProfile -ExecutionPolicy Bypass -Command "if (`$PSVersionTable.PSVersion.Major -ne 5) { exit 3 }; `$e = `$null; `$null = [System.Management.Automation.Language.Parser]::ParseFile('$script', [ref]`$null, [ref]`$e); if (`$e) { `$e | ForEach-Object { Write-Output `$_.ToString() }; exit 4 }"
+            if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell 5.1 cannot read the bundle's $f (exit code $LASTEXITCODE)" }
+          }
+          # The release profile the build above used, so only the crates the test's own
+          # dependencies change are built again.
+          $log = Join-Path $env:RUNNER_TEMP "autopilot-live.log"
+          cargo test --release --locked -p sledgehammer-mcp --test autopilot_e2e -- live_dummy_host --exact | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          $summary = @(Select-String -Path $log -Pattern "^live_dummy_host summary:")
+          if ($summary) {
+            $line = $summary[-1].Line
+            Write-Host $line
+            Add-Content $env:GITHUB_STEP_SUMMARY $line
+          }
+          if ($code -ne 0) { throw "the Autopilot live run in the dummy host failed (exit code $code): the test printed the journal, the session records and the host's output above" }
+          if (-not $summary) { throw "the Autopilot live run printed no summary line: was it skipped?" }
+          if (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_GAME "version.dll")) { throw "the run left version.dll in the game folder" }
+          if (Test-Path (Join-Path $env:SH_AUTOPILOT_DUMMY_GAME "Sledgehammer")) { throw "the run left the Sledgehammer folder in the game folder" }
       - name: Upload the self-test bundle
         uses: actions/upload-artifact@v7
         with:

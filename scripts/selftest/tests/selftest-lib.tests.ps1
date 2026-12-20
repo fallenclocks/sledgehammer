@@ -303,6 +303,22 @@ Assert-That (@($plainRows | Where-Object { $_.id -like 'record.session' -or $_.i
 $html = ConvertTo-ReportHtml ([ordered]@{ run = 'r'; verdict = 'PASS'; scenarios = @('record'); exe_sha256 = 'abcdef0123456789'; core_sha256 = '0123' }) @((New-Row 'record' 'record.session' 'PASS' 'the AI ended it after 3 plays and 4 pictures')) 'dummy'
 Assert-That ($html -match 'AI session \(-AiSession\)') 'the report explains the AI session row'
 
+Write-Host 'Autopilot profile'
+# The dummy host as the game of the Autopilot live run (dummy-autopilot.psd1, passed by
+# path): shown, with --money, and presenting for the whole of a ten-minute session.
+$auto = Import-GameProfileFile (Join-Path $PSScriptRoot 'dummy-autopilot.psd1')
+$autoArgs = @($auto.Args)
+function Get-AutoArg([string]$flag) {
+    $i = [array]::IndexOf($autoArgs, $flag)
+    if ($i -lt 0) { return $null }
+    return $autoArgs[$i + 1]
+}
+Assert-That ($auto.Key -eq 'dummy-autopilot' -and $auto.LaunchVia -eq 'exe' -and $autoArgs -contains '--show') 'the Autopilot profile loads by path and shows the host'
+Assert-That ((Get-AutoArg '--mode') -eq 'present' -and (Get-AutoArg '--money') -eq '4321') 'it starts the host presenting, with --money 4321'
+Assert-That (([int](Get-AutoArg '--frames')) * ([int](Get-AutoArg '--frame-ms')) -ge 10 * 60 * 1000) 'the host presents for at least ten minutes'
+$autoPlan = New-Plan $auto 'record' 'abc' 'dummy-dx12-host.exe' 600 '' $false 0 0 $true
+Assert-That ($autoPlan.ai_session -eq $true -and $autoPlan.record_seconds -eq 600 -and $autoPlan.expect_game_opens -eq $false) 'a ten-minute AI session plan for it expects no game file opens'
+
 Write-Host 'firewall'
 $exe = 'C:\Games\FH6\ForzaHorizon6.exe'
 $rule = @{ Enabled = $true; Direction = 'Outbound'; Action = 'Block'; Program = $exe; Profiles = @('Any')

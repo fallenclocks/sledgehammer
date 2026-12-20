@@ -161,8 +161,9 @@ fn plan_and_run_refuse_a_mission_that_loosens_any_key() {
 
 #[test]
 fn live_consent_may_not_exceed_the_ceiling() {
-    let standing = "[live]\nconsent = \"standing\"\nquiet_hours = \"01:00-07:00\"\n";
-    let w = world(FRAMEWORK, standing);
+    let live = "launcher = \"launch.exe\"\nsave_dirs = [\"{Documents}/Saves\"]\n";
+    let standing = format!("[live]\nconsent = \"standing\"\nquiet_hours = \"01:00-07:00\"\n{live}");
+    let w = world(FRAMEWORK, &standing);
     for command in ["plan", "run"] {
         let out = autopilot(&w.root, &[command]);
         assert_eq!(out.status.code(), Some(1), "{command}");
@@ -175,11 +176,11 @@ fn live_consent_may_not_exceed_the_ceiling() {
     }
     // Consent at the ceiling is fine; a mission may lower the ceiling below its own consent
     // only by lowering the consent too.
-    write(&w, "[live]\nconsent = \"ask\"\n");
+    write(&w, &format!("[live]\nconsent = \"ask\"\n{live}"));
     run_policy(&w.mission()).unwrap();
     write(
         &w,
-        "[live]\nconsent = \"ask\"\n[policy]\nconsent_ceiling = \"never\"\n",
+        &format!("[live]\nconsent = \"ask\"\n{live}[policy]\nconsent_ceiling = \"never\"\n"),
     );
     assert!(run_policy(&w.mission())
         .unwrap_err()

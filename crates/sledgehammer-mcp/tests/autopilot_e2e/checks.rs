@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sledgehammer_autopilot::journal::{self, Entry, Status, TOOL_CALL_STEP};
+use sledgehammer_autopilot::recipe::{MUTATION_CHECK_LINE, RECIPE_LINE, RECIPE_STEP_LINE};
 use sledgehammer_autopilot::report::{self, Report};
 use sledgehammer_autopilot::rundir::RunDir;
 use sledgehammer_discover::approvals::{
@@ -134,6 +135,13 @@ fn writers(tool: &str) -> &'static [&'static str] {
             tool_names::DECOMPILE,
         ],
         "decompile_target" => &[tool_names::DECOMPILE],
+        "live_promote_watchpoint" => &[tool_names::MCP_WATCH_PROMOTE],
+        // The recipe runner's own records: a confirmation in a fresh game process and
+        // the mutation check.
+        "run_recipe" => &[
+            tool_names::MCP_LIVE_RECIPE_CONFIRM,
+            tool_names::MCP_LIVE_MUTATION,
+        ],
         "trace_rank" => &[tool_names::TRACE_RANK],
         "trace_confirm" => &[tool_names::TRACE_CONFIRM_BOUND],
         "first_pass:auto_sig" => &[tool_names::AUTO_SIG],
@@ -157,14 +165,17 @@ pub fn journal_entries(run_dir: &Path) -> Vec<Entry> {
 /// The tool calls whose code ran in the run, as `(tool, goal)`: every call journaled as
 /// started whose ending (the next line with its key) is not `refused`. A call cut short,
 /// with no ending, may have run. The first pass's steps on a goal count as calls named
-/// `first_pass:<step>`.
+/// `first_pass:<step>`. A live recipe's lines count too: the recipe and its mutation check
+/// as `run_recipe` on the recipe's goal, each call it makes as that tool on that goal.
 fn calls_that_ran(entries: &[Entry]) -> BTreeSet<(String, Option<String>)> {
     let mut out = BTreeSet::new();
     for (i, e) in entries.iter().enumerate() {
         if e.status != Status::Started {
             continue;
         }
-        let name = if e.step == TOOL_CALL_STEP {
+        let recipe_line =
+            [RECIPE_LINE, RECIPE_STEP_LINE, MUTATION_CHECK_LINE].contains(&e.step.as_str());
+        let name = if e.step == TOOL_CALL_STEP || recipe_line {
             e.tool.clone()
         } else if e.stage == "S4" && e.tool.is_none() && e.goal.is_some() {
             Some(format!("first_pass:{}", e.step))

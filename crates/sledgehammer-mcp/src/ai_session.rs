@@ -207,7 +207,10 @@ impl Session {
 
     /// Active AI session status object and optional trace path (`None` in watch-only mode).
     fn live_session_trace_path(&mut self) -> Result<Option<String>, String> {
-        let status = self.live_status()?;
+        Self::trace_from_status(&self.live_status()?)
+    }
+
+    fn trace_from_status(status: &Value) -> Result<Option<String>, String> {
         let session = status
             .get("session")
             .filter(|s| s.is_object())
@@ -248,12 +251,37 @@ impl Session {
         Ok(out)
     }
 
-    pub(crate) fn live_end(&mut self) -> Result<Value, String> {
-        // Before the end, while the game still reports whether a trace is attached.
-        let path = self.live_session_trace_path()?;
-        self.ask(&json!({ "cmd": "end" }))?;
-        // A directed session closes its journal with it.
+    /// Driver cleanup uses the same verified status for trace metadata and
+    /// identity. No second status response can change the target.
+    pub(crate) fn end_verified(&mut self, status: &Value) -> Result<Value, String> {
+        let request = sledgehammer_autopilot::live_session::guarded_end_request(status);
+        let reply = self.link_request(&request)?;
+        if reply["ok"] != true || reply["ended"] != true {
+            return Err("the recorder did not acknowledge the guarded end".into());
+        }
         self.directed_ended();
+        Ok(json!({"ok":true, "ended":true}))
+    }
+
+    pub(crate) fn live_end(&mut self) -> Result<Value, String> {
+        let path = if self.live.guarded_only {
+            let status = self
+                .live
+                .verified_end
+                .take()
+                .ok_or("no verified attachment for end")?;
+            let path = Self::trace_from_status(&status)?;
+            self.end_verified(&status)?;
+            path
+        } else {
+            let path = self.live_session_trace_path()?;
+            let reply = self.ask(&json!({ "cmd": "end" }))?;
+            if reply["ended"] != true {
+                return Err("the recorder did not acknowledge end".into());
+            }
+            self.directed_ended();
+            path
+        };
         if let Some(trace_path) = path {
             // The recorder writes its last window on the game's next frame; then the
             // harness closes the game and moves the file to its run folder.

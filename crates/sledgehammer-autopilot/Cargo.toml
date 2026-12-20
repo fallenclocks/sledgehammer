@@ -25,6 +25,11 @@ tempfile = "3"
 fs4 = "1.1.1"
 # Strict mission parsing: serde with deny_unknown_fields. 1.2 builds on Rust 1.85.
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
+# Save backups: every file's SHA-256, streamed (already in the lock through the index).
+sha2 = "0.11"
+# Quiet hours are local time: the system time zone, with no unsafe code here. Unlicense
+# OR MIT, builds on Rust 1.85; the bundled zone data is only built on Windows.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 
 [dev-dependencies]
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }

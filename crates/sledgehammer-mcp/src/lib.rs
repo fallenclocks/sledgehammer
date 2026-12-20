@@ -53,11 +53,18 @@ mod directed;
 mod evidence;
 pub mod game;
 pub mod goals_server;
+mod harvest_tool;
 mod live;
+mod live_driver;
+mod read_screen;
+mod recipe;
 pub mod research;
 pub use ai_session::LIVE_TRACE;
 pub use directed::{Journal, TrialRecord, Verdict, JOURNAL_SCHEMA, LEAD_MS, MAX_MISSES, MAX_TRIES};
+pub use harvest_tool::HARVEST_TOOL_NAMES;
 pub use live::{pipe_link, LiveLink};
+pub use live_driver::LIVE_SESSION_TOOL_NAMES;
+pub use recipe::RECIPE_TOOL_NAMES;
 
 use std::path::PathBuf;
 

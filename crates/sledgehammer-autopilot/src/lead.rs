@@ -57,11 +57,19 @@ fn run_pack_files(run: &Run) -> Vec<std::path::PathBuf> {
 /// # Errors
 /// See [`for_mission`].
 pub fn backend_of(run: &Run) -> Result<Box<dyn ModelBackend>, String> {
+    let packs = run_pack_files(run);
+    // Live play only when the run's recon allows it and the mission's consent is not
+    // never; without a readable recon there is none.
+    let live = match run.recon() {
+        Ok(recon) => crate::live_session::mcp_live(run.dir(), run.mission(), &recon, &packs)?,
+        Err(_) => None,
+    };
     for_mission(
         run.mission(),
         run.tools_dir(),
         run.dir().path(),
-        run_pack_files(run),
+        packs,
+        live,
     )
 }
 
@@ -342,18 +350,66 @@ pub fn call_helper(
     call: &HelperCall,
     timeout: Duration,
 ) -> Result<HelperAnswer, String> {
+    call_helper_in(
+        run.journal(),
+        LEAD_STAGE,
+        run.mission().settings.redact,
+        backend,
+        call,
+        timeout,
+    )
+}
+
+/// [`call_helper`] for a journal and stage of the caller's choosing: the MCP server's
+/// `read_screen` journals its helper calls at the live stage. The input is redacted when
+/// `redact` is set; pictures never are. The journal gets the digest of the input and of
+/// each picture, never a picture.
+///
+/// # Errors
+/// The call is malformed or the journal cannot be written.
+pub fn call_helper_in(
+    journal: &journal::Journal,
+    stage: &str,
+    redact: bool,
+    backend: &dyn ModelBackend,
+    call: &HelperCall,
+    timeout: Duration,
+) -> Result<HelperAnswer, String> {
+    call_helper_observed(journal, stage, redact, backend, call, timeout, |_| {})
+}
+
+/// Observe a helper result before recording it, so a failed journal append cannot
+/// hide a screen hazard from the live session driver.
+///
+/// # Errors
+/// See [`call_helper_in`]. A failed append still fails the call.
+pub fn call_helper_observed(
+    journal: &journal::Journal,
+    stage: &str,
+    redact: bool,
+    backend: &dyn ModelBackend,
+    call: &HelperCall,
+    timeout: Duration,
+    observe: impl FnOnce(&HelperAnswer),
+) -> Result<HelperAnswer, String> {
     call.check()?;
-    let input = if run.mission().settings.redact {
+    let input = if redact {
         helper::redact_value(&call.input, &helper::user_names())
     } else {
         call.input.clone()
     };
-    let started = run.journal().append(
-        NewEntry::new(LEAD_STAGE, HELPER_STEP, Status::Started)
+    // A call without pictures keeps the digest it always had.
+    let digest = if call.images.is_empty() {
+        hash_value(&json!({ "id": call.id, "model": call.model, "input": input }))
+    } else {
+        hash_value(&json!({
+            "id": call.id, "model": call.model, "input": input, "images": call.image_digests(),
+        }))
+    };
+    let started = journal.append(
+        NewEntry::new(stage, HELPER_STEP, Status::Started)
             .tool(&call.helper)
-            .inputs(hash_value(
-                &json!({ "id": call.id, "model": call.model, "input": input }),
-            )),
+            .inputs(digest),
     )?;
     let t0 = Instant::now();
     let answer = backend.helper_call(&HelperRequest {
@@ -361,8 +417,12 @@ pub fn call_helper(
         input,
         timeout,
     });
+    observe(&answer);
     let (status, note) = match answer.outcome {
         Outcome::Answer => (Status::Done, format!("call {}: answer", call.id)),
+        Outcome::NoAnswer if call.helper == helper::READ_SCREEN_HELPER => {
+            (Status::Failed, format!("call {}: no_answer", call.id))
+        }
         Outcome::NoAnswer => (
             Status::Failed,
             format!(
@@ -382,6 +442,6 @@ pub fn call_helper(
     if let Some(a) = &answer.answer {
         end = end.outputs(hash_value(a));
     }
-    run.journal().append(end)?;
+    journal.append(end)?;
     Ok(answer)
 }
