@@ -26,6 +26,7 @@ use sledgehammer_autopilot::action_hunt::{
 };
 use sledgehammer_autopilot::recipe::{Recipe, Step};
 use sledgehammer_autopilot::screen::UNKNOWN;
+use sledgehammer_discover::goals::GoalStatus;
 use sledgehammer_discover::goals_ops::parse_rva_value;
 use sledgehammer_discover::inventory;
 use sledgehammer_discover::naming::file_sha256;
@@ -118,21 +119,64 @@ impl<'a> ExperimentFile<'a> {
 
 // A concurrent hunt or a stale name must never replace an earlier snapshot or plan.
 fn save_new(path: &Path, bytes: &[u8]) -> Result<(), Stop> {
+    publish_snapshot(path, |file| file.write_all(bytes))
+}
+
+fn publish_snapshot(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), Stop> {
     let absolute = std::path::absolute(path).map_err(|e| Stop::failed(e.to_string()))?;
-    for parent in absolute.ancestors().skip(1) {
-        let meta = std::fs::symlink_metadata(parent).map_err(|e| Stop::failed(e.to_string()))?;
-        if !meta.is_dir() || inventory::linked(&meta) {
-            return Err(Stop::failed(
-                "expected a private recording directory without links",
-            ));
+    let dir = absolute
+        .parent()
+        .ok_or_else(|| Stop::failed("missing recording directory"))?;
+    let check_directory = || -> std::io::Result<()> {
+        for parent in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let meta = std::fs::symlink_metadata(parent)?;
+            if !meta.is_dir() || inventory::linked(&meta) {
+                return Err(std::io::Error::other(
+                    "expected a private recording directory without links",
+                ));
+            }
         }
+        Ok(())
+    };
+    let publish = || -> std::io::Result<()> {
+        check_directory()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        write(tmp.as_file_mut())?;
+        tmp.as_file().sync_all()?;
+        check_directory()?;
+        tmp.persist_noclobber(&absolute).map_err(|e| e.error)?;
+        Ok(())
+    };
+    publish().map_err(|e| Stop::failed(format!("cannot save private action hunt file: {e}")))
+}
+
+// Only forward fixed fields. Neither the verdict nor evaluation details belong in
+// the recipe result or in a malformed-response error before the owner's review.
+fn pending_comparison(r: &Value, goal: &str, plan: &str) -> Result<Value, Stop> {
+    let invalid = || Stop::failed("expected a comparison awaiting local owner review");
+    if r["goal_id"] != goal
+        || r["comparison_only"] != true
+        || r["owner_confirmed"] != false
+        || r.get("replication_id") != Some(&Value::Null)
+        || r.get("verified") != Some(&Value::Null)
+        || !matches!(
+            r["verdict"].as_str(),
+            Some("supported" | "rejected" | "insufficient_evidence")
+        )
+    {
+        return Err(invalid());
     }
-    std::fs::File::create_new(path)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .map_err(|e| Stop::failed(format!("cannot save private action hunt file: {e}")))
+    let status: GoalStatus = serde_json::from_value(r["status"].clone()).map_err(|_| invalid())?;
+    Ok(json!({
+        "comparison_only": true,
+        "owner_confirmed": false,
+        "replication_id": null,
+        "goal_status": status.as_str(),
+        "experiment_file": plan,
+    }))
 }
 
 fn save_plan(path: &Path, plan: &Value) -> Result<(), Stop> {
@@ -667,23 +711,9 @@ impl Runner<'_> {
             "plan": experiment,
         });
         let r = self.call("trace_confirm", &args)?;
-        if r["comparison_only"] != true
-            || r["owner_confirmed"] != false
-            || r.get("replication_id") != Some(&Value::Null)
-            || !r["verdict"].is_string()
-        {
-            return Err(Stop::failed(
-                "expected a comparison awaiting local owner review",
-            ));
-        }
+        let pending = pending_comparison(&r, &self.recipe.goal, &plan)?;
         self.hunt.pending_review = true;
-        Ok(json!({
-            "comparison_only": true,
-            "owner_confirmed": false,
-            "replication_id": null,
-            "goal_status": r["status"],
-            "experiment_file": plan,
-        }))
+        Ok(pending)
     }
 
     /// The session's trace as a recording of this hunt in the session's output folder
@@ -837,5 +867,87 @@ impl Runner<'_> {
             )));
         }
         Ok(labels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_write_never_publishes_partial_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("test.shtrace");
+        let result = publish_snapshot(&dest, |file| {
+            file.write_all(b"prefix")?;
+            assert!(!dest.exists());
+            Err(std::io::Error::other("interrupted"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        save_new(&dest, b"complete").unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn a_competing_plan_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("plan.json");
+        let result = publish_snapshot(&dest, |file| {
+            file.write_all(b"second")?;
+            std::fs::write(&dest, b"first")
+        });
+        assert!(result.is_err());
+        assert!(save_new(&dest, b"third").is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    fn comparison() -> Value {
+        json!({
+            "goal_id": "goal", "status": "pending", "comparison_only": true,
+            "owner_confirmed": false, "replication_id": null, "verified": null,
+            "verdict": "supported", "evaluation": {"private": "do not forward"}
+        })
+    }
+
+    #[test]
+    fn all_comparison_verdicts_give_the_same_pending_result() {
+        for verdict in ["supported", "rejected", "insufficient_evidence"] {
+            let mut reply = comparison();
+            reply["verdict"] = json!(verdict);
+            assert_eq!(
+                pending_comparison(&reply, "goal", "plan.json").unwrap(),
+                json!({
+                    "comparison_only": true, "owner_confirmed": false, "replication_id": null,
+                    "goal_status": "pending", "experiment_file": "plan.json",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_comparisons_fail_without_echoing_the_response() {
+        for (key, value) in [
+            ("verdict", json!("unknown")),
+            ("verdict", json!("")),
+            ("verdict", json!(false)),
+            ("owner_confirmed", json!(true)),
+            ("comparison_only", json!(false)),
+            ("replication_id", json!("rep")),
+            ("verified", json!(true)),
+            ("status", json!("supported")),
+            ("goal_id", json!("other")),
+        ] {
+            let mut reply = comparison();
+            reply[key] = value;
+            let error = pending_comparison(&reply, "goal", "plan.json").unwrap_err();
+            assert_eq!(
+                error.why,
+                "expected a comparison awaiting local owner review"
+            );
+            reply.as_object_mut().unwrap().remove(key);
+            assert!(pending_comparison(&reply, "goal", "plan.json").is_err());
+        }
     }
 }
