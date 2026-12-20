@@ -12,13 +12,30 @@ $mcp = '.\target\release\sledgehammer-mcp.exe'
 
 `generic` prints a JSON object with `command` and `args` for a stdio host. Choose `codex` for a TOML table, or `claude` or `antigravity` for a JSON server entry. Those entries use the name `sledgehammer_game`. The command prints a local configuration without starting discovery or editing client settings. Keep its absolute paths private. Omit `--client-config` when launching the server itself.
 
-Once connected, ask your assistant to **call game_start, investigate the available offline goals, and summarize verified leads, alternatives and unresolved questions**. The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
+Try this prompt once connected.
+
+> Use Sledgehammer on this closed game. How does it save progress? Stay offline. Check whether a competing explanation like settings writes fits the evidence. Report what you verified, what remains uncertain and the next test.
+
+The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
 
 - For `preparing`, wait `retry_after_ms` and call again with an empty object.
 - For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. A page request never starts indexing. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection, including across pauses and retries. Reconnect to switch executables.
 - For `ready`, follow `next_goals` and call `game_start({})` again to refresh after changes. Respect pauses and stops. Leave final decisions to the owner.
 
-This mode can write private proposals, verifications, replication results and review requests. It masks game strings and names in evidence. Relative executable paths, build identifiers, locations and goal information are visible to your client, which may share results with its provider. Live control, approval and framework sync are unavailable here. [The folder workflow](AUTOPILOT.md#start-with-a-game-folder) also works through the CLI.
+After `ready`, use the following example calls one at a time. Substitute a listed native module and an RVA from its search results.
+
+```text
+game_focus({"question":"How does this game save progress?"})
+game_inventory({"offset":0,"limit":10})
+game_module({"module_id":"m01","query":"file_io","limit":5})
+game_module({"module_id":"m01","rva":4656})
+```
+
+`game_focus` accepts one line of 1–512 UTF-8 bytes or a goal ID in `question`. It focuses or adds a private goal. Use its `goal_id`, kind, clues and rivals. For `inspect`, follow any `structural_search` and compare callers and writes. For `abstain`, explain the missing evidence and leave the question open. Keep DLL addresses paired with their module IDs. Never submit them as EXE candidates.
+
+For an EXE lead, use `goal_brief`, `anchor_search` and `function_inspect`. Cite the observations and a specific rival or falsification test in `propose_candidate`. Run `verify_candidates` and `judge_goal` and follow any applicable `run_replication` suggestion. A unique match locates code. It cannot tell you whether a write saved progress. Report the uncertainty and suggest a controlled comparison of saves against settings changes. Leave unsupported or conflicting results for individual review.
+
+This mode can write private proposals, verifications, replication results and review requests. It masks game strings and names in evidence. Relative choice filenames, IDs (including older custom slugs), validated agent and tool names, approved import names, addresses, digests and structural observations are visible to your client, which may share results with its provider. Keep absolute paths, notes, game names, code and raw traces private. Launch, live control, approval, export and framework sync are unavailable here. [The folder workflow](AUTOPILOT.md#start-with-a-game-folder) also works through the CLI.
 
 ## Open a read-only project
 

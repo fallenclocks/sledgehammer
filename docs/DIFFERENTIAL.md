@@ -1,5 +1,9 @@
 # Find candidates from labelled trials
 
+Automatic high confidence, batch eligibility and model approval require a tool-checked action differential bound to the current project revision, exact build, goal and target. The frozen prediction must be supported on fresh held-out trials. A registry or pack match, one watchpoint, signatures, repeated structural checks and unbound or historical experiments cannot establish behavior. A person may review a lead individually.
+
+In a separate goal-driven project session, use `trace_freeze` then `trace_confirm` (CLI `goals trace freeze` and `goals trace confirm`). Freeze the goal and candidate before collecting test trials. Keep the private project record in `trace-freezes/`. Choose a new private `--out` file outside the recordings and installation. Use the same recordings directory and fresh local test files created after the freeze. Compare the target action against matched controls and a plausible confounder. Report rejected or inconclusive results honestly. Standalone `freeze` and `compare` do not satisfy the goal check.
+
 Choose one observable event. For instance, compare confirming a selection
 with reading the same panel and with cancelling the selection. Vary the
 order and match starting conditions. Keep held-out recordings out of the
