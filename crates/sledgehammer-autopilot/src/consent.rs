@@ -287,12 +287,35 @@ pub fn answer_path(dir: &RunDir) -> PathBuf {
     dir.path().join(ANSWER_FILE)
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+// Inspect the directory entry itself. A junction can be a directory without
+// being a symlink, and a dangling link still occupies an archive name.
+fn ordinary(meta: &std::fs::Metadata, directory: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
+}
+
+fn present(path: &Path, directory: bool) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-        Ok(m) if !m.is_file() => return Err(format!("{} is not a regular file", path.display())),
-        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        Ok(m) if ordinary(&m, directory) => Ok(true),
+        Ok(_) => Err(format!("unsafe consent path: {}", path.display())),
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+    if !present(path, false)? {
+        return Ok(None);
     }
     let bytes = read_limited(path, MAX_FILE_BYTES)?;
     serde_json::from_slice(&bytes)
@@ -301,13 +324,40 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
 }
 
 // Desktop takes the same exclusive lock. Never sleep for an owner while holding it.
-fn lock(dir: &RunDir) -> Result<crate::rundir::RunLock, String> {
+fn lock(dir: &RunDir) -> Result<std::fs::File, String> {
     let path = dir.path().join("consent.lock");
-    for _ in 0..100 {
-        if let Some(guard) = crate::rundir::try_lock_at(&path)? {
-            return Ok(guard);
+    for parent in dir
+        .path()
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if !present(parent, true)? {
+            return Err("missing consent directory".into());
         }
-        std::thread::sleep(Duration::from_millis(10));
+    }
+    present(&path, false)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000).share_mode(3); // OPEN_REPARSE_POINT, no DELETE sharing
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !ordinary(&file.metadata().map_err(|e| e.to_string())?, false) {
+        return Err("unsafe consent lock".into());
+    }
+    for _ in 0..100 {
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(fs4::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
     }
     Err("consent.lock is busy".into())
 }
@@ -344,6 +394,9 @@ fn request_locked(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
 /// # Errors
 /// The lock or request is inaccessible or the request is invalid.
 pub fn read_request(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
+    if !present(&request_path(dir), false)? {
+        return Ok(None);
+    }
     let _guard = lock(dir)?;
     request_locked(dir)
 }
@@ -366,6 +419,9 @@ fn answer_locked(dir: &RunDir) -> Result<Option<ConsentAnswer>, String> {
 /// # Errors
 /// The lock or answer is inaccessible or the answer is invalid.
 pub fn read_answer(dir: &RunDir) -> Result<Option<ConsentAnswer>, String> {
+    if !present(&answer_path(dir), false)? {
+        return Ok(None);
+    }
     let _guard = lock(dir)?;
     answer_locked(dir)
 }
@@ -380,6 +436,9 @@ fn interrupted(dir: &RunDir) -> bool {
 /// # Errors
 /// The lock or either consent file is inaccessible or malformed.
 pub fn unanswered(dir: &RunDir) -> Result<Option<ConsentRequest>, String> {
+    if !present(&request_path(dir), false)? {
+        return Ok(None);
+    }
     let _guard = lock(dir)?;
     if interrupted(dir) || answer_locked(dir)?.is_some() {
         return Ok(None);
@@ -514,16 +573,32 @@ pub fn ask_and_wait(
     validate_request(&request)?;
     {
         let _guard = lock(dir)?;
-        if request_locked(dir)?.is_some() {
-            return Err("another consent request is still open".into());
+        let previous = request_locked(dir)?;
+        let now = clock.now_ms();
+        if !(request.created_ms..request.expires_ms).contains(&now) {
+            return Err("new consent request is outside its time window".into());
         }
-        std::fs::create_dir_all(archive).map_err(|e| e.to_string())?;
-        for suffix in ["request", "answer"] {
-            let path = archive.join(format!("consent-{}.{suffix}.json", request.id));
-            if path.try_exists().map_err(|e| e.to_string())? {
-                return Err("consent request ID already used".into());
-            }
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.id.eq_ignore_ascii_case(&request.id) || now < old.expires_ms)
+        {
+            return Err("another consent request is still open or its ID was reused".into());
         }
+        if archive != crate::live_session::live_dir(dir) {
+            return Err("unexpected consent archive directory".into());
+        }
+        if !present(archive, true)? {
+            std::fs::create_dir(archive).map_err(|e| e.to_string())?;
+        }
+        #[cfg(windows)]
+        let _archive = hold_archive(archive)?;
+        check_archive(archive, &request.id)?;
+        if let Some(old) = previous {
+            // A crashed driver left an expired question. Preserve the answer as
+            // evidence only. It can never grant the new request.
+            archive_files(dir, &old.id, archive)?;
+        }
+        present(&answer_path(dir), false)?;
         match std::fs::remove_file(answer_path(dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -602,17 +677,68 @@ fn judge(request: &ConsentRequest, a: &ConsentAnswer, now: u64) -> (bool, String
     }
 }
 
-// The caller holds consent.lock until both files have been archived.
-fn archive_files(dir: &RunDir, id: &str, archive: &Path) -> Result<(), String> {
-    for (from, suffix) in [(request_path(dir), "request"), (answer_path(dir), "answer")] {
-        let to = archive.join(format!("consent-{id}.{suffix}.json"));
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {}
-            Err(e) if suffix == "answer" && e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", from.display())),
+// Pin the actual live directory during publication. A path check alone leaves
+// a gap where a junction could be substituted before creating an archive name.
+#[cfg(windows)]
+fn hold_archive(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        .share_mode(3)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !ordinary(&handle.metadata().map_err(|e| e.to_string())?, true) {
+        return Err("unsafe consent archive".into());
+    }
+    Ok(handle)
+}
+
+fn check_archive(archive: &Path, id: &str) -> Result<(), String> {
+    if !present(archive, true)? {
+        return Err("missing consent archive".into());
+    }
+    for suffix in ["request", "answer"] {
+        if present(&archive.join(format!("consent-{id}.{suffix}.json")), false)? {
+            return Err("consent request ID already used".into());
         }
     }
     Ok(())
+}
+
+// Keep consent.lock through publication. Stage both files before archiving
+// either, so an unreadable answer leaves the original question intact.
+fn archive_files(dir: &RunDir, id: &str, archive: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let _archive = hold_archive(archive)?;
+    check_archive(archive, id)?;
+    let request = request_path(dir);
+    let answer = answer_path(dir);
+    let answered = present(&answer, false)?;
+    if !present(&request, false)? {
+        return Err("missing consent request".into());
+    }
+    let stage = |from: &Path| -> Result<tempfile::NamedTempFile, String> {
+        use std::io::Write;
+        let bytes = read_limited(from, MAX_FILE_BYTES)?;
+        let mut staged = tempfile::NamedTempFile::new_in(archive).map_err(|e| e.to_string())?;
+        staged.write_all(&bytes).map_err(|e| e.to_string())?;
+        staged.as_file().sync_all().map_err(|e| e.to_string())?;
+        Ok(staged)
+    };
+    let question = stage(&request)?;
+    let reply = answered.then(|| stage(&answer)).transpose()?;
+    let publish = |file: tempfile::NamedTempFile, suffix: &str| {
+        let to = archive.join(format!("consent-{id}.{suffix}.json"));
+        file.persist_noclobber(&to)
+            .map_err(|e| format!("{}: {e}", to.display()))
+    };
+    publish(question, "request")?;
+    if let Some(reply) = reply {
+        publish(reply, "answer")?;
+        std::fs::remove_file(answer).map_err(|e| e.to_string())?;
+    }
+    std::fs::remove_file(request).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -801,5 +927,111 @@ mod tests {
             assert!(read_request(dir).unwrap().is_none());
             assert!(ask_and_wait(dir, question(), &clock, &archive).is_err());
         }
+    }
+
+    struct Advancing(std::cell::Cell<u64>);
+    impl Clock for Advancing {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+        fn local_minutes(&self) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn sleep(&self, d: Duration) {
+            self.0
+                .set(self.now_ms() + u64::try_from(d.as_millis()).unwrap());
+        }
+    }
+
+    fn previous() -> ConsentRequest {
+        ConsentRequest {
+            id: "old".into(),
+            created_ms: 0,
+            expires_ms: 10,
+            ..question()
+        }
+    }
+
+    #[test]
+    fn a_crashed_drivers_expired_yes_is_archived_and_never_grants_the_next_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        let archive = crate::live_session::live_dir(&dir);
+        assert!(unanswered(&dir).unwrap().is_none());
+        assert!(read_request(&dir).unwrap().is_none());
+        assert!(read_answer(&dir).unwrap().is_none());
+        assert!(!dir.path().join("consent.lock").exists());
+        let old = previous();
+        write_json_atomic(&request_path(&dir), &old).unwrap();
+        let (_, answer) = answer_open_request(
+            &dir,
+            &old.id,
+            Answer::Yes,
+            &person(DEFAULT_BY).unwrap(),
+            || 0,
+        )
+        .unwrap();
+        let clock = Advancing(10.into());
+        let result = ask_and_wait(&dir, question(), &clock, &archive).unwrap();
+        assert!(!result.granted && result.answer.is_none());
+        assert_eq!(clock.now_ms(), 20);
+        assert_eq!(
+            read_json(&archive.join("consent-old.request.json")).unwrap(),
+            Some(old)
+        );
+        assert_eq!(
+            read_json(&archive.join("consent-old.answer.json")).unwrap(),
+            Some(answer)
+        );
+        assert!(read_request(&dir).unwrap().is_none());
+        assert!(read_answer(&dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn active_reused_future_and_colliding_requests_do_not_displace_evidence() {
+        for case in ["active", "reuse", "future", "expired", "request", "answer"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = RunDir::create(tmp.path(), None).unwrap();
+            let archive = crate::live_session::live_dir(&dir);
+            std::fs::create_dir(&archive).unwrap();
+            let mut old = previous();
+            let mut next = question();
+            let collision = archive.join(format!("consent-old.{case}.json"));
+            match case {
+                "active" => old.expires_ms = 11,
+                "reuse" => next.id.clone_from(&old.id),
+                "future" => next.created_ms = 11,
+                "expired" => {
+                    next.created_ms = 0;
+                    next.expires_ms = 10;
+                }
+                _ => std::fs::write(&collision, b"preserve").unwrap(),
+            }
+            write_json_atomic(&request_path(&dir), &old).unwrap();
+            assert!(
+                ask_and_wait(&dir, next, &Advancing(10.into()), &archive).is_err(),
+                "{case}"
+            );
+            assert_eq!(read_request(&dir).unwrap(), Some(old));
+            if matches!(case, "request" | "answer") {
+                assert_eq!(std::fs::read(collision).unwrap(), b"preserve");
+                assert_eq!(std::fs::read_dir(archive).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_lock_and_archive_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = RunDir::create(tmp.path(), None).unwrap();
+        let archive = crate::live_session::live_dir(&dir);
+        let lock_path = dir.path().join("consent.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(lock(&dir).is_err());
+        std::fs::remove_dir(lock_path).unwrap();
+        std::fs::write(&archive, b"keep").unwrap();
+        assert!(ask_and_wait(&dir, question(), &Advancing(10.into()), &archive).is_err());
+        assert_eq!(std::fs::read(archive).unwrap(), b"keep");
+        assert!(!request_path(&dir).exists());
     }
 }
