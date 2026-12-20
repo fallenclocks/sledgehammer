@@ -683,10 +683,10 @@ fn judge(request: &ConsentRequest, a: &ConsentAnswer, now: u64) -> (bool, String
 fn hold_archive(path: &Path) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     // Metadata-only handles do not enforce delete sharing on Windows.
-    const FILE_LIST_DIRECTORY: u32 = 0x01;
+    const FILE_TRAVERSE: u32 = 0x20;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     let handle = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
         .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
         .share_mode(3)
         .open(path)

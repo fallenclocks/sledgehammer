@@ -133,7 +133,7 @@ fn guard_control_dir(dir: &Path) -> std::io::Result<Vec<File>> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // Metadata-only handles do not enforce delete sharing on Windows.
-        const FILE_LIST_DIRECTORY: u32 = 0x01;
+        const FILE_TRAVERSE: u32 = 0x20;
         const FILE_READ_ATTRIBUTES: u32 = 0x80;
         const FILE_SHARE_READ_WRITE: u32 = 0x3;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -142,7 +142,7 @@ fn guard_control_dir(dir: &Path) -> std::io::Result<Vec<File>> {
         let mut guards = Vec::new();
         for parent in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let file = OpenOptions::new()
-                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(parent)?;

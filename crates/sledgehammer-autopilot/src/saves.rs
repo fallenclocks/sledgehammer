@@ -325,7 +325,7 @@ impl Directories {
                 use std::os::windows::fs::OpenOptionsExt;
                 if !self.held.contains_key(part) {
                     let file = fs::OpenOptions::new()
-                        .access_mode(0x81) // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+                        .access_mode(0xA0) // FILE_TRAVERSE | FILE_READ_ATTRIBUTES
                         .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, never DELETE
                         .custom_flags(0x0200_0000 | OPEN_REPARSE_POINT) // BACKUP_SEMANTICS
                         .open(part)
