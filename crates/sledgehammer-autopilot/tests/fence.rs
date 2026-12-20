@@ -473,6 +473,42 @@ fn problems_of(root: &Path, file: &str) -> Vec<ContentProblem> {
 }
 
 #[test]
+fn the_content_check_finds_schemas_after_large_rows() {
+    let row = "x".repeat(300 * 1024);
+    for kind in [
+        "capabilities",
+        "capability-answers",
+        "trace-freeze",
+        "trace-label-review",
+    ] {
+        let json = format!("{{\"rows\":[\"{row}\"],\n\"schema\"\n:\n\"sledgehammer.{kind}/1\"}}");
+        let jsonl = format!("{{\"row\":\"{row}\"}}\n{{\"schema\":\"sledgehammer.{kind}/1\"}}\n");
+        let (repo, _) = repo_with(&[
+            ("out/data.json", json.as_bytes().to_vec()),
+            ("out/data.jsonl", jsonl.as_bytes().to_vec()),
+            ("crate/tests/fixtures/data.json", json.into_bytes()),
+            ("scripts/fixtures/data.jsonl", jsonl.into_bytes()),
+        ]);
+        for path in ["out/data.json", "out/data.jsonl"] {
+            assert_eq!(
+                problems_of(repo.path(), path),
+                vec![ContentProblem::PerBuildArtifact],
+                "{kind} in {path}"
+            );
+        }
+        for path in [
+            "crate/tests/fixtures/data.json",
+            "scripts/fixtures/data.jsonl",
+        ] {
+            assert!(
+                problems_of(repo.path(), path).is_empty(),
+                "{kind} in {path}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_content_check_refuses_each_kind_of_game_data() {
     // Decompiler output, built from parts so this file never trips the check itself.
     let strong = format!(
