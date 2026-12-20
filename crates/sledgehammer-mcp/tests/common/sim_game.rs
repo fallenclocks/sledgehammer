@@ -872,12 +872,20 @@ impl SimState {
     }
 
     fn handle_status(&self) -> Result<Value, String> {
+        // The fixture clock can exhaust a boot budget before the OS schedules the fake child.
+        let marker = self.launcher.join(format!("launch-{}.id", self.generation));
+        let start = std::time::Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         Ok(json!({
             "pid": self.pid,
+            "launch_id": fs::read_to_string(marker).map_err(|_| "launcher not ready")?,
             "module_base": format!("{:#x}", 0x1_4000_0000u64 + u64::from(self.generation) * 0x100_0000),
             "exe_sha256": self.exe.sha256,
             "watching": !self.specs.is_empty(),
             "session": {
+                "attachment_id": self.generation.to_string(),
                 "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
                 "screenshots": self.shots, "playing": false, "ended": self.ended,
                 "input_guard": self.guard,
@@ -889,15 +897,25 @@ impl SimState {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         let field = |key: &str| req.get(key).cloned().unwrap_or(Value::Null);
         let bad = |e: serde_json::Error| format!("bad request: {e}");
+        if matches!(cmd, "guarded_input_guard" | "guarded_end") {
+            let status = self.handle_status()?;
+            if req["pid"] != status["pid"]
+                || req["exe_sha256"] != status["exe_sha256"]
+                || req["launch_id"] != status["launch_id"]
+                || req["attachment_id"] != status["session"]["attachment_id"]
+            {
+                return Err("wrong simulated attachment".into());
+            }
+        }
         match cmd {
             "status" if self.opts.action_trace => {
                 self.write_trace()?;
                 self.handle_status()
             }
             "status" => self.handle_status(),
-            "input_guard" => {
+            "guarded_input_guard" => {
                 let g = json!({
-                    "on": req["on"], "latched": false, "foreign_events": 0,
+                    "on": true, "latched": false, "foreign_events": 0,
                     "first_ms": null, "kind": null
                 });
                 self.guard = Some(g.clone());
@@ -1098,7 +1116,7 @@ impl SimState {
                     "hits": self.hits.iter().map(SimHit::to_json).collect::<Vec<_>>(),
                 }))
             }
-            "end" => {
+            "guarded_end" => {
                 self.ended = true;
                 self.ended_with.push((self.generation, self.money()));
                 fs::create_dir_all(&self.launcher).map_err(|e| e.to_string())?;

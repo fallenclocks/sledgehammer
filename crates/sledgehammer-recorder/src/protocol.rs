@@ -159,6 +159,29 @@ pub enum Request {
     /// AI-run session: the session is over. Any play in progress is stopped, the
     /// recorder writes its last window and the harness closes the game.
     End,
+    /// Autopilot only. A separate command prevents an older recorder from
+    /// ignoring new fields on the standalone end command.
+    GuardedEnd {
+        /// The process originally verified by the driver.
+        pid: u32,
+        /// Its build.
+        exe_sha256: String,
+        /// Identity installed when this session was attached.
+        attachment_id: String,
+        /// Child-only handoff, absent for an independently started game.
+        launch_id: Option<String>,
+    },
+    /// Enable the input guard only for the verified Autopilot attachment.
+    GuardedInputGuard {
+        /// The process originally verified by the driver.
+        pid: u32,
+        /// Its build.
+        exe_sha256: String,
+        /// Identity installed when this session was attached.
+        attachment_id: String,
+        /// Child-only handoff, absent for an independently started game.
+        launch_id: Option<String>,
+    },
 }
 
 /// One distinct place that touched a watched address.

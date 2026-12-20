@@ -141,7 +141,7 @@ impl LivePlay {
 /// Session state shared by the pipe thread, the hold-key thread and the owner.
 #[derive(Default)]
 struct Shared {
-    link: Mutex<Option<SessionLink>>,
+    link: Mutex<Option<(String, SessionLink)>>,
     play: Mutex<Option<LivePlay>>,
     /// The developer is holding input.
     held: Arc<AtomicBool>,
@@ -157,7 +157,9 @@ struct Shared {
 impl Shared {
     fn with_link<T>(&self, f: impl FnOnce(&SessionLink) -> T) -> Result<T, String> {
         let link = self.link.lock().map_err(|_| "session state is poisoned")?;
-        link.as_ref().map(f).ok_or_else(|| NOT_A_SESSION.to_owned())
+        link.as_ref()
+            .map(|(_, session)| f(session))
+            .ok_or_else(|| NOT_A_SESSION.to_owned())
     }
 
     fn has_ended(&self) -> bool {
@@ -248,7 +250,6 @@ impl Shared {
 
     /// Turns the user-input guard on or off and answers with its state.
     fn input_guard(&self, on: bool) -> Result<Value, String> {
-        self.with_link(|_| ())?;
         let mut hook = self
             .guard_hook
             .lock()
@@ -282,27 +283,32 @@ impl Shared {
             .ok()
             .and_then(|mut p| p.as_mut().map(LivePlay::running))
             .unwrap_or(false);
-        self.with_link(|l| {
-            let watch_only = l.trace.as_os_str().is_empty();
-            let trace = if watch_only {
-                Value::Null
-            } else {
-                json!(l.trace.display().to_string())
-            };
-            json!({
-                "input": l.input,
-                "held": self.held.load(Ordering::Acquire),
-                "input_guard": self.guard.state().to_json(),
-                "trace": trace,
-                "watch_only": watch_only,
-                "t_ms": l.shooter.now_ms(),
-                "plays": self.plays.load(Ordering::Acquire),
-                "screenshots": l.shooter.count(),
-                "playing": playing,
-                "ended": self.has_ended(),
+        let Ok(slot) = self.link.lock() else {
+            return Value::Null;
+        };
+        slot.as_ref()
+            .map(|(id, l)| {
+                let watch_only = l.trace.as_os_str().is_empty();
+                let trace = if watch_only {
+                    Value::Null
+                } else {
+                    json!(l.trace.display().to_string())
+                };
+                json!({
+                    "attachment_id": id,
+                    "input": l.input,
+                    "held": self.held.load(Ordering::Acquire),
+                    "input_guard": self.guard.state().to_json(),
+                    "trace": trace,
+                    "watch_only": watch_only,
+                    "t_ms": l.shooter.now_ms(),
+                    "plays": self.plays.load(Ordering::Acquire),
+                    "screenshots": l.shooter.count(),
+                    "playing": playing,
+                    "ended": self.has_ended(),
+                })
             })
-        })
-        .unwrap_or(Value::Null)
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -557,6 +563,7 @@ fn main_module() -> (u64, u64) {
 /// Requests handled by the live link, kept between connections.
 struct State {
     exe_sha256: String,
+    launch_id: Option<String>,
     module: (u64, u64),
     scan: Option<Scanner>,
     watcher: Option<Watcher>,
@@ -581,6 +588,7 @@ impl State {
                 // SAFETY: No preconditions.
                 "pid": unsafe { GetCurrentProcessId() },
                 "exe_sha256": self.exe_sha256,
+                "launch_id": self.launch_id,
                 "module_base": format!("{:#x}", self.module.0),
                 "module_size": self.module.1,
                 "scan": self.scan.as_ref().map(|s| json!({ "type": s.value_type(), "candidates": s.len() })),
@@ -679,16 +687,78 @@ impl State {
                 )?;
                 serde_json::to_value(shot).map_err(|e| e.to_string())
             }
-            Request::InputGuard { on } => self.shared.input_guard(on),
-            Request::End => {
-                let events = self.shared.with_link(|l| l.events.clone())?;
-                let _ = self.shared.play_status(true);
-                if !self.shared.ended.swap(true, Ordering::AcqRel) {
-                    events.push("session", "ended by the AI");
-                }
-                Ok(json!({ "ended": true }))
+            Request::InputGuard { on } => {
+                self.with_attachment(None, |_| self.shared.input_guard(on))
+            }
+            Request::GuardedInputGuard {
+                pid,
+                exe_sha256,
+                attachment_id,
+                launch_id,
+            } => self.with_attachment(
+                Some((pid, &exe_sha256, &attachment_id, launch_id.as_deref())),
+                |_| self.shared.input_guard(true),
+            ),
+            Request::End => self.end(None),
+            Request::GuardedEnd {
+                pid,
+                exe_sha256,
+                attachment_id,
+                launch_id,
+            } => self.end(Some((
+                pid,
+                &exe_sha256,
+                &attachment_id,
+                launch_id.as_deref(),
+            ))),
+        }
+    }
+
+    fn end(&self, expected: Option<(u32, &str, &str, Option<&str>)>) -> Result<Value, String> {
+        self.with_attachment(expected, |session| {
+            let mut play = self
+                .shared
+                .play
+                .lock()
+                .map_err(|_| "session state is poisoned")?;
+            if let Some(play) = play.as_mut() {
+                play.stop();
+            }
+            if !self.shared.ended.swap(true, Ordering::AcqRel) {
+                session.events.push("session", "ended by the AI");
+            }
+            Ok(json!({"ended": true}))
+        })
+    }
+
+    fn with_attachment(
+        &self,
+        expected: Option<(u32, &str, &str, Option<&str>)>,
+        apply: impl FnOnce(&SessionLink) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        // Serialize verification and application against attach_session. Do not
+        // call play_status here because it would acquire link a second time.
+        let slot = self
+            .shared
+            .link
+            .lock()
+            .map_err(|_| "session state is poisoned")?;
+        let (id, session) = slot.as_ref().ok_or(NOT_A_SESSION)?;
+        if expected.is_none() && self.launch_id.is_some() {
+            return Err("an Autopilot launch requires a guarded command".into());
+        }
+        if let Some((pid, sha, generation, launch)) = expected {
+            if pid != std::process::id()
+                || self.exe_sha256.is_empty()
+                || !sha.eq_ignore_ascii_case(&self.exe_sha256)
+                || generation != id
+                || launch != self.launch_id.as_deref()
+                || self.shared.has_ended()
+            {
+                return Err("guarded command refused: the session changed".into());
             }
         }
+        apply(session)
     }
 }
 
@@ -746,6 +816,7 @@ impl LiveServer {
             .spawn(move || {
                 let mut state = State {
                     exe_sha256: crate::sampler::sha256_file(&exe).unwrap_or_default(),
+                    launch_id: std::env::var("SLEDGEHAMMER_AUTOPILOT_LAUNCH").ok(),
                     module: main_module(),
                     scan: None,
                     watcher: None,
@@ -830,9 +901,18 @@ impl LiveServer {
                     .spawn(move || watch_hold(&shared, &stop, &events))?,
             );
         }
-        if let Ok(mut slot) = self.shared.link.lock() {
-            *slot = Some(link);
-        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut slot = self
+            .shared
+            .link
+            .lock()
+            .map_err(|_| std::io::Error::other("session state is poisoned"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        *slot = Some((format!("{stamp:x}-{serial:x}"), link));
         Ok(())
     }
 
@@ -921,4 +1001,63 @@ fn serve(file: &File, state: &mut State) {
     out.push(b'\n');
     let mut w = file;
     let _ = w.write_all(&out);
+}
+
+#[cfg(test)]
+mod guarded_end_tests {
+    use super::*;
+
+    #[test]
+    fn a_reconnected_end_cannot_touch_another_attachment() {
+        let mut state = State {
+            exe_sha256: "a".repeat(64),
+            launch_id: Some("b".repeat(32)),
+            module: (0, 0),
+            scan: None,
+            watcher: None,
+            shared: Arc::new(Shared::default()),
+        };
+        let events = EventSink::default();
+        let link = SessionLink {
+            events: events.clone(),
+            trace: PathBuf::new(),
+            shooter: Arc::new(Shooter::new(
+                PathBuf::new(),
+                "fake",
+                std::time::Instant::now(),
+            )),
+            input: false,
+        };
+        *state.shared.link.lock().unwrap() = Some(("new".into(), link));
+        assert!(state.end(None).is_err());
+        let pid = std::process::id();
+        assert!(state
+            .handle(Request::GuardedInputGuard {
+                pid,
+                exe_sha256: state.exe_sha256.clone(),
+                attachment_id: "old".into(),
+                launch_id: state.launch_id.clone(),
+            })
+            .is_err());
+        assert!(!state.shared.guard.state().on);
+        assert!(state.shared.guard_hook.lock().unwrap().is_none());
+        let hash = state.exe_sha256.as_str();
+        let marker = state.launch_id.as_deref();
+        for wrong in [
+            (pid, hash, "old", marker),
+            (0, hash, "new", marker),
+            (pid, "wrong", "new", marker),
+            (pid, hash, "new", None),
+        ] {
+            assert!(state.end(Some(wrong)).is_err());
+            assert!(!state.shared.has_ended());
+            assert!(events.drain().is_empty());
+        }
+        assert_eq!(
+            state.end(Some((pid, hash, "new", marker))).unwrap()["ended"],
+            true
+        );
+        assert!(state.shared.has_ended());
+        assert_eq!(events.drain().len(), 1);
+    }
 }

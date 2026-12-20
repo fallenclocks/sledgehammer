@@ -249,9 +249,10 @@ impl Game {
             let cmd = req["cmd"].as_str().unwrap_or("");
             if cmd == "status" {
                 return Ok(json!({
+                    "launch_id": fs::read_to_string(w.launcher.join("launch-1.id")).map_err(|_| "launcher not ready")?,
                     "ok": true, "pid": w.pid, "module_base": "0x140000000", "exe_sha256": w.exe_sha,
                     "session": {
-                        "input": true, "held": false, "trace": w.trace, "t_ms": w.clock,
+                        "attachment_id": "first", "input": true, "held": false, "trace": w.trace, "t_ms": w.clock,
                         "screenshots": w.shots, "playing": w.playing, "ended": w.ended,
                         "input_guard": w.guard,
                     },
@@ -259,6 +260,14 @@ impl Game {
             }
             if w.ended && cmd != "play_status" {
                 return Ok(json!({ "ok": false, "error": "the session has ended" }));
+            }
+            if matches!(cmd, "guarded_input_guard" | "guarded_end")
+                && (req["pid"] != w.pid
+                    || req["exe_sha256"] != w.exe_sha
+                    || req["attachment_id"] != "first"
+                    || req["launch_id"] != fs::read_to_string(w.launcher.join("launch-1.id")).unwrap())
+            {
+                return Err("different simulated session".into());
             }
             Ok(match cmd {
                 "screenshot" => {
@@ -298,15 +307,15 @@ impl Game {
                     })
                 }
                 "play_status" => w.last_play.clone(),
-                "input_guard" => {
+                "guarded_input_guard" => {
                     let g = json!({
-                        "on": req["on"], "latched": false, "foreign_events": 0,
+                        "on": true, "latched": false, "foreign_events": 0,
                         "first_ms": null, "kind": null
                     });
                     w.guard = Some(g.clone());
                     json!({ "ok": true, "input_guard": g })
                 }
-                "end" => {
+                "guarded_end" => {
                     w.ended = true;
                     fs::create_dir_all(&w.launcher).unwrap();
                     fs::write(w.launcher.join("end"), b"").unwrap();
@@ -839,7 +848,7 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     assert_eq!(out["live_session"]["ended"], true, "{out}");
     // One read was enough: a hazard needs no second opinion.
     assert_eq!(fx.helper_runs(), 1);
-    assert!(fx.game.cmds().contains(&"end".to_owned()));
+    assert!(fx.game.cmds().contains(&"guarded_end".to_owned()));
     assert!(!fx.game.input_sent());
 
     let hazards: Vec<_> = fx
@@ -866,7 +875,14 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     }
     let status = fx.ok("autopilot_status", &json!({}));
     assert!(status.to_string().contains("online_prompt"), "{status}");
-    assert_eq!(fx.game.cmds().iter().filter(|c| *c == "end").count(), 1);
+    assert_eq!(
+        fx.game
+            .cmds()
+            .iter()
+            .filter(|c| *c == "guarded_end")
+            .count(),
+        1
+    );
 
     // A game that closes right after the picture that shows the hazard: the hazard
     // still stops the run, and nothing is confirmed.
@@ -880,13 +896,9 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     let out = &reply["structuredContent"];
     assert_eq!(out["hazards"], json!(["online_prompt"]), "{out}");
     assert_eq!(out["agreed"], false);
-    // The game no longer answers `end`; the driver still ends the session (the
-    // launcher's tree) and records the hazard as its end.
-    assert_eq!(out["live_session"]["ended"], true, "{out}");
-    assert_eq!(
-        out["live_session"]["session"]["end_reason"], "hazard",
-        "{out}"
-    );
+    // The launcher is cleaned up, but no recorder confirmed the end.
+    assert_eq!(out["live_session"]["ended"], false, "{out}");
+    assert!(out["live_session"]["driver_error"].is_string());
     assert!(fx.journal().iter().any(|e| e.step == HAZARD_STEP));
     let why = fx.refused("session_look", &json!({}));
     assert!(why.contains("online_prompt"), "{why}");
@@ -958,7 +970,7 @@ fn foreign_input_voids_the_trial_ends_the_session_and_pauses_the_run() {
     // The driver turned the guard on before any picture or input.
     let cmds = fx.game.cmds();
     assert_eq!(
-        cmds.iter().filter(|c| *c == "input_guard").count(),
+        cmds.iter().filter(|c| *c == "guarded_input_guard").count(),
         1,
         "{cmds:?}"
     );
@@ -995,7 +1007,7 @@ fn foreign_input_voids_the_trial_ends_the_session_and_pauses_the_run() {
         fx.game.cmds().iter().filter(|c| *c == "play").count(),
         plays
     );
-    assert!(fx.game.cmds().contains(&"end".to_owned()));
+    assert!(fx.game.cmds().contains(&"guarded_end".to_owned()));
     assert!(fx.game.with(|w| w.ended));
 
     // The directed trial is void in its journal, and left out of the counted ones.
@@ -1056,13 +1068,20 @@ fn foreign_input_during_a_live_play_script_says_it_is_void() {
         "{st}"
     );
     assert!(fx.run_dir().join("pause").exists());
-    assert_eq!(fx.game.cmds().iter().filter(|c| *c == "end").count(), 1);
+    assert_eq!(
+        fx.game
+            .cmds()
+            .iter()
+            .filter(|c| *c == "guarded_end")
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn without_input_pause_a_latched_guard_is_not_looked_at() {
     let mut fx = world("no-guard");
-    assert!(!fx.game.cmds().contains(&"input_guard".to_owned()));
+    assert!(!fx.game.cmds().contains(&"guarded_input_guard".to_owned()));
     fx.game.with(|w| {
         w.guard = Some(json!({
             "on": true, "latched": true, "foreign_events": 9, "first_ms": 1, "kind": "mouse"

@@ -542,6 +542,9 @@ fn failed_fresh_identity_check_ends_the_new_session() {
     w.server.set_live_link(Box::new(move |req| {
         let mut reply = game.answer(req)?;
         if req["cmd"] == "status" {
+            // Simulate actual PID reuse, not a status spoof. The new recorder
+            // must still verify its own PID when it receives guarded_end.
+            game.with(|g| g.pid = original);
             reply["pid"] = json!(original);
         }
         Ok(reply)

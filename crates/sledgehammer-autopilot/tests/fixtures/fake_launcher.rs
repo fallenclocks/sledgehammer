@@ -71,6 +71,13 @@ fn main() {
         })
         .count()
         + 1;
+    // Test-only handoff to the in-process simulated recorder. Publish the
+    // marker before announcing the process, never in arguments or logs.
+    if let Ok(id) = std::env::var("SLEDGEHAMMER_AUTOPILOT_LAUNCH") {
+        let tmp = control.join(format!("launch-{n}.pending"));
+        fs::write(&tmp, id).unwrap();
+        fs::rename(tmp, control.join(format!("launch-{n}.id"))).unwrap();
+    }
     fs::write(control.join(format!("launch-{n}.args")), args.join("\n")).expect("write args");
     fs::write(
         control.join(format!("launch-{n}.pid")),

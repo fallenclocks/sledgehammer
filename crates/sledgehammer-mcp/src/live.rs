@@ -46,6 +46,9 @@ pub(crate) struct Live {
     recorded: HashMap<u32, Vec<RecordedHit>>,
     /// The game session the link reached (process id and module base), from `status`.
     game_session: Option<String>,
+    /// Autopilot never falls back to standalone end, even if verification failed.
+    pub(crate) guarded_only: bool,
+    pub(crate) verified_end: Option<Value>,
 }
 
 impl Default for Live {
@@ -64,6 +67,8 @@ impl Live {
             link_configured: false,
             recorded: HashMap::new(),
             game_session: None,
+            guarded_only: false,
+            verified_end: None,
         }
     }
 
@@ -435,7 +440,15 @@ impl Session {
 
     pub(crate) fn live_status(&mut self) -> Result<Value, String> {
         self.live.checked = None;
-        self.ask(&json!({ "cmd": "status" }))
+        let mut status = self.ask(&json!({ "cmd": "status" }))?;
+        // These are private driver/recorder handoff fields, never tool output.
+        if let Some(fields) = status.as_object_mut() {
+            fields.remove("launch_id");
+        }
+        if let Some(fields) = status.get_mut("session").and_then(Value::as_object_mut) {
+            fields.remove("attachment_id");
+        }
+        Ok(status)
     }
 
     /// One request on the live link as it is, without the build check: the Autopilot

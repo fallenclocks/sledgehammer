@@ -95,12 +95,7 @@ impl GameLink for SessionLink<'_> {
     }
 
     fn end(&mut self, verified_status: &Value) -> Result<Value, String> {
-        // Never retry a failed end against an unverified replacement session.
-        if verified_status["session"].is_object() {
-            self.0.live_end()
-        } else {
-            self.0.link_request(&json!({ "cmd": "end" }))
-        }
+        self.0.end_verified(verified_status)
     }
 }
 
@@ -117,7 +112,11 @@ pub(crate) fn with_driver<T>(
 ) -> T {
     let (ctx, driver) = mode.live_parts();
     match session {
-        Some(s) => f(&ctx, driver, &mut SessionLink(s)),
+        Some(s) => {
+            s.live.guarded_only = true;
+            s.live.verified_end = None;
+            f(&ctx, driver, &mut SessionLink(s))
+        }
         None => f(&ctx, driver, &mut NoLink),
     }
 }
@@ -274,11 +273,18 @@ pub(crate) fn gate(
     // With `[settings] input_pause` the user-input guard is looked at on every live call.
     match guard_text(mode, session.as_deref_mut()) {
         Ok(None) if matches!(name, "live_end" | "session_end") => {
-            with_driver(mode, session, |ctx, driver, link| {
+            let Some(session) = session else {
+                return Some("no live link".into());
+            };
+            match with_driver(mode, Some(session), |ctx, driver, link| {
                 driver.verify_end_target(ctx, link)
-            })
-            .err()
-            .map(|e| format!("{name} refused: {e}"))
+            }) {
+                Ok(status) => {
+                    session.live.verified_end = Some(status);
+                    None
+                }
+                Err(e) => Some(format!("{name} refused: {e}")),
+            }
         }
         Ok(None) => None,
         Ok(Some((_, text))) => Some(format!("{name} refused: {text}")),

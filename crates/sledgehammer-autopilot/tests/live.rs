@@ -112,6 +112,15 @@ impl ProcessList for FakeProcesses {
 /// The game's live link: `status` fails `up_after` times, then answers with `sha` and
 /// `pid`; `end` tells the fake launcher to exit.
 struct FakeLink {
+    launch: usize,
+    processes: FakeProcesses,
+    generation: u32,
+    replace_on_enable: bool,
+    change_marker: Option<Option<String>>,
+    replace_on_end: bool,
+    unrelated: bool,
+    omit_ack: bool,
+    attach_after: usize,
     control: PathBuf,
     sha: String,
     up_after: usize,
@@ -139,16 +148,57 @@ enum GuardFake {
     Works,
 }
 
+impl FakeLink {
+    fn verify_recipient(&self, req: &Value) -> Result<Option<String>, String> {
+        let launch_id = self.launch_id()?;
+        if req["pid"] != self.pid
+            || req["exe_sha256"] != self.sha
+            || req["attachment_id"] != json!(self.generation.to_string())
+            || req["launch_id"] != json!(launch_id)
+        {
+            return Err("different recipient".into());
+        }
+        Ok(launch_id)
+    }
+    fn launch_id(&self) -> Result<Option<String>, String> {
+        if !self.processes.0.lock().unwrap().is_empty() {
+            if let Some(initial) = &self.change_marker {
+                return Ok(if self.statuses == 1 {
+                    initial.clone()
+                } else {
+                    Some("y".repeat(32))
+                });
+            }
+            return Ok(None);
+        }
+        if self.unrelated {
+            return Ok(Some("x".repeat(32)));
+        }
+        let file = self.control.join(format!("launch-{}.id", self.launch));
+        let start = Instant::now();
+        while !file.exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        fs::read_to_string(file)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl GameLink for FakeLink {
     fn request(&mut self, req: &Value) -> Result<Value, String> {
         self.seen
             .push(req["cmd"].as_str().unwrap_or_default().to_owned());
         match req["cmd"].as_str() {
-            Some("input_guard") => {
+            Some("guarded_input_guard") => {
+                if self.replace_on_enable {
+                    self.generation += 1;
+                }
+                self.verify_recipient(req)?;
                 self.guard_asks += 1;
                 Ok(match self.guard_mode {
                     GuardFake::Old => {
-                        json!({ "ok": false, "error": "bad request: unknown variant `input_guard`" })
+                        json!({ "ok": false, "error": "bad request: unknown variant `guarded_input_guard`" })
                     }
                     GuardFake::HookFails => json!({
                         "ok": false,
@@ -156,7 +206,7 @@ impl GameLink for FakeLink {
                     }),
                     GuardFake::Works => {
                         let mut g = self.guard.lock().unwrap();
-                        g["on"] = json!(req["on"] == json!(true));
+                        g["on"] = json!(true);
                         json!({ "ok": true, "input_guard": *g })
                     }
                 })
@@ -169,12 +219,28 @@ impl GameLink for FakeLink {
                         st["session"] =
                             json!({ "input_guard": *self.guard.lock().unwrap(), "playing": false });
                     }
+                    st["launch_id"] = json!(self.launch_id()?);
+                    st["session"]["attachment_id"] = json!(self.generation.to_string());
+                    st["session"]["ended"] = json!(false);
+                    if self.statuses <= self.attach_after {
+                        st["session"] = Value::Null;
+                    }
                     Ok(st)
                 } else {
                     Err("the live link's pipe is not there yet".into())
                 }
             }
-            Some("end") => {
+            Some("guarded_end") => {
+                if self.replace_on_end {
+                    self.generation += 1;
+                }
+                let launch_id = self.verify_recipient(req)?;
+                if self.omit_ack {
+                    return Ok(json!({"ok": true}));
+                }
+                if launch_id.is_some() {
+                    self.launch += 1;
+                }
                 self.ends += 1;
                 fs::create_dir_all(&self.control).unwrap();
                 fs::write(self.control.join("end"), b"").unwrap();
@@ -288,6 +354,15 @@ impl Live {
     /// A link whose `status` answers after `up_after` failures.
     fn link(&self, up_after: usize) -> FakeLink {
         FakeLink {
+            launch: self.launches() + 1,
+            processes: self.procs.clone(),
+            generation: 1,
+            replace_on_enable: false,
+            change_marker: None,
+            replace_on_end: false,
+            unrelated: false,
+            omit_ack: false,
+            attach_after: 0,
             control: self.control.clone(),
             sha: self.recon.exe_sha256.clone(),
             up_after,
@@ -1475,8 +1550,10 @@ fn input_pause_asks_the_recorder_for_the_guard_right_after_the_link_is_up() {
     d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
         .unwrap();
     assert_eq!(link.guard_asks, 1);
-    // The last request of the start is the guard's: nothing else came after the link.
-    assert_eq!(link.seen.last().map(String::as_str), Some("input_guard"));
+    // Confirm the guard is still enabled and clean before returning.
+    assert!(link
+        .seen
+        .ends_with(&["guarded_input_guard".into(), "status".into()]));
     assert_eq!(link.guard.lock().unwrap()["on"], true);
     assert_in_order(&l.steps(), &["link_up", "input_guard"]);
     // Nothing latched: nothing to report, nothing paused.
@@ -1538,7 +1615,7 @@ fn a_recorder_without_the_guard_ends_the_session_before_any_input() {
                 .iter()
                 .filter(|c| *c != "status")
                 .collect::<Vec<_>>(),
-            ["input_guard", "end"]
+            ["guarded_input_guard", "guarded_end"]
         );
     }
 }
@@ -1661,10 +1738,9 @@ fn attach_never_adopts_or_ends_a_different_pid() {
     d.start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
         .unwrap();
     link.pid = 778;
-    let result = d
+    assert!(d
         .end(&l.ctx(), &mut link, end_reason::ENDED, "done")
-        .unwrap();
-    assert!(result["game_reply"]["error"].is_string());
+        .is_err());
     assert_eq!(link.ends, 0);
     assert_eq!(d.active_session(), None);
 }
@@ -1752,4 +1828,139 @@ fn record_failure_after_spawn_releases_the_session_and_launcher() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn guarded_end_rejects_replacement_before_or_after_status_and_missing_ack() {
+    for case in ["changed", "reconnected", "no-ack"] {
+        let l = guarded(false);
+        l.procs.set(&[4242]);
+        let mut link = l.link(0);
+        let mut d = l.driver();
+        d.start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
+            .unwrap();
+        match case {
+            "changed" => link.generation += 1,
+            "reconnected" => link.replace_on_end = true,
+            _ => link.omit_ack = true,
+        }
+        assert!(
+            d.end(&l.ctx(), &mut link, end_reason::ENDED, "done")
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(link.ends, 0);
+        assert_eq!(d.active_session(), None);
+        assert!(!link.seen.iter().any(|cmd| cmd == "end"));
+    }
+}
+
+#[test]
+fn same_build_without_private_launch_handoff_is_refused() {
+    let l = guarded(false);
+    let mut link = l.link(0);
+    link.unrelated = true;
+    let mut d = l.driver();
+    let why = refused(d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link));
+    assert!(why.contains("does not belong"), "{why}");
+    assert_eq!(link.ends, 0);
+    assert_eq!(d.active_session(), None);
+    assert!(l.records()[0].link_up_ms.is_none());
+}
+
+#[test]
+fn a_guard_latched_on_enable_refuses_startup() {
+    let l = guarded(true);
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    link.guard.lock().unwrap()["latched"] = json!(true);
+    let mut d = l.driver();
+    assert!(d
+        .start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .is_err());
+    assert!(l.dir.flags().pause);
+    assert_eq!(d.active_session(), None);
+}
+
+#[test]
+fn startup_waits_for_the_attachment_before_enabling_and_rechecking_the_guard() {
+    let l = guarded(true);
+    let mut d = l.driver();
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    link.attach_after = 1;
+    d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
+        .unwrap();
+    assert_eq!(
+        link.seen,
+        ["status", "status", "guarded_input_guard", "status"]
+    );
+    assert_eq!(link.guard_asks, 1);
+    d.end(&l.ctx(), &mut link, end_reason::ENDED, "done")
+        .unwrap();
+}
+
+#[test]
+fn unattached_recorder_times_out_without_guard_or_end_and_wrong_build_refuses_immediately() {
+    for wrong in [false, true] {
+        let l = guarded(true);
+        let mut d = l.driver();
+        let mut link = l.link(0);
+        link.attach_after = usize::MAX;
+        link.guard_mode = GuardFake::Works;
+        if wrong {
+            link.sha = "0".repeat(64);
+        }
+        let why = failed(d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link));
+        if wrong {
+            assert!(why.contains("another build"), "{why}");
+            assert_eq!(link.statuses, 1);
+        } else {
+            assert!(why.contains("no live link within 10 s"), "{why}");
+            assert_eq!(link.statuses, 11);
+        }
+        assert_eq!((link.guard_asks, link.ends), (0, 0));
+        assert!(l.records()[0].link_up_ms.is_none());
+        assert_eq!(d.active_session(), None);
+    }
+}
+
+#[test]
+fn guard_enable_reconnect_cannot_affect_the_replacement_or_fall_back() {
+    let l = guarded(true);
+    l.procs.set(&[4242]);
+    let mut link = l.link(0);
+    link.guard_mode = GuardFake::Works;
+    link.replace_on_enable = true;
+    let mut d = l.driver();
+    assert!(d
+        .start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
+        .is_err());
+    assert!(link.seen.iter().any(|cmd| cmd == "guarded_input_guard"));
+    assert!(!link
+        .seen
+        .iter()
+        .any(|cmd| cmd == "input_guard" || cmd == "end"));
+    assert_eq!(link.guard_asks, 0);
+    assert_eq!(link.ends, 0);
+    assert_ne!(link.guard.lock().unwrap()["on"], true);
+}
+
+#[test]
+fn owner_attach_pins_the_first_launch_marker_even_when_absent() {
+    for initial in [None, Some("x".repeat(32))] {
+        let l = guarded(true);
+        l.procs.set(&[4242]);
+        let mut link = l.link(0);
+        link.guard_mode = GuardFake::Works;
+        link.attach_after = 1;
+        link.change_marker = Some(initial);
+        let mut d = l.driver();
+        assert!(d
+            .start(&l.ctx(), SessionKind::Attach, "attach", &mut link)
+            .is_err());
+        assert_eq!(link.seen, ["status", "status"]);
+        assert_eq!(link.guard_asks, 0);
+        assert_eq!(link.ends, 0);
+    }
 }

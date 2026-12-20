@@ -359,12 +359,19 @@ pub fn for_mission(mission: &Mission) -> Result<Box<dyn Launcher>, String> {
 ///
 /// # Errors
 /// The log cannot be created or the program cannot be started.
-pub fn spawn(program: &Path, args: &[String], cwd: &Path, log: &Path) -> Result<Child, String> {
+pub fn spawn(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    log: &Path,
+    launch_id: &str,
+) -> Result<Child, String> {
     let out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out
         .try_clone()
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let mut command = launch_command(program, args, cwd);
+    command.env("SLEDGEHAMMER_AUTOPILOT_LAUNCH", launch_id);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))

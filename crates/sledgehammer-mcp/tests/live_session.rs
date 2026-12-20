@@ -225,17 +225,22 @@ fn link(
     let control = root.join("game").join("fake-launcher");
     let sha = sha.to_owned();
     let ai = Arc::clone(ai);
+    let mut generation = 1;
     s.set_live_link(Box::new(move |req: &Value| {
         let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
         log.lock().unwrap().push(cmd.clone());
+        let id = fs::read_to_string(control.join(format!("launch-{generation}.id"))).map_err(|_| "launcher not ready")?;
         Ok(match cmd.as_str() {
-            "status" if ai.load(Ordering::SeqCst) => json!({
-                "ok": true, "exe_sha256": sha, "pid": 4242,
-                "session": { "watch_only": true, "trace": null }
+            "status" => json!({
+                "ok": true, "exe_sha256": sha, "pid": 4242, "launch_id": id,
+                "session": { "watch_only": true, "trace": null, "attachment_id":generation.to_string(), "ended":false, "input": ai.load(Ordering::SeqCst) }
             }),
-            "status" => json!({ "ok": true, "exe_sha256": sha, "pid": 4242 }),
-            "end" => {
-                fs::create_dir_all(&control).unwrap();
+            "guarded_end" => {
+                if req["pid"] != 4242 || req["exe_sha256"] != sha || req["launch_id"] != id
+                    || req["attachment_id"] != json!(generation.to_string()) {
+                    return Err("wrong simulated attachment".into());
+                }
+                generation += 1;
                 fs::write(control.join("end"), b"").unwrap();
                 json!({ "ok": true, "ended": true })
             }
@@ -384,6 +389,8 @@ fn live_sessions_start_and_end_through_the_goals_server() {
     // Now the live tools work.
     let r = call(&mut s, "live_status", &json!({}));
     assert!(!is_error(&r), "{r}");
+    assert!(!r.to_string().contains("launch_id"));
+    assert!(!r.to_string().contains("attachment_id"));
     let r = call(&mut s, "live_session_status", &json!({}));
     assert_eq!(r["structuredContent"]["up"], true, "{r}");
     let r = call(
@@ -393,7 +400,7 @@ fn live_sessions_start_and_end_through_the_goals_server() {
     );
     assert!(is_error(&r) && text(&r).contains("up already"), "{r}");
 
-    // The end: the game is not in an AI session, so it gets a plain end.
+    // Autopilot sends only a guarded end, including to a watch-only attachment.
     let r = call(
         &mut s,
         "live_session_end",
@@ -401,7 +408,7 @@ fn live_sessions_start_and_end_through_the_goals_server() {
     );
     assert!(!is_error(&r), "{r}");
     assert_eq!(r["structuredContent"]["end_reason"], "ended", "{r}");
-    assert!(seen.lock().unwrap().iter().any(|c| c == "end"));
+    assert!(seen.lock().unwrap().iter().any(|c| c == "guarded_end"));
     let r = call(&mut s, "live_status", &json!({}));
     assert!(
         is_error(&r) && text(&r).contains("needs a live session"),

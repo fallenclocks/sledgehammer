@@ -118,6 +118,24 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
         (r#"{"cmd":"play_stop"}"#, Request::PlayStop),
         (r#"{"cmd":"end"}"#, Request::End),
         (
+            r#"{"cmd":"guarded_end","pid":42,"exe_sha256":"abc","attachment_id":"g2","launch_id":null}"#,
+            Request::GuardedEnd {
+                pid: 42,
+                exe_sha256: "abc".into(),
+                attachment_id: "g2".into(),
+                launch_id: None,
+            },
+        ),
+        (
+            r#"{"cmd":"guarded_input_guard","pid":42,"exe_sha256":"abc","attachment_id":"g2","launch_id":null}"#,
+            Request::GuardedInputGuard {
+                pid: 42,
+                exe_sha256: "abc".into(),
+                attachment_id: "g2".into(),
+                launch_id: None,
+            },
+        ),
+        (
             r#"{"cmd":"input_guard","on":true}"#,
             Request::InputGuard { on: true },
         ),

@@ -93,6 +93,8 @@ pub const GAME_EXIT_STEP: &str = "game_exit";
 pub mod end_reason {
     /// Ended through `live_session_end` (or `live_end` / `session_end`).
     pub const ENDED: &str = "ended";
+    /// The driver cleaned up but the recorder did not confirm end.
+    pub const END_UNCONFIRMED: &str = "end_unconfirmed";
     /// `[live] session_minutes` ran out.
     pub const TIME_LIMIT: &str = "time_limit";
     /// The game exited before `end` was sent.
@@ -135,8 +137,8 @@ pub trait GameLink {
     ///
     /// # Errors
     /// See [`Self::request`].
-    fn end(&mut self, _verified_status: &Value) -> Result<Value, String> {
-        self.request(&json!({ "cmd": "end" }))
+    fn end(&mut self, verified_status: &Value) -> Result<Value, String> {
+        self.request(&guarded_end_request(verified_status))
     }
 }
 
@@ -409,6 +411,7 @@ pub fn has_owner_yes_session(dir: &RunDir) -> Result<bool, String> {
                         r.end_reason.as_deref(),
                         None | Some(
                             end_reason::WRONG_BUILD
+                                | end_reason::END_UNCONFIRMED
                                 | end_reason::BOOT_TIMEOUT
                                 | end_reason::INPUT_GUARD_UNAVAILABLE
                                 | end_reason::LAUNCH_FAILED
@@ -426,10 +429,48 @@ pub fn has_owner_yes_session(dir: &RunDir) -> Result<bool, String> {
     }))
 }
 
+/// Encode an end for a status that the driver verified against its pinned identity.
+/// The recipient checks this binding again before performing any cleanup.
+#[must_use]
+pub fn guarded_end_request(status: &Value) -> Value {
+    guarded_request(status, "guarded_end")
+}
+
+fn guarded_request(status: &Value, cmd: &str) -> Value {
+    json!({"cmd":cmd, "pid":status["pid"], "exe_sha256":status["exe_sha256"],
+        "launch_id":status["launch_id"], "attachment_id":status["session"]["attachment_id"]})
+}
+
 fn end_confirmed(reply: &Value) -> bool {
-    reply["ok"] != false
-        && reply["ended"] != false
-        && (reply["ok"] == true || reply["ended"] == true)
+    reply["ok"] == true && reply["ended"] == true
+}
+
+fn attachment(status: &Value) -> Option<&str> {
+    status
+        .pointer("/session/attachment_id")?
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && status["session"]["ended"] == false
+        })
+}
+
+fn launch_marker() -> Result<String, LiveError> {
+    // tempfile selects an independent, random name without changing process
+    // environment. Only this launcher's children inherit the handoff.
+    let marker = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(32)
+        .tempfile()
+        .map_err(|_| LiveError::Failed("cannot create the private launch marker".into()))?;
+    marker
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| LiveError::Failed("invalid launch marker".into()))
 }
 
 fn status_identity(status: &Value, sha: &str, pinned: Option<u32>) -> Option<u32> {
@@ -450,6 +491,20 @@ struct Active {
     child: Option<Child>,
     _lock: RunLock,
     end_sent: bool,
+    // Private to the driver. Neither identifier belongs in a session record.
+    launch_pinned: bool,
+    launch_id: Option<String>,
+    attachment_id: Option<String>,
+}
+
+impl Active {
+    fn matches(&self, status: &Value, sha: &str) -> bool {
+        self.record.game_pid.is_some()
+            && status_identity(status, sha, self.record.game_pid).is_some()
+            && self.attachment_id.is_some()
+            && attachment(status) == self.attachment_id.as_deref()
+            && status["launch_id"] == json!(self.launch_id)
+    }
 }
 
 /// The session driver of one run. Holds the session that is up, if any.
@@ -516,18 +571,14 @@ impl LiveDriver {
         if self.exited(ctx)?.is_some() {
             return Err(refuse("the session exited during the mutation check"));
         }
-        let record = &self
+        let active = self
             .active
             .as_ref()
-            .ok_or_else(|| refuse("no live session"))?
-            .record;
+            .ok_or_else(|| refuse("no live session"))?;
+        let record = &active.record;
         let started = record
             .started_ms
             .ok_or_else(|| refuse("missing start time"))?;
-        let pid = record
-            .game_pid
-            .filter(|pid| *pid != 0)
-            .ok_or_else(|| refuse("missing game PID"))?;
         let limit = u64::from(ctx.mission.live.session_minutes) * 60_000;
         let deadline = started.saturating_add(limit);
         if record.link_up_ms.is_none() || self.world.clock.now_ms() >= deadline {
@@ -536,13 +587,7 @@ impl LiveDriver {
         let st = link
             .request(&json!({"cmd":"status"}))
             .map_err(|_| refuse("cannot verify session status during rollback"))?;
-        if st["ok"] != true
-            || st["pid"].as_u64() != Some(u64::from(pid))
-            || !st["exe_sha256"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&ctx.recon.exe_sha256))
-            || st.pointer("/session/ended") == Some(&Value::Bool(true))
-        {
+        if !active.matches(&st, &ctx.recon.exe_sha256) {
             return Err(refuse("the original game session cannot be verified"));
         }
         if ctx.mission.settings.input_pause
@@ -964,13 +1009,32 @@ impl LiveDriver {
             }
             self.check_flags(ctx)
         };
+        let launch_id = command.as_ref().map(|_| launch_marker()).transpose()?;
         let child = match (&command, &out_dir) {
             (Some((program, args)), Some(out)) => {
                 std::fs::create_dir_all(out)
                     .map_err(|e| failed(format!("{}: {e}", out.display())))?;
+                if !self
+                    .world
+                    .processes
+                    .find(&exe_name)
+                    .map_err(LiveError::Refused)?
+                    .is_empty()
+                {
+                    return Err(LiveError::Refused(
+                        "a game appeared after preflight; nothing launched".into(),
+                    ));
+                }
                 check_permission()?;
-                let spawned =
-                    launch::spawn(program, args, out, &live.join(format!("session-{n}.log")));
+                let spawned = launch::spawn(
+                    program,
+                    args,
+                    out,
+                    &live.join(format!("session-{n}.log")),
+                    launch_id
+                        .as_deref()
+                        .ok_or_else(|| failed("missing launch marker".into()))?,
+                );
                 match spawned {
                     Ok(c) => Some(c),
                     Err(e) => {
@@ -1006,6 +1070,9 @@ impl LiveDriver {
             child,
             _lock: lock,
             end_sent: false,
+            launch_pinned: launch_id.is_some(),
+            launch_id,
+            attachment_id: None,
         });
 
         // Install ownership before any fallible post-spawn work. Even failures
@@ -1121,16 +1188,44 @@ impl LiveDriver {
                 )));
             }
             let last = match link.request(&json!({ "cmd": "status" })) {
-                Ok(st) if st.get("ok") == Some(&json!(true)) => {
+                Ok(st) if st["ok"] == true => {
                     let pinned = self.active.as_ref().and_then(|a| a.record.game_pid);
-                    if let Some(pid) = status_identity(&st, &want, pinned) {
-                        self.check_flags(ctx)?;
-                        let now = self.world.clock.now_ms();
-                        let Some(a) = self.active.as_mut() else {
-                            return Ok(());
-                        };
+                    let Some(pid) = status_identity(&st, &want, pinned) else {
+                        let why = "the game on the live link is another build than this run's EXE or has a missing or mismatched PID";
+                        self.log(ctx, BOOT_STEP, Status::Failed, why)?;
+                        self.finish(ctx, end_reason::WRONG_BUILD, false, None, None)?;
+                        return Err(LiveError::Failed(format!(
+                            "{why}; the launcher was ended and nothing was sent to that game"
+                        )));
+                    };
+                    self.check_flags(ctx)?;
+                    let now = self.world.clock.now_ms();
+                    let Some(a) = self.active.as_mut() else {
+                        return Ok(());
+                    };
+                    if a.launch_pinned && st["launch_id"] != json!(a.launch_id) {
+                        return Err(LiveError::Refused(
+                            "the recorder does not belong to this launch".into(),
+                        ));
+                    }
+                    if !st["launch_id"].is_null()
+                        && !st["launch_id"].as_str().is_some_and(|s| {
+                            s.len() == 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                    {
+                        return Err(LiveError::Refused("invalid launch identity".into()));
+                    }
+                    // Pin absence, too, while an owner-started recorder is attaching.
+                    a.launch_id = st["launch_id"].as_str().map(str::to_owned);
+                    a.launch_pinned = true;
+                    a.record.game_pid = Some(pid);
+                    if st.get("session") == Some(&Value::Null) {
+                        "the recorder has not attached a session yet".to_owned()
+                    } else {
+                        let id = attachment(&st).ok_or_else(|| LiveError::Refused(
+                            "the recorder did not identify an active attachment; use a matching self-test bundle".into()))?;
+                        a.attachment_id = Some(id.to_owned());
                         a.record.link_up_ms = Some(now);
-                        a.record.game_pid = Some(pid);
                         write_record(ctx.dir, &a.record).map_err(LiveError::Failed)?;
                         self.log(
                             ctx,
@@ -1142,14 +1237,14 @@ impl LiveDriver {
                                 format_args!(" (game pid {pid})")
                             ),
                         )?;
-                        return self.enable_input_guard(ctx, link);
+                        self.enable_input_guard(ctx, link, &st)?;
+                        if ctx.mission.settings.input_pause
+                            && self.check_input_guard(ctx, link)?.is_some()
+                        {
+                            return Err(LiveError::Refused("foreign input during startup".into()));
+                        }
+                        return self.check_flags(ctx);
                     }
-                    let why = "the game on the live link is another build than this run's EXE or has a missing or mismatched PID";
-                    self.log(ctx, BOOT_STEP, Status::Failed, why)?;
-                    self.finish(ctx, end_reason::WRONG_BUILD, false, None, None)?;
-                    return Err(LiveError::Failed(format!(
-                        "{why}; the launcher was ended and nothing was sent to that game"
-                    )));
                 }
                 Ok(st) => st
                     .get("error")
@@ -1181,14 +1276,16 @@ impl LiveDriver {
         &mut self,
         ctx: &RunContext<'_>,
         link: &mut dyn GameLink,
+        status: &Value,
     ) -> Result<(), LiveError> {
         if !ctx.mission.settings.input_pause {
             return Ok(());
         }
-        let why = match link.request(&json!({ "cmd": "input_guard", "on": true })) {
+        let why = match link.request(&guarded_request(status, "guarded_input_guard")) {
             Ok(r)
                 if r.get("ok") == Some(&json!(true))
-                    && r.pointer("/input_guard/on") == Some(&json!(true)) =>
+                    && r.pointer("/input_guard/on") == Some(&json!(true))
+                    && r.pointer("/input_guard/latched") == Some(&json!(false)) =>
             {
                 return self.log(
                     ctx,
@@ -1251,8 +1348,10 @@ impl LiveDriver {
             }
             Err(_) => Value::Null,
         };
-        let pinned = self.active.as_ref().and_then(|a| a.record.game_pid);
-        let guard = status_identity(&st, &ctx.recon.exe_sha256, pinned)
+        let guard = self
+            .active
+            .as_ref()
+            .filter(|a| a.matches(&st, &ctx.recon.exe_sha256))
             .and_then(|_| st.pointer("/session/input_guard"))
             .filter(|g| g["latched"].is_boolean());
         if guard.and_then(|g| g.get("on")) != Some(&json!(true)) {
@@ -1548,16 +1647,16 @@ impl LiveDriver {
         ctx: &RunContext<'_>,
         link: &mut dyn GameLink,
     ) -> Result<Value, LiveError> {
-        let pid = self
+        let active = self
             .active
             .as_ref()
-            .and_then(|a| a.record.game_pid)
-            .ok_or_else(|| LiveError::Refused("no linked game PID".into()))?;
+            .ok_or_else(|| LiveError::Refused("no linked game".into()))?;
         let st = link
             .request(&json!({"cmd":"status"}))
             .map_err(|e| LiveError::Refused(self.mask(&e)))?;
-        status_identity(&st, &ctx.recon.exe_sha256, Some(pid))
-            .map(|_| st)
+        active
+            .matches(&st, &ctx.recon.exe_sha256)
+            .then_some(st)
             .ok_or_else(|| {
                 LiveError::Refused(
                     "cannot verify the original session PID and build; end was not sent".into(),
@@ -1595,13 +1694,22 @@ impl LiveDriver {
         } else {
             Ok(())
         };
+        let unconfirmed = has_link && !self.active.as_ref().is_some_and(|a| a.end_sent);
+        let reason = if unconfirmed && reason == end_reason::ENDED {
+            end_reason::END_UNCONFIRMED
+        } else {
+            reason
+        };
         let mut out = self.finish(ctx, reason, false, note, None)?;
+        if unconfirmed {
+            return Err(LiveError::Failed(
+                "game end unconfirmed: the verified attachment did not acknowledge guarded end"
+                    .into(),
+            ));
+        }
         wait?;
-        if let Some(reply) = reply {
-            out["game_reply"] = match reply {
-                Ok(v) => v,
-                Err(e) => json!({ "error": self.mask(&e) }),
-            };
+        if has_link {
+            out["game_reply"] = json!({"ok":true,"ended":true});
         }
         Ok(out)
     }

@@ -1690,13 +1690,7 @@ impl Session {
             }
         }
         // `live_end` marks the session ended and writes the journal when it works.
-        let ended = self.live_end();
-        let dir = self.dir()?;
-        if let (Err(e), true) = (&ended, dir.journal.trials.is_empty()) {
-            // Nothing was sent from here: say why the game did not end.
-            return Err(e.clone());
-        }
-        self.directed_ended();
+        let ended = self.live_end()?;
         let dir = self.dir()?;
         let mut out = json!({
             "ended": true,
@@ -1706,14 +1700,7 @@ impl Session {
             "journal": dir.journal_path.as_ref().map(|p| p.display().to_string()),
             "next": "the session is over: the developer's harness closes the game and copies the trace and the pictures to its run folder. The journal holds every action with its time and verdict; session_score and the trace_* tools still read what was loaded here",
         });
-        match ended {
-            Ok(v) => out["trace"] = v.get("trace").cloned().unwrap_or(Value::Null),
-            Err(e) => {
-                out["game"] = json!(format!(
-                    "the game could not be told ({e}): if it is still running, the developer closes it"
-                ));
-            }
-        }
+        out["trace"] = ended.get("trace").cloned().unwrap_or(Value::Null);
         Ok(out)
     }
 }

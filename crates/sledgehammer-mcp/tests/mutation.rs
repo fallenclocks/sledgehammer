@@ -277,7 +277,7 @@ fn the_value_is_restored_before_the_session_ends_on_a_hazard() {
     assert_eq!(w.game.money(), BEFORE);
     // The restore reached the game before the session's end did.
     let restore = position(&w, "write").unwrap();
-    let end = position(&w, "end").expect("the session ended");
+    let end = position(&w, "guarded_end").expect("the session ended");
     assert!(restore < end, "{:?}", w.game.cmds());
     assert_eq!(w.game.with(|g| g.writes), 2);
     // The hazard path: a hazard line (the run stops), the session record's end reason.
@@ -307,7 +307,7 @@ fn the_value_is_restored_before_the_session_ends_when_the_input_guard_latches() 
     );
     assert_eq!(w.game.money(), BEFORE);
     let restore = position(&w, "write").unwrap();
-    let end = position(&w, "end").expect("the session ended");
+    let end = position(&w, "guarded_end").expect("the session ended");
     assert!(restore < end, "{:?}", w.game.cmds());
     // The guard's own path: a foreign_input line, the run paused.
     let journal = w.journal();
@@ -330,7 +330,7 @@ fn the_value_is_restored_when_the_run_is_stopped_in_the_middle_of_the_check() {
     assert_eq!(w.game.money(), BEFORE);
     assert_eq!(writes(&w), [f64::from(TEST), f64::from(BEFORE)]);
     assert!(w.game.with(|g| g.ended));
-    assert!(position(&w, "write").unwrap() < position(&w, "end").unwrap());
+    assert!(position(&w, "write").unwrap() < position(&w, "guarded_end").unwrap());
     let journal = w.journal();
     let end = check_line(&journal);
     assert_eq!(
@@ -375,7 +375,7 @@ fn a_restore_the_game_refuses_stops_the_run_and_says_the_value_may_be_left_chang
     assert!(journal
         .iter()
         .any(|e| e.step == "hazard" && e.note.as_deref().is_some_and(|n| n.contains("restore"))));
-    assert!(position(&w, "end").is_some());
+    assert!(position(&w, "guarded_end").is_some());
     let records = sledgehammer_autopilot::live_session::read_records(w.run.dir()).unwrap();
     assert_eq!(records[0].end_reason.as_deref(), Some("restore_failed"));
     let why = w.refused("live_status", &json!({}));

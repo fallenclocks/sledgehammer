@@ -249,7 +249,7 @@ impl GoalsServer {
         if let Some(seen) = &self.screen.hazard {
             if live_tool {
                 return Err(format!(
-                    "read_screen saw {seen} on screen, so the live session was ended and this server runs no live tool again. End your session: the run stops on the hazard"
+                    "read_screen saw {seen} on screen. This server refuses further live work. End your session because the run stopped on a hazard"
                 ));
             }
             return Ok(());
@@ -312,7 +312,7 @@ impl GoalsServer {
     pub(crate) fn tool_read_screen(&mut self, args: &Value) -> Result<Value, String> {
         if let Some(seen) = &self.screen.hazard {
             return Err(format!(
-                "read_screen saw {seen} on screen, so the live session was ended"
+                "read_screen saw {seen} on screen and blocked further live work"
             ));
         }
         if !self.read_screen_offered() {
@@ -455,7 +455,7 @@ impl GoalsServer {
                     self.screen.deferred.push(h);
                 }
             }
-            out["next"] = json!("a hazard is on screen: the mutation check restores its value, then the live session ends and the run stops");
+            out["next"] = json!("a hazard is on screen. The mutation check attempts rollback before session cleanup and the run stops");
         } else if !hazards.is_empty() {
             // The session ends and the latch holds even when the journal cannot be
             // written.
@@ -470,7 +470,7 @@ impl GoalsServer {
                 })
                 .collect();
             out["live_session"] = self.end_live_after_hazard(&hazards);
-            out["next"] = json!("a hazard is on screen: the live session is over and the run stops. End your session");
+            out["next"] = json!("a hazard is on screen. The run stops. Check live_session.ended for recorder acknowledgement and end your session");
             journaled?;
         }
         let status = if waited.last.refused() {
@@ -531,9 +531,7 @@ impl GoalsServer {
     ///
     /// The session driver ends it (`hazard` is the session record's end reason), so the
     /// game's `end`, the launcher's exit and the record are journaled as for any other
-    /// end. When the driver has no session up, the game still gets `end` through the
-    /// live link. The refusal latch stays either way; after a hazard line the stop rules
-    /// refuse every call too.
+    /// end. Never retry against an unverified link. The refusal latch stays either way.
     pub(crate) fn end_live_after_hazard(&mut self, hazards: &[String]) -> Value {
         let why = hazards.join(", ");
         self.screen.hazard = Some(why.clone());
@@ -544,13 +542,7 @@ impl GoalsServer {
             &format!("read_screen saw {why} on screen"),
         ) {
             Ok(v) => json!({ "ended": true, "session": v }),
-            Err(driver) => match self.live_session.as_mut().map(Session::live_end) {
-                Some(Ok(_)) => json!({ "ended": true, "driver_error": driver }),
-                Some(Err(e)) => json!({ "ended": false, "error": e, "driver_error": driver }),
-                None => {
-                    json!({ "ended": false, "error": "no live session", "driver_error": driver })
-                }
-            },
+            Err(driver) => json!({ "ended": false, "driver_error": driver }),
         }
     }
 }
