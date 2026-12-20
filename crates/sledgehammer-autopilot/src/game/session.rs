@@ -91,16 +91,22 @@ impl ReadyGame {
             return Err("Focus unavailable for this workspace.".into());
         }
         self.require_active()?;
+        let project = &self.mission.game.project;
+        let fence = Fence::new(&self.mission, &self.recon, project);
         let mut value = workspace
-            .focus_goal(question)
+            .focus_goal_guarded(question, |original, goal| {
+                fence.check_goal(goal).map_err(|_| "Protected goal.")?;
+                self.require_active()?;
+                if original.get(&goal.id).is_none() {
+                    self.check_current()?;
+                    if load_from_project(project)?.as_ref() != Some(original) {
+                        return Err(STALE_SESSION.into());
+                    }
+                    self.require_active()?;
+                }
+                Ok(())
+            })
             .map_err(|_| "Could not focus this goal.")?;
-        let goal = workspace
-            .catalog_mut()
-            .get(value["goal_id"].as_str().ok_or("Missing goal.")?)
-            .ok_or("Unknown goal.")?;
-        Fence::new(&self.mission, &self.recon, &self.mission.game.project)
-            .check_goal(goal)
-            .map_err(|_| "Protected goal.")?;
         value["build"] = json!(self.recon.exe_sha256);
         value["installation_digest"] = json!(self.installation_digest());
         value["module_id"] = json!("main");

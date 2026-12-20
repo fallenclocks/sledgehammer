@@ -8,7 +8,7 @@ use sledgehammer_discover::{
     goals::{load_from_project, EvidenceStance, Goal, GoalCatalog, GoalStatus},
     model_approval::{is_model_label, model_approval_states, ModelApprovalStanding},
     naming::file_sha256,
-    project::{read_private, Project},
+    project::{read_private, Project, Writer},
 };
 use sledgehammer_scan::{is_valid_sha256, PeImage, Rva, SigError, TargetKind};
 use std::{
@@ -510,6 +510,21 @@ fn candidate_conflicts(current: &Goal, rva: Option<u32>) -> bool {
         .as_ref()
         .is_some_and(|c| c.icf_shared || (rva.is_some() && c.rva != rva))
 }
+fn verify_inputs(
+    project: &Path,
+    cat: &GoalCatalog,
+    queue: &ApprovalQueueSnapshot,
+    model: &HashSet<String>,
+) -> Result<(), String> {
+    if load_approval_queue(project)? != *queue
+        || models(project, cat)? != *model
+        || load_from_project(project)?.as_ref() != Some(cat)
+    {
+        return Err("Inventory inputs changed.".into());
+    }
+    Ok(())
+}
+
 fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<Inventory, String> {
     let game = &ready.mission.game;
     let root = game.install.as_deref().ok_or("install")?;
@@ -553,13 +568,8 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
     if queue.build != cat.build {
         return Err("queue".into());
     }
-    let mut rows = current(
-        &cat,
-        &models(project, &cat)?,
-        &image,
-        &fence,
-        &queue.replications,
-    );
+    let model = models(project, &cat)?;
+    let mut rows = current(&cat, &model, &image, &fence, &queue.replications);
     let preview = package_preview(&rows);
     let reviewed_count = rows
         .iter()
@@ -637,14 +647,20 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
     report["rows"] = Value::Array(rows.clone());
     let path = project.join(FILE);
     let encoded = serde_json::to_vec_pretty(&report).map_err(|_| "serialize")?;
-    if read_private(project, Path::new(FILE), encoded.len() as u64)
+    let changed = read_private(project, Path::new(FILE), encoded.len() as u64)
         .ok()
         .as_ref()
-        != Some(&encoded)
-    {
-        ready.check_current()?;
-        ready.require_active()?;
+        != Some(&encoded);
+    // Revalidate even a byte-identical cache hit. A hold need not change the revision.
+    ready.require_active()?;
+    ready.check_current()?;
+    ready.require_active()?;
+    let _writer = changed.then(|| Writer::acquire(project)).transpose()?;
+    verify_inputs(project, &cat, &queue, &model)?;
+    ready.require_active()?;
+    if changed {
         write_atomic(&path, &encoded)?;
+        verify_inputs(project, &cat, &queue, &model)?;
     }
     Ok(Inventory {
         path,
@@ -826,6 +842,14 @@ mod tests {
         let prior = previous(&sibling, install, old_exe).unwrap();
         assert_eq!(prior.cat.build, old.recon.exe_sha256);
         assert_eq!(prior.digest, old.recon.exe_sha256);
+        let queue = load_approval_queue(dir).unwrap();
+        let model = models(dir, &cat).unwrap();
+        verify_inputs(dir, &cat, &queue, &model).unwrap();
+        let mut changed = cat.clone();
+        changed.hold_goal(ID, "Owner review").unwrap();
+        save_to_project(dir, &changed).unwrap();
+        assert!(verify_inputs(dir, &cat, &queue, &model).is_err());
+        save_to_project(dir, &cat).unwrap();
         let mut missing_revision = cat.clone();
         missing_revision.project_revision = None;
         save_to_project(dir, &missing_revision).unwrap();

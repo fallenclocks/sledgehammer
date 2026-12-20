@@ -227,3 +227,42 @@ fn ties_are_rivals_without_an_arbitrary_winner() {
     assert_eq!(report["clues"], json!([]));
     assert_eq!(report["rivals"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn denied_focus_leaves_no_new_goal() {
+    let (_tmp, mut ws) = workspace();
+    ws.reload_goals().unwrap();
+    let before = ws.catalog.clone();
+    let disk = crate::goals::load_from_project(ws.project_dir()).unwrap();
+    assert!(ws
+        .focus_goal_guarded("Private gemstone workshop", |_, goal| {
+            assert!(goal.id.starts_with("custom.focus."));
+            Err("Protected question.".into())
+        })
+        .is_err());
+    assert_eq!(before, ws.catalog);
+    assert_eq!(
+        disk,
+        crate::goals::load_from_project(ws.project_dir()).unwrap()
+    );
+}
+
+#[test]
+fn concurrent_hold_survives_focus() {
+    let (_tmp, mut ws) = workspace();
+    ws.focus_goal("core.save_load").unwrap();
+    let project = ws.project_dir().to_owned();
+    let before = ws.catalog.clone();
+    let mut held = before.clone();
+    held.hold_goal("core.save_load", "owner review").unwrap();
+    assert!(ws
+        .focus_goal_guarded("Private gemstone workshop", |_, _| {
+            save_to_project(&project, &held)
+        })
+        .is_err());
+    assert_eq!(ws.catalog, before);
+    assert_eq!(
+        crate::goals::load_from_project(&project).unwrap(),
+        Some(held)
+    );
+}

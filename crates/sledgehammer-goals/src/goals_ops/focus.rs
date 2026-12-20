@@ -204,6 +204,17 @@ impl GoalWorkspace {
     /// # Errors
     /// Returns a validation or catalog persistence error.
     pub fn focus_goal(&mut self, question_or_id: &str) -> Result<Value, String> {
+        self.focus_goal_guarded(question_or_id, |_, _| Ok(()))
+    }
+
+    /// Resolve against a temporary catalog and check the selection before saving it.
+    /// # Errors
+    /// Returns a validation, guard or persistence error without installing rejected goals.
+    pub fn focus_goal_guarded(
+        &mut self,
+        question_or_id: &str,
+        guard: impl FnOnce(&GoalCatalog, &Goal) -> Result<(), String>,
+    ) -> Result<Value, String> {
         validate_focus_question(question_or_id)?;
         self.reload_goals()?;
         let q = question_or_id.trim();
@@ -232,19 +243,24 @@ impl GoalWorkspace {
             )
         };
         let created = self.catalog.get(&id).is_none();
+        let mut staged = self.catalog.clone();
         if created {
             if let Some(pack) = StarterPackId::all()
                 .iter()
                 .find(|p| starter_pack_goals(**p).iter().any(|g| g.id == id))
             {
-                self.catalog.add_starter_pack(*pack);
+                staged.add_starter_pack(*pack);
             } else {
-                self.catalog.add_custom_goal(Some(&id), q, q, None, None)?;
+                staged.add_custom_goal(Some(&id), q, q, None, None)?;
             }
-            if self.catalog.get(&id).is_none() {
+            if staged.get(&id).is_none() {
                 return Err("Goal catalog is full.".into());
             }
-            self.save_goals()?;
+        }
+        guard(&self.catalog, staged.get(&id).ok_or("Goal unavailable.")?)?;
+        if created {
+            crate::goals::save_if_current(&self.project_dir, &staged, Some(&self.catalog))?;
+            self.catalog = staged;
         }
         let goal = self.catalog.get(&id).ok_or("Goal unavailable.")?;
         let mut ranked = self.focus_anchors(goal, 6).unwrap_or_default();

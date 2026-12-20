@@ -2775,6 +2775,16 @@ pub fn open_or_init_project(project_dir: &Path) -> Result<(GoalCatalog, Reconcil
 /// Rejects invalid catalogs, build mismatches against `project.json`, lock contention, or
 /// I/O failures.
 pub fn save_to_project(project_dir: &Path, catalog: &GoalCatalog) -> Result<(), String> {
+    save_if_current(project_dir, catalog, None)
+}
+
+// Compare under the same writer lock as the replacement. The expected catalog
+// comes from open_or_init_project and includes its in-memory reconciliation.
+pub(crate) fn save_if_current(
+    project_dir: &Path,
+    catalog: &GoalCatalog,
+    expected: Option<&GoalCatalog>,
+) -> Result<(), String> {
     catalog.validate()?;
     let absolute = project_dir
         .canonicalize()
@@ -2787,6 +2797,11 @@ pub fn save_to_project(project_dir: &Path, catalog: &GoalCatalog) -> Result<(), 
         ));
     }
     let _writer = project::Writer::acquire(&absolute)?;
+    if let Some(expected) = expected {
+        if open_or_init_project(&absolute)?.0 != *expected {
+            return Err("Goal catalog changed. Reload and retry.".into());
+        }
+    }
     let mut bytes = serde_json::to_vec_pretty(catalog).map_err(|e| format!("goals: {e}"))?;
     bytes.push(b'\n');
     project::atomic(&absolute.join(GOALS_FILENAME), &bytes)
