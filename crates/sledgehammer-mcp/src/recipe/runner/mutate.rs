@@ -3,8 +3,8 @@
 //! The address holds what the screen shows, or the check says so: read the value at the
 //! address (the recorder's `read`) and on screen (an agreed `read_screen`), write a test
 //! value, wait until the screen shows it, put the original back, read it back and see the
-//! screen show it again. A pass is semantic, observed evidence (the `live_mutation`
-//! replication, attested `tool:mcp-live-mutation`).
+//! screen show it again. The tool records the outcome as a `live_mutation` replication.
+//! The judge treats the log as an assertion, even with a tool attestation.
 //!
 //! **Restored every time.** From the moment the test value may be in the game, every way
 //! out of the step restores first, through the game's own link and not through the

@@ -215,7 +215,7 @@ fn judge_counts_legacy_tool_roads_and_lists_legacy_claims_as_asserted() {
 #[test]
 fn a_log_without_live_mutation_loads_beside_one_that_has_it() {
     // The old log, and one line of the new strategy appended: both load, the old rows keep
-    // their strategies, and the new one is a semantic observed road only when a tool wrote it.
+    // their strategies, and even a tool's mutation record remains an assertion.
     let (raw, old) = load_replications();
     assert!(old
         .iter()
@@ -232,7 +232,8 @@ fn a_log_without_live_mutation_loads_beside_one_that_has_it() {
     assert_eq!(rows.len(), old.len() + 1);
     assert_eq!(rows[..old.len()], old[..]);
     let new = rows.last().unwrap();
-    assert_eq!(classify_replication(new), RoadClass::SemanticObserved);
+    assert!(new.attested_by.is_some());
+    assert_eq!(classify_replication(new), RoadClass::Asserted);
     // The same record without its attestation is only a claim.
     let mut claimed = new.clone();
     claimed.attested_by = None;
