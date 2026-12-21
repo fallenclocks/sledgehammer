@@ -16,37 +16,67 @@ use sledgehammer_autopilot::{
 
 mod discovery;
 
-use crate::goals_server::{offline_tools, GoalsConfig, GoalsServer};
+use crate::goals_server::{
+    offline_tools, GoalsConfig, GoalsServer, LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTED_PRIVACY_NOTICE,
+};
 
 /// Directory mode has no project, live, or backend options.
 pub const USAGE: &str =
-    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--client-config codex|claude|gemini|antigravity|generic]";
+    "sledgehammer-mcp --game-dir <folder> [--exe <game.exe>] [--workspace <base>] [--local-context] [--client-config codex|claude|gemini|antigravity|generic]";
 const INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. When ready, use game_focus for a private question or goal ID, game_inventory for capability pages and game_module for companion-only evidence. All ordinary goal tools use the main EXE only. Never transfer a companion RVA to a goal. Reconnect if stale. Then follow the next goal guidance using goals_list, goal_brief and the listed evidence tools. Call game_start {} again to refresh. Stop on pause or stop. Offline and redacted only. Never launch the game, use live tools or approve goals. Only the owner can approve.";
+const LOCAL_CONTEXT_INSTRUCTIONS: &str = "Call game_start {} first. While preparing, wait and retry game_start {}. If needs_exe, page through choices with game_start {candidate_offset: next_offset} and ask the owner which listed relative exe to select and pass it to game_start. Local dev context is ON (--local-context): game strings, RTTI class names, and registry names are visible, and decompile_target, plan_live_check, and export_preview are enabled. Use game_focus for a question or goal ID, game_inventory for capability pages, and game_module for companion-only search and inspection. All ordinary goal tools use the main EXE only; never transfer a companion RVA to a goal. Reconnect if stale. Follow next_goals with goals_list, goal_brief, anchor_search, function_inspect, struct_slice, and decompile_target (when a local Ghidra toolchain is installed), then verify_candidates, run_replication, and judge_goal. Use plan_live_check to prepare live verification steps for the owner. Call game_start {} again to refresh. Stop on pause or stop. Offline only: never launch the game or approve goals; only the owner can approve.";
 const STRATEGIES: [&str; 3] = ["struct_slice", "orthogonal_signature", "rival_elimination"];
+const LOCAL_STRATEGIES: [&str; 4] = [
+    "struct_slice",
+    "orthogonal_signature",
+    "rival_elimination",
+    "ghidra_pcode",
+];
 
-fn tools() -> Value {
+fn tools(local_context: bool) -> Value {
     let mut tools = vec![json!({
-        "name": "game_start", "description": INSTRUCTIONS,
+        "name": "game_start", "description": if local_context { LOCAL_CONTEXT_INSTRUCTIONS } else { INSTRUCTIONS },
         "inputSchema": {"type":"object", "properties": {
             "candidate_offset":{"type":"integer","minimum":0,"description":"After needs_exe, use next_offset for another page, or 0 for the first page. Omit exe."},
             "exe":{"type":"string","minLength":1,"description":"Relative executable option returned by needs_exe."}
         }, "additionalProperties":false}
     })];
-    tools.extend(discovery::tools());
-    for mut tool in offline_tools(true) {
-        match tool["name"].as_str().unwrap_or_default() {
-            "goals_list" | "anchor_search" | "function_inspect" | "struct_slice" => {}
-            "goal_brief" => tool["description"] = json!("Inspect prerequisites, candidate addresses, evidence IDs and attestations, verification status, and starting anchors. Private notes and signatures are omitted."),
-            "propose_candidate" => tool["description"] = json!("Attach a candidate, cited evidence and counterevidence to a goal as your claim. Omit signatures for automatic synthesis. Adds evidence without replacing it and never approves the goal."),
-            "verify_candidates" => tool["description"] = json!("Verify one goal_id against the selected executable, or omit goal_id to verify all candidates. Returns counts, resolved values, and pass or hold status."),
-            "judge_goal" => tool["description"] = json!("Evaluate one goal or all open goals. Each judgement includes the readiness tier, semantic check status, request eligibility and suggested offline run_replication calls."),
-            "request_approval" => tool["description"] = json!("Ask the owner to review a goal. Returns a queued request ID or a bounced outcome with next steps. Never approves a goal."),
-            "check_approvals" => tool["description"] = json!("List queue counts, request IDs, goal IDs, tiers and owner decision outcomes without private notes."),
-            "run_replication" => {
-                tool["inputSchema"]["properties"]["strategy"]["enum"] = json!(STRATEGIES);
-                tool["description"] = json!("Run and record a built-in offline check against the goal candidate and selected executable.");
+    tools.extend(discovery::tools(local_context));
+    for mut tool in offline_tools(!local_context) {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if local_context {
+            match name {
+                "goals_list" | "goal_brief" | "anchor_search" | "function_inspect"
+                | "struct_slice" | "propose_candidate" | "verify_candidates" | "judge_goal"
+                | "request_approval" | "check_approvals" | "plan_live_check" | "export_preview" => {
+                }
+                "decompile_target" => {
+                    // Folder mode relies on the owner's managed/env Ghidra toolchain and
+                    // refuses caller-supplied executable directory overrides.
+                    if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+                        props.remove("tools_dir");
+                    }
+                }
+                "run_replication" => {
+                    tool["inputSchema"]["properties"]["strategy"]["enum"] = json!(LOCAL_STRATEGIES);
+                }
+                _ => continue,
             }
-            _ => continue,
+        } else {
+            match name {
+                "goals_list" | "anchor_search" | "function_inspect" | "struct_slice" => {}
+                "goal_brief" => tool["description"] = json!("Inspect prerequisites, candidate addresses, evidence IDs and attestations, verification status, and starting anchors. Private notes and signatures are omitted."),
+                "propose_candidate" => tool["description"] = json!("Attach a candidate, cited evidence and counterevidence to a goal as your claim. Omit signatures for automatic synthesis. Adds evidence without replacing it and never approves the goal."),
+                "verify_candidates" => tool["description"] = json!("Verify one goal_id against the selected executable, or omit goal_id to verify all candidates. Returns counts, resolved values, and pass or hold status."),
+                "judge_goal" => tool["description"] = json!("Evaluate one goal or all open goals. Each judgement includes the readiness tier, semantic check status, request eligibility and suggested offline run_replication calls."),
+                "request_approval" => tool["description"] = json!("Ask the owner to review a goal. Returns a queued request ID or a bounced outcome with next steps. Never approves a goal."),
+                "check_approvals" => tool["description"] = json!("List queue counts, request IDs, goal IDs, tiers and owner decision outcomes without private notes."),
+                "run_replication" => {
+                    tool["inputSchema"]["properties"]["strategy"]["enum"] = json!(STRATEGIES);
+                    tool["description"] = json!("Run and record a built-in offline check against the goal candidate and selected executable.");
+                }
+                _ => continue,
+            }
         }
         tools.push(tool);
     }
@@ -63,10 +93,11 @@ struct Active {
     ready: ReadyGame,
     goals: GoalsServer,
     fence: Fence,
+    local_context: bool,
 }
 
 impl Active {
-    fn open(ready: ReadyGame) -> Result<Self, &'static str> {
+    fn open(ready: ReadyGame, local_context: bool) -> Result<Self, &'static str> {
         let lock = ready
             .run_dir
             .try_lock_mcp()
@@ -75,8 +106,13 @@ impl Active {
         let game = &ready.mission.game;
         let mut config = GoalsConfig::offline(game.project.clone());
         config.exe_path = Some(game.exe.clone());
-        config.redact = true;
-        let goals = GoalsServer::open(config).map_err(|_| FAILED)?;
+        config.install = Some(ready.mission.install_root());
+        config.redact = !local_context;
+        let mut goals = GoalsServer::open(config).map_err(|_| FAILED)?;
+        let live_verdict = ready.live_handoff_verdict();
+        goals
+            .workspace
+            .set_probes_refused(live_verdict.refused_because());
         let fence = Fence::new(
             &ready.mission,
             &ready.recon,
@@ -87,6 +123,7 @@ impl Active {
             ready,
             goals,
             fence,
+            local_context,
         })
     }
 
@@ -124,10 +161,15 @@ impl Active {
                 "Provide a non-empty goal_id from goals_list, or omit it to verify all candidates.",
             );
         }
+        let allowed_strategies: &[&str] = if self.local_context {
+            &LOCAL_STRATEGIES
+        } else {
+            &STRATEGIES
+        };
         if name == "run_replication"
             && !args["strategy"]
                 .as_str()
-                .is_some_and(|s| STRATEGIES.contains(&s))
+                .is_some_and(|s| allowed_strategies.contains(&s))
         {
             return error("Choose a listed offline replication strategy.");
         }
@@ -138,6 +180,9 @@ impl Active {
             return error("Offline protections refused this call. Choose different evidence.");
         }
         let mut result = self.goals.run_tool(params);
+        if self.local_context {
+            return result;
+        }
         if result["isError"] == true {
             // Filesystem errors and arbitrary invalid values can contain private
             // paths or game text. Only relay known validation diagnostics.
@@ -199,6 +244,7 @@ pub struct GameServer {
     root: PathBuf,
     exe: Option<PathBuf>,
     workspace: Option<PathBuf>,
+    local_context: bool,
     tools: Value,
     initialize: Option<Value>,
     pending: Option<Receiver<Outcome>>,
@@ -224,17 +270,32 @@ impl GameServer {
         let mut exe = None;
         let mut workspace = None;
         let mut client = None;
-        for pair in rest.chunks(2) {
-            let [flag, value] = pair else {
-                return Err(USAGE);
-            };
-            if !valid(value) {
-                return Err(USAGE);
-            }
+        let mut local_context = false;
+        let mut it = rest.iter();
+        while let Some(flag) = it.next() {
             match flag.as_str() {
-                "--client-config" if client.is_none() => client = Some(value.as_str()),
-                "--exe" if exe.is_none() => exe = Some(PathBuf::from(value)),
-                "--workspace" if workspace.is_none() => workspace = Some(PathBuf::from(value)),
+                "--local-context" if !local_context => local_context = true,
+                "--client-config" if client.is_none() => {
+                    let value = it.next().ok_or(USAGE)?;
+                    if !valid(value) {
+                        return Err(USAGE);
+                    }
+                    client = Some(value.as_str());
+                }
+                "--exe" if exe.is_none() => {
+                    let value = it.next().ok_or(USAGE)?;
+                    if !valid(value) {
+                        return Err(USAGE);
+                    }
+                    exe = Some(PathBuf::from(value));
+                }
+                "--workspace" if workspace.is_none() => {
+                    let value = it.next().ok_or(USAGE)?;
+                    if !valid(value) {
+                        return Err(USAGE);
+                    }
+                    workspace = Some(PathBuf::from(value));
+                }
                 _ => return Err(USAGE),
             }
         }
@@ -242,7 +303,8 @@ impl GameServer {
             let base = workspace
                 .as_deref()
                 .unwrap_or_else(|| Path::new(DEFAULT_WORKSPACE));
-            let config = client_config(client, Path::new(root), exe.as_deref(), base)?;
+            let config =
+                client_config(client, Path::new(root), exe.as_deref(), base, local_context)?;
             println!("{config}");
             return Ok(None);
         }
@@ -250,7 +312,8 @@ impl GameServer {
             root: root.into(),
             exe,
             workspace,
-            tools: tools(),
+            local_context,
+            tools: tools(local_context),
             initialize: None,
             pending: None,
             active: None,
@@ -269,8 +332,18 @@ impl GameServer {
                     active.goals.handle(msg);
                 }
                 let mut init = crate::initialize(params, "game-dir", &self.tools);
-                init["instructions"] = json!(INSTRUCTIONS);
-                init["serverInfo"]["redacted"] = json!(true);
+                init["instructions"] = json!(if self.local_context {
+                    LOCAL_CONTEXT_INSTRUCTIONS
+                } else {
+                    INSTRUCTIONS
+                });
+                init["serverInfo"]["redacted"] = json!(!self.local_context);
+                init["serverInfo"]["local_context"] = json!(self.local_context);
+                init["serverInfo"]["privacy_notice"] = json!(if self.local_context {
+                    LOCAL_CONTEXT_PRIVACY_NOTICE
+                } else {
+                    REDACTED_PRIVACY_NOTICE
+                });
                 init["serverInfo"]["live_active"] = json!(false);
                 init
             }
@@ -392,6 +465,7 @@ impl GameServer {
             let root = self.root.clone();
             let exe = self.exe.clone();
             let workspace = self.workspace.clone();
+            let local_context = self.local_context;
             let digest = self.summary["installation_digest"].as_str().map(str::to_owned);
             std::thread::spawn(move || {
                 let outcome = prepare_page_pinned(&root, exe.as_deref(), workspace.as_deref(), offset, digest.as_deref())
@@ -402,7 +476,10 @@ impl GameServer {
                     })
                     .map(|p| Prepared {
                         summary: p.summary,
-                        active: p.ready.map(Active::open).transpose(),
+                        active: p
+                            .ready
+                            .map(|ready| Active::open(ready, local_context))
+                            .transpose(),
                     });
                 let _ = tx.send(outcome);
             });
@@ -487,6 +564,26 @@ impl GameServer {
             );
             return success(&halted);
         }
+        if self.local_context && self.summary["status"] == "ready" {
+            if let Some(active) = &self.active {
+                let mut enriched = self.summary.clone();
+                let verdict = active.ready.live_handoff_verdict();
+                enriched["local_context"] = json!(true);
+                enriched["live_handoff"] = json!({
+                    "eligible": verdict.allowed,
+                    "refusals": verdict.refusals,
+                    "conditions": verdict.conditions,
+                    "matched_packs": active.ready.recon.identify.applies,
+                    "title": active.ready.recon.title,
+                    "next_step": if verdict.allowed {
+                        "Call plan_live_check for any gameplay goal to prepare a live watchpoint or action-trace recipe, then ask the owner to start a live session using the CLI local.live_handoff commands."
+                    } else {
+                        "Live probes are refused for this build by the single-player or engine-pack safety gate. Stay offline."
+                    },
+                });
+                return success(&enriched);
+            }
+        }
         success(&self.summary)
     }
 }
@@ -506,6 +603,7 @@ fn client_config(
     root: &Path,
     exe: Option<&Path>,
     workspace: &Path,
+    local_context: bool,
 ) -> Result<String, &'static str> {
     let absolute =
         |path: &Path| std::path::absolute(path).map_err(|_| "Cannot resolve launch path.");
@@ -528,6 +626,9 @@ fn client_config(
     if let Some(exe) = exe {
         // A relative choice is interpreted under the installation by prepare.
         args.extend(["--exe".to_owned(), safe(exe)?]);
+    }
+    if local_context {
+        args.push("--local-context".to_owned());
     }
     let mut entry = json!({"command":command,"args":args});
     match client {
@@ -752,7 +853,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let prepared = prepare(&root, None, Some(&workspace)).unwrap();
-        let active = Active::open(prepared.ready.unwrap()).unwrap();
+        let active = Active::open(prepared.ready.unwrap(), false).unwrap();
         let run = active.ready.run_dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         server.pending = Some(rx);

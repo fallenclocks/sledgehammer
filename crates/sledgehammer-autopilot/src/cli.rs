@@ -36,7 +36,7 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
-  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--json]
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--local-context] [--json]
           prepare a private offline goals project and print next steps
           default .sledgehammer-local/games under the current directory
           when inside the install, set --workspace to a folder outside it
@@ -156,6 +156,7 @@ struct Opts {
     check: bool,
     rates: bool,
     json: bool,
+    local_context: bool,
     key: Option<PathBuf>,
     lead: Option<String>,
     effort: Option<String>,
@@ -209,6 +210,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--check" => o.check = true,
             "--rates" => o.rates = true,
             "--json" => o.json = true,
+            "--local-context" => o.local_context = true,
             "--key" => o.key = Some(PathBuf::from(value()?)),
             "--lead" => o.lead = Some(value()?),
             "--effort" => o.effort = Some(value()?),
@@ -283,7 +285,7 @@ fn game(args: &[String]) -> Result<i32, String> {
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
-        if flag != "--json"
+        if !matches!(flag.as_str(), "--json" | "--local-context")
             && items
                 .next()
                 .is_none_or(|v| v.is_empty() || v.starts_with("--"))
@@ -297,6 +299,7 @@ fn game(args: &[String]) -> Result<i32, String> {
             "--exe",
             "--workspace",
             "--json",
+            "--local-context",
             "--candidate-offset",
             "--question",
         ],
@@ -318,9 +321,10 @@ fn game(args: &[String]) -> Result<i32, String> {
     )?;
     let mut output = prep.summary;
     let mut diagnostics = Vec::new();
-    if let Some(mcp) = game_program("sledgehammer-mcp", &mut diagnostics) {
+    let mcp = game_program("sledgehammer-mcp", &mut diagnostics);
+    if let Some(ref mcp_bin) = mcp {
         let mut argv = vec![
-            mcp,
+            mcp_bin.clone(),
             "--game-dir".into(),
             Path::new(root)
                 .canonicalize()
@@ -330,6 +334,9 @@ fn game(args: &[String]) -> Result<i32, String> {
         ];
         if let Some(selected) = output["selected"].as_str() {
             argv.extend(["--exe".into(), selected.into()]);
+        }
+        if opts.local_context {
+            argv.push("--local-context".into());
         }
         let base = opts
             .workspace
@@ -350,31 +357,105 @@ fn game(args: &[String]) -> Result<i32, String> {
                 .ok_or("game tools already active")?;
             ready.require_active()?;
             let mut config = GoalWorkspaceConfig::offline(game.project.clone());
-            config.redact = true;
+            config.redact = !opts.local_context;
             config.exe_path = Some(game.exe.clone());
             let mut workspace = GoalWorkspace::open(config)?;
-            output["focus"] = ready.focus(&mut workspace, &question)?;
+            output["focus"] =
+                ready.focus_with_context(&mut workspace, &question, opts.local_context)?;
             crate::game::refresh_summary(&mut output, &ready)?;
         }
         let id = output["focus"]["goal_id"]
             .as_str()
-            .or_else(|| output["next_goals"][0]["id"].as_str());
-        if let Some(id) = id.filter(|_| output["status"] == "ready") {
-            if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
-                output["next_argv"] = json!([
-                    discover,
-                    "goals",
-                    "brief",
-                    "--project",
-                    game.project,
-                    "--exe",
-                    game.exe,
-                    "--goal",
-                    id,
-                    "--redact",
-                    "--json"
-                ]);
+            .or_else(|| output["next_goals"][0]["id"].as_str())
+            .map(str::to_owned);
+        if output["status"] == "ready" {
+            output["local"]["local_context"] = json!(opts.local_context);
+            if let Some(id) = id {
+                if let Some(discover) = game_program("sledgehammer-discover", &mut diagnostics) {
+                    let mut next = vec![
+                        discover,
+                        "goals".into(),
+                        "brief".into(),
+                        "--project".into(),
+                        game.project.display().to_string(),
+                        "--exe".into(),
+                        game.exe.display().to_string(),
+                        "--goal".into(),
+                        id,
+                    ];
+                    if !opts.local_context {
+                        next.push("--redact".into());
+                    }
+                    next.push("--json".into());
+                    output["next_argv"] = json!(next);
+                }
             }
+            let install_root = ready.mission.install_root();
+            if let Some(ref mcp_bin) = mcp {
+                let mut goals_argv = vec![
+                    mcp_bin.clone(),
+                    "--goals-project".into(),
+                    game.project.display().to_string(),
+                    "--exe".into(),
+                    game.exe.display().to_string(),
+                    "--install".into(),
+                    install_root.display().to_string(),
+                ];
+                if !opts.local_context {
+                    goals_argv.push("--redact".into());
+                }
+                output["local"]["goals_mcp_argv"] = json!(goals_argv);
+            }
+            let live = ready.live_handoff_verdict();
+            let mut live_handoff = json!({
+                "eligible": live.allowed,
+                "refusals": live.refusals,
+                "conditions": live.conditions,
+                "matched_packs": ready.recon.identify.applies,
+                "title": ready.recon.title,
+            });
+            if live.allowed {
+                if let Some(ref mcp_bin) = mcp {
+                    let mut live_argv = vec![
+                        mcp_bin.clone(),
+                        "--goals-project".into(),
+                        game.project.display().to_string(),
+                        "--exe".into(),
+                        game.exe.display().to_string(),
+                        "--install".into(),
+                        install_root.display().to_string(),
+                        "--live".into(),
+                    ];
+                    if !opts.local_context {
+                        live_argv.push("--redact".into());
+                    }
+                    live_handoff["live_mcp_argv"] = json!(live_argv);
+                }
+                live_handoff["recorder_hint"] = json!(format!(
+                    "Start a live watchpoint session with: pwsh -File scripts/live-session.ps1 -Exe \"{}\" -WatchOnly (or -AiSession for directed traces), then connect live_mcp_argv.",
+                    game.exe.display()
+                ));
+            }
+            if let Ok(self_bin) = std::env::current_exe() {
+                if let Ok(meta) = self_bin.symlink_metadata() {
+                    if self_bin.is_absolute()
+                        && meta.is_file()
+                        && !sledgehammer_discover::inventory::linked(&meta)
+                    {
+                        if let Some(bin) = self_bin.to_str() {
+                            live_handoff["autopilot_init_argv"] = json!([
+                                bin,
+                                "init",
+                                "--exe",
+                                game.exe.display().to_string(),
+                                "--project",
+                                game.project.display().to_string()
+                            ]);
+                        }
+                    }
+                }
+            }
+            output["local"]["live_handoff"] = live_handoff;
         }
     }
     if !diagnostics.is_empty() {

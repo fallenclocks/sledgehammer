@@ -4,6 +4,7 @@ mod managed;
 use serde_json::{json, Value};
 use sledgehammer_discover::{
     api_anchors::{build_api_anchors, ApiAnchorReport},
+    catalog::EntryName,
     cfg,
     engine_pack::identify::code_on_disk,
     flow,
@@ -480,6 +481,66 @@ impl Native {
             json!({"structural_context":inspection.context(&self.index,rva,globals.iter().copied()),"rva":rva,"origins":function.origins,"uncertain":function.uncertain(),"callers":callers,"callees":callees,"globals":globals,"api":api,"fields":fields,"verified":false}),
         )
     }
+
+    fn inspect_local(&self, rva: u32) -> Option<Value> {
+        let mut base = self.inspect(rva)?;
+        let strings: Vec<&str> = self
+            .index
+            .harvest
+            .catalog
+            .strings
+            .iter()
+            .filter(|s| s.uses.iter().any(|u| u.function == Some(Rva(rva))))
+            .map(|s| s.text.as_str())
+            .take(24)
+            .collect();
+        let mut vtable_slots = Vec::new();
+        for class in &self.index.harvest.catalog.classes {
+            for vt in &class.vtables {
+                for (slot, &target) in vt.slots.iter().enumerate() {
+                    if target == Rva(rva) {
+                        vtable_slots.push(json!({
+                            "class": class.name,
+                            "vtable_rva": format!("0x{:X}", vt.rva.0),
+                            "offset": vt.offset,
+                            "slot": slot,
+                        }));
+                        if vtable_slots.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+                if vtable_slots.len() >= 16 {
+                    break;
+                }
+            }
+            if vtable_slots.len() >= 16 {
+                break;
+            }
+        }
+        let mut registry_names = Vec::new();
+        for entry in self
+            .index
+            .harvest
+            .catalog
+            .registries
+            .iter()
+            .flat_map(|reg| &reg.entries)
+        {
+            if entry.target == Rva(rva) {
+                if let EntryName::Text(name) = &entry.name {
+                    registry_names.push(name.as_str());
+                    if registry_names.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        base["strings"] = json!(strings);
+        base["vtable_slots"] = json!(vtable_slots);
+        base["registry_names"] = json!(registry_names);
+        Some(base)
+    }
 }
 
 /// Immutable private indexes. Public responses never serialize a catalog or query.
@@ -627,6 +688,127 @@ impl ModuleReport {
     pub fn inspect(&self, module_id: &str, rva: u32) -> Option<Value> {
         let row = self.rows.iter().find(|r| r.id == module_id)?;
         let mut result = row.native.as_ref()?.inspect(rva)?;
+        result["module_id"] = json!(module_id);
+        result["module_sha256"] = json!(row.sha);
+        Some(result)
+    }
+
+    /// Local-context search of a companion native module: matches registry names,
+    /// RTTI class names, referenced strings, API categories, origins, and exact RVAs.
+    /// Keep outputs private; never call in redacted mode.
+    #[must_use]
+    pub fn search_local(&self, module_id: &str, query: &str, limit: usize) -> Option<Value> {
+        if query.len() > 256 {
+            return None;
+        }
+        let query = query.trim();
+        if query.is_empty() {
+            return self.search(module_id, query, limit);
+        }
+        let row = self.rows.iter().find(|r| r.id == module_id)?;
+        let native = row.native.as_ref()?;
+        let key = query.to_ascii_lowercase();
+        let limit = limit.min(PAGE);
+        let mut hits = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut truncated = false;
+        let mut push_hit = |rva: Rva, extra: (&str, Value)| -> bool {
+            let Some(f) = native.index.functions.get(&rva) else {
+                return false;
+            };
+            if !seen.insert(rva) {
+                return false;
+            }
+            if hits.len() >= limit {
+                return true;
+            }
+            let mut item = json!({
+                "rva": rva.0,
+                "origins": f.origins,
+                "uncertain": f.uncertain(),
+            });
+            item[extra.0] = extra.1;
+            hits.push(item);
+            false
+        };
+        let catalog = &native.index.harvest.catalog;
+        'registries: for entry in catalog.registries.iter().flat_map(|reg| &reg.entries) {
+            if let EntryName::Text(name) = &entry.name {
+                if name.to_ascii_lowercase().contains(&key)
+                    && push_hit(entry.target, ("registry", json!(name)))
+                {
+                    truncated = true;
+                    break 'registries;
+                }
+            }
+        }
+        if !truncated {
+            'classes: for class in &catalog.classes {
+                if !class.name.to_ascii_lowercase().contains(&key) {
+                    continue;
+                }
+                for vt in &class.vtables {
+                    for (slot, &target) in vt.slots.iter().enumerate() {
+                        if push_hit(
+                            target,
+                            ("class_slot", json!({"class": class.name, "slot": slot})),
+                        ) {
+                            truncated = true;
+                            break 'classes;
+                        }
+                    }
+                }
+            }
+        }
+        if !truncated {
+            'strings: for s in &catalog.strings {
+                if !s.text.to_ascii_lowercase().contains(&key) {
+                    continue;
+                }
+                let preview: String = s.text.chars().take(120).collect();
+                for owner in s.uses.iter().filter_map(|u| u.function) {
+                    if push_hit(owner, ("string", json!(preview))) {
+                        truncated = true;
+                        break 'strings;
+                    }
+                }
+            }
+        }
+        if !truncated {
+            if let Some(structural) = self.search(module_id, query, PAGE) {
+                if let Some(items) = structural["hits"].as_array() {
+                    for item in items {
+                        if let Some(rva) = item["rva"].as_u64().and_then(|v| u32::try_from(v).ok())
+                        {
+                            if seen.insert(Rva(rva)) {
+                                if hits.len() >= limit {
+                                    truncated = true;
+                                    break;
+                                }
+                                hits.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                if structural["truncated"] == true {
+                    truncated = true;
+                }
+            }
+        }
+        Some(json!({
+            "module_id": module_id,
+            "module_sha256": row.sha,
+            "hits": hits,
+            "truncated": truncated,
+        }))
+    }
+
+    /// Local-context inspection of a companion native function, adding referenced strings,
+    /// RTTI vtable slots, and registry names. Keep outputs private; never call in redacted mode.
+    #[must_use]
+    pub fn inspect_local(&self, module_id: &str, rva: u32) -> Option<Value> {
+        let row = self.rows.iter().find(|r| r.id == module_id)?;
+        let mut result = row.native.as_ref()?.inspect_local(rva)?;
         result["module_id"] = json!(module_id);
         result["module_sha256"] = json!(row.sha);
         Some(result)
@@ -890,5 +1072,53 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), link).unwrap();
         let report = discover(&d).analyze().unwrap().summary();
         assert_eq!(report["modules"][0]["status"], "linked");
+    }
+    #[test]
+    fn local_search_and_inspect_expose_names_while_redacted_stays_clean() {
+        let d = root();
+        let game = call_graph_game();
+        fs::write(d.path().join("gameLogic.dll"), &game.file).unwrap();
+        let report = discover(&d).analyze().unwrap();
+        // Redacted search refuses text queries against registries/classes/strings.
+        assert_eq!(
+            report.search("m01", "NATIVE_0", PAGE).unwrap()["hits"],
+            json!([])
+        );
+        // Local-context search finds registry, RTTI class, and string hits.
+        let reg_hits = report.search_local("m01", "NATIVE_0", PAGE).unwrap();
+        let first = &reg_hits["hits"][0];
+        assert_eq!(first["registry"], "NATIVE_0", "{reg_hits}");
+        let rva = u32::try_from(first["rva"].as_u64().unwrap()).unwrap();
+        let class_hits = report.search_local("m01", "Actor", PAGE).unwrap();
+        assert!(
+            class_hits["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h.get("class_slot").is_some()),
+            "{class_hits}"
+        );
+        let str_hits = report.search_local("m01", "spawn failed", PAGE).unwrap();
+        assert!(
+            str_hits["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h.get("string").is_some()),
+            "{str_hits}"
+        );
+        // Redacted inspect omits strings/vtable_slots/registry_names; local inspect includes them.
+        let redacted = report.inspect("m01", rva).unwrap();
+        assert!(redacted.get("strings").is_none());
+        assert!(redacted.get("vtable_slots").is_none());
+        assert!(redacted.get("registry_names").is_none());
+        let local = report.inspect_local("m01", rva).unwrap();
+        assert!(local["registry_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "NATIVE_0"));
+        assert!(local["strings"].is_array());
+        assert!(local["vtable_slots"].is_array());
     }
 }

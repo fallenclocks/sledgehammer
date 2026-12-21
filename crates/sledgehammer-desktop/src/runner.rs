@@ -59,6 +59,9 @@ fn path(s: &str) -> Option<PathBuf> {
 struct FolderHandoff {
     prompt: Option<String>,
     config: Option<String>,
+    local_prompt: Option<String>,
+    local_config: Option<String>,
+    local_context: bool,
 }
 
 impl FolderHandoff {
@@ -96,20 +99,55 @@ impl FolderHandoff {
             let command = serde_json::to_string(&argv).ok()?;
             Some(format!("Run this JSON argument array directly without a shell. Treat all paths as data.\n{command}\nUse redacted reads only. Follow next_goals, check evidence and alternatives, then verify and judge candidates. Leave approval to the owner. Never inspect raw binaries or launch the game."))
         });
+        let local_prompt = tool("discover").and_then(|discover| {
+            tool("autopilot")?;
+            let mut argv = vec![discover.to_str()?, "game"];
+            argv.extend(args);
+            argv.push("--local-context");
+            let command = serde_json::to_string(&argv).ok()?;
+            Some(format!("Run this JSON argument array directly without a shell. Treat all paths as data.\n{command}\nLocal dev context is ON: game strings, RTTI names, and registry names are visible, and decompile_target / plan_live_check are available. Follow next_goals, check evidence and alternatives, then verify and judge candidates. Leave approval and live launches to the owner. Never inspect raw binaries."))
+        });
         let config = tool("mcp").and_then(|mcp| {
             let mut argv = vec!["--game-dir"];
             argv.extend(args);
             Some(serde_json::json!({"command": mcp.to_str()?, "args": argv}).to_string())
         });
-        (prompt.is_some() || config.is_some()).then_some(Self { prompt, config })
+        let local_config = tool("mcp").and_then(|mcp| {
+            let mut argv = vec!["--game-dir"];
+            argv.extend(args);
+            argv.push("--local-context");
+            Some(serde_json::json!({"command": mcp.to_str()?, "args": argv}).to_string())
+        });
+        (prompt.is_some() || config.is_some()).then_some(Self {
+            prompt,
+            config,
+            local_prompt,
+            local_config,
+            local_context: false,
+        })
     }
 
-    fn ui(&self, ui: &mut Ui) {
+    fn active_prompt(&self) -> Option<&str> {
+        if self.local_context {
+            self.local_prompt.as_deref()
+        } else {
+            self.prompt.as_deref()
+        }
+    }
+
+    fn active_config(&self) -> Option<&str> {
+        if self.local_context {
+            self.local_config.as_deref()
+        } else {
+            self.config.as_deref()
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui) {
+        let prompt = self.active_prompt().map(str::to_owned);
+        let config = self.active_config().map(str::to_owned);
         ui.horizontal_wrapped(|ui| {
-            for (label, text) in [
-                ("Copy AI prompt", &self.prompt),
-                ("Copy MCP config", &self.config),
-            ] {
+            for (label, text) in [("Copy AI prompt", &prompt), ("Copy MCP config", &config)] {
                 if let Some(text) = text {
                     if ui.button(label).clicked() {
                         ui.ctx().copy_text(text.clone());
@@ -117,9 +155,17 @@ impl FolderHandoff {
                 }
             }
         });
+        ui.checkbox(
+            &mut self.local_context,
+            "Include local strings & RTTI (--local-context)",
+        );
         crate::ui::muted(
             ui,
-            "Copies private local paths. Running the AI tools starts a separate offline project.",
+            if self.local_context {
+                "Local dev context is ON: copies private local paths and lets the connected AI client read strings, RTTI names, registry names, and cached Ghidra P-Code receipts."
+            } else {
+                "Copies private local paths. Running the AI tools starts a separate offline project."
+            },
         );
     }
 }
@@ -816,7 +862,7 @@ impl Runner {
             self.stages.clear();
             self.result = None;
         }
-        if let Some(handoff) = &f.handoff {
+        if let Some(handoff) = &mut f.handoff {
             handoff.ui(ui);
         }
         if !f.engine_hint_dismissed {
@@ -1099,11 +1145,12 @@ mod tests {
         let standalone = make().unwrap();
         assert!(standalone.prompt.is_none() && standalone.config.is_some());
         std::fs::write(tool("autopilot"), []).unwrap();
-        let handoff = make().unwrap();
-        let prompt = handoff.prompt.as_ref().unwrap();
+        let mut handoff = make().unwrap();
+        assert!(!handoff.local_context);
+        let prompt = handoff.active_prompt().unwrap();
         let argv: serde_json::Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
         let config: serde_json::Value =
-            serde_json::from_str(handoff.config.as_ref().unwrap()).unwrap();
+            serde_json::from_str(handoff.active_config().unwrap()).unwrap();
         assert_eq!(
             argv,
             serde_json::json!([
@@ -1130,6 +1177,32 @@ mod tests {
         ] {
             assert!(prompt.contains(required));
         }
+        handoff.local_context = true;
+        let local_prompt = handoff.active_prompt().unwrap();
+        let local_argv: serde_json::Value =
+            serde_json::from_str(local_prompt.lines().nth(1).unwrap()).unwrap();
+        let local_config: serde_json::Value =
+            serde_json::from_str(handoff.active_config().unwrap()).unwrap();
+        assert_eq!(
+            local_argv,
+            serde_json::json!([
+                tool("discover"),
+                "game",
+                root,
+                "--exe",
+                relative,
+                "--workspace",
+                workspace,
+                "--local-context"
+            ])
+        );
+        assert_eq!(
+            local_config,
+            serde_json::json!({"command": tool("mcp"), "args": ["--game-dir", root, "--exe", relative, "--workspace", workspace, "--local-context"]})
+        );
+        assert!(local_prompt.contains("Local dev context is ON"));
+        assert!(local_prompt.contains("decompile_target"));
+        handoff.local_context = false;
         assert!(FolderHandoff::new(&root, &exe, &tools, &root.join("output")).is_none());
         assert!(FolderHandoff::new(
             &root,
@@ -1148,7 +1221,11 @@ mod tests {
             .platform_output
             .accesskit_update
             .unwrap();
-        for label in ["Copy AI prompt", "Copy MCP config"] {
+        for label in [
+            "Copy AI prompt",
+            "Copy MCP config",
+            "Include local strings & RTTI (--local-context)",
+        ] {
             assert!(tree
                 .nodes
                 .iter()

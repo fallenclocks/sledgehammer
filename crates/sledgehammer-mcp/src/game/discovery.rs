@@ -2,11 +2,16 @@
 use super::{error, success, Active};
 use serde_json::{json, Value};
 
-pub(super) fn tools() -> [Value; 3] {
+pub(super) fn tools(local_context: bool) -> [Value; 3] {
+    let module_desc = if local_context {
+        "Search a listed native companion by registry name, RTTI class, string, role, API, origin or address, or inspect a numeric RVA (returns strings, vtable slots, and registry names in local-context mode). Pass module_sha256 to pin the module. Omit query to list functions. Results belong only to that companion and cannot be used as main EXE addresses."
+    } else {
+        "Search a listed native companion by role, API, origin or address, or inspect a numeric RVA. Pass module_sha256 to pin the module. Omit query to list functions. Results belong only to that companion and cannot be used as main EXE addresses."
+    };
     [
         json!({"name":"game_focus","description":"Focus a goal ID or private single-line question (up to 512 bytes). May create a local goal. Review rivals and abstentions before proposing a main EXE candidate.",
             "inputSchema":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":512}},"required":["question"],"additionalProperties":false}}),
-        json!({"name":"game_module","description":"Search a listed native companion by role, API, origin or address, or inspect a numeric RVA. Pass module_sha256 to pin the module. Omit query to list functions. Results belong only to that companion and cannot be used as main EXE addresses.",
+        json!({"name":"game_module","description":module_desc,
             "inputSchema":{"type":"object","properties":{
                 "module_id":{"type":"string","minLength":1},
                 "module_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
@@ -31,7 +36,10 @@ impl Active {
         let Some(question) = args["question"].as_str() else {
             return error("Provide a question or goal ID.");
         };
-        match self.ready.focus(&mut self.goals.workspace, question) {
+        match self
+            .ready
+            .focus_with_context(&mut self.goals.workspace, question, self.local_context)
+        {
             Ok(report) => success(&report),
             Err(_) => error("Cannot focus this goal. Use a known goal ID or a single-line question of up to 512 bytes and check game_start {}."),
         }
@@ -56,7 +64,13 @@ impl Active {
             }
             rva.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
-                .and_then(|rva| modules.inspect(id, rva))
+                .and_then(|rva| {
+                    if self.local_context {
+                        modules.inspect_local(id, rva)
+                    } else {
+                        modules.inspect(id, rva)
+                    }
+                })
         } else {
             let Some(limit @ 1..=32) = number(args, "limit", 16) else {
                 return error("Use a limit between 1 and 32.");
@@ -66,7 +80,11 @@ impl Active {
                 Some(Value::String(s)) if s.len() <= 256 && !s.chars().any(char::is_control) => s,
                 _ => return error("Use a single-line query of up to 256 bytes."),
             };
-            modules.search(id, query, limit)
+            if self.local_context {
+                modules.search_local(id, query, limit)
+            } else {
+                modules.search(id, query, limit)
+            }
         };
         match result {
             Some(data) => success(&data),
