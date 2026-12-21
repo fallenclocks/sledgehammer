@@ -597,6 +597,22 @@ pub struct SimState {
     pub canary_disarm_fails: bool,
     /// When true, the first `play` while canaries are armed switches the screen to `alert` (hazard).
     pub canary_hazard_on_play: bool,
+    /// Simulated Stage-0 boot canary counts reported in `status.boot_canary_counts`.
+    pub boot_canary_counts: Vec<(u32, u64)>,
+    /// Simulated `probe_table` replies keyed by RVA (`(entries_scanned, non_null_ptrs, module_ptrs, named_entries)`).
+    pub sim_tables: std::collections::BTreeMap<u32, (u32, u32, u32, u32)>,
+    /// Simulated `probe_memory` replies keyed by RVA (values returned; mutated on `action` when `sim_field_action` matches).
+    pub sim_fields: std::collections::BTreeMap<u32, Vec<f64>>,
+    /// Optional `(action_id, rva, delta)` added to `sim_fields[rva][0]` when `action_id` is played.
+    pub sim_field_action: Option<(String, u32, f64)>,
+    /// Currently armed simulated behavioral hook probe `(rva, mode, value)`.
+    pub probe_armed: Option<(u32, &'static str, u64)>,
+    /// Simulated captured `RCX` pointer reported by `probe_read` in `capture_rcx` mode.
+    pub probe_sim_rcx: u64,
+    /// Simulated hit count reported by `probe_read`.
+    pub probe_sim_hits: u64,
+    /// When true, `probe_disarm` fails (tests stop-flag latch).
+    pub probe_disarm_fails: bool,
     trace_dir: PathBuf,
     trace_stem: String,
     /// The fake launcher's control folder: `end` there makes it exit; it writes
@@ -647,6 +663,14 @@ impl SimState {
             canary_background_hits: 60,
             canary_disarm_fails: false,
             canary_hazard_on_play: false,
+            boot_canary_counts: Vec::new(),
+            sim_tables: std::collections::BTreeMap::new(),
+            sim_fields: std::collections::BTreeMap::new(),
+            sim_field_action: None,
+            probe_armed: None,
+            probe_sim_rcx: 0x0000_019A_4400_1200,
+            probe_sim_hits: 5,
+            probe_disarm_fails: false,
             trace_dir,
             trace_stem,
             launcher,
@@ -909,6 +933,11 @@ impl SimState {
             "exe_sha256": self.exe.sha256,
             "watching": !self.specs.is_empty(),
             "canary_armed": self.canary_armed.len(),
+            "boot_canary_counts": self
+                .boot_canary_counts
+                .iter()
+                .map(|&(rva, hits)| json!({ "rva": rva, "hits": hits }))
+                .collect::<Vec<_>>(),
             "session": {
                 "attachment_id": self.generation.to_string(),
                 "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
@@ -968,9 +997,29 @@ impl SimState {
                     .iter()
                     .find_map(|s| s.marker.clone())
                     .unwrap_or_default();
-                self.played.push(action.clone());
+                let pressed = script
+                    .steps
+                    .iter()
+                    .find_map(|s| s.press.clone())
+                    .unwrap_or_default();
+                self.played.push(if action.is_empty() {
+                    pressed.clone()
+                } else {
+                    action.clone()
+                });
                 let started = self.clock;
-                let took = effect(&action, self.screen);
+                let took = if !action.is_empty() {
+                    effect(&action, self.screen)
+                } else {
+                    match (pressed.to_ascii_uppercase().as_str(), self.screen) {
+                        ("M", "hud") if self.opts.action_trace => Some("map"),
+                        ("M", "map") => Some("hud"),
+                        ("B", "hud") => Some("shop"),
+                        ("B", "shop") => Some("hud"),
+                        ("ESC", _) => Some("hud"),
+                        _ => None,
+                    }
+                };
                 if let Some(to) = took {
                     match action.as_str() {
                         "spend" => self.spend(),
@@ -981,6 +1030,15 @@ impl SimState {
                         _ => {}
                     }
                     self.screen = to;
+                }
+                if let Some((ref act, rva, delta)) = self.sim_field_action {
+                    if act == &action {
+                        if let Some(vals) = self.sim_fields.get_mut(&rva) {
+                            if let Some(first) = vals.first_mut() {
+                                *first += delta;
+                            }
+                        }
+                    }
                 }
                 if self.opts.action_trace {
                     // The marker where the script writes it; the play runs on the clock.
@@ -1213,6 +1271,84 @@ impl SimState {
                 self.canary_hits.clear();
                 self.canary_primed = false;
                 Ok(json!({ "armed": 0 }))
+            }
+            "probe_table" => {
+                let rva = req
+                    .get("rva")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("probe_table requires u32 rva")?;
+                let (scanned, non_null, mod_ptrs, named) =
+                    self.sim_tables.get(&rva).copied().unwrap_or((0, 0, 0, 0));
+                Ok(json!({
+                    "base_valid": scanned > 0,
+                    "entries_scanned": scanned,
+                    "non_null_ptrs": non_null,
+                    "module_ptrs": mod_ptrs,
+                    "named_entries": named,
+                }))
+            }
+            "probe_memory" => {
+                let rva = req
+                    .get("rva")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("probe_memory requires u32 rva")?;
+                let count = req.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let vals = self
+                    .sim_fields
+                    .get(&rva)
+                    .ok_or_else(|| format!("no simulated field at {rva:#x}"))?;
+                if vals.len() < count {
+                    return Err(format!(
+                        "simulated field at {rva:#x} has {} elements, requested {count}",
+                        vals.len()
+                    ));
+                }
+                Ok(json!({
+                    "resolved": true,
+                    "count": count,
+                    "values": &vals[..count],
+                }))
+            }
+            "probe_arm_capture" => {
+                let rva = req
+                    .get("rva")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("probe_arm_capture requires u32 rva")?;
+                self.probe_armed = Some((rva, "capture_rcx", self.probe_sim_rcx));
+                Ok(json!({ "armed": true, "mode": "capture_rcx", "rva": rva }))
+            }
+            "probe_arm_return" => {
+                let rva = req
+                    .get("rva")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("probe_arm_return requires u32 rva")?;
+                let value = req
+                    .get("value")
+                    .and_then(Value::as_u64)
+                    .ok_or("probe_arm_return requires u64 value")?;
+                self.probe_armed = Some((rva, "return_override", value));
+                Ok(json!({ "armed": true, "mode": "return_override", "rva": rva }))
+            }
+            "probe_read" => {
+                let (rva, mode, value) = self.probe_armed.ok_or("no behavioral probe armed")?;
+                Ok(json!({
+                    "rva": rva,
+                    "mode": mode,
+                    "hits": self.probe_sim_hits,
+                    "value": value,
+                    "value_nonzero": value != 0,
+                }))
+            }
+            "probe_disarm" => {
+                if self.probe_disarm_fails {
+                    return Err("simulated probe disarm failure".into());
+                }
+                self.probe_armed = None;
+                Ok(json!({ "armed": false }))
             }
             "hits" => {
                 if !self.watched_once {

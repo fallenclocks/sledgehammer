@@ -108,6 +108,15 @@ pub mod tool_names {
     /// MCP `run_recipe`, `canary`: passive execution canary verified differential or cadence
     /// firing on the candidate function against rivals and negative controls, then disarmed.
     pub const MCP_LIVE_CANARY: &str = "mcp-live-canary";
+    /// MCP `run_recipe`, `verify_table`: read-only live structural verification of a registry
+    /// table, vtable, or RTTI descriptor array (`RoadClass::SemanticSelfDescribing`).
+    pub const MCP_LIVE_TABLE_VERIFY: &str = "mcp-live-table-verify";
+    /// MCP `run_recipe`, `probe_field`: read-only live pointer-chain / scalar invariant check
+    /// (`RoadClass::SemanticObserved`).
+    pub const MCP_LIVE_FIELD_PROBE: &str = "mcp-live-field-probe";
+    /// MCP `run_recipe`, `verify_hook`: ephemeral reversible behavioral hook probe
+    /// (`capture_rcx` or `return_override`), always disarmed before returning.
+    pub const MCP_LIVE_HOOK_PROBE: &str = "mcp-live-hook-probe";
 }
 
 const MAX_NAME_CHARS: usize = 48;
@@ -463,7 +472,20 @@ pub fn evidence_road_class(kind: EvidenceKind, attested_by: Option<&Attestation>
         {
             RoadClass::SemanticObserved
         }
-        // No registry or pack verifier currently binds a semantic claim to a goal.
+        EvidenceKind::LiveRegistry
+            if attested_by.is_some_and(|a| {
+                !a.is_legacy() && a.name() == tool_names::MCP_LIVE_TABLE_VERIFY
+            }) =>
+        {
+            RoadClass::SemanticSelfDescribing
+        }
+        EvidenceKind::LiveFieldProbe
+            if attested_by.is_some_and(|a| {
+                !a.is_legacy() && a.name() == tool_names::MCP_LIVE_FIELD_PROBE
+            }) =>
+        {
+            RoadClass::SemanticObserved
+        }
         _ => RoadClass::Asserted,
     }
 }
@@ -491,6 +513,8 @@ pub fn replication_road_class(
         | ReplicationStrategy::LiveActionTrace
         | ReplicationStrategy::LiveMutation
         | ReplicationStrategy::LiveCanary
+        | ReplicationStrategy::LiveTableVerify
+        | ReplicationStrategy::LiveFieldProbe
         | ReplicationStrategy::LiveRegistryPack => RoadClass::Asserted,
     }
 }
@@ -688,7 +712,7 @@ mod tests {
         Attestation::tool("fixture-check", "1.2.3").unwrap()
     }
 
-    const ALL_KINDS: [EvidenceKind; 9] = [
+    const ALL_KINDS: [EvidenceKind; 10] = [
         EvidenceKind::StaticAnchor,
         EvidenceKind::GhidraPcode,
         EvidenceKind::EnginePackDisk,
@@ -698,9 +722,10 @@ mod tests {
         EvidenceKind::LiveRegistry,
         EvidenceKind::LiveDifferential,
         EvidenceKind::LiveCanary,
+        EvidenceKind::LiveFieldProbe,
     ];
 
-    const ALL_STRATEGIES: [ReplicationStrategy; 10] = [
+    const ALL_STRATEGIES: [ReplicationStrategy; 12] = [
         ReplicationStrategy::GhidraPcode,
         ReplicationStrategy::StructSlice,
         ReplicationStrategy::OrthogonalSignature,
@@ -710,6 +735,8 @@ mod tests {
         ReplicationStrategy::LiveRegistryPack,
         ReplicationStrategy::LiveMutation,
         ReplicationStrategy::LiveCanary,
+        ReplicationStrategy::LiveTableVerify,
+        ReplicationStrategy::LiveFieldProbe,
         ReplicationStrategy::CustomProbe,
     ];
 
@@ -929,6 +956,26 @@ mod tests {
         let legacy_canary = Attestation::tool(tool_names::MCP_LIVE_CANARY, LEGACY_VERSION).unwrap();
         assert_eq!(
             evidence_road_class(EvidenceKind::LiveCanary, Some(&legacy_canary)),
+            RoadClass::Asserted
+        );
+        let table_tool = Attestation::tool(tool_names::MCP_LIVE_TABLE_VERIFY, "0.1.0").unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveRegistry, Some(&table_tool)),
+            RoadClass::SemanticSelfDescribing
+        );
+        let legacy_table =
+            Attestation::tool(tool_names::MCP_LIVE_TABLE_VERIFY, LEGACY_VERSION).unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveRegistry, Some(&legacy_table)),
+            RoadClass::Asserted
+        );
+        let field_tool = Attestation::tool(tool_names::MCP_LIVE_FIELD_PROBE, "0.1.0").unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveFieldProbe, Some(&field_tool)),
+            RoadClass::SemanticObserved
+        );
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveFieldProbe, by),
             RoadClass::Asserted
         );
         assert_eq!(
@@ -1243,6 +1290,9 @@ mod tests {
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
             tool_names::MCP_LIVE_MUTATION,
             tool_names::MCP_LIVE_CANARY,
+            tool_names::MCP_LIVE_TABLE_VERIFY,
+            tool_names::MCP_LIVE_FIELD_PROBE,
+            tool_names::MCP_LIVE_HOOK_PROBE,
         ] {
             let current = Attestation::tool(name, env!("CARGO_PKG_VERSION")).unwrap();
             assert_eq!(Attestation::parse(&current.to_string()).unwrap(), current);

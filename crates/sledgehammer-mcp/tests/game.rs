@@ -857,6 +857,7 @@ fn local_context_exposes_names_decompile_and_live_handoff_while_keeping_fence() 
         "game_inventory",
         "decompile_target",
         "plan_live_check",
+        "live_prepare",
         "export_preview",
     ] {
         assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
@@ -954,9 +955,20 @@ fn local_context_exposes_names_decompile_and_live_handoff_while_keeping_fence() 
         assert!(!msg.contains("Goal tool failed. Check the listed argument schema"));
     }
 
-    // plan_live_check and export_preview work cleanly.
+    // plan_live_check, live_prepare, and export_preview work cleanly.
     let plan = client.checked("plan_live_check", json!({"goal_id":"core.save_load"}));
     assert_eq!(plan["live_allowed"], true, "{plan}");
+    let prepared = client.checked("live_prepare", json!({}));
+    assert_eq!(prepared["ready"], true, "{prepared}");
+    assert!(
+        std::path::Path::new(prepared["live_setup"]["mission_path"].as_str().unwrap()).is_file()
+    );
+    assert!(
+        std::path::Path::new(prepared["live_setup"]["profile_path"].as_str().unwrap()).is_file()
+    );
+    assert!(
+        std::path::Path::new(prepared["live_setup"]["directions_path"].as_str().unwrap()).is_file()
+    );
     let preview = client.checked("export_preview", json!({}));
     assert!(preview["approved_bindings"].is_array(), "{preview}");
     assert_eq!(preview["counts"]["exportable_approved"], 0, "{preview}");
@@ -986,6 +998,8 @@ fn local_context_exposes_names_decompile_and_live_handoff_while_keeping_fence() 
     assert_eq!(ac_ready["live_handoff"]["eligible"], false);
     let ac_plan = ac.checked("plan_live_check", json!({"goal_id":"core.save_load"}));
     assert_eq!(ac_plan["live_allowed"], false, "{ac_plan}");
+    let ac_prep = ac.call("live_prepare", json!({}));
+    assert_eq!(ac_prep["isError"], true, "{ac_prep}");
 }
 
 #[test]

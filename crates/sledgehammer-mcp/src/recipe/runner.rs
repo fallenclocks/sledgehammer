@@ -40,8 +40,11 @@ use crate::goals_server::GoalsServer;
 #[path = "action.rs"]
 mod action;
 mod canary;
+mod explore;
 mod harvest;
 mod mutate;
+mod verify_data;
+mod verify_hook;
 
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
@@ -473,10 +476,31 @@ impl Runner<'_> {
     /// then the way to `session.screen`.
     fn begin_pass(&mut self) -> Result<(), Stop> {
         let wait = if self.known { 0 } else { self.boot };
-        let read = self.read(wait, &[])?;
+        let mut read = self.read(wait, &[])?;
+        if !read.agreed && !self.d.boot_skip.is_empty() {
+            let skips: Vec<Action> = self
+                .d
+                .boot_skip
+                .iter()
+                .filter(|id| !self.never.contains(*id))
+                .filter_map(|id| self.d.action(id).cloned())
+                .collect();
+            for skip in &skips {
+                let _ = self.call("session_confirm", &json!({ "state": UNKNOWN }));
+                self.believed = None;
+                if let Ok(next_read) = self.act(skip) {
+                    read = next_read;
+                    if read.agreed {
+                        break;
+                    }
+                }
+            }
+        }
         if read.agreed {
-            self.call("session_confirm", &json!({ "state": read.state }))?;
-            self.believed = Some(read.state.clone());
+            if self.believed.as_deref() != Some(read.state.as_str()) {
+                self.call("session_confirm", &json!({ "state": read.state }))?;
+                self.believed = Some(read.state.clone());
+            }
         } else {
             self.believed = None;
         }
@@ -610,6 +634,7 @@ impl Runner<'_> {
                 self.note(path, s, found);
             }
             Step::Canary {
+                goal_id,
                 candidate_rva,
                 rivals,
                 mode,
@@ -623,6 +648,7 @@ impl Runner<'_> {
                 max_hits,
             } => {
                 let params = canary::CanaryParams {
+                    goal_id: goal_id.as_deref(),
                     candidate_rva: *candidate_rva,
                     rivals,
                     mode: *mode,
@@ -636,6 +662,84 @@ impl Runner<'_> {
                     max_hits: *max_hits,
                 };
                 let found = self.canary(path, s, &params)?;
+                self.note(path, s, found);
+            }
+            Step::VerifyTable {
+                goal_id,
+                candidate_rva,
+                stride,
+                max_entries,
+                ptr_offset,
+                name_offset,
+                deref_first,
+                min_valid_entries,
+                min_module_ptrs,
+                min_named_entries,
+            } => {
+                let params = verify_data::VerifyTableParams {
+                    goal_id: goal_id.as_deref(),
+                    candidate_rva: *candidate_rva,
+                    stride: *stride,
+                    max_entries: *max_entries,
+                    ptr_offset: *ptr_offset,
+                    name_offset: *name_offset,
+                    deref_first: *deref_first,
+                    min_valid_entries: *min_valid_entries,
+                    min_module_ptrs: *min_module_ptrs,
+                    min_named_entries: *min_named_entries,
+                };
+                let found = self.verify_table(path, s, &params)?;
+                self.note(path, s, found);
+            }
+            Step::ProbeField {
+                goal_id,
+                candidate_rva,
+                deref_offsets,
+                ty,
+                count,
+                action,
+                after_action,
+                window_ms,
+                check,
+            } => {
+                let params = verify_data::ProbeFieldParams {
+                    goal_id: goal_id.as_deref(),
+                    candidate_rva: *candidate_rva,
+                    deref_offsets,
+                    ty: *ty,
+                    count: *count,
+                    action: action.as_deref(),
+                    after_action: after_action.as_deref(),
+                    window_ms: *window_ms,
+                    check,
+                };
+                let found = self.probe_field(path, s, &params)?;
+                self.note(path, s, found);
+            }
+            Step::ExploreUi {
+                keys,
+                settle_ms,
+                min_delta_ratio,
+            } => {
+                let params = explore::ExploreParams {
+                    keys,
+                    settle_ms: *settle_ms,
+                    min_delta_ratio: *min_delta_ratio,
+                };
+                let found = self.explore_ui(path, s, &params)?;
+                self.note(path, s, found);
+            }
+            Step::VerifyHook {
+                goal_id,
+                candidate_rva,
+                probe,
+            } => {
+                let params = verify_hook::VerifyHookParams {
+                    goal_id: goal_id.as_deref(),
+                    candidate_rva: *candidate_rva,
+                    probe,
+                };
+                let found = self.verify_hook(path, s, &params)?;
                 self.note(path, s, found);
             }
         }

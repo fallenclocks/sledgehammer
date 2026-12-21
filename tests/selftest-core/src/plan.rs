@@ -199,6 +199,11 @@ pub struct Plan {
     /// Store) preserve the launch handshake even when environment variables are dropped.
     #[serde(default)]
     pub autopilot_launch: Option<String>,
+    /// Record scenario: up to 4 executable function RVAs armed as passive execution
+    /// canaries at Stage 0 (before game init completes) and disarmed automatically at
+    /// Stage 1 (first Present) so startup registrars can be verified live.
+    #[serde(default)]
+    pub boot_canaries: Vec<u32>,
     /// An engine-pack hazard refuses discovery probes in this game: no recorder, live
     /// link or harvest may start. A plan that asks for the record scenario as well is
     /// invalid, so the core falls back to the default plan, which probes nothing.
@@ -238,6 +243,7 @@ impl Default for Plan {
             record_save_dirs: Vec::new(),
             ai_session: false,
             autopilot_launch: None,
+            boot_canaries: Vec::new(),
             refuse_discovery_probes: false,
         }
     }
@@ -309,6 +315,16 @@ impl Plan {
         }
         if !(10..=10_000).contains(&self.record_window_ms) {
             return Err(PlanError::Invalid("record_window_ms must be 10 to 10000"));
+        }
+        if self.boot_canaries.len() > 4 {
+            return Err(PlanError::Invalid("boot_canaries holds at most 4 RVAs"));
+        }
+        for (i, &rva) in self.boot_canaries.iter().enumerate() {
+            if rva == 0 || self.boot_canaries[..i].contains(&rva) {
+                return Err(PlanError::Invalid(
+                    "boot_canaries RVAs must be non-zero and unique",
+                ));
+            }
         }
         if self.record_harvest_every_seconds != 0 && self.record_harvest_every_seconds < 60 {
             return Err(PlanError::Invalid(
@@ -566,13 +582,18 @@ mod tests {
     #[test]
     fn an_ai_session_is_a_recording_with_a_time_limit() {
         let plan = Plan::parse(
-            r#"{"scenario":"record","ai_session":true,"record_seconds":1200,"autopilot_launch":"launch-marker-123"}"#,
+            r#"{"scenario":"record","ai_session":true,"record_seconds":1200,"autopilot_launch":"launch-marker-123","boot_canaries":[4096,8192]}"#,
         )
         .unwrap();
         assert!(plan.ai_session);
         assert_eq!(plan.autopilot_launch.as_deref(), Some("launch-marker-123"));
+        assert_eq!(plan.boot_canaries, vec![4096, 8192]);
         assert!(!Plan::default().ai_session);
         assert_eq!(Plan::default().autopilot_launch, None);
+        assert!(Plan::default().boot_canaries.is_empty());
+        assert!(Plan::parse(r#"{"scenario":"record","boot_canaries":[0]}"#).is_err());
+        assert!(Plan::parse(r#"{"scenario":"record","boot_canaries":[4096,4096]}"#).is_err());
+        assert!(Plan::parse(r#"{"scenario":"record","boot_canaries":[1,2,3,4,5]}"#).is_err());
         assert!(!Plan::parse(r#"{"scenario":"record"}"#).unwrap().ai_session);
     }
 

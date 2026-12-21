@@ -16,6 +16,12 @@ use crate::memscan::{Filter, ValueType};
 pub const HIT_FRAMES: usize = 8;
 /// Most simultaneous passive function canaries armed over the live link.
 pub const MAX_CANARIES: usize = 4;
+/// Most table entries scanned by one `probe_table` request.
+pub const MAX_PROBE_ENTRIES: u32 = 256;
+/// Most pointer-dereference hops followed by one `probe_memory` request.
+pub const MAX_PROBE_DEREFS: usize = 4;
+/// Most scalar values returned by one `probe_memory` request.
+pub const MAX_PROBE_VALUES: u32 = 16;
 /// Longest script one `play` request may carry: an action or a short sequence, never
 /// an unattended hour.
 pub const MAX_LIVE_PLAY_MS: u64 = 10 * 60 * 1000;
@@ -114,6 +120,57 @@ pub enum Request {
     },
     /// Disarms all armed function canaries and restores every original prologue.
     CanaryDisarm,
+    /// Arms a non-destructive `RCX` (`this`-pointer) capture behavioral probe on one executable RVA.
+    ProbeArmCapture {
+        /// Executable function RVA inside the main game module.
+        rva: u32,
+    },
+    /// Arms a reversible constant `u64` return-value override probe on one executable RVA.
+    ProbeArmReturn {
+        /// Executable function RVA inside the main game module.
+        rva: u32,
+        /// Constant value returned in `RAX` while armed.
+        value: u64,
+    },
+    /// Reads hit count and captured/override value of the armed behavioral probe.
+    ProbeRead,
+    /// Disarms the armed behavioral probe and restores original prologue bytes.
+    ProbeDisarm,
+    /// Read-only live structural probe of a registry table, vtable, or descriptor array
+    /// starting at `module_base + rva` (or dereferencing `*(u64*)(module_base + rva)` first).
+    /// Returns structural counts only, never raw memory dumps.
+    ProbeTable {
+        /// Table or pointer-to-table RVA inside the main game module.
+        rva: u32,
+        /// Byte stride between adjacent entries (`8..=4096`).
+        stride: u32,
+        /// Maximum entries to scan (default 64, at most [`MAX_PROBE_ENTRIES`]).
+        #[serde(default)]
+        max_entries: Option<u32>,
+        /// Byte offset inside each entry of a pointer to check for validity / module membership.
+        #[serde(default)]
+        ptr_offset: Option<u32>,
+        /// Optional byte offset inside each entry of a `const char*` (or inline ASCII) name.
+        #[serde(default)]
+        name_offset: Option<u32>,
+        /// When true, read `u64` at `module_base + rva` as the base address of the table.
+        #[serde(default)]
+        deref_first: bool,
+    },
+    /// Read-only live pointer-chain and bounded scalar probe starting at `module_base + rva`.
+    /// Follows `deref_offsets` (at most [`MAX_PROBE_DEREFS`] hops) and reads `1..=MAX_PROBE_VALUES`
+    /// typed scalars using guarded kernel reads.
+    ProbeMemory {
+        /// Base global/static RVA inside the main game module.
+        rva: u32,
+        /// Pointer-chain byte offsets: each hop reads `u64` at `addr` then adds `offset`.
+        #[serde(default)]
+        deref_offsets: Vec<u32>,
+        /// Scalar element type.
+        ty: ValueType,
+        /// Number of contiguous elements to read (`1..=MAX_PROBE_VALUES`).
+        count: u32,
+    },
     /// Reads the game's registries from its descriptor objects: objects behind a
     /// vtable of the game module, grouped by vtable, read as name and function or
     /// name and offset (`sledgehammer_discover::live_registry`).

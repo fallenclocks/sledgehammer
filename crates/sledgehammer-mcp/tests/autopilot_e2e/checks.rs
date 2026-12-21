@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sledgehammer_autopilot::journal::{self, Entry, Status, TOOL_CALL_STEP};
-use sledgehammer_autopilot::recipe::{MUTATION_CHECK_LINE, RECIPE_LINE, RECIPE_STEP_LINE};
+use sledgehammer_autopilot::recipe::{
+    CANARY_CHECK_LINE, EXPLORE_UI_LINE, FIELD_PROBE_LINE, MUTATION_CHECK_LINE, RECIPE_LINE,
+    RECIPE_STEP_LINE, TABLE_VERIFY_LINE, VERIFY_HOOK_LINE,
+};
 use sledgehammer_autopilot::report::{self, Report};
 use sledgehammer_autopilot::rundir::RunDir;
 use sledgehammer_discover::approvals::{
@@ -142,6 +145,9 @@ fn writers(tool: &str) -> &'static [&'static str] {
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
             tool_names::MCP_LIVE_MUTATION,
             tool_names::MCP_LIVE_CANARY,
+            tool_names::MCP_LIVE_TABLE_VERIFY,
+            tool_names::MCP_LIVE_FIELD_PROBE,
+            tool_names::MCP_LIVE_HOOK_PROBE,
         ],
         "trace_rank" => &[tool_names::TRACE_RANK],
         "trace_confirm" => &[tool_names::TRACE_CONFIRM_BOUND],
@@ -174,8 +180,17 @@ fn calls_that_ran(entries: &[Entry]) -> BTreeSet<(String, Option<String>)> {
         if e.status != Status::Started {
             continue;
         }
-        let recipe_line =
-            [RECIPE_LINE, RECIPE_STEP_LINE, MUTATION_CHECK_LINE].contains(&e.step.as_str());
+        let recipe_line = [
+            RECIPE_LINE,
+            RECIPE_STEP_LINE,
+            MUTATION_CHECK_LINE,
+            CANARY_CHECK_LINE,
+            TABLE_VERIFY_LINE,
+            FIELD_PROBE_LINE,
+            EXPLORE_UI_LINE,
+            VERIFY_HOOK_LINE,
+        ]
+        .contains(&e.step.as_str());
         let name = if e.step == TOOL_CALL_STEP || recipe_line {
             e.tool.clone()
         } else if e.stage == "S4" && e.tool.is_none() && e.goal.is_some() {

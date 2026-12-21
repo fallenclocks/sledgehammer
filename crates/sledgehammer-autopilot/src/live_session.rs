@@ -124,6 +124,8 @@ pub mod end_reason {
     pub const RESTORE_FAILED: &str = "restore_failed";
     /// A canary check could not disarm its function-entry stubs (the run stops).
     pub const CANARY_DISARM_FAILED: &str = "canary_disarm_failed";
+    /// A behavioral hook probe could not disarm its temporary detour (the run stops).
+    pub const PROBE_DISARM_FAILED: &str = "probe_disarm_failed";
 }
 
 /// The game's live link, as the driver uses it.
@@ -694,6 +696,23 @@ impl LiveDriver {
         reason: &str,
         link: &mut dyn GameLink,
     ) -> Result<Value, LiveError> {
+        self.start_with_boot_canaries(ctx, kind, reason, &[], link)
+    }
+
+    /// Starts a live session like [`Self::start`], optionally passing up to 4 Stage-0
+    /// boot canary RVAs to arm during startup before first `Present`.
+    ///
+    /// # Errors
+    /// Same as [`Self::start`].
+    #[allow(clippy::too_many_lines)]
+    pub fn start_with_boot_canaries(
+        &mut self,
+        ctx: &RunContext<'_>,
+        kind: SessionKind,
+        reason: &str,
+        boot_canaries: &[u32],
+        link: &mut dyn GameLink,
+    ) -> Result<Value, LiveError> {
         let failed = |e: String| LiveError::Failed(e);
         self.poll(ctx, link)?;
         self.check_flags(ctx)?;
@@ -1065,7 +1084,7 @@ impl LiveDriver {
                     ));
                 }
                 check_permission()?;
-                let spawned = launch::spawn(
+                let spawned = launch::spawn_with_boot_canaries(
                     program,
                     args,
                     out,
@@ -1073,6 +1092,7 @@ impl LiveDriver {
                     launch_id
                         .as_deref()
                         .ok_or_else(|| failed("missing launch marker".into()))?,
+                    boot_canaries,
                 );
                 match spawned {
                     Ok(c) => Some(c),

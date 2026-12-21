@@ -42,6 +42,20 @@ fn tools(local_context: bool) -> Value {
         }, "additionalProperties":false}
     })];
     tools.extend(discovery::tools(local_context));
+    if local_context {
+        tools.push(json!({
+            "name": "live_prepare",
+            "description": "Prepare a live Autopilot mission for this game folder without launching the game: auto-detects Steam AppID (or standalone EXE), writes <project>/autopilot/profile.psd1, bootstraps a valid directions.json (if absent), and writes a validated mission.toml (consent = ask). Refused if recon marks the game ineligible for live play.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selftest_dir": { "type": "string", "description": "Optional path to the Sledgehammer selftest directory containing selftest.ps1" },
+                    "directions_path": { "type": "string", "description": "Optional path to an existing sledgehammer.run-directions/1 JSON file" }
+                },
+                "additionalProperties": false
+            }
+        }));
+    }
     for mut tool in offline_tools(!local_context) {
         let name = tool["name"].as_str().unwrap_or_default();
         if local_context {
@@ -142,6 +156,7 @@ impl Active {
             "game_focus" => return self.focus(args),
             "game_module" => return self.module(args),
             "game_inventory" => return self.inventory(args),
+            "live_prepare" if self.local_context => return self.live_prepare(args),
             _ => {}
         }
         if has_companion_reference(args, &self.ready.recon.exe_sha256) {
@@ -210,6 +225,44 @@ impl Active {
         let mut data = result["structuredContent"].take();
         public_result(name, &mut data);
         success(&data)
+    }
+
+    fn live_prepare(&self, args: &Value) -> Value {
+        let verdict = self.ready.live_handoff_verdict();
+        if !verdict.allowed {
+            return error(&format!(
+                "Live play is refused for this game: {}",
+                verdict
+                    .refused_because()
+                    .unwrap_or_else(|| "ineligible for live play".into())
+            ));
+        }
+        let selftest_dir = args
+            .get("selftest_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let directions_path = args
+            .get("directions_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let game = &self.ready.mission.game;
+        match sledgehammer_autopilot::live_setup::prepare_live_setup(
+            &self.ready.mission.install_root(),
+            &game.exe,
+            &game.project,
+            &sledgehammer_autopilot::live_setup::LiveSetupOptions {
+                selftest_dir: selftest_dir.as_deref(),
+                directions_path: directions_path.as_deref(),
+                consent: None,
+            },
+        ) {
+            Ok(setup) => success(&json!({
+                "ready": true,
+                "live_setup": setup,
+                "next": "Run the returned run_argv command (with owner consent) to start live Autopilot verification."
+            })),
+            Err(e) => error(&format!("live_prepare failed: {e}")),
+        }
     }
 }
 

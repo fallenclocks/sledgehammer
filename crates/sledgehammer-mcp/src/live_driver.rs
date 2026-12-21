@@ -55,6 +55,12 @@ pub(crate) fn tools() -> Vec<Value> {
                         "minLength": 1,
                         "maxLength": MAX_REASON,
                         "description": "Why the run needs the game now, in a sentence or two. The owner reads it in the consent request (paths and user names masked, at most 300 characters)."
+                    },
+                    "boot_canaries": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "items": { "type": "string" },
+                        "description": "Optional up to 4 executable function RVAs (hex like \"0x30BE20\") to arm as passive execution canaries at Stage 0 (before game init completes) and automatically disarm at Stage 1 (first Present) for verifying startup registrars."
                     }
                 },
                 "required": ["kind", "reason"],
@@ -136,6 +142,57 @@ fn reason_arg(args: &Value) -> Result<String, LiveError> {
     Ok(reason.to_owned())
 }
 
+fn parse_boot_canaries(
+    args: &Value,
+    kind: SessionKind,
+    mode: &AutopilotMode,
+) -> Result<Vec<u32>, LiveError> {
+    let Some(raw) = args.get("boot_canaries") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| LiveError::Failed("boot_canaries must be an array of hex RVAs".into()))?;
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !matches!(kind, SessionKind::Trace | SessionKind::Watch) {
+        return Err(LiveError::Failed(
+            "boot_canaries applies only to trace or watch launches".into(),
+        ));
+    }
+    if arr.len() > 4 {
+        return Err(LiveError::Failed(
+            "boot_canaries holds at most 4 function RVAs".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let rva = sledgehammer_discover::goals_ops::parse_rva_value(item)
+            .filter(|&v| v != 0)
+            .ok_or_else(|| {
+                LiveError::Failed(format!(
+                    "boot_canaries entry {item} must be a non-zero RVA like \"0x30BE20\""
+                ))
+            })?;
+        if out.contains(&rva) {
+            return Err(LiveError::Failed(format!(
+                "duplicate boot_canaries RVA {rva:#x}"
+            )));
+        }
+        for range in mode.fence().opaque_ranges() {
+            if range.start <= rva && rva < range.end {
+                return Err(LiveError::Refused(format!(
+                    "boot_canaries RVA {rva:#x} lies inside an opaque code range ({:#x}..{:#x})",
+                    range.start, range.end
+                )));
+            }
+        }
+        out.push(rva);
+    }
+    Ok(out)
+}
+
 fn check_keys(args: &Value, allowed: &[&str], tool: &str) -> Result<(), LiveError> {
     let map = args
         .as_object()
@@ -202,16 +259,17 @@ pub(crate) fn call(
     }
     match name {
         "live_session_start" => {
-            check_keys(args, &["kind", "reason"], name)?;
+            check_keys(args, &["kind", "reason", "boot_canaries"], name)?;
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| LiveError::Failed("kind is required".into()))
                 .and_then(|k| SessionKind::parse(k).map_err(LiveError::Failed))?;
             let reason = reason_arg(args)?;
+            let boot_canaries = parse_boot_canaries(args, kind, mode)?;
             let mut session = session;
             let up = with_driver(mode, session.as_deref_mut(), |ctx, driver, link| {
-                driver.start(ctx, kind, &reason, link)
+                driver.start_with_boot_canaries(ctx, kind, &reason, &boot_canaries, link)
             })?;
             // A new game process: a directed session that ended with the last one starts
             // over (a fresh session of a recipe's confirmation, or the model's own).

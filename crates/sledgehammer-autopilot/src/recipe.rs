@@ -73,6 +73,22 @@ pub const RESTORE_FAILED_LINE: &str = "restore_failed";
 pub const CANARY_CHECK_LINE: &str = "canary_check";
 /// The journal step written when a canary check could not disarm its hooks (stage `live`).
 pub const CANARY_DISARM_FAILED_LINE: &str = "canary_disarm_failed";
+/// The journal step of a live table/registry structural verification (stage `live`).
+pub const TABLE_VERIFY_LINE: &str = "table_verify";
+/// The journal step of a live field/pointer-chain invariant probe (stage `live`).
+pub const FIELD_PROBE_LINE: &str = "field_probe";
+/// The journal step of an automatic UI exploration pass (stage `live`).
+pub const EXPLORE_UI_LINE: &str = "explore_ui";
+/// The journal step of an ephemeral reversible behavioral hook probe (stage `live`).
+pub const VERIFY_HOOK_LINE: &str = "verify_hook";
+/// The journal step written when a behavioral hook probe could not disarm (stage `live`).
+pub const PROBE_DISARM_FAILED_LINE: &str = "probe_disarm_failed";
+/// Most `explore_ui` steps in one recipe.
+pub const MAX_EXPLORE_STEPS: usize = 1;
+/// Most `verify_hook` steps in one recipe.
+pub const MAX_VERIFY_HOOK_STEPS: usize = 4;
+/// Largest constant return override value permitted in a `verify_hook` `return_override` probe.
+pub const MAX_HOOK_RETURN_OVERRIDE: u64 = 1_000_000;
 /// Largest recipe, in bytes of JSON.
 pub const MAX_RECIPE_BYTES: usize = 64 * 1024;
 /// Most steps once rounds, repeats and the confirmations' second runs are counted out.
@@ -85,8 +101,20 @@ pub const MAX_WATCH_SECONDS: u32 = 120;
 pub const MAX_CONFIRMS: usize = 3;
 /// Most `mutate` steps in one recipe.
 pub const MAX_MUTATES: usize = 3;
-/// Most `canary` steps in one recipe.
-pub const MAX_CANARY_STEPS: usize = 3;
+/// Most `canary` steps in one recipe (supports multi-goal batch verification in one launch).
+pub const MAX_CANARY_STEPS: usize = 16;
+/// Most `verify_table` steps in one recipe.
+pub const MAX_TABLE_VERIFY_STEPS: usize = 16;
+/// Most `probe_field` steps in one recipe.
+pub const MAX_FIELD_PROBE_STEPS: usize = 16;
+/// Most entries scanned by one `verify_table` step.
+pub const MAX_TABLE_ENTRIES: u32 = 256;
+/// Largest byte stride allowed for one `verify_table` step.
+pub const MAX_TABLE_STRIDE: u32 = 4096;
+/// Most pointer dereference hops in one `probe_field` step.
+pub const MAX_PROBE_DEREF_HOPS: usize = 4;
+/// Most scalar elements read in one `probe_field` step.
+pub const MAX_PROBE_SCALARS: u32 = 16;
 /// Most functions armed simultaneously by one `canary` step (1 candidate + up to 3 rivals).
 pub const MAX_CANARIES: usize = 4;
 /// Shortest observation window for a `canary` step, in milliseconds.
@@ -298,6 +326,9 @@ pub enum CanaryMode {
     /// while idle and confirm the candidate hits within `min_hits..=max_hits` without tying
     /// a rival.
     Cadence,
+    /// Boot-phase canary check for startup registrars: reads Stage-0 -> Stage-1 hit counts
+    /// captured during process initialization via `live_session_start(boot_canaries=...)`.
+    Boot,
 }
 
 impl CanaryMode {
@@ -307,6 +338,7 @@ impl CanaryMode {
         match self {
             Self::Differential => "differential",
             Self::Cadence => "cadence",
+            Self::Boot => "boot",
         }
     }
 }
@@ -472,6 +504,59 @@ pub struct SessionSpec {
     pub screen: String,
 }
 
+/// How a `probe_field` step validates the scalars read from live memory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FieldCheck {
+    /// Checks 9 (3x3), 12 (3x4), or 16 (4x4) floats form an orthonormal 3D rotation/camera basis
+    /// (three axes with unit length within 5% and pairwise dot products < 0.05).
+    OrthonormalBasis,
+    /// Captures finite scalars before and after `action` and confirms at least one changes by
+    /// at least `min_delta` (default 1e-4).
+    ChangesOnAction {
+        /// Minimum absolute change across any element (default `1e-4`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_delta: Option<f64>,
+    },
+    /// Confirms every read scalar is finite, within `[min, max]`, and at least one is non-zero.
+    FiniteRange {
+        /// Inclusive lower bound.
+        min: f64,
+        /// Inclusive upper bound.
+        max: f64,
+    },
+}
+
+/// What kind of ephemeral reversible behavioral probe `verify_hook` installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HookProbeKind {
+    /// Non-destructive `RCX` (`this`-pointer / first integer arg) capture over `window_ms`.
+    CaptureRcx {
+        /// Observation window in ms (`50..=10000`, default 500).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Minimum hits required to pass (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hits: Option<u64>,
+        /// Whether the captured `RCX` must be non-zero (default true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_nonzero_rcx: Option<bool>,
+    },
+    /// Reversible bounded constant `u64` return-value override. Refused unless the goal is
+    /// already `ObservedLive` or `Approved`, and unconditionally disarmed on every exit path.
+    ReturnOverride {
+        /// Bounded constant value returned in `RAX` while armed (`0..=1_000_000`).
+        value: u64,
+        /// Observation window in ms (`50..=10000`, default 500).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Minimum hits required while armed to confirm the override ran (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hits: Option<u64>,
+    },
+}
+
 /// One step of a recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -595,6 +680,9 @@ pub enum Step {
     /// candidate function and optional rivals, run differential action trials or a cadence
     /// window, always disarm on every exit path, and attach `LiveCanary` evidence on pass.
     Canary {
+        /// Optional goal ID override for multi-goal batch canary recipes (default: `recipe.goal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
         /// Candidate function RVA (default: the goal's current `Function` candidate RVA).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         candidate_rva: Option<FnRva>,
@@ -628,6 +716,95 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_hits: Option<u64>,
     },
+    /// Read-only live structural verification of a registry table, vtable, or descriptor array.
+    /// Produces `EvidenceKind::LiveRegistry` (`RoadClass::SemanticSelfDescribing`) on pass.
+    VerifyTable {
+        /// Optional goal ID override for batch verification (default: `recipe.goal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        /// Target data/vtable/function RVA (default: goal's current candidate RVA).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_rva: Option<FnRva>,
+        /// Byte stride between table entries (`8..=4096`).
+        stride: u32,
+        /// Maximum entries to scan (default 64, max 256).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_entries: Option<u32>,
+        /// Byte offset within each entry of a pointer to validate (default 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ptr_offset: Option<u32>,
+        /// Optional byte offset within each entry of a `const char*` or inline ASCII name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name_offset: Option<u32>,
+        /// When true, dereference `*(u64*)(module_base + rva)` as the table base pointer.
+        #[serde(default)]
+        deref_first: bool,
+        /// Minimum valid non-null readable pointer entries required to pass (`>= 1`).
+        min_valid_entries: u32,
+        /// Optional minimum pointers resolving inside the main game module (e.g. vtable slots).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_module_ptrs: Option<u32>,
+        /// Optional minimum entries with a valid printable ASCII name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_named_entries: Option<u32>,
+    },
+    /// Read-only live pointer-chain and scalar invariant probe for `Data` / `FieldOffset` goals
+    /// (e.g. camera transform orthonormal basis or player coordinates responding to input).
+    /// Produces `EvidenceKind::LiveFieldProbe` (`RoadClass::SemanticObserved`) on pass.
+    ProbeField {
+        /// Optional goal ID override for batch verification (default: `recipe.goal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        /// Target global/data RVA (default: goal's current candidate RVA).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_rva: Option<FnRva>,
+        /// Pointer-chain byte offsets (`0..=4` hops).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deref_offsets: Vec<u32>,
+        /// Scalar element type.
+        #[serde(rename = "type")]
+        ty: ScanType,
+        /// Number of contiguous elements to read (`1..=16`).
+        count: u32,
+        /// Action ID from directions to trigger before the second read (required for `changes_on_action`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        /// Optional recovery action run after `action`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_action: Option<String>,
+        /// Wait window in ms after `action` before the second read (`50..=10000`, default 300).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Invariant check to evaluate on the probed values.
+        check: FieldCheck,
+    },
+    /// Auto-bootstrapping UI exploration: probes safe menu keys (e.g. `M`, `I`, `J`, `TAB`, `B`),
+    /// measures screenshot deltas against the baseline screen, verifies recovery via toggle or
+    /// `ESC`, and emits a schema-valid `sledgehammer.run-directions/1` draft file.
+    ExploreUi {
+        /// Safe probe keys to try (`0..=8`, empty uses [`crate::explore_ui::DEFAULT_PROBE_KEYS`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<String>,
+        /// Settle delay after each key press, in ms (`100..=5000`, default 700).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u64>,
+        /// Minimum normalized screenshot delta ratio to treat a screen as changed (default 0.02).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_delta_ratio: Option<f64>,
+    },
+    /// Ephemeral reversible behavioral hook probe on a `Function` goal (`capture_rcx` or
+    /// `return_override`). Unconditionally disarms on every exit path and latches the stop
+    /// flag if disarm fails.
+    VerifyHook {
+        /// Optional goal ID override (default: `recipe.goal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        /// Target function RVA (default: goal's current `Function` candidate RVA).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_rva: Option<FnRva>,
+        /// Probe mode and acceptance bounds.
+        probe: HookProbeKind,
+    },
 }
 
 /// The address a `mutate` step names: hex with a `0x` prefix.
@@ -659,6 +836,10 @@ impl Step {
             Self::Harvest {} => "harvest",
             Self::Mutate { .. } => "mutate",
             Self::Canary { .. } => "canary",
+            Self::VerifyTable { .. } => "verify_table",
+            Self::ProbeField { .. } => "probe_field",
+            Self::ExploreUi { .. } => "explore_ui",
+            Self::VerifyHook { .. } => "verify_hook",
         }
     }
 
@@ -754,6 +935,10 @@ struct Flow {
     confirms: usize,
     mutates: usize,
     canaries: usize,
+    table_verifies: usize,
+    field_probes: usize,
+    explores: usize,
+    verify_hooks: usize,
     vars: BTreeSet<String>,
     hunt: crate::action_hunt::Flow,
 }
@@ -846,8 +1031,9 @@ impl Recipe {
         self.steps.iter().any(|s| matches!(s, Step::Canary { .. }))
     }
 
-    /// Whether every step in this recipe is an idle `cadence` canary (no screen navigation
-    /// or game input is needed, so `begin_pass` does not need a vision screen read).
+    /// Whether every step in this recipe is a passive non-input step (`cadence` or `boot`
+    /// canary, `verify_table`, or `probe_field` without an input action) that needs no
+    /// screen navigation or vision screen read.
     #[must_use]
     pub fn is_cadence_only(&self) -> bool {
         !self.steps.is_empty()
@@ -855,9 +1041,12 @@ impl Recipe {
                 matches!(
                     s,
                     Step::Canary {
-                        mode: CanaryMode::Cadence,
+                        mode: CanaryMode::Cadence | CanaryMode::Boot,
                         ..
-                    }
+                    } | Step::VerifyTable { .. }
+                        | Step::ProbeField { action: None, .. }
+                        | Step::ExploreUi { .. }
+                        | Step::VerifyHook { .. }
                 )
             })
     }
@@ -1111,6 +1300,7 @@ impl Recipe {
                 }
             }
             Step::Canary {
+                goal_id,
                 candidate_rva,
                 rivals,
                 mode,
@@ -1123,6 +1313,19 @@ impl Recipe {
                 min_hits,
                 max_hits,
             } => {
+                if let Some(g) = goal_id {
+                    let trimmed = g.trim();
+                    if trimmed.is_empty()
+                        || trimmed != g
+                        || g.chars().count() > MAX_GOAL_CHARS
+                        || g.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "{}: goal_id must be a goal ID of at most {MAX_GOAL_CHARS} characters",
+                            here()
+                        ));
+                    }
+                }
                 if candidate_rva.is_some_and(|r| r.0 == 0) {
                     return Err(format!("{}: candidate_rva 0 is no function", here()));
                 }
@@ -1233,11 +1436,324 @@ impl Recipe {
                             ));
                         }
                     }
+                    CanaryMode::Boot => {
+                        if action.is_some()
+                            || after_action.is_some()
+                            || !competing.is_empty()
+                            || expect_screen.is_some()
+                            || repeats.is_some()
+                            || window_ms.is_some()
+                        {
+                            return Err(format!(
+                                "{}: boot canary takes no action, after_action, competing, expect_screen, repeats, or window_ms",
+                                here()
+                            ));
+                        }
+                    }
                 }
                 flow.canaries += 1;
                 if flow.canaries > MAX_CANARY_STEPS {
                     return Err(format!(
                         "{}: at most {MAX_CANARY_STEPS} canary steps",
+                        here()
+                    ));
+                }
+            }
+            Step::VerifyTable {
+                goal_id,
+                candidate_rva,
+                stride,
+                max_entries,
+                ptr_offset,
+                name_offset,
+                min_valid_entries,
+                min_module_ptrs,
+                min_named_entries,
+                ..
+            } => {
+                if let Some(g) = goal_id {
+                    let trimmed = g.trim();
+                    if trimmed.is_empty()
+                        || trimmed != g
+                        || g.chars().count() > MAX_GOAL_CHARS
+                        || g.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "{}: goal_id must be a goal ID of at most {MAX_GOAL_CHARS} characters",
+                            here()
+                        ));
+                    }
+                }
+                if candidate_rva.is_some_and(|r| r.0 == 0) {
+                    return Err(format!("{}: candidate_rva 0 is invalid", here()));
+                }
+                if !(8..=MAX_TABLE_STRIDE).contains(stride) {
+                    return Err(format!(
+                        "{}: stride must be 8 to {MAX_TABLE_STRIDE}",
+                        here()
+                    ));
+                }
+                let max_n = max_entries.unwrap_or(64);
+                if max_n == 0 || max_n > MAX_TABLE_ENTRIES {
+                    return Err(format!(
+                        "{}: max_entries must be 1 to {MAX_TABLE_ENTRIES}",
+                        here()
+                    ));
+                }
+                if ptr_offset.unwrap_or(0).saturating_add(8) > *stride {
+                    return Err(format!(
+                        "{}: ptr_offset + 8 exceeds stride {stride}",
+                        here()
+                    ));
+                }
+                if let Some(off) = name_offset {
+                    if off.saturating_add(8) > *stride {
+                        return Err(format!(
+                            "{}: name_offset + 8 exceeds stride {stride}",
+                            here()
+                        ));
+                    }
+                }
+                if *min_valid_entries == 0 || *min_valid_entries > max_n {
+                    return Err(format!(
+                        "{}: min_valid_entries must be 1 to max_entries ({max_n})",
+                        here()
+                    ));
+                }
+                if let Some(mp) = min_module_ptrs {
+                    if *mp > max_n {
+                        return Err(format!(
+                            "{}: min_module_ptrs exceeds max_entries ({max_n})",
+                            here()
+                        ));
+                    }
+                }
+                if let Some(mn) = min_named_entries {
+                    if *mn > 0 && name_offset.is_none() {
+                        return Err(format!(
+                            "{}: min_named_entries requires name_offset",
+                            here()
+                        ));
+                    }
+                    if *mn > max_n {
+                        return Err(format!(
+                            "{}: min_named_entries exceeds max_entries ({max_n})",
+                            here()
+                        ));
+                    }
+                }
+                flow.table_verifies += 1;
+                if flow.table_verifies > MAX_TABLE_VERIFY_STEPS {
+                    return Err(format!(
+                        "{}: at most {MAX_TABLE_VERIFY_STEPS} verify_table steps",
+                        here()
+                    ));
+                }
+            }
+            Step::ProbeField {
+                goal_id,
+                candidate_rva,
+                deref_offsets,
+                ty,
+                count,
+                action,
+                after_action,
+                window_ms,
+                check,
+            } => {
+                if let Some(g) = goal_id {
+                    let trimmed = g.trim();
+                    if trimmed.is_empty()
+                        || trimmed != g
+                        || g.chars().count() > MAX_GOAL_CHARS
+                        || g.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "{}: goal_id must be a goal ID of at most {MAX_GOAL_CHARS} characters",
+                            here()
+                        ));
+                    }
+                }
+                if candidate_rva.is_some_and(|r| r.0 == 0) {
+                    return Err(format!("{}: candidate_rva 0 is invalid", here()));
+                }
+                if deref_offsets.len() > MAX_PROBE_DEREF_HOPS {
+                    return Err(format!(
+                        "{}: at most {MAX_PROBE_DEREF_HOPS} deref_offsets hops",
+                        here()
+                    ));
+                }
+                if *count == 0 || *count > MAX_PROBE_SCALARS {
+                    return Err(format!(
+                        "{}: count must be 1 to {MAX_PROBE_SCALARS}",
+                        here()
+                    ));
+                }
+                if let Some(w) = window_ms {
+                    if !(*w >= MIN_CANARY_WINDOW_MS && *w <= MAX_CANARY_WINDOW_MS) {
+                        return Err(format!(
+                            "{}: window_ms is {MIN_CANARY_WINDOW_MS} to {MAX_CANARY_WINDOW_MS}",
+                            here()
+                        ));
+                    }
+                }
+                match check {
+                    FieldCheck::OrthonormalBasis => {
+                        if !matches!(ty, ScanType::F32 | ScanType::F64) {
+                            return Err(format!(
+                                "{}: orthonormal_basis requires type f32 or f64",
+                                here()
+                            ));
+                        }
+                        if !matches!(*count, 9 | 12 | 16) {
+                            return Err(format!(
+                                "{}: orthonormal_basis requires count 9, 12, or 16",
+                                here()
+                            ));
+                        }
+                    }
+                    FieldCheck::ChangesOnAction { min_delta } => {
+                        if action.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            return Err(format!(
+                                "{}: changes_on_action requires an action",
+                                here()
+                            ));
+                        }
+                        if let Some(d) = min_delta {
+                            if !d.is_finite() || *d <= 0.0 {
+                                return Err(format!(
+                                    "{}: min_delta must be a positive finite number",
+                                    here()
+                                ));
+                            }
+                        }
+                    }
+                    FieldCheck::FiniteRange { min, max } => {
+                        if !min.is_finite() || !max.is_finite() || min > max {
+                            return Err(format!(
+                                "{}: finite_range requires finite min <= max",
+                                here()
+                            ));
+                        }
+                    }
+                }
+                if let Some(after) = after_action {
+                    if action.is_none() {
+                        return Err(format!("{}: after_action requires action", here()));
+                    }
+                    if after.trim().is_empty() || after.trim() != after {
+                        return Err(format!("{}: after_action is empty", here()));
+                    }
+                }
+                flow.field_probes += 1;
+                if flow.field_probes > MAX_FIELD_PROBE_STEPS {
+                    return Err(format!(
+                        "{}: at most {MAX_FIELD_PROBE_STEPS} probe_field steps",
+                        here()
+                    ));
+                }
+            }
+            Step::ExploreUi {
+                keys,
+                settle_ms,
+                min_delta_ratio,
+            } => {
+                if keys.len() > crate::explore_ui::MAX_EXPLORE_KEYS {
+                    return Err(format!(
+                        "{}: at most {} explore_ui keys",
+                        here(),
+                        crate::explore_ui::MAX_EXPLORE_KEYS
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for k in keys {
+                    let norm = crate::explore_ui::validate_probe_key(k)
+                        .map_err(|e| format!("{}: {e}", here()))?;
+                    if !seen.insert(norm) {
+                        return Err(format!("{}: duplicate probe key {k:?}", here()));
+                    }
+                }
+                if let Some(ms) = settle_ms {
+                    if !(*ms >= crate::explore_ui::MIN_EXPLORE_SETTLE_MS
+                        && *ms <= crate::explore_ui::MAX_EXPLORE_SETTLE_MS)
+                    {
+                        return Err(format!(
+                            "{}: settle_ms is {} to {}",
+                            here(),
+                            crate::explore_ui::MIN_EXPLORE_SETTLE_MS,
+                            crate::explore_ui::MAX_EXPLORE_SETTLE_MS
+                        ));
+                    }
+                }
+                if let Some(r) = min_delta_ratio {
+                    if !r.is_finite() || *r < 0.001 || *r > 0.9 {
+                        return Err(format!("{}: min_delta_ratio must be 0.001 to 0.9", here()));
+                    }
+                }
+                flow.explores += 1;
+                if flow.explores > MAX_EXPLORE_STEPS {
+                    return Err(format!(
+                        "{}: at most {MAX_EXPLORE_STEPS} explore_ui step",
+                        here()
+                    ));
+                }
+            }
+            Step::VerifyHook {
+                goal_id,
+                candidate_rva,
+                probe,
+            } => {
+                if let Some(g) = goal_id {
+                    let trimmed = g.trim();
+                    if trimmed.is_empty()
+                        || trimmed != g
+                        || g.chars().count() > MAX_GOAL_CHARS
+                        || g.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "{}: goal_id must be a goal ID of at most {MAX_GOAL_CHARS} characters",
+                            here()
+                        ));
+                    }
+                }
+                if candidate_rva.is_some_and(|r| r.0 == 0) {
+                    return Err(format!("{}: candidate_rva 0 is no function", here()));
+                }
+                let (window_ms, min_hits) = match probe {
+                    HookProbeKind::CaptureRcx {
+                        window_ms,
+                        min_hits,
+                        ..
+                    } => (*window_ms, *min_hits),
+                    HookProbeKind::ReturnOverride {
+                        value,
+                        window_ms,
+                        min_hits,
+                    } => {
+                        if *value > MAX_HOOK_RETURN_OVERRIDE {
+                            return Err(format!(
+                                "{}: return_override value exceeds limit ({MAX_HOOK_RETURN_OVERRIDE})",
+                                here()
+                            ));
+                        }
+                        (*window_ms, *min_hits)
+                    }
+                };
+                if let Some(w) = window_ms {
+                    if !(MIN_CANARY_WINDOW_MS..=MAX_CANARY_WINDOW_MS).contains(&w) {
+                        return Err(format!(
+                            "{}: window_ms is {MIN_CANARY_WINDOW_MS} to {MAX_CANARY_WINDOW_MS}",
+                            here()
+                        ));
+                    }
+                }
+                if min_hits == Some(0) {
+                    return Err(format!("{}: min_hits is at least 1", here()));
+                }
+                flow.verify_hooks += 1;
+                if flow.verify_hooks > MAX_VERIFY_HOOK_STEPS {
+                    return Err(format!(
+                        "{}: at most {MAX_VERIFY_HOOK_STEPS} verify_hook steps",
                         here()
                     ));
                 }
@@ -1411,6 +1927,26 @@ impl Recipe {
                                 "{}: {state:?} is not a state of the directions: one of {}",
                                 at(&path, s),
                                 states()
+                            )));
+                        }
+                    }
+                }
+                Step::ProbeField {
+                    action,
+                    after_action,
+                    ..
+                } => {
+                    for id in action.iter().chain(after_action.iter()) {
+                        if d.action(id).is_none() {
+                            return Err(Problem::Invalid(format!(
+                                "{}: {id:?} is not an action of the directions",
+                                at(&path, s)
+                            )));
+                        }
+                        if never.contains(id) {
+                            return Err(Problem::Refused(format!(
+                                "{}: a never rule of the directions names {id}, so a recipe never sends it",
+                                at(&path, s)
                             )));
                         }
                     }
@@ -1655,6 +2191,151 @@ pub fn starter(goal: &str, d: &Directions) -> Result<Recipe, String> {
             },
             Step::ConfirmInFreshSession {},
         ],
+    };
+    recipe.check()?;
+    recipe.check_with(d).map_err(|p| p.text().to_owned())?;
+    Ok(recipe)
+}
+
+/// Builds a starter passive execution-canary recipe for a `Function` `Lead` goal with an
+/// active candidate RVA:
+/// * `differential` when a usable wish in `d` matches the goal (by ID or domain),
+/// * `boot` when the goal is a startup registrar (`RegistryMine` or `registry`/`registrar`/`init`),
+/// * `cadence` otherwise (continuous tick/render/update functions).
+///
+/// Up to 3 distinct non-zero rival RVAs (excluding the candidate) are armed simultaneously.
+///
+/// # Errors
+/// When the goal is not a `Function` goal or has no active candidate RVA yet.
+pub fn starter_canary(
+    goal: &sledgehammer_discover::goals::Goal,
+    d: &Directions,
+    rivals: &[u32],
+) -> Result<Recipe, String> {
+    if goal.kind != sledgehammer_scan::TargetKind::Function {
+        return Err(format!(
+            "goal {} is a {} goal; canary starters apply to Function goals only",
+            goal.id,
+            goal.kind.as_str()
+        ));
+    }
+    let Some(cand_rva) = goal.candidate.as_ref().and_then(|c| c.rva) else {
+        return Err(format!(
+            "goal {} has no candidate RVA yet: propose_candidate before building a canary starter",
+            goal.id
+        ));
+    };
+    let mut rival_rvas = Vec::new();
+    for &r in rivals {
+        if r != 0 && r != cand_rva && !rival_rvas.contains(&FnRva(r)) {
+            rival_rvas.push(FnRva(r));
+            if rival_rvas.len() == MAX_CANARIES - 1 {
+                break;
+            }
+        }
+    }
+    let never = never_actions(d);
+
+    // 1. Differential canary when a usable wish in the run directions matches this goal.
+    if let Ok(Some((wish, _))) = crate::action_hunt::matching_wish(goal, d) {
+        if let Some(act_id) = wish.action.as_deref() {
+            if let Some(act) = d.action(act_id) {
+                if !never.contains(act_id) {
+                    let screen = if act.from == ANY_STATE {
+                        d.start.clone()
+                    } else {
+                        act.from.clone()
+                    };
+                    let competing: Vec<String> = wish
+                        .competing
+                        .iter()
+                        .filter(|c| *c != act_id && d.action(c).is_some() && !never.contains(*c))
+                        .take(MAX_CANARY_COMPETING)
+                        .cloned()
+                        .collect();
+                    let expect_screen =
+                        (act.to != UNKNOWN_STATE && act.to != screen).then(|| act.to.clone());
+                    let after_action = expect_screen.as_deref().and_then(|to_state| {
+                        d.actions
+                            .iter()
+                            .find(|a| {
+                                a.from == to_state && a.to == screen && !never.contains(&a.id)
+                            })
+                            .map(|a| a.id.clone())
+                    });
+                    let recipe = Recipe {
+                        schema: RECIPE_SCHEMA.to_owned(),
+                        goal: goal.id.clone(),
+                        session: SessionSpec { screen },
+                        steps: vec![Step::Canary {
+                            goal_id: None,
+                            candidate_rva: Some(FnRva(cand_rva)),
+                            rivals: rival_rvas,
+                            mode: CanaryMode::Differential,
+                            action: Some(act_id.to_owned()),
+                            after_action,
+                            competing,
+                            expect_screen,
+                            repeats: Some(DEFAULT_CANARY_REPEATS),
+                            window_ms: Some(DEFAULT_CANARY_WINDOW_MS),
+                            min_hits: Some(1),
+                            max_hits: None,
+                        }],
+                    };
+                    recipe.check()?;
+                    recipe.check_with(d).map_err(|p| p.text().to_owned())?;
+                    return Ok(recipe);
+                }
+            }
+        }
+    }
+
+    // 2. Boot canary for startup registrars (RegistryMine or registry/registrar/init IDs).
+    let id_lower = goal.id.to_ascii_lowercase();
+    let is_startup = goal.playbook == sledgehammer_discover::goals::Playbook::RegistryMine
+        || id_lower.contains("registrar")
+        || id_lower.contains("registry")
+        || id_lower.contains("startup")
+        || id_lower.ends_with(".init");
+    let step = if is_startup {
+        Step::Canary {
+            goal_id: None,
+            candidate_rva: Some(FnRva(cand_rva)),
+            rivals: rival_rvas,
+            mode: CanaryMode::Boot,
+            action: None,
+            after_action: None,
+            competing: Vec::new(),
+            expect_screen: None,
+            repeats: None,
+            window_ms: None,
+            min_hits: Some(1),
+            max_hits: None,
+        }
+    } else {
+        // 3. Cadence canary for continuous engine / tick / render functions.
+        Step::Canary {
+            goal_id: None,
+            candidate_rva: Some(FnRva(cand_rva)),
+            rivals: rival_rvas,
+            mode: CanaryMode::Cadence,
+            action: None,
+            after_action: None,
+            competing: Vec::new(),
+            expect_screen: None,
+            repeats: None,
+            window_ms: Some(1_500),
+            min_hits: Some(10),
+            max_hits: None,
+        }
+    };
+    let recipe = Recipe {
+        schema: RECIPE_SCHEMA.to_owned(),
+        goal: goal.id.clone(),
+        session: SessionSpec {
+            screen: d.start.clone(),
+        },
+        steps: vec![step],
     };
     recipe.check()?;
     recipe.check_with(d).map_err(|p| p.text().to_owned())?;
@@ -2244,6 +2925,100 @@ mod tests {
             bad_screen.check_with(&d),
             Err(Problem::Invalid(_))
         ));
+
+        // Boot mode: passive, no action/window_ms/repeats/competing allowed.
+        let boot = Recipe::from_value(&recipe(&json!([
+            {
+                "do": "canary",
+                "mode": "boot",
+                "rivals": ["0x2000"],
+                "min_hits": 1
+            }
+        ])))
+        .unwrap();
+        assert!(boot.has_canary());
+        assert!(boot.is_cadence_only());
+        assert!(boot.check_with(&d).is_ok());
+
+        for (step, said) in [
+            (
+                json!({ "do": "canary", "mode": "boot", "action": "shop.open" }),
+                "boot canary takes no",
+            ),
+            (
+                json!({ "do": "canary", "mode": "boot", "window_ms": 200 }),
+                "boot canary takes no",
+            ),
+            (
+                json!({ "do": "canary", "mode": "boot", "repeats": 2 }),
+                "boot canary takes no",
+            ),
+        ] {
+            let got = err(&recipe(&json!([step])));
+            assert!(got.contains(said), "expected {said:?} in {got:?}");
+        }
+
+        // Batch multi-goal canary recipe with goal_id override.
+        let batch = Recipe::from_value(&recipe(&json!([
+            { "do": "canary", "goal_id": "core.frame_tick", "mode": "cadence", "window_ms": 500, "min_hits": 5 },
+            { "do": "canary", "goal_id": "core.init", "mode": "boot", "min_hits": 1 }
+        ])))
+        .unwrap();
+        assert!(batch.is_cadence_only());
+        assert_eq!(batch.steps.len(), 2);
+
+        // starter_canary picks boot for registrar/init goals and cadence for frame_tick goals.
+        let mk_goal = |id: &str, rva: u32| sledgehammer_discover::goals::Goal {
+            id: id.into(),
+            title: id.into(),
+            description: id.into(),
+            kind: sledgehammer_scan::TargetKind::Function,
+            playbook: sledgehammer_discover::goals::Playbook::StaticApi,
+            source: sledgehammer_discover::goals::GoalSource::Custom,
+            status: sledgehammer_discover::goals::GoalStatus::Lead,
+            depends_on: Vec::new(),
+            domain: "core".into(),
+            candidate: Some(sledgehammer_discover::goals::GoalCandidate {
+                kind: sledgehammer_scan::TargetKind::Function,
+                rva: Some(rva),
+                fn_rva: None,
+                field_spec: None,
+                contract: None,
+                hook_mechanism: None,
+                icf_shared: false,
+                signatures: Vec::new(),
+                verified_build: None,
+                verification_errors: Vec::new(),
+                counterevidence: None,
+            }),
+            evidence: Vec::new(),
+            hold_reason: None,
+            held_from_build: None,
+            approval: None,
+        };
+        let boot_starter =
+            starter_canary(&mk_goal("jackpot.console_registrar", 0x1000), &d, &[]).unwrap();
+        assert!(boot_starter.is_cadence_only());
+        assert!(matches!(
+            boot_starter.steps[0],
+            Step::Canary {
+                mode: CanaryMode::Boot,
+                ..
+            }
+        ));
+        boot_starter.check_with(&d).unwrap();
+
+        let cadence_starter =
+            starter_canary(&mk_goal("core.frame_tick", 0x1000), &d, &[0x2000]).unwrap();
+        assert!(cadence_starter.is_cadence_only());
+        assert!(matches!(
+            cadence_starter.steps[0],
+            Step::Canary {
+                mode: CanaryMode::Cadence,
+                ..
+            }
+        ));
+        cadence_starter.check_with(&d).unwrap();
     }
 }
 
