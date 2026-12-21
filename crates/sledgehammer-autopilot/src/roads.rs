@@ -300,6 +300,7 @@ pub fn judge_road_kinds() -> Vec<String> {
         EvidenceKind::LiveRegistry,
         EvidenceKind::LiveDifferential,
         EvidenceKind::LiveCanary,
+        EvidenceKind::LiveFieldProbe,
     ] {
         kinds.insert(evidence_word(kind).to_owned());
     }
@@ -313,6 +314,8 @@ pub fn judge_road_kinds() -> Vec<String> {
         ReplicationStrategy::LiveRegistryPack,
         ReplicationStrategy::LiveMutation,
         ReplicationStrategy::LiveCanary,
+        ReplicationStrategy::LiveTableVerify,
+        ReplicationStrategy::LiveFieldProbe,
         ReplicationStrategy::CustomProbe,
     ] {
         kinds.insert(strategy.as_str().to_owned());
@@ -331,6 +334,7 @@ fn evidence_word(kind: EvidenceKind) -> &'static str {
         EvidenceKind::LiveRegistry => "live_registry",
         EvidenceKind::LiveDifferential => "live_differential",
         EvidenceKind::LiveCanary => "live_canary",
+        EvidenceKind::LiveFieldProbe => "live_field_probe",
     }
 }
 

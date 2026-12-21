@@ -54,6 +54,7 @@ const DISARM_FAILED_TEXT: &str = "the armed function canaries could not be disar
 
 /// Input parameters unpacked from [`Step::Canary`].
 pub(super) struct CanaryParams<'a> {
+    pub(super) goal_id: Option<&'a str>,
     pub(super) candidate_rva: Option<FnRva>,
     pub(super) rivals: &'a [FnRva],
     pub(super) mode: CanaryMode,
@@ -178,7 +179,10 @@ impl Runner<'_> {
         step: &Step,
         params: &CanaryParams<'_>,
     ) -> Result<Value, Stop> {
-        let goal = self.recipe.goal.clone();
+        let goal = params
+            .goal_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.recipe.goal.clone());
         let started = {
             let Some(mode) = self.server.autopilot.as_ref() else {
                 return Err(Stop::failed("a canary check runs only in an Autopilot run"));
@@ -316,6 +320,32 @@ impl Runner<'_> {
         let min_hits = params.min_hits.unwrap_or(1);
         let max_hits = params.max_hits;
 
+        // Boot mode reads Stage-0 -> Stage-1 counts already captured before first Present
+        // (no runtime detour needs to be armed or disarmed).
+        if params.mode == CanaryMode::Boot {
+            let counts = self.link_boot_canary_counts().map_err(|e| {
+                rec.outcome = "boot_read_failed";
+                Stop::failed(format!("cannot read boot_canary_counts from status: {e}"))
+            })?;
+            if !counts.contains_key(&cand_rva) {
+                rec.outcome = "not_armed_at_boot";
+                return Err(Stop::failed(format!(
+                    "boot_canary_counts does not contain {cand_rva:#x}: pass boot_canaries=[\"{cand_rva:#x}\", ...] to live_session_start before running a boot canary"
+                )));
+            }
+            rec.armed = true;
+            rec.disarmed = Some(true);
+            rec.trials.push(Trial {
+                round: 1,
+                role: "boot",
+                action: None,
+                screen: None,
+                counts,
+            });
+            return self
+                .evaluate_and_record(goal_id, cand_rva, &rivals, params, min_hits, max_hits, rec);
+        }
+
         // 4. Arm canaries; from here on, every exit path disarms first.
         self.server.screen.deferred.clear();
         self.server.screen.defer_hazard = true;
@@ -329,6 +359,7 @@ impl Runner<'_> {
         let run_result = match params.mode {
             CanaryMode::Cadence => self.run_cadence(window_ms, &mut rec.trials),
             CanaryMode::Differential => self.run_differential(params, window_ms, &mut rec.trials),
+            CanaryMode::Boot => unreachable!(),
         };
 
         // 5. Guaranteed disarm on every exit path, before hazard/guard teardown.
@@ -607,6 +638,53 @@ impl Runner<'_> {
                     )
                 }
             }
+            CanaryMode::Boot => {
+                let hits = rec
+                    .trials
+                    .first()
+                    .and_then(|t| t.counts.get(&cand_rva).copied())
+                    .unwrap_or(0);
+                let cand_ok = hits_in_band(hits, min_hits, max_hits);
+                let tied: Vec<u32> = rivals
+                    .iter()
+                    .copied()
+                    .filter(|&r| {
+                        rec.trials
+                            .first()
+                            .and_then(|t| t.counts.get(&r).copied())
+                            .is_some_and(|h| hits_in_band(h, min_hits, max_hits))
+                    })
+                    .collect();
+                if !cand_ok {
+                    (
+                        ReplicationOutcome::Failed,
+                        "boot_missed",
+                        format!(
+                            "Boot canary on {cand_rva:#x} recorded {hits} hit(s) between Stage 0 and Stage 1 (required {min_hits}..={}).",
+                            max_hits.map_or_else(|| "inf".into(), |h| h.to_string())
+                        ),
+                    )
+                } else if !tied.is_empty() {
+                    (
+                        ReplicationOutcome::Inconclusive,
+                        "rival_tie",
+                        format!(
+                            "Boot canary on {cand_rva:#x} hit {hits} time(s) during startup, but rival(s) {} also matched the boot hit band.",
+                            format_rvas(&tied)
+                        ),
+                    )
+                } else {
+                    (
+                        ReplicationOutcome::Confirmed,
+                        "passed",
+                        format!(
+                            "Boot canary on {cand_rva:#x} fired {hits} time(s) between Stage 0 and Stage 1 (within {min_hits}..={}), separated from {} rival(s), and disarmed automatically at Stage 1.",
+                            max_hits.map_or_else(|| "inf".into(), |h| h.to_string()),
+                            rivals.len()
+                        ),
+                    )
+                }
+            }
             CanaryMode::Differential => {
                 let screen_mismatch = params.expect_screen.and_then(|want| {
                     rec.trials
@@ -707,6 +785,10 @@ impl Runner<'_> {
                 "Function {cand_rva:#x} executes continuously at {min_hits}..={} hits per window while idle.",
                 max_hits.map_or_else(|| "inf".into(), |h| h.to_string())
             ),
+            CanaryMode::Boot => format!(
+                "Startup function {cand_rva:#x} executes at {min_hits}..={} hits between Stage 0 and Stage 1 (first Present).",
+                max_hits.map_or_else(|| "inf".into(), |h| h.to_string())
+            ),
             CanaryMode::Differential => format!(
                 "Function {cand_rva:#x} executes on '{}' and never during idle baselines or competing actions.",
                 params.action.unwrap_or("action")
@@ -785,6 +867,29 @@ impl Runner<'_> {
             "replication": attempt.id,
             "attested_by": attempt.attested_by.map(|a| a.to_string()),
         }))
+    }
+
+    fn link_boot_canary_counts(&mut self) -> Result<BTreeMap<u32, u64>, String> {
+        let session = self.server.live_session.as_mut().ok_or("no live session")?;
+        let reply = session.ask(&json!({ "cmd": "status" }))?;
+        let rows = reply
+            .get("boot_canary_counts")
+            .and_then(Value::as_array)
+            .ok_or("status returned no boot_canary_counts array")?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let rva = row
+                .get("rva")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("boot_canary_counts row missing u32 rva")?;
+            let hits = row
+                .get("hits")
+                .and_then(Value::as_u64)
+                .ok_or("boot_canary_counts row missing u64 hits")?;
+            out.insert(rva, hits);
+        }
+        Ok(out)
     }
 
     fn link_canary_arm(&mut self, rvas: &[u32]) -> Result<(), String> {

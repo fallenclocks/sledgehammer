@@ -657,6 +657,23 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         if ($env:SLEDGEHAMMER_AUTOPILOT_LAUNCH) {
             $plan.autopilot_launch = $env:SLEDGEHAMMER_AUTOPILOT_LAUNCH
         }
+        if ($env:SLEDGEHAMMER_BOOT_CANARIES) {
+            $parsed = @()
+            foreach ($tok in ($env:SLEDGEHAMMER_BOOT_CANARIES -split ',')) {
+                $t = $tok.Trim()
+                if (-not $t) { continue }
+                try {
+                    if ($t -match '^0[xX]([0-9a-fA-F]+)$') {
+                        $parsed += [uint32]([Convert]::ToUInt32($Matches[1], 16))
+                    } else {
+                        $parsed += [uint32]$t
+                    }
+                } catch { }
+            }
+            if ($parsed.Count -gt 0 -and $parsed.Count -le 4) {
+                $plan.boot_canaries = $parsed
+            }
+        }
         $saveDirs = @($prof.SaveDirsResolved | Where-Object { $_ })
         if ($saveDirs.Count -gt 0) { $plan.record_save_dirs = $saveDirs }
     }

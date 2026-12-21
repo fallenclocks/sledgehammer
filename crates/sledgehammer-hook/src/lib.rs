@@ -22,6 +22,7 @@
 pub mod callsite;
 pub mod canary;
 pub mod ledger;
+pub mod probe;
 pub mod relay;
 pub mod vtable;
 
@@ -48,6 +49,13 @@ pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_
 #[cfg(windows)]
 pub use page_protect::windows_page_protect;
 pub use page_protect::{PageProtectFn, PAGE_SIZE};
+#[cfg(windows)]
+pub use probe::ProbeBank;
+pub use probe::{
+    encode_probe_stub, probe_counter_addr, probe_mode_addr, probe_trampoline_addr, value_slot_addr,
+    ProbeKind, ProbeSnapshot, PROBE_MODE_CAPTURE_RCX, PROBE_MODE_RETURN_U64, PROBE_PAGE,
+    PROBE_SLOTS_PER_BLOCK, PROBE_STUB, PROBE_STUB_LEN,
+};
 pub use sledgehammer_scan::detour::{decode_jump, JumpKind, PrologueJump};
 pub use vtable::{
     InstanceShadowVtable, RdataVtableSlotGuard, SlotProtectFn, MAX_SHADOW_VTABLE_SLOTS,

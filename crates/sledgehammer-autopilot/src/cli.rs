@@ -36,8 +36,8 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
-  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--local-context] [--json]
-          prepare a private offline goals project and print next steps
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--local-context] [--enable-live] [--selftest <dir>] [--directions <file>] [--json]
+          prepare a private offline goals project and print next steps (with --enable-live, also generate profile.psd1, bootstrap directions.json, and live mission.toml)
           default .sledgehammer-local/games under the current directory
           when inside the install, set --workspace to a folder outside it
   init    [--mission <file>] [--exe <game.exe>] [--project <dir>] [--framework <dir>]
@@ -157,6 +157,9 @@ struct Opts {
     rates: bool,
     json: bool,
     local_context: bool,
+    enable_live: bool,
+    selftest: Option<PathBuf>,
+    directions: Option<PathBuf>,
     key: Option<PathBuf>,
     lead: Option<String>,
     effort: Option<String>,
@@ -211,6 +214,9 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--rates" => o.rates = true,
             "--json" => o.json = true,
             "--local-context" => o.local_context = true,
+            "--enable-live" => o.enable_live = true,
+            "--selftest" => o.selftest = Some(PathBuf::from(value()?)),
+            "--directions" => o.directions = Some(PathBuf::from(value()?)),
             "--key" => o.key = Some(PathBuf::from(value()?)),
             "--lead" => o.lead = Some(value()?),
             "--effort" => o.effort = Some(value()?),
@@ -285,10 +291,12 @@ fn game(args: &[String]) -> Result<i32, String> {
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
-        if !matches!(flag.as_str(), "--json" | "--local-context")
-            && items
-                .next()
-                .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+        if !matches!(
+            flag.as_str(),
+            "--json" | "--local-context" | "--enable-live"
+        ) && items
+            .next()
+            .is_none_or(|v| v.is_empty() || v.starts_with("--"))
         {
             return Err(format!("expected one value for {flag}"));
         }
@@ -300,6 +308,9 @@ fn game(args: &[String]) -> Result<i32, String> {
             "--workspace",
             "--json",
             "--local-context",
+            "--enable-live",
+            "--selftest",
+            "--directions",
             "--candidate-offset",
             "--question",
         ],
@@ -454,6 +465,26 @@ fn game(args: &[String]) -> Result<i32, String> {
                         }
                     }
                 }
+            }
+            if opts.enable_live {
+                if !live.allowed {
+                    return Err(format!(
+                        "cannot enable live mode for this game: {}",
+                        live.refused_because()
+                            .unwrap_or_else(|| "ineligible for live play".into())
+                    ));
+                }
+                let setup = crate::live_setup::prepare_live_setup(
+                    &install_root,
+                    &game.exe,
+                    &game.project,
+                    &crate::live_setup::LiveSetupOptions {
+                        selftest_dir: opts.selftest.as_deref(),
+                        directions_path: opts.directions.as_deref(),
+                        consent: None,
+                    },
+                )?;
+                live_handoff["live_setup"] = json!(setup);
             }
             output["local"]["live_handoff"] = live_handoff;
         }

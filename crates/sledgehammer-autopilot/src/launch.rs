@@ -366,12 +366,36 @@ pub fn spawn(
     log: &Path,
     launch_id: &str,
 ) -> Result<Child, String> {
+    spawn_with_boot_canaries(program, args, cwd, log, launch_id, &[])
+}
+
+/// Starts `program` like [`spawn`], optionally passing Stage-0 boot canary RVAs via
+/// `SLEDGEHAMMER_BOOT_CANARIES` so the self-test harness writes them into `plan.json`.
+///
+/// # Errors
+/// The log cannot be created or the program cannot be started.
+pub fn spawn_with_boot_canaries(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    log: &Path,
+    launch_id: &str,
+    boot_canaries: &[u32],
+) -> Result<Child, String> {
     let out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out
         .try_clone()
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let mut command = launch_command(program, args, cwd);
     command.env("SLEDGEHAMMER_AUTOPILOT_LAUNCH", launch_id);
+    if !boot_canaries.is_empty() {
+        let joined = boot_canaries
+            .iter()
+            .map(|r| format!("{r:#x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        command.env("SLEDGEHAMMER_BOOT_CANARIES", joined);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))

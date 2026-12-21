@@ -51,6 +51,14 @@
       "note": "Unmeasured: no offline checker is run on the fixtures yet."
     },
     {
+      "kind": "live_field_probe",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
       "kind": "live_mutation",
       "source": "fixture",
       "source_name": "generated-twins/1",
@@ -76,6 +84,14 @@
     },
     {
       "kind": "live_registry_pack",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
+      "kind": "live_table_verify",
       "source": "fixture",
       "source_name": "generated-twins/1",
       "trials": 0,

@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sledgehammer_hook::{HookBackend, MinHookBackend};
+use sledgehammer_hook::{CanaryBank, HookBackend, MinHookBackend};
 use sledgehammer_io::files::{self, FileHookOptions, HookState};
 use sledgehammer_io::frame;
 use sledgehammer_io::swapchain::{self, SwapchainEvent, SwapchainHookConfig};
 use sledgehammer_recorder::os_events::{OsEventTap, SaveFolders};
+use sledgehammer_recorder::protocol::CanaryCount;
 use sledgehammer_recorder::script::{self as play_script, Timeline};
 use sledgehammer_recorder::shots::{Shooter, Shot, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use sledgehammer_recorder::{
@@ -101,6 +102,10 @@ pub(crate) struct TestCore {
     ai_session_deadline: Option<Instant>,
     /// The check picture of an AI session, taken off the frame thread.
     shot_check: Option<std::thread::JoinHandle<Result<Shot, String>>>,
+    /// Stage-0 boot canaries armed during startup and automatically disarmed at Stage 1.
+    boot_canary: Option<(u64, CanaryBank)>,
+    /// Final hit counts captured from `boot_canary` at Stage 1 (first Present).
+    boot_canary_counts: Vec<CanaryCount>,
 }
 
 impl TestCore {
@@ -132,6 +137,8 @@ impl TestCore {
             ai_session: false,
             ai_session_deadline: None,
             shot_check: None,
+            boot_canary: None,
+            boot_canary_counts: Vec::new(),
         }
     }
 
@@ -161,6 +168,7 @@ impl TestCore {
     }
 
     fn finish(&mut self) {
+        self.disarm_boot_canaries();
         if self.done {
             return;
         }
@@ -260,9 +268,86 @@ impl TestCore {
                 files::poll_late_directstorage();
             }),
         );
+        if self.plan.scenario == Scenario::Record && !self.plan.boot_canaries.is_empty() {
+            self.arm_boot_canaries();
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn arm_boot_canaries(&mut self) {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Memory::{
+            VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+            PAGE_NOCACHE, PAGE_WRITECOMBINE,
+        };
+        // SAFETY: Null module handle queries the main game EXE base.
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+        if base == 0 {
+            return;
+        }
+        // SAFETY: PE headers of the loaded main EXE are mapped and readable.
+        let size = unsafe {
+            let nt = base + u64::from((base as *const u8).add(0x3C).cast::<u32>().read_unaligned());
+            u64::from((nt as *const u8).add(0x50).cast::<u32>().read_unaligned())
+        };
+        let mut targets = Vec::new();
+        for &rva in &self.plan.boot_canaries {
+            if rva == 0 || u64::from(rva) >= size {
+                continue;
+            }
+            let addr = base + u64::from(rva);
+            let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+            // SAFETY: Querying virtual page protection of a candidate address in this process.
+            let ok = unsafe {
+                VirtualQuery(
+                    addr as *const core::ffi::c_void,
+                    mbi.as_mut_ptr(),
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if ok == 0 {
+                continue;
+            }
+            // SAFETY: VirtualQuery succeeded and populated `mbi`.
+            let mbi = unsafe { mbi.assume_init() };
+            if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+                continue;
+            }
+            let prot = mbi.Protect & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+            if matches!(
+                prot,
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            ) {
+                #[allow(clippy::cast_possible_truncation)]
+                targets.push(addr as usize);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut bank = CanaryBank::new();
+        if bank.arm(&targets).is_ok() {
+            self.boot_canary = Some((base, bank));
+        }
+    }
+
+    fn disarm_boot_canaries(&mut self) {
+        if let Some((base, mut bank)) = self.boot_canary.take() {
+            let counts = bank
+                .disarm_all()
+                .into_iter()
+                .map(|(va, hits)| CanaryCount {
+                    rva: u32::try_from((va as u64).saturating_sub(base)).unwrap_or(0),
+                    hits,
+                })
+                .collect();
+            self.boot_canary_counts = counts;
+        }
     }
 
     fn stage1_checks(&mut self, trigger: Stage1Trigger) {
+        self.disarm_boot_canaries();
         self.present_path = if CREATED.load(Ordering::Acquire) > 0 {
             "creation"
         } else {
@@ -463,6 +548,9 @@ impl TestCore {
             self.plan.autopilot_launch.clone(),
         ) {
             Ok(l) => {
+                if !self.boot_canary_counts.is_empty() {
+                    l.set_boot_canary_counts(self.boot_canary_counts.clone());
+                }
                 self.live = Some(l);
                 let detail = format!(
                     "\\\\.\\pipe\\{} open for the MCP live_* tools",

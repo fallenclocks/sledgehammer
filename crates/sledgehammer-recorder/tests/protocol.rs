@@ -190,4 +190,50 @@ fn canary_requests_round_trip_as_json_lines() {
     assert_eq!(read_reset, Request::CanaryRead { reset: true });
     let disarm: Request = serde_json::from_str(r#"{"cmd":"canary_disarm"}"#).unwrap();
     assert_eq!(disarm, Request::CanaryDisarm);
+
+    let pt: Request = serde_json::from_str(
+        r#"{"cmd":"probe_table","rva":4096,"stride":16,"max_entries":32,"ptr_offset":0,"name_offset":8,"deref_first":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pt,
+        Request::ProbeTable {
+            rva: 0x1000,
+            stride: 16,
+            max_entries: Some(32),
+            ptr_offset: Some(0),
+            name_offset: Some(8),
+            deref_first: true,
+        }
+    );
+
+    let pm: Request = serde_json::from_str(
+        r#"{"cmd":"probe_memory","rva":8192,"deref_offsets":[16,64],"ty":"f32","count":9}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pm,
+        Request::ProbeMemory {
+            rva: 0x2000,
+            deref_offsets: vec![16, 64],
+            ty: ValueType::F32,
+            count: 9,
+        }
+    );
+
+    let pac: Request = serde_json::from_str(r#"{"cmd":"probe_arm_capture","rva":4096}"#).unwrap();
+    assert_eq!(pac, Request::ProbeArmCapture { rva: 0x1000 });
+    let par: Request =
+        serde_json::from_str(r#"{"cmd":"probe_arm_return","rva":4096,"value":1}"#).unwrap();
+    assert_eq!(
+        par,
+        Request::ProbeArmReturn {
+            rva: 0x1000,
+            value: 1
+        }
+    );
+    let pr: Request = serde_json::from_str(r#"{"cmd":"probe_read"}"#).unwrap();
+    assert_eq!(pr, Request::ProbeRead);
+    let pd: Request = serde_json::from_str(r#"{"cmd":"probe_disarm"}"#).unwrap();
+    assert_eq!(pd, Request::ProbeDisarm);
 }

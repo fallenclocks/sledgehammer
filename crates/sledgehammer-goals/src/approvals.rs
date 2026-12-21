@@ -107,6 +107,12 @@ pub enum ReplicationStrategy {
     /// Passive function-entry canary confirming differential or cadence firing
     /// against negative controls and rivals (`run_recipe` `canary`).
     LiveCanary,
+    /// Read-only live structural verification of a registry table, vtable, or RTTI array
+    /// (`run_recipe` `verify_table`).
+    LiveTableVerify,
+    /// Read-only live pointer-chain / field-value probe confirming runtime invariants
+    /// (`run_recipe` `probe_field`).
+    LiveFieldProbe,
     /// Other bounded falsification check documented with its command and cited evidence.
     CustomProbe,
 }
@@ -125,6 +131,8 @@ impl ReplicationStrategy {
             Self::LiveRegistryPack => "live_registry_pack",
             Self::LiveMutation => "live_mutation",
             Self::LiveCanary => "live_canary",
+            Self::LiveTableVerify => "live_table_verify",
+            Self::LiveFieldProbe => "live_field_probe",
             Self::CustomProbe => "custom_probe",
         }
     }
@@ -144,9 +152,11 @@ impl ReplicationStrategy {
             "live_registry_pack" | "live_registry" | "live_pack" => Ok(Self::LiveRegistryPack),
             "live_mutation" | "mutation" => Ok(Self::LiveMutation),
             "live_canary" | "canary" => Ok(Self::LiveCanary),
+            "live_table_verify" | "table_verify" | "verify_table" => Ok(Self::LiveTableVerify),
+            "live_field_probe" | "field_probe" | "probe_field" => Ok(Self::LiveFieldProbe),
             "custom_probe" | "custom" => Ok(Self::CustomProbe),
             other => Err(format!(
-                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, live_mutation, live_canary, or custom_probe)"
+                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, live_mutation, live_canary, live_table_verify, live_field_probe, or custom_probe)"
             )),
         }
     }
@@ -893,6 +903,14 @@ pub fn judge_goal(
                 "evidence:{}",
                 evidence_kind_word(EvidenceKind::LiveCanary)
             )),
+            ReplicationStrategy::LiveTableVerify => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::LiveRegistry)
+            )),
+            ReplicationStrategy::LiveFieldProbe => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::LiveFieldProbe)
+            )),
             ReplicationStrategy::OrthogonalSignature => signature_road.clone(),
             _ => None,
         };
@@ -1029,6 +1047,8 @@ pub fn judge_goal(
                     | ReplicationStrategy::LiveActionTrace
                     | ReplicationStrategy::LiveMutation
                     | ReplicationStrategy::LiveCanary
+                    | ReplicationStrategy::LiveTableVerify
+                    | ReplicationStrategy::LiveFieldProbe
             )
         })
         .collect();
@@ -1972,6 +1992,18 @@ fn observation_matches(goal: &Goal, ev: &EvidenceItem) -> bool {
                 && ev.id == format!("canary:{}:0x{target:X}", goal.id)
                 && ev.source_ref == format!("canary:fn:0x{target:08X}")
         }
+        EvidenceKind::LiveRegistry => {
+            matches!(
+                goal.kind,
+                TargetKind::Data | TargetKind::Vtable | TargetKind::Function
+            ) && ev.id == format!("live-table:{}:0x{target:X}", goal.id)
+                && ev.source_ref == format!("live_table:0x{target:08X}")
+        }
+        EvidenceKind::LiveFieldProbe => {
+            matches!(goal.kind, TargetKind::Data | TargetKind::FieldOffset)
+                && ev.id == format!("field-probe:{}:0x{target:X}", goal.id)
+                && ev.source_ref == format!("field_probe:0x{target:08X}")
+        }
         EvidenceKind::LiveWatchpoint => {
             let writer = match goal.kind {
                 TargetKind::FieldOffset => cand.fn_rva,
@@ -2122,6 +2154,7 @@ fn evidence_kind_word(kind: EvidenceKind) -> &'static str {
         EvidenceKind::LiveRegistry => "live_registry",
         EvidenceKind::LiveDifferential => "live_differential",
         EvidenceKind::LiveCanary => "live_canary",
+        EvidenceKind::LiveFieldProbe => "live_field_probe",
     }
 }
 

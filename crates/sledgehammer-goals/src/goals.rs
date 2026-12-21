@@ -461,6 +461,8 @@ pub enum EvidenceKind {
     LiveDifferential,
     /// Live passive function-entry canary confirming differential or cadence behavior.
     LiveCanary,
+    /// Live structured memory/field probe confirming runtime invariants or responsiveness.
+    LiveFieldProbe,
 }
 
 impl EvidenceKind {
@@ -474,6 +476,7 @@ impl EvidenceKind {
                 | Self::LiveRegistry
                 | Self::LiveDifferential
                 | Self::LiveCanary
+                | Self::LiveFieldProbe
         )
     }
 }

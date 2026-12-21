@@ -479,3 +479,92 @@ fn canary_refuses_opaque_code_range_before_arming() {
     // Never even sent canary_arm to the game!
     assert!(!w.game.cmds().iter().any(|c| c == "canary_arm"));
 }
+
+#[test]
+fn boot_canary_verifies_startup_registrar_and_reaches_high_confidence_ready() {
+    let opts = SimOptions {
+        action_trace: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("canary-boot-pass", opts);
+    let init_fn = w.exe.action_fn("continue");
+    let silent_rival = w.exe.action_fn("shop.open");
+    attach_verified_function_lead(&mut w, MAP_WISH, init_fn);
+    w.game
+        .with(|g| g.boot_canary_counts = vec![(init_fn, 1), (silent_rival, 0)]);
+
+    let recipe = json!({
+        "schema": "sledgehammer.live-recipe/1",
+        "goal": MAP_WISH,
+        "session": { "screen": "hud" },
+        "steps": [
+            {
+                "do": "canary",
+                "mode": "boot",
+                "rivals": [format!("{silent_rival:#x}")],
+                "min_hits": 1
+            }
+        ]
+    });
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+
+    // Boot mode is read-only from status and never calls canary_arm.
+    assert!(!w.game.cmds().iter().any(|c| c == "canary_arm"));
+
+    let after = judge(&w, MAP_WISH);
+    assert!(after.semantic_road_checked, "{after:?}");
+    assert_eq!(after.tier, JudgementTier::HighConfidenceReady, "{after:?}");
+}
+
+#[test]
+fn batch_canary_verifies_multiple_goals_in_one_session() {
+    let opts = SimOptions {
+        action_trace: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("canary-batch-pass", opts);
+    let tick_fn = w.exe.background[0];
+    let init_fn = w.exe.action_fn("continue");
+    let second_goal = "ui.shop.open";
+
+    attach_verified_function_lead(&mut w, MAP_WISH, tick_fn);
+    attach_verified_function_lead(&mut w, second_goal, init_fn);
+    w.game.with(|g| g.boot_canary_counts = vec![(init_fn, 1)]);
+
+    let recipe = json!({
+        "schema": "sledgehammer.live-recipe/1",
+        "goal": MAP_WISH,
+        "session": { "screen": "hud" },
+        "steps": [
+            {
+                "do": "canary",
+                "goal_id": MAP_WISH,
+                "mode": "cadence",
+                "window_ms": 100,
+                "min_hits": 10
+            },
+            {
+                "do": "canary",
+                "goal_id": second_goal,
+                "mode": "boot",
+                "min_hits": 1
+            }
+        ]
+    });
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+
+    let first = judge(&w, MAP_WISH);
+    let second = judge(&w, second_goal);
+    assert!(first.semantic_road_checked, "{first:?}");
+    assert_eq!(first.tier, JudgementTier::HighConfidenceReady, "{first:?}");
+    assert!(second.semantic_road_checked, "{second:?}");
+    assert_eq!(
+        second.tier,
+        JudgementTier::HighConfidenceReady,
+        "{second:?}"
+    );
+}

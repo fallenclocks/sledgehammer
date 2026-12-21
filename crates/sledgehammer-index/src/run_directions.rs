@@ -242,6 +242,11 @@ pub struct Directions {
     /// `start`. There must be a route from it to `start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
+    /// Optional bounded sequence (at most 4) of `from: "*"` action IDs to dismiss
+    /// unrecognized launch splash / "Press Space to Continue" screens before giving up
+    /// during initial screen recognition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_skip: Vec<String>,
     /// The input.
     pub actions: Vec<Action>,
     /// What to learn.
@@ -506,6 +511,19 @@ impl Directions {
             }
             if !(100..=MAX_SETTLE_MS).contains(&a.settle_ms) {
                 return Err(fail(format!("settle_ms must be 100 to {MAX_SETTLE_MS}")));
+            }
+        }
+        if self.boot_skip.len() > 4 {
+            return Err("boot_skip has at most 4 actions".into());
+        }
+        for id in &self.boot_skip {
+            let Some(a) = self.action(id) else {
+                return Err(format!("boot_skip action {id:?} is not in actions"));
+            };
+            if a.from != ANY_STATE {
+                return Err(format!(
+                    "boot_skip action {id:?} must have from {ANY_STATE:?} so it can dismiss unrecognized splash screens"
+                ));
             }
         }
         if let Some(boot) = &self.boot {
@@ -1622,5 +1640,23 @@ mod tests {
         ] {
             assert!(brief.contains(want), "missing {want:?} in:\n{brief}");
         }
+    }
+
+    #[test]
+    fn boot_skip_actions_validate_and_round_trip() {
+        let ok = parsed(|v| v["boot_skip"] = json!(["back"])).unwrap();
+        assert_eq!(ok.boot_skip, vec!["back"]);
+
+        let missing = parsed(|v| v["boot_skip"] = json!(["nope"])).unwrap_err();
+        assert!(missing.contains("is not in actions"), "{missing}");
+
+        let wrong_from = parsed(|v| v["boot_skip"] = json!(["continue"])).unwrap_err();
+        assert!(wrong_from.contains("from \"*\""), "{wrong_from}");
+
+        let too_many = parsed(|v| {
+            v["boot_skip"] = json!(["back", "back", "back", "back", "back"]);
+        })
+        .unwrap_err();
+        assert!(too_many.contains("at most 4"), "{too_many}");
     }
 }

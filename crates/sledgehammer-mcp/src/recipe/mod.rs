@@ -23,8 +23,8 @@ mod runner;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::action_hunt::{matching_wish, MAX_TRIALS, MIN_TRIALS};
 use sledgehammer_autopilot::recipe::{
-    harvest_starter, starter, starter_action, ActionStarter, Problem, Recipe, HARVEST_WHEN,
-    MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
+    harvest_starter, starter, starter_action, starter_canary, ActionStarter, Problem, Recipe, Step,
+    HARVEST_WHEN, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
 };
 use sledgehammer_discover::goals::Goal;
 use sledgehammer_discover::run_directions::Directions;
@@ -45,8 +45,8 @@ pub(crate) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "string", "description": "The goal ID: a directions value's ID (for example player.money), or a goal a wish names (for example ui.map.open)" },
-                    "kind": { "type": "string", "enum": ["harvest"], "description": "harvest: the starter of a live harvest, which takes no goal" }
+                    "goal": { "type": "string", "description": "The goal ID: a directions value's ID (for example player.money), a goal a wish names (for example ui.map.open), or a Function Lead goal for a canary starter" },
+                    "kind": { "type": "string", "enum": ["harvest", "canary"], "description": "harvest: the starter of a live harvest (no goal); canary: a passive execution-canary starter for a Function Lead goal" }
                 },
                 "additionalProperties": false
             },
@@ -91,10 +91,23 @@ impl GoalsServer {
                     .into(),
             );
         }
-        if args.get("kind").is_some() {
+        if args.get("kind").and_then(Value::as_str) == Some("harvest") {
             return self.harvest_starter(args);
         }
-        only_key(args, "goal", "recipe_starter")?;
+        let want_canary = args.get("kind").and_then(Value::as_str) == Some("canary");
+        if let Some(k) = args.get("kind").and_then(Value::as_str) {
+            if !matches!(k, "harvest" | "canary") {
+                return Err("kind must be harvest or canary".into());
+            }
+        }
+        if let Some(k) = args
+            .as_object()
+            .and_then(|m| m.keys().find(|k| !matches!(k.as_str(), "goal" | "kind")))
+        {
+            return Err(format!(
+                "recipe_starter takes goal (and optional kind), not {k}"
+            ));
+        }
         let goal = args
             .get("goal")
             .and_then(Value::as_str)
@@ -106,15 +119,41 @@ impl GoalsServer {
             .as_ref()
             .and_then(|s| s.directions())
             .ok_or("recipe_starter needs the run directions (--directions)")?;
+        if want_canary {
+            self.workspace.reload_goals()?;
+            let found = self
+                .workspace
+                .catalog_mut()
+                .get(goal)
+                .cloned()
+                .ok_or_else(|| format!("goal {goal} is not in goals.json"))?;
+            let recipe = starter_canary(&found, d, &[])?;
+            return Ok(json!({
+                "goal": goal,
+                "hunt": "canary",
+                "recipe": recipe,
+                "steps_counted_out": recipe.expanded_len(),
+                "next": "add up to 3 rival RVAs if known (or pass boot_canaries to live_session_start for boot mode), then run_recipe in a live session",
+            }));
+        }
         if !d.values.iter().any(|v| v.id == goal) {
-            // AP-14: a goal a wish names gets the action hunt.
+            // AP-14: a goal a wish names gets the action hunt; other Function Leads get a canary starter.
             self.workspace.reload_goals()?;
             let found = self.workspace.catalog_mut().get(goal).cloned();
             let value = starter(goal, d).err().unwrap_or_default();
-            return match found.map(|g| action_starter(&g, d)) {
-                Some(Some(Ok(s))) => Ok(action_answer(goal, &s)),
-                Some(Some(Err(why))) => Err(format!("{why}. As a value: {value}")),
-                _ => Err(value),
+            return match found.as_ref().and_then(|g| action_starter(g, d)) {
+                Some(Ok(s)) => Ok(action_answer(goal, &s)),
+                Some(Err(why)) => Err(format!("{why}. As a value: {value}")),
+                None => match found.as_ref().map(|g| starter_canary(g, d, &[])) {
+                    Some(Ok(recipe)) => Ok(json!({
+                        "goal": goal,
+                        "hunt": "canary",
+                        "recipe": recipe,
+                        "steps_counted_out": recipe.expanded_len(),
+                        "next": "add up to 3 rival RVAs if known (or pass boot_canaries to live_session_start for boot mode), then run_recipe in a live session",
+                    })),
+                    _ => Err(value),
+                },
             };
         }
         let recipe = starter(goal, d)?;
@@ -173,7 +212,7 @@ impl GoalsServer {
         };
         if !d.values.iter().any(|v| v.id == goal) {
             let found = self.workspace.catalog_mut().get(&goal).cloned();
-            match found.and_then(|g| action_starter(&g, d)) {
+            match found.as_ref().and_then(|g| action_starter(g, d)) {
                 Some(Ok(s)) => {
                     if let Some(p) = plan.get_mut("plan").and_then(Value::as_object_mut) {
                         p.remove("steps");
@@ -185,7 +224,17 @@ impl GoalsServer {
                     );
                 }
                 Some(Err(why)) => plan["recipe_note"] = json!(why),
-                None => {}
+                None => {
+                    if let Some(Ok(recipe)) = found.as_ref().map(|g| starter_canary(g, d, &[])) {
+                        if let Some(p) = plan.get_mut("plan").and_then(Value::as_object_mut) {
+                            p.remove("steps");
+                        }
+                        plan["recipe"] = json!(recipe);
+                        plan["next"] = json!(
+                            "run_recipe runs this passive execution-canary check in a live session; add rivals or pass boot_canaries for startup registrars"
+                        );
+                    }
+                }
             }
             return plan;
         }
@@ -252,12 +301,68 @@ impl GoalsServer {
                     goal.kind.as_str()
                 ));
             }
-            if recipe.has_canary() && goal.kind != TargetKind::Function {
-                return Err(format!(
-                    "goal {} is a {} goal, and canary verifies a function: use a function goal",
-                    recipe.goal,
-                    goal.kind.as_str()
-                ));
+            // Validate per-step target goal IDs and kinds across batch verification steps.
+            for (_, s) in recipe.all_steps() {
+                match s {
+                    Step::Canary { goal_id, .. } => {
+                        let gid = goal_id.as_deref().unwrap_or(&recipe.goal);
+                        let Some(step_goal) = self.workspace.catalog_mut().get(gid) else {
+                            return Err(format!("canary step goal_id {gid} is not in goals.json"));
+                        };
+                        if step_goal.kind != TargetKind::Function {
+                            return Err(format!(
+                                "goal {gid} is a {} goal, and canary verifies a function: use a function goal",
+                                step_goal.kind.as_str()
+                            ));
+                        }
+                    }
+                    Step::VerifyTable { goal_id, .. } => {
+                        let gid = goal_id.as_deref().unwrap_or(&recipe.goal);
+                        let Some(step_goal) = self.workspace.catalog_mut().get(gid) else {
+                            return Err(format!(
+                                "verify_table step goal_id {gid} is not in goals.json"
+                            ));
+                        };
+                        if !matches!(
+                            step_goal.kind,
+                            TargetKind::Data | TargetKind::Vtable | TargetKind::Function
+                        ) {
+                            return Err(format!(
+                                "goal {gid} is a {} goal; verify_table supports data, vtable, or function goals",
+                                step_goal.kind.as_str()
+                            ));
+                        }
+                    }
+                    Step::ProbeField { goal_id, .. } => {
+                        let gid = goal_id.as_deref().unwrap_or(&recipe.goal);
+                        let Some(step_goal) = self.workspace.catalog_mut().get(gid) else {
+                            return Err(format!(
+                                "probe_field step goal_id {gid} is not in goals.json"
+                            ));
+                        };
+                        if !matches!(step_goal.kind, TargetKind::Data | TargetKind::FieldOffset) {
+                            return Err(format!(
+                                "goal {gid} is a {} goal; probe_field supports data or field_offset goals",
+                                step_goal.kind.as_str()
+                            ));
+                        }
+                    }
+                    Step::VerifyHook { goal_id, .. } => {
+                        let gid = goal_id.as_deref().unwrap_or(&recipe.goal);
+                        let Some(step_goal) = self.workspace.catalog_mut().get(gid) else {
+                            return Err(format!(
+                                "verify_hook step goal_id {gid} is not in goals.json"
+                            ));
+                        };
+                        if step_goal.kind != TargetKind::Function {
+                            return Err(format!(
+                                "goal {gid} is a {} goal; verify_hook supports function goals only",
+                                step_goal.kind.as_str()
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let d = self

@@ -171,6 +171,19 @@ fn strict_game_arguments() {
     }
 }
 
+fn run_output_retry_busy(cmd: &mut std::process::Command) -> std::process::Output {
+    for attempt in 0..8 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 7 => {
+                std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+            }
+            Err(err) => panic!("failed to spawn {:?}: {err}", cmd.get_program()),
+        }
+    }
+    unreachable!()
+}
+
 #[test]
 fn cli_handoff_uses_absolute_paths_and_redacted_goal_reads() {
     let tmp = tempfile::tempdir().unwrap();
@@ -188,13 +201,12 @@ fn cli_handoff_uses_absolute_paths_and_redacted_goal_reads() {
         fs::write(decoys.join(name(tool)), []).unwrap();
     }
     let invoke = |extra: &[&str]| {
-        std::process::Command::new(&binary)
-            .current_dir(tmp.path())
+        let mut cmd = std::process::Command::new(&binary);
+        cmd.current_dir(tmp.path())
             .env("PATH", &decoys)
             .args(["game", "Private Game", "--json"])
-            .args(extra)
-            .output()
-            .unwrap()
+            .args(extra);
+        run_output_retry_busy(&mut cmd)
     };
     for args in [
         vec!["--question", "  "],
@@ -543,26 +555,27 @@ fn local_context_cli_handoff_and_live_eligibility() {
     fs::write(tools.join(name("mcp")), []).unwrap();
 
     // Duplicate --local-context is refused.
-    let dup = std::process::Command::new(&binary)
-        .current_dir(tmp.path())
-        .args(["game", "CleanGame", "--local-context", "--local-context"])
-        .output()
-        .unwrap();
+    let mut dup_cmd = std::process::Command::new(&binary);
+    dup_cmd.current_dir(tmp.path()).args([
+        "game",
+        "CleanGame",
+        "--local-context",
+        "--local-context",
+    ]);
+    let dup = run_output_retry_busy(&mut dup_cmd);
     assert!(!dup.status.success());
 
     // Local-context handoff propagates --local-context, omits --redact, and adds goals/live handoff.
-    let out = std::process::Command::new(&binary)
-        .current_dir(tmp.path())
-        .args([
-            "game",
-            "CleanGame",
-            "--local-context",
-            "--question",
-            "How does this game save progress?",
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let mut out_cmd = std::process::Command::new(&binary);
+    out_cmd.current_dir(tmp.path()).args([
+        "game",
+        "CleanGame",
+        "--local-context",
+        "--question",
+        "How does this game save progress?",
+        "--json",
+    ]);
+    let out = run_output_retry_busy(&mut out_cmd);
     assert!(
         out.status.success(),
         "{}",
@@ -618,11 +631,11 @@ fn local_context_cli_handoff_and_live_eligibility() {
     fs::create_dir(&guarded).unwrap();
     fs::write(guarded.join("Game.exe"), common::game_exe()).unwrap();
     fs::write(guarded.join("EasyAntiCheat_x64.dll"), b"marker").unwrap();
-    let guarded_out = std::process::Command::new(&binary)
+    let mut guarded_cmd = std::process::Command::new(&binary);
+    guarded_cmd
         .current_dir(tmp.path())
-        .args(["game", "GuardedGame", "--local-context", "--json"])
-        .output()
-        .unwrap();
+        .args(["game", "GuardedGame", "--local-context", "--json"]);
+    let guarded_out = run_output_retry_busy(&mut guarded_cmd);
     assert!(
         guarded_out.status.success(),
         "{}",

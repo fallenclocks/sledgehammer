@@ -49,13 +49,16 @@ use sledgehammer_discover::live_registry::{
     read_registries, LiveRegistriesReport, ModuleMap, RegistryOptions, LIVE_REGISTRIES_SCHEMA,
 };
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
-use sledgehammer_hook::CanaryBank;
+use sledgehammer_hook::{CanaryBank, ProbeBank, ProbeKind};
 
 use crate::guard_hook::GuardHook;
 use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
-use crate::protocol::{CanaryCount, Request, MAX_CANARIES, MAX_LIVE_PLAY_MS};
+use crate::protocol::{
+    CanaryCount, Request, MAX_CANARIES, MAX_LIVE_PLAY_MS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES,
+    MAX_PROBE_VALUES,
+};
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use crate::watch::Watcher;
@@ -153,6 +156,8 @@ struct Shared {
     /// `end` arrived.
     ended: AtomicBool,
     plays: AtomicU64,
+    /// Boot-phase canary hit counts captured between Stage 0 and Stage 1 (first Present).
+    boot_canary_counts: Mutex<Vec<CanaryCount>>,
 }
 
 impl Shared {
@@ -572,6 +577,188 @@ fn is_executable_page(mbi: &MEMORY_BASIC_INFORMATION) -> bool {
     )
 }
 
+fn read_u64_guarded(addr: u64) -> Option<u64> {
+    if !(0x1_0000..0x7FFF_FFFF_0000).contains(&addr) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    guarded_read(addr, &mut buf).then(|| u64::from_le_bytes(buf))
+}
+
+fn looks_like_ascii_name(buf: &[u8]) -> bool {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    len >= 2 && buf[..len].iter().all(|&b| (0x20..=0x7E).contains(&b))
+}
+
+fn probe_table(
+    module: (u64, u64),
+    rva: u32,
+    stride: u32,
+    max_entries: u32,
+    ptr_offset: u32,
+    name_offset: Option<u32>,
+    deref_first: bool,
+) -> Result<Value, String> {
+    let (base, size) = module;
+    if base == 0 || size == 0 {
+        return Err("main game module is not mapped".into());
+    }
+    if u64::from(rva) >= size {
+        return Err(format!(
+            "probe_table RVA {rva:#x} is outside the main module (size {size:#x})"
+        ));
+    }
+    if !(8..=4096).contains(&stride) {
+        return Err(format!("probe_table stride {stride} must be 8..=4096"));
+    }
+    if ptr_offset.saturating_add(8) > stride {
+        return Err(format!(
+            "probe_table ptr_offset {ptr_offset} exceeds stride {stride}"
+        ));
+    }
+    if let Some(off) = name_offset {
+        if off.saturating_add(8) > stride {
+            return Err(format!(
+                "probe_table name_offset {off} exceeds stride {stride}"
+            ));
+        }
+    }
+    let limit = max_entries.clamp(1, MAX_PROBE_ENTRIES);
+    let root = base + u64::from(rva);
+    let table_base = if deref_first {
+        let Some(ptr) = read_u64_guarded(root) else {
+            return Ok(json!({
+                "base_valid": false,
+                "entries_scanned": 0,
+                "non_null_ptrs": 0,
+                "module_ptrs": 0,
+                "named_entries": 0,
+            }));
+        };
+        if !(0x1_0000..0x7FFF_FFFF_0000).contains(&ptr) {
+            return Ok(json!({
+                "base_valid": false,
+                "entries_scanned": 0,
+                "non_null_ptrs": 0,
+                "module_ptrs": 0,
+                "named_entries": 0,
+            }));
+        }
+        ptr
+    } else {
+        root
+    };
+
+    let mut entries_scanned = 0u32;
+    let mut non_null_ptrs = 0u32;
+    let mut module_ptrs = 0u32;
+    let mut named_entries = 0u32;
+    let mod_end = base.saturating_add(size);
+
+    for idx in 0..limit {
+        let entry_addr = table_base.saturating_add(u64::from(idx) * u64::from(stride));
+        let Some(ptr) = read_u64_guarded(entry_addr.saturating_add(u64::from(ptr_offset))) else {
+            break;
+        };
+        entries_scanned += 1;
+        if ptr == 0 {
+            continue;
+        }
+        let ptr_readable = query(ptr).is_some_and(|mbi| {
+            mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+        });
+        if ptr_readable {
+            non_null_ptrs += 1;
+            if ptr >= base && ptr < mod_end {
+                module_ptrs += 1;
+            }
+        }
+        if let Some(off) = name_offset {
+            let name_slot = entry_addr.saturating_add(u64::from(off));
+            let mut inline = [0u8; 32];
+            let inline_ok = guarded_read(name_slot, &mut inline) && looks_like_ascii_name(&inline);
+            let ptr_ok = if inline_ok {
+                false
+            } else if let Some(str_ptr) = read_u64_guarded(name_slot) {
+                let mut target = [0u8; 32];
+                guarded_read(str_ptr, &mut target) && looks_like_ascii_name(&target)
+            } else {
+                false
+            };
+            if inline_ok || ptr_ok {
+                named_entries += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "base_valid": entries_scanned > 0,
+        "entries_scanned": entries_scanned,
+        "non_null_ptrs": non_null_ptrs,
+        "module_ptrs": module_ptrs,
+        "named_entries": named_entries,
+    }))
+}
+
+fn probe_memory(
+    module: (u64, u64),
+    rva: u32,
+    deref_offsets: &[u32],
+    ty: ValueType,
+    count: u32,
+) -> Result<Value, String> {
+    let (base, size) = module;
+    if base == 0 || size == 0 {
+        return Err("main game module is not mapped".into());
+    }
+    if u64::from(rva) >= size {
+        return Err(format!(
+            "probe_memory RVA {rva:#x} is outside the main module (size {size:#x})"
+        ));
+    }
+    if deref_offsets.len() > MAX_PROBE_DEREFS {
+        return Err(format!(
+            "probe_memory supports at most {MAX_PROBE_DEREFS} dereference hops"
+        ));
+    }
+    if count == 0 || count > MAX_PROBE_VALUES {
+        return Err(format!(
+            "probe_memory count must be 1..={MAX_PROBE_VALUES}, got {count}"
+        ));
+    }
+    let mut addr = base + u64::from(rva);
+    for (hop, &off) in deref_offsets.iter().enumerate() {
+        let Some(next) = read_u64_guarded(addr) else {
+            return Err(format!(
+                "probe_memory deref hop {hop} failed: unreadable or null pointer"
+            ));
+        };
+        if !(0x1_0000..0x7FFF_FFFF_0000).contains(&next) {
+            return Err(format!(
+                "probe_memory deref hop {hop} produced null/invalid pointer"
+            ));
+        }
+        addr = next.saturating_add(u64::from(off));
+    }
+    let elem_size = ty.size();
+    let mut values = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let mut buf = [0u8; 8];
+        let elem_addr = addr.saturating_add(u64::from(i) * elem_size as u64);
+        if !guarded_read(elem_addr, &mut buf[..elem_size]) {
+            return Err(format!(
+                "probe_memory failed reading element {i} at resolved target"
+            ));
+        }
+        values.push(ty.decode(&buf));
+    }
+    Ok(json!({
+        "resolved": true,
+        "count": values.len(),
+        "values": values,
+    }))
+}
+
 /// Requests handled by the live link, kept between connections.
 struct State {
     exe_sha256: String,
@@ -580,6 +767,7 @@ struct State {
     scan: Option<Scanner>,
     watcher: Option<Watcher>,
     canary: Option<CanaryBank>,
+    probe: Option<ProbeBank>,
     shared: Arc<Shared>,
 }
 
@@ -607,6 +795,13 @@ impl State {
                 "scan": self.scan.as_ref().map(|s| json!({ "type": s.value_type(), "candidates": s.len() })),
                 "watching": self.watcher.as_ref().is_some_and(Watcher::armed),
                 "canary_armed": self.canary.as_ref().map_or(0, CanaryBank::armed_count),
+                "probe_armed": self.probe.as_ref().is_some_and(ProbeBank::is_armed),
+                "boot_canary_counts": self
+                    .shared
+                    .boot_canary_counts
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
                 "session": self.shared.status(),
             })),
             Request::ScanFirst {
@@ -745,6 +940,69 @@ impl State {
                 }
                 Ok(json!({ "armed": 0 }))
             }
+            Request::ProbeArmCapture { rva } => {
+                let va = self.validate_exec_rva(rva, "probe")?;
+                if self.probe.is_none() {
+                    self.probe = Some(ProbeBank::new());
+                }
+                let bank = self.probe.as_mut().ok_or("no probe bank")?;
+                bank.arm_capture_rcx(va).map_err(|e| e.to_string())?;
+                Ok(json!({ "armed": true, "mode": "capture_rcx", "rva": rva }))
+            }
+            Request::ProbeArmReturn { rva, value } => {
+                let va = self.validate_exec_rva(rva, "probe")?;
+                if self.probe.is_none() {
+                    self.probe = Some(ProbeBank::new());
+                }
+                let bank = self.probe.as_mut().ok_or("no probe bank")?;
+                bank.arm_return_u64(va, value).map_err(|e| e.to_string())?;
+                Ok(json!({ "armed": true, "mode": "return_override", "rva": rva }))
+            }
+            Request::ProbeRead => {
+                let bank = self.probe.as_ref().ok_or("no behavioral probe armed")?;
+                let snap = bank.read().ok_or("no behavioral probe armed")?;
+                let rva =
+                    u32::try_from((snap.target as u64).saturating_sub(self.module.0)).unwrap_or(0);
+                let mode = match snap.kind {
+                    ProbeKind::CaptureRcx => "capture_rcx",
+                    ProbeKind::ReturnU64(_) => "return_override",
+                };
+                Ok(json!({
+                    "rva": rva,
+                    "mode": mode,
+                    "hits": snap.hits,
+                    "value": snap.value,
+                    "value_nonzero": snap.value != 0,
+                }))
+            }
+            Request::ProbeDisarm => {
+                if let Some(bank) = self.probe.as_mut() {
+                    bank.disarm().map_err(|e| e.to_string())?;
+                }
+                Ok(json!({ "armed": false }))
+            }
+            Request::ProbeTable {
+                rva,
+                stride,
+                max_entries,
+                ptr_offset,
+                name_offset,
+                deref_first,
+            } => probe_table(
+                self.module,
+                rva,
+                stride,
+                max_entries.unwrap_or(64),
+                ptr_offset.unwrap_or(0),
+                name_offset,
+                deref_first,
+            ),
+            Request::ProbeMemory {
+                rva,
+                deref_offsets,
+                ty,
+                count,
+            } => probe_memory(self.module, rva, &deref_offsets, ty, count),
             Request::Play { script } => self.shared.play(&script),
             Request::PlayStatus => self.shared.play_status(false),
             Request::PlayStop => self.shared.play_status(true),
@@ -784,6 +1042,9 @@ impl State {
                     if let Some(bank) = self.canary.as_mut() {
                         let _ = bank.disarm_all();
                     }
+                    if let Some(bank) = self.probe.as_mut() {
+                        let _ = bank.disarm();
+                    }
                 }
                 res
             }
@@ -803,10 +1064,36 @@ impl State {
                     if let Some(bank) = self.canary.as_mut() {
                         let _ = bank.disarm_all();
                     }
+                    if let Some(bank) = self.probe.as_mut() {
+                        let _ = bank.disarm();
+                    }
                 }
                 res
             }
         }
+    }
+
+    fn validate_exec_rva(&self, rva: u32, label: &str) -> Result<usize, String> {
+        let (base, size) = self.module;
+        if base == 0 || size == 0 {
+            return Err("main game module is not mapped".into());
+        }
+        if rva == 0 || u64::from(rva) >= size {
+            return Err(format!(
+                "{label} RVA {rva:#x} is outside the main module (size {size:#x})"
+            ));
+        }
+        let addr = base + u64::from(rva);
+        let Some(mbi) = query(addr) else {
+            return Err(format!("{label} RVA {rva:#x} ({addr:#x}) is not mapped"));
+        };
+        if !is_executable_page(&mbi) {
+            return Err(format!(
+                "{label} RVA {rva:#x} ({addr:#x}) is not in an executable page"
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(addr as usize)
     }
 
     fn end(&self, expected: Option<(u32, &str, &str, Option<&str>)>) -> Result<Value, String> {
@@ -939,6 +1226,7 @@ impl LiveServer {
                     scan: None,
                     watcher: None,
                     canary: None,
+                    probe: None,
                     shared: for_thread,
                 };
                 let listen = || {
@@ -1002,6 +1290,14 @@ impl LiveServer {
             shared,
             hold_thread: None,
         })
+    }
+
+    /// Records boot-phase passive canary counts captured between Stage 0 and Stage 1
+    /// so `status` reports them over the live link.
+    pub fn set_boot_canary_counts(&self, counts: Vec<CanaryCount>) {
+        if let Ok(mut slot) = self.shared.boot_canary_counts.lock() {
+            *slot = counts;
+        }
     }
 
     /// Turns the recording into an AI-run session: from now on the link answers
@@ -1138,6 +1434,7 @@ mod guarded_end_tests {
             scan: None,
             watcher: None,
             canary: None,
+            probe: None,
             shared: Arc::new(Shared::default()),
         };
         let events = EventSink::default();
