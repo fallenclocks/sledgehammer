@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 
-use crate::frame::Frame;
+use crate::frame::{validate_crop_norm, Frame, Thumbnail, CROP_NORM_MAX};
 
 /// Smallest client area worth a picture.
 const MIN_SIDE: i32 = 64;
@@ -59,17 +59,83 @@ pub(crate) fn pointer_on_game() -> bool {
     unsafe { GetCursorPos(&raw mut pt) != 0 && is_game_window(WindowFromPoint(pt)) }
 }
 
+/// Client-area origin `(x, y)` in screen pixels and size `(width, height)` of the
+/// foreground game window, or `None` when the game is not in front, minimised, or tiny.
+pub(crate) fn game_client_rect() -> Option<((i32, i32), (i32, i32))> {
+    // SAFETY: No preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !is_game_window(hwnd) {
+        return None;
+    }
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is a foreground window handle; out pointers are valid.
+    let sized = unsafe {
+        IsIconic(hwnd) == 0
+            && GetClientRect(hwnd, &raw mut rc) != 0
+            && ClientToScreen(hwnd, &raw mut origin) != 0
+    };
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if !sized || w < MIN_SIDE || h < MIN_SIDE {
+        return None;
+    }
+    Some(((origin.x, origin.y), (w, h)))
+}
+
 /// A picture of the game window, at most `max_side` pixels on its longer side.
 ///
 /// # Errors
 /// No window of this process is in front, it is minimised or tiny, or the copy failed.
+#[allow(dead_code)]
 pub(crate) fn game_window(max_side: u32) -> Result<Frame, String> {
+    game_window_cropped(max_side, None).map(|(frame, _)| frame)
+}
+
+/// Captures a compact `96x60` grayscale thumbnail of the foreground game window for
+/// cheap `FrameGate` change/settle gating.
+pub(crate) fn game_window_thumbnail() -> Result<Thumbnail, String> {
+    let (frame, _) = game_window_cropped(320, None)?;
+    Ok(frame.thumbnail())
+}
+
+/// A picture of the game window (or an optional normalized `[x, y, w, h]` native-res crop),
+/// at most `max_side` pixels on its longer side. Tries `Windows.Graphics.Capture` first
+/// for DX12 / HDR / borderless compatibility and falls back automatically to GDI `BitBlt`.
+///
+/// Returns `(frame, backend)` where `backend` is `"wgc"` or `"gdi"`.
+///
+/// # Errors
+/// No window of this process is in front, it is minimised or tiny, crop is invalid, or
+/// both capture backends failed.
+pub(crate) fn game_window_cropped(
+    max_side: u32,
+    crop: Option<[u16; 4]>,
+) -> Result<(Frame, &'static str), String> {
+    if let Some(c) = crop {
+        validate_crop_norm(c)?;
+    }
     // SAFETY: No preconditions.
     let hwnd = unsafe { GetForegroundWindow() };
     if !is_game_window(hwnd) {
         return Err("the game window is not in front, so no picture was taken".into());
     }
-    let frame = window(hwnd, max_side)?;
+    let captured = match crate::wgc::capture_window(hwnd) {
+        Ok(full) if !full.is_blank() => {
+            let cropped = match crop {
+                Some(c) => full
+                    .crop_norm(c)
+                    .ok_or_else(|| "the requested crop rectangle is empty".to_owned())?,
+                None => full,
+            };
+            (cropped.resize_fit(max_side), "wgc")
+        }
+        _ => (window_gdi(hwnd, max_side, crop)?, "gdi"),
+    };
     // Whatever was in front while the pixels were copied must still be the game.
     // SAFETY: No preconditions.
     if unsafe { GetForegroundWindow() } != hwnd {
@@ -77,7 +143,7 @@ pub(crate) fn game_window(max_side: u32) -> Result<Frame, String> {
             "the game window lost focus during the capture: the picture was dropped".into(),
         );
     }
-    Ok(frame)
+    Ok(captured)
 }
 
 /// The scaled size of a `w` by `h` area whose longer side may be at most `max_side`.
@@ -91,8 +157,8 @@ fn fit(w: i32, h: i32, max_side: u32) -> (i32, i32) {
     (scale(w), scale(h))
 }
 
-/// Copies the client area of `hwnd` from the screen.
-fn window(hwnd: HWND, max_side: u32) -> Result<Frame, String> {
+/// Copies the client area (or normalized sub-rectangle) of `hwnd` from the screen via GDI.
+fn window_gdi(hwnd: HWND, max_side: u32, crop: Option<[u16; 4]>) -> Result<Frame, String> {
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -106,10 +172,27 @@ fn window(hwnd: HWND, max_side: u32) -> Result<Frame, String> {
             && GetClientRect(hwnd, &raw mut rc) != 0
             && ClientToScreen(hwnd, &raw mut origin) != 0
     };
-    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-    if !sized || w < MIN_SIDE || h < MIN_SIDE {
+    let (full_w, full_h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if !sized || full_w < MIN_SIDE || full_h < MIN_SIDE {
         return Err("the game window is minimised or too small for a picture".into());
     }
+    let (src_x, src_y, w, h) = if let Some([nx, ny, nw, nh]) = crop {
+        let denom = i64::from(CROP_NORM_MAX);
+        let x0 = ((i64::from(nx) * i64::from(full_w)) / denom).clamp(0, i64::from(full_w - 1));
+        let y0 = ((i64::from(ny) * i64::from(full_h)) / denom).clamp(0, i64::from(full_h - 1));
+        let x1 = (((i64::from(nx) + i64::from(nw)) * i64::from(full_w) + denom / 2) / denom)
+            .clamp(x0 + 1, i64::from(full_w));
+        let y1 = (((i64::from(ny) + i64::from(nh)) * i64::from(full_h) + denom / 2) / denom)
+            .clamp(y0 + 1, i64::from(full_h));
+        (
+            origin.x + x0 as i32,
+            origin.y + y0 as i32,
+            (x1 - x0) as i32,
+            (y1 - y0) as i32,
+        )
+    } else {
+        (origin.x, origin.y, full_w, full_h)
+    };
     let (tw, th) = fit(w, h, max_side);
 
     // SAFETY: Every GDI object made here is released below on every path; `bits`
@@ -144,12 +227,12 @@ fn window(hwnd: HWND, max_side: u32) -> Result<Frame, String> {
         if !bitmap.is_null() && !bits.is_null() {
             let old = SelectObject(mem, bitmap);
             let copied = if (tw, th) == (w, h) {
-                BitBlt(mem, 0, 0, w, h, screen, origin.x, origin.y, SRCCOPY)
+                BitBlt(mem, 0, 0, w, h, screen, src_x, src_y, SRCCOPY)
             } else {
                 // Averages the pixels it folds together, so small text stays readable.
                 SetStretchBltMode(mem, HALFTONE);
                 SetBrushOrgEx(mem, 0, 0, std::ptr::null_mut());
-                StretchBlt(mem, 0, 0, tw, th, screen, origin.x, origin.y, w, h, SRCCOPY)
+                StretchBlt(mem, 0, 0, tw, th, screen, src_x, src_y, w, h, SRCCOPY)
             };
             GdiFlush();
             if copied != 0 {
@@ -295,7 +378,7 @@ mod tests {
         let mut ok = false;
         while Instant::now() < deadline && !ok {
             pump(200);
-            match window(hwnd, 4000) {
+            match window_gdi(hwnd, 4000, None) {
                 Ok(full) => {
                     assert_eq!((full.width(), full.height()), (480, 300));
                     let px = |x: u32| {
@@ -308,7 +391,8 @@ mod tests {
                 Err(e) => seen = e,
             }
         }
-        let small = window(hwnd, 240);
+        let small = window_gdi(hwnd, 240, None);
+        let cropped_right = window_gdi(hwnd, 4000, Some([500, 0, 500, 1000]));
         // SAFETY: Our own window.
         unsafe { DestroyWindow(hwnd) };
         assert!(ok, "the picture does not show the window: {seen}");
@@ -322,5 +406,15 @@ mod tests {
         };
         assert!(near(px(60), [208, 48, 0]), "{:?}", px(60));
         assert!(near(px(180), [16, 80, 224]), "{:?}", px(180));
+
+        let cropped_right = cropped_right.unwrap();
+        assert_eq!((cropped_right.width(), cropped_right.height()), (240, 300));
+        let mid = (150 * 240 + 120) * 3;
+        let right_px = [
+            cropped_right.rgb()[mid],
+            cropped_right.rgb()[mid + 1],
+            cropped_right.rgb()[mid + 2],
+        ];
+        assert!(near(right_px, [16, 80, 224]), "cropped_right={right_px:?}");
     }
 }

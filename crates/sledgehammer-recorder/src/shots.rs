@@ -58,6 +58,9 @@ pub struct Shot {
     /// The JPEG file as base64, when the request asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg_base64: Option<String>,
+    /// Which Windows capture backend produced the pixels (`"wgc"` or `"gdi"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_backend: Option<String>,
 }
 
 struct Inner {
@@ -195,6 +198,7 @@ impl Shooter {
             fingerprint: format!("{fingerprint:016x}"),
             changed_bits,
             jpeg_base64: inline.then(|| base64(&jpeg)),
+            capture_backend: None,
         })
     }
 
@@ -212,16 +216,40 @@ impl Shooter {
         quality: u8,
         inline: bool,
     ) -> Result<Shot, String> {
+        self.shoot_cropped(label, max_side, quality, inline, None)
+    }
+
+    /// Like [`Shooter::shoot`], with an optional normalized `[x, y, w, h]` (`0..=1000`
+    /// permille) native-resolution crop of the game client area.
+    ///
+    /// # Errors
+    /// Invalid label or crop rectangle, the game window is not in front or is minimised,
+    /// the capture failed, or [`Shooter::store`] refused.
+    #[cfg(windows)]
+    pub fn shoot_cropped(
+        &self,
+        label: &str,
+        max_side: u32,
+        quality: u8,
+        inline: bool,
+        crop: Option<[u16; 4]>,
+    ) -> Result<Shot, String> {
         if !shot_label_ok(label) {
             return Err(format!(
                 "screenshot label {label:?} must be 1 to 40 of a-z A-Z 0-9 . _ -"
             ));
         }
+        if let Some(c) = crop {
+            crate::frame::validate_crop_norm(c)?;
+        }
         let at = self.now_ms();
-        let frame = crate::capture::game_window(
+        let (frame, backend) = crate::capture::game_window_cropped(
             max_side.clamp(*MAX_SIDE_RANGE.start(), *MAX_SIDE_RANGE.end()),
+            crop,
         )?;
-        self.store(&frame, at, label, quality, inline)
+        let mut shot = self.store(&frame, at, label, quality, inline)?;
+        shot.capture_backend = Some(backend.to_owned());
+        Ok(shot)
     }
 }
 

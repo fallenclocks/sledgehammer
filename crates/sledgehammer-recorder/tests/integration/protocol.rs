@@ -146,15 +146,27 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
                 max_side: None,
                 quality: None,
                 inline: false,
+                crop: None,
             },
         ),
         (
-            r#"{"cmd":"screenshot","label":"after-jump","max_side":960,"quality":70,"inline":true}"#,
+            r#"{"cmd":"screenshot","label":"after-jump","max_side":960,"quality":70,"inline":true,"crop":[750,750,250,250]}"#,
             Request::Screenshot {
                 label: Some("after-jump".into()),
                 max_side: Some(960),
                 quality: Some(70),
                 inline: true,
+                crop: Some([750, 750, 250, 250]),
+            },
+        ),
+        (
+            r#"{"cmd":"wait_settled","timeout_ms":5000,"poll_ms":100,"stable_ms":300,"max_diff":2.0,"wait_for_change":true}"#,
+            Request::WaitSettled {
+                timeout_ms: Some(5000),
+                poll_ms: Some(100),
+                stable_ms: Some(300),
+                max_diff: Some(2.0),
+                wait_for_change: true,
             },
         ),
     ] {

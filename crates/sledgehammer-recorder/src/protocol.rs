@@ -220,6 +220,32 @@ pub enum Request {
         /// Also return the file's bytes as base64.
         #[serde(default)]
         inline: bool,
+        /// Optional normalized `[x, y, w, h]` sub-rectangle (`0..=1000` permille of the
+        /// game window) captured at native resolution before scaling, for reading small
+        /// HUD counters.
+        #[serde(default)]
+        crop: Option<[u16; 4]>,
+    },
+    /// AI-run session: polls cheap `96x60` grayscale thumbnails (`FrameGate`) until the
+    /// game window settles (consecutive thumbnails differ by at most `max_diff` for
+    /// `stable_ms`), without writing screenshots to disk while polling.
+    WaitSettled {
+        /// Maximum time to wait in milliseconds (default 10000, max 60000).
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Thumbnail sampling interval in milliseconds (default 150, 50..=1000).
+        #[serde(default)]
+        poll_ms: Option<u64>,
+        /// How long consecutive thumbnails must stay below `max_diff` (default 450, 100..=5000).
+        #[serde(default)]
+        stable_ms: Option<u64>,
+        /// Maximum mean absolute luma difference (`0.0..=255.0`, default 2.5) considered stable.
+        #[serde(default)]
+        max_diff: Option<f64>,
+        /// When true, first wait until the screen changes by at least `max_diff` from the
+        /// initial thumbnail before waiting for stability.
+        #[serde(default)]
+        wait_for_change: bool,
     },
     /// AI-run session: turns the user-input guard on or off. While it is on, any
     /// keyboard or mouse input that Autopilot did not send latches the guard, and the

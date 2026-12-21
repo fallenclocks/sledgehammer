@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::{
@@ -1011,18 +1011,92 @@ impl State {
                 max_side,
                 quality,
                 inline,
+                crop,
             } => {
                 let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
                 if self.shared.has_ended() {
                     return Err("the session has ended".into());
                 }
-                let shot = shooter.shoot(
+                let shot = shooter.shoot_cropped(
                     label.as_deref().unwrap_or("shot"),
                     max_side.unwrap_or(DEFAULT_MAX_SIDE),
                     quality.unwrap_or(DEFAULT_QUALITY).clamp(1, 100),
                     inline,
+                    crop,
                 )?;
                 serde_json::to_value(shot).map_err(|e| e.to_string())
+            }
+            Request::WaitSettled {
+                timeout_ms,
+                poll_ms,
+                stable_ms,
+                max_diff,
+                wait_for_change,
+            } => {
+                self.shared.with_link(|_| ())?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                let timeout =
+                    Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(200, 60_000));
+                let poll = Duration::from_millis(poll_ms.unwrap_or(150).clamp(50, 1_000));
+                let stable = Duration::from_millis(stable_ms.unwrap_or(450).clamp(100, 5_000));
+                let threshold = max_diff
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(2.5)
+                    .clamp(0.1, 64.0);
+                let started = Instant::now();
+                let mut prev = crate::capture::game_window_thumbnail()?;
+                let baseline = prev.clone();
+                let mut samples = 1u32;
+                let mut saw_change = !wait_for_change;
+                let mut stable_since: Option<Instant> =
+                    if saw_change { Some(started) } else { None };
+                let mut last_diff = 0.0f64;
+                let mut peak_diff = 0.0f64;
+                let mut settled = false;
+                while started.elapsed() < timeout {
+                    if self.shared.has_ended() {
+                        return Err(
+                            "the session ended while waiting for the screen to settle".into()
+                        );
+                    }
+                    std::thread::sleep(poll);
+                    let Ok(curr) = crate::capture::game_window_thumbnail() else {
+                        stable_since = None;
+                        continue;
+                    };
+                    samples = samples.saturating_add(1);
+                    let step_diff = prev.diff_score(&curr);
+                    let base_diff = baseline.diff_score(&curr);
+                    last_diff = step_diff;
+                    peak_diff = peak_diff.max(step_diff).max(base_diff);
+                    prev = curr;
+                    if !saw_change {
+                        if base_diff >= threshold {
+                            saw_change = true;
+                            stable_since = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                    if step_diff <= threshold {
+                        let since = *stable_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= stable {
+                            settled = true;
+                            break;
+                        }
+                    } else {
+                        stable_since = None;
+                    }
+                }
+                Ok(json!({
+                    "settled": settled,
+                    "changed": saw_change,
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "samples": samples,
+                    "last_diff": (last_diff * 100.0).round() / 100.0,
+                    "peak_diff": (peak_diff * 100.0).round() / 100.0,
+                }))
             }
             Request::InputGuard { on } => {
                 self.with_attachment(None, |_| self.shared.input_guard(on))
