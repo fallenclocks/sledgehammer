@@ -763,6 +763,24 @@ impl Session {
         }))
     }
 
+    /// Read-only live structural summary of an object at `base` (`64..=1024` bytes),
+    /// typically `access.base` from `live_hits`, to inspect sibling fields and vtable RVA.
+    pub(crate) fn live_probe_object(&mut self, args: &Value) -> Result<Value, String> {
+        let base = args
+            .get("base")
+            .and_then(addr_value)
+            .ok_or("base (an object address from live_hits) is required")?;
+        let mut req = json!({ "cmd": "probe_object", "base": base });
+        if let Some(v) = args.get("size").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (64..=1024).contains(n))
+                .ok_or_else(|| "size must be 64 to 1024 bytes".to_owned())?;
+            req["size"] = json!(n);
+        }
+        self.ask(&req)
+    }
+
     pub(crate) fn live_promote_watchpoint(&mut self, args: &Value) -> Result<Value, String> {
         for forbidden in ["access", "hit_count"] {
             if args.get(forbidden).is_some_and(|v| !v.is_null()) {
@@ -929,6 +947,18 @@ pub(crate) fn tools(include_promote: bool) -> Value {
                     "out_path": { "type": "string", "description": "Optional relative filename or sub-path confined strictly inside .sledgehammer-local/" }
                 },
                 "required": ["id", "insn_rva"]
+            }
+        }));
+        list.push(json!({
+            "name": "live_probe_object",
+            "description": "Read-only live structural summary of an object in memory (base + 0..size, 64..=1024 bytes), typically from a live_hits access.base pointer. Returns its vtable RVA (when inside the game module) plus non-zero pointer and plausible i32/f32 scalar sibling fields by offset (never raw byte dumps or strings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": { "type": ["string", "integer"], "description": "Live object base address (hex string like 0x181368b5b50 or integer from live_hits.access.base[1])" },
+                    "size": { "type": "integer", "minimum": 64, "maximum": 1024, "description": "Byte span to inspect (default 512, clamped to 64..=1024)" }
+                },
+                "required": ["base"]
             }
         }));
     }

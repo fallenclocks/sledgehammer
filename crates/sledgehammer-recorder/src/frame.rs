@@ -296,6 +296,48 @@ impl Frame {
     pub fn diff_score(&self, other: &Self) -> f64 {
         self.thumbnail().diff_score(&other.thumbnail())
     }
+
+    /// Estimates the horizontal fill ratio (`0.0..=1.0`) of a cropped HUD meter/bar
+    /// (such as an unlabeled Health, Stamina, or Mana bar) by comparing each column's
+    /// peak brightness + colour saturation energy against the dynamic range across all
+    /// columns. Returns `0.0` for flat/empty frames and `1.0` for uniformly bright full bars.
+    #[must_use]
+    pub fn bar_fill_ratio(&self) -> f64 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        // Sample the middle 60% vertically to ignore top/bottom bar borders.
+        let y0 = (self.height / 5).min(self.height.saturating_sub(1));
+        let y1 = (self.height - self.height / 5).max(y0 + 1).min(self.height);
+        let rows = u64::from(y1 - y0).max(1);
+        let mut col_energy = Vec::with_capacity(self.width as usize);
+        let mut min_e = u64::MAX;
+        let mut max_e = 0u64;
+        for x in 0..self.width {
+            let mut sum = 0u64;
+            for y in y0..y1 {
+                let [r, g, b] = self.pixel(x, y);
+                let hi = r.max(g).max(b);
+                let lo = r.min(g).min(b);
+                let luma = (77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b)) >> 8;
+                let chroma = u64::from(hi - lo);
+                sum += luma + chroma;
+            }
+            let e = sum / rows;
+            min_e = min_e.min(e);
+            max_e = max_e.max(e);
+            col_energy.push(e);
+        }
+        // A nearly uniform bar is either completely full (bright/saturated) or empty (dark).
+        if max_e.saturating_sub(min_e) <= 24 {
+            return if max_e >= 80 { 1.0 } else { 0.0 };
+        }
+        let mid = min_e + (max_e - min_e) / 2;
+        let filled = col_energy.iter().filter(|&&e| e >= mid).count();
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = filled as f64 / col_energy.len() as f64;
+        (ratio * 1000.0).round() / 1000.0
+    }
 }
 
 /// How many of the 64 bits of two [`Frame::fingerprint`]s differ.
@@ -875,5 +917,28 @@ mod tests {
         assert_eq!(a.diff_score(&b), 0.0);
         assert!(a.diff_score(&c) > 190.0, "diff={}", a.diff_score(&c));
         assert!(a.thumbnail().diff_ratio(&c.thumbnail()) > 0.75);
+    }
+
+    #[test]
+    fn bar_fill_ratio_tracks_unlabeled_hud_bar_levels() {
+        let make_bar = |fill_cols: u32| {
+            let (w, h) = (100u32, 20u32);
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for _y in 0..h {
+                for x in 0..w {
+                    if x < fill_cols {
+                        rgb.extend_from_slice(&[220, 40, 40]); // bright red HP fill
+                    } else {
+                        rgb.extend_from_slice(&[18, 18, 22]); // dark empty track
+                    }
+                }
+            }
+            Frame::new(w, h, rgb).unwrap()
+        };
+        assert_eq!(make_bar(0).bar_fill_ratio(), 0.0);
+        assert!((make_bar(25).bar_fill_ratio() - 0.25).abs() <= 0.02);
+        assert!((make_bar(50).bar_fill_ratio() - 0.50).abs() <= 0.02);
+        assert!((make_bar(75).bar_fill_ratio() - 0.75).abs() <= 0.02);
+        assert_eq!(make_bar(100).bar_fill_ratio(), 1.0);
     }
 }

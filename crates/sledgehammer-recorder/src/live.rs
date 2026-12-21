@@ -759,6 +759,87 @@ fn probe_memory(
     }))
 }
 
+/// Read-only live structural summary of an object at `base` (`64..=1024` bytes),
+/// typically the `access.base` pointer from a `live_hits` watchpoint. Returns only
+/// structural metadata (vtable RVA if in main module, pointer slots, and plausible
+/// non-zero `i32`/`f32` scalar slots) — never raw memory dumps or strings.
+fn probe_object(module: (u64, u64), base: u64, size: u32) -> Result<Value, String> {
+    if !(0x1_0000..0x7FFF_FFFF_0000).contains(&base) {
+        return Err("probe_object base address is null or outside user-mode range".into());
+    }
+    let span = (size.clamp(64, 1024) & !7) as usize;
+    let mut buf = vec![0u8; span];
+    if !guarded_read(base, &mut buf) {
+        return Err("probe_object failed: base address is not readable".into());
+    }
+    let (mod_base, mod_size) = module;
+    let mod_end = mod_base.saturating_add(mod_size);
+    let mut vtable_rva: Option<String> = None;
+    let first_qword = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
+    if first_qword >= mod_base && first_qword < mod_end {
+        vtable_rva = Some(format!("{:#x}", first_qword - mod_base));
+    }
+    let mut pointers = Vec::new();
+    let mut scalars = Vec::new();
+    let start_off = if vtable_rva.is_some() { 8 } else { 0 };
+    let mut off = start_off;
+    while off + 4 <= span {
+        if off % 8 == 0 && off + 8 <= span {
+            let q = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap_or([0; 8]));
+            if q >= mod_base && q < mod_end {
+                if pointers.len() < 32 {
+                    pointers.push(json!({
+                        "offset": format!("{off:#x}"),
+                        "kind": "module_ptr",
+                        "rva": format!("{:#x}", q - mod_base),
+                    }));
+                }
+                off += 8;
+                continue;
+            }
+            if (0x1_0000..0x7FFF_FFFF_0000).contains(&q) && read_u64_guarded(q).is_some() {
+                if pointers.len() < 32 {
+                    pointers.push(json!({
+                        "offset": format!("{off:#x}"),
+                        "kind": "heap_ptr",
+                    }));
+                }
+                off += 8;
+                continue;
+            }
+        }
+        let raw = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]));
+        if raw != 0 && scalars.len() < 64 {
+            let as_i32 = raw as i32;
+            let as_f32 = f32::from_bits(raw);
+            let plausible_int = (1..=10_000_000).contains(&as_i32);
+            let plausible_float = as_f32.is_finite()
+                && as_f32.abs() >= 1e-3
+                && as_f32.abs() <= 1_000_000.0
+                && !plausible_int;
+            if plausible_int || plausible_float {
+                let mut slot = json!({ "offset": format!("{off:#x}") });
+                if plausible_int {
+                    slot["i32"] = json!(as_i32);
+                }
+                if plausible_float {
+                    slot["f32"] = json!((f64::from(as_f32) * 1000.0).round() / 1000.0);
+                }
+                scalars.push(slot);
+            }
+        }
+        off += 4;
+    }
+    Ok(json!({
+        "size": span,
+        "vtable_rva": vtable_rva,
+        "pointer_count": pointers.len(),
+        "pointers": pointers,
+        "scalar_count": scalars.len(),
+        "scalars": scalars,
+    }))
+}
+
 /// Requests handled by the live link, kept between connections.
 struct State {
     exe_sha256: String,
@@ -1031,6 +1112,7 @@ impl State {
                 poll_ms,
                 stable_ms,
                 max_diff,
+                max_dhash_bits,
                 wait_for_change,
             } => {
                 self.shared.with_link(|_| ())?;
@@ -1045,15 +1127,18 @@ impl State {
                     .filter(|v| v.is_finite())
                     .unwrap_or(2.5)
                     .clamp(0.1, 64.0);
+                let max_bits = max_dhash_bits.unwrap_or(3).min(64);
                 let started = Instant::now();
-                let mut prev = crate::capture::game_window_thumbnail()?;
-                let baseline = prev.clone();
+                let (mut prev, mut prev_hash) = crate::capture::game_window_thumbnail()?;
+                let (baseline, baseline_hash) = (prev.clone(), prev_hash);
                 let mut samples = 1u32;
                 let mut saw_change = !wait_for_change;
                 let mut stable_since: Option<Instant> =
                     if saw_change { Some(started) } else { None };
                 let mut last_diff = 0.0f64;
                 let mut peak_diff = 0.0f64;
+                let mut last_bits = 0u32;
+                let mut peak_bits = 0u32;
                 let mut settled = false;
                 while started.elapsed() < timeout {
                     if self.shared.has_ended() {
@@ -1062,24 +1147,31 @@ impl State {
                         );
                     }
                     std::thread::sleep(poll);
-                    let Ok(curr) = crate::capture::game_window_thumbnail() else {
+                    let Ok((curr, curr_hash)) = crate::capture::game_window_thumbnail() else {
                         stable_since = None;
                         continue;
                     };
                     samples = samples.saturating_add(1);
                     let step_diff = prev.diff_score(&curr);
                     let base_diff = baseline.diff_score(&curr);
+                    let step_bits = crate::frame::distance(prev_hash, curr_hash);
+                    let base_bits = crate::frame::distance(baseline_hash, curr_hash);
                     last_diff = step_diff;
                     peak_diff = peak_diff.max(step_diff).max(base_diff);
+                    last_bits = step_bits;
+                    peak_bits = peak_bits.max(step_bits).max(base_bits);
                     prev = curr;
+                    prev_hash = curr_hash;
                     if !saw_change {
-                        if base_diff >= threshold {
+                        if base_diff >= threshold || base_bits > max_bits {
                             saw_change = true;
                             stable_since = Some(Instant::now());
                         }
                         continue;
                     }
-                    if step_diff <= threshold {
+                    // Settle when pixel diff OR layout dhash stays quiet, so animated shaders/rain
+                    // with a static UI layout do not stall settle detection.
+                    if step_diff <= threshold || step_bits <= max_bits {
                         let since = *stable_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= stable {
                             settled = true;
@@ -1096,7 +1188,20 @@ impl State {
                     "samples": samples,
                     "last_diff": (last_diff * 100.0).round() / 100.0,
                     "peak_diff": (peak_diff * 100.0).round() / 100.0,
+                    "last_dhash_bits": last_bits,
+                    "peak_dhash_bits": peak_bits,
                 }))
+            }
+            Request::FocusGame => {
+                self.shared.with_link(|_| ())?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                let focused = crate::capture::focus_game_window()?;
+                Ok(json!({ "focused": focused }))
+            }
+            Request::ProbeObject { base, size } => {
+                probe_object(self.module, base, size.unwrap_or(512))
             }
             Request::InputGuard { on } => {
                 self.with_attachment(None, |_| self.shared.input_guard(on))

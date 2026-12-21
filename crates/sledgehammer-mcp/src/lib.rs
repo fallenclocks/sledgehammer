@@ -508,6 +508,7 @@ impl Session {
             "live_wait_settled" => self.live_wait_settled(&args),
             "live_play" => self.live_play(&args),
             "live_play_status" => self.live_play_status(&args),
+            "live_focus_game" => self.live_focus_game(),
             "live_trace" => self.live_trace(),
             "live_end" => self.live_end(),
             "session_brief" => self.session_brief(&args),
@@ -517,6 +518,11 @@ impl Session {
             "session_act" => self.session_act(&args),
             "session_score" => self.session_score(&args),
             "session_end" => self.session_end(),
+            "live_probe_object" if self.live.can_promote() => self.live_probe_object(&args),
+            "live_probe_object" => Err(
+                "live_probe_object requires an active or configured live session (live_status / --live-pipe / set_live_link)"
+                    .into(),
+            ),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }

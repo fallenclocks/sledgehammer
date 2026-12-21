@@ -366,8 +366,8 @@ impl GoalsServer {
         if let Some(why) = session.directed_play_running() {
             return Err(why);
         }
-        if mission.model.backend == Backend::None {
-            return Err("the mission's model backend is none, which runs no model and sends no picture: read_screen needs the screens helper (claude-code)".into());
+        if mission.model.backend == Backend::None && mission.model.screens_endpoint.is_none() {
+            return Err("the mission's model backend is none, which runs no model and sends no picture: read_screen needs the screens helper (claude-code or [model] screens_endpoint)".into());
         }
         let backend = helpers_for_mission(mission, mode.run_path())?;
         let model = mission.model.screens.clone();

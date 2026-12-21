@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::explore_ui::build_draft_directions;
+use crate::input_bindings::{discover_input_bindings, seed_directions_with_bindings};
 use crate::mission::{Consent, Mission, MISSION_SCHEMA};
 use crate::rundir::{write_atomic, write_json_atomic};
 
@@ -173,9 +174,83 @@ pub fn clean_windows_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Scans `<selftest_dir>/games/*.psd1` for a bundled profile whose `ExeRel` matches
+/// `exe_rel` (case-insensitively) and returns its safe launch `Args = @(...)` (for example
+/// launcher-skip flags), so auto-generated `profile.psd1` files inherit known launcher skips
+/// without hardcoding game titles in Sledgehammer.
+#[must_use]
+pub fn detect_bundled_profile_args(selftest_dir: &Path, exe_rel: &Path) -> Vec<String> {
+    let want_rel = exe_rel.to_string_lossy().replace('/', "\\");
+    let games_dir = selftest_dir.join("games");
+    let Ok(rd) = fs::read_dir(&games_dir) else {
+        return Vec::new();
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("psd1") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some((profile_rel, args)) = parse_psd1_exe_and_args(&text) {
+            if profile_rel.eq_ignore_ascii_case(&want_rel) {
+                return args;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn parse_psd1_exe_and_args(text: &str) -> Option<(String, Vec<String>)> {
+    let mut exe_rel = None;
+    let mut args = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            if key.eq_ignore_ascii_case("ExeRel") {
+                if let Some(s) = val.strip_prefix('\'').and_then(|r| r.split('\'').next()) {
+                    exe_rel = Some(s.replace('/', "\\"));
+                }
+            } else if key.eq_ignore_ascii_case("Args") {
+                if let Some(inner) = val.strip_prefix("@(").and_then(|r| r.split(')').next()) {
+                    let mut rest = inner;
+                    while let Some(after_open) = rest.split_once('\'') {
+                        if let Some((item, tail)) = after_open.1.split_once('\'') {
+                            if !item.is_empty() {
+                                args.push(item.to_owned());
+                            }
+                            rest = tail;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((exe_rel?, args))
+}
+
 /// Renders a clean PowerShell `.psd1` self-test profile for `install_root` + `exe_rel`.
 #[must_use]
 pub fn render_profile_psd1(name: &str, exe_rel: &Path, steam_app_id: Option<&str>) -> String {
+    render_profile_psd1_with_args(name, exe_rel, steam_app_id, &[])
+}
+
+/// Like [`render_profile_psd1`], with explicit launch arguments (`Args = @(...)`).
+#[must_use]
+pub fn render_profile_psd1_with_args(
+    name: &str,
+    exe_rel: &Path,
+    steam_app_id: Option<&str>,
+    launch_args: &[String],
+) -> String {
     let exe_win = exe_rel.to_string_lossy().replace('/', "\\");
     let launch_via = if steam_app_id.is_some() {
         "steam"
@@ -186,6 +261,15 @@ pub fn render_profile_psd1(name: &str, exe_rel: &Path, steam_app_id: Option<&str
         Some(id) => format!("    SteamAppId    = '{}'\n", ps_escape(id)),
         None => String::new(),
     };
+    let args_expr = if launch_args.is_empty() {
+        "@()".to_owned()
+    } else {
+        let items: Vec<String> = launch_args
+            .iter()
+            .map(|a| format!("'{}'", ps_escape(a)))
+            .collect();
+        format!("@({})", items.join(", "))
+    };
     format!(
         "# Auto-generated Sledgehammer self-test profile (local private file)\n\
          @{{\n\
@@ -193,7 +277,7 @@ pub fn render_profile_psd1(name: &str, exe_rel: &Path, steam_app_id: Option<&str
          {steam_line}\
          \x20   ExeRel        = '{exe_win}'\n\
          \x20   LaunchVia     = '{launch_via}'\n\
-         \x20   Args          = @()\n\
+         \x20   Args          = {args_expr}\n\
          \n\
          \x20   Timeouts = @{{\n\
          \x20       StartSeconds     = 120\n\
@@ -252,18 +336,40 @@ pub fn prepare_live_setup(
     fs::create_dir_all(&autopilot_dir)
         .map_err(|e| format!("cannot create {}: {e}", autopilot_dir.display()))?;
 
-    // 1. Detect Steam AppID (or standalone exe) and write profile.psd1.
+    // 1. Resolve selftest bundle directory (if available) so bundled launch Args can be reused.
+    let selftest_dir = match opts.selftest_dir {
+        Some(explicit) => {
+            let abs = clean_windows_path(
+                &std::path::absolute(explicit).map_err(|e| format!("selftest path: {e}"))?,
+            );
+            if !abs.join("selftest.ps1").is_file() {
+                return Err(format!(
+                    "selftest directory {} does not contain selftest.ps1",
+                    abs.display()
+                ));
+            }
+            Some(clean_windows_path(&abs.canonicalize().unwrap_or(abs)))
+        }
+        None => detect_selftest_dir(),
+    };
+
+    // 2. Detect Steam AppID (or standalone exe) and write profile.psd1.
     let steam_app_id = detect_steam_app_id(&install_abs);
     let launch_via = if steam_app_id.is_some() {
         "steam".to_owned()
     } else {
         "exe".to_owned()
     };
+    let launch_args = selftest_dir
+        .as_deref()
+        .map(|d| detect_bundled_profile_args(d, exe_rel))
+        .unwrap_or_default();
     let profile_path = autopilot_dir.join(GENERATED_PROFILE_FILE);
-    let psd1 = render_profile_psd1(title, exe_rel, steam_app_id.as_deref());
+    let psd1 = render_profile_psd1_with_args(title, exe_rel, steam_app_id.as_deref(), &launch_args);
     write_atomic(&profile_path, psd1.as_bytes())?;
 
-    // 2. Bind supplied directions or write a validated bootstrap directions.json.
+    // 3. Bind supplied directions or write a validated bootstrap directions.json seeded
+    //    with any safe shipped engine keybindings found in `install_abs`.
     let directions_path = match opts.directions_path {
         Some(p) => {
             let abs = clean_windows_path(
@@ -279,27 +385,12 @@ pub fn prepare_live_setup(
             let path = autopilot_dir.join(GENERATED_DIRECTIONS_FILE);
             if !path.is_file() {
                 let draft = build_draft_directions(title, exe_name, "hud", 700, &[])?;
-                write_json_atomic(&path, &draft)?;
+                let bindings = discover_input_bindings(&install_abs);
+                let seeded = seed_directions_with_bindings(&draft, &bindings, 700).unwrap_or(draft);
+                write_json_atomic(&path, &seeded)?;
             }
             path
         }
-    };
-
-    // 3. Resolve selftest bundle directory (if available).
-    let selftest_dir = match opts.selftest_dir {
-        Some(explicit) => {
-            let abs = clean_windows_path(
-                &std::path::absolute(explicit).map_err(|e| format!("selftest path: {e}"))?,
-            );
-            if !abs.join("selftest.ps1").is_file() {
-                return Err(format!(
-                    "selftest directory {} does not contain selftest.ps1",
-                    abs.display()
-                ));
-            }
-            Some(clean_windows_path(&abs.canonicalize().unwrap_or(abs)))
-        }
-        None => detect_selftest_dir(),
     };
 
     // 4. Build and validate mission.toml.
@@ -493,5 +584,58 @@ mod tests {
             clean_windows_path(Path::new(r"C:\Games\Sample\Game.exe")),
             PathBuf::from(r"C:\Games\Sample\Game.exe")
         );
+    }
+
+    #[test]
+    fn live_setup_inherits_bundled_profile_args_and_seeds_shipped_input_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("SampleRPG");
+        let exe = game_dir
+            .join("Binaries")
+            .join("Win64")
+            .join("SampleRPG.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+        let cfg_dir = game_dir.join("Config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("DefaultInput.ini"),
+            "+ActionMappings=(ActionName=\"OpenInventory\",bAlt=False,Key=I)\n\
+             +ActionMappings=(ActionName=\"Reload\",bAlt=False,Key=R)\n",
+        )
+        .unwrap();
+
+        let selftest = tmp.path().join("selftest");
+        fs::create_dir_all(selftest.join("games")).unwrap();
+        fs::write(selftest.join("selftest.ps1"), b"# stub").unwrap();
+        fs::write(
+            selftest.join("games").join("sample.psd1"),
+            "@{\n    ExeRel = 'Binaries\\Win64\\SampleRPG.exe'\n    Args = @('--launcher-skip', '-windowed')\n}\n",
+        )
+        .unwrap();
+
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let res = prepare_live_setup(
+            &game_dir,
+            &exe,
+            &project,
+            &LiveSetupOptions {
+                selftest_dir: Some(&selftest),
+                directions_path: None,
+                consent: None,
+            },
+        )
+        .unwrap();
+
+        let psd1 = fs::read_to_string(&res.profile_path).unwrap();
+        assert!(
+            psd1.contains("Args          = @('--launcher-skip', '-windowed')"),
+            "{psd1}"
+        );
+        let d = Directions::parse(&fs::read(&res.directions_path).unwrap()).unwrap();
+        assert!(d.states.iter().any(|s| s.id == "inventory"));
+        assert!(d.actions.iter().any(|a| a.id == "ui.inventory.open"));
+        assert!(d.actions.iter().any(|a| a.id == "gameplay.reload"));
     }
 }

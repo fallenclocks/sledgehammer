@@ -204,6 +204,13 @@ impl Session {
                 .ok_or_else(|| "max_diff must be 0.1 to 64.0".to_owned())?;
             req["max_diff"] = json!(n);
         }
+        if let Some(v) = args.get("max_dhash_bits").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| *n <= 64)
+                .ok_or_else(|| "max_dhash_bits must be 0 to 64".to_owned())?;
+            req["max_dhash_bits"] = json!(n);
+        }
         if let Some(v) = args.get("wait_for_change").filter(|v| !v.is_null()) {
             let b = v
                 .as_bool()
@@ -211,6 +218,17 @@ impl Session {
             req["wait_for_change"] = json!(b);
         }
         self.ask(&req)
+    }
+
+    /// Requests the game process to bring its main visible window to the foreground.
+    pub(crate) fn live_focus_game(&mut self) -> Result<Value, String> {
+        if !self.free_play {
+            return Err(
+                "free play is off: live_focus_game requires starting sledgehammer-mcp with --free-play"
+                    .into(),
+            );
+        }
+        self.ask(&json!({ "cmd": "focus_game" }))
     }
 
     pub(crate) fn live_play(&mut self, args: &Value) -> Result<Value, String> {
@@ -389,7 +407,8 @@ pub(crate) fn tools(free_play: bool) -> Vec<Value> {
                 "poll_ms": { "type": "integer", "minimum": 50, "maximum": 1000, "description": "Sampling interval in ms (default 150)" },
                 "stable_ms": { "type": "integer", "minimum": 100, "maximum": 5000, "description": "Consecutive quiet duration in ms required to call the screen settled (default 450)" },
                 "max_diff": { "type": "number", "minimum": 0.1, "maximum": 64.0, "description": "Maximum 0..=255 mean luma difference between consecutive thumbnails considered stable (default 2.5)" },
-                "wait_for_change": { "type": "boolean", "description": "When true, first wait until the screen changes by at least max_diff from the initial thumbnail before checking for stability (default false)" }
+                "max_dhash_bits": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Maximum 64-bit dhash layout bit distance considered stable even with animated backgrounds (default 3)" },
+                "wait_for_change": { "type": "boolean", "description": "When true, first wait until the screen changes by at least max_diff or > max_dhash_bits from the initial frame before checking stability (default false)" }
             } }
         }),
         json!({
@@ -419,6 +438,11 @@ pub(crate) fn tools(free_play: bool) -> Vec<Value> {
                 "wait_s": wait(0),
                 "stop": { "type": "boolean" }
             } }
+        }));
+        list.push(json!({
+            "name": "live_focus_game",
+            "description": "AI session, free play: brings the game's main visible window to the foreground (restoring it if minimized) so screenshots and play scripts can proceed without manually clicking the window first.",
+            "inputSchema": { "type": "object", "properties": {} }
         }));
     }
     list
@@ -489,7 +513,8 @@ mod tests {
                 "live_trace",
                 "live_end",
                 "live_play",
-                "live_play_status"
+                "live_play_status",
+                "live_focus_game"
             ]
         );
     }

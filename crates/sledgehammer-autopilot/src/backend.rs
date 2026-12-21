@@ -305,13 +305,55 @@ impl ModelBackend for ClaudeCodeHelpers {
     }
 }
 
+/// Model-agnostic loopback HTTP vision helper backend (`[model] screens_endpoint`).
+#[derive(Debug, Clone)]
+pub struct LoopbackVisionHelpers {
+    endpoint: crate::vision_http::LoopbackEndpoint,
+}
+
+impl LoopbackVisionHelpers {
+    /// Creates a loopback vision helper backend targeting `endpoint`.
+    ///
+    /// # Errors
+    /// `endpoint` is not a valid loopback `http://` URL.
+    pub fn new(endpoint: &str) -> Result<Self, String> {
+        Ok(Self {
+            endpoint: crate::vision_http::parse_loopback_http_url(endpoint)?,
+        })
+    }
+}
+
+impl ModelBackend for LoopbackVisionHelpers {
+    fn name(&self) -> &'static str {
+        "local-vision"
+    }
+
+    fn lead_session(&self, _req: &LeadRequest) -> SessionReport {
+        SessionReport::bare(
+            SessionOutcome::Crash("this backend runs vision helper calls only".into()),
+            0,
+        )
+    }
+
+    fn helper_call(&self, req: &HelperRequest) -> HelperAnswer {
+        crate::vision_http::call_loopback_vision(&self.endpoint, req)
+    }
+}
+
 /// The backend for helper calls outside a lead session, working in `dir` (a run folder,
 /// or a folder of the owner's check).
 ///
+/// When `[model] screens_endpoint` is configured, returns [`LoopbackVisionHelpers`] so
+/// `read_screen` can run against any OpenAI-compatible local vision model (Ollama, LM
+/// Studio, llama.cpp, or a local vision relay) regardless of `[model] backend`.
+///
 /// # Errors
-/// The `api` and `local` backends (not built yet), or `claude` cannot be found, or the
-/// empty MCP config cannot be written.
+/// The `api` and `local` backends (not built yet), an invalid loopback endpoint, or
+/// `claude` cannot be found, or the empty MCP config cannot be written.
 pub fn helpers_for_mission(mission: &Mission, dir: &Path) -> Result<Box<dyn ModelBackend>, String> {
+    if let Some(ep) = mission.model.screens_endpoint.as_deref() {
+        return Ok(Box::new(LoopbackVisionHelpers::new(ep)?));
+    }
     match mission.model.backend {
         Backend::None => Ok(Box::new(NoneBackend)),
         Backend::ClaudeCode => {

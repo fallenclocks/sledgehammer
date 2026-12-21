@@ -255,6 +255,15 @@ impl Runner<'_> {
             .save_goals()
             .map_err(|e| Stop::failed(format!("cannot save goals.json: {e}")))?;
 
+        let is_named_registry_goal = goal_id.contains("reflection") || goal_id.contains("registry");
+        let semantic_warning = if is_named_registry_goal && named_entries == 0 {
+            Some(
+                "Pointer-only table density passed without dereferenced ASCII entry names; confirm name_offset/min_named_entries or cross-check against script_registry callers to distinguish the root reflection table from other module-pointer tables.",
+            )
+        } else {
+            None
+        };
+
         Ok(json!({
             "passed": true,
             "candidate_rva": format!("{cand_rva:#x}"),
@@ -262,6 +271,7 @@ impl Runner<'_> {
             "non_null_ptrs": non_null_ptrs,
             "module_ptrs": module_ptrs,
             "named_entries": named_entries,
+            "semantic_warning": semantic_warning,
             "goal_status": goal_status,
             "replication": attempt.id,
             "attested_by": attempt.attested_by.map(|a| a.to_string()),

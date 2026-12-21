@@ -90,6 +90,7 @@ pub mod game;
 pub mod harness;
 pub mod harvest;
 pub mod helper;
+pub mod input_bindings;
 pub mod journal;
 pub mod launch;
 pub mod lead;
@@ -111,6 +112,7 @@ pub mod score;
 pub mod screen;
 pub mod stop;
 pub mod trust;
+pub mod vision_http;
 
 /// The playbook stage a tool's work belongs to, for the journal (section 5.3 of the
 /// design: S4 offline solve, S5 live plan, S6 live run, S7 confirm, S8 decide, S9
