@@ -256,9 +256,13 @@ fn free_play_is_a_flag_the_developer_passes() {
         "live_play",
         "live_play_status",
         "live_focus_game",
+        "live_hud_watch",
+        "live_feed_burst",
+        "live_react",
+        "live_steer",
         "trace_around",
     ] {
         assert!(free.iter().any(|n| n == tool), "{tool}: {free:?}");
     }
-    assert_eq!(free.len(), plain.len() + 3 + 7, "{free:?}");
+    assert_eq!(free.len(), plain.len() + 7 + 7, "{free:?}");
 }

@@ -338,6 +338,64 @@ impl Frame {
         let ratio = filled as f64 / col_energy.len() as f64;
         (ratio * 1000.0).round() / 1000.0
     }
+
+    /// Mean grayscale luma (`0.0..=255.0`) sampled across a stride grid of the frame.
+    #[must_use]
+    pub fn mean_luma(&self) -> f64 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        let sx = (self.width / 64).max(1);
+        let sy = (self.height / 64).max(1);
+        let (mut sum, mut n) = (0u64, 0u64);
+        let mut y = 0;
+        while y < self.height {
+            let mut x = 0;
+            while x < self.width {
+                sum += u64::from(self.luma(x, y));
+                n += 1;
+                x += sx;
+            }
+            y += sy;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let avg = sum as f64 / n.max(1) as f64;
+        (avg * 100.0).round() / 100.0
+    }
+
+    /// Estimates outer-border red damage-vignette intensity (`0.0..=1.0`) by sampling the
+    /// outer 12% border ring of the frame and measuring mean red dominance
+    /// `max(0, R - max(G, B)) / 255`. Detects combat hits cleanly even when an RPG hides
+    /// numeric HP values.
+    #[must_use]
+    pub fn damage_flash_score(&self) -> f64 {
+        if self.width < 8 || self.height < 8 {
+            return 0.0;
+        }
+        let bw = (self.width * 12 / 100).max(1);
+        let bh = (self.height * 12 / 100).max(1);
+        let sx = (self.width / 80).max(1);
+        let sy = (self.height / 45).max(1);
+        let (mut sum, mut n) = (0u64, 0u64);
+        let mut y = 0;
+        while y < self.height {
+            let in_vert_band = y < bh || y >= self.height - bh;
+            let mut x = 0;
+            while x < self.width {
+                if in_vert_band || x < bw || x >= self.width - bw {
+                    let [r, g, b] = self.pixel(x, y);
+                    let excess = r.saturating_sub(g.max(b));
+                    sum += u64::from(excess);
+                    n += 1;
+                }
+                x += sx;
+            }
+            y += sy;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let score = (sum as f64 / n.max(1) as f64) / 255.0;
+        (score * 1000.0).round() / 1000.0
+    }
 }
 
 /// How many of the 64 bits of two [`Frame::fingerprint`]s differ.
@@ -940,5 +998,30 @@ mod tests {
         assert!((make_bar(50).bar_fill_ratio() - 0.50).abs() <= 0.02);
         assert!((make_bar(75).bar_fill_ratio() - 0.75).abs() <= 0.02);
         assert_eq!(make_bar(100).bar_fill_ratio(), 1.0);
+    }
+
+    #[test]
+    fn damage_flash_score_detects_red_vignette_over_neutral_scene() {
+        let neutral = flat(160, 90, [40, 45, 50]);
+        assert_eq!(neutral.damage_flash_score(), 0.0);
+
+        let (w, h) = (160u32, 90u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let border = x < 18 || x >= w - 18 || y < 10 || y >= h - 10;
+                if border {
+                    rgb.extend_from_slice(&[210, 25, 25]);
+                } else {
+                    rgb.extend_from_slice(&[40, 45, 50]);
+                }
+            }
+        }
+        let hit = Frame::new(w, h, rgb).unwrap();
+        assert!(
+            hit.damage_flash_score() > 0.65,
+            "score={}",
+            hit.damage_flash_score()
+        );
     }
 }

@@ -100,6 +100,10 @@ pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
     "live_play",
     "live_play_status",
     "live_focus_game",
+    "live_hud_watch",
+    "live_feed_burst",
+    "live_react",
+    "live_steer",
     "live_end",
 ];
 
@@ -569,12 +573,9 @@ impl GoalsServer {
 
         match out {
             Ok(mut v) => {
-                let picture = v.as_object_mut().and_then(|o| o.remove("jpeg_base64"));
+                let images = crate::extract_mcp_images(&mut v);
                 let mut content = vec![json!({ "type": "text", "text": v.to_string() })];
-                if let Some(data) = picture {
-                    content
-                        .push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
-                }
+                content.extend(images);
                 json!({ "content": content, "structuredContent": v })
             }
             Err(e) => json!({
@@ -604,6 +605,10 @@ impl GoalsServer {
             "live_play" => session.live_play(args)?,
             "live_play_status" => session.live_play_status(args)?,
             "live_focus_game" => session.live_focus_game()?,
+            "live_hud_watch" => session.live_hud_watch(args)?,
+            "live_feed_burst" => session.live_feed_burst(args)?,
+            "live_react" => session.live_react(args)?,
+            "live_steer" => session.live_steer(args)?,
             "live_end" => session.live_end()?,
             "session_brief" => session.session_brief(args)?,
             "session_look" => session.session_look(args)?,

@@ -509,6 +509,10 @@ impl Session {
             "live_play" => self.live_play(&args),
             "live_play_status" => self.live_play_status(&args),
             "live_focus_game" => self.live_focus_game(),
+            "live_hud_watch" => self.live_hud_watch(&args),
+            "live_feed_burst" => self.live_feed_burst(&args),
+            "live_react" => self.live_react(&args),
+            "live_steer" => self.live_steer(&args),
             "live_trace" => self.live_trace(),
             "live_end" => self.live_end(),
             "session_brief" => self.session_brief(&args),
@@ -539,13 +543,10 @@ impl Session {
         };
         match out {
             Ok(mut v) => {
-                // A picture goes to the model as an image, not as text.
-                let picture = v.as_object_mut().and_then(|o| o.remove("jpeg_base64"));
+                // Pictures go to the model as MCP image blocks, never as raw base64 JSON text.
+                let images = extract_mcp_images(&mut v);
                 let mut content = vec![json!({ "type": "text", "text": v.to_string() })];
-                if let Some(data) = picture {
-                    content
-                        .push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
-                }
+                content.extend(images);
                 json!({ "content": content, "structuredContent": v })
             }
             Err(e) => json!({
@@ -1364,4 +1365,25 @@ const fn count_word(count: Count) -> &'static str {
         Count::Stack => "stack",
         Count::Leaf => "leaf",
     }
+}
+
+/// Strips inline `jpeg_base64` fields from top-level replies (`live_screenshot`) or
+/// burst frame arrays (`live_feed_burst`) and converts them into MCP `image` content blocks.
+pub(crate) fn extract_mcp_images(v: &mut Value) -> Vec<Value> {
+    let mut images = Vec::new();
+    if let Some(data) = v.as_object_mut().and_then(|o| o.remove("jpeg_base64")) {
+        if data.is_string() {
+            images.push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
+        }
+    }
+    if let Some(frames) = v.get_mut("frames").and_then(Value::as_array_mut) {
+        for frame in frames {
+            if let Some(data) = frame.as_object_mut().and_then(|o| o.remove("jpeg_base64")) {
+                if data.is_string() {
+                    images.push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
+                }
+            }
+        }
+    }
+    images
 }

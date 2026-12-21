@@ -19,7 +19,10 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sledgehammer_recorder::protocol::MAX_LIVE_PLAY_MS;
+use sledgehammer_recorder::protocol::{
+    HudRoi, ReactAction, ReactTrigger, MAX_HUD_ROIS, MAX_LIVE_PLAY_MS, MAX_REACT_ACTIONS,
+    MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS,
+};
 use sledgehammer_trace::script::{self, Script, MAX_SHOT_LABEL};
 use sledgehammer_trace::Trace;
 
@@ -229,6 +232,242 @@ impl Session {
             );
         }
         self.ask(&json!({ "cmd": "focus_game" }))
+    }
+
+    /// Registers or queries named HUD ROIs and zero-token `dhash` scene classification via
+    /// the persistent WGC live feed.
+    pub(crate) fn live_hud_watch(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.free_play {
+            return Err(
+                "free play is off: live_hud_watch requires starting sledgehammer-mcp with --free-play"
+                    .into(),
+            );
+        }
+        let mut req = json!({ "cmd": "hud_watch" });
+        if let Some(clear) = args.get("clear").filter(|v| !v.is_null()) {
+            let b = clear
+                .as_bool()
+                .ok_or_else(|| "clear must be true or false".to_owned())?;
+            req["clear"] = json!(b);
+        }
+        if let Some(rois_val) = args.get("rois").filter(|v| !v.is_null()) {
+            let rois: Vec<HudRoi> = serde_json::from_value(rois_val.clone())
+                .map_err(|e| format!("invalid rois: {e}"))?;
+            if rois.len() > MAX_HUD_ROIS {
+                return Err(format!("at most {MAX_HUD_ROIS} HUD ROIs may be watched"));
+            }
+            for roi in &rois {
+                roi.validate()?;
+            }
+            req["rois"] = serde_json::to_value(&rois).map_err(|e| e.to_string())?;
+        }
+        if let Some(scene) = args.get("learn_scene").filter(|v| !v.is_null()) {
+            let s = scene
+                .as_str()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 48
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                })
+                .ok_or_else(|| {
+                    "learn_scene must be 1..=48 safe ASCII identifier chars".to_owned()
+                })?;
+            req["learn_scene"] = json!(s);
+        }
+        self.ask(&req)
+    }
+
+    /// Returns a compact multi-frame instant-replay burst (1..=5 keyframes) from the
+    /// persistent live-feed ring buffer.
+    pub(crate) fn live_feed_burst(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.free_play {
+            return Err(
+                "free play is off: live_feed_burst requires starting sledgehammer-mcp with --free-play"
+                    .into(),
+            );
+        }
+        let mut req = json!({ "cmd": "feed_burst", "inline": true });
+        if let Some(v) = args.get("max_frames").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (1..=5).contains(n))
+                .ok_or_else(|| "max_frames must be 1 to 5".to_owned())?;
+            req["max_frames"] = json!(n);
+        }
+        if let Some(v) = args.get("max_side").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (240..=1280).contains(n))
+                .ok_or_else(|| "max_side must be 240 to 1280".to_owned())?;
+            req["max_side"] = json!(n);
+        }
+        if let Some(v) = args.get("inline").filter(|v| !v.is_null()) {
+            let b = v
+                .as_bool()
+                .ok_or_else(|| "inline must be true or false".to_owned())?;
+            req["inline"] = json!(b);
+        }
+        self.ask(&req)
+    }
+
+    /// Runs a native 30 Hz reactive loop inside the game, firing atomic `< 5 ms` reflex
+    /// actions (scan narrowing, object diff, canary snapshot, pause, key press) on the
+    /// exact frame a visual, HUD, watchpoint, or memory trigger matches.
+    pub(crate) fn live_react(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.free_play {
+            return Err(
+                "free play is off: live_react requires starting sledgehammer-mcp with --free-play"
+                    .into(),
+            );
+        }
+        if let Some(why) = self.directed_blocks_play() {
+            return Err(why);
+        }
+        let triggers_val = args
+            .get("triggers")
+            .filter(|v| !v.is_null())
+            .ok_or("triggers (non-empty array) is required")?;
+        let triggers: Vec<ReactTrigger> = serde_json::from_value(triggers_val.clone())
+            .map_err(|e| format!("invalid triggers: {e}"))?;
+        if triggers.is_empty() || triggers.len() > MAX_REACT_TRIGGERS {
+            return Err(format!(
+                "live_react requires 1..={MAX_REACT_TRIGGERS} triggers"
+            ));
+        }
+        let actions: Vec<ReactAction> = match args.get("actions").filter(|v| !v.is_null()) {
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid actions: {e}"))?
+            }
+            None => Vec::new(),
+        };
+        if actions.len() > MAX_REACT_ACTIONS {
+            return Err(format!("at most {MAX_REACT_ACTIONS} actions are allowed"));
+        }
+        for action in &actions {
+            if let ReactAction::PressKey { key } = action {
+                script::check_ai_input(&[script::Step {
+                    press: Some(key.clone()),
+                    ms: Some(80),
+                    ..script::Step::default()
+                }])?;
+            }
+        }
+        let mut req = json!({
+            "cmd": "react",
+            "triggers": triggers,
+            "actions": actions,
+        });
+        if let Some(v) = args.get("timeout_ms").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (200..=MAX_REACT_TIMEOUT_MS).contains(n))
+                .ok_or_else(|| format!("timeout_ms must be 200 to {MAX_REACT_TIMEOUT_MS}"))?;
+            req["timeout_ms"] = json!(n);
+        }
+        if let Some(v) = args.get("poll_ms").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (20..=250).contains(n))
+                .ok_or_else(|| "poll_ms must be 20 to 250".to_owned())?;
+            req["poll_ms"] = json!(n);
+        }
+        if let Some(script_val) = args.get("play_script").filter(|v| !v.is_null()) {
+            let play_script: Script = match script_val {
+                Value::String(text) => serde_json::from_str(text),
+                other => serde_json::from_value(other.clone()),
+            }
+            .map_err(|e| format!("not a play script: {e}"))?;
+            script::check_ai_input(&play_script.steps)?;
+            let tl = script::expand(&play_script)?;
+            if tl.duration_ms > MAX_LIVE_PLAY_MS {
+                return Err(format!(
+                    "play_script runs {} s: max {} s",
+                    tl.duration_ms / 1000,
+                    MAX_LIVE_PLAY_MS / 1000
+                ));
+            }
+            req["play_script"] = serde_json::to_value(&play_script).map_err(|e| e.to_string())?;
+        }
+        self.directed_lost_track();
+        self.ask(&req)
+    }
+
+    /// Bounded closed-loop traversal (`<= 15 s`) with optical-flow unstuck recovery and
+    /// instant `ReactTrigger` reflexes.
+    pub(crate) fn live_steer(&mut self, args: &Value) -> Result<Value, String> {
+        if !self.free_play {
+            return Err(
+                "free play is off: live_steer requires starting sledgehammer-mcp with --free-play"
+                    .into(),
+            );
+        }
+        if let Some(why) = self.directed_blocks_play() {
+            return Err(why);
+        }
+        let mut req = json!({ "cmd": "steer" });
+        if let Some(v) = args.get("move_key").filter(|v| !v.is_null()) {
+            let key = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("move_key must be a non-empty key name")?;
+            script::check_ai_input(&[script::Step {
+                hold: Some(key.to_owned()),
+                ms: Some(1_000),
+                ..script::Step::default()
+            }])?;
+            req["move_key"] = json!(key);
+        }
+        if let Some(v) = args.get("timeout_ms").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (500..=15_000).contains(n))
+                .ok_or_else(|| "timeout_ms must be 500 to 15000".to_owned())?;
+            req["timeout_ms"] = json!(n);
+        }
+        if let Some(v) = args.get("stuck_ms").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (250..=5_000).contains(n))
+                .ok_or_else(|| "stuck_ms must be 250 to 5000".to_owned())?;
+            req["stuck_ms"] = json!(n);
+        }
+        if let Some(v) = args.get("turn_dx").filter(|v| !v.is_null()) {
+            let n = v
+                .as_i64()
+                .filter(|n| (-900..=900).contains(n))
+                .ok_or_else(|| "turn_dx must be -900 to 900".to_owned())?;
+            req["turn_dx"] = json!(n);
+        }
+        if let Some(v) = args.get("triggers").filter(|v| !v.is_null()) {
+            let triggers: Vec<ReactTrigger> =
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid triggers: {e}"))?;
+            if triggers.len() > MAX_REACT_TRIGGERS {
+                return Err(format!("at most {MAX_REACT_TRIGGERS} triggers are allowed"));
+            }
+            req["triggers"] = serde_json::to_value(&triggers).map_err(|e| e.to_string())?;
+        }
+        if let Some(v) = args.get("actions").filter(|v| !v.is_null()) {
+            let actions: Vec<ReactAction> =
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid actions: {e}"))?;
+            if actions.len() > MAX_REACT_ACTIONS {
+                return Err(format!("at most {MAX_REACT_ACTIONS} actions are allowed"));
+            }
+            for action in &actions {
+                if let ReactAction::PressKey { key } = action {
+                    script::check_ai_input(&[script::Step {
+                        press: Some(key.clone()),
+                        ms: Some(80),
+                        ..script::Step::default()
+                    }])?;
+                }
+            }
+            req["actions"] = serde_json::to_value(&actions).map_err(|e| e.to_string())?;
+        }
+        self.directed_lost_track();
+        self.ask(&req)
     }
 
     pub(crate) fn live_play(&mut self, args: &Value) -> Result<Value, String> {
@@ -444,6 +683,54 @@ pub(crate) fn tools(free_play: bool) -> Vec<Value> {
             "description": "AI session, free play: brings the game's main visible window to the foreground (restoring it if minimized) so screenshots and play scripts can proceed without manually clicking the window first.",
             "inputSchema": { "type": "object", "properties": {} }
         }));
+        list.push(json!({
+            "name": "live_hud_watch",
+            "description": "AI session, free play (persistent WGC live feed): register or poll up to 12 named HUD ROI crops ([x,y,w,h] in 0..=1000 permille) and optionally cache the current layout dhash under learn_scene for zero-token scene classification. Returns fill_ratio, fill_delta, ROI dhash/changed_bits, damage_flash, motion_state, and scene in ~3 ms with zero vision tokens.",
+            "inputSchema": { "type": "object", "properties": {
+                "rois": { "type": "array", "maxItems": MAX_HUD_ROIS, "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short identifier e.g. health_bar, stamina_bar, ammo_box" },
+                        "crop": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 1000 }, "minItems": 4, "maxItems": 4 }
+                    },
+                    "required": ["name", "crop"]
+                } },
+                "learn_scene": { "type": "string", "description": "Optional scene state label (e.g. world_hud, pause_menu, inventory) cached against the current frame's dhash" },
+                "clear": { "type": "boolean", "description": "Clear registered ROIs, cached scenes, and rolling ring buffer first" }
+            } }
+        }));
+        list.push(json!({
+            "name": "live_feed_burst",
+            "description": "AI session, free play (instant replay): captures the current frame into the rolling ring buffer and returns 1..=5 recent keyframes (with per-frame HUD/motion telemetry) as image blocks for inspecting fast combat hits or transient menu flashes.",
+            "inputSchema": { "type": "object", "properties": {
+                "max_frames": { "type": "integer", "minimum": 1, "maximum": 5, "description": "How many recent keyframes to return (default 4)" },
+                "max_side": { "type": "integer", "minimum": 240, "maximum": 1280, "description": "Max pixel side for newly captured keyframe (default 640)" },
+                "inline": { "type": "boolean", "description": "Return image blocks (default true)" }
+            } }
+        }));
+        list.push(json!({
+            "name": "live_react",
+            "description": "AI session, free play (30 Hz native reflex loop): runs inside the game process at up to 30 Hz without LLM round-trips. Optionally starts play_script, polls persistent WGC telemetry, HUD ROIs, damage vignette, hardware watchpoints, and live memory against triggers (hud_bar_drop, hud_bar_rise, damage_flash, roi_changed, scene_changed, watch_hit, memory_delta), and executes actions atomically in < 5 ms on the exact trigger frame (stop_play, scan_next, probe_diff, canary_snapshot, pause_game, press_key, capture_burst).",
+            "inputSchema": { "type": "object", "properties": {
+                "timeout_ms": { "type": "integer", "minimum": 200, "maximum": MAX_REACT_TIMEOUT_MS, "description": "Max wait duration in ms (default 10000)" },
+                "poll_ms": { "type": "integer", "minimum": 20, "maximum": 250, "description": "Polling interval in ms (default 33 for ~30 Hz)" },
+                "play_script": { "type": "object", "description": "Optional validated play script launched immediately after baseline capture" },
+                "triggers": { "type": "array", "minItems": 1, "maxItems": MAX_REACT_TRIGGERS, "description": "Trigger list: each object has kind in [hud_bar_drop, hud_bar_rise, damage_flash, roi_changed, scene_changed, watch_hit, memory_delta]" },
+                "actions": { "type": "array", "maxItems": MAX_REACT_ACTIONS, "description": "Atomic reflex actions on match: each object has action in [stop_play, scan_next, probe_diff, canary_snapshot, pause_game, press_key, capture_burst]" }
+            }, "required": ["triggers"] }
+        }));
+        list.push(json!({
+            "name": "live_steer",
+            "description": "AI session, free play (closed-loop traversal): holds move_key (default W) for up to 15 s while monitoring 30 Hz optical flow; automatically strafes and turns when blocked by a wall for stuck_ms, and immediately stops + executes actions if any ReactTrigger fires (e.g. combat damage_flash, hud_bar_drop, watch_hit, scene_changed).",
+            "inputSchema": { "type": "object", "properties": {
+                "move_key": { "type": "string", "description": "Validated forward movement key (default W)" },
+                "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 15000, "description": "Max steering duration in ms (default 6000)" },
+                "stuck_ms": { "type": "integer", "minimum": 250, "maximum": 5000, "description": "Stuck duration before strafe+turn recovery (default 700)" },
+                "turn_dx": { "type": "integer", "minimum": -900, "maximum": 900, "description": "Relative horizontal camera turn during unstuck recovery (default 180)" },
+                "triggers": { "type": "array", "maxItems": MAX_REACT_TRIGGERS, "description": "Optional ReactTrigger stop/reflex conditions" },
+                "actions": { "type": "array", "maxItems": MAX_REACT_ACTIONS, "description": "Optional ReactAction list executed when a trigger fires" }
+            } }
+        }));
     }
     list
 }
@@ -514,7 +801,11 @@ mod tests {
                 "live_end",
                 "live_play",
                 "live_play_status",
-                "live_focus_game"
+                "live_focus_game",
+                "live_hud_watch",
+                "live_feed_burst",
+                "live_react",
+                "live_steer"
             ]
         );
     }

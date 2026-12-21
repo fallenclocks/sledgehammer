@@ -52,15 +52,17 @@ use sledgehammer_discover::live_registry::{
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
 use sledgehammer_hook::{CanaryBank, ProbeBank, ProbeKind};
 
+use crate::feed::{evaluate_triggers, FeedRingBuffer, ReactBaseline};
 use crate::guard_hook::GuardHook;
 use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
 use crate::protocol::{
-    diff_object_bytes, CanaryCount, Request, ScanBatchItem, DEFAULT_DIFF_CHILDREN,
-    DEFAULT_NEAR_RADIUS, MAX_BATCH_SCANS, MAX_CANARIES, MAX_DIFF_CHILDREN, MAX_DIFF_SNAPSHOTS,
-    MAX_LIVE_PLAY_MS, MAX_NEAR_RADIUS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES, MAX_PROBE_VALUES,
-    MAX_SCAN_SLOTS, MIN_NEAR_RADIUS,
+    diff_object_bytes, CanaryCount, ReactAction, ReactTrigger, Request, ScanBatchItem,
+    DEFAULT_DIFF_CHILDREN, DEFAULT_NEAR_RADIUS, MAX_BATCH_SCANS, MAX_CANARIES, MAX_DIFF_CHILDREN,
+    MAX_DIFF_SNAPSHOTS, MAX_LIVE_PLAY_MS, MAX_NEAR_RADIUS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES,
+    MAX_PROBE_VALUES, MAX_REACT_ACTIONS, MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS, MAX_SCAN_SLOTS,
+    MIN_NEAR_RADIUS,
 };
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
@@ -961,6 +963,7 @@ struct State {
     watcher: Option<Watcher>,
     canary: Option<CanaryBank>,
     probe: Option<ProbeBank>,
+    feed: FeedRingBuffer,
     shared: Arc<Shared>,
 }
 
@@ -1015,6 +1018,8 @@ impl State {
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default(),
+                    "hud_rois": self.feed.rois().len(),
+                    "learned_scenes": self.feed.scenes().len(),
                     "session": self.shared.status(),
                 }))
             }
@@ -1419,6 +1424,76 @@ impl State {
                 let focused = crate::capture::focus_game_window()?;
                 Ok(json!({ "focused": focused }))
             }
+            Request::HudWatch {
+                rois,
+                learn_scene,
+                clear,
+            } => {
+                let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                if clear {
+                    self.feed.clear();
+                }
+                if let Some(new_rois) = rois {
+                    self.feed.set_rois(new_rois)?;
+                }
+                let (frame, backend) = crate::capture::game_window_full()?;
+                let mut telemetry = self.feed.push_frame(shooter.now_ms(), &frame, None);
+                if let Some(scene_id) = learn_scene {
+                    if let Some(h) = self.feed.latest_raw_dhash() {
+                        self.feed.scenes_mut().learn(&scene_id, h)?;
+                        telemetry.scene = Some(scene_id);
+                        telemetry.scene_bits = Some(0);
+                    }
+                }
+                Ok(json!({
+                    "backend": backend,
+                    "width": frame.width(),
+                    "height": frame.height(),
+                    "telemetry": telemetry,
+                    "rois_count": self.feed.rois().len(),
+                    "learned_scenes": self.feed.scenes().state_ids(),
+                    "ring_samples": self.feed.sample_count(),
+                }))
+            }
+            Request::FeedBurst {
+                max_frames,
+                max_side,
+                inline,
+            } => {
+                let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                let (frame, backend) = crate::capture::game_window_full()?;
+                let side = max_side.unwrap_or(640).clamp(240, 1280);
+                let _ = self.feed.push_frame(shooter.now_ms(), &frame, Some(side));
+                let frames = self.feed.recent_burst(max_frames.unwrap_or(4), inline);
+                Ok(json!({
+                    "backend": backend,
+                    "count": frames.len(),
+                    "frames": frames,
+                }))
+            }
+            Request::React {
+                timeout_ms,
+                poll_ms,
+                play_script,
+                triggers,
+                actions,
+            } => self.handle_react(timeout_ms, poll_ms, play_script, triggers, actions, &mem),
+            Request::Steer {
+                move_key,
+                timeout_ms,
+                stuck_ms,
+                turn_dx,
+                triggers,
+                actions,
+            } => self.handle_steer(
+                move_key, timeout_ms, stuck_ms, turn_dx, triggers, actions, &mem,
+            ),
             Request::ProbeObject { base, size } => {
                 probe_object(self.module, base, size.unwrap_or(512))
             }
@@ -1430,98 +1505,15 @@ impl State {
                 max_children,
                 reset,
                 update_baseline,
-            } => {
-                let key = validate_slot_name(label)?;
-                let follow = follow_pointers.unwrap_or(true);
-                let max_ch = max_children.map_or(DEFAULT_DIFF_CHILDREN, |n| {
-                    (n as usize).min(MAX_DIFF_CHILDREN)
-                });
-                let snap = capture_object_snapshot(
-                    self.module,
-                    base,
-                    size.unwrap_or(512),
-                    follow,
-                    max_ch,
-                )?;
-                let prev = if reset {
-                    self.object_snapshots.remove(&key);
-                    None
-                } else {
-                    self.object_snapshots.get(&key)
-                };
-
-                let Some(old) = prev.filter(|p| p.base == snap.base) else {
-                    if self.object_snapshots.len() >= MAX_DIFF_SNAPSHOTS
-                        && !self.object_snapshots.contains_key(&key)
-                    {
-                        if let Some(first_key) = self.object_snapshots.keys().next().cloned() {
-                            self.object_snapshots.remove(&first_key);
-                        }
-                    }
-                    let reply = json!({
-                        "mode": "baseline",
-                        "label": key,
-                        "base": format!("{:#x}", snap.base),
-                        "size": snap.bytes.len(),
-                        "vtable_rva": snap.vtable_rva,
-                        "children_captured": snap.children.len(),
-                        "next": "perform one gameplay action (sprint, cast, spend, take damage), then call live_probe_diff again with the same base and label to see only the fields that changed",
-                    });
-                    self.object_snapshots.insert(key, snap);
-                    return Ok(reply);
-                };
-
-                let (mut field_changes, mut pointer_changes) = diff_object_bytes(
-                    snap.base,
-                    &old.bytes,
-                    &snap.bytes,
-                    self.module,
-                    None,
-                    None,
-                    64,
-                );
-                let mut children_diffed = 0usize;
-                for old_ch in &old.children {
-                    if let Some(new_ch) = snap
-                        .children
-                        .iter()
-                        .find(|c| c.parent_offset == old_ch.parent_offset && c.addr == old_ch.addr)
-                    {
-                        children_diffed += 1;
-                        let budget = 128usize.saturating_sub(field_changes.len());
-                        if budget == 0 {
-                            break;
-                        }
-                        let (cf, cp) = diff_object_bytes(
-                            new_ch.addr,
-                            &old_ch.bytes,
-                            &new_ch.bytes,
-                            self.module,
-                            Some(new_ch.parent_offset),
-                            new_ch.vtable_rva.as_deref(),
-                            budget,
-                        );
-                        field_changes.extend(cf);
-                        pointer_changes.extend(cp);
-                    }
-                }
-                let reply = json!({
-                    "mode": "diff",
-                    "label": key,
-                    "base": format!("{:#x}", snap.base),
-                    "size": snap.bytes.len(),
-                    "vtable_rva": snap.vtable_rva,
-                    "children_diffed": children_diffed,
-                    "changed_fields_count": field_changes.len(),
-                    "changed_fields": field_changes,
-                    "pointer_changes_count": pointer_changes.len(),
-                    "pointer_changes": pointer_changes,
-                });
-                if update_baseline.unwrap_or(true) {
-                    self.object_snapshots.insert(key, snap);
-                }
-                Ok(reply)
-            }
+            } => self.run_probe_diff(
+                base,
+                size,
+                label,
+                follow_pointers,
+                max_children,
+                reset,
+                update_baseline,
+            ),
             Request::InputGuard { on } => {
                 self.with_attachment(None, |_| self.shared.input_guard(on))
             }
@@ -1569,6 +1561,589 @@ impl State {
                 res
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_probe_diff(
+        &mut self,
+        base: u64,
+        size: Option<u32>,
+        label: Option<String>,
+        follow_pointers: Option<bool>,
+        max_children: Option<u32>,
+        reset: bool,
+        update_baseline: Option<bool>,
+    ) -> Result<Value, String> {
+        let key = validate_slot_name(label)?;
+        let follow = follow_pointers.unwrap_or(true);
+        let max_ch = max_children.map_or(DEFAULT_DIFF_CHILDREN, |n| {
+            (n as usize).min(MAX_DIFF_CHILDREN)
+        });
+        let snap = capture_object_snapshot(self.module, base, size.unwrap_or(512), follow, max_ch)?;
+        let prev = if reset {
+            self.object_snapshots.remove(&key);
+            None
+        } else {
+            self.object_snapshots.get(&key)
+        };
+
+        let Some(old) = prev.filter(|p| p.base == snap.base) else {
+            if self.object_snapshots.len() >= MAX_DIFF_SNAPSHOTS
+                && !self.object_snapshots.contains_key(&key)
+            {
+                if let Some(first_key) = self.object_snapshots.keys().next().cloned() {
+                    self.object_snapshots.remove(&first_key);
+                }
+            }
+            let reply = json!({
+                "mode": "baseline",
+                "label": key,
+                "base": format!("{:#x}", snap.base),
+                "size": snap.bytes.len(),
+                "vtable_rva": snap.vtable_rva,
+                "children_captured": snap.children.len(),
+                "next": "perform one gameplay action (sprint, cast, spend, take damage), then call live_probe_diff again with the same base and label to see only the fields that changed",
+            });
+            self.object_snapshots.insert(key, snap);
+            return Ok(reply);
+        };
+
+        let (mut field_changes, mut pointer_changes) = diff_object_bytes(
+            snap.base,
+            &old.bytes,
+            &snap.bytes,
+            self.module,
+            None,
+            None,
+            64,
+        );
+        let mut children_diffed = 0usize;
+        for old_ch in &old.children {
+            if let Some(new_ch) = snap
+                .children
+                .iter()
+                .find(|c| c.parent_offset == old_ch.parent_offset && c.addr == old_ch.addr)
+            {
+                children_diffed += 1;
+                let budget = 128usize.saturating_sub(field_changes.len());
+                if budget == 0 {
+                    break;
+                }
+                let (cf, cp) = diff_object_bytes(
+                    new_ch.addr,
+                    &old_ch.bytes,
+                    &new_ch.bytes,
+                    self.module,
+                    Some(new_ch.parent_offset),
+                    new_ch.vtable_rva.as_deref(),
+                    budget,
+                );
+                field_changes.extend(cf);
+                pointer_changes.extend(cp);
+            }
+        }
+        let reply = json!({
+            "mode": "diff",
+            "label": key,
+            "base": format!("{:#x}", snap.base),
+            "size": snap.bytes.len(),
+            "vtable_rva": snap.vtable_rva,
+            "children_diffed": children_diffed,
+            "changed_fields_count": field_changes.len(),
+            "changed_fields": field_changes,
+            "pointer_changes_count": pointer_changes.len(),
+            "pointer_changes": pointer_changes,
+        });
+        if update_baseline.unwrap_or(true) {
+            self.object_snapshots.insert(key, snap);
+        }
+        Ok(reply)
+    }
+
+    fn current_watch_hits_total(&self) -> u64 {
+        self.watcher.as_ref().map_or(0, |w| {
+            let (_, st) = w.hits();
+            st.totals.iter().copied().sum()
+        })
+    }
+
+    fn poll_trigger_memory(&self, triggers: &[ReactTrigger]) -> BTreeMap<u64, f64> {
+        let mut out = BTreeMap::new();
+        for trig in triggers {
+            if let ReactTrigger::MemoryDelta { addr, ty, .. } = trig {
+                if let Ok(val) = read_value(*addr, *ty) {
+                    out.insert(*addr, val);
+                }
+            }
+        }
+        out
+    }
+
+    fn validate_react_actions(
+        &self,
+        actions: &[ReactAction],
+        allow_input: bool,
+    ) -> Result<(), String> {
+        use sledgehammer_trace::script::{check_ai_input, Step as PlayStep};
+        if actions.len() > MAX_REACT_ACTIONS {
+            return Err(format!(
+                "at most {MAX_REACT_ACTIONS} reflex actions may be registered"
+            ));
+        }
+        let needs_input = actions
+            .iter()
+            .any(|a| matches!(a, ReactAction::PauseGame | ReactAction::PressKey { .. }));
+        if needs_input {
+            if !allow_input {
+                return Err(
+                    "reflex action sends input, but this session does not allow input".into(),
+                );
+            }
+            if self.shared.guard.latched() {
+                return Err(
+                    "foreign input: the owner touched the controls, so this session sends no more input"
+                        .into(),
+                );
+            }
+            if self.shared.held.load(Ordering::Acquire) {
+                return Err(
+                    "the developer is holding input (Pause): wait until they press Pause again"
+                        .into(),
+                );
+            }
+        }
+        for action in actions {
+            if let ReactAction::PressKey { key } = action {
+                check_ai_input(&[PlayStep {
+                    press: Some(key.clone()),
+                    ms: Some(80),
+                    ..PlayStep::default()
+                }])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_react_actions(
+        &mut self,
+        actions: &[ReactAction],
+        mem: &ProcessMemory,
+    ) -> Vec<Value> {
+        use sledgehammer_trace::script::{Script, Step as PlayStep};
+        let mut results = Vec::with_capacity(actions.len());
+        for action in actions {
+            match action {
+                ReactAction::StopPlay => {
+                    let out = self.shared.play_status(true);
+                    results.push(json!({
+                        "action": "stop_play",
+                        "ok": out.is_ok(),
+                        "result": out.unwrap_or_else(|e| json!({ "error": e })),
+                    }));
+                }
+                ReactAction::ScanNext { slot, filter } => {
+                    let res = validate_slot_name(slot.clone()).and_then(|key| {
+                        let s = self.scans.get_mut(&key).ok_or_else(|| {
+                            format!("no scan yet in slot '{key}': start with scan_first")
+                        })?;
+                        let report = s.next(mem, *filter).map_err(|e| e.to_string())?;
+                        let mut v = serde_json::to_value(report).unwrap_or_default();
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("slot".into(), json!(key));
+                        }
+                        Ok(v)
+                    });
+                    results.push(match res {
+                        Ok(v) => json!({ "action": "scan_next", "ok": true, "result": v }),
+                        Err(e) => json!({ "action": "scan_next", "ok": false, "error": e }),
+                    });
+                }
+                ReactAction::ProbeDiff {
+                    base,
+                    size,
+                    label,
+                    follow_pointers,
+                    max_children,
+                } => {
+                    let res = self.run_probe_diff(
+                        *base,
+                        *size,
+                        label.clone(),
+                        *follow_pointers,
+                        *max_children,
+                        false,
+                        Some(true),
+                    );
+                    results.push(match res {
+                        Ok(v) => json!({ "action": "probe_diff", "ok": true, "result": v }),
+                        Err(e) => json!({ "action": "probe_diff", "ok": false, "error": e }),
+                    });
+                }
+                ReactAction::CanarySnapshot { reset } => {
+                    let res = self
+                        .canary
+                        .as_ref()
+                        .filter(|b| b.armed_count() > 0)
+                        .ok_or_else(|| "no canaries armed".to_owned())
+                        .map(|bank| {
+                            let base = self.module.0;
+                            let counts: Vec<CanaryCount> = bank
+                                .read(*reset)
+                                .into_iter()
+                                .map(|(va, hits)| CanaryCount {
+                                    rva: u32::try_from((va as u64).saturating_sub(base))
+                                        .unwrap_or(0),
+                                    hits,
+                                })
+                                .collect();
+                            json!({ "counts": counts })
+                        });
+                    results.push(match res {
+                        Ok(v) => json!({ "action": "canary_snapshot", "ok": true, "result": v }),
+                        Err(e) => json!({ "action": "canary_snapshot", "ok": false, "error": e }),
+                    });
+                }
+                ReactAction::PauseGame => {
+                    let _ = self.shared.play_status(true);
+                    let script = Script {
+                        name: "react_pause".into(),
+                        steps: vec![PlayStep {
+                            press: Some("ESC".into()),
+                            ms: Some(60),
+                            ..PlayStep::default()
+                        }],
+                    };
+                    let res = self.shared.play(&script);
+                    results.push(match res {
+                        Ok(v) => json!({ "action": "pause_game", "ok": true, "result": v }),
+                        Err(e) => json!({ "action": "pause_game", "ok": false, "error": e }),
+                    });
+                }
+                ReactAction::PressKey { key } => {
+                    let _ = self.shared.play_status(true);
+                    let script = Script {
+                        name: format!("react_key_{key}"),
+                        steps: vec![PlayStep {
+                            press: Some(key.clone()),
+                            ms: Some(80),
+                            ..PlayStep::default()
+                        }],
+                    };
+                    let res = self.shared.play(&script);
+                    results.push(match res {
+                        Ok(v) => {
+                            json!({ "action": "press_key", "key": key, "ok": true, "result": v })
+                        }
+                        Err(e) => {
+                            json!({ "action": "press_key", "key": key, "ok": false, "error": e })
+                        }
+                    });
+                }
+                ReactAction::CaptureBurst => {
+                    let frames = self.feed.recent_burst(4, false);
+                    results.push(json!({
+                        "action": "capture_burst",
+                        "ok": true,
+                        "buffered_frames": frames.len(),
+                    }));
+                }
+            }
+        }
+        results
+    }
+
+    fn handle_react(
+        &mut self,
+        timeout_ms: Option<u64>,
+        poll_ms: Option<u64>,
+        play_script: Option<sledgehammer_trace::script::Script>,
+        triggers: Vec<ReactTrigger>,
+        actions: Vec<ReactAction>,
+        mem: &ProcessMemory,
+    ) -> Result<Value, String> {
+        let (shooter, allow_input) = self
+            .shared
+            .with_link(|l| (Arc::clone(&l.shooter), l.input))?;
+        if self.shared.has_ended() {
+            return Err("the session has ended".into());
+        }
+        if triggers.is_empty() || triggers.len() > MAX_REACT_TRIGGERS {
+            return Err(format!(
+                "live_react requires 1..={MAX_REACT_TRIGGERS} triggers (got {})",
+                triggers.len()
+            ));
+        }
+        self.validate_react_actions(&actions, allow_input)?;
+
+        let (base_frame, backend) = crate::capture::game_window_full()?;
+        let mut last_telemetry = self
+            .feed
+            .push_frame(shooter.now_ms(), &base_frame, Some(480));
+        let base_dhash = self.feed.latest_raw_dhash().unwrap_or(0);
+        let base_watch = self.current_watch_hits_total();
+        let base_mem = self.poll_trigger_memory(&triggers);
+        let baseline =
+            ReactBaseline::from_telemetry(&last_telemetry, base_dhash, base_watch, base_mem);
+
+        let started_play = if let Some(ref script) = play_script {
+            self.shared.play(script)?;
+            true
+        } else {
+            false
+        };
+
+        let timeout = Duration::from_millis(
+            timeout_ms
+                .unwrap_or(10_000)
+                .clamp(200, MAX_REACT_TIMEOUT_MS),
+        );
+        let poll = Duration::from_millis(poll_ms.unwrap_or(33).clamp(20, 250));
+        let started = Instant::now();
+        let mut last_kf = started;
+        let mut samples = 1u32;
+
+        while started.elapsed() < timeout {
+            if self.shared.has_ended() {
+                if started_play {
+                    let _ = self.shared.play_status(true);
+                }
+                return Err("the session ended during live_react".into());
+            }
+            if self.shared.guard.latched() {
+                break;
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            std::thread::sleep(poll.min(left));
+            let Ok((frame, _)) = crate::capture::game_window_full() else {
+                continue;
+            };
+            let kf_side = if last_kf.elapsed() >= Duration::from_millis(250) {
+                last_kf = Instant::now();
+                Some(480)
+            } else {
+                None
+            };
+            let telemetry = self.feed.push_frame(shooter.now_ms(), &frame, kf_side);
+            let cur_dhash = self.feed.latest_raw_dhash().unwrap_or(0);
+            let cur_watch = self.current_watch_hits_total();
+            let cur_mem = self.poll_trigger_memory(&triggers);
+            samples = samples.saturating_add(1);
+            last_telemetry = telemetry.clone();
+
+            if let Some(matched) = evaluate_triggers(
+                &triggers, &baseline, &telemetry, cur_dhash, cur_watch, &cur_mem,
+            ) {
+                if kf_side.is_none() {
+                    self.feed.push_keyframe(telemetry.clone(), &frame, 640);
+                }
+                let action_results = self.execute_react_actions(&actions, mem);
+                return Ok(json!({
+                    "triggered": true,
+                    "backend": backend,
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "samples": samples,
+                    "trigger": matched,
+                    "telemetry": telemetry,
+                    "action_results": action_results,
+                }));
+            }
+        }
+
+        if started_play {
+            let _ = self.shared.play_status(true);
+        }
+        Ok(json!({
+            "triggered": false,
+            "backend": backend,
+            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "samples": samples,
+            "trigger": Value::Null,
+            "telemetry": last_telemetry,
+            "action_results": [],
+            "guard_latched": self.shared.guard.latched(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_steer(
+        &mut self,
+        move_key: Option<String>,
+        timeout_ms: Option<u64>,
+        stuck_ms: Option<u64>,
+        turn_dx: Option<i32>,
+        triggers: Vec<ReactTrigger>,
+        actions: Vec<ReactAction>,
+        mem: &ProcessMemory,
+    ) -> Result<Value, String> {
+        use sledgehammer_trace::script::{check_ai_input, Script, Step as PlayStep};
+        let (shooter, allow_input) = self
+            .shared
+            .with_link(|l| (Arc::clone(&l.shooter), l.input))?;
+        if self.shared.has_ended() {
+            return Err("the session has ended".into());
+        }
+        if !allow_input {
+            return Err(
+                "this session may look but not play: the developer did not allow input".into(),
+            );
+        }
+        if triggers.len() > MAX_REACT_TRIGGERS {
+            return Err(format!(
+                "live_steer accepts at most {MAX_REACT_TRIGGERS} triggers (got {})",
+                triggers.len()
+            ));
+        }
+        let key = move_key
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "W".to_owned());
+        check_ai_input(&[PlayStep {
+            hold: Some(key.clone()),
+            ms: Some(1_000),
+            ..PlayStep::default()
+        }])?;
+        self.validate_react_actions(&actions, allow_input)?;
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(6_000).clamp(500, 15_000));
+        let stuck_dur = Duration::from_millis(stuck_ms.unwrap_or(700).clamp(250, 5_000));
+        let raw_dx = turn_dx.unwrap_or(180).clamp(-900, 900);
+        let base_turn = if raw_dx == 0 { 180 } else { raw_dx };
+
+        let (base_frame, backend) = crate::capture::game_window_full()?;
+        let mut last_telemetry = self
+            .feed
+            .push_frame(shooter.now_ms(), &base_frame, Some(480));
+        let base_dhash = self.feed.latest_raw_dhash().unwrap_or(0);
+        let base_watch = self.current_watch_hits_total();
+        let base_mem = self.poll_trigger_memory(&triggers);
+        let baseline =
+            ReactBaseline::from_telemetry(&last_telemetry, base_dhash, base_watch, base_mem);
+
+        let initial_script = Script {
+            name: "live_steer_forward".into(),
+            steps: vec![PlayStep {
+                hold: Some(key.clone()),
+                ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(6_000) + 500),
+                ..PlayStep::default()
+            }],
+        };
+        self.shared.play(&initial_script)?;
+
+        let poll = Duration::from_millis(33);
+        let started = Instant::now();
+        let mut last_kf = started;
+        let mut stuck_since: Option<Instant> = None;
+        let mut last_unstuck = Instant::now() - Duration::from_secs(5);
+        let mut unstuck_count = 0u32;
+        let mut samples = 1u32;
+
+        while started.elapsed() < timeout {
+            if self.shared.has_ended()
+                || self.shared.guard.latched()
+                || self.shared.held.load(Ordering::Acquire)
+            {
+                break;
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            std::thread::sleep(poll.min(left));
+            let Ok((frame, _)) = crate::capture::game_window_full() else {
+                stuck_since = None;
+                continue;
+            };
+            let kf_side = if last_kf.elapsed() >= Duration::from_millis(300) {
+                last_kf = Instant::now();
+                Some(480)
+            } else {
+                None
+            };
+            let telemetry = self.feed.push_frame(shooter.now_ms(), &frame, kf_side);
+            let cur_dhash = self.feed.latest_raw_dhash().unwrap_or(0);
+            let cur_watch = self.current_watch_hits_total();
+            let cur_mem = self.poll_trigger_memory(&triggers);
+            samples = samples.saturating_add(1);
+            last_telemetry = telemetry.clone();
+
+            if !triggers.is_empty() {
+                if let Some(matched) = evaluate_triggers(
+                    &triggers, &baseline, &telemetry, cur_dhash, cur_watch, &cur_mem,
+                ) {
+                    let _ = self.shared.play_status(true);
+                    if kf_side.is_none() {
+                        self.feed.push_keyframe(telemetry.clone(), &frame, 640);
+                    }
+                    let action_results = self.execute_react_actions(&actions, mem);
+                    return Ok(json!({
+                        "triggered": true,
+                        "backend": backend,
+                        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "samples": samples,
+                        "unstuck_count": unstuck_count,
+                        "trigger": matched,
+                        "telemetry": telemetry,
+                        "action_results": action_results,
+                    }));
+                }
+            }
+
+            if telemetry.step_diff < 1.5 && telemetry.step_dhash_bits <= 2 {
+                let since = *stuck_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= stuck_dur
+                    && last_unstuck.elapsed() >= Duration::from_millis(900)
+                {
+                    unstuck_count = unstuck_count.saturating_add(1);
+                    stuck_since = None;
+                    last_unstuck = Instant::now();
+                    let _ = self.shared.play_status(true);
+                    let remaining_ms =
+                        u64::try_from(timeout.saturating_sub(started.elapsed()).as_millis())
+                            .unwrap_or(500)
+                            .max(250);
+                    let strafe = if (unstuck_count & 1) == 1 { "D" } else { "A" };
+                    let dx = if (unstuck_count & 1) == 1 {
+                        base_turn
+                    } else {
+                        -base_turn
+                    };
+                    let recover = Script {
+                        name: format!("live_steer_unstuck_{unstuck_count}"),
+                        steps: vec![
+                            PlayStep {
+                                hold: Some(strafe.into()),
+                                ms: Some(260),
+                                ..PlayStep::default()
+                            },
+                            PlayStep {
+                                mouse_move: Some([dx, 0]),
+                                ..PlayStep::default()
+                            },
+                            PlayStep {
+                                hold: Some(key.clone()),
+                                ms: Some(remaining_ms + 400),
+                                ..PlayStep::default()
+                            },
+                        ],
+                    };
+                    if self.shared.play(&recover).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                stuck_since = None;
+            }
+        }
+
+        let _ = self.shared.play_status(true);
+        Ok(json!({
+            "triggered": false,
+            "backend": backend,
+            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "samples": samples,
+            "unstuck_count": unstuck_count,
+            "trigger": Value::Null,
+            "telemetry": last_telemetry,
+            "action_results": [],
+            "guard_latched": self.shared.guard.latched(),
+        }))
     }
 
     fn validate_exec_rva(&self, rva: u32, label: &str) -> Result<usize, String> {
@@ -1726,6 +2301,7 @@ impl LiveServer {
                     watcher: None,
                     canary: None,
                     probe: None,
+                    feed: FeedRingBuffer::default(),
                     shared: for_thread,
                 };
                 let listen = || {
@@ -1935,6 +2511,7 @@ mod guarded_end_tests {
             watcher: None,
             canary: None,
             probe: None,
+            feed: FeedRingBuffer::default(),
             shared: Arc::new(Shared::default()),
         };
         let events = EventSink::default();

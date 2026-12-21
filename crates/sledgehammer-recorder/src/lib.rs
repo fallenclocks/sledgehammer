@@ -46,6 +46,7 @@ use std::io::{self, Write};
 use sledgehammer_trace::TraceWriter;
 
 pub mod audio;
+pub mod feed;
 pub mod frame;
 pub mod input_guard;
 pub mod memscan;

@@ -2,7 +2,8 @@
 
 use sledgehammer_recorder::memscan::{Filter, ValueType};
 use sledgehammer_recorder::protocol::{
-    diff_object_bytes, dr7, Request, ScanBatchItem, WatchKind, WatchSpec, MAX_LIVE_PLAY_MS,
+    diff_object_bytes, dr7, HudRoi, ReactAction, ReactTrigger, Request, ScanBatchItem, WatchKind,
+    WatchSpec, MAX_LIVE_PLAY_MS,
 };
 
 #[test]
@@ -362,4 +363,83 @@ fn canary_requests_round_trip_as_json_lines() {
     assert_eq!(pr, Request::ProbeRead);
     let pd: Request = serde_json::from_str(r#"{"cmd":"probe_disarm"}"#).unwrap();
     assert_eq!(pd, Request::ProbeDisarm);
+}
+
+#[test]
+fn live_feed_and_reflex_requests_round_trip_as_json_lines() {
+    let hw: Request = serde_json::from_str(
+        r#"{"cmd":"hud_watch","rois":[{"name":"hp","crop":[40,30,180,22]}],"learn_scene":"world_hud"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        hw,
+        Request::HudWatch {
+            rois: Some(vec![HudRoi {
+                name: "hp".into(),
+                crop: [40, 30, 180, 22],
+            }]),
+            learn_scene: Some("world_hud".into()),
+            clear: false,
+        }
+    );
+
+    let fb: Request =
+        serde_json::from_str(r#"{"cmd":"feed_burst","max_frames":3,"max_side":480,"inline":true}"#)
+            .unwrap();
+    assert_eq!(
+        fb,
+        Request::FeedBurst {
+            max_frames: Some(3),
+            max_side: Some(480),
+            inline: true,
+        }
+    );
+
+    let react: Request = serde_json::from_str(
+        r#"{"cmd":"react","timeout_ms":8000,"poll_ms":33,"triggers":[{"kind":"damage_flash","min_score":0.15},{"kind":"hud_bar_drop","roi":"hp","min_drop":0.05}],"actions":[{"action":"scan_next","slot":"hp","filter":{"op":"decreased"}},{"action":"pause_game"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        react,
+        Request::React {
+            timeout_ms: Some(8000),
+            poll_ms: Some(33),
+            play_script: None,
+            triggers: vec![
+                ReactTrigger::DamageFlash {
+                    min_score: Some(0.15),
+                    min_delta: None,
+                },
+                ReactTrigger::HudBarDrop {
+                    roi: "hp".into(),
+                    min_drop: Some(0.05),
+                },
+            ],
+            actions: vec![
+                ReactAction::ScanNext {
+                    slot: Some("hp".into()),
+                    filter: Filter::Decreased,
+                },
+                ReactAction::PauseGame,
+            ],
+        }
+    );
+
+    let steer: Request = serde_json::from_str(
+        r#"{"cmd":"steer","move_key":"W","timeout_ms":6000,"stuck_ms":700,"turn_dx":200,"triggers":[{"kind":"watch_hit","min_new_hits":1}],"actions":[{"action":"capture_burst"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        steer,
+        Request::Steer {
+            move_key: Some("W".into()),
+            timeout_ms: Some(6000),
+            stuck_ms: Some(700),
+            turn_dx: Some(200),
+            triggers: vec![ReactTrigger::WatchHit {
+                min_new_hits: Some(1)
+            }],
+            actions: vec![ReactAction::CaptureBurst],
+        }
+    );
 }
