@@ -850,6 +850,7 @@ dependencies = [
  "sledgehammer-scan",
  "sledgehammer-seh",
  "sledgehammer-trace",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

@@ -12,8 +12,12 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::input_guard::{InputGuard, INPUT_TAG};
@@ -227,6 +231,63 @@ fn mouse(flags: u32, dx: i32, dy: i32) -> INPUT {
     }
 }
 
+/// Maps a normalized `[0..=1000]` permille coordinate inside the game client rectangle
+/// into Windows `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates (`0..=65535`).
+/// Clamped strictly inside the client rectangle so a move never lands outside the game.
+fn client_norm_to_virtual_desktop(
+    u: u16,
+    v: u16,
+    client_origin: (i32, i32),
+    client_size: (i32, i32),
+    vscreen_origin: (i32, i32),
+    vscreen_size: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (cw, ch) = client_size;
+    let (vw, vh) = vscreen_size;
+    if cw <= 0 || ch <= 0 || vw <= 1 || vh <= 1 {
+        return None;
+    }
+    let u = i64::from(u.min(1000));
+    let v = i64::from(v.min(1000));
+    let px = i64::from(client_origin.0) + ((u * i64::from(cw - 1) + 500) / 1000);
+    let py = i64::from(client_origin.1) + ((v * i64::from(ch - 1) + 500) / 1000);
+    let max_x = i64::from(vw - 1);
+    let max_y = i64::from(vh - 1);
+    let rel_x = (px - i64::from(vscreen_origin.0)).clamp(0, max_x);
+    let rel_y = (py - i64::from(vscreen_origin.1)).clamp(0, max_y);
+    let abs_x = ((rel_x * 65_535 + max_x / 2) / max_x) as i32;
+    let abs_y = ((rel_y * 65_535 + max_y / 2) / max_y) as i32;
+    Some((abs_x, abs_y))
+}
+
+/// Moves the mouse cursor to normalized `(u, v)` (`0..=1000`) inside the foreground game
+/// window's client area. Returns `false` if the foreground window is not a valid game window.
+fn move_cursor_in_game(u: u16, v: u16) -> bool {
+    let Some((origin, size)) = crate::capture::game_client_rect() else {
+        return false;
+    };
+    // SAFETY: Plain Win32 display metric queries.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let Some((abs_x, abs_y)) =
+        client_norm_to_virtual_desktop(u, v, origin, size, (vx, vy), (vw, vh))
+    else {
+        return false;
+    };
+    send(&[mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        abs_x,
+        abs_y,
+    )]);
+    true
+}
+
 /// Mouse buttons as the keys a combo names them by ("MOUSE_RIGHT").
 const LEFT_BUTTON: u32 = 0x01;
 const RIGHT_BUTTON: u32 = 0x02;
@@ -409,6 +470,14 @@ fn play(
             ActionKind::KeyDown(k) => keys.down(*k, events),
             ActionKind::KeyUp(k) => keys.up(*k),
             ActionKind::MouseMove(dx, dy) => send(&[mouse(MOUSEEVENTF_MOVE, *dx, *dy)]),
+            ActionKind::MouseMoveAt(u, v) => {
+                if !move_cursor_in_game(*u, *v) {
+                    events.push(
+                        "script",
+                        "move_at refused: the game window is not in front or is minimised",
+                    );
+                }
+            }
             ActionKind::MouseDown(right) => {
                 keys.down(if *right { RIGHT_BUTTON } else { LEFT_BUTTON }, events);
             }
@@ -552,6 +621,49 @@ mod tests {
                 "after",
                 "end"
             ]
+        );
+    }
+
+    #[test]
+    fn client_norm_maps_accurately_across_single_and_multi_monitor_layouts() {
+        // Single 1920x1080 display at (0, 0), full-screen borderless game window.
+        assert_eq!(
+            client_norm_to_virtual_desktop(0, 0, (0, 0), (1920, 1080), (0, 0), (1920, 1080)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            client_norm_to_virtual_desktop(1000, 1000, (0, 0), (1920, 1080), (0, 0), (1920, 1080)),
+            Some((65_535, 65_535))
+        );
+        let center =
+            client_norm_to_virtual_desktop(500, 500, (0, 0), (1920, 1080), (0, 0), (1920, 1080))
+                .unwrap();
+        assert!((center.0 - 32_768).abs() <= 40, "center={center:?}");
+        assert!((center.1 - 32_768).abs() <= 40, "center={center:?}");
+
+        // Secondary monitor to the left: virtual screen spans x = -1920..1920 (width 3840).
+        let left_origin = client_norm_to_virtual_desktop(
+            0,
+            0,
+            (-1920, 0),
+            (1920, 1080),
+            (-1920, 0),
+            (3840, 1080),
+        )
+        .unwrap();
+        assert_eq!(left_origin, (0, 0));
+        let right_monitor_origin =
+            client_norm_to_virtual_desktop(0, 0, (0, 0), (1920, 1080), (-1920, 0), (3840, 1080))
+                .unwrap();
+        assert!(
+            (right_monitor_origin.0 - 32_776).abs() <= 40,
+            "right_monitor_origin={right_monitor_origin:?}"
+        );
+
+        // Degenerate sizes are refused.
+        assert_eq!(
+            client_norm_to_virtual_desktop(500, 500, (0, 0), (0, 1080), (0, 0), (1920, 1080)),
+            None
         );
     }
 }

@@ -20,7 +20,10 @@
 //!
 //! Each step does exactly one thing: `wait_ms`, `press` (a key or `A+B` combo, held
 //! `ms` milliseconds, default 80), `hold` (the same with `ms` required), `mouse_move`
-//! (relative `[dx, dy]`), `click` (`left` or `right`), `marker` (a label), `screenshot`
+//! (relative `[dx, dy]`), `move_at` (normalized `[x, y]` in `0..=1000` inside the game
+//! window's client area), `click` (`left` or `right`), `click_at` (move to normalized
+//! `[x, y]` in `0..=1000` inside the game window and click, with optional `button`:
+//! `left` or `right`, default `left`), `marker` (a label), `screenshot`
 //! (a label; the recorder saves a picture of the game window next to the trace, when
 //! the developer started the recording with screenshots allowed), or `repeat` (`steps`
 //! that many times). Key names are those of the trace tools (`W`, `SPACE`, `SHIFT`,
@@ -37,6 +40,11 @@ pub const MAX_ACTIONS: usize = 100_000;
 pub const MAX_DEPTH: usize = 4;
 /// Default press length.
 pub const DEFAULT_PRESS_MS: u64 = 80;
+/// Maximum normalized window coordinate (`0..=1000` permille of the game client area).
+pub const NORM_MAX: u16 = 1000;
+/// Short pause between moving the cursor and pressing the button for `click_at`, so game
+/// UI hover states register before the click lands.
+pub const CLICK_AT_SETTLE_MS: u64 = 25;
 /// Longest screenshot label: it becomes part of a file name.
 pub const MAX_SHOT_LABEL: usize = 40;
 /// The `script` event the player writes when a script ran to its end.
@@ -92,9 +100,18 @@ pub struct Step {
     /// Move the mouse by `[dx, dy]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_move: Option<[i32; 2]>,
+    /// Move the mouse to normalized `[x, y]` (`0..=1000` permille) inside the game window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_at: Option<[u16; 2]>,
     /// Click a mouse button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub click: Option<String>,
+    /// Move to normalized `[x, y]` (`0..=1000` permille) inside the game window and click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_at: Option<[u16; 2]>,
+    /// Optional mouse button (`"left"` or `"right"`, default `"left"`) for `click_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
     /// Write a `script` event with this label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
@@ -118,6 +135,8 @@ pub enum ActionKind {
     KeyUp(u32),
     /// Relative mouse move.
     MouseMove(i32, i32),
+    /// Move the mouse to normalized `[x, y]` (`0..=1000` permille) inside the game window.
+    MouseMoveAt(u16, u16),
     /// Mouse button down (`false` left, `true` right).
     MouseDown(bool),
     /// Mouse button up.
@@ -231,7 +250,9 @@ fn walk(
             s.press.is_some(),
             s.hold.is_some(),
             s.mouse_move.is_some(),
+            s.move_at.is_some(),
             s.click.is_some(),
+            s.click_at.is_some(),
             s.marker.is_some(),
             s.screenshot.is_some(),
             s.repeat.is_some(),
@@ -241,11 +262,14 @@ fn walk(
         .count();
         if set != 1 {
             return Err(format!(
-                "{at}: a step needs exactly one of wait_ms, press, hold, mouse_move, click, marker, screenshot, repeat"
+                "{at}: a step needs exactly one of wait_ms, press, hold, mouse_move, move_at, click, click_at, marker, screenshot, repeat"
             ));
         }
         if s.ms.is_some() && s.press.is_none() && s.hold.is_none() {
             return Err(format!("{at}: ms goes with press or hold"));
+        }
+        if s.button.is_some() && s.click_at.is_none() {
+            return Err(format!("{at}: button goes with click_at"));
         }
         if s.steps.is_some() != s.repeat.is_some() {
             return Err(format!("{at}: steps goes with repeat"));
@@ -268,12 +292,41 @@ fn walk(
             }
         } else if let Some([dx, dy]) = s.mouse_move {
             push(t, *now, ActionKind::MouseMove(dx, dy))?;
+        } else if let Some([u, v]) = s.move_at {
+            if u > NORM_MAX || v > NORM_MAX {
+                return Err(format!(
+                    "{at}: move_at coordinates must be 0..={NORM_MAX}, not [{u}, {v}]"
+                ));
+            }
+            push(t, *now, ActionKind::MouseMoveAt(u, v))?;
         } else if let Some(b) = s.click.as_deref() {
             let right = match b.to_ascii_lowercase().as_str() {
                 "left" => false,
                 "right" => true,
                 other => return Err(format!("{at}: click is left or right, not {other}")),
             };
+            push(t, *now, ActionKind::MouseDown(right))?;
+            advance(now, DEFAULT_PRESS_MS)?;
+            push(t, *now, ActionKind::MouseUp(right))?;
+        } else if let Some([u, v]) = s.click_at {
+            if u > NORM_MAX || v > NORM_MAX {
+                return Err(format!(
+                    "{at}: click_at coordinates must be 0..={NORM_MAX}, not [{u}, {v}]"
+                ));
+            }
+            let right = match s
+                .button
+                .as_deref()
+                .unwrap_or("left")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "left" => false,
+                "right" => true,
+                other => return Err(format!("{at}: button is left or right, not {other}")),
+            };
+            push(t, *now, ActionKind::MouseMoveAt(u, v))?;
+            advance(now, CLICK_AT_SETTLE_MS)?;
             push(t, *now, ActionKind::MouseDown(right))?;
             advance(now, DEFAULT_PRESS_MS)?;
             push(t, *now, ActionKind::MouseUp(right))?;
@@ -378,8 +431,13 @@ pub fn describe(step: &Step) -> String {
         format!("hold {k} for {} ms", step.ms.unwrap_or(0))
     } else if let Some([dx, dy]) = step.mouse_move {
         format!("move the mouse by {dx}, {dy}")
+    } else if let Some([u, v]) = step.move_at {
+        format!("move the mouse to ({u}, {v})/1000 of the game window")
     } else if let Some(b) = &step.click {
         format!("click the {b} mouse button")
+    } else if let Some([u, v]) = step.click_at {
+        let btn = step.button.as_deref().unwrap_or("left");
+        format!("click the {btn} mouse button at ({u}, {v})/1000 of the game window")
     } else if let Some(m) = &step.marker {
         format!("marker {m}")
     } else if let Some(label) = &step.screenshot {

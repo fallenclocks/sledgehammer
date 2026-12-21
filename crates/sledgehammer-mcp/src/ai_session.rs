@@ -136,6 +136,36 @@ impl Session {
                 req[key] = json!(n);
             }
         }
+        if let Some(crop_val) = args.get("crop").filter(|v| !v.is_null()) {
+            let arr = crop_val
+                .as_array()
+                .filter(|a| a.len() == 4)
+                .ok_or_else(|| {
+                    "crop must be [x, y, w, h] of four integers in 0..=1000".to_owned()
+                })?;
+            let mut rect = [0u16; 4];
+            for (i, v) in arr.iter().enumerate() {
+                let n = v
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|&n| n <= 1000)
+                    .ok_or_else(|| {
+                        "crop must be [x, y, w, h] of four integers in 0..=1000".to_owned()
+                    })?;
+                rect[i] = n;
+            }
+            if rect[2] == 0
+                || rect[3] == 0
+                || u32::from(rect[0]) + u32::from(rect[2]) > 1000
+                || u32::from(rect[1]) + u32::from(rect[3]) > 1000
+            {
+                return Err(
+                    "crop [x, y, w, h] must have w >= 1, h >= 1, x + w <= 1000, and y + h <= 1000"
+                        .into(),
+                );
+            }
+            req["crop"] = json!(rect);
+        }
         let mut shot = self.ask(&req)?;
         let has_picture = shot
             .get("jpeg_base64")
@@ -148,6 +178,39 @@ impl Session {
             shot["note"] = json!("the picture is one flat colour: a black or loading screen, or the game runs in exclusive full screen, which a picture cannot see (the developer switches it to borderless or windowed)");
         }
         Ok(shot)
+    }
+
+    /// Polls cheap `96x60` grayscale thumbnails (`FrameGate`) inside the game until the
+    /// screen settles (or `timeout_ms` elapses).
+    pub(crate) fn live_wait_settled(&mut self, args: &Value) -> Result<Value, String> {
+        let mut req = json!({ "cmd": "wait_settled" });
+        for (key, lo, hi) in [
+            ("timeout_ms", 200u64, 60_000u64),
+            ("poll_ms", 50, 1_000),
+            ("stable_ms", 100, 5_000),
+        ] {
+            if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                let n = v
+                    .as_u64()
+                    .filter(|n| (lo..=hi).contains(n))
+                    .ok_or_else(|| format!("{key} must be {lo} to {hi}"))?;
+                req[key] = json!(n);
+            }
+        }
+        if let Some(v) = args.get("max_diff").filter(|v| !v.is_null()) {
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite() && (0.1..=64.0).contains(n))
+                .ok_or_else(|| "max_diff must be 0.1 to 64.0".to_owned())?;
+            req["max_diff"] = json!(n);
+        }
+        if let Some(v) = args.get("wait_for_change").filter(|v| !v.is_null()) {
+            let b = v
+                .as_bool()
+                .ok_or_else(|| "wait_for_change must be true or false".to_owned())?;
+            req["wait_for_change"] = json!(b);
+        }
+        self.ask(&req)
     }
 
     pub(crate) fn live_play(&mut self, args: &Value) -> Result<Value, String> {
@@ -310,11 +373,23 @@ pub(crate) fn tools(free_play: bool) -> Vec<Value> {
     let mut list = vec![
         json!({
             "name": "live_screenshot",
-            "description": "AI session (the developer started the recording with -AiSession): a picture of the game window as it is now, returned as an image and saved next to the trace on the developer's PC. Use it to see which screen the game is on before and after an action. changed_bits compares its layout with the picture before: a few of 64 bits is the same screen, about half another screen. blank: true is one flat colour. Taken only while the game window is in front; nothing else on the screen is ever captured.",
+            "description": "AI session (the developer started the recording with -AiSession): a picture of the game window as it is now, returned as an image and saved next to the trace on the developer's PC. Use it to see which screen the game is on before and after an action, or pass crop [x, y, w, h] in 0..=1000 permille to zoom into a HUD corner (ammo, health, currency) at native pixel resolution. changed_bits compares its layout with the picture before: a few of 64 bits is the same screen, about half another screen. blank: true is one flat colour. Taken only while the game window is in front; nothing else on the screen is ever captured.",
             "inputSchema": { "type": "object", "properties": {
                 "label": { "type": "string", "description": "Part of the file name, 1 to 40 of a-z A-Z 0-9 . _ - (default shot)" },
                 "max_side": { "type": "integer", "minimum": 320, "maximum": 3840, "description": "Longest side in pixels (default 1280)" },
-                "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality (default 85)" }
+                "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality (default 85)" },
+                "crop": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 1000 }, "minItems": 4, "maxItems": 4, "description": "Optional normalized [x, y, w, h] sub-rectangle (0..=1000 permille of the game window) captured at native resolution before scaling, e.g. [750, 750, 250, 250] for a bottom-right ammo counter" }
+            } }
+        }),
+        json!({
+            "name": "live_wait_settled",
+            "description": "AI session (FrameGate): polls compact 96x60 grayscale thumbnails of the game window until consecutive frames stay within max_diff for stable_ms (or timeout_ms elapses), without writing screenshots to disk. Use after pressing Continue or opening a menu to wait dynamically for loading screens and transitions to finish.",
+            "inputSchema": { "type": "object", "properties": {
+                "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 60000, "description": "Maximum wait in ms (default 10000)" },
+                "poll_ms": { "type": "integer", "minimum": 50, "maximum": 1000, "description": "Sampling interval in ms (default 150)" },
+                "stable_ms": { "type": "integer", "minimum": 100, "maximum": 5000, "description": "Consecutive quiet duration in ms required to call the screen settled (default 450)" },
+                "max_diff": { "type": "number", "minimum": 0.1, "maximum": 64.0, "description": "Maximum 0..=255 mean luma difference between consecutive thumbnails considered stable (default 2.5)" },
+                "wait_for_change": { "type": "boolean", "description": "When true, first wait until the screen changes by at least max_diff from the initial thumbnail before checking for stability (default false)" }
             } }
         }),
         json!({
@@ -331,7 +406,7 @@ pub(crate) fn tools(free_play: bool) -> Vec<Value> {
     if free_play {
         list.push(json!({
             "name": "live_play",
-            "description": "AI session, free play: replay a short play script into the game now (steps as in check_play_script, plus screenshot with a label; at most 10 minutes). Put a marker before each thing you want to find in the trace. Keys that leave the game are refused (Windows key, Alt+Tab, Alt+F4, overlay keys). Input reaches the game only while its window is in front, a click only while the pointer is over it, and the developer holds everything with Pause in the game. Waits up to wait_s for the script to end; if it is still playing, live_play_status goes on waiting.",
+            "description": "AI session, free play: replay a short play script into the game now (steps: wait_ms, press, hold, mouse_move, move_at [x,y] in 0..=1000, click, click_at [x,y] in 0..=1000 with optional button, marker, screenshot, repeat; at most 10 minutes). Put a marker before each thing you want to find in the trace. Keys that leave the game are refused (Windows key, Alt+Tab, Alt+F4, overlay keys). Input reaches the game only while its window is in front, a click only while the pointer is over it, and the developer holds everything with Pause in the game. Waits up to wait_s for the script to end; if it is still playing, live_play_status goes on waiting.",
             "inputSchema": { "type": "object", "properties": {
                 "script": { "type": "object", "description": "{\"name\":\"open the map\",\"steps\":[{\"marker\":\"map_open\"},{\"press\":\"M\"},{\"wait_ms\":1500},{\"screenshot\":\"map\"}]}" },
                 "wait_s": wait(DEFAULT_PLAY_WAIT_S)
@@ -397,11 +472,20 @@ mod tests {
                 .map(|t| t["name"].as_str().unwrap().to_owned())
                 .collect()
         };
-        assert_eq!(names(false), ["live_screenshot", "live_trace", "live_end"]);
+        assert_eq!(
+            names(false),
+            [
+                "live_screenshot",
+                "live_wait_settled",
+                "live_trace",
+                "live_end"
+            ]
+        );
         assert_eq!(
             names(true),
             [
                 "live_screenshot",
+                "live_wait_settled",
                 "live_trace",
                 "live_end",
                 "live_play",

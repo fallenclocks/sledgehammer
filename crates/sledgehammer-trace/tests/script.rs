@@ -213,3 +213,53 @@ fn a_screenshot_step_is_an_action_with_a_file_safe_label() {
     // One thing per step.
     assert!(parse(r#"{ "steps": [ { "screenshot": "a", "marker": "b" } ] }"#).is_err());
 }
+
+#[test]
+fn move_at_and_click_at_expand_with_normalized_coordinates() {
+    let t = parse(
+        r#"{ "steps": [
+            { "move_at": [250, 750] },
+            { "click_at": [500, 420] },
+            { "click_at": [900, 100], "button": "right" }
+        ] }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        t.actions,
+        [
+            sledgehammer_trace::script::Action {
+                at: 0,
+                kind: ActionKind::MouseMoveAt(250, 750),
+            },
+            sledgehammer_trace::script::Action {
+                at: 0,
+                kind: ActionKind::MouseMoveAt(500, 420),
+            },
+            sledgehammer_trace::script::Action {
+                at: 25,
+                kind: ActionKind::MouseDown(false),
+            },
+            sledgehammer_trace::script::Action {
+                at: 25 + DEFAULT_PRESS_MS,
+                kind: ActionKind::MouseUp(false),
+            },
+            sledgehammer_trace::script::Action {
+                at: 25 + DEFAULT_PRESS_MS,
+                kind: ActionKind::MouseMoveAt(900, 100),
+            },
+            sledgehammer_trace::script::Action {
+                at: 50 + DEFAULT_PRESS_MS,
+                kind: ActionKind::MouseDown(true),
+            },
+            sledgehammer_trace::script::Action {
+                at: 50 + 2 * DEFAULT_PRESS_MS,
+                kind: ActionKind::MouseUp(true),
+            },
+        ]
+    );
+    // Out-of-range normalized coordinates and misplaced `button` are refused.
+    assert!(parse(r#"{ "steps": [ { "move_at": [1001, 500] } ] }"#).is_err());
+    assert!(parse(r#"{ "steps": [ { "click_at": [500, 1001] } ] }"#).is_err());
+    assert!(parse(r#"{ "steps": [ { "click_at": [500, 500], "button": "middle" } ] }"#).is_err());
+    assert!(parse(r#"{ "steps": [ { "move_at": [500, 500], "button": "left" } ] }"#).is_err());
+}

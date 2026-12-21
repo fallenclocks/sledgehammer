@@ -177,6 +177,18 @@ fn a_picture_comes_back_as_an_image_and_its_facts_as_json() {
         "{dark}"
     );
 
+    // Valid crop is forwarded cleanly to the live link.
+    let cropped = ok(
+        &mut s,
+        "live_screenshot",
+        json!({ "label": "ammo", "crop": [750, 750, 250, 250] }),
+    );
+    assert_eq!(cropped["file"], "frames/abc-000001-map.jpg");
+    assert_eq!(
+        game.asked("screenshot").last().unwrap(),
+        &json!({ "cmd": "screenshot", "inline": true, "label": "ammo", "crop": [750, 750, 250, 250] })
+    );
+
     // Arguments are checked before anything reaches the game.
     let before = game.asked("screenshot").len();
     for bad in [
@@ -184,10 +196,25 @@ fn a_picture_comes_back_as_an_image_and_its_facts_as_json() {
         json!({ "label": 7 }),
         json!({ "max_side": 100 }),
         json!({ "quality": 0 }),
+        json!({ "crop": [750, 750, 0, 250] }),
+        json!({ "crop": [800, 750, 250, 250] }),
+        json!({ "crop": [0, 0, 100] }),
     ] {
         refused(&mut s, "live_screenshot", bad);
     }
     assert_eq!(game.asked("screenshot").len(), before);
+
+    // live_wait_settled validates bounds before hitting the live link.
+    for bad in [
+        json!({ "timeout_ms": 50 }),
+        json!({ "poll_ms": 10 }),
+        json!({ "stable_ms": 99_999 }),
+        json!({ "max_diff": 0.0 }),
+        json!({ "wait_for_change": "yes" }),
+    ] {
+        refused(&mut s, "live_wait_settled", bad);
+    }
+    assert!(game.asked("wait_settled").is_empty());
 }
 
 #[test]

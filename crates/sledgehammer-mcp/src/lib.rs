@@ -505,6 +505,7 @@ impl Session {
             "live_registries" => self.live_registries(&args),
             "live_pack_run" => self.live_pack_run(&args),
             "live_screenshot" => self.live_screenshot(&args),
+            "live_wait_settled" => self.live_wait_settled(&args),
             "live_play" => self.live_play(&args),
             "live_play_status" => self.live_play_status(&args),
             "live_trace" => self.live_trace(),

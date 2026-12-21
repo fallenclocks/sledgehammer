@@ -8,6 +8,61 @@
 
 /// Largest side of a frame.
 pub const MAX_SIDE: u32 = 8192;
+/// Width of the grayscale change-gating thumbnail (`FrameGate`).
+pub const THUMB_W: u32 = 96;
+/// Height of the grayscale change-gating thumbnail (`FrameGate`).
+pub const THUMB_H: u32 = 60;
+/// Maximum normalized coordinate for [`Frame::crop_norm`] (`0..=1000` permille).
+pub const CROP_NORM_MAX: u16 = 1000;
+
+/// Compact `96x60` grayscale thumbnail for cheap frame-to-frame change detection and
+/// loading-screen settle gating (`FrameGate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    luma: [u8; (THUMB_W * THUMB_H) as usize],
+}
+
+impl Thumbnail {
+    /// Mean absolute luma difference (`0.0..=255.0`) against `other`.
+    #[must_use]
+    pub fn diff_score(&self, other: &Self) -> f64 {
+        let sum: u64 = self
+            .luma
+            .iter()
+            .zip(other.luma.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        {
+            sum as f64 / self.luma.len() as f64
+        }
+    }
+
+    /// Normalized `[0.0, 1.0]` mean absolute luma difference against `other`.
+    #[must_use]
+    pub fn diff_ratio(&self, other: &Self) -> f64 {
+        self.diff_score(other) / 255.0
+    }
+}
+
+/// Validates a normalized `[x, y, w, h]` crop rectangle (`0..=1000` permille of the frame).
+///
+/// # Errors
+/// Returns a plain-English description if the rectangle is empty or extends past `1000`.
+pub fn validate_crop_norm(crop: [u16; 4]) -> Result<[u16; 4], String> {
+    let [x, y, w, h] = crop;
+    if w == 0 || h == 0 {
+        return Err("crop width and height must each be at least 1 (in 0..=1000 permille)".into());
+    }
+    if u32::from(x) + u32::from(w) > u32::from(CROP_NORM_MAX)
+        || u32::from(y) + u32::from(h) > u32::from(CROP_NORM_MAX)
+    {
+        return Err(format!(
+            "crop [{x}, {y}, {w}, {h}] extends outside 0..={CROP_NORM_MAX}"
+        ));
+    }
+    Ok(crop)
+}
 
 /// Pixels of the game window: 8-bit RGB, rows from the top.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +188,113 @@ impl Frame {
     #[must_use]
     pub fn to_jpeg(&self, quality: u8) -> Vec<u8> {
         jpeg::encode(self, quality)
+    }
+
+    /// Extracts a sub-rectangle given in normalized `[x, y, w, h]` permille (`0..=1000`)
+    /// at full native pixel resolution (useful for zooming into small HUD counters).
+    #[must_use]
+    pub fn crop_norm(&self, crop: [u16; 4]) -> Option<Self> {
+        let [nx, ny, nw, nh] = validate_crop_norm(crop).ok()?;
+        let x0 = ((u64::from(nx) * u64::from(self.width)) / u64::from(CROP_NORM_MAX))
+            .min(u64::from(self.width.saturating_sub(1))) as u32;
+        let y0 = ((u64::from(ny) * u64::from(self.height)) / u64::from(CROP_NORM_MAX))
+            .min(u64::from(self.height.saturating_sub(1))) as u32;
+        let x1 = (((u64::from(nx) + u64::from(nw)) * u64::from(self.width)
+            + u64::from(CROP_NORM_MAX) / 2)
+            / u64::from(CROP_NORM_MAX))
+        .clamp(u64::from(x0) + 1, u64::from(self.width)) as u32;
+        let y1 = (((u64::from(ny) + u64::from(nh)) * u64::from(self.height)
+            + u64::from(CROP_NORM_MAX) / 2)
+            / u64::from(CROP_NORM_MAX))
+        .clamp(u64::from(y0) + 1, u64::from(self.height)) as u32;
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        let mut rgb = Vec::with_capacity(cw as usize * ch as usize * 3);
+        for y in y0..y1 {
+            let row_start = (y as usize * self.width as usize + x0 as usize) * 3;
+            let row_end = row_start + cw as usize * 3;
+            rgb.extend_from_slice(&self.rgb[row_start..row_end]);
+        }
+        Self::new(cw, ch, rgb)
+    }
+
+    /// Downscales the frame (box-averaged, aspect preserved, never upscaled) so its longer
+    /// side is at most `max_side`.
+    #[must_use]
+    pub fn resize_fit(&self, max_side: u32) -> Self {
+        let max = u64::from(max_side.max(1));
+        let long = u64::from(self.width.max(self.height));
+        if long <= max {
+            return self.clone();
+        }
+        let tw = ((u64::from(self.width) * max + long / 2) / long).max(1) as u32;
+        let th = ((u64::from(self.height) * max + long / 2) / long).max(1) as u32;
+        let mut out = Vec::with_capacity(tw as usize * th as usize * 3);
+        for ty in 0..th {
+            let y0 = (u64::from(ty) * u64::from(self.height) / u64::from(th)) as u32;
+            let y1 = ((u64::from(ty + 1) * u64::from(self.height) / u64::from(th)) as u32)
+                .max(y0 + 1)
+                .min(self.height);
+            for tx in 0..tw {
+                let x0 = (u64::from(tx) * u64::from(self.width) / u64::from(tw)) as u32;
+                let x1 = ((u64::from(tx + 1) * u64::from(self.width) / u64::from(tw)) as u32)
+                    .max(x0 + 1)
+                    .min(self.width);
+                let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+                for y in y0..y1 {
+                    let row = y as usize * self.width as usize;
+                    for x in x0..x1 {
+                        let i = (row + x as usize) * 3;
+                        r += u64::from(self.rgb[i]);
+                        g += u64::from(self.rgb[i + 1]);
+                        b += u64::from(self.rgb[i + 2]);
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                out.push(((r + n / 2) / n) as u8);
+                out.push(((g + n / 2) / n) as u8);
+                out.push(((b + n / 2) / n) as u8);
+            }
+        }
+        Self {
+            width: tw,
+            height: th,
+            rgb: out,
+        }
+    }
+
+    /// Computes a compact `96x60` area-averaged grayscale thumbnail for fast change gating.
+    #[must_use]
+    pub fn thumbnail(&self) -> Thumbnail {
+        let mut luma = [0u8; (THUMB_W * THUMB_H) as usize];
+        for row in 0..THUMB_H {
+            let y0 = (u64::from(row) * u64::from(self.height) / u64::from(THUMB_H)) as u32;
+            let y1 = ((u64::from(row + 1) * u64::from(self.height) / u64::from(THUMB_H)) as u32)
+                .max(y0 + 1)
+                .min(self.height);
+            for col in 0..THUMB_W {
+                let x0 = (u64::from(col) * u64::from(self.width) / u64::from(THUMB_W)) as u32;
+                let x1 = ((u64::from(col + 1) * u64::from(self.width) / u64::from(THUMB_W)) as u32)
+                    .max(x0 + 1)
+                    .min(self.width);
+                let (mut sum, mut n) = (0u64, 0u64);
+                for y in y0.min(self.height - 1)..y1 {
+                    for x in x0.min(self.width - 1)..x1 {
+                        sum += u64::from(self.luma(x, y));
+                        n += 1;
+                    }
+                }
+                luma[(row * THUMB_W + col) as usize] = (sum / n.max(1)).min(255) as u8;
+            }
+        }
+        Thumbnail { luma }
+    }
+
+    /// Mean absolute grayscale thumbnail difference (`0.0..=255.0`) against `other`.
+    #[must_use]
+    pub fn diff_score(&self, other: &Self) -> f64 {
+        self.thumbnail().diff_score(&other.thumbnail())
     }
 }
 
@@ -669,5 +831,49 @@ mod tests {
             }
         }
         assert!(diff / u64::from(w * h) < 6, "{}", diff / u64::from(w * h));
+    }
+
+    #[test]
+    fn crop_norm_extracts_exact_subregion_and_rejects_invalid_bounds() {
+        let mut rgb = Vec::with_capacity(200 * 100 * 3);
+        for y in 0..100u32 {
+            for x in 0..200u32 {
+                let col = if x >= 100 && y >= 50 {
+                    [220u8, 40, 10]
+                } else {
+                    [10u8, 20, 30]
+                };
+                rgb.extend_from_slice(&col);
+            }
+        }
+        let full = Frame::new(200, 100, rgb).unwrap();
+        let bottom_right = full.crop_norm([500, 500, 500, 500]).unwrap();
+        assert_eq!((bottom_right.width(), bottom_right.height()), (100, 50));
+        assert_eq!(bottom_right.pixel(0, 0), [220, 40, 10]);
+        assert_eq!(bottom_right.pixel(99, 49), [220, 40, 10]);
+
+        assert!(full.crop_norm([500, 500, 0, 100]).is_none());
+        assert!(full.crop_norm([600, 500, 500, 100]).is_none());
+    }
+
+    #[test]
+    fn resize_fit_preserves_aspect_and_never_upscales() {
+        let small = flat(320, 180, [100, 150, 200]);
+        assert_eq!(small.resize_fit(1280), small);
+
+        let big = flat(1920, 1080, [100, 150, 200]);
+        let scaled = big.resize_fit(640);
+        assert_eq!((scaled.width(), scaled.height()), (640, 360));
+        assert_eq!(scaled.pixel(0, 0), [100, 150, 200]);
+    }
+
+    #[test]
+    fn thumbnail_diff_score_distinguishes_identical_vs_changed_screens() {
+        let a = flat(192, 120, [20, 20, 20]);
+        let b = flat(192, 120, [20, 20, 20]);
+        let c = flat(192, 120, [220, 220, 220]);
+        assert_eq!(a.diff_score(&b), 0.0);
+        assert!(a.diff_score(&c) > 190.0, "diff={}", a.diff_score(&c));
+        assert!(a.thumbnail().diff_ratio(&c.thumbnail()) > 0.75);
     }
 }

@@ -92,6 +92,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
 /// AI-session visual & input tools added when `--live` and `--free-play` are both active.
 pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
     "live_screenshot",
+    "live_wait_settled",
     "live_play",
     "live_play_status",
     "live_end",
@@ -591,6 +592,7 @@ impl GoalsServer {
             "live_registries" => session.live_registries(args)?,
             "live_pack_run" => session.live_pack_run(args)?,
             "live_screenshot" => session.live_screenshot(args)?,
+            "live_wait_settled" => session.live_wait_settled(args)?,
             "live_play" => session.live_play(args)?,
             "live_play_status" => session.live_play_status(args)?,
             "live_end" => session.live_end()?,
