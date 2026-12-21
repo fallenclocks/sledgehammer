@@ -75,6 +75,7 @@ pub const LIVE_TOOL_NAMES: &[&str] = &[
     "live_candidates",
     "live_watch",
     "live_hits",
+    "live_probe_object",
     "live_promote_watchpoint",
 ];
 
@@ -95,6 +96,7 @@ pub const FREE_PLAY_TOOL_NAMES: &[&str] = &[
     "live_wait_settled",
     "live_play",
     "live_play_status",
+    "live_focus_game",
     "live_end",
 ];
 
@@ -589,12 +591,14 @@ impl GoalsServer {
             "live_candidates" => session.live_candidates(args)?,
             "live_watch" => session.live_watch(args)?,
             "live_hits" => session.live_hits()?,
+            "live_probe_object" => session.live_probe_object(args)?,
             "live_registries" => session.live_registries(args)?,
             "live_pack_run" => session.live_pack_run(args)?,
             "live_screenshot" => session.live_screenshot(args)?,
             "live_wait_settled" => session.live_wait_settled(args)?,
             "live_play" => session.live_play(args)?,
             "live_play_status" => session.live_play_status(args)?,
+            "live_focus_game" => session.live_focus_game()?,
             "live_end" => session.live_end()?,
             "session_brief" => session.session_brief(args)?,
             "session_look" => session.session_look(args)?,

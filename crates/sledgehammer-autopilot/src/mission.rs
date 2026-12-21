@@ -294,6 +294,11 @@ pub struct Model {
     /// up on `PATH` (`.exe` and `.cmd` included on Windows). `claude` when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<String>,
+    /// Optional loopback OpenAI-compatible HTTP endpoint (for example
+    /// `http://127.0.0.1:11434/v1/chat/completions` for Ollama, LM Studio, or a local
+    /// vision relay) used by `read_screen` helper calls regardless of `[model] backend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screens_endpoint: Option<String>,
     /// Wall-clock limit of one lead session, in seconds. The session is killed past it
     /// and counts as a crash.
     pub session_seconds: u64,
@@ -455,6 +460,8 @@ struct ModelFile {
     breadth: String,
     #[serde(default)]
     claude: Option<String>,
+    #[serde(default)]
+    screens_endpoint: Option<String>,
     #[serde(default = "default_session_seconds")]
     session_seconds: u64,
     #[serde(default = "default_max_sessions")]
@@ -470,6 +477,7 @@ impl Default for ModelFile {
             screens: default_helper(),
             breadth: default_helper(),
             claude: None,
+            screens_endpoint: None,
             session_seconds: default_session_seconds(),
             max_sessions: default_max_sessions(),
         }
@@ -765,6 +773,14 @@ impl Mission {
                 "[settings] model_usd must be 0 (no cap) or a positive number, found {cap}"
             ));
         }
+        let screens_endpoint = match file.model.screens_endpoint {
+            Some(raw) => {
+                let ep = crate::vision_http::parse_loopback_http_url(&raw)
+                    .map_err(|e| format!("[model] {e}"))?;
+                Some(ep.url)
+            }
+            None => None,
+        };
         if let Some(policy) = &file.policy {
             policy.check().map_err(|e| format!("[policy] {e}"))?;
         }
@@ -793,6 +809,7 @@ impl Mission {
                 screens: file.model.screens,
                 breadth: file.model.breadth,
                 claude: file.model.claude.map(|c| c.trim().to_owned()),
+                screens_endpoint,
                 session_seconds: file.model.session_seconds,
                 max_sessions: file.model.max_sessions,
             },

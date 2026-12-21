@@ -226,9 +226,10 @@ pub enum Request {
         #[serde(default)]
         crop: Option<[u16; 4]>,
     },
-    /// AI-run session: polls cheap `96x60` grayscale thumbnails (`FrameGate`) until the
-    /// game window settles (consecutive thumbnails differ by at most `max_diff` for
-    /// `stable_ms`), without writing screenshots to disk while polling.
+    /// AI-run session: polls cheap `96x60` grayscale thumbnails + 64-bit `dhash` layout
+    /// fingerprints (`FrameGate`) until the game window settles (consecutive frames stay
+    /// within `max_diff` OR `max_dhash_bits` for `stable_ms`), without writing screenshots
+    /// to disk while polling.
     WaitSettled {
         /// Maximum time to wait in milliseconds (default 10000, max 60000).
         #[serde(default)]
@@ -236,16 +237,33 @@ pub enum Request {
         /// Thumbnail sampling interval in milliseconds (default 150, 50..=1000).
         #[serde(default)]
         poll_ms: Option<u64>,
-        /// How long consecutive thumbnails must stay below `max_diff` (default 450, 100..=5000).
+        /// How long consecutive frames must remain stable (default 450, 100..=5000).
         #[serde(default)]
         stable_ms: Option<u64>,
         /// Maximum mean absolute luma difference (`0.0..=255.0`, default 2.5) considered stable.
         #[serde(default)]
         max_diff: Option<f64>,
-        /// When true, first wait until the screen changes by at least `max_diff` from the
-        /// initial thumbnail before waiting for stability.
+        /// Maximum 64-bit `dhash` layout distance (`0..=64`, default 3) considered stable
+        /// even when subtle background shaders or rain animate.
+        #[serde(default)]
+        max_dhash_bits: Option<u32>,
+        /// When true, first wait until the screen changes by at least `max_diff` (or more
+        /// than `max_dhash_bits` layout bits) from the initial frame before checking stability.
         #[serde(default)]
         wait_for_change: bool,
+    },
+    /// AI-run session: brings the game's main visible window to the foreground (restoring
+    /// it if minimized) so screenshots and input can proceed without manual window clicks.
+    FocusGame,
+    /// Read-only live structural summary of an object in memory (`base + 0..size`, max 1024
+    /// bytes), typically a watchpoint hit's `base` pointer: reports vtable RVA (if in main
+    /// module) and non-zero scalar/pointer slots by offset (never raw byte dumps or strings).
+    ProbeObject {
+        /// Base address of the live object (for example from `live_hits` `access.base`).
+        base: u64,
+        /// Byte span to inspect (default 512, clamped to `64..=1024`).
+        #[serde(default)]
+        size: Option<u32>,
     },
     /// AI-run session: turns the user-input guard on or off. While it is on, any
     /// keyboard or mouse input that Autopilot did not send latches the guard, and the

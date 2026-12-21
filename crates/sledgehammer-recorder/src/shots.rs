@@ -33,7 +33,7 @@ pub const MAX_SIDE_RANGE: std::ops::RangeInclusive<u32> = 320..=3840;
 pub const DEFAULT_QUALITY: u8 = 85;
 
 /// One saved picture.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Shot {
     /// File relative to the run folder, with forward slashes.
     pub file: String,
@@ -61,6 +61,10 @@ pub struct Shot {
     /// Which Windows capture backend produced the pixels (`"wgc"` or `"gdi"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_backend: Option<String>,
+    /// Horizontal fill ratio (`0.0..=1.0`) when `crop` was requested, useful for tracking
+    /// unlabeled HUD health/stamina/mana bars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_ratio: Option<f64>,
 }
 
 struct Inner {
@@ -199,6 +203,7 @@ impl Shooter {
             changed_bits,
             jpeg_base64: inline.then(|| base64(&jpeg)),
             capture_backend: None,
+            fill_ratio: None,
         })
     }
 
@@ -249,6 +254,9 @@ impl Shooter {
         )?;
         let mut shot = self.store(&frame, at, label, quality, inline)?;
         shot.capture_backend = Some(backend.to_owned());
+        if crop.is_some() {
+            shot.fill_ratio = Some(frame.bar_fill_ratio());
+        }
         Ok(shot)
     }
 }

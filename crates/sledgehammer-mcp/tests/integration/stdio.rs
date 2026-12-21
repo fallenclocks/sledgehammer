@@ -252,8 +252,13 @@ fn free_play_is_a_flag_the_developer_passes() {
     assert!(plain.iter().any(|n| n == "live_screenshot"), "{plain:?}");
     assert!(!plain.iter().any(|n| n == "live_play"), "{plain:?}");
     let free = tools_with(&["--free-play"]);
-    for tool in ["live_play", "live_play_status", "trace_around"] {
+    for tool in [
+        "live_play",
+        "live_play_status",
+        "live_focus_game",
+        "trace_around",
+    ] {
         assert!(free.iter().any(|n| n == tool), "{tool}: {free:?}");
     }
-    assert_eq!(free.len(), plain.len() + 2 + 7, "{free:?}");
+    assert_eq!(free.len(), plain.len() + 3 + 7, "{free:?}");
 }

@@ -160,13 +160,22 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
             },
         ),
         (
-            r#"{"cmd":"wait_settled","timeout_ms":5000,"poll_ms":100,"stable_ms":300,"max_diff":2.0,"wait_for_change":true}"#,
+            r#"{"cmd":"wait_settled","timeout_ms":5000,"poll_ms":100,"stable_ms":300,"max_diff":2.0,"max_dhash_bits":4,"wait_for_change":true}"#,
             Request::WaitSettled {
                 timeout_ms: Some(5000),
                 poll_ms: Some(100),
                 stable_ms: Some(300),
                 max_diff: Some(2.0),
+                max_dhash_bits: Some(4),
                 wait_for_change: true,
+            },
+        ),
+        (r#"{"cmd":"focus_game"}"#, Request::FocusGame),
+        (
+            r#"{"cmd":"probe_object","base":4096,"size":256}"#,
+            Request::ProbeObject {
+                base: 4096,
+                size: Some(256),
             },
         ),
     ] {

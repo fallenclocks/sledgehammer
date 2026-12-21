@@ -12,17 +12,20 @@
 
 #![allow(unsafe_code)] // GDI and window queries are FFI.
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush,
     GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
     BITMAPINFOHEADER, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows_sys::Win32::System::Console::GetConsoleWindow;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    WindowFromPoint,
+    EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, WindowFromPoint, SW_RESTORE,
 };
 
 use crate::frame::{validate_crop_norm, Frame, Thumbnail, CROP_NORM_MAX};
@@ -57,6 +60,89 @@ pub(crate) fn pointer_on_game() -> bool {
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: `pt` is a valid out pointer; the window handle is only compared.
     unsafe { GetCursorPos(&raw mut pt) != 0 && is_game_window(WindowFromPoint(pt)) }
+}
+
+/// Finds the largest visible non-console window of the current game process and attempts
+/// to bring it to the foreground (restoring it if minimized). Returns `Ok(true)` if the
+/// game window is in front afterwards, `Ok(false)` if Windows declined focus transfer, or
+/// `Err` if no visible game window exists.
+pub(crate) fn focus_game_window() -> Result<bool, String> {
+    // SAFETY: Plain Win32 foreground query.
+    let current_fg = unsafe { GetForegroundWindow() };
+    if is_game_window(current_fg) {
+        return Ok(true);
+    }
+
+    struct Best {
+        pid: u32,
+        console: HWND,
+        hwnd: HWND,
+        area: i64,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `Best` on the caller's stack for the duration of `EnumWindows`.
+        let best = unsafe { &mut *(lparam as *mut Best) };
+        if hwnd == best.console {
+            return 1;
+        }
+        let mut pid = 0u32;
+        // SAFETY: Plain Win32 window queries on an enumerated handle.
+        let visible = unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            pid == best.pid && IsWindowVisible(hwnd) != 0
+        };
+        if !visible {
+            return 1;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: Valid out pointer for `GetClientRect`.
+        let area = if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0 {
+            i64::from((rc.right - rc.left).max(0)) * i64::from((rc.bottom - rc.top).max(0))
+        } else {
+            0
+        };
+        if best.hwnd.is_null() || area > best.area {
+            best.hwnd = hwnd;
+            best.area = area;
+        }
+        1
+    }
+
+    let mut best = Best {
+        // SAFETY: Plain Win32 queries.
+        pid: unsafe { GetCurrentProcessId() },
+        // SAFETY: Plain Win32 queries.
+        console: unsafe { GetConsoleWindow() },
+        hwnd: std::ptr::null_mut(),
+        area: -1,
+    };
+    // SAFETY: `best` lives on the stack for the entire synchronous `EnumWindows` call.
+    unsafe {
+        EnumWindows(Some(enum_cb), (&raw mut best) as LPARAM);
+    }
+    if best.hwnd.is_null() {
+        return Err("no visible game window was found to focus".into());
+    }
+    // SAFETY: `best.hwnd` is a visible window of the current process.
+    unsafe {
+        if IsIconic(best.hwnd) != 0 {
+            ShowWindow(best.hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(best.hwnd) == 0 && !current_fg.is_null() {
+            let fg_tid = GetWindowThreadProcessId(current_fg, std::ptr::null_mut());
+            let my_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0 {
+                let _ = SetForegroundWindow(best.hwnd);
+                AttachThreadInput(my_tid, fg_tid, 0);
+            }
+        }
+    }
+    Ok(game_in_front())
 }
 
 /// Client-area origin `(x, y)` in screen pixels and size `(width, height)` of the
@@ -96,11 +182,11 @@ pub(crate) fn game_window(max_side: u32) -> Result<Frame, String> {
     game_window_cropped(max_side, None).map(|(frame, _)| frame)
 }
 
-/// Captures a compact `96x60` grayscale thumbnail of the foreground game window for
-/// cheap `FrameGate` change/settle gating.
-pub(crate) fn game_window_thumbnail() -> Result<Thumbnail, String> {
+/// Captures a compact `96x60` grayscale thumbnail plus 64-bit `dhash` layout fingerprint
+/// of the foreground game window for cheap `FrameGate` change/settle gating.
+pub(crate) fn game_window_thumbnail() -> Result<(Thumbnail, u64), String> {
     let (frame, _) = game_window_cropped(320, None)?;
-    Ok(frame.thumbnail())
+    Ok((frame.thumbnail(), frame.fingerprint()))
 }
 
 /// A picture of the game window (or an optional normalized `[x, y, w, h]` native-res crop),
