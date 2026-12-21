@@ -165,6 +165,20 @@ fn a_none_run_indexes_loads_goals_and_leaves_them_pending() {
         serde_json::from_slice(&fs::read(run.dir().path().join(FIRST_PASS_FILE)).unwrap()).unwrap();
     assert_eq!(report["schema"], FIRST_PASS_SCHEMA);
     assert_eq!(report["goals"].as_array().unwrap().len(), 9);
+    let keystone: Value = serde_json::from_slice(
+        &fs::read(
+            run.dir()
+                .path()
+                .join(sledgehammer_autopilot::keystone::KEYSTONE_PLAN_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        keystone["schema"],
+        sledgehammer_autopilot::keystone::KEYSTONE_PLAN_SCHEMA
+    );
+    assert_eq!(keystone["total_open"], 9);
     // The project holds an index and goals now, and the run folder sits inside it.
     assert!(w.project.join("project.json").is_file());
     assert!(w.project.join("goals.json").is_file());

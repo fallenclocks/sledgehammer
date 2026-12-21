@@ -89,6 +89,30 @@ pub struct DiscoveredBinding {
     pub source_kind: &'static str,
 }
 
+/// Infers the game's install root from `exe_path` by stepping out of standard nested
+/// executable subdirectories (`x64`, `win64`, `bin`, `binaries`, etc.) without ever
+/// walking above a flat game folder or temporary test directory.
+#[must_use]
+pub fn infer_install_root(exe_path: &Path) -> Option<std::path::PathBuf> {
+    let mut dir = exe_path.parent()?;
+    for _ in 0..2 {
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            break;
+        };
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "x64" | "x86" | "win64" | "win32" | "bin" | "binaries" | "retail" | "shipping"
+        ) {
+            if let Some(parent) = dir.parent() {
+                dir = parent;
+                continue;
+            }
+        }
+        break;
+    }
+    Some(dir.to_path_buf())
+}
+
 /// Scans `install_root` (bounded depth and file count) for shipped input configuration
 /// files and returns one deduplicated safe binding per [`ActionRole`].
 #[must_use]

@@ -33,6 +33,7 @@ use sledgehammer_scan::pattern::BytePattern;
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
 };
+use sledgehammer_index::callgraph::CallGraph;
 use sledgehammer_index::catalog::{self, Catalog};
 use sledgehammer_index::cfg::FunctionIndex;
 use sledgehammer_index::discover::{self, CodeRef, StringHit, MAX_STRING_LEN, MIN_STRING_LEN};
@@ -97,6 +98,8 @@ pub enum Source {
     Manual,
     /// Matched or corroborated via two-build structural diff (`StructDiffReport`).
     StructureDiff,
+    /// Relocated via surviving call-graph caller/callee cluster peers that resolved on both builds.
+    Cluster,
 }
 
 /// One place the anchor might be on the new build.
@@ -219,6 +222,8 @@ pub struct RepairContext<'t, 'o, 'n> {
     /// New build: string RVA -> `lea` instructions that reference it.
     new_refs: HashMap<u32, Vec<u32>>,
     sites: HashMap<String, Result<Site, String>>,
+    old_graph: Option<CallGraph>,
+    new_graph: Option<CallGraph>,
     cached_new_catalog: Option<Catalog>,
     cached_new_synth: Option<(CatalogKey, SynthesisIndex)>,
 }
@@ -263,6 +268,8 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             new_strings: HashMap::new(),
             new_refs: HashMap::new(),
             sites: HashMap::new(),
+            old_graph: None,
+            new_graph: None,
             cached_new_catalog: None,
             cached_new_synth: None,
         }
@@ -316,6 +323,12 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                 }
             }
             self.sites.insert(id.clone(), site);
+        }
+        if let Some(old) = self.old {
+            if !ids.is_empty() && !self.anchors.is_empty() && self.old_graph.is_none() {
+                self.old_graph = Some(CallGraph::build(old));
+                self.new_graph = Some(CallGraph::build(self.new));
+            }
         }
         // Strings of the candidate functions are needed too, but those are only known
         // after candidates are collected; the shared ones (which are what matters for
@@ -417,6 +430,10 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         for f in self.neighbor_candidates(site.start) {
             found.entry(f).or_default().insert(Source::Neighbor);
         }
+        let cluster_hits = self.cluster_candidates(site.start);
+        for &f in cluster_hits.keys() {
+            found.entry(f).or_default().insert(Source::Cluster);
+        }
         let mut notes = Vec::new();
         if self.old.is_none() {
             notes.push(
@@ -435,7 +452,16 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         let neighbor_shift = self.nearest_shift(site.start);
         let mut scored: Vec<Candidate> = found
             .into_iter()
-            .map(|(f, sources)| self.score(old_body.as_ref(), &site, f, sources, neighbor_shift))
+            .map(|(f, sources)| {
+                self.score(
+                    old_body.as_ref(),
+                    &site,
+                    f,
+                    sources,
+                    neighbor_shift,
+                    cluster_hits.get(&f).copied(),
+                )
+            })
             .collect();
         scored.sort_by(|a, b| b.score.cmp(&a.score).then(a.function.cmp(&b.function)));
         scored.truncate(MAX_CANDIDATES);
@@ -1039,6 +1065,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             start,
             BTreeSet::from([Source::Manual]),
             self.nearest_shift(site.start),
+            None,
         );
         self.build_signatures(id, site, &mut c);
         Some(c)
@@ -1172,6 +1199,63 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         out
     }
 
+    /// Relocates a broken function using its surviving call-graph cluster: every caller or
+    /// callee of `old_fn` that already resolved on both builds (`self.anchors`) votes for its
+    /// corresponding callees/callers on the new build. Returns `new_fn_rva -> (matched, total)`.
+    fn cluster_candidates(&self, old_fn: u32) -> BTreeMap<u32, (usize, usize)> {
+        let (Some(old_g), Some(new_g)) = (&self.old_graph, &self.new_graph) else {
+            return BTreeMap::new();
+        };
+        let old_to_new: HashMap<u32, u32> = self
+            .anchors
+            .iter()
+            .filter(|(o, _)| *o != old_fn)
+            .copied()
+            .collect();
+        if old_to_new.is_empty() {
+            return BTreeMap::new();
+        }
+        let resolved_new: HashSet<u32> = old_to_new.values().copied().collect();
+        let old_rva = Rva(old_fn);
+
+        let mapped_callers: Vec<u32> = old_g
+            .callers(old_rva)
+            .iter()
+            .filter_map(|c| old_to_new.get(&c.0).copied())
+            .collect();
+        let mapped_callees: Vec<u32> = old_g
+            .callees(old_rva)
+            .iter()
+            .filter_map(|c| old_to_new.get(&c.0).copied())
+            .collect();
+        let total_peers = mapped_callers.len() + mapped_callees.len();
+        if total_peers == 0 {
+            return BTreeMap::new();
+        }
+
+        let mut votes: BTreeMap<u32, usize> = BTreeMap::new();
+        for new_caller in mapped_callers {
+            for cand in new_g.callees(Rva(new_caller)) {
+                if !resolved_new.contains(&cand.0) && self.new.is_code(u64::from(cand.0)) {
+                    let start = self.new.function_start(cand.0).map_or(cand.0, |r| r.0);
+                    *votes.entry(start).or_default() += 1;
+                }
+            }
+        }
+        for new_callee in mapped_callees {
+            for cand in new_g.callers(Rva(new_callee)) {
+                if !resolved_new.contains(&cand.0) && self.new.is_code(u64::from(cand.0)) {
+                    let start = self.new.function_start(cand.0).map_or(cand.0, |r| r.0);
+                    *votes.entry(start).or_default() += 1;
+                }
+            }
+        }
+        votes
+            .into_iter()
+            .map(|(cand, hits)| (cand, (hits.min(total_peers), total_peers)))
+            .collect()
+    }
+
     fn score(
         &self,
         old_body: Option<&Body>,
@@ -1179,6 +1263,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         function: u32,
         sources: BTreeSet<Source>,
         neighbor_shift: Option<i64>,
+        cluster_hit: Option<(usize, usize)>,
     ) -> Candidate {
         let (start, end) = if self.new.function_start(function).is_some() {
             extent(self.new, function)
@@ -1191,12 +1276,14 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         let new_body = self.body(self.new, Some(&self.new_fn_index), start, end);
         let mut evidence = Vec::new();
         let agrees = neighbor_shift.is_some_and(|d| i64::from(start) - i64::from(site.start) == d);
-        let total = match old_body {
+        let mut size_f = 0.0f64;
+        let mut total = match old_body {
             Some(old) => {
                 let sim = jaccard(&old.grams, &new_body.grams);
                 let old_len = old.byte_len.max(1);
                 let new_len = new_body.byte_len.max(1);
                 let size = f64::from(old_len.min(new_len)) / f64::from(old_len.max(new_len));
+                size_f = size;
                 evidence.push(format!("body {:.0}% similar", sim * 100.0));
                 evidence.push(format!("size {old_len} -> {new_len} bytes"));
                 // Only strings that still exist somewhere on the new build count: a
@@ -1228,6 +1315,31 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             }
         };
         let similarity = old_body.map_or(0, |o| pct(jaccard(&o.grams, &new_body.grams)));
+        if let Some((matched, peers)) = cluster_hit {
+            if matched > 0 && peers > 0 {
+                evidence.push(format!(
+                    "cluster matches {matched} of {peers} resolved caller/callee peer(s)"
+                ));
+                let ratio = matched as f64 / peers as f64;
+                let sim_f = f64::from(similarity) / 100.0;
+                // Fail-closed: cluster peers alone surface a strong Medium review candidate
+                // (capped at 0.82), reaching High only when corroborated by body similarity
+                // and at least two matching call-graph peers.
+                let boosted = if matched >= 2 && sim_f >= 0.45 {
+                    0.45 * sim_f
+                        + 0.10 * size_f
+                        + 0.40 * ratio
+                        + 0.05 * if agrees { 1.0 } else { 0.0 }
+                } else {
+                    (0.30 * sim_f
+                        + 0.15 * size_f
+                        + 0.50 * ratio
+                        + 0.05 * if agrees { 1.0 } else { 0.0 })
+                    .min(0.82)
+                };
+                total = total.max(boosted);
+            }
+        }
         let target = match site.follow {
             None if site.anchor == site.start => start,
             _ => start + site.anchor.saturating_sub(site.start),
@@ -1796,4 +1908,137 @@ fn strings_in(image: &PeImage<'_>, start: u32, end: u32) -> Vec<(u32, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod cluster_tests {
+    use super::*;
+    use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
+
+    /// Emits `E8 rel32` calling `target_rva` from `call_rva`.
+    fn rel_call(call_rva: u32, target_rva: u32) -> [u8; 5] {
+        let disp = (i64::from(target_rva) - i64::from(call_rva + 5)) as i32;
+        let b = disp.to_le_bytes();
+        [0xE8, b[0], b[1], b[2], b[3]]
+    }
+
+    fn build_cluster_image(
+        caller_off: usize,
+        target_off: usize,
+        callee_off: usize,
+        target_body: &[u8],
+    ) -> (Vec<u8>, u32, u32, u32) {
+        let text_rva = section_rva(0);
+        let rdata_rva = section_rva(1);
+        let pdata_rva = section_rva(2);
+        let mut text = Blob::code(text_rva, 0x600);
+        let mut rdata = Blob::data(rdata_rva, 0x100);
+        rdata.put(0x10, &[0x01, 0x04, 0x00, 0x00]); // minimal UNWIND_INFO
+
+        let caller_rva = text_rva + caller_off as u32;
+        let target_rva = text_rva + target_off as u32;
+        let callee_rva = text_rva + callee_off as u32;
+
+        // Caller calls target then returns.
+        let mut caller_code = vec![0x48, 0x83, 0xEC, 0x28];
+        let call_site = caller_rva + caller_code.len() as u32;
+        caller_code.extend_from_slice(&rel_call(call_site, target_rva));
+        caller_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        text.put(caller_off, &caller_code);
+
+        // Target executes its body (unique or rewritten), calls callee, then returns.
+        let mut t_code = target_body.to_vec();
+        let t_call = target_rva + t_code.len() as u32;
+        t_code.extend_from_slice(&rel_call(t_call, callee_rva));
+        t_code.push(0xC3);
+        text.put(target_off, &t_code);
+
+        // Callee returns a constant.
+        let callee_code = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        text.put(callee_off, &callee_code);
+
+        // Register all 3 functions in `.pdata` sorted by RVA.
+        let mut fns = [
+            (caller_rva, caller_rva + caller_code.len() as u32),
+            (target_rva, target_rva + t_code.len() as u32),
+            (callee_rva, callee_rva + callee_code.len() as u32),
+        ];
+        fns.sort_by_key(|(s, _)| *s);
+        let mut pdata = Blob::data(pdata_rva, fns.len() * 12);
+        for (idx, (start, end)) in fns.iter().enumerate() {
+            pdata.put_u32(idx * 12, *start);
+            pdata.put_u32(idx * 12 + 4, *end);
+            pdata.put_u32(idx * 12 + 8, rdata_rva + 0x10);
+        }
+
+        let bytes = PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .section(".pdata", SCN_RDATA, pdata.bytes)
+            .data_directory(3, pdata_rva, (fns.len() * 12) as u32)
+            .build_file();
+        (bytes, caller_rva, target_rva, callee_rva)
+    }
+
+    #[test]
+    fn cluster_fingerprint_relocates_rewritten_zero_string_function() {
+        let old_body = [
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xF9, 0x83, 0xC7,
+            0x01, 0x8B, 0xC7, 0x48, 0x83, 0xC4, 0x20, 0x5F,
+        ];
+        // Heavily rewritten body moved to a completely different offset (zero matching 4-grams, zero strings).
+        let new_body = [
+            0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x30, 0x41, 0x54, 0x45, 0x33, 0xE4, 0x41,
+            0x83, 0xC4, 0x07, 0x41, 0x5C, 0x48, 0x83, 0xC4, 0x30, 0x5D,
+        ];
+
+        let (old_bytes, old_caller, old_target, old_callee) =
+            build_cluster_image(0x20, 0x80, 0x120, &old_body);
+        let (new_bytes, new_caller, new_target, new_callee) =
+            build_cluster_image(0x40, 0x280, 0x160, &new_body);
+
+        let old_img = PeImage::from_file_bytes(&old_bytes).unwrap();
+        let new_img = PeImage::from_file_bytes(&new_bytes).unwrap();
+
+        let mut ids = BTreeMap::new();
+        ids.insert(
+            "combat.take_damage".to_owned(),
+            Anchor {
+                kind: TargetKind::Function,
+                domain: Some("combat".to_owned()),
+                signatures: Vec::new(),
+                prologue: None,
+                icf_shared: false,
+                hook_mechanism: None,
+            },
+        );
+        let mut old_offsets = BTreeMap::new();
+        old_offsets.insert("combat.take_damage".to_owned(), Rva(old_target));
+
+        let anchors = vec![
+            (Rva(old_caller), Rva(new_caller)),
+            (Rva(old_callee), Rva(new_callee)),
+        ];
+        let mut ctx = RepairContext::with_ids(
+            &ids,
+            Some(&old_img),
+            &old_offsets,
+            &new_img,
+            &anchors,
+            RepairOptions::default(),
+        );
+        ctx.prepare(&["combat.take_damage".to_owned()]);
+        let rep = ctx.repair("combat.take_damage");
+        let best = rep.candidates.first().expect("cluster candidate found");
+        assert_eq!(best.function, Rva(new_target), "{rep:?}");
+        assert!(best.sources.contains(&Source::Cluster), "{best:?}");
+        assert!(
+            best.evidence
+                .iter()
+                .any(|e| e.contains("cluster matches 2 of 2")),
+            "{best:?}"
+        );
+        // Fail-closed: pure cluster relocation with zero body match stays Medium (review), not High.
+        assert_eq!(rep.confidence, Some(Confidence::Medium), "{rep:?}");
+    }
 }
