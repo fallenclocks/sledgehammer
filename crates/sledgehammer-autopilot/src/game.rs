@@ -546,7 +546,10 @@ pub fn prepare_page_pinned(
     let main = indexed.main_index(&project)?;
     result.summary["index"] =
         json!({"functions":main.functions.len(),"classes":main.harvest.catalog.classes.len()});
-    if recon.identify.code.readable_on_disk && recon.opaque_ranges.is_empty() {
+    if recon.identify.code.readable_on_disk
+        && recon.opaque_ranges.is_empty()
+        && should_scan_unreal(&recon.identify.applies)
+    {
         result.summary["unreal"] = modules::unreal_clues(&main);
     }
     drop(main);
@@ -584,6 +587,13 @@ pub fn prepare_page_pinned(
     result.local["report"] = json!(ready.run_dir.path().join(report::REPORT_MD));
     result.ready = Some(ready);
     Ok(result)
+}
+
+fn should_scan_unreal(matched_packs: &[String]) -> bool {
+    matched_packs.is_empty()
+        || matched_packs
+            .iter()
+            .any(|pack| pack.eq_ignore_ascii_case("unreal"))
 }
 
 // The pass report is optional input, never evidence. Only deserialize known
@@ -649,7 +659,13 @@ pub fn refresh_summary(summary: &mut Value, ready: &ReadyGame) -> Result<(), Str
     let inventory = ready.inventory()?;
     summary["inventory"] = inventory.summary();
     summary["companions"] = ready.report.summary();
-    summary["unreal"] = ready.unreal.clone();
+    if ready.unreal.is_null() {
+        if let Some(obj) = summary.as_object_mut() {
+            obj.remove("unreal");
+        }
+    } else {
+        summary["unreal"] = ready.unreal.clone();
+    }
     let project = &ready.mission.game.project;
     let cat = load_from_project(project)?.ok_or("missing game goals")?;
     if cat.build != ready.recon.exe_sha256 {
@@ -761,5 +777,15 @@ mod tests {
             );
             assert!(!latest.recon_path().exists());
         }
+    }
+
+    #[test]
+    fn unreal_scan_runs_only_for_unmatched_or_unreal_packs() {
+        assert!(should_scan_unreal(&[]));
+        assert!(should_scan_unreal(&["unreal".to_owned()]));
+        assert!(should_scan_unreal(&["Unreal".to_owned()]));
+        assert!(!should_scan_unreal(&["redengine4".to_owned()]));
+        assert!(!should_scan_unreal(&["unity-il2cpp".to_owned()]));
+        assert!(!should_scan_unreal(&["forzatech".to_owned()]));
     }
 }

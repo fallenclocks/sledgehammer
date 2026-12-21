@@ -173,3 +173,21 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
         assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn canary_requests_round_trip_as_json_lines() {
+    let arm: Request = serde_json::from_str(r#"{"cmd":"canary_arm","rvas":[4096,8192]}"#).unwrap();
+    assert_eq!(
+        arm,
+        Request::CanaryArm {
+            rvas: vec![0x1000, 0x2000]
+        }
+    );
+    let read_default: Request = serde_json::from_str(r#"{"cmd":"canary_read"}"#).unwrap();
+    assert_eq!(read_default, Request::CanaryRead { reset: false });
+    let read_reset: Request =
+        serde_json::from_str(r#"{"cmd":"canary_read","reset":true}"#).unwrap();
+    assert_eq!(read_reset, Request::CanaryRead { reset: true });
+    let disarm: Request = serde_json::from_str(r#"{"cmd":"canary_disarm"}"#).unwrap();
+    assert_eq!(disarm, Request::CanaryDisarm);
+}

@@ -122,6 +122,8 @@ pub mod end_reason {
     pub const HAZARD: &str = "hazard";
     /// A mutation check could not put the original value back (the run stops).
     pub const RESTORE_FAILED: &str = "restore_failed";
+    /// A canary check could not disarm its function-entry stubs (the run stops).
+    pub const CANARY_DISARM_FAILED: &str = "canary_disarm_failed";
 }
 
 /// The game's live link, as the driver uses it.

@@ -459,6 +459,8 @@ pub enum EvidenceKind {
     LiveRegistry,
     /// Held-out live differential comparison against negative/competing controls.
     LiveDifferential,
+    /// Live passive function-entry canary confirming differential or cadence behavior.
+    LiveCanary,
 }
 
 impl EvidenceKind {
@@ -471,6 +473,7 @@ impl EvidenceKind {
                 | Self::LivePackAgreement
                 | Self::LiveRegistry
                 | Self::LiveDifferential
+                | Self::LiveCanary
         )
     }
 }

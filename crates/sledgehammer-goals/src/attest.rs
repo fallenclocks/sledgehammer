@@ -105,6 +105,9 @@ pub mod tool_names {
     /// MCP `run_recipe`, `mutate`: a test value written to the game was seen on screen and
     /// the original restored.
     pub const MCP_LIVE_MUTATION: &str = "mcp-live-mutation";
+    /// MCP `run_recipe`, `canary`: passive execution canary verified differential or cadence
+    /// firing on the candidate function against rivals and negative controls, then disarmed.
+    pub const MCP_LIVE_CANARY: &str = "mcp-live-canary";
 }
 
 const MAX_NAME_CHARS: usize = 48;
@@ -454,6 +457,12 @@ pub fn evidence_road_class(kind: EvidenceKind, attested_by: Option<&Attestation>
         {
             RoadClass::SemanticObserved
         }
+        EvidenceKind::LiveCanary
+            if attested_by
+                .is_some_and(|a| !a.is_legacy() && a.name() == tool_names::MCP_LIVE_CANARY) =>
+        {
+            RoadClass::SemanticObserved
+        }
         // No registry or pack verifier currently binds a semantic claim to a goal.
         _ => RoadClass::Asserted,
     }
@@ -481,6 +490,7 @@ pub fn replication_road_class(
         ReplicationStrategy::LiveWatchpoint
         | ReplicationStrategy::LiveActionTrace
         | ReplicationStrategy::LiveMutation
+        | ReplicationStrategy::LiveCanary
         | ReplicationStrategy::LiveRegistryPack => RoadClass::Asserted,
     }
 }
@@ -678,7 +688,7 @@ mod tests {
         Attestation::tool("fixture-check", "1.2.3").unwrap()
     }
 
-    const ALL_KINDS: [EvidenceKind; 8] = [
+    const ALL_KINDS: [EvidenceKind; 9] = [
         EvidenceKind::StaticAnchor,
         EvidenceKind::GhidraPcode,
         EvidenceKind::EnginePackDisk,
@@ -687,9 +697,10 @@ mod tests {
         EvidenceKind::LivePackAgreement,
         EvidenceKind::LiveRegistry,
         EvidenceKind::LiveDifferential,
+        EvidenceKind::LiveCanary,
     ];
 
-    const ALL_STRATEGIES: [ReplicationStrategy; 9] = [
+    const ALL_STRATEGIES: [ReplicationStrategy; 10] = [
         ReplicationStrategy::GhidraPcode,
         ReplicationStrategy::StructSlice,
         ReplicationStrategy::OrthogonalSignature,
@@ -698,6 +709,7 @@ mod tests {
         ReplicationStrategy::LiveActionTrace,
         ReplicationStrategy::LiveRegistryPack,
         ReplicationStrategy::LiveMutation,
+        ReplicationStrategy::LiveCanary,
         ReplicationStrategy::CustomProbe,
     ];
 
@@ -906,6 +918,20 @@ mod tests {
             RoadClass::Asserted
         );
         assert_eq!(
+            evidence_road_class(EvidenceKind::LiveCanary, by),
+            RoadClass::Asserted
+        );
+        let canary_tool = Attestation::tool(tool_names::MCP_LIVE_CANARY, "0.1.0").unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveCanary, Some(&canary_tool)),
+            RoadClass::SemanticObserved
+        );
+        let legacy_canary = Attestation::tool(tool_names::MCP_LIVE_CANARY, LEGACY_VERSION).unwrap();
+        assert_eq!(
+            evidence_road_class(EvidenceKind::LiveCanary, Some(&legacy_canary)),
+            RoadClass::Asserted
+        );
+        assert_eq!(
             evidence_road_class(EvidenceKind::AiProposal, by),
             RoadClass::Asserted
         );
@@ -939,6 +965,19 @@ mod tests {
             ReplicationStrategy::LiveMutation
         );
         assert_eq!(ReplicationStrategy::LiveMutation.as_str(), "live_mutation");
+        assert_eq!(
+            replication_road_class(ReplicationStrategy::LiveCanary, by),
+            RoadClass::Asserted
+        );
+        assert_eq!(
+            replication_road_class(ReplicationStrategy::LiveCanary, Some(&canary_tool)),
+            RoadClass::Asserted
+        );
+        assert_eq!(
+            ReplicationStrategy::parse("live_canary").unwrap(),
+            ReplicationStrategy::LiveCanary
+        );
+        assert_eq!(ReplicationStrategy::LiveCanary.as_str(), "live_canary");
         assert_eq!(
             replication_road_class(ReplicationStrategy::LiveRegistryPack, by),
             RoadClass::Asserted
@@ -1203,6 +1242,7 @@ mod tests {
             tool_names::REPLICATE_RIVALS,
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
             tool_names::MCP_LIVE_MUTATION,
+            tool_names::MCP_LIVE_CANARY,
         ] {
             let current = Attestation::tool(name, env!("CARGO_PKG_VERSION")).unwrap();
             assert_eq!(Attestation::parse(&current.to_string()).unwrap(), current);

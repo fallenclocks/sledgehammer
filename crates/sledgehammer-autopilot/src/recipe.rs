@@ -68,6 +68,11 @@ pub const MUTATION_CHECK_LINE: &str = "mutation_check";
 /// The journal step written when a mutation check could not put the original value back
 /// (stage `live`).
 pub const RESTORE_FAILED_LINE: &str = "restore_failed";
+/// The journal step of a passive function canary check (stage `live`): started, then done
+/// or failed with an outcome word, never a raw RVA or count.
+pub const CANARY_CHECK_LINE: &str = "canary_check";
+/// The journal step written when a canary check could not disarm its hooks (stage `live`).
+pub const CANARY_DISARM_FAILED_LINE: &str = "canary_disarm_failed";
 /// Largest recipe, in bytes of JSON.
 pub const MAX_RECIPE_BYTES: usize = 64 * 1024;
 /// Most steps once rounds, repeats and the confirmations' second runs are counted out.
@@ -80,6 +85,22 @@ pub const MAX_WATCH_SECONDS: u32 = 120;
 pub const MAX_CONFIRMS: usize = 3;
 /// Most `mutate` steps in one recipe.
 pub const MAX_MUTATES: usize = 3;
+/// Most `canary` steps in one recipe.
+pub const MAX_CANARY_STEPS: usize = 3;
+/// Most functions armed simultaneously by one `canary` step (1 candidate + up to 3 rivals).
+pub const MAX_CANARIES: usize = 4;
+/// Shortest observation window for a `canary` step, in milliseconds.
+pub const MIN_CANARY_WINDOW_MS: u64 = 50;
+/// Longest observation window for a `canary` step, in milliseconds.
+pub const MAX_CANARY_WINDOW_MS: u64 = 10_000;
+/// Default observation window for a `canary` step, in milliseconds.
+pub const DEFAULT_CANARY_WINDOW_MS: u64 = 1_000;
+/// Most differential rounds for one `canary` step.
+pub const MAX_CANARY_REPEATS: u32 = 5;
+/// Default differential rounds for one `canary` step.
+pub const DEFAULT_CANARY_REPEATS: u32 = 3;
+/// Most competing actions listed in one `canary` step.
+pub const MAX_CANARY_COMPETING: usize = 4;
 /// Most addresses one `watch` arms (the CPU's debug registers).
 pub const MAX_WATCHED: usize = 4;
 /// The goal of a recipe made of harvest steps: it hunts no goal of the project.
@@ -263,6 +284,31 @@ impl WatchKind {
 pub enum PromoteTo {
     /// A `FieldInsn` locator: the instruction and its `[object + offset]`.
     FieldInsn,
+}
+
+/// How a `canary` step checks whether a candidate function matches its behavioral contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanaryMode {
+    /// Interleaved idle negative, competing actions, and positive action trials: the
+    /// candidate must fire on every positive trial (`>= min_hits`) and zero times on every
+    /// idle and competing trial, with no rival matching the same clean differential.
+    Differential,
+    /// Continuous background cadence check (for example a frame tick): wait `window_ms`
+    /// while idle and confirm the candidate hits within `min_hits..=max_hits` without tying
+    /// a rival.
+    Cadence,
+}
+
+impl CanaryMode {
+    /// Stable snake_case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Differential => "differential",
+            Self::Cadence => "cadence",
+        }
+    }
 }
 
 /// A value in a step: a number, a variable, or the difference or sum of two variables.
@@ -545,6 +591,43 @@ pub enum Step {
         #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
         ty: Option<ScanType>,
     },
+    /// Passive execution-canary verification (AP-17): arm ABI-agnostic hit counters on a
+    /// candidate function and optional rivals, run differential action trials or a cadence
+    /// window, always disarm on every exit path, and attach `LiveCanary` evidence on pass.
+    Canary {
+        /// Candidate function RVA (default: the goal's current `Function` candidate RVA).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_rva: Option<FnRva>,
+        /// Up to 3 rival function RVAs armed simultaneously to detect ties or shared dispatchers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rivals: Vec<FnRva>,
+        /// `differential` (action vs. idle + competing) or `cadence` (continuous firing rate).
+        mode: CanaryMode,
+        /// Positive action ID from the run directions (`differential` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        /// Optional recovery action ID run after `action` (`differential` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_action: Option<String>,
+        /// Competing action IDs that must not trigger the candidate (`differential` only).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        competing: Vec<String>,
+        /// Optional expected screen state after `action` (`differential` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_screen: Option<String>,
+        /// Number of differential rounds (`1..=MAX_CANARY_REPEATS`, default 3; `differential` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u32>,
+        /// Observation window in milliseconds (`50..=MAX_CANARY_WINDOW_MS`, default 1000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+        /// Minimum hits required per positive trial or cadence window (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hits: Option<u64>,
+        /// Optional maximum hits allowed per positive trial or cadence window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hits: Option<u64>,
+    },
 }
 
 /// The address a `mutate` step names: hex with a `0x` prefix.
@@ -575,6 +658,7 @@ impl Step {
             Self::Confirm {} => "confirm",
             Self::Harvest {} => "harvest",
             Self::Mutate { .. } => "mutate",
+            Self::Canary { .. } => "canary",
         }
     }
 
@@ -601,6 +685,11 @@ impl Step {
                     .unwrap_or(usize::MAX)
             }
             Self::HeldOut { repeats } => usize::try_from(*repeats).unwrap_or(usize::MAX),
+            Self::Canary {
+                mode: CanaryMode::Differential,
+                repeats,
+                ..
+            } => usize::try_from(repeats.unwrap_or(DEFAULT_CANARY_REPEATS)).unwrap_or(usize::MAX),
             _ => 1,
         }
     }
@@ -664,6 +753,7 @@ struct Flow {
     promote: bool,
     confirms: usize,
     mutates: usize,
+    canaries: usize,
     vars: BTreeSet<String>,
     hunt: crate::action_hunt::Flow,
 }
@@ -748,6 +838,28 @@ impl Recipe {
     #[must_use]
     pub fn is_harvest(&self) -> bool {
         !self.steps.is_empty() && self.steps.iter().all(|s| matches!(s, Step::Harvest {}))
+    }
+
+    /// Whether this recipe contains any passive function `canary` step.
+    #[must_use]
+    pub fn has_canary(&self) -> bool {
+        self.steps.iter().any(|s| matches!(s, Step::Canary { .. }))
+    }
+
+    /// Whether every step in this recipe is an idle `cadence` canary (no screen navigation
+    /// or game input is needed, so `begin_pass` does not need a vision screen read).
+    #[must_use]
+    pub fn is_cadence_only(&self) -> bool {
+        !self.steps.is_empty()
+            && self.steps.iter().all(|s| {
+                matches!(
+                    s,
+                    Step::Canary {
+                        mode: CanaryMode::Cadence,
+                        ..
+                    }
+                )
+            })
     }
 
     /// The rules of a recipe that holds a harvest step: it holds nothing else, its goal is
@@ -998,6 +1110,138 @@ impl Recipe {
                     return Err(format!("{}: at most {MAX_MUTATES} mutate steps", here()));
                 }
             }
+            Step::Canary {
+                candidate_rva,
+                rivals,
+                mode,
+                action,
+                after_action,
+                competing,
+                expect_screen,
+                repeats,
+                window_ms,
+                min_hits,
+                max_hits,
+            } => {
+                if candidate_rva.is_some_and(|r| r.0 == 0) {
+                    return Err(format!("{}: candidate_rva 0 is no function", here()));
+                }
+                if rivals.len() > MAX_CANARIES - 1 {
+                    return Err(format!(
+                        "{}: at most {} rivals (candidate plus rivals is at most {MAX_CANARIES})",
+                        here(),
+                        MAX_CANARIES - 1
+                    ));
+                }
+                let mut seen_rvas = BTreeSet::new();
+                if let Some(c) = candidate_rva {
+                    seen_rvas.insert(c.0);
+                }
+                for r in rivals {
+                    if r.0 == 0 {
+                        return Err(format!("{}: rival RVA 0 is no function", here()));
+                    }
+                    if !seen_rvas.insert(r.0) {
+                        return Err(format!(
+                            "{}: duplicate or candidate-matching rival RVA {:#x}",
+                            here(),
+                            r.0
+                        ));
+                    }
+                }
+                if let Some(w) = window_ms {
+                    if !(*w >= MIN_CANARY_WINDOW_MS && *w <= MAX_CANARY_WINDOW_MS) {
+                        return Err(format!(
+                            "{}: window_ms is {MIN_CANARY_WINDOW_MS} to {MAX_CANARY_WINDOW_MS}",
+                            here()
+                        ));
+                    }
+                }
+                let lo = min_hits.unwrap_or(1);
+                if lo == 0 {
+                    return Err(format!("{}: min_hits is at least 1", here()));
+                }
+                if let Some(hi) = max_hits {
+                    if *hi < lo {
+                        return Err(format!("{}: max_hits is below min_hits", here()));
+                    }
+                }
+                match mode {
+                    CanaryMode::Differential => {
+                        let Some(act) = action.as_deref() else {
+                            return Err(format!(
+                                "{}: differential canary requires an action",
+                                here()
+                            ));
+                        };
+                        if act.trim().is_empty() || act.trim() != act {
+                            return Err(format!("{}: action is empty", here()));
+                        }
+                        if let Some(after) = after_action.as_deref() {
+                            if after.trim().is_empty() || after.trim() != after {
+                                return Err(format!("{}: after_action is empty", here()));
+                            }
+                        }
+                        if competing.len() > MAX_CANARY_COMPETING {
+                            return Err(format!(
+                                "{}: at most {MAX_CANARY_COMPETING} competing actions",
+                                here()
+                            ));
+                        }
+                        let mut seen_comp = BTreeSet::new();
+                        for c in competing {
+                            if c.trim().is_empty() || c.trim() != c {
+                                return Err(format!("{}: competing action is empty", here()));
+                            }
+                            if c == act {
+                                return Err(format!(
+                                    "{}: competing action {c:?} cannot equal action",
+                                    here()
+                                ));
+                            }
+                            if !seen_comp.insert(c.as_str()) {
+                                return Err(format!(
+                                    "{}: competing action {c:?} is listed twice",
+                                    here()
+                                ));
+                            }
+                        }
+                        if let Some(screen) = expect_screen.as_deref() {
+                            if screen.trim().is_empty() || screen.trim() != screen {
+                                return Err(format!("{}: expect_screen is empty", here()));
+                            }
+                        }
+                        if let Some(r) = repeats {
+                            if *r == 0 || *r > MAX_CANARY_REPEATS {
+                                return Err(format!(
+                                    "{}: repeats is 1 to {MAX_CANARY_REPEATS}",
+                                    here()
+                                ));
+                            }
+                        }
+                    }
+                    CanaryMode::Cadence => {
+                        if action.is_some()
+                            || after_action.is_some()
+                            || !competing.is_empty()
+                            || expect_screen.is_some()
+                            || repeats.is_some()
+                        {
+                            return Err(format!(
+                                "{}: cadence canary takes no action, after_action, competing, expect_screen, or repeats",
+                                here()
+                            ));
+                        }
+                    }
+                }
+                flow.canaries += 1;
+                if flow.canaries > MAX_CANARY_STEPS {
+                    return Err(format!(
+                        "{}: at most {MAX_CANARY_STEPS} canary steps",
+                        here()
+                    ));
+                }
+            }
             Step::ConfirmInFreshSession {} => {
                 if !flow.promote {
                     return Err(format!(
@@ -1135,6 +1379,41 @@ impl Recipe {
                 }
                 Step::Trials { wish, repeats } => {
                     crate::action_hunt::check_trials_with(&at(&path, s), wish, *repeats, d, &never)?
+                }
+                Step::Canary {
+                    action,
+                    after_action,
+                    competing,
+                    expect_screen,
+                    ..
+                } => {
+                    for id in action
+                        .iter()
+                        .chain(after_action.iter())
+                        .chain(competing.iter())
+                    {
+                        if d.action(id).is_none() {
+                            return Err(Problem::Invalid(format!(
+                                "{}: {id:?} is not an action of the directions",
+                                at(&path, s)
+                            )));
+                        }
+                        if never.contains(id) {
+                            return Err(Problem::Refused(format!(
+                                "{}: a never rule of the directions names {id}, so a recipe never sends it",
+                                at(&path, s)
+                            )));
+                        }
+                    }
+                    if let Some(state) = expect_screen {
+                        if d.state(state).is_none() {
+                            return Err(Problem::Invalid(format!(
+                                "{}: {state:?} is not a state of the directions: one of {}",
+                                at(&path, s),
+                                states()
+                            )));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1870,6 +2149,101 @@ mod tests {
         assert!(err(&with(&narrow)).contains("each_round holds only"));
         let watch = json!([{ "do": "watch", "kind": "write", "seconds": 5, "during": [{ "do": "mutate" }] }]);
         assert!(err(&with(&watch)).contains("during holds only"));
+    }
+
+    #[test]
+    fn canary_step_validates_modes_rivals_bounds_and_never_actions() {
+        let diff = Recipe::from_value(&recipe(&json!([
+            {
+                "do": "canary",
+                "mode": "differential",
+                "candidate_rva": "0x1000",
+                "rivals": ["0x2000", "0x3000"],
+                "action": "shop.open",
+                "after_action": "shop.close",
+                "competing": ["spend"],
+                "expect_screen": "shop",
+                "repeats": 2,
+                "window_ms": 200,
+                "min_hits": 1,
+                "max_hits": 10
+            }
+        ])))
+        .unwrap();
+        assert!(diff.has_canary());
+        assert!(!diff.is_cadence_only());
+        assert_eq!(diff.steps[0].kind(), "canary");
+        assert_eq!(diff.expanded_len(), 2);
+
+        let cadence = Recipe::from_value(&recipe(&json!([
+            {
+                "do": "canary",
+                "mode": "cadence",
+                "rivals": ["0x2000"],
+                "window_ms": 500,
+                "min_hits": 10,
+                "max_hits": 120
+            }
+        ])))
+        .unwrap();
+        assert!(cadence.has_canary());
+        assert!(cadence.is_cadence_only());
+        assert_eq!(cadence.expanded_len(), 1);
+
+        for (step, said) in [
+            (
+                json!({ "do": "canary", "mode": "differential" }),
+                "differential canary requires an action",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "action": "shop.open" }),
+                "cadence canary takes no action",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "rivals": ["0x1", "0x2", "0x3", "0x4"] }),
+                "at most 3 rivals",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "candidate_rva": "0x1000", "rivals": ["0x1000"] }),
+                "duplicate or candidate-matching rival RVA",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "window_ms": 10 }),
+                "window_ms is",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "min_hits": 0 }),
+                "min_hits is at least 1",
+            ),
+            (
+                json!({ "do": "canary", "mode": "cadence", "min_hits": 5, "max_hits": 4 }),
+                "max_hits is below min_hits",
+            ),
+            (
+                json!({ "do": "canary", "mode": "differential", "action": "shop.open", "competing": ["shop.open"] }),
+                "cannot equal action",
+            ),
+        ] {
+            let got = err(&recipe(&json!([step])));
+            assert!(got.contains(said), "expected {said:?} in {got:?}");
+        }
+
+        // `never` rules and directions validation apply to action / after_action / competing / expect_screen.
+        let d = directions(&money(&json!([])), &json!(["Never use spend_all."]));
+        assert!(diff.check_with(&d).is_ok());
+        let forbidden = Recipe::from_value(&recipe(&json!([
+            { "do": "canary", "mode": "differential", "action": "spend_all" }
+        ])))
+        .unwrap();
+        assert!(matches!(forbidden.check_with(&d), Err(Problem::Refused(_))));
+        let bad_screen = Recipe::from_value(&recipe(&json!([
+            { "do": "canary", "mode": "differential", "action": "shop.open", "expect_screen": "nowhere" }
+        ])))
+        .unwrap();
+        assert!(matches!(
+            bad_screen.check_with(&d),
+            Err(Problem::Invalid(_))
+        ));
     }
 }
 

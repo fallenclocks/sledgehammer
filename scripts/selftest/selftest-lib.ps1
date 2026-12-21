@@ -651,6 +651,12 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         }
         # Only this switch lets an AI send input and take pictures over the live link.
         if ($aiSession) { $plan.ai_session = $true }
+        # Thread the Autopilot launch marker through plan.json because Steam and other
+        # brokered launchers spawn the game under their own process tree, dropping
+        # environment variables set on selftest.ps1.
+        if ($env:SLEDGEHAMMER_AUTOPILOT_LAUNCH) {
+            $plan.autopilot_launch = $env:SLEDGEHAMMER_AUTOPILOT_LAUNCH
+        }
         $saveDirs = @($prof.SaveDirsResolved | Where-Object { $_ })
         if ($saveDirs.Count -gt 0) { $plan.record_save_dirs = $saveDirs }
     }

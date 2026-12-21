@@ -136,11 +136,12 @@ fn writers(tool: &str) -> &'static [&'static str] {
         ],
         "decompile_target" => &[tool_names::DECOMPILE],
         "live_promote_watchpoint" => &[tool_names::MCP_WATCH_PROMOTE],
-        // The recipe runner's own records: a confirmation in a fresh game process and
-        // the mutation check.
+        // The recipe runner's own records: a confirmation in a fresh game process,
+        // the mutation check, and the passive execution canary check.
         "run_recipe" => &[
             tool_names::MCP_LIVE_RECIPE_CONFIRM,
             tool_names::MCP_LIVE_MUTATION,
+            tool_names::MCP_LIVE_CANARY,
         ],
         "trace_rank" => &[tool_names::TRACE_RANK],
         "trace_confirm" => &[tool_names::TRACE_CONFIRM_BOUND],

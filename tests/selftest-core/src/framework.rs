@@ -457,7 +457,11 @@ impl TestCore {
             );
             return;
         }
-        match LiveServer::start(sledgehammer_recorder::protocol::PIPE_NAME, exe.clone()) {
+        match LiveServer::start_with_launch_id(
+            sledgehammer_recorder::protocol::PIPE_NAME,
+            exe.clone(),
+            self.plan.autopilot_launch.clone(),
+        ) {
             Ok(l) => {
                 self.live = Some(l);
                 let detail = format!(
