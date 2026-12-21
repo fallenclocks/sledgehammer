@@ -12,8 +12,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::explore_ui::{
     build_draft_directions, dhash_distance, screenshot_delta_ratio, seed_probe_keys,
-    validate_probe_key, ProbeObservation, SubTabObservation, DEFAULT_EXPLORE_SETTLE_MS,
-    DEFAULT_MIN_DELTA_RATIO, DEFAULT_MIN_DHASH_BITS, DEFAULT_SUBTAB_KEYS, DRAFT_DIRECTIONS_FILE,
+    seed_subtab_keys, ProbeObservation, SubTabObservation, DEFAULT_EXPLORE_SETTLE_MS,
+    DEFAULT_MIN_DELTA_RATIO, DEFAULT_MIN_DHASH_BITS, DRAFT_DIRECTIONS_FILE,
 };
 use sledgehammer_autopilot::journal::{hash_value, NewEntry, Status};
 use sledgehammer_autopilot::recipe::{Step, EXPLORE_UI_LINE, RESULTS_DIR};
@@ -114,18 +114,8 @@ impl Runner<'_> {
         let keys = seed_probe_keys(install_root.as_deref(), params.keys).map_err(Stop::refused)?;
         let subtab_keys: Vec<String> = if !params.probe_subtabs {
             Vec::new()
-        } else if params.subtab_keys.is_empty() {
-            DEFAULT_SUBTAB_KEYS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect()
         } else {
-            params
-                .subtab_keys
-                .iter()
-                .map(|k| validate_probe_key(k))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(Stop::refused)?
+            seed_subtab_keys(install_root.as_deref(), params.subtab_keys).map_err(Stop::refused)?
         };
 
         let canary_rvas: Vec<u32> = params

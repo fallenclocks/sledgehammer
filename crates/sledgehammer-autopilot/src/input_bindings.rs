@@ -45,6 +45,10 @@ pub enum ActionRole {
     Heal,
     /// Interact / use world object.
     Interact,
+    /// Cycle to the previous tab inside an opened UI menu.
+    TabPrev,
+    /// Cycle to the next tab inside an opened UI menu.
+    TabNext,
 }
 
 impl ActionRole {
@@ -62,6 +66,8 @@ impl ActionRole {
             Self::Crouch => "gameplay.crouch",
             Self::Heal => "gameplay.heal",
             Self::Interact => "gameplay.interact",
+            Self::TabPrev => "ui.tab.prev",
+            Self::TabNext => "ui.tab.next",
         }
     }
 
@@ -75,6 +81,12 @@ impl ActionRole {
             Self::Journal => Some("journal"),
             _ => None,
         }
+    }
+
+    /// Whether this binding navigates sub-tabs inside an already-open UI menu.
+    #[must_use]
+    pub const fn is_ui_tab_nav(self) -> bool {
+        matches!(self, Self::TabPrev | Self::TabNext)
     }
 }
 
@@ -345,6 +357,22 @@ pub fn classify_action_name(raw: &str) -> Option<ActionRole> {
         Some(ActionRole::Heal)
     } else if low == "interact" || low == "use" || low.contains("choice1") {
         Some(ActionRole::Interact)
+    } else if low.contains("prev_tab")
+        || low.contains("prevtab")
+        || low.contains("previous_tab")
+        || low.contains("tab_left")
+        || low.contains("tableft")
+        || low.contains("prior_menu")
+        || low.contains("prev_menu")
+    {
+        Some(ActionRole::TabPrev)
+    } else if low.contains("next_tab")
+        || low.contains("nexttab")
+        || low.contains("tab_right")
+        || low.contains("tabright")
+        || low.contains("next_menu")
+    {
+        Some(ActionRole::TabNext)
     } else {
         None
     }
@@ -434,6 +462,9 @@ pub fn seed_directions_with_bindings(
     let mut seen_actions = existing_actions;
 
     for b in bindings {
+        if b.role.is_ui_tab_nav() {
+            continue;
+        }
         let action_id = b.role.action_id();
         if seen_actions.iter().any(|id| id == action_id) {
             continue;

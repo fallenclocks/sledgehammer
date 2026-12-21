@@ -1569,7 +1569,7 @@ impl State {
                     max_depth.unwrap_or(DEFAULT_POINTER_DEPTH),
                     max_offset.unwrap_or(DEFAULT_POINTER_MAX_OFFSET),
                     max_results.unwrap_or(DEFAULT_POINTER_RESULTS),
-                    Duration::from_millis(2_500),
+                    Duration::from_millis(4_500),
                 );
                 serde_json::to_value(report).map_err(|e| e.to_string())
             }
