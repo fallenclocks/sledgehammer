@@ -57,12 +57,13 @@ use crate::guard_hook::GuardHook;
 use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
+use crate::pointer_path::find_pointer_paths;
 use crate::protocol::{
     diff_object_bytes, CanaryCount, ReactAction, ReactTrigger, Request, ScanBatchItem,
-    DEFAULT_DIFF_CHILDREN, DEFAULT_NEAR_RADIUS, MAX_BATCH_SCANS, MAX_CANARIES, MAX_DIFF_CHILDREN,
-    MAX_DIFF_SNAPSHOTS, MAX_LIVE_PLAY_MS, MAX_NEAR_RADIUS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES,
-    MAX_PROBE_VALUES, MAX_REACT_ACTIONS, MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS, MAX_SCAN_SLOTS,
-    MIN_NEAR_RADIUS,
+    DEFAULT_DIFF_CHILDREN, DEFAULT_NEAR_RADIUS, DEFAULT_POINTER_DEPTH, DEFAULT_POINTER_MAX_OFFSET,
+    DEFAULT_POINTER_RESULTS, MAX_BATCH_SCANS, MAX_CANARIES, MAX_DIFF_CHILDREN, MAX_DIFF_SNAPSHOTS,
+    MAX_LIVE_PLAY_MS, MAX_NEAR_RADIUS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES, MAX_PROBE_VALUES,
+    MAX_REACT_ACTIONS, MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS, MAX_SCAN_SLOTS, MIN_NEAR_RADIUS,
 };
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
@@ -356,6 +357,40 @@ impl ProcessMemory {
             && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0
             && (mbi.Type == MEM_PRIVATE
                 || (mbi.Type == MEM_IMAGE && mbi.AllocationBase as u64 == self.module.0))
+    }
+
+    /// Enumerates only committed writable static sections (`.data`/`.bss`) inside the
+    /// main game module, used as static roots by `Request::PointerPath`.
+    fn module_writable_regions(&self) -> Vec<(u64, usize)> {
+        let (mod_base, mod_size) = self.module;
+        if mod_base == 0 || mod_size == 0 {
+            return Vec::new();
+        }
+        let mod_end = mod_base.saturating_add(mod_size);
+        let mut out = Vec::new();
+        let mut addr = mod_base;
+        while addr < mod_end {
+            let Some(mbi) = query(addr) else { break };
+            let base = mbi.BaseAddress as u64;
+            let next = base.saturating_add(mbi.RegionSize as u64);
+            if mbi.State == MEM_COMMIT
+                && mbi.Type == MEM_IMAGE
+                && mbi.AllocationBase as u64 == mod_base
+                && (mbi.Protect & WRITABLE) != 0
+                && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_NOCACHE | PAGE_WRITECOMBINE))
+                    == 0
+            {
+                let clamped_end = next.min(mod_end);
+                if clamped_end > base {
+                    out.push((base, (clamped_end - base) as usize));
+                }
+            }
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        out
     }
 }
 
@@ -1514,6 +1549,30 @@ impl State {
                 reset,
                 update_baseline,
             ),
+            Request::PointerPath {
+                target,
+                max_depth,
+                max_offset,
+                max_results,
+            } => {
+                if !(0x1_0000..0x7FFF_FFFF_0000).contains(&target) {
+                    return Err(
+                        "pointer_path target address is null or outside user-mode range".into(),
+                    );
+                }
+                let static_regions = mem.module_writable_regions();
+                let report = find_pointer_paths(
+                    &mem,
+                    self.module,
+                    &static_regions,
+                    target,
+                    max_depth.unwrap_or(DEFAULT_POINTER_DEPTH),
+                    max_offset.unwrap_or(DEFAULT_POINTER_MAX_OFFSET),
+                    max_results.unwrap_or(DEFAULT_POINTER_RESULTS),
+                    Duration::from_millis(2_500),
+                );
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
             Request::InputGuard { on } => {
                 self.with_attachment(None, |_| self.shared.input_guard(on))
             }

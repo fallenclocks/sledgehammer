@@ -119,8 +119,16 @@ fn verify_hook_capture_rcx_succeeds_disarms_and_redacts_journal() {
     let journal = w.journal();
     assert_eq!(lines(&journal, VERIFY_HOOK_LINE).len(), 2);
     let raw_journal = fs::read_to_string(w.run.journal().path()).unwrap();
-    assert!(!raw_journal.contains(&format!("{fn_rva:x}")));
+    assert!(!raw_journal.contains(&format!("{fn_rva:#x}")));
     assert!(!raw_journal.contains("19a44001200"));
+    for entry in &journal {
+        for field in [entry.note.as_deref(), entry.goal.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!field.contains(&format!("{fn_rva:x}")), "{field}");
+        }
+    }
 }
 
 #[test]

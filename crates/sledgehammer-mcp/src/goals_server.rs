@@ -79,6 +79,7 @@ pub const LIVE_TOOL_NAMES: &[&str] = &[
     "live_hits",
     "live_probe_object",
     "live_probe_diff",
+    "live_pointer_path",
     "live_promote_watchpoint",
 ];
 
@@ -598,6 +599,7 @@ impl GoalsServer {
             "live_hits" => session.live_hits()?,
             "live_probe_object" => session.live_probe_object(args)?,
             "live_probe_diff" => session.live_probe_diff(args)?,
+            "live_pointer_path" => session.live_pointer_path(args)?,
             "live_registries" => session.live_registries(args)?,
             "live_pack_run" => session.live_pack_run(args)?,
             "live_screenshot" => session.live_screenshot(args)?,

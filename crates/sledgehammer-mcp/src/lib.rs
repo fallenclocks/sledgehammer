@@ -532,6 +532,11 @@ impl Session {
                 "live_probe_diff requires an active or configured live session (live_status / --live-pipe / set_live_link)"
                     .into(),
             ),
+            "live_pointer_path" if self.live.can_promote() => self.live_pointer_path(&args),
+            "live_pointer_path" => Err(
+                "live_pointer_path requires an active or configured live session (live_status / --live-pipe / set_live_link)"
+                    .into(),
+            ),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }

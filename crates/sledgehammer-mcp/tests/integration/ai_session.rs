@@ -195,6 +195,22 @@ fn fake_game(s: &mut Session, exe_sha: &str, session: Value) -> Game {
                 "trigger": { "index": 0, "kind": "watch_hit", "detail": "hardware watchpoint recorded 1 new hit(s)" },
                 "action_results": [{ "action": "capture_burst", "ok": true, "buffered_frames": 4 }]
             }),
+            "pointer_path" => json!({
+                "ok": true,
+                "target": "0x200001044",
+                "chains": [{
+                    "root_rva": "0x100020",
+                    "root_rva_u32": 1_048_608,
+                    "offsets": [68],
+                    "offsets_hex": ["0x44"],
+                    "depth": 1,
+                    "chain_text": "[exe+0x100020] + 0x44"
+                }],
+                "nodes_visited": 12,
+                "bytes_read": 4096,
+                "truncated": false,
+                "elapsed_ms": 4
+            }),
             "end" => json!({ "ok": true, "ended": true }),
             _ => json!({ "ok": false, "error": "no" }),
         })
@@ -714,4 +730,24 @@ fn live_feed_and_reflex_tools_validate_gate_and_strip_burst_images() {
     assert_eq!(steered["triggered"], true);
     assert_eq!(steered["unstuck_count"], 1);
     assert_eq!(game.asked("steer").len(), 1);
+
+    // 5. live_pointer_path validates bounds and forwards hex/integer target cleanly.
+    refused(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_depth": 9 }),
+    );
+    refused(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_offset": 16 }),
+    );
+    assert!(game.asked("pointer_path").is_empty());
+    let paths = ok(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_depth": 2, "max_offset": 4096, "max_results": 8 }),
+    );
+    assert_eq!(paths["chains"][0]["root_rva"], "0x100020");
+    assert_eq!(game.asked("pointer_path").len(), 1);
 }

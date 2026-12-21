@@ -16,6 +16,11 @@ pub use crate::feed::{
     BurstFrame, FrameTelemetry, HudRoi, MotionState, ReactAction, ReactTrigger, RoiMetrics,
     TriggerMatch, MAX_HUD_ROIS, MAX_REACT_ACTIONS, MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS,
 };
+pub use crate::pointer_path::{
+    PointerChain, PointerSearchReport, DEFAULT_POINTER_DEPTH, DEFAULT_POINTER_MAX_OFFSET,
+    DEFAULT_POINTER_RESULTS, MAX_POINTER_DEPTH, MAX_POINTER_MAX_OFFSET, MAX_POINTER_RESULTS,
+    MIN_POINTER_MAX_OFFSET,
+};
 
 /// Most frames kept per watchpoint hit.
 pub const HIT_FRAMES: usize = 8;
@@ -591,6 +596,22 @@ pub enum Request {
         /// When true (default), replace the stored baseline with the new snapshot after diffing.
         #[serde(default)]
         update_baseline: Option<bool>,
+    },
+    /// Read-only bounded static root pointer-chain finder (Wave 4C): walks writable
+    /// main-module `.data`/`.bss` roots up to `max_depth` (`1..=3`, default `2`) hops to
+    /// locate verified static pointer paths reaching `target` (never raw dumps or strings).
+    PointerPath {
+        /// Live heap or static address to anchor back to a static module global.
+        target: u64,
+        /// Maximum pointer dereference depth (`1..=3`, default `2`).
+        #[serde(default)]
+        max_depth: Option<u32>,
+        /// Maximum positive struct byte offset per hop (`64..=16384`, default `4096`).
+        #[serde(default)]
+        max_offset: Option<u32>,
+        /// Maximum verified chains to return (`1..=32`, default `16`).
+        #[serde(default)]
+        max_results: Option<usize>,
     },
     /// AI-run session: turns the user-input guard on or off. While it is on, any
     /// keyboard or mouse input that Autopilot did not send latches the guard, and the

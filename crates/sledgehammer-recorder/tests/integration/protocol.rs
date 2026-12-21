@@ -442,4 +442,18 @@ fn live_feed_and_reflex_requests_round_trip_as_json_lines() {
             actions: vec![ReactAction::CaptureBurst],
         }
     );
+
+    let pp: Request = serde_json::from_str(
+        r#"{"cmd":"pointer_path","target":8589938688,"max_depth":3,"max_offset":2048,"max_results":8}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pp,
+        Request::PointerPath {
+            target: 0x2_0000_1000,
+            max_depth: Some(3),
+            max_offset: Some(2048),
+            max_results: Some(8),
+        }
+    );
 }

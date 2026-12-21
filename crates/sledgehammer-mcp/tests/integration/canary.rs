@@ -194,8 +194,17 @@ fn differential_canary_pass_promotes_to_observed_live_and_high_confidence_ready(
     assert_eq!(check_lines[0].status, Status::Started);
     assert_eq!(check_lines[1].status, Status::Done);
     let raw_journal = fs::read_to_string(w.run.journal().path()).unwrap();
-    assert!(!raw_journal.contains(&format!("{map_fn:x}")));
-    assert!(!raw_journal.contains(&format!("{shop_fn:x}")));
+    assert!(!raw_journal.contains(&format!("{map_fn:#x}")));
+    assert!(!raw_journal.contains(&format!("{shop_fn:#x}")));
+    for entry in &journal {
+        for field in [entry.note.as_deref(), entry.goal.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!field.contains(&format!("{map_fn:x}")), "{field}");
+            assert!(!field.contains(&format!("{shop_fn:x}")), "{field}");
+        }
+    }
 }
 
 #[test]

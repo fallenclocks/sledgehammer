@@ -916,6 +916,48 @@ impl Session {
         self.ask(&req)
     }
 
+    /// Read-only bounded static root pointer-chain finder (Wave 4C): walks writable
+    /// main-module `.data`/`.bss` roots up to 1..=3 pointer hops to anchor a live heap
+    /// target address back to a stable static global (`[exe+rva] + off0 -> ... == target`).
+    pub(crate) fn live_pointer_path(&mut self, args: &Value) -> Result<Value, String> {
+        use sledgehammer_recorder::protocol::{
+            MAX_POINTER_DEPTH, MAX_POINTER_MAX_OFFSET, MAX_POINTER_RESULTS, MIN_POINTER_MAX_OFFSET,
+        };
+        let target = args.get("target").and_then(addr_value).ok_or(
+            "target (a live heap/object address from live_candidates or live_hits) is required",
+        )?;
+        let mut req = json!({ "cmd": "pointer_path", "target": target });
+        if let Some(v) = args.get("max_depth").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (1..=u64::from(MAX_POINTER_DEPTH)).contains(n))
+                .ok_or_else(|| format!("max_depth must be 1 to {MAX_POINTER_DEPTH}"))?;
+            req["max_depth"] = json!(n);
+        }
+        if let Some(v) = args.get("max_offset").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| {
+                    (u64::from(MIN_POINTER_MAX_OFFSET)..=u64::from(MAX_POINTER_MAX_OFFSET))
+                        .contains(n)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "max_offset must be {MIN_POINTER_MAX_OFFSET} to {MAX_POINTER_MAX_OFFSET}"
+                    )
+                })?;
+            req["max_offset"] = json!(n);
+        }
+        if let Some(v) = args.get("max_results").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (1..=MAX_POINTER_RESULTS as u64).contains(n))
+                .ok_or_else(|| format!("max_results must be 1 to {MAX_POINTER_RESULTS}"))?;
+            req["max_results"] = json!(n);
+        }
+        self.ask(&req)
+    }
+
     pub(crate) fn live_promote_watchpoint(&mut self, args: &Value) -> Result<Value, String> {
         for forbidden in ["access", "hit_count"] {
             if args.get(forbidden).is_some_and(|v| !v.is_null()) {
@@ -1133,6 +1175,20 @@ pub(crate) fn tools(include_promote: bool) -> Value {
                     "update_baseline": { "type": "boolean", "description": "Advance stored baseline to the latest snapshot after diffing (default true)" }
                 },
                 "required": ["base"]
+            }
+        }));
+        list.push(json!({
+            "name": "live_pointer_path",
+            "description": "Read-only bounded static root pointer-chain finder: walks writable main-module .data/.bss roots up to 1..=3 pointer hops to locate verified static pointer chains ([exe+root_rva] + off0 -> ... == target) reaching a live heap object or stat address. Returns root_rva and deref offsets ready for live_probe_memory / probe_field (never raw dumps or strings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": ["string", "integer"], "description": "Live address to anchor back to a static module global (hex string or integer)" },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Max pointer dereference depth (default 2, max 3)" },
+                    "max_offset": { "type": "integer", "minimum": 64, "maximum": 16384, "description": "Max positive struct byte offset per hop (default 4096, max 16384)" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Max verified chains to return (default 16, max 32)" }
+                },
+                "required": ["target"]
             }
         }));
     }

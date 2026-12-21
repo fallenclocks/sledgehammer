@@ -782,15 +782,27 @@ pub enum Step {
     /// measures screenshot deltas against the baseline screen, verifies recovery via toggle or
     /// `ESC`, and emits a schema-valid `sledgehammer.run-directions/1` draft file.
     ExploreUi {
-        /// Safe probe keys to try (`0..=8`, empty uses [`crate::explore_ui::DEFAULT_PROBE_KEYS`]).
+        /// Safe probe keys to try (`0..=8`, empty seeds from offline `input_bindings` + [`crate::explore_ui::DEFAULT_PROBE_KEYS`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keys: Vec<String>,
         /// Settle delay after each key press, in ms (`100..=5000`, default 700).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_ms: Option<u64>,
-        /// Minimum normalized screenshot delta ratio to treat a screen as changed (default 0.02).
+        /// Minimum normalized screenshot delta ratio fallback when `dhash` is unavailable (default 0.02).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_delta_ratio: Option<f64>,
+        /// Minimum 64-bit `dhash` layout Hamming distance to treat a screen as changed (`1..=64`, default 8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_dhash_bits: Option<u32>,
+        /// When `true`, also probe sub-tab keys (`Q`/`E` or `subtab_keys`) inside each opened menu.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        probe_subtabs: bool,
+        /// Optional override sub-tab keys (`0..=4`, default `["Q", "E"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subtab_keys: Vec<String>,
+        /// Optional passive function canary RVAs (`0..=4`) armed during UI probing to map UI opens to functions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        canary_rvas: Vec<String>,
     },
     /// Ephemeral reversible behavioral hook probe on a `Function` goal (`capture_rcx` or
     /// `return_override`). Unconditionally disarms on every exit path and latches the stop
@@ -1657,6 +1669,10 @@ impl Recipe {
                 keys,
                 settle_ms,
                 min_delta_ratio,
+                min_dhash_bits,
+                probe_subtabs: _,
+                subtab_keys,
+                canary_rvas,
             } => {
                 if keys.len() > crate::explore_ui::MAX_EXPLORE_KEYS {
                     return Err(format!(
@@ -1688,6 +1704,41 @@ impl Recipe {
                 if let Some(r) = min_delta_ratio {
                     if !r.is_finite() || *r < 0.001 || *r > 0.9 {
                         return Err(format!("{}: min_delta_ratio must be 0.001 to 0.9", here()));
+                    }
+                }
+                if let Some(bits) = min_dhash_bits {
+                    if *bits == 0 || *bits > 64 {
+                        return Err(format!("{}: min_dhash_bits must be 1 to 64", here()));
+                    }
+                }
+                if subtab_keys.len() > crate::explore_ui::MAX_SUBTAB_KEYS {
+                    return Err(format!(
+                        "{}: at most {} subtab_keys",
+                        here(),
+                        crate::explore_ui::MAX_SUBTAB_KEYS
+                    ));
+                }
+                let mut seen_sub = BTreeSet::new();
+                for k in subtab_keys {
+                    let norm = crate::explore_ui::validate_probe_key(k)
+                        .map_err(|e| format!("{}: {e}", here()))?;
+                    if !seen_sub.insert(norm) {
+                        return Err(format!("{}: duplicate subtab key {k:?}", here()));
+                    }
+                }
+                if canary_rvas.len() > MAX_CANARIES {
+                    return Err(format!(
+                        "{}: at most {MAX_CANARIES} explore_ui canary_rvas",
+                        here()
+                    ));
+                }
+                let mut seen_rvas = BTreeSet::new();
+                for raw in canary_rvas {
+                    let rva = parse_rva_value(&Value::String(raw.clone()))
+                        .filter(|&r| r > 0)
+                        .ok_or_else(|| format!("{}: invalid canary_rva {raw:?}", here()))?;
+                    if !seen_rvas.insert(rva) {
+                        return Err(format!("{}: duplicate canary_rva {raw:?}", here()));
                     }
                 }
                 flow.explores += 1;
