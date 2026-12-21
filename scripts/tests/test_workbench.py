@@ -124,3 +124,29 @@ class ExampleGate(unittest.TestCase):
             impact["build"] = "other"
             with self.assertRaisesRegex(ValueError, "changed build"):
                 workbench.verify_impact(impact, "D", "other", parent)
+
+    def test_resolve_tools_reuses_and_validates_prebuilt_bin_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target/release"
+            bins = root / "prebuilt"
+            bins.mkdir()
+            # Default (no bin_dir) resolves under target without requiring files yet.
+            desktop, discover, mcp = workbench.resolve_tools(target, ext=".exe")
+            self.assertEqual((desktop, discover, mcp), (
+                target / "sledgehammer-desktop.exe",
+                target / "sledgehammer-discover.exe",
+                target / "sledgehammer-mcp.exe",
+            ))
+            # Prebuilt bin_dir fails closed when any tool is missing.
+            with self.assertRaisesRegex(ValueError, "missing prebuilt tool"):
+                workbench.resolve_tools(target, bin_dir=bins, ext=".exe")
+            for name in ("sledgehammer-desktop.exe", "sledgehammer-discover.exe", "sledgehammer-mcp.exe"):
+                (bins / name).write_bytes(b"stub")
+            resolved_bins = workbench.resolve_tools(target, bin_dir=bins, ext=".exe")
+            self.assertEqual(resolved_bins, (
+                bins / "sledgehammer-desktop.exe",
+                bins / "sledgehammer-discover.exe",
+                bins / "sledgehammer-mcp.exe",
+            ))
+

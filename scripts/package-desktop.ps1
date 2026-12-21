@@ -40,8 +40,9 @@ try {
     if (!$SkipBuild) {
         cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp -p sledgehammer-autopilot
         if ($LASTEXITCODE) { throw 'Release build failed.' }
-        # The Desktop is a workspace of its own. Share the target directory with the rest.
-        cargo build --release --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir (Join-Path $root 'target')
+        # The Desktop is a workspace of its own. Keep its target directory separate so
+        # CI rust-cache caches both workspaces without one's cleanup pruning the other.
+        cargo build --release --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml
         if ($LASTEXITCODE) { throw 'Desktop build failed.' }
     }
     $metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
@@ -51,6 +52,13 @@ try {
     if ($LASTEXITCODE) { throw 'Cargo metadata failed for the Desktop.' }
     $desktop = $desktopMetadata | ConvertFrom-Json
     if (!$ReleaseDir) { $ReleaseDir = Join-Path $workspace.target_directory 'release' }
+    if (!$SkipBuild) {
+        $desktopBuilt = Join-Path (Join-Path $desktop.target_directory 'release') 'sledgehammer-desktop.exe'
+        $desktopStaged = Join-Path $ReleaseDir 'sledgehammer-desktop.exe'
+        if ($desktopBuilt -ne $desktopStaged) {
+            Copy-Item -LiteralPath $desktopBuilt -Destination $desktopStaged -Force
+        }
+    }
     $font = @($desktop.packages | Where-Object {
         $_.name -eq 'epaint_default_fonts' -and $_.version -eq '0.32.3'
     })
@@ -83,7 +91,7 @@ try {
     $start = 'Open the offline Ledger lab.'
     if ($IncludeExample) {
         $example = Join-Path $dest 'example'
-        $options = @('--example-out', $example)
+        $options = @('--release', '--bin-dir', $ReleaseDir, '--example-out', $example)
         if ($FableExt) { $options += @('--fable-ext', $FableExt) }
         python (Join-Path $PSScriptRoot 'check-workbench.py') @options
         if ($LASTEXITCODE) { throw 'Synthetic patch example failed.' }

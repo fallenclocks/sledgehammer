@@ -127,6 +127,7 @@ struct Filters {
     skip: Vec<String>,
     exact: bool,
     list: bool,
+    ignored: bool,
     threads: usize,
 }
 
@@ -137,6 +138,7 @@ impl Filters {
             skip: Vec::new(),
             exact: false,
             list: false,
+            ignored: false,
             threads: std::thread::available_parallelism().map_or(2, |n| n.get().min(4)),
         };
         let mut i = 0;
@@ -145,6 +147,7 @@ impl Filters {
             match a {
                 "--exact" => f.exact = true,
                 "--list" => f.list = true,
+                "--ignored" => f.ignored = true,
                 "--skip" => {
                     i += 1;
                     f.skip.extend(args.get(i).cloned());
@@ -185,7 +188,13 @@ impl Filters {
 fn run_tests(tests: &'static [Test]) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let filters = Filters::parse(&args);
-    let chosen: Vec<&'static Test> = tests.iter().filter(|t| filters.wants(t.name)).collect();
+    // None of TESTS are #[ignore]d; report empty for `--ignored` so cargo-nextest
+    // does not classify every test as ignored.
+    let chosen: Vec<&'static Test> = if filters.ignored {
+        Vec::new()
+    } else {
+        tests.iter().filter(|t| filters.wants(t.name)).collect()
+    };
     if filters.list {
         for t in &chosen {
             println!("{}: test", t.name);
@@ -998,24 +1007,56 @@ fn honest_run_cut_after_any_journal_line_resumes_to_the_same_result() {
     let lines = uncut.last_seq;
     assert!(lines > 20, "the honest run wrote {lines} lines");
 
-    for seq in 1..=lines {
-        for torn in [false, true] {
-            let cut = CrashAt { seq, torn };
-            let (got, summary) = honest_once(&world, &pristine, Some(cut));
-            assert_eq!(summary.resumes, 1, "cut {cut:?}");
-            assert_eq!(summary.repairs, u32::from(torn), "cut {cut:?}");
-            assert!(
-                got.goals == want.goals,
-                "goals.json differs after cut {cut:?}"
-            );
-            assert_eq!(
-                got.records, want.records,
-                "records differ after cut {cut:?}"
-            );
-            assert_eq!(
-                got.report, want.report,
-                "the report differs after cut {cut:?}"
-            );
+    let cases: Vec<CrashAt> = (1..=lines)
+        .flat_map(|seq| {
+            [false, true]
+                .into_iter()
+                .map(move |torn| CrashAt { seq, torn })
+        })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().min(8))
+        .min(cases.len().max(1));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let worker_world = world.clone_shell(Mode::Honest.model(), "", "redact = false");
+                let pristine = &pristine;
+                let want = &want;
+                let cases = &cases;
+                let next = &next;
+                scope.spawn(move || {
+                    // Establish the worker's own uncut baseline so path-derived fields
+                    // (such as `clean_runs.game`) are compared strictly without weakening.
+                    let (worker_want, worker_uncut) = honest_once(&worker_world, pristine, None);
+                    assert_eq!(worker_uncut.last_seq, lines);
+                    assert_eq!(worker_want.goals, want.goals);
+                    assert_eq!(worker_want.records, want.records);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&cut) = cases.get(i) else { break };
+                        let (got, summary) = honest_once(&worker_world, pristine, Some(cut));
+                        assert_eq!(summary.resumes, 1, "cut {cut:?}");
+                        assert_eq!(summary.repairs, u32::from(cut.torn), "cut {cut:?}");
+                        assert!(
+                            got.goals == worker_want.goals,
+                            "goals.json differs after cut {cut:?}"
+                        );
+                        assert_eq!(
+                            got.records, worker_want.records,
+                            "records differ after cut {cut:?}"
+                        );
+                        assert_eq!(
+                            got.report, worker_want.report,
+                            "the report differs after cut {cut:?}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }

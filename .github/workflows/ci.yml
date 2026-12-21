@@ -5,8 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  # Match [profile.release]: line tables preserve file:line backtraces while cutting
+  # Windows PDB link time and keeping rust-cache archives well under GitHub's 10 GB cap.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   content-guard:
@@ -47,10 +56,10 @@ jobs:
           BASE: ${{ github.base_ref }}
         run: |
           # The Desktop has its own workspace. Build it on main, and on a pull request
-          # that touches it, the crates it links, or what packages it.
+          # that touches it, the crates it or the workbench tools link, or what packages it.
           if [ "$EVENT" != pull_request ]; then echo desktop=true >> "$GITHUB_OUTPUT"; exit 0; fi
           if git diff --name-only "origin/$BASE...HEAD" | grep -Eq \
-            '^(crates/(sledgehammer-desktop|sledgehammer-scan|sledgehammer-index|sledgehammer-diff|sledgehammer-goals|sledgehammer-discover|sledgehammer-mcp|sledgehammer-autopilot)/|scripts/(package-desktop|check-desktop|desktop-notices|check-workbench|release-guard)|Cargo\.(toml|lock)$|deny\.toml$|rust-toolchain|\.github/workflows/ci\.yml$|docs/(DESKTOP|WORKBENCH)\.md$)'; then
+            '^(crates/(sledgehammer-desktop|sledgehammer-scan|sledgehammer-index|sledgehammer-diff|sledgehammer-goals|sledgehammer-discover|sledgehammer-mcp|sledgehammer-autopilot|sledgehammer-trace|sledgehammer-recorder|sledgehammer-gate|sledgehammer-rt)/|scripts/(package-desktop|check-desktop|desktop-notices|check-workbench|release-guard)|Cargo\.(toml|lock)$|deny\.toml$|rust-toolchain|\.github/workflows/ci\.yml$|docs/(DESKTOP|WORKBENCH)\.md$)'; then
             echo desktop=true >> "$GITHUB_OUTPUT"
           else
             echo desktop=false >> "$GITHUB_OUTPUT"
@@ -85,9 +94,28 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+      - name: Speed up Windows builds (Defender exclusions and lld-link)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+          } catch {
+            Write-Host "::notice::Skipped Defender exclusion: $_"
+          }
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (Test-Path (Join-Path $llvmBin 'lld-link.exe')) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } elseif (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -102,10 +130,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --workspace --no-fail-fast 2>&1 | tee test-output.txt
-      - name: Synthetic workbench acceptance
-        if: runner.os == 'Windows'
-        run: python scripts/check-workbench.py
+          cargo nextest run --workspace --no-fail-fast 2>&1 | tee test-output.txt
+          cargo test --workspace --doc --no-fail-fast 2>&1 | tee -a test-output.txt
       - name: Keep the test output of a failed run
         if: failure()
         uses: actions/upload-artifact@v7
@@ -409,6 +435,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+          } catch {
+            Write-Host "::notice::Skipped Defender exclusion: $_"
+          }
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -420,9 +454,15 @@ jobs:
       - name: Build the proxy, the test core, the crash watcher and the dummy host
         shell: bash
         run: |
-          cargo build --release --locked -p sledgehammer-proxy-dll -p sledgehammer-selftest-core -p dummy-dx12-host
-          cargo build --release --locked -p sledgehammer-seh --bin sledgehammer-crashwatch
-          cargo build --release --locked -p sledgehammer-discover -p sledgehammer-mcp
+          # Build all selftest binaries in one invocation so Cargo unifies features once
+          # instead of compiling the workspace dependency graph twice in release mode.
+          cargo build --release --locked \
+            -p sledgehammer-proxy-dll \
+            -p sledgehammer-selftest-core \
+            -p dummy-dx12-host \
+            -p sledgehammer-seh \
+            -p sledgehammer-discover \
+            -p sledgehammer-mcp
       - name: Run every scenario in the dummy host
         shell: pwsh
         run: |
@@ -731,12 +771,27 @@ jobs:
 
   desktop:
     name: Developer Desktop (Windows x64)
-    needs: [changes, content-guard, licenses, rust, msrv, release-guard, release-binaries]
+    needs: [changes, content-guard, release-guard]
     if: needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+          } catch {
+            Write-Host "::notice::Skipped Defender exclusion: $_"
+          }
       - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/sledgehammer-desktop -> target
+          key: desktop-win64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and smoke-test the portable workbench
         shell: pwsh
         run: |
