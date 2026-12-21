@@ -1548,23 +1548,42 @@ impl Drop for Served {
 
 // ---- the session driver's fakes ----
 
-/// Builds a fixture program of `sledgehammer-autopilot` once per test process.
-fn fixture(
-    name: &'static str,
-    cell: &'static OnceLock<(tempfile::TempDir, PathBuf)>,
-) -> &'static Path {
-    let (_, exe) = cell.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir
-            .path()
-            .join(format!("fake-{name}{}", std::env::consts::EXE_SUFFIX));
+/// Builds a fixture program of `sledgehammer-autopilot` once into the shared target-tmp
+/// cache so parallel test processes (including cargo-nextest) reuse the binary.
+fn fixture(name: &'static str, cell: &'static OnceLock<PathBuf>) -> &'static Path {
+    cell.get_or_init(|| {
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let cache_dir = base.parent().unwrap_or(base).join("sh-test-fixtures");
+        fs::create_dir_all(&cache_dir).unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../sledgehammer-autopilot/tests/fixtures/fake_{name}.rs"
         ));
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let out = std::process::Command::new(rustc)
+        let ver = std::process::Command::new(&rustc)
+            .arg("--version")
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        let bytes = fs::read(&src).unwrap();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes.iter().chain(&ver) {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let dest = cache_dir.join(format!(
+            "fake-{name}-{hash:016x}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        if dest.is_file() {
+            return dest;
+        }
+        let stage = tempfile::tempdir_in(&cache_dir).unwrap();
+        let tmp = stage
+            .path()
+            .join(format!("fake-{name}{}", std::env::consts::EXE_SUFFIX));
+        let out = std::process::Command::new(&rustc)
             .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
-            .arg(&exe)
+            .arg(&tmp)
             .arg(&src)
             .output()
             .expect("run rustc");
@@ -1573,20 +1592,22 @@ fn fixture(
             "building the fake {name} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        (dir, exe)
-    });
-    exe
+        if fs::rename(&tmp, &dest).is_err() && !dest.is_file() {
+            fs::copy(&tmp, &dest).expect("install cached fake fixture");
+        }
+        dest
+    })
 }
 
 /// AP-11's fake launcher: it starts no game, and exits when the game's link writes `end`.
 pub fn fake_launcher() -> &'static Path {
-    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
     fixture("launcher", &BUILT)
 }
 
 /// The fake `claude`: it reads the pictures and answers from its `screens` file.
 pub fn fake_claude() -> &'static Path {
-    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
     fixture("claude", &BUILT)
 }
 
@@ -1614,7 +1635,7 @@ impl Clock for FakeClock {
         if let Some(hook) = self.hook.lock().unwrap().as_mut() {
             hook(now);
         }
-        std::thread::sleep(d.min(Duration::from_millis(20)));
+        std::thread::sleep(d.min(Duration::from_millis(1)));
     }
 }
 

@@ -254,6 +254,24 @@ impl World {
         world
     }
 
+    /// Creates a fresh world directory containing only the game EXE and mission file,
+    /// ready to receive a copy of a pristine project directory.
+    #[must_use]
+    pub fn clone_shell(&self, model: &str, model_extra: &str, settings: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::copy(self.exe(), game.join(EXE)).unwrap();
+        let world = Self {
+            _tmp: tmp,
+            root,
+            fx: self.fx,
+        };
+        world.write_mission(model, model_extra, settings);
+        world
+    }
+
     /// The project folder.
     #[must_use]
     pub fn project(&self) -> PathBuf {

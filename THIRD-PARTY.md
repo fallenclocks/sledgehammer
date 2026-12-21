@@ -51,7 +51,7 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-diff/src/patch.rs` | `crates/fablex-addrlib/src/patch.rs` | `f52db8f` |
 | `crates/sledgehammer-diff/src/regen.rs` | `crates/fablex-addrlib/src/regen.rs` | `f52db8f` |
 | `crates/sledgehammer-diff/src/repair.rs` | `crates/fablex-addrlib/src/repair.rs` | `f52db8f` |
-| `crates/sledgehammer-discover/tests/regen.rs` | `crates/fablex-addrlib/tests/regen.rs` | `f52db8f` |
+| `crates/sledgehammer-discover/tests/integration/regen.rs` | `crates/fablex-addrlib/tests/regen.rs` | `f52db8f` |
 | `crates/sledgehammer-scan/src/anchor.rs` | `crates/fablex-addrlib/src/table.rs` | `f52db8f` |
 | `crates/sledgehammer-scan/src/error.rs` | `crates/fablex-addrlib/src/error.rs` | `f52db8f` |
 | `crates/sledgehammer-scan/src/lib.rs` | `crates/fablex-addrlib/src/lib.rs` | `f52db8f` |
@@ -63,9 +63,9 @@ and gets one row here with the same source path and commit. The CI job "Release 
 | `crates/sledgehammer-scan/src/rva.rs` | `crates/fablex-addrlib/src/rva.rs` | `f52db8f` |
 | `crates/sledgehammer-scan/src/sig.rs` | `crates/fablex-addrlib/src/sig.rs` | `f52db8f` |
 | `crates/sledgehammer-scan/src/testing.rs` | `crates/fablex-addrlib/src/testing.rs` | `f52db8f` |
-| `crates/sledgehammer-scan/tests/field_ids.rs` | `crates/fablex-addrlib/tests/field_ids.rs` | `f52db8f` |
-| `crates/sledgehammer-scan/tests/pattern.rs` | `crates/fablex-bridge-api/tests/bridge_api.rs` | `f52db8f` |
-| `crates/sledgehammer-scan/tests/resolver.rs` | `crates/fablex-addrlib/tests/resolver.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/integration/field_ids.rs` | `crates/fablex-addrlib/tests/field_ids.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/integration/pattern.rs` | `crates/fablex-bridge-api/tests/bridge_api.rs` | `f52db8f` |
+| `crates/sledgehammer-scan/tests/integration/resolver.rs` | `crates/fablex-addrlib/tests/resolver.rs` | `f52db8f` |
 
 ## Code ported from backlot
 

@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{helpers_for_mission, ModelBackend};
+use sledgehammer_autopilot::consent::Clock;
 use sledgehammer_autopilot::helper::HelperAnswer;
 use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status, HAZARD_STEP};
 use sledgehammer_autopilot::lead::call_helper_observed;
@@ -212,6 +213,10 @@ impl Eyes for LiveEyes<'_> {
                 Err("screen read cancelled by the run stop checks".into())
             }
         }
+    }
+
+    fn clock(&self) -> Option<&dyn Clock> {
+        Some(self.mode.live_clock())
     }
 }
 

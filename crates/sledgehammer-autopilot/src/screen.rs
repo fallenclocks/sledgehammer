@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sledgehammer_discover::run_directions::Directions;
 
 use crate::backend::{helpers_for_mission, HelperRequest, ModelBackend};
+use crate::consent::Clock;
 use crate::helper::{
     self, HelperAnswer, HelperCall, Outcome, MAX_IMAGE_BASE64, READ_SCREEN_HELPER,
     READ_SCREEN_SCHEMA_V2,
@@ -580,6 +581,12 @@ pub trait Eyes {
     fn keep_waiting(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Optional clock for spacing double reads and wait deadlines. When `None`,
+    /// wall-clock [`Instant`] and [`std::thread::sleep`] are used.
+    fn clock(&self) -> Option<&dyn Clock> {
+        None
+    }
 }
 
 /// Reads one picture. A flat-colour picture is not sent.
@@ -664,6 +671,7 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
     eyes.keep_waiting()?;
     let first = eyes.shoot().map_err(|_| "screen capture failed")?;
     let taken = Instant::now();
+    let taken_ms = eyes.clock().map(Clock::now_ms);
     let read = read_once(ask, eyes, &first)?;
     let mut reads = vec![read];
     if !reads[0].goes_on() {
@@ -674,7 +682,15 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
             latest: first,
         });
     }
-    std::thread::sleep(MIN_GAP.saturating_sub(taken.elapsed()));
+    if let Some(clock) = eyes.clock() {
+        let elapsed = Duration::from_millis(clock.now_ms().saturating_sub(taken_ms.unwrap_or(0)));
+        let gap = MIN_GAP.saturating_sub(elapsed);
+        if !gap.is_zero() {
+            clock.sleep(gap);
+        }
+    } else {
+        std::thread::sleep(MIN_GAP.saturating_sub(taken.elapsed()));
+    }
     eyes.keep_waiting()?;
     let second = eyes.shoot().map_err(|_| "screen capture failed")?;
     reads.push(read_once(ask, eyes, &second)?);
@@ -731,6 +747,9 @@ impl Waited {
 /// See [`double_read`].
 pub fn wait_for_known(ask: &Ask, eyes: &mut dyn Eyes, wait: Duration) -> Result<Waited, String> {
     let deadline = Instant::now() + wait;
+    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    let retry_ms = u64::try_from(RETRY_GAP.as_millis()).unwrap_or(u64::MAX);
+    let deadline_ms = eyes.clock().map(|c| c.now_ms().saturating_add(wait_ms));
     let mut rounds = 0;
     let mut cost = 0.0;
     loop {
@@ -738,7 +757,12 @@ pub fn wait_for_known(ask: &Ask, eyes: &mut dyn Eyes, wait: Duration) -> Result<
         rounds += 1;
         cost += last.cost_usd();
         let settled = last.verdict.agreed || !last.verdict.hazards.is_empty() || last.refused();
-        if settled || Instant::now() + RETRY_GAP >= deadline {
+        let timed_out = if let (Some(clock), Some(deadline_ms)) = (eyes.clock(), deadline_ms) {
+            clock.now_ms().saturating_add(retry_ms) >= deadline_ms
+        } else {
+            Instant::now() + RETRY_GAP >= deadline
+        };
+        if settled || timed_out {
             return Ok(Waited {
                 last,
                 rounds,
@@ -746,7 +770,11 @@ pub fn wait_for_known(ask: &Ask, eyes: &mut dyn Eyes, wait: Duration) -> Result<
                 stopped: None,
             });
         }
-        std::thread::sleep(RETRY_GAP);
+        if let Some(clock) = eyes.clock() {
+            clock.sleep(RETRY_GAP);
+        } else {
+            std::thread::sleep(RETRY_GAP);
+        }
         if let Err(why) = eyes.keep_waiting() {
             return Ok(Waited {
                 last,

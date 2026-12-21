@@ -326,20 +326,35 @@ From this directory with the trusted Desktop executable on PATH run
     (dest / "README.md").write_text(index + "\n", encoding="utf-8")
 
 
-def drill(tmp, target, fable, example):
+def resolve_tools(target, bin_dir=None, ext=None):
+    """Return paths to (desktop, discover, mcp) binaries, verifying prebuilt ones exist."""
+    if ext is None:
+        ext = ".exe" if os.name == "nt" else ""
+    tool_dir = bin_dir if bin_dir is not None else target
+    tools = tuple(tool_dir / (name + ext) for name in
+                  ("sledgehammer-desktop", "sledgehammer-discover", "sledgehammer-mcp"))
+    if bin_dir is not None:
+        for path in tools:
+            check(path.is_file(), f"missing prebuilt tool: {path}")
+    return tools
+
+
+def drill(tmp, target, fable, example, *, release=False, bin_dir=None):
     fixtures = tmp / "Patch Fixtures"
     env = dict(os.environ, SLEDGEHAMMER_PATCH_FIXTURES=str(fixtures))
     env.pop("SLEDGEHAMMER_FRAMEWORK_REPORTS", None)
+    profile = ("--release",) if release else ()
     test = "address_reuse_and_field_movement_require_fresh_evidence"
-    run("cargo", "test", "--locked", "-p", "sledgehammer-discover", "--test", "patch_review",
-        test, "--", "--exact", env=env)
-    run("cargo", "build", "--locked", "-p", "sledgehammer-scan", "--example", "numeric_client",
-        "--features", "address-package")
-    run("cargo", "build", "--locked", "-p", "sledgehammer-mcp", "-p", "sledgehammer-discover",
-        "-p", "sledgehammer-autopilot")
-    # The Desktop is a workspace of its own; share this workspace's target directory.
-    run("cargo", "build", "--locked", "--manifest-path", "crates/sledgehammer-desktop/Cargo.toml",
-        "--target-dir", str(target.parent))
+    run("cargo", "test", *profile, "--locked", "-p", "sledgehammer-discover", "--test",
+        "patch_review", test, "--", "--exact", env=env)
+    run("cargo", "build", *profile, "--locked", "-p", "sledgehammer-scan", "--example",
+        "numeric_client", "--features", "address-package")
+    if bin_dir is None:
+        run("cargo", "build", *profile, "--locked", "-p", "sledgehammer-mcp", "-p",
+            "sledgehammer-discover", "-p", "sledgehammer-autopilot")
+        # The Desktop is a workspace of its own; share this workspace's target directory.
+        run("cargo", "build", *profile, "--locked", "--manifest-path",
+            "crates/sledgehammer-desktop/Cargo.toml", "--target-dir", str(target.parent))
     ext = ".exe" if os.name == "nt" else ""
     client = target / "examples" / ("numeric_client" + ext)
     req = tmp / "requirements.json"
@@ -353,8 +368,8 @@ def drill(tmp, target, fable, example):
                      "reviewed_package_drill", "--", "--exact", "--ignored", env=env, cwd=fable)
         check("1 passed" in result, "framework drill did not run")
         print("Fable-EXT passed")
-    desktop = target / ("sledgehammer-desktop" + ext)
-    game_folder(tmp, fixtures / "A" / "sample.exe", target / ("sledgehammer-discover" + ext), desktop)
+    desktop, discover, mcp = resolve_tools(target, bin_dir=bin_dir, ext=ext)
+    game_folder(tmp, fixtures / "A" / "sample.exe", discover, desktop)
     for version in RELEASES:
         folder = fixtures / version
         package = folder / "package"
@@ -367,11 +382,11 @@ def drill(tmp, target, fable, example):
         verify_numeric(report, truth, held)
         for library, requested_build in (("other", build), (LIBRARY, "0" * 64)):
             check(not run(client, package, library, requested_build, req, code=1), "negative returned locations")
-        page = json.loads(run(target / ("sledgehammer-desktop" + ext), "--project", project, "--smoke"))
+        page = json.loads(run(desktop, "--project", project, "--smoke"))
         check(page["build"] == build and page["indexed"] > 0, "wrong Desktop project")
-        compatibility(target / ("sledgehammer-discover" + ext), desktop, folder, req, build, summaries)
+        compatibility(discover, desktop, folder, req, build, summaries)
         if version != "D":
-            assistant(target / ("sledgehammer-mcp" + ext), project, build)
+            assistant(mcp, project, build)
         print(f"{version} passed package checks", flush=True)
     if example:
         save_example(example, fixtures, req, summaries)
@@ -388,15 +403,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fable-ext", type=Path, help="trusted Fable-EXT checkout")
     parser.add_argument("--example-out", type=Path, help="new local folder for the synthetic example")
+    parser.add_argument("--release", action="store_true", help="build fixture helpers in release profile")
+    parser.add_argument("--bin-dir", type=Path, help="reuse already-built desktop/discover/mcp binaries from this folder")
     args = parser.parse_args()
     if args.example_out:
         args.example_out = args.example_out.absolute()
         if os.path.lexists(args.example_out):
             parser.error("choose a new example directory")
+    if args.bin_dir:
+        args.bin_dir = args.bin_dir.resolve()
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
+    profile_dir = "release" if args.release else "debug"
     with tempfile.TemporaryDirectory(prefix="workbench ") as tmp:
-        drill(Path(tmp).resolve(), Path(metadata["target_directory"]) / "debug", args.fable_ext,
-              args.example_out)
+        drill(Path(tmp).resolve(), Path(metadata["target_directory"]) / profile_dir,
+              args.fable_ext, args.example_out, release=args.release, bin_dir=args.bin_dir)
 
 
 if __name__ == "__main__":
