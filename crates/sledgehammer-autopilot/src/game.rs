@@ -268,18 +268,25 @@ fn existing(m: &Mission) -> Result<Option<RunDir>, String> {
     plain_tree(project).map_err(|e| e.to_string())?;
     let incomplete =
         "incomplete game bootstrap; leave these files intact and choose a separate --workspace";
-    let dir = RunDir::latest(project)
+    let mut dir = RunDir::latest(project)
         .map_err(|e| format!("{incomplete}: {e}"))?
         .ok_or(incomplete)?;
+    if dir.game_number().is_none() {
+        let live_mission = project
+            .join(crate::live_setup::LIVE_AUTOPILOT_DIR)
+            .join(crate::live_setup::GENERATED_MISSION_FILE);
+        if live_mission.is_file() {
+            dir = RunDir::latest_game(project)?.ok_or("unexpected run in the game workspace")?;
+        } else {
+            return Err("unexpected run in the game workspace".into());
+        }
+    }
     if !dir.mission_path().is_file()
         || !dir.state_path().is_file()
         || !policy::run_policy_path(&dir).is_file()
         || !dir.journal_path().is_file()
     {
         return Err(incomplete.into());
-    }
-    if dir.game_number().is_none() {
-        return Err("unexpected run in the game workspace".into());
     }
     if Mission::load(&dir.mission_path())? != *m
         || dir.path().join(PACKS_DIR).exists()
