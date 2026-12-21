@@ -25,6 +25,7 @@ sha2 = "0.11"
 jpeg-decoder = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+sledgehammer-hook = { path = "../sledgehammer-hook" }
 sledgehammer-seh = { path = "../sledgehammer-seh" }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "intel"] }
 sha2 = "0.11"

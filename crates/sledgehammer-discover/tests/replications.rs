@@ -554,3 +554,207 @@ fn the_judge_counts_what_the_tools_recorded_as_tool_checked_roads() {
     // A structural road is never semantic by itself.
     assert!(!j.semantic_road_checked);
 }
+
+#[test]
+fn data_goal_with_fn_rva_runs_rival_elimination_and_pcode_dispatch() {
+    let fx = fixture();
+    let (mut catalog, _) = open_or_init_project(&fx.project).unwrap();
+    catalog
+        .add_custom_goal(
+            Some("t.data.singleton"),
+            "Singleton data global",
+            "Singleton data accessed by fn_a",
+            Some("cap.engine"),
+            Some(TargetKind::Data),
+        )
+        .unwrap();
+    save_to_project(&fx.project, &catalog).unwrap();
+
+    // Propose a Data goal whose accessor function is fx.fn_a.
+    let data_rva = section_rva(2) + 0x10;
+    fx.lead(
+        "t.data.singleton",
+        "data",
+        data_rva,
+        json!({
+            "fn_rva": format!("0x{:X}", fx.fn_a),
+            "signatures": []
+        }),
+    );
+
+    let mut ws = fx.ws();
+    let rep = ws
+        .run_replication(
+            "t.data.singleton",
+            ReplicationStrategy::RivalElimination,
+            &[fx.fn_b],
+        )
+        .unwrap();
+    tool_attested(&rep, tool_names::REPLICATE_RIVALS);
+    assert_eq!(rep.outcome, Some(ReplicationOutcome::Confirmed), "{rep:?}");
+    assert!(
+        rep.summary.contains(&format!("0x{:X}", fx.fn_b)),
+        "{}",
+        rep.summary
+    );
+
+    // P-Code should recognize fn_rva on a Data goal and only report missing toolchain,
+    // rather than rejecting the goal kind.
+    let empty_tools = tempfile::tempdir().unwrap();
+    let mut no_ghidra = GoalWorkspace::open(GoalWorkspaceConfig {
+        exe_path: Some(fx.exe.clone()),
+        tools_dir: Some(empty_tools.path().to_path_buf()),
+        ..GoalWorkspaceConfig::offline(fx.project.clone())
+    })
+    .unwrap();
+    let pcode = no_ghidra
+        .run_replication("t.data.singleton", ReplicationStrategy::GhidraPcode, &[])
+        .unwrap();
+    assert!(!pcode.recorded && pcode.outcome.is_none());
+    assert!(
+        pcode.summary.contains("no cached Ghidra toolchain"),
+        "expected toolchain check rather than kind refusal, got: {}",
+        pcode.summary
+    );
+}
+
+#[test]
+fn rival_elimination_keeps_callees_ahead_of_many_callers_and_skips_crt_hubs() {
+    // Build a synthetic PE with:
+    // - `registrar` (0 strings, 1 distinctive callee `helper`, 70 callers > MAX_ANCHORS=64)
+    // - `crt_hub` (0 strings, 0 callees, 280 callers including all 70 registrar callers)
+    // - `peer_rival` (0 strings, 0 callees, 1 shared caller with registrar)
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+    let pdata_rva = section_rva(2);
+
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let unwind = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
+    let mut text = Blob::code(text_rva, 0x8000);
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    let mut put = |text: &mut Blob, off: u32, body: Vec<u8>| -> u32 {
+        let at = text_rva + off;
+        text.put(off as usize, &body);
+        entries.push((at, at + body.len() as u32));
+        at
+    };
+
+    let helper = put(&mut text, 0x100, vec![0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3]);
+    let crt_hub = put(&mut text, 0x120, vec![0xB8, 0x99, 0x00, 0x00, 0x00, 0xC3]);
+    let peer_rival = put(&mut text, 0x140, vec![0xB8, 0x77, 0x00, 0x00, 0x00, 0xC3]);
+
+    // registrar calls helper.
+    let reg_at = text_rva + 0x160;
+    let mut reg_body = vec![0x48, 0x83, 0xEC, 0x28];
+    reg_body.extend(call_to(reg_at + 4, helper));
+    reg_body.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    let registrar = put(&mut text, 0x160, reg_body);
+
+    // 70 static-init style callers calling registrar + crt_hub (first also calls peer_rival).
+    let mut cursor = 0x200u32;
+    for i in 0..70u32 {
+        let at = text_rva + cursor;
+        let mut body = vec![0x48, 0x83, 0xEC, 0x28];
+        body.extend(call_to(at + 4, registrar));
+        body.extend(call_to(at + 9, crt_hub));
+        if i == 0 {
+            body.extend(call_to(at + 14, peer_rival));
+        }
+        body.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let len = body.len() as u32;
+        put(&mut text, cursor, body);
+        cursor += (len + 0x1F) & !0x0F;
+    }
+
+    // 210 additional unrelated callers of crt_hub so crt_hub has 280 callers (>= 256 and >= 2x registrar).
+    for _ in 0..210u32 {
+        let at = text_rva + cursor;
+        let mut body = vec![0x48, 0x83, 0xEC, 0x28];
+        body.extend(call_to(at + 4, crt_hub));
+        body.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let len = body.len() as u32;
+        put(&mut text, cursor, body);
+        cursor += (len + 0x1F) & !0x0F;
+    }
+
+    let mut pdata = Blob::data(pdata_rva, (entries.len() * 12).max(0x1000));
+    entries.sort_unstable();
+    for (i, &(b, e)) in entries.iter().enumerate() {
+        pdata.put_u32(i * 12, b);
+        pdata.put_u32(i * 12 + 4, e);
+        pdata.put_u32(i * 12 + 8, unwind);
+    }
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, pdata_rva, (entries.len() * 12) as u32)
+        .build_file();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    let exe = root.join("HubDemo.exe");
+    fs::write(&exe, &bytes).unwrap();
+    let mut opts = Options {
+        root,
+        out: project.clone(),
+        ..Options::default()
+    };
+    opts.index.exe_only = true;
+    opts.index.exe = Some(exe.clone());
+    run(&opts, || false, |_| {}).unwrap();
+
+    let (mut catalog, _) = open_or_init_project(&project).unwrap();
+    catalog
+        .add_custom_goal(
+            Some("t.reg"),
+            "Registrar with many callers",
+            "Registrar called by 70 static initializers",
+            Some("cap.console"),
+            Some(TargetKind::Function),
+        )
+        .unwrap();
+    save_to_project(&project, &catalog).unwrap();
+
+    let mut ws = GoalWorkspace::open(GoalWorkspaceConfig {
+        exe_path: Some(exe),
+        ..GoalWorkspaceConfig::offline(project)
+    })
+    .unwrap();
+    ws.propose_candidate(
+        &json!({
+            "goal_id": "t.reg",
+            "kind": "function",
+            "rva": format!("0x{registrar:X}"),
+            "signatures": [],
+            "evidence": [{
+                "id": "e1",
+                "kind": "static_anchor",
+                "source_ref": format!("fn:0x{registrar:08X}"),
+                "summary": "registrar candidate"
+            }],
+            "counterevidence": "Checked peer_rival and ruled it out because it does not call helper."
+        }),
+        &Attestation::agent("test").unwrap(),
+    )
+    .unwrap();
+
+    // Auto-rival discovery should skip crt_hub (280 callers, 0 strings) and rule out peer_rival
+    // using registrar's callee `helper` (which must not be truncated by the 70 callers).
+    let rep = ws
+        .run_replication(
+            "t.reg",
+            ReplicationStrategy::RivalElimination,
+            &[peer_rival],
+        )
+        .unwrap();
+    tool_attested(&rep, tool_names::REPLICATE_RIVALS);
+    assert_eq!(rep.outcome, Some(ReplicationOutcome::Confirmed), "{rep:?}");
+    assert!(
+        !rep.evidence_refs.contains(&format!("fn:0x{crt_hub:08X}")),
+        "ubiquitous stringless CRT hub should be filtered from auto-rivals: {:?}",
+        rep.evidence_refs
+    );
+}

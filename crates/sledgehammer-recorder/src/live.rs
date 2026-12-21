@@ -33,9 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, PIPE_A
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
-    PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_NOCACHE, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -49,12 +49,13 @@ use sledgehammer_discover::live_registry::{
     read_registries, LiveRegistriesReport, ModuleMap, RegistryOptions, LIVE_REGISTRIES_SCHEMA,
 };
 use sledgehammer_discover::reflection_live::{GuardedMemory, MemoryReadError};
+use sledgehammer_hook::CanaryBank;
 
 use crate::guard_hook::GuardHook;
 use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
-use crate::protocol::{Request, MAX_LIVE_PLAY_MS};
+use crate::protocol::{CanaryCount, Request, MAX_CANARIES, MAX_LIVE_PLAY_MS};
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
 use crate::watch::Watcher;
@@ -560,6 +561,17 @@ fn main_module() -> (u64, u64) {
     (base, size)
 }
 
+fn is_executable_page(mbi: &MEMORY_BASIC_INFORMATION) -> bool {
+    if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    let prot = mbi.Protect & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    matches!(
+        prot,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
 /// Requests handled by the live link, kept between connections.
 struct State {
     exe_sha256: String,
@@ -567,6 +579,7 @@ struct State {
     module: (u64, u64),
     scan: Option<Scanner>,
     watcher: Option<Watcher>,
+    canary: Option<CanaryBank>,
     shared: Arc<Shared>,
 }
 
@@ -593,6 +606,7 @@ impl State {
                 "module_size": self.module.1,
                 "scan": self.scan.as_ref().map(|s| json!({ "type": s.value_type(), "candidates": s.len() })),
                 "watching": self.watcher.as_ref().is_some_and(Watcher::armed),
+                "canary_armed": self.canary.as_ref().map_or(0, CanaryBank::armed_count),
                 "session": self.shared.status(),
             })),
             Request::ScanFirst {
@@ -666,6 +680,71 @@ impl State {
                 }
                 Ok(json!({ "armed": 0 }))
             }
+            Request::CanaryArm { rvas } => {
+                if rvas.is_empty() || rvas.len() > MAX_CANARIES {
+                    return Err(format!(
+                        "canary_arm accepts 1..={MAX_CANARIES} RVAs, got {}",
+                        rvas.len()
+                    ));
+                }
+                let (base, size) = self.module;
+                if base == 0 || size == 0 {
+                    return Err("main game module is not mapped".into());
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for &rva in &rvas {
+                    if !seen.insert(rva) {
+                        return Err(format!("duplicate canary RVA {rva:#x}"));
+                    }
+                    if u64::from(rva) >= size {
+                        return Err(format!(
+                            "canary RVA {rva:#x} is outside the main module (size {size:#x})"
+                        ));
+                    }
+                    let addr = base + u64::from(rva);
+                    let Some(mbi) = query(addr) else {
+                        return Err(format!("canary RVA {rva:#x} ({addr:#x}) is not mapped"));
+                    };
+                    if !is_executable_page(&mbi) {
+                        return Err(format!(
+                            "canary RVA {rva:#x} ({addr:#x}) is not in an executable page"
+                        ));
+                    }
+                }
+                if self.canary.is_none() {
+                    self.canary = Some(CanaryBank::new());
+                }
+                let bank = self.canary.as_mut().ok_or("no canary bank")?;
+                #[allow(clippy::cast_possible_truncation)]
+                let targets: Vec<usize> = rvas
+                    .iter()
+                    .map(|&rva| (base + u64::from(rva)) as usize)
+                    .collect();
+                bank.arm(&targets).map_err(|e| e.to_string())?;
+                Ok(json!({ "armed": rvas.len(), "rvas": rvas }))
+            }
+            Request::CanaryRead { reset } => {
+                let bank = self.canary.as_ref().ok_or("no canaries armed")?;
+                if bank.armed_count() == 0 {
+                    return Err("no canaries armed".into());
+                }
+                let base = self.module.0;
+                let counts: Vec<CanaryCount> = bank
+                    .read(reset)
+                    .into_iter()
+                    .map(|(va, hits)| CanaryCount {
+                        rva: u32::try_from((va as u64).saturating_sub(base)).unwrap_or(0),
+                        hits,
+                    })
+                    .collect();
+                Ok(json!({ "counts": counts }))
+            }
+            Request::CanaryDisarm => {
+                if let Some(bank) = self.canary.as_mut() {
+                    let _ = bank.disarm_all();
+                }
+                Ok(json!({ "armed": 0 }))
+            }
             Request::Play { script } => self.shared.play(&script),
             Request::PlayStatus => self.shared.play_status(false),
             Request::PlayStop => self.shared.play_status(true),
@@ -699,18 +778,34 @@ impl State {
                 Some((pid, &exe_sha256, &attachment_id, launch_id.as_deref())),
                 |_| self.shared.input_guard(true),
             ),
-            Request::End => self.end(None),
+            Request::End => {
+                let res = self.end(None);
+                if res.is_ok() {
+                    if let Some(bank) = self.canary.as_mut() {
+                        let _ = bank.disarm_all();
+                    }
+                }
+                res
+            }
             Request::GuardedEnd {
                 pid,
                 exe_sha256,
                 attachment_id,
                 launch_id,
-            } => self.end(Some((
-                pid,
-                &exe_sha256,
-                &attachment_id,
-                launch_id.as_deref(),
-            ))),
+            } => {
+                let res = self.end(Some((
+                    pid,
+                    &exe_sha256,
+                    &attachment_id,
+                    launch_id.as_deref(),
+                )));
+                if res.is_ok() {
+                    if let Some(bank) = self.canary.as_mut() {
+                        let _ = bank.disarm_all();
+                    }
+                }
+                res
+            }
         }
     }
 
@@ -805,6 +900,29 @@ impl LiveServer {
     /// # Errors
     /// The thread could not be started.
     pub fn start(name: &str, exe: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::start_with_launch_id(name, exe, None)
+    }
+
+    /// Opens `\\.\pipe\<name>` on its own thread with an optional explicit Autopilot
+    /// launch marker (`launch_id`), falling back to `SLEDGEHAMMER_AUTOPILOT_LAUNCH` from
+    /// the process environment when `launch_id` is `None`.
+    ///
+    /// Passing `launch_id` explicitly through the per-launch scratch `plan.json` allows
+    /// Steam and other brokered game launchers (which do not inherit environment variables
+    /// from the harness process) to complete Autopilot's launch-ownership handshake.
+    ///
+    /// # Errors
+    /// The thread could not be started.
+    pub fn start_with_launch_id(
+        name: &str,
+        exe: std::path::PathBuf,
+        launch_id: Option<String>,
+    ) -> std::io::Result<Self> {
+        let resolved_launch_id = launch_id.filter(|s| !s.is_empty()).or_else(|| {
+            std::env::var("SLEDGEHAMMER_AUTOPILOT_LAUNCH")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
         let path = format!(r"\\.\pipe\{name}");
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -816,10 +934,11 @@ impl LiveServer {
             .spawn(move || {
                 let mut state = State {
                     exe_sha256: crate::sampler::sha256_file(&exe).unwrap_or_default(),
-                    launch_id: std::env::var("SLEDGEHAMMER_AUTOPILOT_LAUNCH").ok(),
+                    launch_id: resolved_launch_id,
                     module: main_module(),
                     scan: None,
                     watcher: None,
+                    canary: None,
                     shared: for_thread,
                 };
                 let listen = || {
@@ -869,6 +988,9 @@ impl LiveServer {
                 }
                 if let Some(mut w) = state.watcher.take() {
                     w.disarm();
+                }
+                if let Some(mut c) = state.canary.take() {
+                    let _ = c.disarm_all();
                 }
                 // Nothing the session held down stays down.
                 let _ = state.shared.play_status(true);
@@ -1015,6 +1137,7 @@ mod guarded_end_tests {
             module: (0, 0),
             scan: None,
             watcher: None,
+            canary: None,
             shared: Arc::new(Shared::default()),
         };
         let events = EventSink::default();

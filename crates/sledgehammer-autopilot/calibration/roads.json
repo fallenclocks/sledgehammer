@@ -35,6 +35,14 @@
       "note": "Unmeasured: no offline checker is run on the fixtures yet."
     },
     {
+      "kind": "live_canary",
+      "source": "fixture",
+      "source_name": "generated-twins/1",
+      "trials": 0,
+      "wrong": 0,
+      "note": "Unmeasured: no offline checker is run on the fixtures yet."
+    },
+    {
       "kind": "live_differential",
       "source": "fixture",
       "source_name": "generated-twins/1",

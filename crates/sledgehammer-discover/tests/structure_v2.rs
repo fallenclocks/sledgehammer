@@ -523,6 +523,97 @@ fn validation_rejects_all_negative_controls() {
 }
 
 #[test]
+fn structure_v2_accepts_pe_iat_callee_in_rdata_and_rejects_non_iat_rdata() {
+    let text_rva = section_rva(0);
+    let rdata_rva = section_rva(1);
+
+    let mut text = Blob::code(text_rva, 0x200);
+    // f0: mov eax, [rcx+0x10]; ret
+    let f0 = text.put(0x00, &[0x8B, 0x41, 0x10, 0xC3]);
+
+    // Build a real PE32+ static import directory + IAT slot in .rdata (non-executable).
+    let mut rdata = Blob::data(rdata_rva, 0x1000);
+    let dll_name_rva = rdata.put_cstr(0x200, "kernel32.dll");
+    let hint_name_rva = rdata.put(0x240, &[0x00, 0x00]);
+    rdata.put_cstr(0x242, "EnterCriticalSection");
+    let ilt_rva = rdata_rva + 0x280;
+    rdata.put_u64(0x280, u64::from(hint_name_rva));
+    rdata.put_u64(0x288, 0);
+    let iat_slot_rva = rdata_rva + 0x2A0;
+    rdata.put_u64(0x2A0, u64::from(hint_name_rva));
+    rdata.put_u64(0x2A8, 0);
+    let non_iat_rdata_rva = rdata.put_cstr(0x300, "not_an_import_slot");
+
+    let import_dir_rva = rdata_rva + 0x100;
+    rdata.put_u32(0x100, ilt_rva); // OriginalFirstThunk
+    rdata.put_u32(0x104, 0); // TimeDateStamp
+    rdata.put_u32(0x108, 0); // ForwarderChain
+    rdata.put_u32(0x10C, dll_name_rva); // Name
+    rdata.put_u32(0x110, iat_slot_rva); // FirstThunk (IAT)
+                                        // Null terminator descriptor at +0x114..+0x128 is already zeroed.
+
+    let bytes = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .data_directory(1, import_dir_rva, 40)
+        .build_file();
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    assert!(!image.is_code(u64::from(iat_slot_rva)));
+    assert!(image
+        .imports()
+        .expect("import table")
+        .slot_at(iat_slot_rva)
+        .is_some());
+
+    let make_batch = |callee_rva: u32| StructureBatch {
+        schema: STRUCTURE_V2_SCHEMA.to_owned(),
+        build: file_sha256(&bytes),
+        image_base: DEFAULT_IMAGE_BASE,
+        provider: "ghidra.pcode".to_owned(),
+        tool_version: "12.0.1".to_owned(),
+        jdk_version: "25.0.0".to_owned(),
+        exporter_sha256: "b".repeat(64),
+        settings: default_settings(&DecompileOptions::default()),
+        functions: vec![FunctionHypothesis {
+            entry_rva: f0,
+            status: FunctionStatus::Ok,
+            reason: None,
+            decompile_ms: Some(10),
+            signature: Some(FunctionSignatureHypothesis {
+                calling_convention: "__fastcall".to_owned(),
+                param_count: 0,
+                params: vec![],
+                return_storage: "void".to_owned(),
+                return_kind: "unknown".to_owned(),
+                return_size: 0,
+                mutates_memory: true,
+            }),
+            sites: vec![],
+            calls: vec![CallHypothesis {
+                site_rva: f0,
+                callee_rva: Some(callee_rva),
+                indirect: false,
+                arg_flows: vec![],
+            }],
+            limitations: vec![],
+        }],
+    };
+
+    // Valid IAT slot in .rdata passes both structure_v2 and object_graph validators.
+    let ok_batch = make_batch(iat_slot_rva);
+    ok_batch
+        .validate_against_image(&bytes, &image)
+        .expect("IAT slot in .rdata should be accepted as call callee");
+
+    // Arbitrary non-IAT .rdata address must still fail closed.
+    let bad_batch = make_batch(non_iat_rdata_rva);
+    let err = bad_batch
+        .validate_against_image(&bytes, &image)
+        .expect_err("non-IAT .rdata callee must be rejected");
+    assert!(err.contains("is not in an executable PE section"), "{err}");
+}
+
+#[test]
 fn indexed_provider_and_structure_query_v1_v2_compatibility() {
     let fx = build_test_exe();
     let image = PeImage::from_file_bytes(&fx.bytes).unwrap();

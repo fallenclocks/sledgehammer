@@ -194,6 +194,11 @@ pub struct Plan {
     /// client of the live link sends can turn it on.
     #[serde(default)]
     pub ai_session: bool,
+    /// Record scenario: optional per-launch Autopilot ownership marker written by
+    /// `selftest.ps1` from `SLEDGEHAMMER_AUTOPILOT_LAUNCH` so brokered launchers (Steam,
+    /// Store) preserve the launch handshake even when environment variables are dropped.
+    #[serde(default)]
+    pub autopilot_launch: Option<String>,
     /// An engine-pack hazard refuses discovery probes in this game: no recorder, live
     /// link or harvest may start. A plan that asks for the record scenario as well is
     /// invalid, so the core falls back to the default plan, which probes nothing.
@@ -232,6 +237,7 @@ impl Default for Plan {
             record_audio_sample_rate: default_record_audio_sample_rate(),
             record_save_dirs: Vec::new(),
             ai_session: false,
+            autopilot_launch: None,
             refuse_discovery_probes: false,
         }
     }
@@ -559,10 +565,14 @@ mod tests {
 
     #[test]
     fn an_ai_session_is_a_recording_with_a_time_limit() {
-        let plan = Plan::parse(r#"{"scenario":"record","ai_session":true,"record_seconds":1200}"#)
-            .unwrap();
+        let plan = Plan::parse(
+            r#"{"scenario":"record","ai_session":true,"record_seconds":1200,"autopilot_launch":"launch-marker-123"}"#,
+        )
+        .unwrap();
         assert!(plan.ai_session);
+        assert_eq!(plan.autopilot_launch.as_deref(), Some("launch-marker-123"));
         assert!(!Plan::default().ai_session);
+        assert_eq!(Plan::default().autopilot_launch, None);
         assert!(!Plan::parse(r#"{"scenario":"record"}"#).unwrap().ai_session);
     }
 

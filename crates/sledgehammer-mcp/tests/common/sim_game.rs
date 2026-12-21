@@ -583,6 +583,20 @@ pub struct SimState {
     pub trouble: Trouble,
     /// The money a deaf screen keeps showing.
     pub shown: Option<i32>,
+    /// Currently armed passive function canaries (AP-17).
+    pub canary_armed: Vec<u32>,
+    /// Accumulated hit counts per armed canary RVA.
+    pub canary_hits: std::collections::BTreeMap<u32, u64>,
+    /// Whether the pre-window reset read has occurred since arming or the last post-window read.
+    canary_primed: bool,
+    /// Extra `(action, rva)` hits injected during `play` for testing rival ties / shared dispatchers.
+    pub canary_extra_runs: Vec<(String, u32)>,
+    /// Hits added to each armed `exe.background` function on each post-window `canary_read`.
+    pub canary_background_hits: u64,
+    /// When true, `canary_disarm` fails to confirm disarm (tests stop-flag latch).
+    pub canary_disarm_fails: bool,
+    /// When true, the first `play` while canaries are armed switches the screen to `alert` (hazard).
+    pub canary_hazard_on_play: bool,
     trace_dir: PathBuf,
     trace_stem: String,
     /// The fake launcher's control folder: `end` there makes it exit; it writes
@@ -626,6 +640,13 @@ impl SimState {
             writes: 0,
             trouble: Trouble::None,
             shown: None,
+            canary_armed: Vec::new(),
+            canary_hits: std::collections::BTreeMap::new(),
+            canary_primed: false,
+            canary_extra_runs: Vec::new(),
+            canary_background_hits: 60,
+            canary_disarm_fails: false,
+            canary_hazard_on_play: false,
             trace_dir,
             trace_stem,
             launcher,
@@ -670,6 +691,9 @@ impl SimState {
         self.shop_opens = 0;
         self.writes = 0;
         self.shown = None;
+        self.canary_armed.clear();
+        self.canary_hits.clear();
+        self.canary_primed = false;
         self.put(self.money_addr(), START_MONEY);
         if self.opts.display_copy {
             self.put(self.display_addr(), START_MONEY);
@@ -884,6 +908,7 @@ impl SimState {
             "module_base": format!("{:#x}", 0x1_4000_0000u64 + u64::from(self.generation) * 0x100_0000),
             "exe_sha256": self.exe.sha256,
             "watching": !self.specs.is_empty(),
+            "canary_armed": self.canary_armed.len(),
             "session": {
                 "attachment_id": self.generation.to_string(),
                 "input": true, "held": false, "trace": self.trace(), "t_ms": self.clock,
@@ -972,6 +997,24 @@ impl SimState {
                     } else {
                         Vec::new()
                     };
+                    if !self.canary_armed.is_empty() {
+                        for &rva in &runs {
+                            if let Some(slot) = self.canary_hits.get_mut(&rva) {
+                                *slot += 1;
+                            }
+                        }
+                        for (act, rva) in &self.canary_extra_runs {
+                            if act == &action {
+                                if let Some(slot) = self.canary_hits.get_mut(rva) {
+                                    *slot += 1;
+                                }
+                            }
+                        }
+                        if self.canary_hazard_on_play {
+                            self.screen = "alert";
+                            self.canary_hazard_on_play = false;
+                        }
+                    }
                     self.marks.push(Mark {
                         t: started + at,
                         action: action.clone(),
@@ -1105,6 +1148,72 @@ impl SimState {
                 self.specs.clear();
                 Ok(json!({ "armed": 0 }))
             }
+            "canary_arm" => {
+                let rvas: Vec<u32> = field("rvas")
+                    .as_array()
+                    .ok_or("canary_arm expects rvas array")?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| "canary_arm rva must be u32".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if rvas.is_empty() || rvas.len() > 4 {
+                    return Err("canary_arm takes 1..=4 RVAs".into());
+                }
+                self.canary_armed = rvas.clone();
+                self.canary_hits.clear();
+                for &rva in &rvas {
+                    self.canary_hits.insert(rva, 0);
+                }
+                self.canary_primed = false;
+                Ok(json!({ "armed": rvas.len(), "rvas": rvas }))
+            }
+            "canary_read" => {
+                if self.canary_armed.is_empty() {
+                    return Err("no canaries armed".into());
+                }
+                let reset = req.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                let priming = !self.canary_primed && reset;
+                if priming {
+                    self.canary_primed = true;
+                    for v in self.canary_hits.values_mut() {
+                        *v = 0;
+                    }
+                } else {
+                    for &bg in &self.exe.background {
+                        if let Some(slot) = self.canary_hits.get_mut(&bg) {
+                            *slot = slot.saturating_add(self.canary_background_hits);
+                        }
+                    }
+                    if reset {
+                        self.canary_primed = false;
+                    }
+                }
+                let counts: Vec<Value> = self
+                    .canary_armed
+                    .iter()
+                    .map(|&rva| {
+                        let hits = if reset {
+                            self.canary_hits.insert(rva, 0).unwrap_or(0)
+                        } else {
+                            self.canary_hits.get(&rva).copied().unwrap_or(0)
+                        };
+                        json!({ "rva": rva, "hits": hits })
+                    })
+                    .collect();
+                Ok(json!({ "counts": counts }))
+            }
+            "canary_disarm" => {
+                if self.canary_disarm_fails {
+                    return Err("simulated disarm failure".into());
+                }
+                self.canary_armed.clear();
+                self.canary_hits.clear();
+                self.canary_primed = false;
+                Ok(json!({ "armed": 0 }))
+            }
             "hits" => {
                 if !self.watched_once {
                     return Err("nothing watched yet".into());
@@ -1118,6 +1227,9 @@ impl SimState {
             }
             "guarded_end" => {
                 self.ended = true;
+                self.canary_armed.clear();
+                self.canary_hits.clear();
+                self.canary_primed = false;
                 self.ended_with.push((self.generation, self.money()));
                 fs::create_dir_all(&self.launcher).map_err(|e| e.to_string())?;
                 fs::write(self.launcher.join("end"), b"").map_err(|e| e.to_string())?;

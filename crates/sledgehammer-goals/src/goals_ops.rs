@@ -1917,6 +1917,12 @@ impl GoalWorkspace {
                 // This code path ran the decompile, so it attests the receipt itself.
                 let attested_by =
                     Attestation::tool(tool_names::DECOMPILE, env!("CARGO_PKG_VERSION"))?;
+                let target_value = self
+                    .catalog
+                    .get(gid)
+                    .and_then(|g| g.candidate.as_ref())
+                    .and_then(|c| c.rva)
+                    .or(Some(parsed.rva));
                 let ev_item = EvidenceItem {
                     id: evidence_id.clone(),
                     kind: EvidenceKind::GhidraPcode,
@@ -1925,7 +1931,7 @@ impl GoalWorkspace {
                     source_ref: source_ref.clone(),
                     build: self.build.clone(),
                     project_revision: Some(self.revision.clone()),
-                    target_value: Some(parsed.rva),
+                    target_value,
                     stale: false,
                     attested_by: Some(attested_by.clone()),
                 };

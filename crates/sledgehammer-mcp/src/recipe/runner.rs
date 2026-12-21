@@ -39,6 +39,7 @@ use crate::goals_server::GoalsServer;
 // The action hunt's steps (AP-14), in a file of their own beside this one.
 #[path = "action.rs"]
 mod action;
+mod canary;
 mod harvest;
 mod mutate;
 
@@ -459,8 +460,9 @@ impl Runner<'_> {
 
     /// The whole recipe: the first pass, then the steps from the watch on.
     fn all(&mut self) -> Result<(), Stop> {
-        // A recipe of harvest steps starts its own game and reads no screen.
-        if !self.recipe.is_harvest() {
+        // Harvest steps start their own game; cadence-only canary steps send no input
+        // and need no screen navigation or vision read.
+        if !self.recipe.is_harvest() && !self.recipe.is_cadence_only() {
             self.begin_pass()?;
         }
         let steps = self.recipe.steps.clone();
@@ -605,6 +607,35 @@ impl Runner<'_> {
             Step::Harvest {} => self.harvest_step(path, s)?,
             Step::Mutate { addr, test, ty } => {
                 let found = self.mutate(path, s, addr.as_deref(), test.as_ref(), *ty)?;
+                self.note(path, s, found);
+            }
+            Step::Canary {
+                candidate_rva,
+                rivals,
+                mode,
+                action,
+                after_action,
+                competing,
+                expect_screen,
+                repeats,
+                window_ms,
+                min_hits,
+                max_hits,
+            } => {
+                let params = canary::CanaryParams {
+                    candidate_rva: *candidate_rva,
+                    rivals,
+                    mode: *mode,
+                    action: action.as_deref(),
+                    after_action: after_action.as_deref(),
+                    competing,
+                    expect_screen: expect_screen.as_deref(),
+                    repeats: *repeats,
+                    window_ms: *window_ms,
+                    min_hits: *min_hits,
+                    max_hits: *max_hits,
+                };
+                let found = self.canary(path, s, &params)?;
                 self.note(path, s, found);
             }
         }

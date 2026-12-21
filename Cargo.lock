@@ -845,6 +845,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sledgehammer-discover",
+ "sledgehammer-hook",
  "sledgehammer-io",
  "sledgehammer-scan",
  "sledgehammer-seh",

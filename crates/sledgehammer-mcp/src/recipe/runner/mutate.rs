@@ -591,7 +591,7 @@ impl Runner<'_> {
     }
 
     /// Read only during a trial. The driver must not end the session until rollback.
-    fn guard_failed(&mut self) -> bool {
+    pub(super) fn guard_failed(&mut self) -> bool {
         if !self
             .server
             .autopilot

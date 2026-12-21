@@ -14,6 +14,8 @@ use crate::memscan::{Filter, ValueType};
 
 /// Most frames kept per watchpoint hit.
 pub const HIT_FRAMES: usize = 8;
+/// Most simultaneous passive function canaries armed over the live link.
+pub const MAX_CANARIES: usize = 4;
 /// Longest script one `play` request may carry: an action or a short sequence, never
 /// an unattended hour.
 pub const MAX_LIVE_PLAY_MS: u64 = 10 * 60 * 1000;
@@ -97,6 +99,21 @@ pub enum Request {
     Hits,
     /// Disarms the watchpoints (the hits stay readable).
     Unwatch,
+    /// Arms passive read-only hit-counting canaries on up to [`MAX_CANARIES`]
+    /// executable game-module RVAs (replacing any previously armed set).
+    CanaryArm {
+        /// Unique executable RVAs inside the main game module (`1..=MAX_CANARIES`).
+        rvas: Vec<u32>,
+    },
+    /// Reads the current hit counts of all armed canaries, optionally resetting
+    /// the counters atomically to zero.
+    CanaryRead {
+        /// When true, atomically swap each counter back to zero as it is read.
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Disarms all armed function canaries and restores every original prologue.
+    CanaryDisarm,
     /// Reads the game's registries from its descriptor objects: objects behind a
     /// vtable of the game module, grouped by vtable, read as name and function or
     /// name and offset (`sledgehammer_discover::live_registry`).
@@ -223,4 +240,13 @@ pub struct WatchState {
     pub rearmed: u64,
     /// Slots disarmed because they were hit too often (a value written every frame).
     pub over_budget: Vec<usize>,
+}
+
+/// One passive function canary's hit count since arming or the previous reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryCount {
+    /// Function RVA inside the main game module.
+    pub rva: u32,
+    /// Number of times this function was entered during the window.
+    pub hits: u64,
 }

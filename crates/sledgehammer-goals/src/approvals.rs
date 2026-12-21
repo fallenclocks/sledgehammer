@@ -104,6 +104,9 @@ pub enum ReplicationStrategy {
     /// A test value written to the live game, seen on screen, and restored
     /// (`run_recipe` `mutate`): the address holds what the screen shows.
     LiveMutation,
+    /// Passive function-entry canary confirming differential or cadence firing
+    /// against negative controls and rivals (`run_recipe` `canary`).
+    LiveCanary,
     /// Other bounded falsification check documented with its command and cited evidence.
     CustomProbe,
 }
@@ -121,6 +124,7 @@ impl ReplicationStrategy {
             Self::LiveActionTrace => "live_action_trace",
             Self::LiveRegistryPack => "live_registry_pack",
             Self::LiveMutation => "live_mutation",
+            Self::LiveCanary => "live_canary",
             Self::CustomProbe => "custom_probe",
         }
     }
@@ -139,9 +143,10 @@ impl ReplicationStrategy {
             "live_action_trace" | "action_trace" | "trace" => Ok(Self::LiveActionTrace),
             "live_registry_pack" | "live_registry" | "live_pack" => Ok(Self::LiveRegistryPack),
             "live_mutation" | "mutation" => Ok(Self::LiveMutation),
+            "live_canary" | "canary" => Ok(Self::LiveCanary),
             "custom_probe" | "custom" => Ok(Self::CustomProbe),
             other => Err(format!(
-                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, live_mutation, or custom_probe)"
+                "unknown replication strategy '{other}' (expected ghidra_pcode, struct_slice, orthogonal_signature, rival_elimination, live_watchpoint, live_action_trace, live_registry_pack, live_mutation, live_canary, or custom_probe)"
             )),
         }
     }
@@ -884,6 +889,10 @@ pub fn judge_goal(
                 "evidence:{}",
                 evidence_kind_word(EvidenceKind::LiveDifferential)
             )),
+            ReplicationStrategy::LiveCanary => Some(format!(
+                "evidence:{}",
+                evidence_kind_word(EvidenceKind::LiveCanary)
+            )),
             ReplicationStrategy::OrthogonalSignature => signature_road.clone(),
             _ => None,
         };
@@ -1019,6 +1028,7 @@ pub fn judge_goal(
                     | ReplicationStrategy::LiveWatchpoint
                     | ReplicationStrategy::LiveActionTrace
                     | ReplicationStrategy::LiveMutation
+                    | ReplicationStrategy::LiveCanary
             )
         })
         .collect();
@@ -1957,6 +1967,11 @@ fn observation_matches(goal: &Goal, ev: &EvidenceItem) -> bool {
                 && ev.id == format!("trace-heldout:{}:0x{target:X}", goal.id)
                 && ev.source_ref == format!("fn:0x{target:08X}")
         }
+        EvidenceKind::LiveCanary => {
+            goal.kind == TargetKind::Function
+                && ev.id == format!("canary:{}:0x{target:X}", goal.id)
+                && ev.source_ref == format!("canary:fn:0x{target:08X}")
+        }
         EvidenceKind::LiveWatchpoint => {
             let writer = match goal.kind {
                 TargetKind::FieldOffset => cand.fn_rva,
@@ -1994,18 +2009,28 @@ fn evidence_is_for_candidate(goal: &Goal, ev: &EvidenceItem) -> bool {
     if ev.target_value.is_some_and(|v| v != cand_rva) {
         return false;
     }
-    if cand.kind != TargetKind::FieldOffset || ev.stance != EvidenceStance::Supporting {
+    if ev.stance != EvidenceStance::Supporting {
         return true;
     }
-    cited_function(&ev.source_ref).is_none_or(|f| cand.fn_rva == Some(f))
+    if cand.kind == TargetKind::FieldOffset {
+        return cited_function(&ev.source_ref).is_none_or(|f| cand.fn_rva == Some(f));
+    }
+    if ev.kind == EvidenceKind::GhidraPcode && cand.kind != TargetKind::Function {
+        return cited_function(&ev.source_ref).is_none_or(|f| cand.fn_rva == Some(f));
+    }
+    true
 }
 
-/// The function a source reference cites: `fn:0x<rva>` or `watchpoint:fn:0x<rva>@0x<insn>`.
+/// The function a source reference cites: `fn:0x<rva>`, `structure_v2:0x<rva>`,
+/// `canary:fn:0x<rva>`, or `watchpoint:fn:0x<rva>@0x<insn>`.
 fn cited_function(source_ref: &str) -> Option<u32> {
     let rest = source_ref
         .strip_prefix("watchpoint:")
-        .unwrap_or(source_ref)
-        .strip_prefix("fn:0x")?;
+        .or_else(|| source_ref.strip_prefix("canary:"))
+        .unwrap_or(source_ref);
+    let rest = rest
+        .strip_prefix("fn:0x")
+        .or_else(|| rest.strip_prefix("structure_v2:0x"))?;
     let hex = rest.split_once('@').map_or(rest, |(f, _)| f);
     u32::from_str_radix(hex, 16).ok()
 }
@@ -2096,6 +2121,7 @@ fn evidence_kind_word(kind: EvidenceKind) -> &'static str {
         EvidenceKind::LivePackAgreement => "live_pack_agreement",
         EvidenceKind::LiveRegistry => "live_registry",
         EvidenceKind::LiveDifferential => "live_differential",
+        EvidenceKind::LiveCanary => "live_canary",
     }
 }
 

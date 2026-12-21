@@ -39,6 +39,9 @@ use crate::goals::{EvidenceStance, Goal, GoalCandidate};
 const MAX_RIVALS: usize = 8;
 /// Most anchors one rival-elimination run compares.
 const MAX_ANCHORS: usize = 64;
+/// Minimum caller fan-in for a stringless function to be treated as a ubiquitous
+/// runtime/CRT utility hub and skipped during automatic rival discovery.
+const UBIQUITOUS_HUB_MIN_CALLERS: usize = 256;
 /// Longest summary the tools write (the record allows 600).
 const SUMMARY_CHARS: usize = 580;
 
@@ -122,9 +125,9 @@ impl Profile {
             .iter()
             .cloned()
             .map(Anchor::Str)
-            .chain(self.callers.iter().copied().map(Anchor::Caller))
             .chain(self.callees.iter().copied().map(Anchor::Callee))
             .chain(self.globals.iter().copied().map(Anchor::Global))
+            .chain(self.callers.iter().copied().map(Anchor::Caller))
             .collect()
     }
 }
@@ -264,12 +267,11 @@ impl GoalWorkspace {
     }
 
     /// The function a goal's candidate belongs to: the candidate itself for a function goal,
-    /// the writer function of a field goal.
+    /// or the owning/accessor function (`fn_rva`) for a field, data, or vtable goal.
     fn subject_function(cand: &GoalCandidate, rva: u32) -> Option<u32> {
         match cand.kind {
             TargetKind::Function => Some(rva),
-            TargetKind::FieldOffset => cand.fn_rva,
-            _ => None,
+            TargetKind::FieldOffset | TargetKind::Data | TargetKind::Vtable => cand.fn_rva,
         }
     }
 
@@ -280,16 +282,16 @@ impl GoalWorkspace {
         rva: u32,
     ) -> Result<ReplicationReport, String> {
         let strategy = ReplicationStrategy::GhidraPcode;
-        if cand.kind != TargetKind::Function {
+        let Some(target_fn) = Self::subject_function(cand, rva) else {
             return Ok(not_available(
                 &goal.id,
                 strategy,
                 format!(
-                    "P-Code applies to function goals; this goal is a {}",
+                    "P-Code applies to function goals or candidates with an owning fn_rva; this goal is a {} with no fn_rva",
                     cand.kind.as_str()
                 ),
             ));
-        }
+        };
         if let Err(why) =
             sledgehammer_index::ghidra::resolve_ready_toolchain(self.tools_dir.as_deref())
         {
@@ -300,7 +302,7 @@ impl GoalWorkspace {
             ));
         }
         let before = read_replications(&self.project_dir)?.len();
-        self.decompile_target(&json!({ "rva": format!("0x{rva:X}"), "goal_id": goal.id }))?;
+        self.decompile_target(&json!({ "rva": format!("0x{target_fn:X}"), "goal_id": goal.id }))?;
         let attempt = read_replications(&self.project_dir)?
             .into_iter()
             .skip(before)
@@ -796,9 +798,23 @@ impl GoalWorkspace {
                 }
             }
         }
+        let is_auto_rival_noise = |f: u32| -> bool {
+            if self.library_labels.contains_key(&f) {
+                return true;
+            }
+            if strings_by_fn.get(&f).is_some_and(|s| !s.is_empty()) {
+                return false;
+            }
+            let fan_in = self.callers_by_rva.get(&f).map_or(0, Vec::len);
+            fan_in >= UBIQUITOUS_HUB_MIN_CALLERS
+                && fan_in >= mine.callers.len().max(1).saturating_mul(2)
+        };
         let mut ranked: Vec<(u32, usize)> = shared.into_iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         for (f, _) in ranked {
+            if is_auto_rival_noise(f) {
+                continue;
+            }
             add(f, &mut rivals);
         }
 

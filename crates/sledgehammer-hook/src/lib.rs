@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 pub mod callsite;
+pub mod canary;
 pub mod ledger;
 pub mod relay;
 pub mod vtable;
@@ -36,6 +37,12 @@ use std::fmt;
 pub use callsite::windows_code_protect;
 pub use callsite::{
     compute_rel32, find_nth_e8_call, CallSiteInfo, CodeProtectFn, IntraFuncCallSiteHook,
+};
+#[cfg(windows)]
+pub use canary::CanaryBank;
+pub use canary::{
+    counter_addr, encode_canary_stub, trampoline_addr, CANARY_PAGE, CANARY_SLOTS_PER_BLOCK,
+    CANARY_STUB, CANARY_STUB_LEN, COUNTER_DISP, MAX_CANARIES, TRAMPOLINE_DISP,
 };
 pub use ledger::{patch_ledger, PatchLedger, PatchRecord, PatchState, MAX_LEDGER_ENTRIES};
 #[cfg(windows)]

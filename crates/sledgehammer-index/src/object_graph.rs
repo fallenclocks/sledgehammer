@@ -2674,6 +2674,7 @@ fn validate_batch_mapped_sections(
             ));
         }
     }
+    let imports = image.imports();
     for func in &batch.functions {
         if func.status == FunctionStatus::Ok && !image.is_code(u64::from(func.entry_rva)) {
             return Err(format!(
@@ -2723,9 +2724,12 @@ fn validate_batch_mapped_sections(
                 ));
             }
             if let Some(callee) = call.callee_rva {
-                if !image.is_code(u64::from(callee)) {
+                let is_iat_slot = imports
+                    .as_ref()
+                    .is_some_and(|table| table.slot_at(callee).is_some());
+                if !image.is_code(u64::from(callee)) && !is_iat_slot {
                     return Err(format!(
-                        "call callee 0x{:X} at site 0x{:X} in function 0x{:X} is not in an executable PE section",
+                        "call callee 0x{:X} at site 0x{:X} in function 0x{:X} is not in an executable PE section or PE import table",
                         callee, call.site_rva, func.entry_rva
                     ));
                 }
