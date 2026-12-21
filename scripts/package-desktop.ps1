@@ -91,7 +91,7 @@ try {
     $start = 'Open the offline Ledger lab.'
     if ($IncludeExample) {
         $example = Join-Path $dest 'example'
-        $options = @('--release', '--bin-dir', $ReleaseDir, '--example-out', $example)
+        $options = @('--bin-dir', $ReleaseDir, '--example-out', $example)
         if ($FableExt) { $options += @('--fable-ext', $FableExt) }
         python (Join-Path $PSScriptRoot 'check-workbench.py') @options
         if ($LASTEXITCODE) { throw 'Synthetic patch example failed.' }

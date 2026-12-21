@@ -99,7 +99,7 @@ jobs:
         shell: pwsh
         run: |
           try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo"
           } catch {
             Write-Host "::notice::Skipped Defender exclusion: $_"
           }
@@ -439,7 +439,7 @@ jobs:
         shell: pwsh
         run: |
           try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo"
           } catch {
             Write-Host "::notice::Skipped Defender exclusion: $_"
           }
@@ -771,7 +771,7 @@ jobs:
 
   desktop:
     name: Developer Desktop (Windows x64)
-    needs: [changes, content-guard, release-guard]
+    needs: [changes, content-guard]
     if: needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     steps:
@@ -780,7 +780,7 @@ jobs:
         shell: pwsh
         run: |
           try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo"
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo"
           } catch {
             Write-Host "::notice::Skipped Defender exclusion: $_"
           }

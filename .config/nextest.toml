@@ -1,0 +1,5 @@
+# Avoid oversubscribing 4-vCPU CI runners when heavy multi-threaded cut-and-resume
+# tests run alongside other tests under cargo-nextest.
+[[profile.default.overrides]]
+filter = 'test(cut_after_any_journal_line) | test(cut_at_any_line) | test(killed_at_any_step)'
+threads-required = 2

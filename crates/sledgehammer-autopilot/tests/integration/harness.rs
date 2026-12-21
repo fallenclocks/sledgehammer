@@ -251,8 +251,13 @@ fn a_run_cut_at_any_line_resumes_to_the_same_result() {
                 .map(move |torn| CrashAt { seq, torn })
         })
         .collect();
+    let cap = if std::env::var_os("NEXTEST").is_some() {
+        2
+    } else {
+        8
+    };
     let workers = std::thread::available_parallelism()
-        .map_or(2, |n| n.get().min(8))
+        .map_or(2, |n| n.get().min(cap))
         .min(cases.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
