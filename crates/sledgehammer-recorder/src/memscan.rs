@@ -235,17 +235,31 @@ impl Scanner {
     /// # Errors
     /// The filter compares with a previous scan.
     pub fn first(&mut self, mem: &dyn Memory, filter: Filter) -> Result<ScanReport, ScanError> {
+        self.first_in_range(mem, filter, None)
+    }
+
+    /// Scans `mem` for values that pass `filter`, optionally restricted to addresses in
+    /// `[lo, hi)` (for fast locality-first scans around a known object or heap cluster).
+    ///
+    /// # Errors
+    /// The filter compares with a previous scan.
+    pub fn first_in_range(
+        &mut self,
+        mem: &dyn Memory,
+        filter: Filter,
+        range: Option<(u64, u64)>,
+    ) -> Result<ScanReport, ScanError> {
         if filter.compares() {
             return Err(ScanError::NeedsBefore);
         }
-        self.addrs = Vec::with_capacity(1 << 16);
-        self.values = Vec::with_capacity(1 << 16);
+        self.addrs = Vec::with_capacity(1 << 12);
+        self.values = Vec::with_capacity(1 << 12);
         self.started = true;
         let size = self.ty.size();
         let mut report = ScanReport::default();
         let mut buf = vec![0u8; CHUNK];
         let exclude = mem.exclude();
-        'regions: for (base, len) in mem.regions() {
+        'regions: for (base, len) in clipped_regions(&mem.regions(), range, size) {
             let mut off = 0usize;
             while off < len {
                 let n = (len - off).min(CHUNK);
@@ -294,6 +308,108 @@ impl Scanner {
         }
         report.candidates = self.addrs.len();
         Ok(report)
+    }
+
+    /// Runs multiple independent first scans in a **single** pass over memory, avoiding
+    /// repeated full-RAM reads when several HUD stats are visible at once.
+    ///
+    /// # Errors
+    /// Any query uses a filter that compares with a previous scan.
+    pub fn first_batch(
+        mem: &dyn Memory,
+        queries: &[(ValueType, Filter, f64)],
+        range: Option<(u64, u64)>,
+    ) -> Result<Vec<(Self, ScanReport)>, ScanError> {
+        for &(_, filter, _) in queries {
+            if filter.compares() {
+                return Err(ScanError::NeedsBefore);
+            }
+        }
+        let mut results: Vec<(Self, ScanReport)> = queries
+            .iter()
+            .map(|&(ty, _, tol)| {
+                let mut s = Self::new(ty, tol);
+                s.started = true;
+                (s, ScanReport::default())
+            })
+            .collect();
+        if results.is_empty() {
+            return Ok(results);
+        }
+
+        let mut buf = vec![0u8; CHUNK];
+        let exclude = mem.exclude();
+        let mut own_spans: Vec<(u64, u64)> = Vec::with_capacity(1 + results.len() * 2);
+        // Align clipped regions to 1 byte here and align per-scanner inside each chunk so
+        // mixed-width queries (e.g. i32 + f64 + u8) stay exact.
+        'regions: for (base, len) in clipped_regions(&mem.regions(), range, 1) {
+            let mut off = 0usize;
+            while off < len {
+                if results.iter().all(|(_, r)| r.capped) {
+                    break 'regions;
+                }
+                let n = (len - off).min(CHUNK);
+                let at = base + off as u64;
+                off += n;
+                if exclude
+                    .iter()
+                    .any(|&(lo, hi)| at < hi && at + n as u64 > lo)
+                {
+                    continue;
+                }
+                if !mem.read(at, &mut buf[..n]) {
+                    continue;
+                }
+                own_spans.clear();
+                own_spans.push(span_of(&buf));
+                for (s, _) in &results {
+                    own_spans.push(span_of(&s.addrs));
+                    own_spans.push(span_of(&s.values));
+                }
+                let chunk_end = at + n as u64;
+                let check_own = own_spans.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
+
+                for ((s, report), &(_, filter, _)) in results.iter_mut().zip(queries) {
+                    if report.capped {
+                        continue;
+                    }
+                    report.bytes_read += n as u64;
+                    let size = s.ty.size();
+                    let rem = (at as usize) % size;
+                    let start = if rem == 0 { 0 } else { size - rem };
+                    if start >= n {
+                        continue;
+                    }
+                    let slice = &buf[start..n];
+                    let slice_at = at + start as u64;
+                    if !check_own
+                        && s.scan_chunk_fast(slice, slice_at, filter, &[(0, 0); 3], false, report)
+                    {
+                        continue;
+                    }
+                    let mut i = 0usize;
+                    while i + size <= slice.len() {
+                        let v = s.ty.decode(&slice[i..]);
+                        let a = slice_at + i as u64;
+                        if filter.keeps(v, v, s.tolerance)
+                            && (!check_own || !own_spans.iter().any(|&(lo, hi)| a >= lo && a < hi))
+                        {
+                            if s.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                break;
+                            }
+                            s.addrs.push(a);
+                            s.values.push(v);
+                        }
+                        i += size;
+                    }
+                }
+            }
+        }
+        for (s, report) in &mut results {
+            report.candidates = s.addrs.len();
+        }
+        Ok(results)
     }
 
     /// Re-reads every candidate and keeps those that pass `filter`.
@@ -487,6 +603,36 @@ fn range_i32(lo: f64, hi: f64) -> Option<(i32, i32)> {
     Some((lo_c as i32, hi_c as i32))
 }
 
+fn clipped_regions(
+    regions: &[(u64, usize)],
+    range: Option<(u64, u64)>,
+    align: usize,
+) -> Vec<(u64, usize)> {
+    let Some((lo, hi)) = range else {
+        return regions.to_vec();
+    };
+    if lo >= hi {
+        return Vec::new();
+    }
+    let align_u64 = align.max(1) as u64;
+    let mut out = Vec::new();
+    for &(base, len) in regions {
+        let region_end = base.saturating_add(len as u64);
+        let mut start = base.max(lo);
+        let rem = start % align_u64;
+        if rem != 0 {
+            start = start.saturating_add(align_u64 - rem);
+        }
+        let end = region_end.min(hi);
+        if start < end {
+            if let Ok(span) = usize::try_from(end - start) {
+                out.push((start, span));
+            }
+        }
+    }
+    out
+}
+
 fn span_of<T>(v: &Vec<T>) -> (u64, u64) {
     let lo = v.as_ptr() as u64;
     (lo, lo + (v.capacity() * std::mem::size_of::<T>()) as u64)
@@ -576,5 +722,71 @@ mod tests {
 
         let r = s.first(&mem, Filter::Exact(f64::NAN)).unwrap();
         assert_eq!(r.candidates, 0);
+    }
+
+    #[test]
+    fn first_in_range_restricts_scan_to_locality_window() {
+        let mut reg_a = vec![0u8; 4096];
+        let mut reg_b = vec![0u8; 4096];
+        reg_a[0x40..0x44].copy_from_slice(&77i32.to_le_bytes());
+        reg_b[0x80..0x84].copy_from_slice(&77i32.to_le_bytes());
+        let mem = BufferMemory {
+            regions: vec![(0x10_0000, reg_a), (0x50_0000, reg_b)],
+        };
+
+        let mut s = Scanner::new(ValueType::I32, 0.01);
+        let r = s
+            .first_in_range(&mem, Filter::Exact(77.0), Some((0x50_0000, 0x50_0400)))
+            .unwrap();
+        assert_eq!(r.candidates, 1);
+        assert_eq!(r.bytes_read, 0x400);
+        assert_eq!(s.candidates(0, 4)[0].addr, 0x50_0080);
+    }
+
+    #[test]
+    fn first_batch_scans_multiple_types_in_one_memory_pass() {
+        use std::cell::Cell;
+
+        struct CountingMemory {
+            inner: BufferMemory,
+            reads: Cell<usize>,
+        }
+        impl Memory for CountingMemory {
+            fn regions(&self) -> Vec<(u64, usize)> {
+                self.inner.regions()
+            }
+            fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.read(addr, buf)
+            }
+        }
+
+        let mut bytes = vec![0u8; 256];
+        bytes[0x10..0x14].copy_from_slice(&100.0f32.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&30i32.to_le_bytes());
+        bytes[0x40..0x44].copy_from_slice(&4250i32.to_le_bytes());
+        let mem = CountingMemory {
+            inner: BufferMemory {
+                regions: vec![(0x20_0000, bytes)],
+            },
+            reads: Cell::new(0),
+        };
+
+        let out = Scanner::first_batch(
+            &mem,
+            &[
+                (ValueType::F32, Filter::Exact(100.0), 0.01),
+                (ValueType::I32, Filter::Exact(30.0), 0.0),
+                (ValueType::I32, Filter::Range(4000.0, 4500.0), 0.0),
+            ],
+            None,
+        )
+        .unwrap();
+        // Three distinct queries, ONE memory read.
+        assert_eq!(mem.reads.get(), 1);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0.candidates(0, 4)[0].addr, 0x20_0010);
+        assert_eq!(out[1].0.candidates(0, 4)[0].addr, 0x20_0024);
+        assert_eq!(out[2].0.candidates(0, 4)[0].addr, 0x20_0040);
     }
 }

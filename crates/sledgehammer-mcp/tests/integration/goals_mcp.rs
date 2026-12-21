@@ -2132,3 +2132,102 @@ fn run_replication_records_a_tool_checked_attempt_and_an_agent_cannot_write_one(
         "{roads:?}"
     );
 }
+
+#[test]
+fn function_inspect_clusters_code_neighbors_and_propagate_leads_flows_types_with_redaction() {
+    let tp = build_test_project();
+
+    // 1. Local-context mode: .text neighbors + sample_strings + explicit seed propagation.
+    let mut cfg = GoalsConfig::offline(tp.project_dir.clone());
+    cfg.exe_path = Some(tp.exe_path.clone());
+    let mut server = GoalsServer::open(cfg).unwrap();
+    assert!(OFFLINE_TOOL_NAMES.contains(&"propagate_leads"));
+    assert!(server.advertises("propagate_leads"));
+
+    let inspected = call_ok(
+        &mut server,
+        "function_inspect",
+        json!({ "rva": format!("0x{:X}", tp.fn_helper) }),
+    );
+    let neighbors = inspected["code_neighbors"]
+        .as_array()
+        .expect("code_neighbors array");
+    let map_rva = format!("0x{:X}", tp.fn_map_open);
+    let player_rva = format!("0x{:X}", tp.fn_player_update);
+    let prev = neighbors
+        .iter()
+        .find(|n| n["rva"] == map_rva)
+        .expect("fn_map_open neighbor before fn_helper");
+    assert_eq!(prev["slot_offset"], -1, "{prev}");
+    assert!(prev["delta_bytes"].as_i64().unwrap() < 0, "{prev}");
+    assert!(
+        prev["sample_strings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "OpenWorldMapDialog"),
+        "{prev}"
+    );
+    let next = neighbors
+        .iter()
+        .find(|n| n["rva"] == player_rva)
+        .expect("fn_player_update neighbor after fn_helper");
+    assert_eq!(next["slot_offset"], 1, "{next}");
+    assert!(next["delta_bytes"].as_i64().unwrap() > 0, "{next}");
+    assert!(inspected["related_functions"].is_array(), "{inspected}");
+
+    // Seed WorldMapManager on fn_map_open -> flows RCX to fn_helper at hop 1.
+    let prop = call_ok(
+        &mut server,
+        "propagate_leads",
+        json!({
+            "seed_rva": map_rva,
+            "seed_type": "WorldMapManager",
+            "max_hops": 1,
+            "save_leads": false
+        }),
+    );
+    assert_eq!(prop["verified"], false, "{prop}");
+    assert_eq!(prop["catalog_leads_written"], 0, "{prop}");
+    let helper_rva = format!("0x{:X}", tp.fn_helper);
+    let leads = prop["leads"].as_array().expect("leads array");
+    let found = leads
+        .iter()
+        .find(|l| l["fn_rva"] == helper_rva)
+        .expect("fn_helper propagated from fn_map_open");
+    assert_eq!(found["type_name"], "WorldMapManager", "{found}");
+    assert_eq!(found["hop"], 1, "{found}");
+    assert_eq!(found["direction"], "caller_to_callee", "{found}");
+
+    // 2. Redacted mode: omits sample_strings on neighbors and refuses raw seed_type.
+    let mut rcfg = GoalsConfig::offline(tp.project_dir.clone());
+    rcfg.exe_path = Some(tp.exe_path.clone());
+    rcfg.redact = true;
+    let mut rserver = GoalsServer::open(rcfg).unwrap();
+
+    let rinsp = call_ok(
+        &mut rserver,
+        "function_inspect",
+        json!({ "rva": helper_rva }),
+    );
+    assert!(
+        !rinsp.to_string().contains("OpenWorldMapDialog"),
+        "code_neighbors leaked string under --redact: {rinsp}"
+    );
+    let rprev = rinsp["code_neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["rva"] == map_rva)
+        .unwrap();
+    assert!(rprev.get("sample_strings").is_none(), "{rprev}");
+    assert!(rprev["string_count"].as_u64().unwrap() >= 1, "{rprev}");
+
+    let err = call_raw(
+        &mut rserver,
+        "propagate_leads",
+        json!({ "seed_rva": map_rva, "seed_type": "WorldMapManager" }),
+    );
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(err.to_string().contains("--redact"), "{err}");
+}

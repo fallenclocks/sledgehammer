@@ -15,6 +15,7 @@
 
 #![allow(unsafe_code)] // Pipes, page queries and guarded memory access are FFI.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::FromRawHandle;
@@ -56,8 +57,10 @@ use crate::input_guard::InputGuard;
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
 use crate::protocol::{
-    CanaryCount, Request, MAX_CANARIES, MAX_LIVE_PLAY_MS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES,
-    MAX_PROBE_VALUES,
+    diff_object_bytes, CanaryCount, Request, ScanBatchItem, DEFAULT_DIFF_CHILDREN,
+    DEFAULT_NEAR_RADIUS, MAX_BATCH_SCANS, MAX_CANARIES, MAX_DIFF_CHILDREN, MAX_DIFF_SNAPSHOTS,
+    MAX_LIVE_PLAY_MS, MAX_NEAR_RADIUS, MAX_PROBE_DEREFS, MAX_PROBE_ENTRIES, MAX_PROBE_VALUES,
+    MAX_SCAN_SLOTS, MIN_NEAR_RADIUS,
 };
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
@@ -840,12 +843,121 @@ fn probe_object(module: (u64, u64), base: u64, size: u32) -> Result<Value, Strin
     }))
 }
 
+/// One captured 1-hop child component snapshot for [`Request::ProbeDiff`].
+struct ChildSnapshot {
+    parent_offset: usize,
+    addr: u64,
+    vtable_rva: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// Stored baseline for [`Request::ProbeDiff`], kept only in memory inside the live link.
+struct ObjectSnapshot {
+    base: u64,
+    vtable_rva: Option<String>,
+    bytes: Vec<u8>,
+    children: Vec<ChildSnapshot>,
+}
+
+fn validate_slot_name(raw: Option<String>) -> Result<String, String> {
+    let name = raw
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_owned());
+    if name.len() > 48
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(
+            "slot/label must be 1..=48 ASCII letters, digits, '.', '_' or '-' characters".into(),
+        );
+    }
+    Ok(name)
+}
+
+fn resolve_near_range(
+    near: Option<u64>,
+    near_radius: Option<u64>,
+) -> Result<Option<(u64, u64)>, String> {
+    let Some(center) = near else {
+        return Ok(None);
+    };
+    if !(0x1_0000..0x7FFF_FFFF_0000).contains(&center) {
+        return Err("near address is null or outside user-mode range".into());
+    }
+    let radius = near_radius
+        .unwrap_or(DEFAULT_NEAR_RADIUS)
+        .clamp(MIN_NEAR_RADIUS, MAX_NEAR_RADIUS);
+    Ok(Some((
+        center.saturating_sub(radius),
+        center.saturating_add(radius),
+    )))
+}
+
+fn capture_object_snapshot(
+    module: (u64, u64),
+    base: u64,
+    size: u32,
+    follow_pointers: bool,
+    max_children: usize,
+) -> Result<ObjectSnapshot, String> {
+    if !(0x1_0000..0x7FFF_FFFF_0000).contains(&base) {
+        return Err("probe_diff base address is null or outside user-mode range".into());
+    }
+    let span = (size.clamp(64, 1024) & !7) as usize;
+    let mut bytes = vec![0u8; span];
+    if !guarded_read(base, &mut bytes) {
+        return Err("probe_diff failed: base address is not readable".into());
+    }
+    let (mod_base, mod_size) = module;
+    let mod_end = mod_base.saturating_add(mod_size);
+    let first_q = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([0; 8]));
+    let vtable_rva = (mod_size > 0 && first_q >= mod_base && first_q < mod_end)
+        .then(|| format!("{:#x}", first_q - mod_base));
+
+    let mut children = Vec::new();
+    if follow_pointers && max_children > 0 {
+        let start_off = if vtable_rva.is_some() { 8 } else { 0 };
+        let mut seen_addrs = std::collections::BTreeSet::new();
+        seen_addrs.insert(base);
+        let mut off = start_off;
+        while off + 8 <= span && children.len() < max_children {
+            let q = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap_or([0; 8]));
+            let in_module = mod_size > 0 && q >= mod_base && q < mod_end;
+            if !in_module && (0x1_0000..0x7FFF_FFFF_0000).contains(&q) && seen_addrs.insert(q) {
+                let mut child_buf = vec![0u8; 256];
+                if guarded_read(q, &mut child_buf) {
+                    let cq = u64::from_le_bytes(child_buf[0..8].try_into().unwrap_or([0; 8]));
+                    let child_vt = (mod_size > 0 && cq >= mod_base && cq < mod_end)
+                        .then(|| format!("{:#x}", cq - mod_base));
+                    children.push(ChildSnapshot {
+                        parent_offset: off,
+                        addr: q,
+                        vtable_rva: child_vt,
+                        bytes: child_buf,
+                    });
+                }
+            }
+            off += 8;
+        }
+    }
+
+    Ok(ObjectSnapshot {
+        base,
+        vtable_rva,
+        bytes,
+        children,
+    })
+}
+
 /// Requests handled by the live link, kept between connections.
 struct State {
     exe_sha256: String,
     launch_id: Option<String>,
     module: (u64, u64),
-    scan: Option<Scanner>,
+    scans: BTreeMap<String, Scanner>,
+    object_snapshots: BTreeMap<String, ObjectSnapshot>,
     watcher: Option<Watcher>,
     canary: Option<CanaryBank>,
     probe: Option<ProbeBank>,
@@ -866,50 +978,157 @@ impl State {
             }
         };
         match req {
-            Request::Status => Ok(json!({
-                // SAFETY: No preconditions.
-                "pid": unsafe { GetCurrentProcessId() },
-                "exe_sha256": self.exe_sha256,
-                "launch_id": self.launch_id,
-                "module_base": format!("{:#x}", self.module.0),
-                "module_size": self.module.1,
-                "scan": self.scan.as_ref().map(|s| json!({ "type": s.value_type(), "candidates": s.len() })),
-                "watching": self.watcher.as_ref().is_some_and(Watcher::armed),
-                "canary_armed": self.canary.as_ref().map_or(0, CanaryBank::armed_count),
-                "probe_armed": self.probe.as_ref().is_some_and(ProbeBank::is_armed),
-                "boot_canary_counts": self
-                    .shared
-                    .boot_canary_counts
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default(),
-                "session": self.shared.status(),
-            })),
+            Request::Status => {
+                let default_scan = self
+                    .scans
+                    .get("default")
+                    .or_else(|| self.scans.values().next())
+                    .map(|s| json!({ "type": s.value_type(), "candidates": s.len() }));
+                let scan_slots: BTreeMap<&str, Value> = self
+                    .scans
+                    .iter()
+                    .map(|(k, s)| {
+                        (
+                            k.as_str(),
+                            json!({ "type": s.value_type(), "candidates": s.len() }),
+                        )
+                    })
+                    .collect();
+                let diff_snapshots: Vec<&str> =
+                    self.object_snapshots.keys().map(String::as_str).collect();
+                Ok(json!({
+                    // SAFETY: No preconditions.
+                    "pid": unsafe { GetCurrentProcessId() },
+                    "exe_sha256": self.exe_sha256,
+                    "launch_id": self.launch_id,
+                    "module_base": format!("{:#x}", self.module.0),
+                    "module_size": self.module.1,
+                    "scan": default_scan,
+                    "scan_slots": scan_slots,
+                    "diff_snapshots": diff_snapshots,
+                    "watching": self.watcher.as_ref().is_some_and(Watcher::armed),
+                    "canary_armed": self.canary.as_ref().map_or(0, CanaryBank::armed_count),
+                    "probe_armed": self.probe.as_ref().is_some_and(ProbeBank::is_armed),
+                    "boot_canary_counts": self
+                        .shared
+                        .boot_canary_counts
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default(),
+                    "session": self.shared.status(),
+                }))
+            }
             Request::ScanFirst {
                 ty,
                 filter,
                 tolerance,
+                slot,
+                near,
+                near_radius,
             } => {
-                // Drop the old candidates first so their memory is not scanned.
-                self.scan = None;
+                let slot_key = validate_slot_name(slot)?;
+                let range = resolve_near_range(near, near_radius)?;
+                // Drop old candidates for this slot first so their memory is not scanned.
+                self.scans.remove(&slot_key);
+                if self.scans.len() >= MAX_SCAN_SLOTS {
+                    return Err(format!(
+                        "too many active scan slots (max {MAX_SCAN_SLOTS}); reuse an existing slot name"
+                    ));
+                }
                 let mut s = Scanner::new(ty, tolerance.unwrap_or(0.01));
-                let r = s.first(&mem, filter).map_err(|e| e.to_string())?;
-                self.scan = Some(s);
-                Ok(serde_json::to_value(r).unwrap_or_default())
+                let r = s
+                    .first_in_range(&mem, filter, range)
+                    .map_err(|e| e.to_string())?;
+                self.scans.insert(slot_key.clone(), s);
+                let mut val = serde_json::to_value(r).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("slot".into(), json!(slot_key));
+                    if let Some((lo, hi)) = range {
+                        obj.insert("scoped".into(), json!(true));
+                        obj.insert(
+                            "range".into(),
+                            json!([format!("{lo:#x}"), format!("{hi:#x}")]),
+                        );
+                    }
+                }
+                Ok(val)
             }
-            Request::ScanNext { filter } => {
-                let s = self
-                    .scan
-                    .as_mut()
-                    .ok_or("no scan yet: start with scan_first")?;
+            Request::ScanBatch {
+                queries,
+                near,
+                near_radius,
+            } => {
+                if queries.is_empty() || queries.len() > MAX_BATCH_SCANS {
+                    return Err(format!(
+                        "scan_batch requires 1..={MAX_BATCH_SCANS} queries (got {})",
+                        queries.len()
+                    ));
+                }
+                let range = resolve_near_range(near, near_radius)?;
+                let mut slots = Vec::with_capacity(queries.len());
+                let mut seen = std::collections::BTreeSet::new();
+                let mut specs = Vec::with_capacity(queries.len());
+                for ScanBatchItem {
+                    slot,
+                    ty,
+                    filter,
+                    tolerance,
+                } in queries
+                {
+                    let key = validate_slot_name(Some(slot))?;
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("duplicate slot '{key}' in scan_batch"));
+                    }
+                    self.scans.remove(&key);
+                    slots.push(key);
+                    specs.push((ty, filter, tolerance.unwrap_or(0.01)));
+                }
+                if self.scans.len() + slots.len() > MAX_SCAN_SLOTS {
+                    return Err(format!(
+                        "scan_batch would exceed max {MAX_SCAN_SLOTS} active scan slots"
+                    ));
+                }
+                let batch_results =
+                    Scanner::first_batch(&mem, &specs, range).map_err(|e| e.to_string())?;
+                let mut out_slots = Vec::with_capacity(batch_results.len());
+                for (slot_key, (scanner, report)) in slots.into_iter().zip(batch_results) {
+                    let ty = scanner.value_type();
+                    self.scans.insert(slot_key.clone(), scanner);
+                    out_slots.push(json!({
+                        "slot": slot_key,
+                        "type": ty,
+                        "candidates": report.candidates,
+                        "bytes_read": report.bytes_read,
+                        "capped": report.capped,
+                    }));
+                }
+                Ok(json!({
+                    "batch_count": out_slots.len(),
+                    "scoped": range.is_some(),
+                    "slots": out_slots,
+                }))
+            }
+            Request::ScanNext { filter, slot } => {
+                let slot_key = validate_slot_name(slot)?;
+                let s = self.scans.get_mut(&slot_key).ok_or_else(|| {
+                    format!("no scan yet in slot '{slot_key}': start with scan_first")
+                })?;
                 let r = s.next(&mem, filter).map_err(|e| e.to_string())?;
-                Ok(serde_json::to_value(r).unwrap_or_default())
+                let mut val = serde_json::to_value(r).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("slot".into(), json!(slot_key));
+                }
+                Ok(val)
             }
-            Request::Candidates { offset, limit } => {
-                let s = self
-                    .scan
-                    .as_ref()
-                    .ok_or("no scan yet: start with scan_first")?;
+            Request::Candidates {
+                offset,
+                limit,
+                slot,
+            } => {
+                let slot_key = validate_slot_name(slot)?;
+                let s = self.scans.get(&slot_key).ok_or_else(|| {
+                    format!("no scan yet in slot '{slot_key}': start with scan_first")
+                })?;
                 let ty = s.value_type();
                 let list: Vec<Value> = s
                     .candidates(offset, limit.unwrap_or(50).min(MAX_LIST))
@@ -922,7 +1141,7 @@ impl State {
                         json!({ "addr": format!("{:#x}", c.addr), "at_last_scan": c.value, "now": now, "where": place(c.addr) })
                     })
                     .collect();
-                Ok(json!({ "total": s.len(), "items": list }))
+                Ok(json!({ "slot": slot_key, "type": ty, "total": s.len(), "items": list }))
             }
             Request::Read { addr, ty } => Ok(json!({ "value": read_value(addr, ty)? })),
             Request::Write { addr, ty, value } => {
@@ -1203,6 +1422,106 @@ impl State {
             Request::ProbeObject { base, size } => {
                 probe_object(self.module, base, size.unwrap_or(512))
             }
+            Request::ProbeDiff {
+                base,
+                size,
+                label,
+                follow_pointers,
+                max_children,
+                reset,
+                update_baseline,
+            } => {
+                let key = validate_slot_name(label)?;
+                let follow = follow_pointers.unwrap_or(true);
+                let max_ch = max_children.map_or(DEFAULT_DIFF_CHILDREN, |n| {
+                    (n as usize).min(MAX_DIFF_CHILDREN)
+                });
+                let snap = capture_object_snapshot(
+                    self.module,
+                    base,
+                    size.unwrap_or(512),
+                    follow,
+                    max_ch,
+                )?;
+                let prev = if reset {
+                    self.object_snapshots.remove(&key);
+                    None
+                } else {
+                    self.object_snapshots.get(&key)
+                };
+
+                let Some(old) = prev.filter(|p| p.base == snap.base) else {
+                    if self.object_snapshots.len() >= MAX_DIFF_SNAPSHOTS
+                        && !self.object_snapshots.contains_key(&key)
+                    {
+                        if let Some(first_key) = self.object_snapshots.keys().next().cloned() {
+                            self.object_snapshots.remove(&first_key);
+                        }
+                    }
+                    let reply = json!({
+                        "mode": "baseline",
+                        "label": key,
+                        "base": format!("{:#x}", snap.base),
+                        "size": snap.bytes.len(),
+                        "vtable_rva": snap.vtable_rva,
+                        "children_captured": snap.children.len(),
+                        "next": "perform one gameplay action (sprint, cast, spend, take damage), then call live_probe_diff again with the same base and label to see only the fields that changed",
+                    });
+                    self.object_snapshots.insert(key, snap);
+                    return Ok(reply);
+                };
+
+                let (mut field_changes, mut pointer_changes) = diff_object_bytes(
+                    snap.base,
+                    &old.bytes,
+                    &snap.bytes,
+                    self.module,
+                    None,
+                    None,
+                    64,
+                );
+                let mut children_diffed = 0usize;
+                for old_ch in &old.children {
+                    if let Some(new_ch) = snap
+                        .children
+                        .iter()
+                        .find(|c| c.parent_offset == old_ch.parent_offset && c.addr == old_ch.addr)
+                    {
+                        children_diffed += 1;
+                        let budget = 128usize.saturating_sub(field_changes.len());
+                        if budget == 0 {
+                            break;
+                        }
+                        let (cf, cp) = diff_object_bytes(
+                            new_ch.addr,
+                            &old_ch.bytes,
+                            &new_ch.bytes,
+                            self.module,
+                            Some(new_ch.parent_offset),
+                            new_ch.vtable_rva.as_deref(),
+                            budget,
+                        );
+                        field_changes.extend(cf);
+                        pointer_changes.extend(cp);
+                    }
+                }
+                let reply = json!({
+                    "mode": "diff",
+                    "label": key,
+                    "base": format!("{:#x}", snap.base),
+                    "size": snap.bytes.len(),
+                    "vtable_rva": snap.vtable_rva,
+                    "children_diffed": children_diffed,
+                    "changed_fields_count": field_changes.len(),
+                    "changed_fields": field_changes,
+                    "pointer_changes_count": pointer_changes.len(),
+                    "pointer_changes": pointer_changes,
+                });
+                if update_baseline.unwrap_or(true) {
+                    self.object_snapshots.insert(key, snap);
+                }
+                Ok(reply)
+            }
             Request::InputGuard { on } => {
                 self.with_attachment(None, |_| self.shared.input_guard(on))
             }
@@ -1402,7 +1721,8 @@ impl LiveServer {
                     exe_sha256: crate::sampler::sha256_file(&exe).unwrap_or_default(),
                     launch_id: resolved_launch_id,
                     module: main_module(),
-                    scan: None,
+                    scans: BTreeMap::new(),
+                    object_snapshots: BTreeMap::new(),
                     watcher: None,
                     canary: None,
                     probe: None,
@@ -1610,7 +1930,8 @@ mod guarded_end_tests {
             exe_sha256: "a".repeat(64),
             launch_id: Some("b".repeat(32)),
             module: (0, 0),
-            scan: None,
+            scans: BTreeMap::new(),
+            object_snapshots: BTreeMap::new(),
             watcher: None,
             canary: None,
             probe: None,

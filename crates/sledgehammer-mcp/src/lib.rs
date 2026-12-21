@@ -523,6 +523,11 @@ impl Session {
                 "live_probe_object requires an active or configured live session (live_status / --live-pipe / set_live_link)"
                     .into(),
             ),
+            "live_probe_diff" if self.live.can_promote() => self.live_probe_diff(&args),
+            "live_probe_diff" => Err(
+                "live_probe_diff requires an active or configured live session (live_status / --live-pipe / set_live_link)"
+                    .into(),
+            ),
             "live_promote_watchpoint" if self.live.can_promote() => {
                 self.live_promote_watchpoint(&args)
             }

@@ -169,6 +169,42 @@ fn graph_maps(index: &ModuleIndex) -> GraphMaps {
     )
 }
 
+/// Lazy reverse index powering `.text` neighborhood clustering and shared-global /
+/// call-graph subsystem affinity in [`GoalWorkspace::function_inspect`].
+struct NeighborhoodIndex {
+    users_by_global: BTreeMap<u32, Vec<u32>>,
+    classes_by_rva: BTreeMap<u32, BTreeSet<String>>,
+}
+
+impl NeighborhoodIndex {
+    fn build(index: &ModuleIndex) -> Self {
+        let mut users_map: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for &(fn_rva, global_rva) in &index.harvest.graph.globals {
+            users_map.entry(global_rva).or_default().insert(fn_rva);
+        }
+        let users_by_global = users_map
+            .into_iter()
+            .map(|(g, users)| (g, users.into_iter().collect()))
+            .collect();
+
+        let mut classes_by_rva: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        for class in &index.harvest.catalog.classes {
+            for vt in &class.vtables {
+                for &slot_rva in &vt.slots {
+                    classes_by_rva
+                        .entry(slot_rva.0)
+                        .or_default()
+                        .insert(class.name.clone());
+                }
+            }
+        }
+        Self {
+            users_by_global,
+            classes_by_rva,
+        }
+    }
+}
+
 /// Loaded offline goal-discovery workspace over a verified Sledgehammer project.
 pub struct GoalWorkspace {
     project_dir: PathBuf,
@@ -194,6 +230,7 @@ pub struct GoalWorkspace {
     live_structures: Vec<StructureBatch>,
     catalog: GoalCatalog,
     inspection: std::sync::OnceLock<InspectionIndex>,
+    neighborhood: std::sync::OnceLock<NeighborhoodIndex>,
     callers_by_rva: BTreeMap<u32, Vec<u32>>,
     callees_by_rva: BTreeMap<u32, Vec<u32>>,
     globals_read_by_rva: BTreeMap<u32, Vec<u32>>,
@@ -404,6 +441,7 @@ impl GoalWorkspace {
             live_structures,
             catalog,
             inspection: std::sync::OnceLock::new(),
+            neighborhood: std::sync::OnceLock::new(),
             callers_by_rva,
             callees_by_rva,
             globals_read_by_rva,
@@ -465,6 +503,8 @@ impl GoalWorkspace {
         self.index = index;
         self.api_anchors = api_anchors;
         self.anchor_queue = anchor_queue;
+        self.inspection = std::sync::OnceLock::new();
+        self.neighborhood = std::sync::OnceLock::new();
         self.callers_by_rva = callers;
         self.callees_by_rva = callees;
         self.globals_read_by_rva = read;
@@ -534,6 +574,15 @@ impl GoalWorkspace {
     /// Mutable reference to the in-memory [`GoalCatalog`].
     pub fn catalog_mut(&mut self) -> &mut GoalCatalog {
         &mut self.catalog
+    }
+
+    /// Splits zero-copy access to loaded EXE bytes and [`Harvest`] from mutable access
+    /// to [`GoalCatalog`] for in-process static type propagation.
+    pub fn propagation_parts_mut(
+        &mut self,
+    ) -> Option<(&[u8], &sledgehammer_index::live::Harvest, &mut GoalCatalog)> {
+        let bytes = self.exe_bytes.as_deref()?;
+        Some((bytes, &self.index.harvest, &mut self.catalog))
     }
 
     /// Reloads `<project>/goals.json` from disk so external Desktop/CLI changes are immediately visible.
@@ -1361,6 +1410,12 @@ impl GoalWorkspace {
             })
             .collect();
 
+        let neighborhood = self
+            .neighborhood
+            .get_or_init(|| NeighborhoodIndex::build(&self.index));
+        let code_neighbors = self.compute_code_neighbors(rva, inspection, neighborhood);
+        let related_functions = self.compute_related_functions(rva, neighborhood);
+
         Ok(json!({
             "build": self.build,
             "rva": format!("0x{rva:X}"),
@@ -1381,7 +1436,217 @@ impl GoalWorkspace {
             "flow_summary": flow_summary,
             "live_structure": live_structure,
             "watchpoints": watchpoints,
+            "code_neighbors": code_neighbors,
+            "related_functions": related_functions,
         }))
+    }
+
+    fn all_globals_of(&self, rva: u32) -> BTreeSet<u32> {
+        self.globals_read_by_rva
+            .get(&rva)
+            .into_iter()
+            .chain(self.globals_written_by_rva.get(&rva))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn all_call_peers_of(&self, rva: u32) -> BTreeSet<u32> {
+        self.callers_by_rva
+            .get(&rva)
+            .into_iter()
+            .chain(self.callees_by_rva.get(&rva))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Physical `.text` / translation-unit neighbors (`±6` adjacent indexed functions within
+    /// 64 KiB) scored by class, shared-global, shared-call-peer, and byte-proximity cohesion.
+    fn compute_code_neighbors(
+        &self,
+        rva: u32,
+        inspection: &InspectionIndex,
+        neighborhood: &NeighborhoodIndex,
+    ) -> Vec<Value> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        const HALF_WINDOW: usize = 6;
+        const MAX_BYTE_GAP: i64 = 0x10_000;
+
+        let target_globals = self.all_globals_of(rva);
+        let target_peers = self.all_call_peers_of(rva);
+        let target_classes = neighborhood.classes_by_rva.get(&rva);
+
+        let mut before: Vec<(i32, u32)> = self
+            .index
+            .functions
+            .range(..Rva(rva))
+            .rev()
+            .take(HALF_WINDOW)
+            .enumerate()
+            .map(|(i, (k, _))| (-((i + 1) as i32), k.0))
+            .collect();
+        before.reverse();
+
+        let after: Vec<(i32, u32)> = self
+            .index
+            .functions
+            .range((Excluded(Rva(rva)), Unbounded))
+            .take(HALF_WINDOW)
+            .enumerate()
+            .map(|(i, (k, _))| ((i + 1) as i32, k.0))
+            .collect();
+
+        let mut out = Vec::new();
+        for (slot_offset, n_rva) in before.into_iter().chain(after) {
+            let delta_bytes = i64::from(n_rva) - i64::from(rva);
+            if delta_bytes.abs() > MAX_BYTE_GAP {
+                continue;
+            }
+            let n_globals = self.all_globals_of(n_rva);
+            let shared_globals = target_globals.intersection(&n_globals).count();
+            let n_peers = self.all_call_peers_of(n_rva);
+            let shared_call_peers = target_peers.intersection(&n_peers).count();
+            let same_class = target_classes
+                .zip(neighborhood.classes_by_rva.get(&n_rva))
+                .is_some_and(|(a, b)| !a.is_disjoint(b));
+            let proximity = 1.0 / (1.0 + (delta_bytes.abs() as f64 / 4096.0));
+            let cohesion = (if same_class { 3.0 } else { 0.0 })
+                + (shared_globals as f64 * 2.0).min(6.0)
+                + (shared_call_peers as f64 * 1.5).min(4.5)
+                + proximity;
+            let cohesion = (cohesion * 100.0).round() / 100.0;
+
+            let n_strings: Vec<&str> = inspection.strings(&self.index, n_rva).collect();
+            let mut item = json!({
+                "rva": format!("0x{n_rva:X}"),
+                "delta_bytes": delta_bytes,
+                "slot_offset": slot_offset,
+                "label": self.label_for_rva(n_rva),
+                "middleware": self.library_labels.contains_key(&n_rva),
+                "shared_globals": shared_globals,
+                "shared_call_peers": shared_call_peers,
+                "same_class": same_class,
+                "cohesion": cohesion,
+                "string_count": n_strings.len(),
+            });
+            if !self.redact && !n_strings.is_empty() {
+                item["sample_strings"] = json!(n_strings.into_iter().take(3).collect::<Vec<_>>());
+            }
+            out.push(item);
+        }
+        out
+    }
+
+    /// Cross-binary subsystem peers ranked by inverse-degree weighted shared-global,
+    /// co-callee, co-caller, and same-class affinity (skipping mega-hubs with degree > 64).
+    fn compute_related_functions(&self, rva: u32, neighborhood: &NeighborhoodIndex) -> Vec<Value> {
+        const MAX_HUB_DEGREE: usize = 64;
+        const MAX_RESULTS: usize = 12;
+
+        #[derive(Default)]
+        struct Acc {
+            score: f64,
+            shared_globals: usize,
+            shared_callees: usize,
+            shared_callers: usize,
+            same_class: bool,
+        }
+
+        let mut accs: BTreeMap<u32, Acc> = BTreeMap::new();
+        let target_globals = self.all_globals_of(rva);
+        for g in target_globals {
+            if let Some(users) = neighborhood.users_by_global.get(&g) {
+                let deg = users.len();
+                if deg > 1 && deg <= MAX_HUB_DEGREE {
+                    let w = 2.0 / ((2 + deg) as f64).ln();
+                    for &u in users {
+                        if u == rva || self.library_labels.contains_key(&u) {
+                            continue;
+                        }
+                        let e = accs.entry(u).or_default();
+                        e.score += w;
+                        e.shared_globals += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(callees) = self.callees_by_rva.get(&rva) {
+            let uniq: BTreeSet<u32> = callees.iter().copied().collect();
+            for c in uniq {
+                if let Some(co_callers) = self.callers_by_rva.get(&c) {
+                    let deg = co_callers.len();
+                    if deg > 1 && deg <= MAX_HUB_DEGREE {
+                        let w = 1.0 / ((2 + deg) as f64).ln();
+                        let uniq_u: BTreeSet<u32> = co_callers.iter().copied().collect();
+                        for u in uniq_u {
+                            if u == rva || self.library_labels.contains_key(&u) {
+                                continue;
+                            }
+                            let e = accs.entry(u).or_default();
+                            e.score += w;
+                            e.shared_callees += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(callers) = self.callers_by_rva.get(&rva) {
+            let uniq: BTreeSet<u32> = callers.iter().copied().collect();
+            for p in uniq {
+                if let Some(co_callees) = self.callees_by_rva.get(&p) {
+                    let deg = co_callees.len();
+                    if deg > 1 && deg <= MAX_HUB_DEGREE {
+                        let w = 1.0 / ((2 + deg) as f64).ln();
+                        let uniq_u: BTreeSet<u32> = co_callees.iter().copied().collect();
+                        for u in uniq_u {
+                            if u == rva || self.library_labels.contains_key(&u) {
+                                continue;
+                            }
+                            let e = accs.entry(u).or_default();
+                            e.score += w;
+                            e.shared_callers += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(target_classes) = neighborhood.classes_by_rva.get(&rva) {
+            for (&u, e) in &mut accs {
+                if neighborhood
+                    .classes_by_rva
+                    .get(&u)
+                    .is_some_and(|c| !target_classes.is_disjoint(c))
+                {
+                    e.same_class = true;
+                    e.score += 1.5;
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u32, Acc)> = accs.into_iter().collect();
+        ranked.sort_by(|(a_rva, a), (b_rva, b)| {
+            b.score.total_cmp(&a.score).then_with(|| a_rva.cmp(b_rva))
+        });
+        ranked
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|(u, a)| {
+                json!({
+                    "rva": format!("0x{u:X}"),
+                    "label": self.label_for_rva(u),
+                    "score": (a.score * 100.0).round() / 100.0,
+                    "shared_globals": a.shared_globals,
+                    "shared_callees": a.shared_callees,
+                    "shared_callers": a.shared_callers,
+                    "same_class": a.same_class,
+                    "delta_bytes": i64::from(u) - i64::from(rva),
+                })
+            })
+            .collect()
     }
 
     /// Extracts static field reads/writes and reflection/structure offsets from JSON tool args.

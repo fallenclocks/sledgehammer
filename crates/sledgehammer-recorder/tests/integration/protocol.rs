@@ -1,7 +1,9 @@
 //! Live-link messages and the debug-register encoding.
 
 use sledgehammer_recorder::memscan::{Filter, ValueType};
-use sledgehammer_recorder::protocol::{dr7, Request, WatchKind, WatchSpec, MAX_LIVE_PLAY_MS};
+use sledgehammer_recorder::protocol::{
+    diff_object_bytes, dr7, Request, ScanBatchItem, WatchKind, WatchSpec, MAX_LIVE_PLAY_MS,
+};
 
 #[test]
 fn dr7_encodes_enable_kind_and_length() {
@@ -45,7 +47,10 @@ fn requests_read_as_json_lines() {
         Request::ScanFirst {
             ty: ValueType::I32,
             filter: Filter::Exact(6.0),
-            tolerance: None
+            tolerance: None,
+            slot: None,
+            near: None,
+            near_radius: None,
         }
     );
     let r: Request =
@@ -53,7 +58,64 @@ fn requests_read_as_json_lines() {
     assert_eq!(
         r,
         Request::ScanNext {
-            filter: Filter::Decreased
+            filter: Filter::Decreased,
+            slot: None,
+        }
+    );
+    let r: Request = serde_json::from_str(
+        r#"{"cmd":"scan_first","ty":"f32","filter":{"op":"exact","value":100.0},"slot":"health","near":4096,"near_radius":65536}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        Request::ScanFirst {
+            ty: ValueType::F32,
+            filter: Filter::Exact(100.0),
+            tolerance: None,
+            slot: Some("health".into()),
+            near: Some(4096),
+            near_radius: Some(65536),
+        }
+    );
+    let r: Request = serde_json::from_str(
+        r#"{"cmd":"scan_batch","queries":[{"slot":"hp","ty":"f32","filter":{"op":"exact","value":100}},{"slot":"ammo","ty":"i32","filter":{"op":"exact","value":30}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        Request::ScanBatch {
+            queries: vec![
+                ScanBatchItem {
+                    slot: "hp".into(),
+                    ty: ValueType::F32,
+                    filter: Filter::Exact(100.0),
+                    tolerance: None,
+                },
+                ScanBatchItem {
+                    slot: "ammo".into(),
+                    ty: ValueType::I32,
+                    filter: Filter::Exact(30.0),
+                    tolerance: None,
+                },
+            ],
+            near: None,
+            near_radius: None,
+        }
+    );
+    let r: Request = serde_json::from_str(
+        r#"{"cmd":"probe_diff","base":4096,"size":256,"label":"player","follow_pointers":true,"max_children":4,"reset":false,"update_baseline":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        Request::ProbeDiff {
+            base: 4096,
+            size: Some(256),
+            label: Some("player".into()),
+            follow_pointers: Some(true),
+            max_children: Some(4),
+            reset: false,
+            update_baseline: Some(true),
         }
     );
     let r: Request =
@@ -69,6 +131,49 @@ fn requests_read_as_json_lines() {
     assert!(
         matches!(r, Request::ScanFirst { filter: Filter::Range(a, b), .. } if a == 1.0 && b == 500.0)
     );
+}
+
+#[test]
+fn diff_object_bytes_reports_numeric_and_pointer_deltas_cleanly() {
+    let mut old = vec![0u8; 64];
+    let mut new = vec![0u8; 64];
+    // +0x08: f32 health drops 100.0 -> 82.5
+    old[0x08..0x0C].copy_from_slice(&100.0f32.to_le_bytes());
+    new[0x08..0x0C].copy_from_slice(&82.5f32.to_le_bytes());
+    // +0x14: i32 ammo drops 30 -> 29
+    old[0x14..0x18].copy_from_slice(&30i32.to_le_bytes());
+    new[0x14..0x18].copy_from_slice(&29i32.to_le_bytes());
+    // +0x20: active weapon pointer swaps to a new heap address
+    old[0x20..0x28].copy_from_slice(&0x2_0000_1000u64.to_le_bytes());
+    new[0x20..0x28].copy_from_slice(&0x2_0000_2000u64.to_le_bytes());
+
+    let (fields, ptrs) = diff_object_bytes(
+        0x1_0000_0000,
+        &old,
+        &new,
+        (0x1_4000_0000, 0x10_0000),
+        Some(0x18),
+        Some("0x4200"),
+        32,
+    );
+    assert_eq!(fields.len(), 2, "{fields:?}");
+    assert_eq!(fields[0].offset, "0x8");
+    assert_eq!(fields[0].watch_addr, "0x100000008");
+    assert_eq!(fields[0].old_f32, Some(100.0));
+    assert_eq!(fields[0].new_f32, Some(82.5));
+    assert_eq!(fields[0].delta_f32, Some(-17.5));
+    assert_eq!(fields[0].parent_offset.as_deref(), Some("0x18"));
+    assert_eq!(fields[0].child_vtable_rva.as_deref(), Some("0x4200"));
+
+    assert_eq!(fields[1].offset, "0x14");
+    assert_eq!(fields[1].old_i32, 30);
+    assert_eq!(fields[1].new_i32, 29);
+    assert_eq!(fields[1].delta_i32, -1);
+
+    assert_eq!(ptrs.len(), 1, "{ptrs:?}");
+    assert_eq!(ptrs[0].offset, "0x20");
+    assert_eq!(ptrs[0].old_addr, "0x200001000");
+    assert_eq!(ptrs[0].new_addr, "0x200002000");
 }
 
 #[test]
