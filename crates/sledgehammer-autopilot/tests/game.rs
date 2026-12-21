@@ -526,3 +526,117 @@ fn installation_pin_and_private_focus() {
     assert!(third.check_current().is_err());
     assert_eq!(first.run_dir, start().run_dir);
 }
+
+#[test]
+fn local_context_cli_handoff_and_live_eligibility() {
+    use sledgehammer_discover::goals_ops::{GoalWorkspace, GoalWorkspaceConfig};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("CleanGame");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Game.exe"), common::rich_exe().bytes).unwrap();
+    let tools = tmp.path().join("Tools");
+    fs::create_dir(&tools).unwrap();
+    let name = |tool: &str| format!("sledgehammer-{tool}{}", std::env::consts::EXE_SUFFIX);
+    let binary = tools.join(name("autopilot"));
+    fs::copy(env!("CARGO_BIN_EXE_sledgehammer-autopilot"), &binary).unwrap();
+    fs::write(tools.join(name("discover")), []).unwrap();
+    fs::write(tools.join(name("mcp")), []).unwrap();
+
+    // Duplicate --local-context is refused.
+    let dup = std::process::Command::new(&binary)
+        .current_dir(tmp.path())
+        .args(["game", "CleanGame", "--local-context", "--local-context"])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+
+    // Local-context handoff propagates --local-context, omits --redact, and adds goals/live handoff.
+    let out = std::process::Command::new(&binary)
+        .current_dir(tmp.path())
+        .args([
+            "game",
+            "CleanGame",
+            "--local-context",
+            "--question",
+            "How does this game save progress?",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["focus"]["goal_id"], "core.save_load");
+    assert_eq!(value["local"]["local_context"], true);
+    let mcp_args: Vec<_> = value["mcp_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(mcp_args.contains(&"--local-context"), "{mcp_args:?}");
+    let next_args: Vec<_> = value["next_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!next_args.contains(&"--redact"), "{next_args:?}");
+    let goals_args: Vec<_> = value["local"]["goals_mcp_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(goals_args.contains(&"--goals-project"), "{goals_args:?}");
+    assert!(!goals_args.contains(&"--redact"), "{goals_args:?}");
+    let live = &value["local"]["live_handoff"];
+    assert_eq!(live["eligible"], true, "{live}");
+    assert!(live["live_mcp_argv"].is_array(), "{live}");
+    assert!(live["autopilot_init_argv"].is_array(), "{live}");
+    assert!(live["recorder_hint"].is_string(), "{live}");
+
+    // Default ReadyGame::focus still refuses an unredacted workspace; focus_with_context allows it.
+    let ws = tmp.path().join("ws-focus");
+    let ready = prepare(&root, None, Some(&ws)).unwrap().ready.unwrap();
+    let mut cfg = GoalWorkspaceConfig::offline(ready.mission.game.project.clone());
+    cfg.redact = false;
+    cfg.exe_path = Some(ready.mission.game.exe.clone());
+    let mut workspace = GoalWorkspace::open(cfg).unwrap();
+    assert!(ready.focus(&mut workspace, "core.save_load").is_err());
+    let focused = ready
+        .focus_with_context(&mut workspace, "core.save_load", true)
+        .unwrap();
+    assert_eq!(focused["goal_id"], "core.save_load");
+
+    // Anti-cheat in the install folder keeps offline work available while refusing live handoff.
+    let guarded = tmp.path().join("GuardedGame");
+    fs::create_dir(&guarded).unwrap();
+    fs::write(guarded.join("Game.exe"), common::game_exe()).unwrap();
+    fs::write(guarded.join("EasyAntiCheat_x64.dll"), b"marker").unwrap();
+    let guarded_out = std::process::Command::new(&binary)
+        .current_dir(tmp.path())
+        .args(["game", "GuardedGame", "--local-context", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        guarded_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&guarded_out.stderr)
+    );
+    let guarded_val: serde_json::Value = serde_json::from_slice(&guarded_out.stdout).unwrap();
+    assert_eq!(guarded_val["status"], "ready");
+    let guarded_live = &guarded_val["local"]["live_handoff"];
+    assert_eq!(guarded_live["eligible"], false, "{guarded_live}");
+    assert!(guarded_live.get("live_mcp_argv").is_none());
+    assert!(guarded_live.get("recorder_hint").is_none());
+    assert!(guarded_live["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["rule"] == "anti_cheat"));
+}

@@ -74,14 +74,52 @@ impl ReadyGame {
         Ok(snapshot)
     }
 
+    /// Evaluate live-session eligibility independent of folder mode's `consent = "never"`.
+    /// Still fails closed on anti-cheat, Store/GDK builds, online-only titles, `NEVER_LIVE`,
+    /// and engine-pack hazards (including unlisted titles of a recognizing pack).
+    #[must_use]
+    pub fn live_handoff_verdict(&self) -> crate::fence::LiveVerdict {
+        use crate::fence::{LaunchCondition, LiveRule, LiveVerdict};
+        let refusals: Vec<_> = self
+            .recon
+            .live
+            .refusals
+            .iter()
+            .filter(|r| r.rule != LiveRule::ConsentNever)
+            .cloned()
+            .collect();
+        let mut conditions = self.recon.live.conditions.clone();
+        if !conditions.contains(&LaunchCondition::AskOwnerFirst) {
+            conditions.push(LaunchCondition::AskOwnerFirst);
+        }
+        LiveVerdict {
+            allowed: refusals.is_empty(),
+            refusals,
+            conditions,
+        }
+    }
+
     /// Focus a redacted, offline workspace under the caller's writer lock.
     /// # Errors
     /// Refuses stale, protected, halted or mismatched sessions.
     pub fn focus(&self, workspace: &mut GoalWorkspace, question: &str) -> Result<Value, String> {
+        self.focus_with_context(workspace, question, false)
+    }
+
+    /// Focus an offline workspace under the caller's writer lock.
+    /// When `allow_local_context` is `false`, refuses an unredacted workspace.
+    /// # Errors
+    /// Refuses stale, protected, halted or mismatched sessions.
+    pub fn focus_with_context(
+        &self,
+        workspace: &mut GoalWorkspace,
+        question: &str,
+        allow_local_context: bool,
+    ) -> Result<Value, String> {
         validate_focus_question(question)?;
         self.require_active()?;
         self.check_current()?;
-        if !workspace.redact()
+        if (!allow_local_context && !workspace.redact())
             || workspace.project_dir() != self.mission.game.project
             || workspace.build() != self.recon.exe_sha256
             || workspace.revision() != self.revision

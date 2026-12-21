@@ -808,3 +808,211 @@ fn paused_retry_cannot_create_a_different_project() {
     assert_eq!(client.start(json!({}))["status"], "stale");
     assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 1);
 }
+
+#[test]
+fn local_context_exposes_names_decompile_and_live_handoff_while_keeping_fence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("installation");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let image = sledgehammer_scan::testing::call_graph_game();
+    std::fs::write(root.join("Alpha.exe"), &image.file).unwrap();
+    let mut companion = image.file.clone();
+    companion.push(1);
+    std::fs::write(root.join("GameLogic.dll"), &companion).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+        .arg("--game-dir")
+        .arg(&root)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--local-context")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut client = Client {
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+
+    let init = client.request(
+        "initialize",
+        json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"local-tester"}}),
+    );
+    assert_eq!(init["serverInfo"]["redacted"], false);
+    assert_eq!(init["serverInfo"]["local_context"], true);
+    assert_eq!(init["serverInfo"]["live_active"], false);
+    assert!(init["serverInfo"]["privacy_notice"]
+        .as_str()
+        .unwrap()
+        .contains("Local dev context is ON"));
+
+    let list = client.request("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    for name in [
+        "game_start",
+        "game_focus",
+        "game_module",
+        "game_inventory",
+        "decompile_target",
+        "plan_live_check",
+        "export_preview",
+    ] {
+        assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
+    }
+    // Caller-supplied tools_dir is stripped from decompile_target in folder mode.
+    let decompile_schema = tools
+        .iter()
+        .find(|t| t["name"] == "decompile_target")
+        .unwrap();
+    assert!(decompile_schema["inputSchema"]["properties"]
+        .get("tools_dir")
+        .is_none());
+    let rep_schema = tools
+        .iter()
+        .find(|t| t["name"] == "run_replication")
+        .unwrap();
+    assert!(rep_schema["inputSchema"]["properties"]["strategy"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "ghidra_pcode"));
+    for forbidden in [
+        "approve_goal",
+        "hold_goal",
+        "autopilot_status",
+        "live_play",
+        "trace_rank",
+    ] {
+        assert!(!tools.iter().any(|t| t["name"] == forbidden));
+        assert_eq!(client.call(forbidden, json!({}))["isError"], true);
+    }
+
+    let ready = client.start(json!({}));
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["local_context"], true);
+    assert_eq!(ready["live_handoff"]["eligible"], true);
+
+    // Unredacted search and inspect reveal real strings and registry names.
+    let search = client.checked("anchor_search", json!({"query":"NATIVE_0"}));
+    assert!(
+        search.to_string().contains("NATIVE_0"),
+        "expected unredacted registry name: {search}"
+    );
+    let inspect = client.checked(
+        "function_inspect",
+        json!({"rva": format!("0x{:X}", image.f[8])}),
+    );
+    assert!(
+        inspect.to_string().contains("spawn failed"),
+        "expected unredacted string in function_inspect: {inspect}"
+    );
+
+    // Companion search and inspect reveal unredacted names while still isolating RVAs.
+    let mod_id = ready["companions"]["modules"][0]["module_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mod_search = client.checked(
+        "game_module",
+        json!({"module_id": mod_id, "query": "NATIVE_0"}),
+    );
+    assert_eq!(mod_search["hits"][0]["registry"], "NATIVE_0");
+    let mod_rva = mod_search["hits"][0]["rva"].as_u64().unwrap();
+    let mod_inspect = client.checked("game_module", json!({"module_id": mod_id, "rva": mod_rva}));
+    assert!(mod_inspect["registry_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n == "NATIVE_0"));
+
+    // Companion references are still refused by goal tools.
+    assert_eq!(
+        client.call(
+            "propose_candidate",
+            json!({"goal_id":"core.frame_tick","module_id":mod_id,"rva":mod_rva})
+        )["isError"],
+        true
+    );
+
+    // decompile_target rejects caller-supplied tools_dir, and without Ghidra reports a clear local error.
+    assert_eq!(
+        client.call(
+            "decompile_target",
+            json!({"rva": format!("0x{:X}", image.f[8]), "tools_dir": "/tmp/untrusted"})
+        )["isError"],
+        true
+    );
+    let decompile_reply = client.call(
+        "decompile_target",
+        json!({"rva": format!("0x{:X}", image.f[8])}),
+    );
+    // In CI without Ghidra installed, decompile_target returns an informative toolchain error rather than opaque generic text.
+    if decompile_reply["isError"] == true {
+        let msg = decompile_reply["content"][0]["text"].as_str().unwrap();
+        assert!(!msg.contains("Goal tool failed. Check the listed argument schema"));
+    }
+
+    // plan_live_check and export_preview work cleanly.
+    let plan = client.checked("plan_live_check", json!({"goal_id":"core.save_load"}));
+    assert_eq!(plan["live_allowed"], true, "{plan}");
+    let preview = client.checked("export_preview", json!({}));
+    assert!(preview["approved_bindings"].is_array(), "{preview}");
+    assert_eq!(preview["counts"]["exportable_approved"], 0, "{preview}");
+
+    // Anti-cheat in an installation refuses live_handoff and plan_live_check even in --local-context.
+    drop(client);
+    let ac_root = temp.path().join("guarded");
+    let ac_ws = temp.path().join("guarded-ws");
+    std::fs::create_dir(&ac_root).unwrap();
+    std::fs::write(ac_root.join("Alpha.exe"), &image.file).unwrap();
+    std::fs::write(ac_root.join("EasyAntiCheat_x64.dll"), b"marker").unwrap();
+    let mut ac_child = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+        .args(["--game-dir"])
+        .arg(&ac_root)
+        .args(["--workspace"])
+        .arg(&ac_ws)
+        .arg("--local-context")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ac = Client {
+        stdout: BufReader::new(ac_child.stdout.take().unwrap()),
+        child: ac_child,
+    };
+    let ac_ready = ac.start(json!({}));
+    assert_eq!(ac_ready["live_handoff"]["eligible"], false);
+    let ac_plan = ac.checked("plan_live_check", json!({"goal_id":"core.save_load"}));
+    assert_eq!(ac_plan["live_allowed"], false, "{ac_plan}");
+}
+
+#[test]
+fn client_config_propagates_local_context_and_rejects_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let dup = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+        .args(["--game-dir", "folder", "--local-context", "--local-context"])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+
+    for client in ["generic", "claude", "gemini", "antigravity", "codex"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sledgehammer-mcp"))
+            .current_dir(temp.path())
+            .args([
+                "--game-dir",
+                "missing folder",
+                "--exe",
+                "Alpha.exe",
+                "--local-context",
+                "--client-config",
+                client,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{client}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("--local-context"), "{client}: {text}");
+    }
+}
