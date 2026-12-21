@@ -197,6 +197,7 @@ const fn source_row(source: Source) -> Evidence {
         Source::Neighbor => Evidence::Position,
         Source::Manual => Evidence::Manual,
         Source::StructureDiff => Evidence::Structure,
+        Source::Cluster => Evidence::CallGraph,
     }
 }
 

@@ -109,12 +109,7 @@ impl Runner<'_> {
         let min_delta = params.min_delta_ratio.unwrap_or(DEFAULT_MIN_DELTA_RATIO);
         let min_dhash_bits = params.min_dhash_bits.unwrap_or(DEFAULT_MIN_DHASH_BITS);
         let install_root = self.server.autopilot.as_ref().and_then(|mode| {
-            let exe = &mode.mission().game.exe;
-            exe.parent()
-                .and_then(|p| p.parent())
-                .filter(|p| p.is_dir())
-                .or_else(|| exe.parent())
-                .map(std::path::Path::to_path_buf)
+            sledgehammer_autopilot::input_bindings::infer_install_root(&mode.mission().game.exe)
         });
         let keys = seed_probe_keys(install_root.as_deref(), params.keys).map_err(Stop::refused)?;
         let subtab_keys: Vec<String> = if !params.probe_subtabs {

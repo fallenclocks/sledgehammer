@@ -1007,6 +1007,24 @@ pub fn first_pass(run: &Run) -> Result<Option<RunEnd>, String> {
     }
     let report = build_report(run, &recon)?;
     write_json_atomic(&run.dir().path().join(FIRST_PASS_FILE), &report)?;
+    if let Ok(Some(catalog)) = load_from_project(&mission.game.project) {
+        let install_root = crate::input_bindings::infer_install_root(&mission.game.exe);
+        let bindings = install_root
+            .as_deref()
+            .map(crate::input_bindings::discover_input_bindings)
+            .unwrap_or_default();
+        let directions = mission
+            .live
+            .directions
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| Directions::parse(&b).ok());
+        let plan = crate::keystone::build_keystone_plan(&catalog, directions.as_ref(), &bindings);
+        let _ = write_json_atomic(
+            &run.dir().path().join(crate::keystone::KEYSTONE_PLAN_FILE),
+            &plan,
+        );
+    }
     run.journal().append(
         NewEntry::ending(&started, Status::Done)
             .outputs(hash_value(&json!({ "goals": report["counts"] })))
