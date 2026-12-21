@@ -250,6 +250,12 @@ impl AutopilotMode {
         self.live.world().clock.sleep(d);
     }
 
+    /// The live session driver's clock (`read_screen` spaces double reads and wait rounds
+    /// through it).
+    pub(crate) fn live_clock(&self) -> &dyn sledgehammer_autopilot::consent::Clock {
+        self.live.world().clock.as_ref()
+    }
+
     /// Whether the run is paused or stopped now (a long `read_screen` wait asks).
     pub(crate) fn check_halt(&mut self) -> Result<Option<Halt>, String> {
         self.halt()

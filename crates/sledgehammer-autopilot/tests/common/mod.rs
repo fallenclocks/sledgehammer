@@ -273,66 +273,72 @@ pub fn rich_exe() -> RichExe {
 
 // ---- the fake `claude` ----
 
-/// Builds `tests/fixtures/fake_claude.rs` once per test process and returns the
-/// program. It plays back scripts ([`script`]); it never talks to a model.
-pub fn fake_claude() -> &'static Path {
-    use std::sync::OnceLock;
-    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-    let (_, exe) = BUILT.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) {
-            "fake-claude.exe"
-        } else {
-            "fake-claude"
-        };
-        let exe = dir.path().join(name);
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.rs");
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let out = std::process::Command::new(rustc)
-            .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
-            .arg(&exe)
-            .arg(&src)
-            .output()
-            .expect("run rustc");
-        assert!(
-            out.status.success(),
-            "building the fake claude failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (dir, exe)
-    });
-    exe
+/// Compiles a standalone test fixture once into a shared target-tmp cache so parallel
+/// test processes (including cargo-nextest) reuse the binary without re-invoking `rustc`.
+fn cached_fixture(name: &str, src: &Path) -> PathBuf {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let cache_dir = base.parent().unwrap_or(base).join("sh-test-fixtures");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let ver = std::process::Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let bytes = fs::read(src).unwrap();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes.iter().chain(&ver) {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let dest = cache_dir.join(format!(
+        "fake-{name}-{hash:016x}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if dest.is_file() {
+        return dest;
+    }
+    let stage = tempfile::tempdir_in(&cache_dir).unwrap();
+    let tmp = stage
+        .path()
+        .join(format!("fake-{name}{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&rustc)
+        .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
+        .arg(&tmp)
+        .arg(src)
+        .output()
+        .expect("run rustc");
+    assert!(
+        out.status.success(),
+        "building the fake {name} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if fs::rename(&tmp, &dest).is_err() && !dest.is_file() {
+        fs::copy(&tmp, &dest).expect("install cached fake fixture");
+    }
+    dest
 }
 
-/// Builds `tests/fixtures/fake_launcher.rs` once per test process and returns the
-/// program: a launcher that starts no game and obeys control files instead.
+/// Builds `tests/fixtures/fake_claude.rs` once into the shared test fixture cache and
+/// returns the program. It plays back scripts ([`script`]); it never talks to a model.
+pub fn fake_claude() -> &'static Path {
+    use std::sync::OnceLock;
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.rs");
+        cached_fixture("claude", &src)
+    })
+}
+
+/// Builds `tests/fixtures/fake_launcher.rs` once into the shared test fixture cache and
+/// returns the program: a launcher that starts no game and obeys control files instead.
 pub fn fake_launcher() -> &'static Path {
     use std::sync::OnceLock;
-    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-    let (_, exe) = BUILT.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) {
-            "fake-launcher.exe"
-        } else {
-            "fake-launcher"
-        };
-        let exe = dir.path().join(name);
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_launcher.rs");
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let out = std::process::Command::new(rustc)
-            .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
-            .arg(&exe)
-            .arg(&src)
-            .output()
-            .expect("run rustc");
-        assert!(
-            out.status.success(),
-            "building the fake launcher failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (dir, exe)
-    });
-    exe
+        cached_fixture("launcher", &src)
+    })
 }
 
 /// `[model]` mission lines that run the fake `claude`, plus `more` model lines.
