@@ -31,6 +31,7 @@ use sledgehammer_index::access::calls::{self as access_calls, Metadata as CallMe
 use sledgehammer_index::callgraph::CallGraph;
 use sledgehammer_index::cfg::{self, FunctionIndex};
 use sledgehammer_index::flow::{self, VirtualCallSite};
+use sledgehammer_index::live::Harvest;
 use sledgehammer_index::naming::file_sha256;
 use sledgehammer_index::object_graph::{
     propagate_pointers, ClassHierarchy, DEFAULT_MAX_HOPS, DEFAULT_MAX_SLOTS, MAX_ALLOWED_HOPS,
@@ -475,6 +476,110 @@ pub fn run_propagation(
     extra_seeds: &[PropagationSeed],
     max_hops: u32,
 ) -> Result<PropagationCliReport, String> {
+    let rtti_classes = enumerate_classes(image, DEFAULT_MAX_SLOTS);
+    let hierarchy = ClassHierarchy::from_rtti_classes(&rtti_classes);
+    let call_graph = CallGraph::build(image);
+    let func_index = FunctionIndex::from_image(image);
+    let static_vtables = discover_static_vtables(image, &call_graph, &func_index, None);
+    let seeds = collect_seeds(catalog, extra_seeds, &hierarchy, image);
+    run_propagation_core(
+        image,
+        exe_sha256,
+        catalog,
+        seeds,
+        max_hops,
+        &hierarchy,
+        &call_graph,
+        &func_index,
+        &static_vtables,
+        true,
+    )
+}
+
+/// Options for [`run_propagation_indexed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedPropagationOptions {
+    /// Maximum hop distance (`1..=MAX_ALLOWED_HOPS`; `0` uses [`DEFAULT_MAX_HOPS`]).
+    pub max_hops: u32,
+    /// When `true`, propagate solely from `extra_seeds` rather than all catalog + RTTI seeds.
+    pub only_extra_seeds: bool,
+    /// When `true`, write discovered leads into `catalog` strictly as [`GoalStatus::Lead`].
+    pub persist_leads: bool,
+}
+
+impl Default for IndexedPropagationOptions {
+    fn default() -> Self {
+        Self {
+            max_hops: DEFAULT_MAX_HOPS,
+            only_extra_seeds: false,
+            persist_leads: false,
+        }
+    }
+}
+
+/// Fast interactive seed-and-propagate reusing an already-built project [`Harvest`]
+/// (skipping full-image `.text` disassembly and static vtable scans).
+///
+/// # Errors
+/// Returns an error if `options.max_hops > MAX_ALLOWED_HOPS` or pointer propagation fails
+/// structural validation.
+pub fn run_propagation_indexed(
+    image: &PeImage<'_>,
+    exe_sha256: &str,
+    harvest: &Harvest,
+    catalog: &mut GoalCatalog,
+    extra_seeds: &[PropagationSeed],
+    options: IndexedPropagationOptions,
+) -> Result<PropagationCliReport, String> {
+    let hierarchy = ClassHierarchy::from_rtti_classes(&harvest.catalog.classes);
+    let call_graph = harvest.call_graph();
+    let func_index = FunctionIndex::from_image(image);
+    let static_vtables = StaticVtableScan::default();
+    let seeds = if options.only_extra_seeds {
+        let mut dedup: BTreeMap<(u32, u32), PropagationSeed> = BTreeMap::new();
+        for seed in extra_seeds {
+            if seed.param_index < 4 && image.is_code(u64::from(seed.fn_rva)) {
+                let canonical = hierarchy
+                    .resolve_name(&seed.type_name)
+                    .map_or_else(|| seed.type_name.clone(), str::to_owned);
+                let mut normalized = seed.clone();
+                normalized.type_name = canonical;
+                dedup
+                    .entry((normalized.fn_rva, normalized.param_index))
+                    .or_insert(normalized);
+            }
+        }
+        dedup.into_values().collect()
+    } else {
+        collect_seeds(catalog, extra_seeds, &hierarchy, image)
+    };
+    run_propagation_core(
+        image,
+        exe_sha256,
+        catalog,
+        seeds,
+        options.max_hops,
+        &hierarchy,
+        &call_graph,
+        &func_index,
+        &static_vtables,
+        options.persist_leads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_propagation_core(
+    image: &PeImage<'_>,
+    exe_sha256: &str,
+    catalog: &mut GoalCatalog,
+    seeds: Vec<PropagationSeed>,
+    max_hops: u32,
+    hierarchy: &ClassHierarchy,
+    call_graph: &CallGraph,
+    func_index: &FunctionIndex,
+    static_vtables: &StaticVtableScan,
+    persist_leads: bool,
+) -> Result<PropagationCliReport, String> {
     let max_hops = if max_hops == 0 {
         DEFAULT_MAX_HOPS
     } else {
@@ -485,14 +590,6 @@ pub fn run_propagation(
             "max_hops must be in 1..={MAX_ALLOWED_HOPS} (got {max_hops})"
         ));
     }
-
-    let rtti_classes = enumerate_classes(image, DEFAULT_MAX_SLOTS);
-    let hierarchy = ClassHierarchy::from_rtti_classes(&rtti_classes);
-    let call_graph = CallGraph::build(image);
-    let func_index = FunctionIndex::from_image(image);
-    let static_vtables = discover_static_vtables(image, &call_graph, &func_index, None);
-
-    let seeds = collect_seeds(catalog, extra_seeds, &hierarchy, image);
 
     // Map known classes to static vtables (by RTTI vtable RVA or shared non-ICF seeded method)
     // and build parent -> derived static vtable adjacency from constructor base hints.
@@ -594,7 +691,7 @@ pub fn run_propagation(
     let mut direct_edges: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
 
     for &fn_rva in &neighborhood {
-        let Some(graph) = cfg::from_image_indexed(image, &func_index, Rva(fn_rva)) else {
+        let Some(graph) = cfg::from_image_indexed(image, func_index, Rva(fn_rva)) else {
             continue;
         };
         let _sites = access_calls::collect(&graph, &exe_lower, &call_meta).ok();
@@ -689,7 +786,7 @@ pub fn run_propagation(
         .collect();
 
     // Run bidirectional `object_graph::propagate_pointers` as the conflict-checking core.
-    let obj_prop = propagate_pointers(&hierarchy, &batch, &seed_anchors, max_hops)?;
+    let obj_prop = propagate_pointers(hierarchy, &batch, &seed_anchors, max_hops)?;
 
     // Track exact `(seed_id, seed_rva, hop, direction, via_site)` provenance across both
     // bidirectional direct flows and typed virtual dispatch sites (never overriding conflicts).
@@ -782,8 +879,8 @@ pub fn run_propagation(
                 let targets = resolve_virtual_targets(
                     &prev.type_name,
                     vc.slot,
-                    &hierarchy,
-                    &static_vtables,
+                    hierarchy,
+                    static_vtables,
                     &class_to_static_vtables,
                     &derived_static_vtables,
                 );
@@ -876,8 +973,12 @@ pub fn run_propagation(
 
     // Write leads into `GoalCatalog` strictly as `GoalStatus::Lead` with `EvidenceKind::StaticAnchor`.
     // This code path propagated the types, so it attests the anchors it writes.
-    let attested_by = Attestation::tool(tool_names::PROPAGATE, env!("CARGO_PKG_VERSION"))?;
-    let catalog_leads_written = apply_leads_to_catalog(catalog, &exe_lower, &leads, &attested_by);
+    let catalog_leads_written = if persist_leads {
+        let attested_by = Attestation::tool(tool_names::PROPAGATE, env!("CARGO_PKG_VERSION"))?;
+        apply_leads_to_catalog(catalog, &exe_lower, &leads, &attested_by)
+    } else {
+        0
+    };
 
     let mut by_hop: BTreeMap<u32, HopStats> = BTreeMap::new();
     for lead in &leads {

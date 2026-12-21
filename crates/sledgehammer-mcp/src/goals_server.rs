@@ -35,21 +35,23 @@ use sledgehammer_discover::{
     },
     goals_trace::{trace_confirm, trace_freeze, trace_rank, trace_readiness},
     offline::read_private_input,
+    propagate::{run_propagation_indexed, IndexedPropagationOptions, PropagationSeed},
 };
-use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, TargetKind};
+use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, PeImage, TargetKind};
 
 pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTED_PRIVACY_NOTICE};
 
 use crate::autopilot::{self, AutopilotMode, AUTOPILOT_TOOL_NAMES};
 use crate::{ai_session, directed, live, LiveLink, Session};
 
-/// The 19 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 20 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
     "anchor_search",
     "function_inspect",
     "struct_slice",
+    "propagate_leads",
     "decompile_target",
     "propose_candidate",
     "verify_candidates",
@@ -76,6 +78,7 @@ pub const LIVE_TOOL_NAMES: &[&str] = &[
     "live_watch",
     "live_hits",
     "live_probe_object",
+    "live_probe_diff",
     "live_promote_watchpoint",
 ];
 
@@ -533,6 +536,7 @@ impl GoalsServer {
             "anchor_search" => self.workspace.anchor_search(&args),
             "function_inspect" => self.workspace.function_inspect(&args),
             "struct_slice" => self.workspace.struct_slice(&args),
+            "propagate_leads" => self.tool_propagate_leads(&args),
             "decompile_target" => self.workspace.decompile_target(&args),
             "propose_candidate" => self.workspace.propose_candidate(&args, &self.agent),
             "verify_candidates" => self.workspace.verify_candidates(&args),
@@ -592,6 +596,7 @@ impl GoalsServer {
             "live_watch" => session.live_watch(args)?,
             "live_hits" => session.live_hits()?,
             "live_probe_object" => session.live_probe_object(args)?,
+            "live_probe_diff" => session.live_probe_diff(args)?,
             "live_registries" => session.live_registries(args)?,
             "live_pack_run" => session.live_pack_run(args)?,
             "live_screenshot" => session.live_screenshot(args)?,
@@ -820,6 +825,28 @@ impl GoalsServer {
             None
         };
 
+        // 3. Automatic fast 1-hop pointer-type propagation from the watched function & owner class.
+        let propagated_leads = if let (Some(seed_fn), Some(raw_owner)) =
+            (fn_rva, owner_class.as_deref())
+        {
+            let clean_owner = undecorate_type_name(raw_owner);
+            if !clean_owner.trim().is_empty() {
+                let seed = PropagationSeed {
+                    seed_id: format!("watchpoint:{}", promoted["id"].as_str().unwrap_or("field")),
+                    source: "watchpoint".to_owned(),
+                    fn_rva: seed_fn,
+                    param_index: 0,
+                    type_name: clean_owner,
+                };
+                self.run_indexed_propagation_summary(&[seed], 1, true, false, 16)
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if redact {
             if let Some(loc) = promoted.get_mut("locator").and_then(Value::as_object_mut) {
                 if let Some(oc) = loc
@@ -849,9 +876,175 @@ impl GoalsServer {
             if let Some(slice) = sibling_slice {
                 obj.insert("sibling_fields".into(), slice);
             }
+            if let Some(prop) = propagated_leads {
+                obj.insert("propagated_leads".into(), prop);
+            }
         }
 
         Ok(promoted)
+    }
+
+    fn run_indexed_propagation_summary(
+        &mut self,
+        extra_seeds: &[PropagationSeed],
+        max_hops: u32,
+        only_extra_seeds: bool,
+        persist_leads: bool,
+        limit: usize,
+    ) -> Result<Value, String> {
+        if persist_leads {
+            self.workspace.reload_goals()?;
+        }
+        let build = self.workspace.build().to_owned();
+        let redact = self.workspace.redact();
+        let report = {
+            let (exe_bytes, harvest, catalog) = self
+                .workspace
+                .propagation_parts_mut()
+                .ok_or("propagate_leads requires the project EXE (--exe)")?;
+            let image = PeImage::from_file_bytes(exe_bytes)
+                .map_err(|e| format!("parse project EXE for propagation: {e}"))?;
+            run_propagation_indexed(
+                &image,
+                &build,
+                harvest,
+                catalog,
+                extra_seeds,
+                IndexedPropagationOptions {
+                    max_hops,
+                    only_extra_seeds,
+                    persist_leads,
+                },
+            )?
+        };
+        if persist_leads && report.catalog_leads_written > 0 {
+            self.workspace.save_goals()?;
+        }
+        let leads: Vec<Value> = report
+            .leads
+            .iter()
+            .take(limit)
+            .map(|lead| {
+                json!({
+                    "fn_rva": format!("0x{:X}", lead.fn_rva),
+                    "label": self.workspace.label_for_rva(lead.fn_rva),
+                    "param_index": lead.param_index,
+                    "type_name": self.workspace.redact_text(&lead.type_name),
+                    "hop": lead.hop,
+                    "direction": lead.direction.as_str(),
+                    "seed_id": if redact {
+                        self.workspace.redact_text(&lead.seed_id)
+                    } else {
+                        lead.seed_id.clone()
+                    },
+                    "seed_rva": format!("0x{:X}", lead.seed_rva),
+                    "via_site_rva": format!("0x{:X}", lead.via_site_rva),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "build": report.exe_sha256,
+            "redacted": redact,
+            "verified": false,
+            "max_hops": report.max_hops,
+            "seeds_count": report.seeds_count,
+            "leads_count": report.leads_count,
+            "returned": leads.len(),
+            "virtual_targets_resolved": report.virtual_targets_resolved,
+            "catalog_leads_written": report.catalog_leads_written,
+            "by_hop": report.by_hop,
+            "leads": leads,
+        }))
+    }
+
+    fn tool_propagate_leads(&mut self, args: &Value) -> Result<Value, String> {
+        let seed_rva = args.get("seed_rva").and_then(parse_rva_value);
+        let seed_type = args
+            .get("seed_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.workspace.redact() && seed_type.is_some() {
+            return Err(
+                "seed_type is disabled in --redact mode; omit seed_type to propagate from existing project goals and RTTI seeds"
+                    .into(),
+            );
+        }
+        let param_index = match args.get("param_index").and_then(Value::as_u64) {
+            None => 0u32,
+            Some(v) if v <= 3 => v as u32,
+            Some(v) => return Err(format!("param_index must be 0..=3 (got {v})")),
+        };
+        let max_hops = match args.get("max_hops").and_then(Value::as_u64) {
+            None => 2u32,
+            Some(v) if (1..=4).contains(&v) => v as u32,
+            Some(v) => return Err(format!("max_hops must be 1..=4 (got {v})")),
+        };
+        let save_leads = args
+            .get("save_leads")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(40)
+            .clamp(1, 100) as usize;
+
+        let mut extra_seeds = Vec::new();
+        let mut only_extra_seeds = false;
+        match (seed_rva, seed_type) {
+            (Some(rva), Some(ty)) => {
+                extra_seeds.push(PropagationSeed {
+                    seed_id: format!("seed:0x{rva:X}"),
+                    source: "explicit".to_owned(),
+                    fn_rva: rva,
+                    param_index,
+                    type_name: undecorate_type_name(ty),
+                });
+                only_extra_seeds = true;
+            }
+            (Some(rva), None) => {
+                // Allow seeding from a function RVA whose class is already known from RTTI vtables.
+                let inferred = self
+                    .workspace
+                    .harvest()
+                    .catalog
+                    .classes
+                    .iter()
+                    .find(|cls| {
+                        cls.vtables
+                            .iter()
+                            .any(|vt| vt.slots.iter().any(|s| s.0 == rva))
+                    })
+                    .map(|cls| undecorate_type_name(&cls.name));
+                let Some(ty) = inferred else {
+                    return Err(
+                        "seed_rva has no RTTI vtable owner; pass seed_type (in local-context mode) or omit seed_rva to propagate from project goals and RTTI vtables"
+                            .into(),
+                    );
+                };
+                extra_seeds.push(PropagationSeed {
+                    seed_id: format!("seed:0x{rva:X}"),
+                    source: "vtable".to_owned(),
+                    fn_rva: rva,
+                    param_index,
+                    type_name: ty,
+                });
+                only_extra_seeds = true;
+            }
+            (None, Some(_)) => {
+                return Err("seed_type requires seed_rva".into());
+            }
+            (None, None) => {}
+        }
+
+        self.run_indexed_propagation_summary(
+            &extra_seeds,
+            max_hops,
+            only_extra_seeds,
+            save_leads,
+            limit,
+        )
     }
 
     fn read_checked_json_arg(
@@ -1289,7 +1482,7 @@ pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "function_inspect",
-            "description": format!("Inspect one function RVA: callers, callees, globals read/written, strings, RTTI vtable slots, API boundary hops, watchpoints, and static field-access summary (no raw code bytes or disassembly).{context_note}"),
+            "description": format!("Inspect one function RVA: callers, callees, globals read/written, strings, RTTI vtable slots, API boundary hops, watchpoints, static field-access summary, physical .text code_neighbors, and cross-binary related_functions ranked by shared globals and call peers (no raw code bytes or disassembly).{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1315,6 +1508,23 @@ pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "propagate_leads",
+            "description": format!("Fast static pointer-type propagation across direct calls (caller <-> callee) and RTTI virtual dispatch slots from project goals, RTTI vtables, or an explicit (seed_rva, seed_type) function seed. Produces strictly static unverified leads (never ObservedLive or Approved).{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seed_rva": { "description": "Optional focused seed function RVA (hex string like 0x1A2B30 or integer)." },
+                    "seed_type": { "type": "string", "description": "Class/struct type name for seed_rva (disabled in --redact mode; optional when seed_rva is an RTTI vtable method)." },
+                    "param_index": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Zero-based x64 parameter slot for seed_rva (default 0 = RCX / this)." },
+                    "max_hops": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Maximum propagation hop distance (default 2, max 4)." },
+                    "save_leads": { "type": "boolean", "description": "When true, writes discovered leads into goals.json strictly as GoalStatus::Lead (default false)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum leads returned in this response (default 40)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "decompile_target",

@@ -144,3 +144,113 @@ fn live_registries_passes_the_limits_and_returns_the_groups() {
         json!({ "cmd": "registries", "min_objects": 6, "limit": 50 })
     );
 }
+
+#[test]
+fn multi_slot_near_batch_scan_and_probe_diff_roundtrip() {
+    let fx = call_graph_game();
+    let sha: String = Sha256::digest(&fx.file)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let log = Arc::clone(&sent);
+    s.set_live_link(Box::new(move |req: &Value| {
+        log.lock().unwrap().push(req.clone());
+        Ok(match req["cmd"].as_str().unwrap() {
+            "status" => json!({ "ok": true, "exe_sha256": sha }),
+            "scan_batch" => json!({
+                "ok": true,
+                "batch_count": 2,
+                "scoped": true,
+                "slots": [
+                    { "slot": "hp", "type": "f32", "candidates": 2, "bytes_read": 131072, "capped": false },
+                    { "slot": "ammo", "type": "i32", "candidates": 1, "bytes_read": 131072, "capped": false }
+                ]
+            }),
+            "scan_next" => json!({ "ok": true, "slot": "ammo", "candidates": 1 }),
+            "candidates" => json!({
+                "ok": true,
+                "slot": "ammo",
+                "type": "i32",
+                "total": 1,
+                "items": [{ "addr": "0x200001014", "at_last_scan": 29.0, "now": 29.0, "where": "heap" }]
+            }),
+            "probe_diff" => json!({
+                "ok": true,
+                "mode": "diff",
+                "label": "player",
+                "base": "0x200001000",
+                "size": 256,
+                "children_diffed": 1,
+                "changed_fields_count": 1,
+                "changed_fields": [{ "offset": "0x14", "watch_addr": "0x200001014", "old_i32": 30, "new_i32": 29, "delta_i32": -1 }],
+                "pointer_changes_count": 0,
+                "pointer_changes": []
+            }),
+            _ => json!({ "ok": false, "error": "unexpected" }),
+        })
+    }));
+
+    let b = ok(
+        &mut s,
+        "live_scan",
+        json!({
+            "near": "0x200001000",
+            "near_radius": 65536,
+            "batch": [
+                { "slot": "hp", "type": "f32", "op": "exact", "value": 100.0 },
+                { "slot": "ammo", "type": "i32", "op": "exact", "value": 30 }
+            ]
+        }),
+    );
+    assert_eq!(b["batch_count"], 2, "{b}");
+    assert_eq!(b["scoped"], true, "{b}");
+
+    let n = ok(
+        &mut s,
+        "live_scan",
+        json!({ "slot": "ammo", "op": "decreased" }),
+    );
+    assert_eq!(n["candidates"], 1, "{n}");
+
+    let c = ok(&mut s, "live_candidates", json!({ "slot": "ammo" }));
+    assert_eq!(c["slot"], "ammo", "{c}");
+    assert_eq!(c["items"][0]["addr"], "0x200001014", "{c}");
+
+    let d = ok(
+        &mut s,
+        "live_probe_diff",
+        json!({ "base": "0x200001000", "size": 256, "label": "player", "max_children": 4 }),
+    );
+    assert_eq!(d["mode"], "diff", "{d}");
+    assert_eq!(d["changed_fields"][0]["watch_addr"], "0x200001014", "{d}");
+
+    // Bounds validation fails before hitting the live link.
+    assert_eq!(
+        call(
+            &mut s,
+            "live_probe_diff",
+            json!({ "base": "0x200001000", "size": 16 })
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut s,
+            "live_probe_diff",
+            json!({ "base": "0x200001000", "max_children": 99 })
+        )["isError"],
+        true
+    );
+
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent[1]["cmd"], "scan_batch");
+    assert_eq!(sent[1]["near"], 0x2_0000_1000u64);
+    assert_eq!(sent[2]["cmd"], "scan_next");
+    assert_eq!(sent[2]["slot"], "ammo");
+    assert_eq!(sent[3]["cmd"], "candidates");
+    assert_eq!(sent[3]["slot"], "ammo");
+    assert_eq!(sent[4]["cmd"], "probe_diff");
+    assert_eq!(sent[4]["label"], "player");
+}

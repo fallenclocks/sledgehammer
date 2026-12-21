@@ -37,6 +37,8 @@ pub(crate) struct Live {
     checked: Option<bool>,
     /// What the watched values are stored as, to show old and new values.
     watch_type: ValueType,
+    /// Value type per named scan slot (for multi-slot concurrent live_scan).
+    scan_types: HashMap<String, ValueType>,
     /// Function starts a watchpoint caught.
     pub(crate) seen: HashSet<u32>,
     /// `true` when an explicit live link was attached via `--live-pipe` or `set_live_link`.
@@ -63,6 +65,7 @@ impl Live {
             link,
             checked: None,
             watch_type: ValueType::I32,
+            scan_types: HashMap::new(),
             seen: HashSet::new(),
             link_configured: false,
             recorded: HashMap::new(),
@@ -460,6 +463,65 @@ impl Session {
     }
 
     pub(crate) fn live_scan(&mut self, args: &Value) -> Result<Value, String> {
+        let near = match args.get("near") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(addr_value(v).ok_or_else(|| format!("bad near address {v}"))?),
+        };
+        let near_radius = match args.get("near_radius") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| (4096..=4 * 1024 * 1024).contains(n))
+                    .ok_or_else(|| "near_radius must be 4096..=4194304 bytes".to_owned())?,
+            ),
+        };
+
+        // Single-pass batch mode: seed up to 8 named slots in one read over memory.
+        if let Some(batch) = args.get("batch").and_then(Value::as_array) {
+            if batch.is_empty() || batch.len() > 8 {
+                return Err("batch must contain 1..=8 scan queries".into());
+            }
+            let mut queries = Vec::with_capacity(batch.len());
+            let mut slot_types = Vec::with_capacity(batch.len());
+            for item in batch {
+                let slot = item
+                    .get("slot")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("each batch item requires a non-empty slot name")?;
+                let ty = type_arg(item)?.ok_or("each batch item requires type")?;
+                let filter = filter_arg(item)?;
+                let mut q = json!({ "slot": slot, "ty": ty, "filter": filter });
+                if let Some(t) = item.get("tolerance").and_then(Value::as_f64) {
+                    q["tolerance"] = json!(t);
+                }
+                queries.push(q);
+                slot_types.push((slot.to_owned(), ty));
+            }
+            let mut req = json!({ "cmd": "scan_batch", "queries": queries });
+            if let Some(a) = near {
+                req["near"] = json!(a);
+            }
+            if let Some(rad) = near_radius {
+                req["near_radius"] = json!(rad);
+            }
+            let mut r = self.ask(&req)?;
+            for (slot, ty) in slot_types {
+                self.live.scan_types.insert(slot, ty);
+                self.live.watch_type = ty;
+            }
+            r["next"] = json!(
+                "narrow any slot with live_scan { slot, op } after changing that stat, or list with live_candidates { slot }"
+            );
+            return Ok(r);
+        }
+
+        let slot = args
+            .get("slot")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let filter = filter_arg(args)?;
         let req = match type_arg(args)? {
             Some(ty) => {
@@ -467,10 +529,31 @@ impl Session {
                 if let Some(t) = args.get("tolerance").and_then(Value::as_f64) {
                     r["tolerance"] = json!(t);
                 }
+                if let Some(s) = slot {
+                    r["slot"] = json!(s);
+                }
+                if let Some(a) = near {
+                    r["near"] = json!(a);
+                }
+                if let Some(rad) = near_radius {
+                    r["near_radius"] = json!(rad);
+                }
                 self.live.watch_type = ty;
+                self.live
+                    .scan_types
+                    .insert(slot.unwrap_or("default").to_owned(), ty);
                 r
             }
-            None => json!({ "cmd": "scan_next", "filter": filter }),
+            None => {
+                let mut r = json!({ "cmd": "scan_next", "filter": filter });
+                if let Some(s) = slot {
+                    r["slot"] = json!(s);
+                    if let Some(&ty) = self.live.scan_types.get(s) {
+                        self.live.watch_type = ty;
+                    }
+                }
+                r
+            }
         };
         let mut r = self.ask(&req)?;
         r["next"] = json!(match r.get("candidates").and_then(Value::as_u64) {
@@ -483,7 +566,16 @@ impl Session {
 
     pub(crate) fn live_candidates(&mut self, args: &Value) -> Result<Value, String> {
         let (limit, offset) = crate::page(args);
-        self.ask(&json!({ "cmd": "candidates", "offset": offset, "limit": limit }))
+        let mut req = json!({ "cmd": "candidates", "offset": offset, "limit": limit });
+        if let Some(s) = args
+            .get("slot")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req["slot"] = json!(s);
+        }
+        self.ask(&req)
     }
 
     pub(crate) fn live_write(&mut self, args: &Value) -> Result<Value, String> {
@@ -781,6 +873,49 @@ impl Session {
         self.ask(&req)
     }
 
+    /// Read-only live structural delta-diff of an object at `base` (and optional 1-hop heap
+    /// child components). Call once to store a baseline, perform one gameplay action, then
+    /// call again to see only the offsets that changed (with ready-to-watch `watch_addr`).
+    pub(crate) fn live_probe_diff(&mut self, args: &Value) -> Result<Value, String> {
+        let base = args
+            .get("base")
+            .and_then(addr_value)
+            .ok_or("base (an object address from live_hits) is required")?;
+        let mut req = json!({ "cmd": "probe_diff", "base": base });
+        if let Some(v) = args.get("size").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| (64..=1024).contains(n))
+                .ok_or_else(|| "size must be 64 to 1024 bytes".to_owned())?;
+            req["size"] = json!(n);
+        }
+        if let Some(label) = args
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req["label"] = json!(label);
+        }
+        if let Some(follow) = args.get("follow_pointers").and_then(Value::as_bool) {
+            req["follow_pointers"] = json!(follow);
+        }
+        if let Some(v) = args.get("max_children").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|n| *n <= 16)
+                .ok_or_else(|| "max_children must be 0 to 16".to_owned())?;
+            req["max_children"] = json!(n);
+        }
+        if let Some(reset) = args.get("reset").and_then(Value::as_bool) {
+            req["reset"] = json!(reset);
+        }
+        if let Some(upd) = args.get("update_baseline").and_then(Value::as_bool) {
+            req["update_baseline"] = json!(upd);
+        }
+        self.ask(&req)
+    }
+
     pub(crate) fn live_promote_watchpoint(&mut self, args: &Value) -> Result<Value, String> {
         for forbidden in ["access", "hit_count"] {
             if args.get(forbidden).is_some_and(|v| !v.is_null()) {
@@ -882,20 +1017,42 @@ pub(crate) fn tools(include_promote: bool) -> Value {
         }),
         json!({
             "name": "live_scan",
-            "description": "Find where the running game keeps a value by how it changes. With type: a new scan (op exact with value, range with min and max, or any). Without type: narrow the last scan (op exact, changed, unchanged, increased, decreased, increased_by or decreased_by). Ask the player to change the value between scans.",
+            "description": "Find where the running game keeps a value by how it changes. With type: a new scan (op exact with value, range with min and max, or any). Without type: narrow the last scan (op exact, changed, unchanged, increased, decreased, increased_by or decreased_by). Supports optional named `slot` for concurrent multi-stat scans, optional `near` + `near_radius` for fast locality-first scans around a known heap object, and optional `batch` (1..=8 queries) to seed multiple named slots in a single memory pass.",
             "inputSchema": { "type": "object", "properties": {
                 "type": types,
                 "op": { "type": "string", "enum": ["exact", "range", "any", "changed", "unchanged", "increased", "decreased", "increased_by", "decreased_by"] },
                 "value": { "type": "number" },
                 "min": { "type": "number" },
                 "max": { "type": "number" },
-                "tolerance": { "type": "number", "description": "How close floats must be to count as equal (default 0.01)" }
-            }, "required": ["op"] }
+                "tolerance": { "type": "number", "description": "How close floats must be to count as equal (default 0.01)" },
+                "slot": { "type": "string", "description": "Optional named scan slot (default 'default') so multiple HUD stats can be tracked concurrently" },
+                "near": { "type": ["string", "integer"], "description": "Optional center address (hex or int) to scan only [near - near_radius, near + near_radius) in milliseconds" },
+                "near_radius": { "type": "integer", "minimum": 4096, "maximum": 4194304, "description": "Half-width in bytes when near is set (default 65536)" },
+                "batch": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Optional array of { slot, type, op, value?, min?, max?, tolerance? } queries scanned together in a single memory pass",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot": { "type": "string" },
+                            "type": types,
+                            "op": { "type": "string", "enum": ["exact", "range", "any"] },
+                            "value": { "type": "number" },
+                            "min": { "type": "number" },
+                            "max": { "type": "number" },
+                            "tolerance": { "type": "number" }
+                        },
+                        "required": ["slot", "type", "op"]
+                    }
+                }
+            } }
         }),
         json!({
             "name": "live_candidates",
-            "description": "Addresses left in the scan, with their value at the last scan and now, and whether they are in the EXE's globals or on the heap.",
-            "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 }, "offset": { "type": "integer", "minimum": 0 } } }
+            "description": "Addresses left in the scan (or named `slot`), with their value at the last scan and now, and whether they are in the EXE's globals or on the heap.",
+            "inputSchema": { "type": "object", "properties": { "slot": { "type": "string", "description": "Optional named scan slot (default 'default')" }, "limit": { "type": "integer", "minimum": 1, "maximum": 200 }, "offset": { "type": "integer", "minimum": 0 } } }
         }),
         json!({
             "name": "live_write",
@@ -957,6 +1114,23 @@ pub(crate) fn tools(include_promote: bool) -> Value {
                 "properties": {
                     "base": { "type": ["string", "integer"], "description": "Live object base address (hex string like 0x181368b5b50 or integer from live_hits.access.base[1])" },
                     "size": { "type": "integer", "minimum": 64, "maximum": 1024, "description": "Byte span to inspect (default 512, clamped to 64..=1024)" }
+                },
+                "required": ["base"]
+            }
+        }));
+        list.push(json!({
+            "name": "live_probe_diff",
+            "description": "Read-only live structural delta-diff of an object at `base` (64..=1024 bytes) plus optional 1-hop heap child components (default 8). Call once before a gameplay action to store a baseline under `label`, perform one action (sprint, cast, spend, take damage), then call again to see only the numeric slots (i32/f32) and pointer swaps that changed, with ready-to-watch `watch_addr` values (never raw bytes or strings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": { "type": ["string", "integer"], "description": "Live object base address (hex string or integer from live_hits.access.base[1])" },
+                    "size": { "type": "integer", "minimum": 64, "maximum": 1024, "description": "Root object byte span (default 512, clamped to 64..=1024)" },
+                    "label": { "type": "string", "description": "Optional baseline label (default 'default')" },
+                    "follow_pointers": { "type": "boolean", "description": "Also diff up to max_children 1-hop readable heap child components (default true)" },
+                    "max_children": { "type": "integer", "minimum": 0, "maximum": 16, "description": "Max 1-hop heap child pointers to follow (default 8)" },
+                    "reset": { "type": "boolean", "description": "Discard any prior baseline for label and store a fresh one (default false)" },
+                    "update_baseline": { "type": "boolean", "description": "Advance stored baseline to the latest snapshot after diffing (default true)" }
                 },
                 "required": ["base"]
             }
