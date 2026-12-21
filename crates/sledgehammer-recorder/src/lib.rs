@@ -46,10 +46,12 @@ use std::io::{self, Write};
 use sledgehammer_trace::TraceWriter;
 
 pub mod audio;
+pub mod feed;
 pub mod frame;
 pub mod input_guard;
 pub mod memscan;
 pub mod os_events;
+pub mod pointer_path;
 pub mod protocol;
 pub mod shots;
 pub use sledgehammer_trace::script;

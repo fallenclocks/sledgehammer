@@ -720,11 +720,19 @@ impl Runner<'_> {
                 keys,
                 settle_ms,
                 min_delta_ratio,
+                min_dhash_bits,
+                probe_subtabs,
+                subtab_keys,
+                canary_rvas,
             } => {
                 let params = explore::ExploreParams {
                     keys,
                     settle_ms: *settle_ms,
                     min_delta_ratio: *min_delta_ratio,
+                    min_dhash_bits: *min_dhash_bits,
+                    probe_subtabs: *probe_subtabs,
+                    subtab_keys,
+                    canary_rvas,
                 };
                 let found = self.explore_ui(path, s, &params)?;
                 self.note(path, s, found);

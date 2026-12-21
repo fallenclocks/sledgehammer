@@ -5,22 +5,32 @@
 //! `ESC` restores the baseline screen, and synthesizes a schema-valid
 //! `sledgehammer.run-directions/1` draft with standard `never` safety rules.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sledgehammer_discover::run_directions::{Directions, DIRECTIONS_SCHEMA};
 
 /// Default non-destructive menu/UI probe keys for single-player PC games.
 pub const DEFAULT_PROBE_KEYS: &[&str] = &["M", "I", "J", "TAB", "B", "K"];
+/// Default non-destructive sub-tab cycling keys probed inside opened menus.
+pub const DEFAULT_SUBTAB_KEYS: &[&str] = &["Q", "E"];
 /// Maximum number of probe keys allowed in one `explore_ui` step.
 pub const MAX_EXPLORE_KEYS: usize = 8;
+/// Maximum number of sub-tab probe keys allowed per opened menu.
+pub const MAX_SUBTAB_KEYS: usize = 4;
 /// Shortest settle wait after a probe key press, in milliseconds.
 pub const MIN_EXPLORE_SETTLE_MS: u64 = 100;
 /// Longest settle wait after a probe key press, in milliseconds.
 pub const MAX_EXPLORE_SETTLE_MS: u64 = 5_000;
 /// Default settle wait after a probe key press, in milliseconds.
 pub const DEFAULT_EXPLORE_SETTLE_MS: u64 = 700;
-/// Default normalized screenshot delta ratio required to call a screen visibly changed.
+/// Default normalized screenshot delta ratio fallback when `dhash` is unavailable.
 pub const DEFAULT_MIN_DELTA_RATIO: f64 = 0.02;
+/// Default 64-bit `dhash` layout Hamming distance required to call a screen visibly changed
+/// (immune to animated 3D world shaders, rain, and foliage sway).
+pub const DEFAULT_MIN_DHASH_BITS: u32 = 8;
 /// Output file name written inside `<run>/recipes/`.
 pub const DRAFT_DIRECTIONS_FILE: &str = "draft-directions.json";
 
@@ -72,6 +82,76 @@ pub fn screenshot_delta_ratio(a_b64: &str, b_b64: &str) -> f64 {
     }
 }
 
+/// Computes the 64-bit Hamming distance (`0..=64`) between two 16-hex-character `dhash`
+/// layout fingerprints returned by the recorder (`screenshot.fingerprint` / `hud_watch`).
+/// Returns `None` if either string is missing or not a valid 64-bit hex fingerprint.
+#[must_use]
+pub fn dhash_distance(a_hex: &str, b_hex: &str) -> Option<u32> {
+    let a = u64::from_str_radix(a_hex.trim(), 16).ok()?;
+    let b = u64::from_str_radix(b_hex.trim(), 16).ok()?;
+    Some((a ^ b).count_ones())
+}
+
+/// Seeds safe UI exploration keys by combining explicit caller overrides with offline
+/// UI bindings discovered from the game's install directory (`input_bindings.rs`), then
+/// filling remaining slots from [`DEFAULT_PROBE_KEYS`] up to [`MAX_EXPLORE_KEYS`].
+///
+/// # Errors
+/// Returns an error if any explicit key fails [`validate_probe_key`].
+pub fn seed_probe_keys(
+    install_root: Option<&Path>,
+    explicit: &[String],
+) -> Result<Vec<String>, String> {
+    if !explicit.is_empty() {
+        let mut out = Vec::with_capacity(explicit.len().min(MAX_EXPLORE_KEYS));
+        let mut seen = BTreeSet::new();
+        for raw in explicit {
+            let norm = validate_probe_key(raw)?;
+            if seen.insert(norm.clone()) && out.len() < MAX_EXPLORE_KEYS {
+                out.push(norm);
+            }
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(MAX_EXPLORE_KEYS);
+    let mut seen = BTreeSet::new();
+    if let Some(root) = install_root {
+        for binding in crate::input_bindings::discover_input_bindings(root) {
+            if binding.role.opens_ui_screen().is_some() {
+                if let Ok(norm) = validate_probe_key(&binding.key) {
+                    if seen.insert(norm.clone()) && out.len() < MAX_EXPLORE_KEYS {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    for &fallback in DEFAULT_PROBE_KEYS {
+        if out.len() >= MAX_EXPLORE_KEYS {
+            break;
+        }
+        let norm = fallback.to_owned();
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// One sub-tab transition observed while probing inside an opened top-level UI menu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubTabObservation {
+    /// Sub-tab key pressed inside the menu (e.g. `"Q"`, `"E"`).
+    pub key: String,
+    /// Whether pressing `key` visibly switched tabs relative to the parent menu.
+    pub changed_from_parent: bool,
+    /// Measured 64-bit `dhash` layout Hamming distance vs the parent menu, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash_bits: Option<u32>,
+    /// Normalized base64 screenshot delta fallback.
+    pub delta_ratio: f64,
+}
+
 /// Result of probing one candidate key against a live baseline screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeObservation {
@@ -81,10 +161,22 @@ pub struct ProbeObservation {
     pub changed_from_baseline: bool,
     /// Measured normalized visual delta ratio against the baseline frame.
     pub delta_ratio: f64,
+    /// Measured 64-bit `dhash` layout distance against the baseline frame, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash_bits: Option<u32>,
+    /// Cached 64-bit `dhash` fingerprint of the opened screen, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_dhash: Option<String>,
     /// Whether pressing `key` a second time returned the screen to baseline.
     pub toggled_by_same_key: bool,
     /// Whether pressing `ESC` returned the screen to baseline.
     pub recovered_via_esc: bool,
+    /// Optional sub-tab probes executed inside this menu before closing it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_tabs: Vec<SubTabObservation>,
+    /// Optional passive canary RVAs that fired specifically when this screen was opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canary_hits: Vec<u32>,
 }
 
 impl ProbeObservation {
@@ -190,6 +282,30 @@ pub fn build_draft_directions(
             "steps": [{ "press": close_key }],
             "settle_ms": settle_ms
         }));
+        for sub in obs.sub_tabs.iter().filter(|t| t.changed_from_parent) {
+            let tab_slug = sub.key.to_ascii_lowercase();
+            let sub_state = format!("{state_id}_tab_{tab_slug}");
+            let tab_open = format!("ui.{slug}.tab_{tab_slug}");
+            let tab_close = format!("ui.{slug}.tab_{tab_slug}.close");
+            states.push(json!({
+                "id": sub_state,
+                "looks_like": format!("Sub-tab of {state_id} reached by pressing {} (auto-discovered).", sub.key),
+            }));
+            actions.push(json!({
+                "id": tab_open,
+                "from": state_id,
+                "to": sub_state,
+                "steps": [{ "press": sub.key }],
+                "settle_ms": settle_ms
+            }));
+            actions.push(json!({
+                "id": tab_close,
+                "from": sub_state,
+                "to": baseline,
+                "steps": [{ "press": close_key }],
+                "settle_ms": settle_ms
+            }));
+        }
         open_ids.push(open_id);
     }
 
@@ -268,29 +384,47 @@ mod tests {
                 key: "M".into(),
                 changed_from_baseline: true,
                 delta_ratio: 0.45,
+                dhash_bits: Some(28),
+                screen_dhash: Some("00ff00ff00ff00ff".into()),
                 toggled_by_same_key: true,
                 recovered_via_esc: false,
+                sub_tabs: vec![SubTabObservation {
+                    key: "E".into(),
+                    changed_from_parent: true,
+                    dhash_bits: Some(18),
+                    delta_ratio: 0.35,
+                }],
+                canary_hits: Vec::new(),
             },
             ProbeObservation {
                 key: "I".into(),
                 changed_from_baseline: false,
                 delta_ratio: 0.0,
+                dhash_bits: Some(1),
+                screen_dhash: None,
                 toggled_by_same_key: false,
                 recovered_via_esc: false,
+                sub_tabs: Vec::new(),
+                canary_hits: Vec::new(),
             },
             ProbeObservation {
                 key: "B".into(),
                 changed_from_baseline: true,
                 delta_ratio: 0.52,
+                dhash_bits: Some(30),
+                screen_dhash: None,
                 toggled_by_same_key: false,
                 recovered_via_esc: true,
+                sub_tabs: Vec::new(),
+                canary_hits: Vec::new(),
             },
         ];
         let d = build_draft_directions("Sample RPG", "Sample.exe", "hud", 500, &obs).unwrap();
         assert_eq!(d.start, "hud");
         assert_eq!(d.boot_skip, vec!["back"]);
-        assert_eq!(d.states.len(), 3); // hud + screen_m + screen_b
+        assert_eq!(d.states.len(), 4); // hud + screen_m + screen_m_tab_e + screen_b
         assert_eq!(d.wishes.len(), 2);
+        assert!(d.action("ui.m.tab_e").is_some());
         assert_eq!(d.wishes[0].id, "ui.m.open");
         assert_eq!(d.wishes[0].competing, vec!["ui.b.open"]);
         assert_eq!(d.wishes[1].id, "ui.b.open");
@@ -303,5 +437,25 @@ mod tests {
             d.action("ui.b.close").unwrap().steps[0].press.as_deref(),
             Some("ESC")
         );
+    }
+
+    #[test]
+    fn dhash_distance_and_input_binding_seeding_work_cleanly() {
+        assert_eq!(
+            dhash_distance("0000000000000000", "000000000000000f"),
+            Some(4)
+        );
+        assert_eq!(dhash_distance("nothex", "0000000000000000"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("DefaultInput.ini"),
+            "+ActionMappings=(ActionName=\"ToggleInventory\",Key=C)\n+ActionMappings=(ActionName=\"OpenJournal\",Key=L)\n",
+        )
+        .unwrap();
+        let seeded = seed_probe_keys(Some(dir.path()), &[]).unwrap();
+        assert!(seeded.len() <= MAX_EXPLORE_KEYS);
+        assert_eq!(&seeded[..2], &["C", "L"]);
+        assert!(seeded.contains(&"M".to_owned()));
     }
 }

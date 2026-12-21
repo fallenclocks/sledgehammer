@@ -116,6 +116,101 @@ fn fake_game(s: &mut Session, exe_sha: &str, session: Value) -> Game {
                 let mut list = g.statuses.lock().unwrap();
                 if list.len() > 1 { list.remove(0) } else { list[0].clone() }
             }
+            "hud_watch" => json!({
+                "ok": true,
+                "backend": "wgc",
+                "width": 1280,
+                "height": 720,
+                "rois_count": 1,
+                "learned_scenes": ["world_hud"],
+                "ring_samples": 1,
+                "telemetry": {
+                    "t_ms": 1200,
+                    "dhash": "0011223344556677",
+                    "step_dhash_bits": 0,
+                    "step_diff": 0.0,
+                    "mean_luma": 82.0,
+                    "damage_flash": 0.01,
+                    "damage_flash_delta": 0.0,
+                    "motion_state": "world_still",
+                    "scene": "world_hud",
+                    "scene_bits": 0,
+                    "rois": [{
+                        "name": "hp",
+                        "crop": [40, 30, 180, 22],
+                        "fill_ratio": 0.95,
+                        "fill_delta": 0.0,
+                        "dhash": "ff00ff00ff00ff00",
+                        "changed_bits": 0,
+                        "mean_luma": 110.0,
+                        "luma_delta": 0.0
+                    }]
+                }
+            }),
+            "feed_burst" => json!({
+                "ok": true,
+                "backend": "wgc",
+                "count": 2,
+                "frames": [
+                    {
+                        "width": 640,
+                        "height": 360,
+                        "bytes": 4,
+                        "jpeg_base64": "/9j/2Q==",
+                        "telemetry": {
+                            "t_ms": 1100, "dhash": "0011223344556677", "step_dhash_bits": 0,
+                            "step_diff": 0.0, "mean_luma": 82.0, "damage_flash": 0.01,
+                            "damage_flash_delta": 0.0, "motion_state": "world_still", "rois": []
+                        }
+                    },
+                    {
+                        "width": 640,
+                        "height": 360,
+                        "bytes": 4,
+                        "jpeg_base64": "/9j/3Q==",
+                        "telemetry": {
+                            "t_ms": 1133, "dhash": "0011223344556677", "step_dhash_bits": 2,
+                            "step_diff": 4.2, "mean_luma": 80.0, "damage_flash": 0.25,
+                            "damage_flash_delta": 0.24, "motion_state": "world_moving", "rois": []
+                        }
+                    }
+                ]
+            }),
+            "react" => json!({
+                "ok": true,
+                "triggered": true,
+                "backend": "wgc",
+                "elapsed_ms": 133,
+                "samples": 5,
+                "trigger": { "index": 0, "kind": "damage_flash", "detail": "border damage_flash jumped 0.010 -> 0.250" },
+                "action_results": [{ "action": "scan_next", "ok": true, "result": { "candidates": 3 } }]
+            }),
+            "steer" => json!({
+                "ok": true,
+                "triggered": true,
+                "backend": "wgc",
+                "elapsed_ms": 1450,
+                "samples": 44,
+                "unstuck_count": 1,
+                "trigger": { "index": 0, "kind": "watch_hit", "detail": "hardware watchpoint recorded 1 new hit(s)" },
+                "action_results": [{ "action": "capture_burst", "ok": true, "buffered_frames": 4 }]
+            }),
+            "pointer_path" => json!({
+                "ok": true,
+                "target": "0x200001044",
+                "chains": [{
+                    "root_rva": "0x100020",
+                    "root_rva_u32": 1_048_608,
+                    "offsets": [68],
+                    "offsets_hex": ["0x44"],
+                    "depth": 1,
+                    "chain_text": "[exe+0x100020] + 0x44"
+                }],
+                "nodes_visited": 12,
+                "bytes_read": 4096,
+                "truncated": false,
+                "elapsed_ms": 4
+            }),
             "end" => json!({ "ok": true, "ended": true }),
             _ => json!({ "ok": false, "error": "no" }),
         })
@@ -526,4 +621,133 @@ fn watch_only_ai_session_ends_cleanly_without_a_trace_and_explains_live_trace() 
     assert_eq!(ended["watch_only"], true, "{ended}");
     assert!(ended["trace"].is_null(), "{ended}");
     assert_eq!(game.asked("end"), [json!({ "cmd": "end" })]);
+}
+
+#[test]
+fn live_feed_and_reflex_tools_validate_gate_and_strip_burst_images() {
+    let fx = call_graph_game();
+    let mut s = Session::open(&fx.file, None).unwrap();
+    let game = fake_game(
+        &mut s,
+        &sha(&fx.file),
+        session_status(Path::new("x.shtrace")),
+    );
+
+    // All four new tools stay gated behind --free-play.
+    for (tool, args) in [
+        ("live_hud_watch", json!({})),
+        ("live_feed_burst", json!({})),
+        (
+            "live_react",
+            json!({ "triggers": [{ "kind": "damage_flash" }] }),
+        ),
+        ("live_steer", json!({})),
+    ] {
+        let why = refused(&mut s, tool, args);
+        assert!(why.contains("--free-play"), "{tool}: {why}");
+    }
+    assert!(game.asked("hud_watch").is_empty());
+
+    s.allow_free_play();
+
+    // 1. live_hud_watch forwards valid ROIs and rejects invalid ones before touching the link.
+    let watched = ok(
+        &mut s,
+        "live_hud_watch",
+        json!({
+            "rois": [{ "name": "hp", "crop": [40, 30, 180, 22] }],
+            "learn_scene": "world_hud"
+        }),
+    );
+    assert_eq!(watched["telemetry"]["scene"], "world_hud");
+    assert_eq!(game.asked("hud_watch").len(), 1);
+    refused(
+        &mut s,
+        "live_hud_watch",
+        json!({ "rois": [{ "name": "bad/name", "crop": [0, 0, 100, 100] }] }),
+    );
+    refused(
+        &mut s,
+        "live_hud_watch",
+        json!({ "rois": [{ "name": "hp", "crop": [900, 0, 200, 100] }] }),
+    );
+    assert_eq!(game.asked("hud_watch").len(), 1);
+
+    // 2. live_feed_burst strips inline jpeg_base64 from JSON and returns multiple MCP image blocks.
+    let burst_raw = call(&mut s, "live_feed_burst", json!({ "max_frames": 2 }));
+    assert!(burst_raw["isError"].is_null(), "{burst_raw}");
+    let content = burst_raw["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3, "{burst_raw}");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["data"], "/9j/2Q==");
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["data"], "/9j/3Q==");
+    assert!(!content[0]["text"].as_str().unwrap().contains("/9j/"));
+    assert!(burst_raw["structuredContent"]["frames"][0]
+        .get("jpeg_base64")
+        .is_none());
+
+    // 3. live_react rejects empty triggers and forbidden press_key combos before touching the link.
+    refused(&mut s, "live_react", json!({ "triggers": [] }));
+    refused(
+        &mut s,
+        "live_react",
+        json!({
+            "triggers": [{ "kind": "damage_flash" }],
+            "actions": [{ "action": "press_key", "key": "ALT+F4" }]
+        }),
+    );
+    assert!(game.asked("react").is_empty());
+    let reacted = ok(
+        &mut s,
+        "live_react",
+        json!({
+            "timeout_ms": 5000,
+            "poll_ms": 33,
+            "triggers": [{ "kind": "damage_flash", "min_score": 0.15 }],
+            "actions": [{ "action": "scan_next", "slot": "hp", "filter": { "op": "decreased" } }]
+        }),
+    );
+    assert_eq!(reacted["triggered"], true);
+    assert_eq!(game.asked("react").len(), 1);
+
+    // 4. live_steer rejects forbidden move_key and forwards valid bounded steering.
+    refused(&mut s, "live_steer", json!({ "move_key": "ALT+TAB" }));
+    refused(&mut s, "live_steer", json!({ "timeout_ms": 99_999 }));
+    assert!(game.asked("steer").is_empty());
+    let steered = ok(
+        &mut s,
+        "live_steer",
+        json!({
+            "move_key": "W",
+            "timeout_ms": 4000,
+            "stuck_ms": 600,
+            "turn_dx": 180,
+            "triggers": [{ "kind": "watch_hit", "min_new_hits": 1 }],
+            "actions": [{ "action": "capture_burst" }]
+        }),
+    );
+    assert_eq!(steered["triggered"], true);
+    assert_eq!(steered["unstuck_count"], 1);
+    assert_eq!(game.asked("steer").len(), 1);
+
+    // 5. live_pointer_path validates bounds and forwards hex/integer target cleanly.
+    refused(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_depth": 9 }),
+    );
+    refused(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_offset": 16 }),
+    );
+    assert!(game.asked("pointer_path").is_empty());
+    let paths = ok(
+        &mut s,
+        "live_pointer_path",
+        json!({ "target": "0x200001044", "max_depth": 2, "max_offset": 4096, "max_results": 8 }),
+    );
+    assert_eq!(paths["chains"][0]["root_rva"], "0x100020");
+    assert_eq!(game.asked("pointer_path").len(), 1);
 }

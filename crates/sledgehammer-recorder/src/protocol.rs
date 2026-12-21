@@ -12,6 +12,16 @@ use sledgehammer_trace::script::Script;
 
 use crate::memscan::{Filter, ValueType};
 
+pub use crate::feed::{
+    BurstFrame, FrameTelemetry, HudRoi, MotionState, ReactAction, ReactTrigger, RoiMetrics,
+    TriggerMatch, MAX_HUD_ROIS, MAX_REACT_ACTIONS, MAX_REACT_TIMEOUT_MS, MAX_REACT_TRIGGERS,
+};
+pub use crate::pointer_path::{
+    PointerChain, PointerSearchReport, DEFAULT_POINTER_DEPTH, DEFAULT_POINTER_MAX_OFFSET,
+    DEFAULT_POINTER_RESULTS, MAX_POINTER_DEPTH, MAX_POINTER_MAX_OFFSET, MAX_POINTER_RESULTS,
+    MIN_POINTER_MAX_OFFSET,
+};
+
 /// Most frames kept per watchpoint hit.
 pub const HIT_FRAMES: usize = 8;
 /// Most simultaneous passive function canaries armed over the live link.
@@ -475,6 +485,81 @@ pub enum Request {
     /// AI-run session: brings the game's main visible window to the foreground (restoring
     /// it if minimized) so screenshots and input can proceed without manual window clicks.
     FocusGame,
+    /// AI-run session (Wave 4A): registers or updates named HUD ROIs (`0..=12`), optionally
+    /// labels the current `dhash` in the zero-token `SceneCache`, captures one frame via the
+    /// persistent WGC feed, and returns structured HUD/motion/damage telemetry with zero
+    /// vision-LLM tokens.
+    HudWatch {
+        /// Optional replacement list of named HUD ROIs (`0..=12`). When `None`, keeps the
+        /// currently registered ROIs (unless `clear == true`).
+        #[serde(default)]
+        rois: Option<Vec<HudRoi>>,
+        /// Optional scene state ID to associate with the current frame's `dhash` in the
+        /// zero-token `SceneCache` (e.g., `"world_hud"`, `"pause_menu"`, `"inventory"`).
+        #[serde(default)]
+        learn_scene: Option<String>,
+        /// When `true`, clears all registered ROIs, cached scenes, and rolling samples.
+        #[serde(default)]
+        clear: bool,
+    },
+    /// AI-run session (Wave 4A): returns up to `max_frames` (`1..=5`, default `4`) recent
+    /// compact keyframes from the rolling live-feed ring buffer, capturing the latest frame
+    /// first so transient combat hits or menu flashes can be replayed cleanly.
+    FeedBurst {
+        /// Number of recent keyframes to return (`1..=5`, default `4`).
+        #[serde(default)]
+        max_frames: Option<usize>,
+        /// Max pixel side for the freshly captured keyframe (`240..=1280`, default `640`).
+        #[serde(default)]
+        max_side: Option<u32>,
+        /// Include base64-encoded JPEGs in the reply (default `true`).
+        #[serde(default)]
+        inline: bool,
+    },
+    /// AI-run session (Wave 4B): runs a native 30 Hz reactive loop inside the game process.
+    /// Optionally plays `play_script`, polls persistent WGC telemetry + watchpoints + live
+    /// memory against `triggers`, and executes all `actions` atomically in `< 5 ms` on the
+    /// exact frame a trigger fires (e.g., damage flash -> `scan_next(decreased)` + `pause_game`).
+    React {
+        /// Maximum watch duration in ms (`200..=30000`, default `10000`).
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Polling interval in ms (`20..=250`, default `33` for ~30 Hz).
+        #[serde(default)]
+        poll_ms: Option<u64>,
+        /// Optional validated play script launched immediately after baseline capture.
+        #[serde(default)]
+        play_script: Option<Script>,
+        /// Triggers to evaluate (`1..=8`). First firing trigger executes `actions`.
+        triggers: Vec<ReactTrigger>,
+        /// Atomic reflex actions executed immediately when any trigger fires (`0..=8`).
+        #[serde(default)]
+        actions: Vec<ReactAction>,
+    },
+    /// AI-run session (Wave 4B): bounded closed-loop traversal primitive (`<= 15 s`). Holds
+    /// `move_key` (default `"W"`) while monitoring 30 Hz optical flow; if visually stuck on a
+    /// wall for `stuck_ms`, injects a brief strafe + camera turn (`turn_dx`) to unstick;
+    /// immediately halts and executes `actions` if any `ReactTrigger` fires.
+    Steer {
+        /// Validated forward movement key (default `"W"`).
+        #[serde(default)]
+        move_key: Option<String>,
+        /// Maximum steering duration in ms (`500..=15000`, default `6000`).
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Consecutive low-motion duration in ms before an unstuck maneuver triggers (default `700`).
+        #[serde(default)]
+        stuck_ms: Option<u64>,
+        /// Relative horizontal mouse turn in pixels during an unstuck maneuver (default `180`).
+        #[serde(default)]
+        turn_dx: Option<i32>,
+        /// Optional stop/reflex triggers (`0..=8`).
+        #[serde(default)]
+        triggers: Vec<ReactTrigger>,
+        /// Atomic reflex actions executed if a trigger fires (`0..=8`).
+        #[serde(default)]
+        actions: Vec<ReactAction>,
+    },
     /// Read-only live structural summary of an object in memory (`base + 0..size`, max 1024
     /// bytes), typically a watchpoint hit's `base` pointer: reports vtable RVA (if in main
     /// module) and non-zero scalar/pointer slots by offset (never raw byte dumps or strings).
@@ -511,6 +596,22 @@ pub enum Request {
         /// When true (default), replace the stored baseline with the new snapshot after diffing.
         #[serde(default)]
         update_baseline: Option<bool>,
+    },
+    /// Read-only bounded static root pointer-chain finder (Wave 4C): walks writable
+    /// main-module `.data`/`.bss` roots up to `max_depth` (`1..=3`, default `2`) hops to
+    /// locate verified static pointer paths reaching `target` (never raw dumps or strings).
+    PointerPath {
+        /// Live heap or static address to anchor back to a static module global.
+        target: u64,
+        /// Maximum pointer dereference depth (`1..=3`, default `2`).
+        #[serde(default)]
+        max_depth: Option<u32>,
+        /// Maximum positive struct byte offset per hop (`64..=16384`, default `4096`).
+        #[serde(default)]
+        max_offset: Option<u32>,
+        /// Maximum verified chains to return (`1..=32`, default `16`).
+        #[serde(default)]
+        max_results: Option<usize>,
     },
     /// AI-run session: turns the user-input guard on or off. While it is on, any
     /// keyboard or mouse input that Autopilot did not send latches the guard, and the

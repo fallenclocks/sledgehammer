@@ -182,6 +182,30 @@ pub(crate) fn game_window(max_side: u32) -> Result<Frame, String> {
     game_window_cropped(max_side, None).map(|(frame, _)| frame)
 }
 
+/// Captures the full foreground game window client area as a native [`Frame`] using
+/// the persistent `Windows.Graphics.Capture` session when available, falling back to GDI.
+///
+/// Returns `(frame, backend)` where `backend` is `"wgc"` or `"gdi"`.
+pub(crate) fn game_window_full() -> Result<(Frame, &'static str), String> {
+    // SAFETY: No preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !is_game_window(hwnd) {
+        return Err("the game window is not in front, so no picture was taken".into());
+    }
+    let captured = match crate::wgc::capture_window(hwnd) {
+        Ok(full) if !full.is_blank() => (full, "wgc"),
+        _ => (window_gdi(hwnd, 4096, None)?, "gdi"),
+    };
+    // Whatever was in front while the pixels were copied must still be the game.
+    // SAFETY: No preconditions.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Err(
+            "the game window lost focus during the capture: the picture was dropped".into(),
+        );
+    }
+    Ok(captured)
+}
+
 /// Captures a compact `96x60` grayscale thumbnail plus 64-bit `dhash` layout fingerprint
 /// of the foreground game window for cheap `FrameGate` change/settle gating.
 pub(crate) fn game_window_thumbnail() -> Result<(Thumbnail, u64), String> {
