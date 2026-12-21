@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
@@ -17,7 +18,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 use crate::input_guard::{InputGuard, INPUT_TAG};
@@ -231,6 +233,25 @@ fn mouse(flags: u32, dx: i32, dy: i32) -> INPUT {
     }
 }
 
+/// Maps normalized `[0..=1000]` permille client coordinates to exact screen pixels inside
+/// the client rectangle.
+fn client_norm_to_screen_px(
+    u: u16,
+    v: u16,
+    client_origin: (i32, i32),
+    client_size: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (cw, ch) = client_size;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let u = i64::from(u.min(1000));
+    let v = i64::from(v.min(1000));
+    let px = i64::from(client_origin.0) + ((u * i64::from(cw - 1) + 500) / 1000);
+    let py = i64::from(client_origin.1) + ((v * i64::from(ch - 1) + 500) / 1000);
+    Some((px as i32, py as i32))
+}
+
 /// Maps a normalized `[0..=1000]` permille coordinate inside the game client rectangle
 /// into Windows `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates (`0..=65535`).
 /// Clamped strictly inside the client rectangle so a move never lands outside the game.
@@ -242,37 +263,66 @@ fn client_norm_to_virtual_desktop(
     vscreen_origin: (i32, i32),
     vscreen_size: (i32, i32),
 ) -> Option<(i32, i32)> {
-    let (cw, ch) = client_size;
+    let (px, py) = client_norm_to_screen_px(u, v, client_origin, client_size)?;
     let (vw, vh) = vscreen_size;
-    if cw <= 0 || ch <= 0 || vw <= 1 || vh <= 1 {
+    if vw <= 1 || vh <= 1 {
         return None;
     }
-    let u = i64::from(u.min(1000));
-    let v = i64::from(v.min(1000));
-    let px = i64::from(client_origin.0) + ((u * i64::from(cw - 1) + 500) / 1000);
-    let py = i64::from(client_origin.1) + ((v * i64::from(ch - 1) + 500) / 1000);
     let max_x = i64::from(vw - 1);
     let max_y = i64::from(vh - 1);
-    let rel_x = (px - i64::from(vscreen_origin.0)).clamp(0, max_x);
-    let rel_y = (py - i64::from(vscreen_origin.1)).clamp(0, max_y);
+    let rel_x = (i64::from(px) - i64::from(vscreen_origin.0)).clamp(0, max_x);
+    let rel_y = (i64::from(py) - i64::from(vscreen_origin.1)).clamp(0, max_y);
     let abs_x = ((rel_x * 65_535 + max_x / 2) / max_x) as i32;
     let abs_y = ((rel_y * 65_535 + max_y / 2) / max_y) as i32;
     Some((abs_x, abs_y))
 }
 
+/// Splits a relative `(dx, dy)` mouse motion into smooth bounded increments (`<= max_step`
+/// along either axis, at most `max_steps` chunks) whose exact sum equals `(dx, dy)` — so
+/// Raw-Input UI cursors that clamp large single-frame deltas still land on the target.
+fn split_relative_delta(dx: i32, dy: i32, max_step: i32, max_steps: usize) -> Vec<(i32, i32)> {
+    if dx == 0 && dy == 0 {
+        return Vec::new();
+    }
+    let step_cap = max_step.max(1);
+    let max_axis = i64::from(dx).abs().max(i64::from(dy).abs());
+    let needed = usize::try_from((max_axis + i64::from(step_cap) - 1) / i64::from(step_cap))
+        .unwrap_or(1)
+        .clamp(1, max_steps.max(1));
+    let mut out = Vec::with_capacity(needed);
+    let (mut prev_x, mut prev_y) = (0i64, 0i64);
+    for i in 1..=needed {
+        let cur_x = (i64::from(dx) * i as i64) / needed as i64;
+        let cur_y = (i64::from(dy) * i as i64) / needed as i64;
+        out.push(((cur_x - prev_x) as i32, (cur_y - prev_y) as i32));
+        prev_x = cur_x;
+        prev_y = cur_y;
+    }
+    out
+}
+
 /// Moves the mouse cursor to normalized `(u, v)` (`0..=1000`) inside the foreground game
-/// window's client area. Returns `false` if the foreground window is not a valid game window.
+/// window's client area. Dispatches both smooth relative `MOUSEEVENTF_MOVE` deltas (for
+/// Raw-Input software cursors such as REDengine 4) and exact `MOUSEEVENTF_ABSOLUTE`
+/// positioning + a zero-net hover wake-up (for Win32/Unreal/Unity OS-cursor UIs).
+/// Returns `false` if the foreground window is not a valid game window.
 fn move_cursor_in_game(u: u16, v: u16) -> bool {
     let Some((origin, size)) = crate::capture::game_client_rect() else {
         return false;
     };
-    // SAFETY: Plain Win32 display metric queries.
-    let (vx, vy, vw, vh) = unsafe {
+    let Some((px, py)) = client_norm_to_screen_px(u, v, origin, size) else {
+        return false;
+    };
+    // SAFETY: Plain Win32 display metric and cursor position queries.
+    let (vx, vy, vw, vh, cur) = unsafe {
+        let mut pt = POINT { x: px, y: py };
+        let have_pt = GetCursorPos(&raw mut pt) != 0;
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            have_pt.then_some((pt.x, pt.y)),
         )
     };
     let Some((abs_x, abs_y)) =
@@ -280,11 +330,34 @@ fn move_cursor_in_game(u: u16, v: u16) -> bool {
     else {
         return false;
     };
+
+    // 1. Send smooth relative deltas from current cursor to target pixel so Raw-Input
+    //    custom UI cursors actually traverse to `(px, py)`.
+    if let Some((cx, cy)) = cur {
+        let dx = px.saturating_sub(cx);
+        let dy = py.saturating_sub(cy);
+        let steps = split_relative_delta(dx, dy, 120, 12);
+        for (idx, (sx, sy)) in steps.iter().copied().enumerate() {
+            if sx != 0 || sy != 0 {
+                send(&[mouse(MOUSEEVENTF_MOVE, sx, sy)]);
+                if idx + 1 < steps.len() {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+        }
+    }
+
+    // 2. Snap the OS cursor to the exact target pixel (eliminating any Windows pointer
+    //    acceleration drift) and emit a zero-net relative nudge so hover hit-tests wake up.
     send(&[mouse(
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         abs_x,
         abs_y,
     )]);
+    std::thread::sleep(Duration::from_millis(4));
+    send(&[mouse(MOUSEEVENTF_MOVE, 1, 0)]);
+    std::thread::sleep(Duration::from_millis(4));
+    send(&[mouse(MOUSEEVENTF_MOVE, -1, 0)]);
     true
 }
 
@@ -665,5 +738,23 @@ mod tests {
             client_norm_to_virtual_desktop(500, 500, (0, 0), (0, 1080), (0, 0), (1920, 1080)),
             None
         );
+    }
+
+    #[test]
+    fn split_relative_delta_preserves_exact_sum_and_bounds() {
+        assert!(split_relative_delta(0, 0, 120, 12).is_empty());
+
+        for (dx, dy) in [(50, -30), (485, -241), (-960, 540), (1, -1), (0, 305)] {
+            let steps = split_relative_delta(dx, dy, 120, 12);
+            assert!(!steps.is_empty() && steps.len() <= 12, "{steps:?}");
+            let sum_x: i32 = steps.iter().map(|(x, _)| *x).sum();
+            let sum_y: i32 = steps.iter().map(|(_, y)| *y).sum();
+            assert_eq!((sum_x, sum_y), (dx, dy), "steps={steps:?}");
+            if dx.abs().max(dy.abs()) <= 120 * 12 {
+                for &(sx, sy) in &steps {
+                    assert!(sx.abs() <= 121 && sy.abs() <= 121, "step=({sx},{sy})");
+                }
+            }
+        }
     }
 }
