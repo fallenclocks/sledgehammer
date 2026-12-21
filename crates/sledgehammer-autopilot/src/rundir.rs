@@ -279,6 +279,37 @@ impl RunDir {
         Self::open_id(project, text.trim()).map(Some)
     }
 
+    /// The newest folder-mode run (`game-<N>`) under `autopilot/runs/`, ignoring
+    /// timestamped live Autopilot runs that may coexist in the same project.
+    ///
+    /// # Errors
+    /// The runs directory cannot be read or the highest `game-<N>` run cannot be opened.
+    pub fn latest_game(project: &Path) -> Result<Option<Self>, String> {
+        let root = runs_root(project);
+        let entries = match fs::read_dir(&root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", root.display())),
+        };
+        let mut best: Option<(u64, String)> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            let Some(rest) = id.strip_prefix("game-") else {
+                continue;
+            };
+            if let Ok(n) = rest.parse::<u64>() {
+                if n > 0 && best.as_ref().is_none_or(|(prev, _)| n > *prev) {
+                    best = Some((n, id.to_owned()));
+                }
+            }
+        }
+        match best {
+            Some((_, id)) => Self::open_id(project, &id).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The folder.
     #[must_use]
     pub fn path(&self) -> &Path {

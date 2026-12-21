@@ -148,7 +148,7 @@ pub fn detect_selftest_dir() -> Option<PathBuf> {
     }
     for dir in candidates {
         if dir.join("selftest.ps1").is_file() {
-            return Some(dir.canonicalize().unwrap_or(dir));
+            return Some(clean_windows_path(&dir.canonicalize().unwrap_or(dir)));
         }
     }
     None
@@ -156,6 +156,21 @@ pub fn detect_selftest_dir() -> Option<PathBuf> {
 
 fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+/// Strips the Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) so generated
+/// `mission.toml` and `profile.psd1` paths remain compatible with PowerShell tools
+/// (`Import-PowerShellDataFile`, `selftest.ps1`). No-op on non-Windows paths.
+#[must_use]
+pub fn clean_windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Renders a clean PowerShell `.psd1` self-test profile for `install_root` + `exe_rel`.
@@ -212,10 +227,14 @@ pub fn prepare_live_setup(
     project_dir: &Path,
     opts: &LiveSetupOptions<'_>,
 ) -> Result<LiveSetupResult, String> {
-    let install_abs =
-        std::path::absolute(install_root).map_err(|e| format!("install path: {e}"))?;
-    let exe_abs = std::path::absolute(exe_path).map_err(|e| format!("exe path: {e}"))?;
-    let project_abs = std::path::absolute(project_dir).map_err(|e| format!("project path: {e}"))?;
+    let install_abs = clean_windows_path(
+        &std::path::absolute(install_root).map_err(|e| format!("install path: {e}"))?,
+    );
+    let exe_abs =
+        clean_windows_path(&std::path::absolute(exe_path).map_err(|e| format!("exe path: {e}"))?);
+    let project_abs = clean_windows_path(
+        &std::path::absolute(project_dir).map_err(|e| format!("project path: {e}"))?,
+    );
 
     let exe_rel = exe_abs
         .strip_prefix(&install_abs)
@@ -247,7 +266,9 @@ pub fn prepare_live_setup(
     // 2. Bind supplied directions or write a validated bootstrap directions.json.
     let directions_path = match opts.directions_path {
         Some(p) => {
-            let abs = std::path::absolute(p).map_err(|e| format!("directions path: {e}"))?;
+            let abs = clean_windows_path(
+                &std::path::absolute(p).map_err(|e| format!("directions path: {e}"))?,
+            );
             let bytes = fs::read(&abs)
                 .map_err(|e| format!("cannot read directions {}: {e}", abs.display()))?;
             sledgehammer_discover::run_directions::Directions::parse(&bytes)
@@ -267,14 +288,16 @@ pub fn prepare_live_setup(
     // 3. Resolve selftest bundle directory (if available).
     let selftest_dir = match opts.selftest_dir {
         Some(explicit) => {
-            let abs = std::path::absolute(explicit).map_err(|e| format!("selftest path: {e}"))?;
+            let abs = clean_windows_path(
+                &std::path::absolute(explicit).map_err(|e| format!("selftest path: {e}"))?,
+            );
             if !abs.join("selftest.ps1").is_file() {
                 return Err(format!(
                     "selftest directory {} does not contain selftest.ps1",
                     abs.display()
                 ));
             }
-            Some(abs.canonicalize().unwrap_or(abs))
+            Some(clean_windows_path(&abs.canonicalize().unwrap_or(abs)))
         }
         None => detect_selftest_dir(),
     };
@@ -449,5 +472,26 @@ mod tests {
         let m = Mission::load(&res.mission_path).unwrap();
         assert_eq!(m.live.consent, Consent::Ask);
         assert_eq!(m.live.game_profile.as_deref(), res.profile_path.to_str());
+        let raw_toml = fs::read_to_string(&res.mission_path).unwrap();
+        assert!(
+            !raw_toml.contains(r"\\?\"),
+            "mission.toml must not contain Windows verbatim prefix: {raw_toml}"
+        );
+    }
+
+    #[test]
+    fn clean_windows_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\C:\Games\Sample\Game.exe")),
+            PathBuf::from(r"C:\Games\Sample\Game.exe")
+        );
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\UNC\server\share\Game.exe")),
+            PathBuf::from(r"\\server\share\Game.exe")
+        );
+        assert_eq!(
+            clean_windows_path(Path::new(r"C:\Games\Sample\Game.exe")),
+            PathBuf::from(r"C:\Games\Sample\Game.exe")
+        );
     }
 }
