@@ -4076,7 +4076,7 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
         print(&report)?;
     } else {
         println!(
-            "match-builds {} -> {}: matched {}/{} ({:.2}%), rtti={}, reg={}, str={}, fp={}, wave={}, layout={}, ambig={}, unmatched={}",
+            "match-builds {} -> {}: matched {}/{} ({:.2}%), rtti={}, reg={}, str={}, fp={}, wave={}, layout={}, behaviour={}, ambig={}, unmatched={}",
             &report.old_build[..12.min(report.old_build.len())],
             &report.new_build[..12.min(report.new_build.len())],
             report.counts.matched_total,
@@ -4088,6 +4088,7 @@ fn run_match_builds(args: &[String]) -> Result<ExitCode, String> {
             report.counts.matched_fingerprint,
             report.counts.matched_callgraph_wave,
             report.counts.matched_layout_order,
+            report.counts.matched_behaviour,
             report.counts.ambiguous,
             report.counts.unmatched,
         );

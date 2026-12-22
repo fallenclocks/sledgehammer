@@ -14,6 +14,10 @@
 //!   pairs neither side ([`crate::match_builds`] leaves them ambiguous). Each one is
 //!   counted in [`MatchCalibration::exact_disagreements`] and listed in
 //!   [`MatchCalibration::disagreements`] so the weaker evidence can be found and fixed.
+//! * **Behaviour against the exact roads.** What the functions do, asked about every
+//!   function, is scored the same way. It reads class names and strings among other
+//!   things, and the functions it is needed for are the ones no exact pass placed, so
+//!   this flatters it.
 //! * **The call-graph road by hold-out.** The full matcher's exact answers are split
 //!   into stable folds ([`fold_of`]). For each fold, the call-graph pass runs seeded
 //!   with the other folds only, and its answers for the hidden functions are scored
@@ -229,7 +233,7 @@ pub fn match_and_calibrate(
     let conflicts = ExactConflicts::find(&old_fns, &new_fns);
     let alone = &conflicts.alone;
 
-    let mut roads = Vec::with_capacity(EXACT_PASSES.len() + 1);
+    let mut roads = Vec::with_capacity(EXACT_PASSES.len() + 2);
     let mut disagreements = Vec::new();
     for (u, _) in conflicts
         .contested_old
@@ -251,7 +255,9 @@ pub fn match_and_calibrate(
         });
     }
     let exact_disagreements = disagreements.len() as u64;
-    for (i, (road, answers)) in alone.iter().enumerate() {
+    // Scores one road's answers for every old function against the exact passes, leaving
+    // out the pass at `own`.
+    let cross_exact = |road: MatchReason, answers: &[Option<usize>], own: Option<usize>| {
         let mut score = Score::default();
         let mut answered = 0u64;
         let mut unscored = 0u64;
@@ -259,7 +265,7 @@ pub fn match_and_calibrate(
             let others: Vec<usize> = alone
                 .iter()
                 .enumerate()
-                .filter(|&(j, _)| j != i)
+                .filter(|&(j, _)| Some(j) != own)
                 .filter_map(|(_, (_, a))| a[u])
                 .collect();
             answered += u64::from(said.is_some());
@@ -276,15 +282,16 @@ pub fn match_and_calibrate(
                 (None, None) => {}
             }
         }
-        roads.push(road_row(
-            *road,
-            "cross_exact",
-            answered,
-            score,
-            unscored,
-            gate,
-        ));
+        road_row(road, "cross_exact", answered, score, unscored, gate)
+    };
+    for (i, (road, answers)) in alone.iter().enumerate() {
+        roads.push(cross_exact(*road, answers, Some(i)));
     }
+    let mut behaves = vec![None; old_fns.len()];
+    for p in &pair.behaviour {
+        behaves[p.old] = Some(p.new);
+    }
+    roads.push(cross_exact(MatchReason::Behaviour, &behaves, None));
 
     // The call-graph road by hold-out over the full run's exact answers.
     let full = full_run(
@@ -292,6 +299,7 @@ pub fn match_and_calibrate(
         &new_fns,
         &pair.old.call_graph,
         &pair.new.call_graph,
+        &pair.behaviour,
     );
     let truth: Vec<(usize, usize)> = full
         .iter()

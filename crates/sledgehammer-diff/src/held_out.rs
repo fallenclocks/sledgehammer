@@ -143,7 +143,7 @@ pub fn held_out_check(
     let pair = HarvestedPair::new(old_image, old_sha256, new_image, new_sha256)?;
     let (old_fns, new_fns) = pair.sorted();
     let (old_cg, new_cg) = (&pair.old.call_graph, &pair.new.call_graph);
-    let full = full_run(&old_fns, &new_fns, old_cg, new_cg);
+    let full = full_run(&old_fns, &new_fns, old_cg, new_cg, &pair.behaviour);
     let blind = full_run_without(&old_fns, &new_fns, old_cg, new_cg, held_out);
     let (rows, disagreements) = compare(
         &full,

@@ -193,7 +193,9 @@ pub(crate) const fn match_row(reason: MatchReason) -> Option<Evidence> {
         MatchReason::ExactRttiSlot => Some(Evidence::RttiSlot),
         MatchReason::ExactRegistry => Some(Evidence::EngineKey),
         MatchReason::UniqueStrings => Some(Evidence::Strings),
-        MatchReason::ExactFingerprint => Some(Evidence::CodeShape),
+        // Behaviour is read from the same code as its shape, so a byte pattern beside it is
+        // no second witness.
+        MatchReason::ExactFingerprint | MatchReason::Behaviour => Some(Evidence::CodeShape),
         MatchReason::CallGraphWave => Some(Evidence::CallGraph),
         MatchReason::LayoutOrder => Some(Evidence::Position),
         MatchReason::Unmatched | MatchReason::Ambiguous => None,

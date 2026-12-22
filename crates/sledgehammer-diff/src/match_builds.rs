@@ -17,6 +17,8 @@ use sledgehammer_index::address_db::{
 };
 use sledgehammer_index::callgraph::CallGraph;
 
+use crate::behaviour::{self, Pair};
+
 /// Schema identifier for serialized two-build match reports.
 pub const MATCH_REPORT_SCHEMA: &str = "sledgehammer.match-builds/1";
 
@@ -59,6 +61,10 @@ pub enum MatchReason {
     /// Matched by its place between two matched neighbours and an equal instruction
     /// shape, in builds whose function order survived. Not an exact grade.
     LayoutOrder,
+    /// Does the same as its partner when both run in an interpreter on made-up inputs,
+    /// and clearly more alike than any other function. For what the passes before could
+    /// not place. Not an exact grade.
+    Behaviour,
     /// No compatible candidate found in the new build.
     Unmatched,
     /// Competing candidates tied or violated mutual-agreement margin (fail-closed).
@@ -111,6 +117,13 @@ pub struct MatchCounts {
     /// Matched in Pass 3 via function order between matched neighbours (not exact).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub matched_layout_order: usize,
+    /// Matched by what the function does with made-up inputs (not exact).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matched_behaviour: usize,
+    /// Call-graph pairs undone because the old or the new function does what a
+    /// different one does (counted in `ambiguous`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub contradicted_by_behaviour: usize,
     /// Left unresolved because candidates tied or lacked margin.
     pub ambiguous: usize,
     /// Left unresolved because no viable candidate existed.
@@ -279,6 +292,8 @@ struct MatchState<'a> {
     contested_new: Vec<bool>,
     /// Pairs undone because their neighbours contradicted them.
     contradicted: usize,
+    /// Call-graph pairs undone because behaviour pairs one side with another function.
+    contradicted_by_behaviour: usize,
     /// Sides of an undone pair. Never committed again.
     undone_old: Vec<bool>,
     undone_new: Vec<bool>,
@@ -297,6 +312,7 @@ impl<'a> MatchState<'a> {
             contested_old: vec![false; n_old],
             contested_new: vec![false; n_new],
             contradicted: 0,
+            contradicted_by_behaviour: 0,
             undone_old: vec![false; n_old],
             undone_new: vec![false; n_new],
         }
@@ -951,6 +967,37 @@ impl<'a> MatchState<'a> {
         }
     }
 
+    /// Pass 2b: pairs what the exact passes and the call graph left over by what the
+    /// functions do. Where behaviour pairs one side of a call-graph pair with a different
+    /// function, one of the two is wrong and nothing says which, so neither stands.
+    fn pass_behaviour(&mut self, pairs: &[Pair]) {
+        let wave =
+            |hit: Option<MatchHit>| hit.is_some_and(|h| h.reason == MatchReason::CallGraphWave);
+        let mut disputed: Vec<(usize, usize)> = Vec::new();
+        for p in pairs {
+            let by_old = self.old_match[p.old].map(|h| (p.old, h.new_idx));
+            let by_new = self.new_matched_to[p.new].map(|u| (u, p.new));
+            for (u, v) in [by_old, by_new].into_iter().flatten() {
+                if (u, v) != (p.old, p.new) && wave(self.old_match[u]) {
+                    disputed.push((u, v));
+                }
+            }
+        }
+        disputed.sort_unstable();
+        disputed.dedup();
+        for &(u, v) in &disputed {
+            self.old_match[u] = None;
+            self.new_matched_to[v] = None;
+            self.ambiguous_flag[u] = true;
+            self.undone_old[u] = true;
+            self.undone_new[v] = true;
+            self.contradicted_by_behaviour += 1;
+        }
+        for p in pairs {
+            self.commit(p.old, p.new, MatchReason::Behaviour, p.score, p.margin);
+        }
+    }
+
     /// Whether the linker kept the functions in the same order: most neighbouring pairs
     /// found without layout or the call graph are neighbours in the new build too. A
     /// changed compiler or link order fails this, and position then says nothing.
@@ -1064,6 +1111,7 @@ impl<'a> MatchState<'a> {
             old_functions: self.old_fns.len(),
             new_functions: self.new_fns.len(),
             contradicted: self.contradicted,
+            contradicted_by_behaviour: self.contradicted_by_behaviour,
             ..MatchCounts::default()
         };
 
@@ -1085,6 +1133,7 @@ impl<'a> MatchState<'a> {
                     MatchReason::ExactFingerprint => counts.matched_fingerprint += 1,
                     MatchReason::CallGraphWave => counts.matched_callgraph_wave += 1,
                     MatchReason::LayoutOrder => counts.matched_layout_order += 1,
+                    MatchReason::Behaviour => counts.matched_behaviour += 1,
                     MatchReason::Unmatched | MatchReason::Ambiguous => {}
                 }
                 matches.push(MatchEntry {
@@ -1279,8 +1328,9 @@ fn run_passes<'a>(
     new_fns: Vec<&'a FunctionRecord>,
     old_cg: Option<&CallGraph>,
     new_cg: &CallGraph,
+    behaviour: &[Pair],
 ) -> MatchState<'a> {
-    run_passes_without(old_fns, new_fns, old_cg, new_cg, &[])
+    run_passes_without(old_fns, new_fns, old_cg, new_cg, behaviour, &[])
 }
 
 /// [`run_passes`] with the exact passes in `held_out` left out entirely: they neither
@@ -1290,6 +1340,7 @@ fn run_passes_without<'a>(
     new_fns: Vec<&'a FunctionRecord>,
     old_cg: Option<&CallGraph>,
     new_cg: &CallGraph,
+    behaviour: &[Pair],
     held_out: &[MatchReason],
 ) -> MatchState<'a> {
     let passes: Vec<MatchReason> = EXACT_PASSES
@@ -1308,6 +1359,10 @@ fn run_passes_without<'a>(
         let new_adj = DenseAdjacency::build(&state.new_fns, new_cg);
         state.drop_contradicted(&old_adj, &new_adj, false);
         state.pass_callgraph_wave(&old_adj, &new_adj);
+        if !behaviour.is_empty() {
+            state.pass_behaviour(behaviour);
+            state.pass_callgraph_wave(&old_adj, &new_adj);
+        }
         state.drop_contradicted(&old_adj, &new_adj, true);
         state.pass_layout_order(&old_adj, &new_adj);
     }
@@ -1349,6 +1404,7 @@ impl MatchState<'_> {
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
             MatchReason::CallGraphWave
             | MatchReason::LayoutOrder
+            | MatchReason::Behaviour
             | MatchReason::Unmatched
             | MatchReason::Ambiguous => {}
         }
@@ -1369,11 +1425,20 @@ pub(crate) fn full_run(
     new_fns: &[&FunctionRecord],
     old_cg: &CallGraph,
     new_cg: &CallGraph,
+    behaviour: &[Pair],
 ) -> Vec<Option<(usize, MatchReason)>> {
-    run_passes(old_fns.to_vec(), new_fns.to_vec(), Some(old_cg), new_cg).hits()
+    run_passes(
+        old_fns.to_vec(),
+        new_fns.to_vec(),
+        Some(old_cg),
+        new_cg,
+        behaviour,
+    )
+    .hits()
 }
 
-/// [`full_run`] without the exact passes in `held_out` (N8 stage D).
+/// [`full_run`] without the exact passes in `held_out` (N8 stage D). Behaviour is left out
+/// too: it reads class names and strings, which would let the held-out evidence back in.
 pub(crate) fn full_run_without(
     old_fns: &[&FunctionRecord],
     new_fns: &[&FunctionRecord],
@@ -1386,6 +1451,7 @@ pub(crate) fn full_run_without(
         new_fns.to_vec(),
         Some(old_cg),
         new_cg,
+        &[],
         held_out,
     )
     .hits()
@@ -1511,6 +1577,8 @@ pub(crate) fn wave_from_seeds(
 pub(crate) struct HarvestedPair {
     pub(crate) old: sledgehammer_index::address_db::HarvestedImage,
     pub(crate) new: sledgehammer_index::address_db::HarvestedImage,
+    /// What the functions do says about them, by index into [`Self::sorted`].
+    pub(crate) behaviour: Vec<Pair>,
 }
 
 impl HarvestedPair {
@@ -1520,10 +1588,14 @@ impl HarvestedPair {
         new_image: &PeImage<'_>,
         new_sha256: &str,
     ) -> Result<Self, String> {
-        Ok(Self {
+        let mut pair = Self {
             old: harvest_image_for_db(old_image, old_sha256)?,
             new: harvest_image_for_db(new_image, new_sha256)?,
-        })
+            behaviour: Vec::new(),
+        };
+        let (old_fns, new_fns) = pair.sorted();
+        pair.behaviour = behaviour::pairs(old_image, &old_fns, new_image, &new_fns);
+        Ok(pair)
     }
 
     pub(crate) fn sorted(&self) -> (Vec<&FunctionRecord>, Vec<&FunctionRecord>) {
@@ -1535,15 +1607,17 @@ impl HarvestedPair {
     }
 
     pub(crate) fn report(&self) -> MatchReport {
-        match_harvested(&self.old, &self.new)
+        match_harvested(&self.old, &self.new, &self.behaviour)
     }
 }
 
 /// Runs the whole-binary matcher over two already-harvested images so callers matching
 /// multiple reference libraries against one game avoid re-harvesting the game image.
+/// `behaviour` indexes the functions in address order; it may be empty.
 pub(crate) fn match_harvested(
     old: &sledgehammer_index::address_db::HarvestedImage,
     new: &sledgehammer_index::address_db::HarvestedImage,
+    behaviour: &[Pair],
 ) -> MatchReport {
     let mut old_fns: Vec<&FunctionRecord> = old.db.functions.iter().collect();
     old_fns.sort_unstable_by_key(|f| f.rva);
@@ -1565,26 +1639,11 @@ pub(crate) fn match_harvested(
         new_fns,
         Some(&old.call_graph),
         &new.call_graph,
+        behaviour,
         held_out,
     )
     .finalize_report(old.db.build.clone(), new.db.build.clone(), false)
     .0
-}
-
-fn run_matcher<'a>(
-    old_fns: Vec<&'a FunctionRecord>,
-    new_fns: Vec<&'a FunctionRecord>,
-    old_cg: Option<&CallGraph>,
-    new_cg: &CallGraph,
-    old_build: String,
-    new_build: String,
-    include_old_id: bool,
-) -> (MatchReport, Vec<Option<usize>>, Vec<Option<usize>>) {
-    run_passes(old_fns, new_fns, old_cg, new_cg).finalize_report(
-        old_build,
-        new_build,
-        include_old_id,
-    )
 }
 
 /// Runs the whole-binary multi-pass matcher between `old_image` and `new_image` in
@@ -1633,15 +1692,18 @@ fn migrate_impl(
 
     let new_fns_refs: Vec<&FunctionRecord> = new_harvest.db.functions.iter().collect();
 
-    let (report, old_to_new, new_matched_to) = run_matcher(
+    let behaviour = old_image.map_or_else(Vec::new, |old_image| {
+        behaviour::pairs(old_image, &active_old_fns, new_image, &new_fns_refs)
+    });
+
+    let (report, old_to_new, new_matched_to) = run_passes(
         active_old_fns.clone(),
         new_fns_refs,
         old_cg.as_ref(),
         &new_harvest.call_graph,
-        old_build,
-        new_harvest.db.build.clone(),
-        true,
-    );
+        &behaviour,
+    )
+    .finalize_report(old_build, new_harvest.db.build.clone(), true);
 
     let mut active_idx_by_id: HashMap<u64, usize> = HashMap::with_capacity(active_old_fns.len());
     for (idx, f) in active_old_fns.iter().enumerate() {
@@ -1817,6 +1879,7 @@ pub fn migrate_address_db_with_old_image(
 #[cfg(test)]
 mod tests {
     use super::{DenseAdjacency, MatchReason, MatchState};
+    use crate::behaviour::Pair;
     use sledgehammer_index::address_db::{FunctionFingerprint, FunctionRecord};
 
     fn record(rva: u32) -> FunctionRecord {
@@ -1857,6 +1920,42 @@ mod tests {
             list.sort_unstable();
         }
         DenseAdjacency { callees, callers }
+    }
+
+    #[test]
+    fn behaviour_fills_gaps_and_disputes_the_call_graph_but_no_exact_pass() {
+        let old: Vec<FunctionRecord> = (0..5).map(|i| record(0x100 * (i + 1))).collect();
+        let new = old.clone();
+        let mut state = MatchState::new(old.iter().collect(), new.iter().collect());
+        state.commit(0, 0, MatchReason::ExactRttiSlot, 100, 100);
+        state.commit(1, 1, MatchReason::CallGraphWave, 9, 9);
+        state.commit(2, 2, MatchReason::CallGraphWave, 9, 9);
+        let pair = |old, new| Pair {
+            old,
+            new,
+            score: 90,
+            margin: 40,
+        };
+        // 0 disagrees with an exact pass, 1 agrees, 2 disagrees with the call graph over a
+        // free function, 4 is free.
+        state.pass_behaviour(&[pair(0, 4), pair(1, 1), pair(2, 3), pair(4, 4)]);
+        let said: Vec<Option<(usize, MatchReason)>> = state
+            .old_match
+            .iter()
+            .map(|h| h.map(|h| (h.new_idx, h.reason)))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                Some((0, MatchReason::ExactRttiSlot)),
+                Some((1, MatchReason::CallGraphWave)),
+                None,
+                None,
+                Some((4, MatchReason::Behaviour)),
+            ]
+        );
+        assert_eq!(state.contradicted_by_behaviour, 1);
+        assert!(state.ambiguous_flag[2]);
     }
 
     #[test]
