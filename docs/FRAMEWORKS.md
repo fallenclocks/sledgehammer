@@ -103,7 +103,7 @@ contract_after_clean_runs = 5
 | --- | --- | --- |
 | `model_may_approve` | `["breadth", "patch_carry", "contract"]` | The tiers the model may approve. An empty list leaves every approval to the owner |
 | `contract_after_clean_runs` | `3` | Contract-tier approvals wait for the owner's batch until the game has this many consecutive clean runs (0 to 1000) |
-| `carry_on_patch` | `"two_roads"` | `"two_roads"` lets a patch carry that two tool-checked roads support ship on the model's approval; `"off"` leaves carries to the owner |
+| `carry_on_patch` | `"two_roads"` | `"two_roads"` lets a patch carry that two tool-checked roads support ship on the model's approval, and lets a run carry standing approvals to a new build when two independent kinds of evidence agree; `"off"` leaves carries to the owner |
 | `flag_without_semantic_road` | `true` | The run's report lists approvals without a tool-checked semantic road first |
 | `max_road_error_ppm` | `1000` | A road kind whose measured error rate is above this, in parts per million, is flagged on every approval that uses it (0 to 1,000,000) |
 | `breadth_wrong_rate_ceiling` | `0.01` | When a scored run puts the breadth tier's wrong rate above this fraction, breadth approvals wait for the owner. Write floats with digits on both sides of the point |

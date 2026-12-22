@@ -3074,6 +3074,7 @@ mod tests {
             evidence: Vec::new(),
             hold_reason: None,
             held_from_build: None,
+            held_approval: None,
             approval: None,
         };
         let boot_starter =

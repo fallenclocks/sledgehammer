@@ -46,6 +46,7 @@ fn attach_verified_data_lead(w: &mut SimWorld, goal_id: &str, kind: TargetKind, 
             evidence: Vec::new(),
             hold_reason: None,
             held_from_build: None,
+            held_approval: None,
             approval: None,
         });
     }

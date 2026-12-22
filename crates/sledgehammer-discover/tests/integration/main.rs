@@ -25,6 +25,7 @@ mod export_review;
 mod external_cli;
 mod external_match;
 mod flow;
+mod goal_carry;
 mod goals;
 mod hardening_discover;
 mod hybrid_harvest;

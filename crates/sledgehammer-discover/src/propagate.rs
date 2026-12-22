@@ -1146,6 +1146,7 @@ fn apply_leads_to_catalog(
             evidence: vec![evidence],
             hold_reason: None,
             held_from_build: None,
+            held_approval: None,
             approval: None,
         });
         written += 1;
@@ -1376,6 +1377,7 @@ mod tests {
                 evidence: Vec::new(),
                 hold_reason: None,
                 held_from_build: None,
+                held_approval: None,
                 approval: None,
             });
             oracle.insert(hop1_callee_rva(i), cls.clone());

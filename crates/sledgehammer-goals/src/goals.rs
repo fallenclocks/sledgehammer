@@ -710,6 +710,50 @@ pub struct ApprovalRecord {
     /// `true` if the maintainer explicitly acknowledged and cleared a prior `Held` status.
     #[serde(default)]
     pub prior_hold_acknowledged: bool,
+    /// Set when the approval was given on an older build and tool code carried it here
+    /// ([`GoalCatalog::carry_approval`]). Nobody reviewed the goal on this build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<CarriedApproval>,
+}
+
+/// Where a carried approval came from and what placed it on this build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarriedApproval {
+    /// The build on which the goal was approved by a decision, not by a carry.
+    pub approved_build: String,
+    /// The reason recorded with that approval.
+    pub approved_reason: String,
+    /// The build this carry started from: `approved_build`, or the build of an earlier carry.
+    pub from_build: String,
+    /// The address, or field offset, on `from_build`.
+    pub from_value: u32,
+    /// The independent kinds of evidence that agreed on the new place, two or more.
+    pub evidence: Vec<String>,
+}
+
+/// What a build change took away from an approved goal: the approval and the exact binding
+/// it was given for. [`GoalCatalog::carry_approval`] can bring it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldApproval {
+    /// The approval as it stood.
+    pub approval: ApprovalRecord,
+    /// The approved binding.
+    pub candidate: GoalCandidate,
+}
+
+/// The place that tool code found for an approved goal on a new build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarryTarget {
+    /// The address, or field offset, on the new build.
+    pub value: u32,
+    /// The accessing function on the new build, for a field offset.
+    pub fn_rva: Option<u32>,
+    /// Signatures that resolve to `value` on the new build.
+    pub signatures: Vec<Signature>,
+    /// The independent kinds of evidence that agree, two or more.
+    pub evidence: Vec<String>,
 }
 
 /// One modding or framework discovery goal inside a [`GoalCatalog`].
@@ -747,6 +791,10 @@ pub struct Goal {
     /// Previous build digest if this goal was auto-held due to a build update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_from_build: Option<String>,
+    /// The approval that the build update put on hold. A later decision about the goal
+    /// clears it, so only a goal nobody has touched since can be carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_approval: Option<HeldApproval>,
     /// Explicit maintainer approval record (present only when [`GoalStatus::Approved`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalRecord>,
@@ -998,6 +1046,7 @@ pub fn starter_pack_goals(pack: StarterPackId) -> Vec<Goal> {
         evidence: Vec::new(),
         hold_reason: None,
         held_from_build: None,
+        held_approval: None,
         approval: None,
     };
 
@@ -1664,6 +1713,7 @@ impl GoalCatalog {
                     evidence: Vec::new(),
                     hold_reason: None,
                     held_from_build: None,
+                    held_approval: None,
                     approval: None,
                 });
                 report.added += 1;
@@ -1703,6 +1753,7 @@ impl GoalCatalog {
                     evidence: Vec::new(),
                     hold_reason: None,
                     held_from_build: None,
+                    held_approval: None,
                     approval: None,
                 });
                 report.added += 1;
@@ -1904,6 +1955,7 @@ impl GoalCatalog {
                 evidence: Vec::new(),
                 hold_reason: None,
                 held_from_build: None,
+                held_approval: None,
                 approval: None,
             });
             report.added += 1;
@@ -2012,6 +2064,7 @@ impl GoalCatalog {
             evidence: Vec::new(),
             hold_reason: None,
             held_from_build: None,
+            held_approval: None,
             approval: None,
         });
         if !depends_on.is_empty() {
@@ -2092,6 +2145,8 @@ impl GoalCatalog {
             ));
         }
         validate_candidate_shape(goal_id, &candidate)?;
+        // Someone is working on the goal again, so its old approval no longer moves by itself.
+        goal.held_approval = None;
         // A proposal alone never claims verification until `verify_goal` runs on the image.
         candidate.verified_build = None;
         candidate.verification_errors.clear();
@@ -2229,6 +2284,8 @@ impl GoalCatalog {
             evidence.target_value = goal.candidate.as_ref().and_then(|c| c.rva);
         }
 
+        // The goal was looked at live on this build, so its old approval no longer moves by itself.
+        goal.held_approval = None;
         let stance = evidence.stance;
         let summary = evidence.summary.clone();
         append_evidence(goal, evidence)?;
@@ -2511,13 +2568,163 @@ impl GoalCatalog {
         goal.status = GoalStatus::Approved;
         goal.hold_reason = None;
         goal.held_from_build = None;
+        goal.held_approval = None;
         goal.approval = Some(ApprovalRecord {
             build,
             reason: reason.to_owned(),
             prior_hold_acknowledged: was_held,
+            carried: None,
         });
 
         Ok(self.get(goal_id).expect("goal exists"))
+    }
+
+    /// Carries an approval from an older build to this one, at the place `target` that tool
+    /// code found by two independent roads.
+    ///
+    /// `held` is the approval and binding as they stood on the old build, and `template` the
+    /// goal it belongs to: it is added when this catalog does not have it. The approval lands
+    /// only on a goal that nobody has decided or worked on for this build: one with no
+    /// candidate, or one that the build change itself put on hold. Everything
+    /// [`Self::approve_goal`] checks is checked here too, on the new executable. An error
+    /// changes nothing.
+    ///
+    /// # Errors
+    /// Why the goal stays as it is.
+    pub fn carry_approval(
+        &mut self,
+        template: &Goal,
+        held: &HeldApproval,
+        target: &CarryTarget,
+        image: &PeImage<'_>,
+        build_sha256: &str,
+    ) -> Result<&Goal, String> {
+        let id = template.id.as_str();
+        let from_build = held.approval.build.clone();
+        if from_build == self.build {
+            return Err("It is already approved on this build.".into());
+        }
+        let evidence: BTreeSet<&String> = target.evidence.iter().collect();
+        if evidence.len() < 2 {
+            return Err("Only one kind of evidence places it on this build.".into());
+        }
+        let from_value = held
+            .candidate
+            .rva
+            .ok_or("The approval records no address.")?;
+        if held.candidate.icf_shared {
+            return Err("The approved function is shared with others.".into());
+        }
+
+        // Work on a copy, so that a refusal leaves the catalog as it was.
+        let mut next = self.clone();
+        match next.get(id) {
+            Some(goal) => check_carry_onto(goal, template)?,
+            None => {
+                let mut goal = template.clone();
+                goal.status = GoalStatus::Pending;
+                goal.candidate = None;
+                goal.evidence.clear();
+                goal.hold_reason = None;
+                goal.held_from_build = None;
+                goal.held_approval = None;
+                goal.approval = None;
+                next.goals.push(goal);
+            }
+        }
+        let revision = next.project_revision.clone();
+        let build = next.build.clone();
+        let short = |b: &str| b.chars().take(8).collect::<String>();
+        let kinds = evidence
+            .iter()
+            .map(|e| e.replace('_', " "))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let goal = next.get_mut(id).expect("the goal was found or added above");
+        goal.candidate = Some(GoalCandidate {
+            rva: Some(target.value),
+            fn_rva: target.fn_rva,
+            signatures: target.signatures.clone(),
+            verified_build: None,
+            verification_errors: Vec::new(),
+            ..held.candidate.clone()
+        });
+        append_evidence(
+            goal,
+            EvidenceItem {
+                id: format!("carry:{}", short(&from_build)),
+                kind: EvidenceKind::StaticAnchor,
+                stance: EvidenceStance::Supporting,
+                summary: format!(
+                    "Carried from build {}: {kinds} agree on the new place. Behavior was not checked on this build.",
+                    short(&from_build)
+                ),
+                source_ref: format!("carry:{}:0x{from_value:08X}", short(&from_build)),
+                build: build.clone(),
+                project_revision: revision,
+                target_value: Some(target.value),
+                stale: false,
+                attested_by: Some(Attestation::tool(
+                    tool_names::CARRY,
+                    env!("CARGO_PKG_VERSION"),
+                )?),
+            },
+        )?;
+        let (approved_build, approved_reason) = match &held.approval.carried {
+            Some(c) => (c.approved_build.clone(), c.approved_reason.clone()),
+            None => (from_build.clone(), held.approval.reason.clone()),
+        };
+        let reason = format!(
+            "Carried from build {} because {kinds} agree. Approved on build {}: {approved_reason}",
+            short(&from_build),
+            short(&approved_build)
+        );
+        next.approve_goal(id, &reason, true, image, build_sha256)?;
+        let approval = next
+            .get_mut(id)
+            .and_then(|g| g.approval.as_mut())
+            .expect("the goal was just approved");
+        approval.prior_hold_acknowledged = false;
+        approval.carried = Some(CarriedApproval {
+            approved_build,
+            approved_reason,
+            from_build,
+            from_value,
+            evidence: evidence.into_iter().cloned().collect(),
+        });
+        next.validate()?;
+        *self = next;
+        Ok(self.get(id).expect("goal exists"))
+    }
+
+    /// Copies an approved goal from another project of the same executable, for example one
+    /// made before only a companion DLL changed. The approval is of this very build, so it
+    /// stays as it is. Like [`Self::carry_approval`], it lands only on a goal nobody has
+    /// decided or worked on here, and an error changes nothing.
+    ///
+    /// # Errors
+    /// Why the goal stays as it is.
+    pub fn copy_approval(&mut self, approved: &Goal) -> Result<&Goal, String> {
+        let id = approved.id.as_str();
+        if approved.status != GoalStatus::Approved
+            || approved
+                .approval
+                .as_ref()
+                .is_none_or(|a| a.build != self.build)
+        {
+            return Err("It is not approved on this build.".into());
+        }
+        let mut next = self.clone();
+        match next.goals.iter_mut().find(|g| g.id == id) {
+            Some(goal) => {
+                check_carry_onto(goal, approved)?;
+                *goal = approved.clone();
+            }
+            None => next.goals.push(approved.clone()),
+        }
+        next.validate()?;
+        *self = next;
+        Ok(self.get(id).expect("goal exists"))
     }
 
     /// Places any goal on [`GoalStatus::Held`] with a required plain-English `reason`.
@@ -2537,6 +2744,8 @@ impl GoalCatalog {
         goal.approval = None;
         goal.status = GoalStatus::Held;
         goal.hold_reason = Some(reason.to_owned());
+        goal.held_from_build = None;
+        goal.held_approval = None;
         Ok(self.get(goal_id).expect("goal exists"))
     }
 
@@ -2570,7 +2779,12 @@ impl GoalCatalog {
                     }
                 }
                 if goal.status == GoalStatus::Approved {
-                    goal.approval = None;
+                    goal.held_approval = goal.approval.take().zip(goal.candidate.clone()).map(
+                        |(approval, candidate)| HeldApproval {
+                            approval,
+                            candidate,
+                        },
+                    );
                     goal.status = GoalStatus::Held;
                     goal.held_from_build = Some(old_build.clone());
                     goal.hold_reason = Some(format!(
@@ -2886,6 +3100,22 @@ fn validate_candidate_shape(goal_id: &str, cand: &GoalCandidate) -> Result<(), S
             .map_err(|e| format!("goal '{goal_id}' counterevidence: {e}"))?;
     }
     Ok(())
+}
+
+/// Whether an old approval of `template` may land on `goal` as this build has it.
+fn check_carry_onto(goal: &Goal, template: &Goal) -> Result<(), String> {
+    if goal.kind != template.kind {
+        return Err("The goal has another kind on this build.".into());
+    }
+    match goal.status {
+        GoalStatus::Approved => Err("It is already approved on this build.".into()),
+        GoalStatus::Held if goal.held_approval.is_some() => Ok(()),
+        GoalStatus::Held => Err("Someone put it on hold.".into()),
+        _ if goal.candidate.is_some() => {
+            Err("This build already has a candidate for it under review.".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Evidence and replications say who checked them; a model's approval label (`model:`) is
@@ -3323,6 +3553,7 @@ mod tests {
             build: build.clone(),
             reason: "Synthetic review".into(),
             prior_hold_acknowledged: false,
+            carried: None,
         });
         for writer in [None, Some(0x2000), candidate.fn_rva] {
             let mut changed = cat.clone();

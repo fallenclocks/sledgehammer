@@ -13,6 +13,9 @@
 //!   keys (the profile's `[profiles.sync]` requirements, else its address table), the
 //!   starter packs. Running it twice adds nothing twice. Engine packs list no goals
 //!   today, so `engine_pack` names a source that currently yields none.
+//! * **S3 carry approvals**, only when there is an older build's project to carry from
+//!   ([`CARRY_STEP`], [`goal_carry`]): an approval moves when two independent roads agree
+//!   on its new place. The step never ends the run.
 //! * **S4 offline solve**, per open goal (pending, lead or observed live; held and approved
 //!   goals are the owner's) in the project's dependency order, in this fixed order:
 //!   1. `anchors`: a goal with no candidate gets the ranked anchor suggestions of
@@ -41,6 +44,7 @@
 //! Inputs of a step name what the step works on (goal, candidate RVA, build, sources),
 //! never what it changes, so they are the same before and after the step ran.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -50,6 +54,7 @@ use sledgehammer_discover::approvals::{
     judge_catalog, read_replications, ReplicationAttempt, ReplicationStrategy,
 };
 use sledgehammer_discover::attest::tool_names;
+use sledgehammer_discover::goal_carry;
 use sledgehammer_discover::goals::{
     load_from_project, open_or_init_project, save_to_project, EvidenceKind, EvidenceStance, Goal,
     GoalCatalog, GoalStatus, StarterPackId, GOALS_FILENAME,
@@ -59,15 +64,18 @@ use sledgehammer_discover::goals_ops::{
 };
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::offline::{self, read_private_input_with_limit};
+use sledgehammer_discover::policy::CarryOnPatch;
 use sledgehammer_discover::project::{IndexOptions, Project};
 use sledgehammer_discover::run_directions::Directions;
 use sledgehammer_discover::toolchain;
-use sledgehammer_scan::TargetKind;
+use sledgehammer_scan::{PeImage, TargetKind};
 
 use crate::fence::{Fence, ToolCall};
+use crate::game::capabilities::prior_projects;
 use crate::harness::{Run, RunEnd, PLAYBOOK_STEP};
 use crate::journal::{hash_value, NewEntry, Status, StepKey};
 use crate::mission::{GoalSource, Mission};
+use crate::policy::read_run_policy;
 use crate::recon::{ReconReport, FRAMEWORK_MANIFEST};
 use crate::rundir::write_json_atomic;
 
@@ -79,6 +87,8 @@ pub const FIRST_PASS_FILE: &str = "first-pass.json";
 pub const INDEX_STEP: &str = "index";
 /// S3: load the goal sources into `goals.json`.
 pub const LOAD_GOALS_STEP: &str = "load_goals";
+/// S3: carry the approvals of the previous build that two independent roads place.
+pub const CARRY_STEP: &str = "carry_approvals";
 /// S4: ranked anchor suggestions for a goal with no candidate.
 pub const ANCHORS_STEP: &str = "anchors";
 /// S4: synthesize a second signature family (`goals auto-sig`).
@@ -511,9 +521,16 @@ fn index_project(
     let project = &mission.game.project;
     match project_state(project, &recon.exe_sha256) {
         ProjectState::SameBuild => {
+            let saved =
+                goal_carry::save_missing_baseline(project, &mission.game.exe, &recon.exe_sha256);
             return Ok(StepResult::done(
                 json!({ "build": recon.exe_sha256 }),
-                "reused the project of this build",
+                match saved {
+                    Ok(_) => "reused the project of this build".to_owned(),
+                    Err(e) => format!(
+                        "reused the project of this build; no record for carrying approvals: {e}"
+                    ),
+                },
             ))
         }
         ProjectState::OtherBuild { build } => {
@@ -611,6 +628,92 @@ fn load_goals(
             }
         ),
     ))
+}
+
+/// The projects of older builds whose approvals this run may carry, newest first: the one
+/// the mission names, or in folder mode the earlier projects of the same game.
+fn carry_sources(run: &Run) -> Result<Vec<PathBuf>, String> {
+    let policy = read_run_policy(run.dir())?.effective;
+    if policy.carry_on_patch == CarryOnPatch::Off {
+        return Ok(Vec::new());
+    }
+    let game = &run.mission().game;
+    if let Some(from) = &game.carry_from {
+        return Ok(vec![from.clone()]);
+    }
+    Ok(match (&game.install, run.dir().game_number()) {
+        (Some(install), Some(_)) => prior_projects(&game.project, install, &game.exe)
+            .map(|p| p.dir)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Carries approvals from each of `sources` in turn. A goal that a newer project approved,
+/// held or worked on is settled there, so an older project has no say in it.
+fn carry_approvals(
+    run: &Run,
+    recon: &ReconReport,
+    sources: &[PathBuf],
+) -> Result<StepResult, String> {
+    let game = &run.mission().game;
+    let build = recon.exe_sha256.as_str();
+    let bytes = std::fs::read(&game.exe).map_err(|e| format!("{}: {e}", game.exe.display()))?;
+    if file_sha256(&bytes) != build {
+        return Err("the EXE changed since recon".into());
+    }
+    let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+    let fence = Fence::new(run.mission(), recon, &game.project);
+    let allow = |goal: &Goal| fence.check_goal(goal).map_err(|r| r.to_string());
+
+    let mut settled = BTreeSet::new();
+    let mut total: Option<goal_carry::Report> = None;
+    let mut problems = Vec::new();
+    for from in sources {
+        let options = goal_carry::Options {
+            from: Some(from),
+            skip: &settled,
+            allow: &allow,
+            ..goal_carry::Options::default()
+        };
+        match goal_carry::carry(&game.project, &image, build, &options) {
+            Ok(report) => match total.as_mut() {
+                Some(t) => t.append(report),
+                None => total = Some(report),
+            },
+            Err(e) => problems.push(e),
+        }
+        // Without this project's goals nothing older can be trusted to be still wanted.
+        let Ok(Some(catalog)) = load_from_project(from) else {
+            break;
+        };
+        settled.extend(
+            catalog
+                .goals
+                .into_iter()
+                .filter(|g| g.status != GoalStatus::Pending || g.candidate.is_some())
+                .map(|g| g.id),
+        );
+    }
+    let Some(report) = total else {
+        return Err(problems.join("; "));
+    };
+    report.save(&game.project)?;
+    let ids: Vec<&String> = report
+        .copied
+        .iter()
+        .chain(report.carried.iter().map(|c| &c.goal_id))
+        .collect();
+    let mut note = format!(
+        "{} approvals carried, {} left on hold",
+        report.carried.len() + report.copied.len(),
+        report.left.len()
+    );
+    for problem in problems {
+        note.push_str("; ");
+        note.push_str(&problem);
+    }
+    Ok(StepResult::done(json!({ "carried": ids }), note))
 }
 
 /// Whether a step will run for a goal, and why not when it will not.
@@ -1000,6 +1103,18 @@ pub fn first_pass(run: &Run) -> Result<Option<RunEnd>, String> {
         return run.halt(&halt).map(Some);
     }
 
+    // S3 carry approvals. The run goes on without them when it fails.
+    let sources = carry_sources(run)?;
+    if !sources.is_empty() {
+        let inputs = json!({ "step": CARRY_STEP, "build": recon.exe_sha256, "from": sources });
+        run_step(run, "S3", CARRY_STEP, None, &inputs, || {
+            carry_approvals(run, &recon, &sources)
+        })?;
+        if let Some(halt) = run.halt_check()? {
+            return run.halt(&halt).map(Some);
+        }
+    }
+
     // S4 offline solve.
     run.set_stage("S4")?;
     if let Some(end) = solve(run, &recon)? {
@@ -1284,6 +1399,7 @@ fn build_report(run: &Run, recon: &ReconReport) -> Result<Value, String> {
             "verified_on_build": assess.locator_verified_on_build,
             "signature_families": signature_families(goal),
             "tier": tiers.get(&goal.id),
+            "carried_from": goal.approval.as_ref().and_then(|a| a.carried.as_ref()).map(|c| &c.from_build),
             "steps": steps,
             "suggested_anchors": anchors,
         }));

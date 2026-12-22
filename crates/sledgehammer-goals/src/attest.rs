@@ -92,6 +92,8 @@ pub mod tool_names {
     /// same run sent, watched on screen and labelled from its session journal, under a policy
     /// with `confirm_own_trials`. No person reviewed the labels.
     pub const TRACE_CONFIRM_OWN: &str = "goals-trace-confirm-own-session";
+    /// `goals carry`: an approval followed to a new build by two independent roads.
+    pub const CARRY: &str = "goals-carry";
     /// `propagate`: a type propagated from a typed seed through the call graph.
     pub const PROPAGATE: &str = "discover-propagate";
     /// The catalog's own check that a new proposal disagrees with a live or approved location.
