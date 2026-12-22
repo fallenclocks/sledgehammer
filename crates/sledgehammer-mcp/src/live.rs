@@ -25,6 +25,7 @@ use sledgehammer_recorder::watch_promote::RecordedHit;
 use sledgehammer_scan::rtti::undecorate_type_name;
 use sledgehammer_scan::Rva;
 
+use crate::known_screens::KnownScreens;
 use crate::{evidence_name, hex, Session};
 
 /// Sends one request and returns the reply. Replaceable for tests.
@@ -51,6 +52,10 @@ pub(crate) struct Live {
     /// Autopilot never falls back to standalone end, even if verification failed.
     pub(crate) guarded_only: bool,
     pub(crate) verified_end: Option<Value>,
+    /// When the game last answered anything but `status`: a picture, an input, a scan.
+    pub(crate) touched: Option<Instant>,
+    /// Screens the reads of this game process agreed on.
+    pub(crate) screens: KnownScreens,
 }
 
 impl Default for Live {
@@ -72,6 +77,8 @@ impl Live {
             game_session: None,
             guarded_only: false,
             verified_end: None,
+            touched: None,
+            screens: KnownScreens::default(),
         }
     }
 
@@ -428,7 +435,11 @@ impl Session {
                 "the running game is a different build from this EXE; open the matching EXE".into(),
             );
         }
-        let reply = (self.live.link)(req)?;
+        let reply = (self.live.link)(req);
+        if req["cmd"] != "status" {
+            self.live.touched = Some(Instant::now());
+        }
+        let reply = reply?;
         if reply.get("ok") == Some(&json!(true)) {
             Ok(reply)
         } else {

@@ -26,7 +26,8 @@
 //! * The directions' limits on actions and minutes hold for the whole session.
 //! * Every action is one play of its own: a quiet lead of [`LEAD_MS`], a marker with
 //!   the action's ID, the input, the settle time. The marker is the action's time in
-//!   the trace.
+//!   the trace. With `early` the quiet time already passed counts toward the lead, and
+//!   the settle time ends once the screen has visibly changed and come to rest.
 //! * A trial counts as a label only when the model saw the state the directions
 //!   expect and the play ran through with no pause and no refused click.
 //!
@@ -39,6 +40,7 @@
 //! trial counted. It names picture files and holds no picture, and like everything
 //! of one build it stays on the developer's PC.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -49,6 +51,7 @@ use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::run_directions::{
     plan, Action, Directions, PlanOptions, Why, Wish, ANY_STATE, UNKNOWN_ANSWER, UNKNOWN_STATE,
 };
+use sledgehammer_recorder::frame::Thumbnail;
 use sledgehammer_recorder::protocol::MAX_LIVE_PLAY_MS;
 use sledgehammer_trace::occurrence::{score, Instant, Label, Params, Role, Source};
 use sledgehammer_trace::script::{Script, Step, MAX_SHOT_LABEL};
@@ -63,6 +66,15 @@ pub const JOURNAL_SCHEMA: &str = "sledgehammer.ai-session/1";
 /// reads around two markers (1 s before, 0.5 s after) never overlap, however short
 /// the actions are.
 pub const LEAD_MS: u64 = 1500;
+/// What an `early` action always waits after its input: the span the scorer reads after
+/// the marker (0.5 s), and one more trace window.
+pub(crate) const EARLY_FLOOR_MS: u64 = 600;
+/// How long the screen must stay at rest before an `early` action moves on.
+const REST_MS: u64 = 300;
+/// The mean brightness change between two looks that still counts as rest.
+const REST_DIFF: f64 = 2.5;
+/// The pause between two looks at the screen while it settles.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// Tries a planned trial gets before the session gives it up.
 pub const MAX_TRIES: u32 = 3;
 /// Actions in a row that may end somewhere else before the session stops sending.
@@ -134,6 +146,13 @@ pub struct TrialRecord {
     /// the picture shows, and no score or trace experiment uses it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voided: bool,
+    /// Quiet time before this trial's marker, when it was not the journal's `lead_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_ms: Option<u64>,
+    /// Why the recording cannot be used at this trial. It counted until then, and the plan
+    /// asks for it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<String>,
 }
 
 /// The record of one directed session.
@@ -210,6 +229,10 @@ pub(crate) struct Directed {
     fresh_look: bool,
     /// The trial waiting for its play, its picture or its verdict.
     pending: Option<usize>,
+    /// The pending trial's settle time, when its play did not hold all of it.
+    early: Option<Settle>,
+    /// Trials whose recording was checked.
+    checked: BTreeSet<usize>,
     /// Trials in a row that ended somewhere else.
     misses: u32,
     journal: Journal,
@@ -225,19 +248,32 @@ fn play_name(d: &Directions, n: usize, action: &str) -> String {
     format!("{} trial {n}: {action}", d.id)
 }
 
-/// The play of one trial: the lead, the marker, the input and the settle time. Also
-/// its length, and whether the settle time had to be cut to fit one play.
-fn trial_script(d: &Directions, a: &Action, n: usize) -> Result<(Script, u64, bool), String> {
+/// The settle time of an `early` action, on the game's clock.
+#[derive(Debug, Clone, Copy)]
+struct Settle {
+    /// When the directions' whole settle time is over.
+    until: u64,
+}
+
+/// The play of one trial: the lead, the marker, the input and the settle time (at most
+/// `hold` of it, when given). Also its length, and whether the settle time had to be cut
+/// to fit one play.
+fn trial_script(
+    d: &Directions,
+    a: &Action,
+    n: usize,
+    lead: u64,
+    hold: Option<u64>,
+) -> Result<(Script, u64, bool), String> {
     let input = a.input_ms()?;
-    let settle = a
-        .settle_ms
-        .min(MAX_LIVE_PLAY_MS.saturating_sub(LEAD_MS + input));
+    let wanted = hold.map_or(a.settle_ms, |h| h.min(a.settle_ms));
+    let settle = wanted.min(MAX_LIVE_PLAY_MS.saturating_sub(lead + input));
     let wait = |ms: u64| Step {
         wait_ms: Some(ms),
         ..Step::default()
     };
     let mut steps = vec![
-        wait(LEAD_MS),
+        wait(lead),
         Step {
             marker: Some(a.id.clone()),
             ..Step::default()
@@ -250,8 +286,8 @@ fn trial_script(d: &Directions, a: &Action, n: usize) -> Result<(Script, u64, bo
             name: play_name(d, n, &a.id),
             steps,
         },
-        LEAD_MS + input + settle,
-        settle < a.settle_ms,
+        lead + input + settle,
+        settle < wanted,
     ))
 }
 
@@ -342,6 +378,8 @@ impl Directed {
             lost: false,
             fresh_look: false,
             pending: None,
+            early: None,
+            checked: BTreeSet::new(),
             misses: 0,
             journal,
             journal_path: None,
@@ -612,10 +650,43 @@ impl Directed {
             counted: false,
             note: String::new(),
             voided: false,
+            lead_ms: None,
+            missed: None,
         });
         self.pending = Some(n);
+        self.early = None;
         self.fresh_look = false;
         n
+    }
+
+    /// The recording cannot be used at trial `n`: it no longer counts, and the plan wants
+    /// it again, as often as the plan wanted the action in the first place.
+    fn missed(&mut self, n: usize, why: &str) {
+        let Some(t) = self.journal.trials.get_mut(n).filter(|t| t.counted) else {
+            return;
+        };
+        t.counted = false;
+        t.missed = Some(why.to_owned());
+        let action = t.action.clone();
+        let missed = self
+            .journal
+            .trials
+            .iter()
+            .filter(|t| t.missed.is_some() && t.action == action)
+            .count();
+        let again = missed <= self.wanted(&action);
+        if let Some(target) = self
+            .targets
+            .iter_mut()
+            .rev()
+            .find(|t| t.state == TargetState::Done && t.action == action)
+        {
+            target.state = if again {
+                TargetState::Open
+            } else {
+                TargetState::GivenUp
+            };
+        }
     }
 
     /// Voids the trial in progress, if there is one: it never counts. Returns a line about
@@ -1010,6 +1081,33 @@ impl Session {
             .map(|dir| dir.journal.trials.as_slice())
     }
 
+    /// Counted trials whose recording nobody has checked yet.
+    pub(crate) fn directed_unchecked(&self) -> Vec<usize> {
+        self.directed.as_ref().map_or_else(Vec::new, |dir| {
+            dir.journal
+                .trials
+                .iter()
+                .filter(|t| t.counted && !dir.checked.contains(&t.n))
+                .map(|t| t.n)
+                .collect()
+        })
+    }
+
+    /// The recording at trial `n` was checked: usable, or not and `why`. A trial it cannot
+    /// use stops counting, and `session_next` asks for it again.
+    ///
+    /// # Errors
+    /// The session journal cannot be written.
+    pub(crate) fn directed_checked(&mut self, n: usize, why: Option<&str>) -> Result<(), String> {
+        let dir = self.dir()?;
+        dir.checked.insert(n);
+        if let Some(why) = why {
+            dir.missed(n, why);
+            self.write_journal()?;
+        }
+        Ok(())
+    }
+
     /// Why `read_screen` may not take its pictures now: a trial's play has not ended,
     /// and `session_look` waits for it.
     pub(crate) fn directed_play_running(&self) -> Option<String> {
@@ -1315,6 +1413,15 @@ impl Session {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
         }
+        let settled = self.settle_early()?;
+        if args.get("picture").and_then(Value::as_bool) == Some(false) {
+            let dir = self.dir()?;
+            let mut out = json!({ "settled": settled, "next": dir.next() });
+            if let Err(e) = self.write_journal() {
+                out["journal_error"] = json!(e);
+            }
+            return Ok(out);
+        }
         let label = {
             let dir = self.dir()?;
             dir.pending.map_or_else(
@@ -1343,6 +1450,9 @@ impl Session {
                 ));
             }
         };
+        if !settled.is_null() {
+            shot["settled"] = settled;
+        }
         let dir = self.dir()?;
         dir.fresh_look = true;
         if let Some(i) = dir.pending {
@@ -1364,6 +1474,69 @@ impl Session {
             shot["journal_error"] = json!(e);
         }
         Ok(shot)
+    }
+
+    /// Waits until the screen of an `early` action has settled: at rest, and either like the
+    /// screen the action leads to or clearly no longer the one it left, as far as the
+    /// reads of this session know them. Otherwise the directions' whole settle time
+    /// passes. `null` when the pending action is not `early`.
+    ///
+    /// This only decides when to look. What the screen shows is still for `read_screen`
+    /// or the model to say.
+    fn settle_early(&mut self) -> Result<Value, String> {
+        let dir = self.dir()?;
+        let (Some(i), Some(settle)) = (dir.pending, dir.early.take()) else {
+            return Ok(Value::Null);
+        };
+        let t = dir.journal.trials[i].clone();
+        let until = settle.until + t.paused_ms;
+        let quiet = dir.d.action(&t.action).is_some_and(|a| a.steps.is_empty());
+        let stays = t.from.as_ref() == Some(&t.expected);
+        let mut before: Option<Thumbnail> = None;
+        let mut rest_since: Option<u64> = None;
+        loop {
+            let look = self.ask(&json!({ "cmd": "thumbnail" }));
+            let look = look.as_ref().ok().and_then(|v| {
+                let grid = Thumbnail::from_hex(v.get("thumb")?.as_str()?)?;
+                Some((v.get("t_ms")?.as_u64()?, grid))
+            });
+            let Some((now, grid)) = look else {
+                // No look at the screen (another window in front, an older recorder): the
+                // whole settle time passes, by the game's clock if it still answers.
+                let now = self
+                    .game_session()?
+                    .get("t_ms")
+                    .and_then(Value::as_u64)
+                    .ok_or("the game did not say what time it is")?;
+                std::thread::sleep(Duration::from_millis(until.saturating_sub(now)));
+                return Ok(json!({ "early": false, "left_ms": 0 }));
+            };
+            let left = until.saturating_sub(now);
+            // An action with no input that stays where it is has nothing to settle.
+            if left == 0 || (quiet && stays) {
+                return Ok(json!({ "early": left > 0, "left_ms": left }));
+            }
+            let rests = before
+                .as_ref()
+                .is_some_and(|b| b.diff_score(&grid) <= REST_DIFF);
+            if rests {
+                rest_since.get_or_insert(now);
+            } else {
+                rest_since = None;
+            }
+            let screens = &self.live.screens;
+            let arrived = !stays
+                && !grid.is_flat()
+                && (screens.looks_like(&t.expected, &grid)
+                    || t.from
+                        .as_deref()
+                        .is_some_and(|f| screens.has_left(f, &grid)));
+            if arrived && rest_since.is_some_and(|since| now.saturating_sub(since) >= REST_MS) {
+                return Ok(json!({ "early": true, "left_ms": left }));
+            }
+            before = Some(grid);
+            std::thread::sleep(LOOK_EVERY);
+        }
     }
 
     pub(crate) fn session_look(&mut self, args: &Value) -> Result<Value, String> {
@@ -1399,6 +1572,7 @@ impl Session {
 
     pub(crate) fn session_act(&mut self, args: &Value) -> Result<Value, String> {
         let id = str_arg(args, "action")?.to_owned();
+        let early = args.get("early").and_then(Value::as_bool) == Some(true);
         let asked_wait = match args.get("wait_s") {
             None | Some(Value::Null) => None,
             Some(_) => Some(wait_arg(args, 0)?),
@@ -1425,7 +1599,17 @@ impl Session {
         if let Some(why) = dir.over_budget(now) {
             return Err(format!("{why}: session_score, then session_end"));
         }
-        let (script, duration_ms, cut) = trial_script(&dir.d, &action, dir.journal.trials.len())?;
+        let n = dir.journal.trials.len();
+        let hold = early.then_some(EARLY_FLOOR_MS);
+        // The game has been left alone since its last answer: that time is quiet too.
+        let quiet = self
+            .live
+            .touched
+            .filter(|_| early)
+            .map_or(0, |at| at.elapsed().as_millis());
+        let lead = LEAD_MS.saturating_sub(u64::try_from(quiet).unwrap_or(LEAD_MS));
+        let dir = self.dir()?;
+        let (script, duration_ms, cut) = trial_script(&dir.d, &action, n, lead, hold)?;
         let started = self.ask(&json!({ "cmd": "play", "script": script }))?;
         // From here on the input is on its way: this call answers with what happened
         // and never with an error, so nobody sends the action a second time.
@@ -1436,6 +1620,12 @@ impl Session {
             .unwrap_or(0);
         let dir = self.dir()?;
         let n = dir.begin(&action, t_ms);
+        if early {
+            dir.journal.trials[n].lead_ms = (lead != LEAD_MS).then_some(lead);
+            dir.early = Some(Settle {
+                until: t_ms + duration_ms + action.settle_ms.saturating_sub(EARLY_FLOOR_MS),
+            });
+        }
         let mut out = json!({
             "trial": n,
             "action": action.id,
@@ -1449,7 +1639,8 @@ impl Session {
         let wait = asked_wait.unwrap_or_else(|| {
             Duration::from_millis((duration_ms + PLAY_MARGIN_MS).min(MAX_WAIT_S * 1000))
         });
-        match self.settle_and_look(wait, false, &json!({})) {
+        let picture = !(early && args.get("picture").and_then(Value::as_bool) == Some(false));
+        match self.settle_and_look(wait, false, &json!({ "picture": picture })) {
             Ok(Value::Object(look)) => {
                 if let Some(o) = out.as_object_mut() {
                     o.extend(look);
@@ -1786,7 +1977,8 @@ pub(crate) fn tools(dir: &Directed) -> Vec<Value> {
             "description": format!("{about}: send one listed action into the game: a quiet lead of {LEAD_MS} ms, a marker with the action's ID in the trace, the action's input, its settle time. Refused unless the action may start in the state you last confirmed, while an earlier action has no verdict, and past the directions' limits. Answers with the picture taken after the action as an image and the state the directions expect: judge it with session_confirm before anything else. If it answers playing: true, session_look goes on waiting. Never repeat an action because an answer looked odd: look first."),
             "inputSchema": { "type": "object", "properties": {
                 "action": actions,
-                "wait_s": wait("Seconds to wait for the action to settle (default: its own length)")
+                "wait_s": wait("Seconds to wait for the action to settle (default: its own length)"),
+                "early": { "type": "boolean", "description": "Move on as soon as the screen has changed and come to rest, instead of always waiting the settle time, and count the quiet time since the game last answered toward the lead (default false). settled.early in the answer says whether it did; if the picture then looks wrong, wait settled.left_ms and look again before you answer" }
             }, "required": ["action"] }
         }),
         json!({
@@ -1868,7 +2060,8 @@ mod tests {
     #[test]
     fn a_trial_is_a_lead_a_marker_the_input_and_the_settle_time() {
         let d = directions();
-        let (script, ms, cut) = trial_script(&d, d.action("map.open").unwrap(), 7).unwrap();
+        let (script, ms, cut) =
+            trial_script(&d, d.action("map.open").unwrap(), 7, LEAD_MS, None).unwrap();
         assert_eq!(script.name, "mini trial 7: map.open");
         assert_eq!(
             serde_json::to_value(&script.steps).unwrap(),
@@ -1876,11 +2069,12 @@ mod tests {
         );
         assert_eq!((ms, cut), (1500 + 80 + 1000, false));
         // An idle trial is the marker and the waits.
-        let (idle, ms, _) = trial_script(&d, d.action("idle").unwrap(), 0).unwrap();
+        let (idle, ms, _) = trial_script(&d, d.action("idle").unwrap(), 0, LEAD_MS, None).unwrap();
         assert_eq!(idle.steps.len(), 3);
         assert_eq!(ms, 2000);
         // A settle time that does not fit one play is cut, and the play still fits.
-        let (long, ms, cut) = trial_script(&d, d.action("load").unwrap(), 0).unwrap();
+        let (long, ms, cut) =
+            trial_script(&d, d.action("load").unwrap(), 0, LEAD_MS, None).unwrap();
         assert!(cut);
         assert_eq!(ms, MAX_LIVE_PLAY_MS);
         assert!(

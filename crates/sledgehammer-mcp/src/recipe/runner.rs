@@ -856,6 +856,13 @@ impl Runner<'_> {
     /// Sends one listed action through the directed session, then reads the screen and
     /// confirms the state the reads agreed on (or unknown, and stops).
     fn act(&mut self, a: &Action) -> Result<ScreenRead, Stop> {
+        self.act_at_pace(a, false)
+    }
+
+    /// [`Runner::act`], or with `early` the same without waiting longer than the screen
+    /// needs to settle. If the screen then does not show where the action leads, the rest
+    /// of the settle time passes and it is read once more before anything is confirmed.
+    fn act_at_pace(&mut self, a: &Action, early: bool) -> Result<ScreenRead, Stop> {
         if self.never.contains(&a.id) {
             return Err(Stop::refused(format!(
                 "a never rule of the directions names {}, so a recipe never sends it",
@@ -863,13 +870,28 @@ impl Runner<'_> {
             )));
         }
         self.fresh = None;
-        self.call("session_act", &json!({ "action": a.id }))?;
+        let sent = if early {
+            json!({ "action": a.id, "early": true, "picture": false })
+        } else {
+            json!({ "action": a.id })
+        };
+        let sent = self.call("session_act", &sent)?;
+        let left = sent
+            .pointer("/settled/left_ms")
+            .and_then(Value::as_u64)
+            .filter(|_| sent.pointer("/settled/early") == Some(&json!(true)));
         let shown: Vec<String> = self
             .shown_on
             .get(&a.to)
             .map(|v| v.iter().cloned().collect())
             .unwrap_or_default();
         let mut read = self.read(0, &shown)?;
+        if let Some(left) = left {
+            if !read.agreed || (a.to != UNKNOWN_STATE && read.state != a.to) {
+                self.sleep(Duration::from_millis(left));
+                read = self.read(0, &shown)?;
+            }
+        }
         if !read.agreed && !shown.is_empty() {
             // The screen may not show the value this time: the state is what matters here.
             read = self.read(0, &[])?;

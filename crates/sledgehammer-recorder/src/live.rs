@@ -1352,6 +1352,7 @@ impl State {
                 quality,
                 inline,
                 crop,
+                thumb,
             } => {
                 let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
                 if self.shared.has_ended() {
@@ -1363,8 +1364,19 @@ impl State {
                     quality.unwrap_or(DEFAULT_QUALITY).clamp(1, 100),
                     inline,
                     crop,
+                    thumb,
                 )?;
                 serde_json::to_value(shot).map_err(|e| e.to_string())
+            }
+            Request::Thumbnail => {
+                let shooter = self.shared.with_link(|l| Arc::clone(&l.shooter))?;
+                if self.shared.has_ended() {
+                    return Err("the session has ended".into());
+                }
+                let t_ms = shooter.now_ms();
+                // Scaled as a picture is, so the two grids compare cell by cell.
+                let (frame, _) = crate::capture::game_window_cropped(DEFAULT_MAX_SIDE, None)?;
+                Ok(json!({ "t_ms": t_ms, "thumb": frame.thumbnail().to_hex() }))
             }
             Request::WaitSettled {
                 timeout_ms,

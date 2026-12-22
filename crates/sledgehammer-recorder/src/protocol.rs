@@ -483,7 +483,14 @@ pub enum Request {
         /// HUD counters.
         #[serde(default)]
         crop: Option<[u16; 4]>,
+        /// Also return the picture's `96x60` brightness grid (`thumb`, hex), which a
+        /// client compares with grids of screens it knows.
+        #[serde(default)]
+        thumb: bool,
     },
+    /// AI-run session: the game window's `96x60` brightness grid now, as `thumb` of a
+    /// `screenshot` would hold it. Writes no picture.
+    Thumbnail,
     /// AI-run session: polls cheap `96x60` grayscale thumbnails + 64-bit `dhash` layout
     /// fingerprints (`FrameGate`) until the game window settles (consecutive frames stay
     /// within `max_diff` OR `max_dhash_bits` for `stable_ms`), without writing screenshots

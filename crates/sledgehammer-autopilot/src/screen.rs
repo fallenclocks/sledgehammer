@@ -331,6 +331,8 @@ pub struct Picture {
 pub enum ReadOutcome {
     /// A checked answer.
     Read(Read),
+    /// Not sent: the picture shows a screen a double read of this game process agreed on.
+    Known,
     /// The picture is one flat colour: not sent, it reads as unknown.
     Blank,
     /// Nothing usable came back.
@@ -366,6 +368,7 @@ impl PictureRead {
                 v["confidence"] = json!(r.confidence);
                 v["hazards"] = json!(r.hazards);
             }
+            ReadOutcome::Known => v["outcome"] = json!("known_screen"),
             ReadOutcome::Blank => v["outcome"] = json!("blank"),
             ReadOutcome::NoAnswer(_) => v["outcome"] = json!("no_answer"),
             ReadOutcome::Refused(_) => v["outcome"] = json!("refused"),
@@ -789,6 +792,36 @@ pub struct Waited {
 }
 
 impl Waited {
+    /// Two pictures of a screen an earlier double read agreed on, with that read's
+    /// `confidence`. No helper was asked, so there are no rounds and no cost.
+    #[must_use]
+    pub fn known(state: &str, confidence: f64, first: &Picture, second: Picture) -> Self {
+        let read = |p: &Picture| PictureRead {
+            file: p.file.clone(),
+            outcome: ReadOutcome::Known,
+            cost_usd: None,
+        };
+        Self {
+            last: DoubleRead {
+                reads: vec![read(first), read(&second)],
+                verdict: Verdict {
+                    state: state.to_owned(),
+                    agreed: true,
+                    confidence,
+                    values: Vec::new(),
+                    hazards: Vec::new(),
+                    why: format!(
+                        "both pictures are the same as one an earlier double read called {state}, with no hazard"
+                    ),
+                },
+                latest: second,
+            },
+            rounds: 0,
+            cost_usd: 0.0,
+            stopped: None,
+        }
+    }
+
     /// Only an agreed verdict can disclose values.
     #[must_use]
     pub fn to_json(&self) -> Value {
