@@ -189,6 +189,8 @@ struct LiveEyes<'a> {
     taken: Option<Picture>,
     /// The brightness grids of the last pictures, by file.
     grids: BTreeMap<String, Thumbnail>,
+    /// The recorder refused the last picture because another window is in front.
+    behind: bool,
 }
 
 impl LiveEyes<'_> {
@@ -248,7 +250,9 @@ impl Eyes for LiveEyes<'_> {
         }
         let shot = self
             .session
-            .live_screenshot(&json!({ "label": "read-screen", "thumb": true }))?;
+            .live_screenshot(&json!({ "label": "read-screen", "thumb": true }));
+        self.behind = shot.as_ref().is_err_and(|e| e.contains("not in front"));
+        let shot = shot?;
         let text = |key: &str| shot.get(key).and_then(Value::as_str).unwrap_or("");
         let file = file_name(text("file"))?;
         if let Some(grid) = Thumbnail::from_hex(text("thumb")) {
@@ -513,6 +517,7 @@ impl GoalsServer {
             cancelled: false,
             taken: None,
             grids: BTreeMap::new(),
+            behind: false,
         };
         let may_know =
             values.is_empty() && !self.screen.defer_hazard && self.screen.known_pid == Some(pid);
@@ -539,6 +544,7 @@ impl GoalsServer {
                 w
             }
             _ => {
+                let behind = eyes.behind;
                 let hazards = eyes.observed;
                 self.screen.cancelled = cancelled;
                 self.screen.confirmable = None;
@@ -553,6 +559,12 @@ impl GoalsServer {
                     (
                         Status::Refused,
                         "screen read cancelled by the run stop checks",
+                    )
+                } else if behind {
+                    // The recorder takes no picture then: the owner can bring it back.
+                    (
+                        Status::Failed,
+                        "the game window is not in front, so no picture was taken; nothing confirmed",
                     )
                 } else {
                     (

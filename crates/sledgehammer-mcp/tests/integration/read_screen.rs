@@ -735,6 +735,28 @@ fn waiting_for_a_known_screen_sends_nothing_but_pictures() {
 }
 
 #[test]
+fn a_window_that_is_not_in_front_is_named_as_the_reason() {
+    let mut fx = world("behind");
+    let game = fx.game.clone();
+    fx.server.set_live_link(Box::new(move |req| {
+        if req["cmd"] == "screenshot" {
+            return Ok(json!({
+                "ok": false,
+                "error": "the game window is not in front, so no picture was taken",
+            }));
+        }
+        game.answer(req)
+    }));
+    let why = fx.refused("read_screen", &json!({}));
+    assert!(
+        why.contains("not in front") && why.contains("nothing confirmed"),
+        "{why}"
+    );
+    assert_eq!(fx.helper_runs(), 0);
+    assert!(!fx.game.input_sent());
+}
+
+#[test]
 fn failed_helper_returns_neither_an_image_nor_failure_details() {
     let mut fx = world("invalid-read");
     fs::write(fx.run_dir().join("fake-claude").join("screens"),
