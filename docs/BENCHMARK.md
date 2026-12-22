@@ -265,6 +265,27 @@ Measured locally on the two full-LTCG Windows x64 shipping builds produced by `.
 | `patch-diff` (`20`-anchor Build 4.4 table, multi-road `--apply high`) | `44.23 s`: `8` moved + `1` repaired = `9` resolved, `11` held/`needs_review` (`two_roads=3`, `single_witness=6`, `held=4`, `no_road=7`) |
 | `patch-diff` `.map` oracle check (`20`-anchor table) | **`0` wrong public bindings** (`8` exact match + `1` renamed = `9 / 9` resolved right; `11` safely held for review) |
 
+### Function order on shipped compiler builds (DXC, counts only)
+
+Microsoft publishes the open-source DirectX Shader Compiler on NuGet (`microsoft.direct3d.dxc`) with a public PDB beside the x64 `dxcompiler.dll`, so any two versions make an answer key without a local build. `score_map.py` reads the PDB's text dump in place of a `.map` file:
+
+```bash
+llvm-pdbutil dump -section-headers -publics dxcompiler.pdb > new.txt
+python3 scripts/benchmark/score_map.py match-report.json old.txt new.txt
+```
+
+| Pair | Matched before | Matched after | `layout_order` correct / renamed / wrong / unscored | Known functions still missed, before / after |
+| --- | --- | --- | --- | --- |
+| 1.9.2602.17 to 1.9.2602.24 | 90.1% | 98.3% | 1,428 / 0 / 0 / 1,939 | 1,435 / 7 |
+| 1.8.2505.32 to 1.9.2602.24 | 89.1% | 96.6% | 1,406 / 6 / 7 / 1,612 | 1,621 / 208 |
+| 1.8.2502.8 to 1.8.2505.32 | 79.1% | 84.6% | 1,133 / 2 / 4 / 1,102 | 3,636 / 2,500 |
+| 1.9.2602.24 to 1.9.2609.5 | 42.0% | 43.7% | 343 / 0 / 0 / 398 | 8,173 / 7,830 |
+| 1.9.2607.13 to 1.9.2609.5 | 30.2% | 31.3% | 552 / 0 / 4 / 285 | 13,727 / 13,173 |
+| 1.8.2403.24 to 1.8.2407.12 | 30.2% | 30.2% | did not run | 12,333 / 12,333 |
+| 1.8.2407.12 to 1.8.2502.8 | 17.7% | 17.7% | did not run | 12,445 / 12,445 |
+
+Over the five pairs where it ran: 4,862 correct, 8 renamed, 15 wrong, and 5,336 the public symbols cannot score (static functions). Every other pass gives the same counts as before. The last two pairs changed the function order (28% and 32% of neighbours kept it), so the pass stays out. The 90% floor was chosen after seeing these seven pairs; it has not been tested on another program.
+
 In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally exercises the complete clean-room `Build 1 -> Build 2` release lifecycle on synthetic x64 PEs: moved functions, single-signature `FieldInsn` survival across a `disp8 (0x74) -> disp32 (0x90)` shift, fail-closed `Held` tombstone for a rewritten function, `match-builds --calibrate` (`0` exact disagreements), multi-road `patch-diff`, and `goals export --release 2 --parent` verified with `Package::open` + `Package::open_parent`.
 
 ## Live In-Game Watchpoint & Approval Inbox Field Trial (`-WatchOnly`, M6 — counts only)

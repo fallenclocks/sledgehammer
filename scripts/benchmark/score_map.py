@@ -33,6 +33,9 @@ Usage:
               [--allow-ppm REASON=PPM ...] [--examples N]
   score_map.py --describe MAP...   (counts of publics with and without the function flag)
 
+OLD.map and NEW.map can each be the text of
+`llvm-pdbutil dump -section-headers -publics FILE.pdb` instead.
+
 Exits 1 when any match with a reason named by --fail-on (default: every `exact_*`
 reason) is wrong. `--allow-ppm REASON=PPM` sets a known limit for one reason: its
 wrong matches fail the run only when they are more than PPM per million of its
@@ -55,6 +58,12 @@ SYMBOL = re.compile(
     r"^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}\s+(?P<name>\S+)\s+(?P<va>[0-9A-Fa-f]{16})"
     r"\s+f\s+(?:i\s+)?(?P<obj>\S+)\s*$"
 )
+# `llvm-pdbutil dump -section-headers -publics` of a PDB, for a binary that ships one.
+PDB_SECTION = re.compile(r"^\s*SECTION HEADER #(?P<n>\d+)\s*$")
+PDB_SECTION_VA = re.compile(r"^\s*(?P<va>[0-9A-Fa-f]+) virtual address\s*$")
+PDB_PUBLIC = re.compile(r"\| S_PUB32 \[size = \d+\] `(?P<name>.*)`\s*$")
+PDB_ADDR = re.compile(r"^\s*flags = (?P<flags>.*), addr = (?P<sect>\d+):(?P<off>\d+)\s*$")
+ANON_NAMESPACE = re.compile(r"\?A0x[0-9a-fA-F]{8}")
 STATIC_HEADER = re.compile(r"^\s*Static symbols\s*$")
 
 OUTCOMES = ("correct", "wrong", "renamed", "missed", "rightly_unmatched", "unscored")
@@ -93,8 +102,37 @@ def load_map(text: str) -> dict[int, set[Identity]]:
     return dict(at)
 
 
+def load_pdb_dump(text: str) -> dict[int, set[Identity]]:
+    """RVA -> the public functions there, from `llvm-pdbutil dump -section-headers
+    -publics`. Anonymous namespaces lose their per-build hash. A public PDB leaves
+    static functions out, so those stay unscored."""
+    sections: dict[int, int] = {}
+    functions: list[tuple[int, int, str]] = []
+    current, name = None, None
+    for line in text.splitlines():
+        if m := PDB_SECTION.match(line):
+            current = int(m.group("n"))
+        elif current is not None and (m := PDB_SECTION_VA.match(line)):
+            sections[current] = int(m.group("va"), 16)
+            current = None
+        elif m := PDB_PUBLIC.search(line):
+            name = ANON_NAMESPACE.sub("?A0x", m.group("name"))
+        elif name is not None and (m := PDB_ADDR.match(line)):
+            if "function" in m.group("flags"):
+                functions.append((int(m.group("sect")), int(m.group("off")), name))
+            name = None
+    # The section headers follow the symbols, so addresses are resolved last.
+    if functions and not sections:
+        raise ValueError("the dump has no section headers: pass -section-headers too")
+    at: dict[int, set[Identity]] = collections.defaultdict(set)
+    for section, offset, name in functions:
+        at[sections[section] + offset].add((name, ""))
+    return dict(at)
+
+
 def load_map_file(path: Path) -> dict[int, set[Identity]]:
-    return load_map(path.read_text(encoding="utf-8", errors="replace"))
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return load_pdb_dump(text) if "S_PUB32" in text else load_map(text)
 
 
 def loose_name(name: str) -> str:
