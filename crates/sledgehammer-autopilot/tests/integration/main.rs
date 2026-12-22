@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod carry;
 mod cli;
 mod fence;
 mod game;

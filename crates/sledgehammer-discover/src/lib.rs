@@ -50,6 +50,8 @@
 //!   default, zero C output) and caches validated results per project build.
 //! * [`goals`] manages private per-project Goal Catalogs (`sledgehammer.goals/1`),
 //!   framework wish/table imports, built-in Starter Goal Packs, and the 5-state lifecycle.
+//! * [`goal_carry`] carries approved goals to a new build when two independent roads agree
+//!   on where each went.
 //! * [`live_registry`] reads registries as the game built them: descriptor objects in
 //!   the running process, grouped by vtable, read as name and function or offset.
 //! * [`shrt_writer`] writes the binary runtime table (`.shrt`) that
@@ -80,8 +82,8 @@
 use sledgehammer_index::locator_review;
 
 pub use sledgehammer_diff::{
-    calibration, held_out, library_match, match_builds, pack_verify, patch, regen, registry_carry,
-    repair, roads, struct_diff,
+    calibration, carry, held_out, library_match, match_builds, pack_verify, patch, regen,
+    registry_carry, repair, roads, struct_diff,
 };
 pub use sledgehammer_goals::{
     approvals, attest, export_bundle, goals, goals_ops, live_watch, model_approval, policy, skill,
@@ -109,6 +111,7 @@ pub mod differential;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
+pub mod goal_carry;
 pub mod goals_trace;
 pub mod lifecycle;
 pub mod marks;

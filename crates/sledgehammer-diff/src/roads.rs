@@ -54,6 +54,23 @@ pub enum Evidence {
     Manual,
 }
 
+impl Evidence {
+    /// Stable snake_case name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EngineKey => "engine_key",
+            Self::RttiSlot => "rtti_slot",
+            Self::Strings => "strings",
+            Self::CodeShape => "code_shape",
+            Self::CallGraph => "call_graph",
+            Self::Position => "position",
+            Self::Structure => "structure",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// One road's answer for one ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,7 +188,7 @@ impl RoadInputs {
     }
 }
 
-const fn match_row(reason: MatchReason) -> Option<Evidence> {
+pub(crate) const fn match_row(reason: MatchReason) -> Option<Evidence> {
     match reason {
         MatchReason::ExactRttiSlot => Some(Evidence::RttiSlot),
         MatchReason::ExactRegistry => Some(Evidence::EngineKey),
@@ -202,7 +219,7 @@ const fn source_row(source: Source) -> Evidence {
     }
 }
 
-fn reason_name(reason: MatchReason) -> String {
+pub(crate) fn reason_name(reason: MatchReason) -> String {
     serde_json::to_value(reason)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
