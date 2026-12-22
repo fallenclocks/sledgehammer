@@ -1720,7 +1720,7 @@ impl Recipe {
                 }
                 let mut seen_sub = BTreeSet::new();
                 for k in subtab_keys {
-                    let norm = crate::explore_ui::validate_probe_key(k)
+                    let norm = crate::explore_ui::validate_subtab_key(k)
                         .map_err(|e| format!("{}: {e}", here()))?;
                     if !seen_sub.insert(norm) {
                         return Err(format!("{}: duplicate subtab key {k:?}", here()));

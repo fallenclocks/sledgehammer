@@ -14,8 +14,9 @@ use sledgehammer_discover::run_directions::{Directions, DIRECTIONS_SCHEMA};
 
 /// Default non-destructive menu/UI probe keys for single-player PC games.
 pub const DEFAULT_PROBE_KEYS: &[&str] = &["M", "I", "J", "TAB", "B", "K"];
-/// Default non-destructive sub-tab cycling keys probed inside opened menus.
-pub const DEFAULT_SUBTAB_KEYS: &[&str] = &["Q", "E"];
+/// Default non-destructive sub-tab cycling keys probed inside opened menus (`Q`/`E` for
+/// standard RPG menus, `1`/`3` for games that cycle top-level hub tabs with number keys).
+pub const DEFAULT_SUBTAB_KEYS: &[&str] = &["Q", "E", "1", "3"];
 /// Maximum number of probe keys allowed in one `explore_ui` step.
 pub const MAX_EXPLORE_KEYS: usize = 8;
 /// Maximum number of sub-tab probe keys allowed per opened menu.
@@ -56,6 +57,32 @@ pub fn validate_probe_key(raw: &str) -> Result<String, String> {
     }
     Err(format!(
         "probe key {raw:?} is not allowed for automatic UI exploration (only single letters A-Z and TAB are permitted)"
+    ))
+}
+
+/// Validates and normalizes one candidate sub-tab key pressed inside an opened menu.
+///
+/// Accepts single ASCII letters `A`..=`Z`, single digits `0`..=`9` (used by games that
+/// switch top-level menu tabs with number keys), and `TAB`.
+///
+/// # Errors
+/// Returns a plain-English refusal when `raw` is not an allowed non-destructive sub-tab key.
+pub fn validate_subtab_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err("sub-tab key must be non-empty without surrounding whitespace".into());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "TAB" {
+        return Ok(upper);
+    }
+    if upper.len() == 1
+        && (upper.as_bytes()[0].is_ascii_uppercase() || upper.as_bytes()[0].is_ascii_digit())
+    {
+        return Ok(upper);
+    }
+    Err(format!(
+        "sub-tab key {raw:?} is not allowed for automatic UI exploration (only A-Z, 0-9, and TAB are permitted)"
     ))
 }
 
@@ -128,6 +155,53 @@ pub fn seed_probe_keys(
     }
     for &fallback in DEFAULT_PROBE_KEYS {
         if out.len() >= MAX_EXPLORE_KEYS {
+            break;
+        }
+        let norm = fallback.to_owned();
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Seeds safe sub-tab probe keys inside opened menus by combining explicit caller overrides
+/// with offline tab-navigation bindings discovered from the game's install directory
+/// (`TabPrev` / `TabNext`), then filling remaining slots from [`DEFAULT_SUBTAB_KEYS`] up to
+/// [`MAX_SUBTAB_KEYS`].
+///
+/// # Errors
+/// Returns an error if any explicit key fails [`validate_subtab_key`].
+pub fn seed_subtab_keys(
+    install_root: Option<&Path>,
+    explicit: &[String],
+) -> Result<Vec<String>, String> {
+    if !explicit.is_empty() {
+        let mut out = Vec::with_capacity(explicit.len().min(MAX_SUBTAB_KEYS));
+        let mut seen = BTreeSet::new();
+        for raw in explicit {
+            let norm = validate_subtab_key(raw)?;
+            if seen.insert(norm.clone()) && out.len() < MAX_SUBTAB_KEYS {
+                out.push(norm);
+            }
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(MAX_SUBTAB_KEYS);
+    let mut seen = BTreeSet::new();
+    if let Some(root) = install_root {
+        for binding in crate::input_bindings::discover_input_bindings(root) {
+            if binding.role.is_ui_tab_nav() {
+                if let Ok(norm) = validate_subtab_key(&binding.key) {
+                    if seen.insert(norm.clone()) && out.len() < MAX_SUBTAB_KEYS {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    for &fallback in DEFAULT_SUBTAB_KEYS {
+        if out.len() >= MAX_SUBTAB_KEYS {
             break;
         }
         let norm = fallback.to_owned();
@@ -457,5 +531,23 @@ mod tests {
         assert!(seeded.len() <= MAX_EXPLORE_KEYS);
         assert_eq!(&seeded[..2], &["C", "L"]);
         assert!(seeded.contains(&"M".to_owned()));
+    }
+
+    #[test]
+    fn subtab_validation_and_input_binding_seeding_support_digit_tabs() {
+        assert_eq!(validate_subtab_key("1").unwrap(), "1");
+        assert_eq!(validate_subtab_key("3").unwrap(), "3");
+        assert_eq!(validate_subtab_key("e").unwrap(), "E");
+        assert!(validate_subtab_key("F5").is_err());
+        assert!(validate_subtab_key("ESC").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inputUserMappings.xml"),
+            "<bindings>\n  <mapping name=\"prior_menu\">\n    <button id=\"IK_1\" />\n  </mapping>\n  <mapping name=\"next_menu\">\n    <button id=\"IK_3\" />\n  </mapping>\n</bindings>\n",
+        )
+        .unwrap();
+        let seeded = seed_subtab_keys(Some(dir.path()), &[]).unwrap();
+        assert_eq!(seeded, vec!["1", "3", "Q", "E"]);
     }
 }

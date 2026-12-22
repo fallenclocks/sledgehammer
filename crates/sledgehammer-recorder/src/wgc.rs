@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -44,6 +44,9 @@ use crate::frame::Frame;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(450);
 /// Maximum wait for a fresh frame on an already-active persistent capture session.
 const STEADY_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
+/// Idle gap after which frames sitting in the 2-buffer WGC pool are considered pre-action
+/// stale (because WGC stops capturing once all pool buffers fill during `live_play`).
+const IDLE_STALE_THRESHOLD: Duration = Duration::from_millis(80);
 
 struct Job {
     hwnd: usize,
@@ -60,6 +63,7 @@ struct ActiveSession {
     pool_size: SizeInt32,
     staging: Option<(u32, u32, u32, ID3D11Texture2D)>,
     last_frame: Option<Frame>,
+    last_grab_at: Option<Instant>,
 }
 
 impl ActiveSession {
@@ -79,7 +83,7 @@ impl ActiveSession {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &ws.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            3,
             size,
         )
         .map_err(|e| format!("CreateFreeThreaded frame pool failed: {e}"))?;
@@ -117,6 +121,7 @@ impl ActiveSession {
             pool_size: size,
             staging: None,
             last_frame: None,
+            last_grab_at: None,
         })
     }
 
@@ -127,17 +132,34 @@ impl ActiveSession {
     }
 
     /// Drains queued frames so the caller always receives the freshest presented image,
-    /// waiting up to `timeout` if no new frame has arrived yet.
+    /// waiting up to `timeout` if no new frame has arrived yet (or if the 2-buffer WGC pool
+    /// sat idle long enough that buffered frames predate a `live_play` action).
     fn grab_latest(
         &mut self,
         ws: &WorkerState,
         hwnd: HWND,
         timeout: Duration,
     ) -> Result<Frame, String> {
-        let mut latest = None;
+        let pool_went_idle = self
+            .last_grab_at
+            .is_some_and(|t| t.elapsed() > IDLE_STALE_THRESHOLD);
+
+        let mut drained: Option<Direct3D11CaptureFrame> = None;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
-            latest = Some(frame);
+            if let Some(prev) = drained.replace(frame) {
+                let _ = prev.Close();
+            }
         }
+
+        // If the capture pool sat idle (for example during `live_play`), any frames already
+        // queued in the 2-buffer pool were captured at the start of the idle gap before the
+        // pool filled. Release them back to DWM and wait briefly for a post-action frame,
+        // keeping only a static-window fallback if nothing repaints before `timeout`.
+        let (mut latest, stale_fallback) = if pool_went_idle {
+            (None, drained)
+        } else {
+            (drained, None)
+        };
 
         if latest.is_none() {
             if let Ok(mut ready) = self.arrived.0.lock() {
@@ -146,7 +168,9 @@ impl ActiveSession {
             let deadline = Instant::now() + timeout;
             loop {
                 while let Ok(frame) = self.pool.TryGetNextFrame() {
-                    latest = Some(frame);
+                    if let Some(prev) = latest.replace(frame) {
+                        let _ = prev.Close();
+                    }
                 }
                 if latest.is_some() {
                     break;
@@ -163,10 +187,21 @@ impl ActiveSession {
             }
         }
 
-        let Some(wgc_frame) = latest else {
+        let wgc_frame = match (latest, stale_fallback) {
+            (Some(fresh), Some(stale)) => {
+                let _ = stale.Close();
+                Some(fresh)
+            }
+            (Some(fresh), None) => Some(fresh),
+            (None, Some(fallback)) => Some(fallback),
+            (None, None) => None,
+        };
+
+        let Some(wgc_frame) = wgc_frame else {
             // If the window is completely static (e.g., idle menu with no redraws) and we
             // already have a valid cached frame from this persistent session, return it!
             if let Some(cached) = &self.last_frame {
+                self.last_grab_at = Some(Instant::now());
                 return Ok(cached.clone());
             }
             return Err("timed out waiting for WGC frame".into());
@@ -182,7 +217,7 @@ impl ActiveSession {
             let _ = self.pool.Recreate(
                 &ws.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 content,
             );
             self.pool_size = content;
@@ -198,15 +233,19 @@ impl ActiveSession {
         // SAFETY: `access` wraps a valid Direct3D11 capture texture.
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
             .map_err(|e| format!("GetInterface<ID3D11Texture2D> failed: {e}"))?;
-        let frame = readback_client_area(
+        let frame_res = readback_client_area(
             ws,
             hwnd,
             &texture,
             content.Width,
             content.Height,
             &mut self.staging,
-        )?;
+        );
+        // Release the WGC buffer back to DWM immediately so subsequent frames never stall.
+        let _ = wgc_frame.Close();
+        let frame = frame_res?;
         self.last_frame = Some(frame.clone());
+        self.last_grab_at = Some(Instant::now());
         Ok(frame)
     }
 }
