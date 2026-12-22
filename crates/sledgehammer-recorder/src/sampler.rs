@@ -2,7 +2,6 @@
 
 #![allow(unsafe_code)] // Thread suspension, context capture and stack unwinding are FFI.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -14,19 +13,15 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use sledgehammer_scan::PeImage;
 use sledgehammer_trace::TraceWriter;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, CONTEXT_CONTROL_AMD64,
-    CONTEXT_INTEGER_AMD64,
-};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    GetThreadContext, RtlLookupFunctionEntry, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+    GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread,
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -431,22 +426,19 @@ impl Sampler<'_> {
                     c.Rip = unsafe { (c.Rsp as *const u64).read_unaligned() };
                     c.Rsp += 8;
                 } else {
-                    let mut handler_data = std::ptr::null_mut();
-                    let mut establisher = 0u64;
-                    // SAFETY: `entry` belongs to `image_base`; the context's stack pointer
-                    // and frame registers point into the copy (plus slack). Faults from
-                    // a bad frame are caught by the guard around this walk.
-                    unsafe {
-                        RtlVirtualUnwind(
-                            0,
+                    // SAFETY: `entry` belongs to `image_base`. The stack pointer and frame
+                    // registers point into the copy (plus slack), or are whatever the
+                    // thread held: a read through one that is no address ends the walk.
+                    let stepped = unsafe {
+                        sledgehammer_seh::try_virtual_unwind(
                             image_base,
                             pc,
-                            entry,
-                            c,
-                            &raw mut handler_data,
-                            &raw mut establisher,
-                            std::ptr::null_mut(),
-                        );
+                            entry.cast(),
+                            (&raw mut *c).cast(),
+                        )
+                    };
+                    if !stepped {
+                        break;
                     }
                     relocate(c);
                 }
@@ -464,67 +456,83 @@ impl Sampler<'_> {
     }
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    /// The thread of `process` after `thread` (null for the first), as a new handle.
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
+}
+
+/// `NtGetNextThread` found no further thread.
+const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+
 /// Thread handles of the process, refreshed now and then.
 struct Threads {
-    open: HashMap<u32, HANDLE>,
+    open: Vec<HANDLE>,
     me: u32,
 }
 
 impl Threads {
+    /// Lists this process's threads again. A listing that fails part way keeps the old one.
+    ///
+    /// Not a Toolhelp snapshot: that lists every thread of the system, which took over
+    /// 70 ms on a busy PC. Added to a pass it skipped a whole trace window every refresh.
     fn refresh(&mut self) {
-        // SAFETY: No preconditions.
-        let pid = unsafe { GetCurrentProcessId() };
-        // SAFETY: A snapshot of the system's threads; closed below.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
-        }
-        let mut alive = Vec::new();
-        // SAFETY: A plain C struct; all zeros is a valid value.
-        let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        // SAFETY: `te` has its size set; the snapshot handle is valid.
-        let mut more = unsafe { Thread32First(snap, &raw mut te) } != 0;
-        while more {
-            if te.th32OwnerProcessID == pid && te.th32ThreadID != self.me {
-                alive.push(te.th32ThreadID);
-            }
-            // SAFETY: As above.
-            more = unsafe { Thread32Next(snap, &raw mut te) } != 0;
-        }
-        // SAFETY: Our own snapshot handle.
-        unsafe { CloseHandle(snap) };
-
-        self.open.retain(|tid, h| {
-            let keep = alive.contains(tid);
-            if !keep {
-                // SAFETY: A handle we opened.
-                unsafe { CloseHandle(*h) };
-            }
-            keep
-        });
-        for tid in alive {
-            if self.open.contains_key(&tid) {
-                continue;
-            }
-            // SAFETY: Opening a thread of our own process.
-            let h = unsafe {
-                OpenThread(
+        // SAFETY: A pseudo handle; no preconditions.
+        let process = unsafe { GetCurrentProcess() };
+        let mut found = Vec::with_capacity(self.open.len() + 8);
+        let mut mine: HANDLE = std::ptr::null_mut();
+        let mut at: HANDLE = std::ptr::null_mut();
+        let status = loop {
+            let mut next: HANDLE = std::ptr::null_mut();
+            // SAFETY: `at` is null or a thread handle from this call that is still open;
+            // `next` is writable.
+            let status = unsafe {
+                NtGetNextThread(
+                    process,
+                    at,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                     0,
-                    tid,
+                    0,
+                    &raw mut next,
                 )
             };
-            if !h.is_null() {
-                self.open.insert(tid, h);
+            if status < 0 || next.is_null() {
+                break status;
             }
+            at = next;
+            // SAFETY: `next` was opened with THREAD_QUERY_INFORMATION.
+            if unsafe { GetThreadId(next) } == self.me {
+                mine = next;
+            } else {
+                found.push(next);
+            }
+        };
+        if !mine.is_null() {
+            // SAFETY: A handle opened above, no longer needed to continue the listing.
+            unsafe { CloseHandle(mine) };
+        }
+        let drop_these = if status == STATUS_NO_MORE_ENTRIES {
+            std::mem::replace(&mut self.open, found)
+        } else {
+            found
+        };
+        for h in drop_these {
+            // SAFETY: Handles we opened.
+            unsafe { CloseHandle(h) };
         }
     }
 }
 
 impl Drop for Threads {
     fn drop(&mut self) {
-        for h in self.open.values() {
+        for h in &self.open {
             // SAFETY: Handles we opened.
             unsafe { CloseHandle(*h) };
         }
@@ -613,7 +621,7 @@ fn run(
         frames: Vec::with_capacity(cfg.max_depth.max(1)),
     };
     let mut threads = Threads {
-        open: HashMap::new(),
+        open: Vec::new(),
         // SAFETY: No preconditions.
         me: unsafe { GetCurrentThreadId() },
     };
@@ -629,7 +637,7 @@ fn run(
         if last_refresh.is_none_or(|t| t.elapsed() >= THREAD_REFRESH) {
             threads.refresh();
             handles.clear();
-            handles.extend(threads.open.values().copied());
+            handles.extend_from_slice(&threads.open);
             counters
                 .threads
                 .store(handles.len() as u64, Ordering::Relaxed);
@@ -723,6 +731,60 @@ mod tests {
         worker.thread().unpark();
         worker.join().unwrap();
         assert!(sampled);
+    }
+
+    /// The crash of 2026-12-21: a sampled context whose registers were not addresses.
+    #[test]
+    fn a_bad_stack_pointer_ends_the_unwind_instead_of_the_process() {
+        let pc = samples_a_live_thread as fn() as usize as u64 + 1;
+        let mut image_base = 0u64;
+        // SAFETY: A lookup in the loaded modules' exception tables.
+        let entry =
+            unsafe { RtlLookupFunctionEntry(pc, &raw mut image_base, std::ptr::null_mut()) };
+        assert!(!entry.is_null());
+        let mut ctx = AlignedContext(CONTEXT::default());
+        ctx.0.Rip = pc;
+        ctx.0.Rsp = 0x50;
+        // SAFETY: `entry` is for `pc` in `image_base`; the context is ours and aligned.
+        let stepped = unsafe {
+            sledgehammer_seh::try_virtual_unwind(
+                image_base,
+                pc,
+                entry.cast(),
+                (&raw mut ctx.0).cast(),
+            )
+        };
+        assert!(!stepped);
+    }
+
+    #[test]
+    fn refresh_lists_this_process_and_not_the_caller() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: No preconditions.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            std::thread::park();
+        });
+        let id = rx.recv().unwrap();
+        // SAFETY: No preconditions.
+        let me = unsafe { GetCurrentThreadId() };
+        let mut threads = Threads {
+            open: Vec::new(),
+            me,
+        };
+        for _ in 0..2 {
+            threads.refresh();
+            // SAFETY: The handles are open until the next refresh.
+            let ids: Vec<u32> = threads
+                .open
+                .iter()
+                .map(|&h| unsafe { GetThreadId(h) })
+                .collect();
+            assert!(ids.contains(&id));
+            assert!(!ids.contains(&me));
+        }
+        worker.thread().unpark();
+        worker.join().unwrap();
     }
 
     #[test]
