@@ -26,6 +26,16 @@ const MAX_HUB_DEGREE: usize = 256;
 const MIN_WAVE_SCORE: u32 = 6;
 const MIN_WAVE_MARGIN: u32 = 3;
 const MAX_PRUNE_ROUNDS: usize = 16;
+const MAX_LAYOUT_ROUNDS: usize = 4;
+/// Longest run of unmatched functions between two neighbours the layout pass pairs.
+const MAX_LAYOUT_GAP: usize = 60;
+/// How far two neighbouring pairs may drift apart and still count as in order.
+const MAX_LAYOUT_DRIFT: usize = 12;
+/// Neighbouring pairs in order, per thousand, before layout counts as evidence. Builds
+/// linked the same way measure 940 or more, relinked ones about 300.
+const MIN_LAYOUT_KEPT: usize = 900;
+/// Fewest pairs that can say whether the two builds share a layout.
+const MIN_LAYOUT_PAIRS: usize = 32;
 
 /// Classification explaining why an old function matched, stayed unmatched, or failed closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -46,6 +56,9 @@ pub enum MatchReason {
     ExactFingerprint,
     /// Matched by iterative bijective call-graph wave propagation.
     CallGraphWave,
+    /// Matched by its place between two matched neighbours and an equal instruction
+    /// shape, in builds whose function order survived. Not an exact grade.
+    LayoutOrder,
     /// No compatible candidate found in the new build.
     Unmatched,
     /// Competing candidates tied or violated mutual-agreement margin (fail-closed).
@@ -95,6 +108,9 @@ pub struct MatchCounts {
     pub matched_fingerprint: usize,
     /// Matched in Pass 2 via iterative call-graph wave propagation.
     pub matched_callgraph_wave: usize,
+    /// Matched in Pass 3 via function order between matched neighbours (not exact).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matched_layout_order: usize,
     /// Left unresolved because candidates tied or lacked margin.
     pub ambiguous: usize,
     /// Left unresolved because no viable candidate existed.
@@ -208,6 +224,45 @@ impl DenseAdjacency {
             callers.push(cr);
         }
         Self { callees, callers }
+    }
+}
+
+/// The functions of both builds in address order. The matcher's own lists may be in ID
+/// order, which appends functions found late.
+struct LayoutOrder {
+    /// Function index at each place, by RVA.
+    old_at: Vec<usize>,
+    new_at: Vec<usize>,
+    /// Place of each new function index.
+    new_place: Vec<usize>,
+}
+
+impl LayoutOrder {
+    fn of(old_fns: &[&FunctionRecord], new_fns: &[&FunctionRecord]) -> Self {
+        let by_rva = |fns: &[&FunctionRecord]| {
+            let mut at: Vec<usize> = (0..fns.len()).collect();
+            at.sort_unstable_by_key(|&i| fns[i].rva);
+            at
+        };
+        let new_at = by_rva(new_fns);
+        let mut new_place = vec![0; new_fns.len()];
+        for (place, &v) in new_at.iter().enumerate() {
+            new_place[v] = place;
+        }
+        Self {
+            old_at: by_rva(old_fns),
+            new_at,
+            new_place,
+        }
+    }
+
+    /// The pairs `partner` names, as places in both builds, in the old build's order.
+    fn pairs(&self, partner: impl Fn(usize) -> Option<usize>) -> Vec<(usize, usize)> {
+        self.old_at
+            .iter()
+            .enumerate()
+            .filter_map(|(place, &u)| partner(u).map(|v| (place, self.new_place[v])))
+            .collect()
     }
 }
 
@@ -896,6 +951,97 @@ impl<'a> MatchState<'a> {
         }
     }
 
+    /// Whether the linker kept the functions in the same order: most neighbouring pairs
+    /// found without layout or the call graph are neighbours in the new build too. A
+    /// changed compiler or link order fails this, and position then says nothing.
+    fn layout_kept(&self, order: &LayoutOrder) -> bool {
+        let pairs = order.pairs(|u| {
+            self.old_match[u]
+                .filter(|h| EXACT_PASSES.contains(&h.reason))
+                .map(|h| h.new_idx)
+        });
+        if pairs.len() < MIN_LAYOUT_PAIRS {
+            return false;
+        }
+        let kept = pairs
+            .windows(2)
+            .filter(|w| {
+                w[1].1 > w[0].1 && (w[1].1 - w[0].1).abs_diff(w[1].0 - w[0].0) <= MAX_LAYOUT_DRIFT
+            })
+            .count();
+        kept * 1000 >= (pairs.len() - 1) * MIN_LAYOUT_KEPT
+    }
+
+    /// Pass 3: pairs what is left between two matched neighbours, by place. Both sides of
+    /// the gap must hold the same number of free functions, and a pair needs the same
+    /// instruction shape and no matched caller or callee that speaks against it.
+    fn pass_layout_order(&mut self, old_adj: &DenseAdjacency, new_adj: &DenseAdjacency) {
+        let order = LayoutOrder::of(&self.old_fns, &self.new_fns);
+        if !self.layout_kept(&order) {
+            return;
+        }
+        for _round in 0..MAX_LAYOUT_ROUNDS {
+            let anchors = order.pairs(|u| self.old_match[u].map(|h| h.new_idx));
+            let mut found = Vec::new();
+            for w in anchors.windows(2) {
+                let ((u0, v0), (u1, v1)) = (w[0], w[1]);
+                let old_gap = u1 - u0 - 1;
+                if old_gap == 0 || old_gap > MAX_LAYOUT_GAP || v1 <= v0 + 1 {
+                    continue;
+                }
+                if v1 - v0 - 1 > MAX_LAYOUT_GAP {
+                    continue;
+                }
+                let free: Vec<usize> = order.new_at[v0 + 1..v1]
+                    .iter()
+                    .copied()
+                    .filter(|&v| self.new_matched_to[v].is_none())
+                    .collect();
+                if free.len() != old_gap {
+                    continue;
+                }
+                for (&u, v) in order.old_at[u0 + 1..u1].iter().zip(free) {
+                    let (o, n) = (&self.old_fns[u].fingerprint, &self.new_fns[v].fingerprint);
+                    if o.mnemonic_hash != 0
+                        && o.mnemonic_hash == n.mnemonic_hash
+                        && !self.neighbours_disagree(u, v, old_adj, new_adj)
+                    {
+                        found.push((u, v));
+                    }
+                }
+            }
+            let mut added = false;
+            for (u, v) in found {
+                added |= self.commit(u, v, MatchReason::LayoutOrder, 50, 50);
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    /// Whether a matched caller or callee of `u` has a partner that is not one of `v`'s.
+    fn neighbours_disagree(
+        &self,
+        u: usize,
+        v: usize,
+        old_adj: &DenseAdjacency,
+        new_adj: &DenseAdjacency,
+    ) -> bool {
+        [
+            (&old_adj.callers[u], &new_adj.callers[v]),
+            (&old_adj.callees[u], &new_adj.callees[v]),
+        ]
+        .into_iter()
+        .any(|(old_side, new_side)| {
+            old_side.iter().any(|&x| {
+                x as usize != u
+                    && self.old_match[x as usize]
+                        .is_some_and(|h| new_side.binary_search(&(h.new_idx as u32)).is_err())
+            })
+        })
+    }
+
     fn finalize_report(
         self,
         old_build: String,
@@ -938,6 +1084,7 @@ impl<'a> MatchState<'a> {
                     MatchReason::UniqueStrings => counts.matched_strings += 1,
                     MatchReason::ExactFingerprint => counts.matched_fingerprint += 1,
                     MatchReason::CallGraphWave => counts.matched_callgraph_wave += 1,
+                    MatchReason::LayoutOrder => counts.matched_layout_order += 1,
                     MatchReason::Unmatched | MatchReason::Ambiguous => {}
                 }
                 matches.push(MatchEntry {
@@ -1162,6 +1309,7 @@ fn run_passes_without<'a>(
         state.drop_contradicted(&old_adj, &new_adj, false);
         state.pass_callgraph_wave(&old_adj, &new_adj);
         state.drop_contradicted(&old_adj, &new_adj, true);
+        state.pass_layout_order(&old_adj, &new_adj);
     }
     state
 }
@@ -1199,7 +1347,10 @@ impl MatchState<'_> {
             ),
             MatchReason::UniqueStrings => self.pass_unique_strings(),
             MatchReason::ExactFingerprint => self.pass_exact_fingerprint(),
-            MatchReason::CallGraphWave | MatchReason::Unmatched | MatchReason::Ambiguous => {}
+            MatchReason::CallGraphWave
+            | MatchReason::LayoutOrder
+            | MatchReason::Unmatched
+            | MatchReason::Ambiguous => {}
         }
     }
 
@@ -1731,5 +1882,80 @@ mod tests {
         assert_eq!(state.old_match[1].map(|h| h.new_idx), Some(1));
         // Nothing weaker may take the place back.
         assert!(!state.commit(2, 2, MatchReason::CallGraphWave, 10, 10));
+    }
+
+    /// Commits every old function with `partner`'s place in the new build, except those
+    /// in `free`. The new list is in reverse, as a list in ID order can be out of order.
+    fn layout_state<'a>(
+        old: &'a [FunctionRecord],
+        new: &'a [FunctionRecord],
+        partner: impl Fn(u32) -> u32,
+        free: &[u32],
+    ) -> MatchState<'a> {
+        let mut state = MatchState::new(old.iter().collect(), new.iter().rev().collect());
+        let n = new.len();
+        for u in 0..old.len() as u32 {
+            if !free.contains(&u) {
+                let v = n - 1 - partner(u) as usize;
+                state.commit(u as usize, v, MatchReason::ExactFingerprint, 85, 85);
+            }
+        }
+        state
+    }
+
+    fn shaped(n: u32, shape: u64) -> Vec<FunctionRecord> {
+        (0..n)
+            .map(|i| {
+                let mut f = record(0x100 * (i + 1));
+                f.fingerprint.mnemonic_hash = shape;
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn twins_between_matched_neighbours_pair_by_place() {
+        let (old, new) = (shaped(64, 7), shaped(64, 7));
+        let mut state = layout_state(&old, &new, |u| u, &[10, 11]);
+        let none = adjacency(64, &[]);
+        state.pass_layout_order(&none, &none);
+        for u in [10usize, 11] {
+            let hit = state.old_match[u].expect("paired by place");
+            assert_eq!(hit.reason, MatchReason::LayoutOrder);
+            assert_eq!(state.new_fns[hit.new_idx].rva, old[u].rva);
+        }
+    }
+
+    #[test]
+    fn place_says_nothing_when_the_new_build_was_relinked() {
+        let (old, new) = (shaped(64, 7), shaped(64, 7));
+        // The same functions in another order.
+        let mut state = layout_state(&old, &new, |u| (u * 37) % 64, &[10]);
+        let none = adjacency(64, &[]);
+        state.pass_layout_order(&none, &none);
+        assert!(state.old_match[10].is_none());
+    }
+
+    #[test]
+    fn place_pairs_nothing_across_an_uneven_gap_another_shape_or_a_dissenting_caller() {
+        let none = adjacency(65, &[]);
+        // One function more in the gap of the new build.
+        let (old, new) = (shaped(64, 7), shaped(65, 7));
+        let mut state = layout_state(&old, &new, |u| u + u32::from(u > 10), &[10]);
+        state.pass_layout_order(&none, &none);
+        assert!(state.old_match[10].is_none());
+
+        // Another instruction shape.
+        let (old, mut new) = (shaped(64, 7), shaped(64, 7));
+        new[10].fingerprint.mnemonic_hash = 8;
+        let mut state = layout_state(&old, &new, |u| u, &[10]);
+        state.pass_layout_order(&none, &none);
+        assert!(state.old_match[10].is_none());
+
+        // A matched caller whose partner does not call the function in that place.
+        let new = shaped(64, 7);
+        let mut state = layout_state(&old, &new, |u| u, &[10]);
+        state.pass_layout_order(&adjacency(64, &[(3, 10)]), &none);
+        assert!(state.old_match[10].is_none());
     }
 }

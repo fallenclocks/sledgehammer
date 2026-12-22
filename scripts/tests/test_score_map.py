@@ -56,6 +56,26 @@ NEW_MAP = """\
 """
 
 
+PDB_DUMP = """\
+                       Public Symbols
+  Records
+       120 | S_PUB32 [size = 40] `??_7Entity@@6B@`
+           flags = none, addr = 0002:0
+       160 | S_PUB32 [size = 40] `?alpha@@YAHXZ`
+           flags = function, addr = 0001:16
+       200 | S_PUB32 [size = 40] `?hidden@?A0x1234abcd@@YAHXZ`
+           flags = function, addr = 0001:48
+  SECTION HEADER #1
+     .text name
+      1000 virtual size
+      1000 virtual address
+  SECTION HEADER #2
+    .rdata name
+      1000 virtual size
+      2000 virtual address
+"""
+
+
 def report(*matches):
     return {"matches": [dict(m) for m in matches]}
 
@@ -157,6 +177,18 @@ class Cli(unittest.TestCase):
             args = [str(d / "old.map"), str(d / "new.map")]
             self.assertEqual(score_map.main([str(d / "good.json"), *args, "--json"]), 0)
             self.assertEqual(score_map.main([str(d / "bad.json"), *args]), 1)
+
+
+class PdbDump(unittest.TestCase):
+    def test_public_functions_at_their_rva(self):
+        self.assertEqual(
+            score_map.load_pdb_dump(PDB_DUMP),
+            {0x1010: {("?alpha@@YAHXZ", "")}, 0x1030: {("?hidden@?A0x@@YAHXZ", "")}},
+        )
+
+    def test_a_dump_without_section_headers_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "section-headers"):
+            score_map.load_pdb_dump(PDB_DUMP[: PDB_DUMP.index("  SECTION HEADER")])
 
 
 class DescribeTests(unittest.TestCase):

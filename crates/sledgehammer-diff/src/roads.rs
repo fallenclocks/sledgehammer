@@ -178,6 +178,7 @@ const fn match_row(reason: MatchReason) -> Option<Evidence> {
         MatchReason::UniqueStrings => Some(Evidence::Strings),
         MatchReason::ExactFingerprint => Some(Evidence::CodeShape),
         MatchReason::CallGraphWave => Some(Evidence::CallGraph),
+        MatchReason::LayoutOrder => Some(Evidence::Position),
         MatchReason::Unmatched | MatchReason::Ambiguous => None,
     }
 }
