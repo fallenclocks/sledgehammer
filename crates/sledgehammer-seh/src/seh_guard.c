@@ -6,7 +6,7 @@
  * Rust hooks in lib.rs instead of a fixed crash protocol.
  *
  * Behaviour that must not change:
- * - The filter never recovers. It records the fault and returns
+ * - The callback filter never recovers. It records the fault and returns
  *   EXCEPTION_CONTINUE_SEARCH, so the game's own handlers (or the process's
  *   unhandled-exception filter) decide what happens next.
  * - The filter is where the crash dump is taken. Some games (Cyberpunk 2077)
@@ -16,6 +16,10 @@
  * - __finally runs on a normal return and when an outer handler unwinds this
  *   frame. Either way the fault did not end the process, so the attribution is
  *   dropped.
+ *
+ * sh_seh_try_virtual_unwind is the one function here that does recover. It runs no
+ * mod or game code: RtlVirtualUnwind only reads memory and writes the caller's own
+ * context copy, so stopping it part way leaves nothing of the game half-changed.
  *
  * Only built for MSVC targets: __try is an MSVC extension. */
 #ifndef WIN32_LEAN_AND_MEAN
@@ -121,4 +125,53 @@ int32_t sh_seh_call_tick(
         sh_seh_on_guard_exit((uint32_t)GetCurrentThreadId());
     }
     return status;
+}
+
+#if defined(_M_X64)
+static LONG sh_seh_read_fault_filter(DWORD code)
+{
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+    case STATUS_GUARD_PAGE_VIOLATION:
+        return EXCEPTION_EXECUTE_HANDLER;
+    default:
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+#endif
+
+/* One RtlVirtualUnwind step. Returns 1, or 0 when it read memory it could not:
+ * a sampled context can hold a frame register that is not an address. */
+int32_t sh_seh_try_virtual_unwind(
+    uint64_t image_base,
+    uint64_t pc,
+    void* function_entry,
+    void* context)
+{
+#if defined(_M_X64)
+    PVOID handler_data = NULL;
+    DWORD64 establisher = 0;
+    __try {
+        (void)RtlVirtualUnwind(
+            UNW_FLAG_NHANDLER,
+            image_base,
+            pc,
+            (PRUNTIME_FUNCTION)function_entry,
+            (PCONTEXT)context,
+            &handler_data,
+            &establisher,
+            NULL);
+    } __except (sh_seh_read_fault_filter(GetExceptionCode())) {
+        return 0;
+    }
+    return 1;
+#else
+    (void)image_base;
+    (void)pc;
+    (void)function_entry;
+    (void)context;
+    return 0;
+#endif
 }
