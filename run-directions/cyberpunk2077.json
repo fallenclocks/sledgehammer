@@ -1,7 +1,7 @@
 {
   "schema": "sledgehammer.run-directions/1",
   "id": "cyberpunk2077",
-  "version": 1,
+  "version": 2,
   "maintained_in": "fallenclocks/sledgehammer",
   "game": { "pack": "redengine4", "title": "cyberpunk2077", "exe": "Cyberpunk2077.exe" },
   "mode": "Single player. The developer loads a save and stands somewhere quiet, on foot, with no weapon drawn, before the session starts. Key bindings are the game's defaults.",
@@ -42,11 +42,11 @@
   "actions": [
     { "id": "map.open", "from": "world", "to": "map", "steps": [{ "press": "M" }], "settle_ms": 2500 },
     { "id": "map.close", "from": "map", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
-    { "id": "inventory.open", "from": "world", "to": "inventory", "steps": [{ "press": "O" }], "settle_ms": 2500 },
+    { "id": "inventory.open", "from": "world", "to": "inventory", "steps": [{ "press": "I" }], "settle_ms": 2500 },
     { "id": "inventory.close", "from": "inventory", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
     { "id": "journal.open", "from": "world", "to": "journal", "steps": [{ "press": "J" }], "settle_ms": 2500 },
     { "id": "journal.close", "from": "journal", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
-    { "id": "hub.open", "from": "world", "to": "hub", "steps": [{ "press": "I" }], "settle_ms": 2500 },
+    { "id": "hub.open", "from": "world", "to": "hub", "steps": [{ "press": "H" }], "settle_ms": 2500 },
     { "id": "hub.close", "from": "hub", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2000 },
     { "id": "jump", "from": "world", "to": "world", "steps": [{ "press": "SPACE" }], "settle_ms": 2000 },
     {

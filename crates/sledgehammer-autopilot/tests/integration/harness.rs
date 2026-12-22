@@ -145,6 +145,67 @@ fn a_failed_preflight_stops_the_run() {
     assert!(summary(&run).finished("S0", "preflight", Status::Failed));
 }
 
+/// Directions that press another key than the game's shipped files bind stop the run before
+/// a launch is spent on them, unless the mission turns the check off.
+#[test]
+fn directions_with_the_wrong_key_stop_the_run_before_a_launch() {
+    let w = World::new("Game.exe");
+    fs::write(
+        w.exe.parent().unwrap().join("inputUserMappings.xml"),
+        r#"<mapping name="OpenInventoryMenu_Button" type="Button">
+<button id="IK_I" />
+</mapping>"#,
+    )
+    .unwrap();
+    let directions = w.root.join("directions.json");
+    let live = |more: &str| {
+        w.write_mission(&format!(
+            "[live]\nconsent = \"ask\"\nlauncher = {:?}\nsave_dirs = [{:?}]\ndirections = {:?}\n{more}",
+            common::fake_launcher().to_str().unwrap(),
+            w.root.join("saves").to_str().unwrap(),
+            directions.to_str().unwrap(),
+        ));
+        w.mission()
+    };
+    let press = |key: &str| {
+        let d = serde_json::json!({
+            "schema": "sledgehammer.run-directions/1", "id": "keys", "version": 1,
+            "maintained_in": "a test", "game": { "title": "keys", "exe": "Game.exe" },
+            "mode": "Single player.",
+            "states": [
+                { "id": "world", "looks_like": "The world." },
+                { "id": "inventory", "looks_like": "The inventory." }
+            ],
+            "start": "world",
+            "actions": [{
+                "id": "inventory.open", "from": "world", "to": "inventory",
+                "steps": [{ "press": key }], "settle_ms": 500
+            }],
+            "wishes": [], "values": []
+        });
+        fs::write(&directions, d.to_string()).unwrap();
+    };
+    let keys = |more: &str| {
+        let pre = sledgehammer_autopilot::recon::preflight(&live(more), &w.root, 0);
+        pre.checks
+            .into_iter()
+            .find(|c| c.name == "keys")
+            .map(|c| (c.ok, c.detail))
+            .unwrap()
+    };
+
+    press("O");
+    let (ok, why) = keys("");
+    assert!(!ok);
+    assert!(
+        why.contains("inventory.open presses O, and the game's files say I"),
+        "{why}"
+    );
+    assert!(keys("check_keys = false").0);
+    press("I");
+    assert!(keys("").0);
+}
+
 #[test]
 fn a_model_backend_needs_the_mcp_server_next_to_the_harness() {
     let w = World::new("Game.exe");
