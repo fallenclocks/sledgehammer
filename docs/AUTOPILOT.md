@@ -675,6 +675,7 @@ A live recipe is a value hunt written as steps: read the value on screen, scan m
 | `narrow` | `until_at_most`, `max_rounds`, `each_round` | Repeats its steps (`goto`, `read_screen`, `memscan`, `action`) until `live_candidates` holds at most `until_at_most` addresses. An empty scan, or running out of rounds, fails the step. |
 | `watch` | `kind` (`write` or `access`), `seconds`, `during` | Arms hardware watchpoints on the addresses left in the scan. At most four: more fails, and says to narrow further. Runs `during` (`goto`, `read_screen`, `action`) and calls `live_hits` after each read; each read is one round. Then waits up to `seconds` for a hit. |
 | `promote` | `to` (`field_insn`), `insn_rva` | Picks the instruction whose writes equalled the number on screen in every round of the watch. Exactly one may qualify; otherwise `insn_rva` must name one that did. Then calls `live_promote_watchpoint` with the goal's ID, which records a FieldInsn locator with evidence attested `tool:mcp-watch-promote`, and disarms the watch. |
+| `hunt_values` | `values`, `max_rounds` | Hunts several values at once, alone in its recipe. See [Several values at once](#several-values-at-once). |
 | `confirm_in_fresh_session` | none | Ends the session and starts a new one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, then runs the steps again up to the `watch`. The promoted instruction must write the value again as the same `[object + offset]`. A match writes a `LiveWatchpoint` replication attested `tool:mcp-live-recipe-confirm`. A mismatch writes nothing and fails the step. |
 
 The read after an input also asks for the values the recipe has already read on the screen that input leads to. So a `read_screen` step right after an action takes its number from that read, and costs no read of its own. A screen that does not show the value is read without it, because a value asked for and not shown keeps two reads from agreeing.
@@ -682,6 +683,23 @@ The read after an input also asks for the values the recipe has already read on 
 A value (`value`, `min`, `max`) is a number, a variable (`$v0`), or the difference or sum of two variables (`$v0-$v1`, `$v0+$v1`). Nothing else is accepted, and a variable must be read before it is used. A recipe has one `watch`, one `promote` after it, and its confirmations after the `promote`. Limits: 64 steps once rounds, repeats and the confirmations' second runs are counted out; 12 rounds per `narrow`; 120 seconds per `watch`; 3 confirmations; 64 KiB per recipe.
 
 **`recipe_starter`** (`goal`) builds the hunt for a goal whose ID is a directions `values[].id`. It takes the first `changes` entry whose action is listed, is named by no `never` rule, and whose `op` is a scan filter. `session.screen` is that action's `from`; for `*` it is the directions' `start`. The type comes from the value's `type` (`i32` by default). The narrowing scan is the change's `op`, with `by` as its value when there is one; without `by` the runner uses the difference of two reads. Each round and the watch go back to `from` first when the action leads elsewhere. A goal with no matching value, or a value with no usable change, gets the reason, and the model writes its own recipe. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, in place of its prose steps. Other goals and other modes keep the prose.
+
+#### Several values at once
+
+`recipe_starter` with `kind: "values"` writes a hunt for the numbers on screen, such as ammo, health and money, in the session that is up. With `goal` it hunts that value. Without one it takes every open goal that is a directions value and changes from the same screen as the first one, and says under `left_out` why any other was not taken. Nothing restarts, so the owner consents once.
+
+```json
+"steps": [{ "do": "hunt_values", "values": ["player.money", "player.ammo"] }]
+```
+
+1. It reads every value on `session.screen`. When the reads do not agree on all of them, it reads each on its own. A value with no agreed number is left unproven, and so is one that shows 0.
+2. One pass over memory (`live_scan` with `batch`) starts a scan for each value, at most 8 in all. A value without a `type` in the directions takes two, `i32` and `f32`.
+3. Each round sends the action of the open value with the fewest rounds, then narrows the scans of every open value the screen shows: by how far its number moved, or by `unchanged`. An action that leaves its number as it was twice in a row ends that value.
+4. When a value's scans hold at most four addresses each, they are watched while its action runs twice. The value is promoted to its own goal when exactly one instruction wrote the number on screen both times and it has a field offset.
+
+A value that is not proven does not stop the others. The step log says for each value whether it is `proven`, and `why` not. The recipe ends `done` when all were proven and `failed` otherwise, and the proven ones keep their evidence. A refusal, a hazard or a lost screen stops the recipe. `max_rounds` (1 to 24, all values together) is three a value by default, and at least 6. The step does not confirm in a fresh process: the hunt for one goal does that.
+
+It is tested in the simulated game only, not in a real one.
 
 **`run_recipe`** (`recipe`) checks the recipe, its goal and the directions before anything is sent. A recipe that names an action a `never` rule names is refused at that step, before any input. A recipe that names an address in an opaque range is refused whole by the fence, which reads every argument, nested ones included. The runner then makes each call through the same path as the model's own calls: the stop rules, the fence, the live gate, the screen gate, and the directed session's checks and limits. Whatever refuses a call there refuses the step. `run_recipe` blocks until the recipe ends or a step fails or is refused. It answers with `outcome` (`done`, `failed` or `refused`), `why` naming the step, the step log (what each step found: states, numbers on screen, candidate counts, the writers' RVAs and offsets), `promoted`, `confirmations`, and `result_file`. A recipe that fails or is refused is an error to the model, with the same answer as its text. A watch still armed when a recipe stops is disarmed.
 

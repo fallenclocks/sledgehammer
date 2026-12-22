@@ -11,7 +11,8 @@
 //! keeps two reads from agreeing.
 //!
 //! The action hunt's steps (`trials`, `rank`, `freeze`, `held_out`, `confirm`) are in
-//! `action.rs` beside this file.
+//! `action.rs` beside this file, and the hunt for several values at once (`hunt_values`)
+//! in `runner/values.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -22,8 +23,8 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status};
 use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::recipe::{
-    never_actions, route, Expr, Filter, Recipe, ScanType, Step, WatchKind, MAX_WATCHED,
-    RECIPE_LINE, RECIPE_RESULT_SCHEMA, RECIPE_STEP_LINE, RESULTS_DIR,
+    default_hunt_rounds, never_actions, route, Expr, Filter, Recipe, ScanType, Step, WatchKind,
+    MAX_WATCHED, RECIPE_LINE, RECIPE_RESULT_SCHEMA, RECIPE_STEP_LINE, RESULTS_DIR,
 };
 use sledgehammer_autopilot::rundir::write_json_atomic;
 use sledgehammer_autopilot::screen::{boot_seconds, LIVE_STAGE, UNKNOWN};
@@ -43,6 +44,7 @@ mod canary;
 mod explore;
 mod harvest;
 mod mutate;
+mod values;
 mod verify_data;
 mod verify_hook;
 
@@ -287,6 +289,8 @@ struct Runner<'s> {
     hunt: action::Hunt,
     /// How the latest canary check ended.
     canary_word: &'static str,
+    /// The value a `hunt_values` step is promoting, whose goal is not the recipe's.
+    value_goal: Option<String>,
 }
 
 /// Runs `recipe` (checked against `d`; `refused` is the up-front refusal of an action a
@@ -347,6 +351,7 @@ pub(super) fn run(
         boot,
         hunt: action::Hunt::default(),
         canary_word: "",
+        value_goal: None,
     };
     let t0 = sledgehammer_autopilot::now_ms();
     let mut outcome = match refused {
@@ -415,7 +420,10 @@ impl Runner<'_> {
 
     /// One call, the way the model's own calls go.
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value, Stop> {
-        let goal = self.hunted_goal();
+        let goal = self
+            .value_goal
+            .clone()
+            .unwrap_or_else(|| self.hunted_goal());
         let line = Line {
             stage: LIVE_STAGE,
             step: RECIPE_STEP_LINE,
@@ -608,6 +616,10 @@ impl Runner<'_> {
                     self.steps(path, each_round, Some(rounds))?;
                 };
                 self.note(path, s, json!({ "rounds": rounds, "candidates": left }));
+            }
+            Step::HuntValues { values, max_rounds } => {
+                let rounds = max_rounds.unwrap_or_else(|| default_hunt_rounds(values.len()));
+                self.hunt_values(path, s, values, rounds)?;
             }
             Step::Watch {
                 kind,
@@ -1020,38 +1032,38 @@ impl Runner<'_> {
         }))
     }
 
-    /// Arms the watch on what the scan holds, runs `during` (a `live_hits` after each read
-    /// of the screen, one round each), waits up to `seconds` for a hit, reads the hits.
-    /// The watch stays armed until `promote` has taken its instruction.
-    fn arm_watch(
-        &mut self,
-        path: &str,
-        kind: WatchKind,
-        seconds: u32,
-        during: &[Step],
-    ) -> Result<Value, Stop> {
-        let list = self.call("live_candidates", &json!({ "limit": MAX_WATCHED + 1 }))?;
+    /// The addresses a scan (`slot`, or the default one) holds, at most what a watch arms.
+    fn candidate_addrs(&mut self, slot: Option<&str>) -> Result<Vec<String>, Stop> {
+        let mut args = json!({ "limit": MAX_WATCHED + 1 });
+        if let Some(slot) = slot {
+            args["slot"] = json!(slot);
+        }
+        let list = self.call("live_candidates", &args)?;
         let total = list.get("total").and_then(Value::as_u64).unwrap_or(0);
         if total > u64::try_from(MAX_WATCHED).unwrap_or(u64::MAX) {
             return Err(Stop::failed(format!(
                 "the scan holds {total} addresses and a watch arms at most {MAX_WATCHED}: narrow further"
             )));
         }
-        let addrs: Vec<String> = list
+        Ok(list
             .get("items")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|i| i.get("addr").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        if addrs.is_empty() {
-            return Err(Stop::failed("the scan holds no address to watch"));
-        }
+            .collect())
+    }
+
+    /// Arms a watch on `addrs`, in place of any that was armed.
+    fn arm(
+        &mut self,
+        path: &str,
+        kind: WatchKind,
+        ty: ScanType,
+        addrs: &[String],
+    ) -> Result<(), Stop> {
         self.found
             .extend(addrs.iter().filter_map(|a| parse_hex_u64(&json!(a))));
-        let ty = self
-            .ty
-            .ok_or_else(|| Stop::failed("there is no scan: a memscan with a type comes first"))?;
         self.disarm()?;
         // The reply may be lost after the game armed the watch.
         self.armed = true;
@@ -1065,7 +1077,7 @@ impl Runner<'_> {
             "watched": addrs,
         }));
         self.watch = Some(Watch {
-            addrs: addrs.clone(),
+            addrs: addrs.to_vec(),
             kind,
             ty,
             rounds: 0,
@@ -1073,6 +1085,27 @@ impl Runner<'_> {
             counts: BTreeMap::new(),
             hits_seen: false,
         });
+        Ok(())
+    }
+
+    /// Arms the watch on what the scan holds, runs `during` (a `live_hits` after each read
+    /// of the screen, one round each), waits up to `seconds` for a hit, reads the hits.
+    /// The watch stays armed until `promote` has taken its instruction.
+    fn arm_watch(
+        &mut self,
+        path: &str,
+        kind: WatchKind,
+        seconds: u32,
+        during: &[Step],
+    ) -> Result<Value, Stop> {
+        let addrs = self.candidate_addrs(None)?;
+        if addrs.is_empty() {
+            return Err(Stop::failed("the scan holds no address to watch"));
+        }
+        let ty = self
+            .ty
+            .ok_or_else(|| Stop::failed("there is no scan: a memscan with a type comes first"))?;
+        self.arm(path, kind, ty, &addrs)?;
         for (j, d) in during.iter().enumerate() {
             let p = format!("{path}.{}", j + 1);
             self.step(&p, d, None).map_err(|e| e.at(&p, d, None))?;
@@ -1165,7 +1198,10 @@ impl Runner<'_> {
                 "the writer has no field offset; nothing was promoted",
             ));
         }
-        let goal = self.recipe.goal.clone();
+        let goal = self
+            .value_goal
+            .clone()
+            .unwrap_or_else(|| self.recipe.goal.clone());
         let r = self.call(
             "live_promote_watchpoint",
             &json!({ "id": goal, "goal_id": goal, "insn_rva": format!("{chosen:#x}") }),
@@ -1397,6 +1433,8 @@ impl Runner<'_> {
         let harvested = self.recipe.is_harvest();
         answer["next"] = json!(match word {
             "done" if harvested => "the merged harvest is loaded: the offline tools see its names now; the file stays private in the run folder",
+            "done" if self.recipe.hunts_values() => "every value has live watchpoint evidence from this session; the recipe_starter hunt for one goal confirms it in a fresh game process, and judge_goal shows where it stands",
+            "failed" if self.recipe.hunts_values() => "the hunt_values step says which values were proven, and those keep their evidence; hunt the others alone with recipe_starter, or change the directions",
             "done" => "the goal has live watchpoint evidence; judge_goal shows where it stands",
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",

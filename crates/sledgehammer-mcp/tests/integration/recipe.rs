@@ -17,7 +17,7 @@ use sledgehammer_discover::approvals::{
     read_replications, ReplicationOutcome, ReplicationStrategy,
 };
 
-use common::sim_game::{SimOptions, SimWorld, MONEY, MONEY_OFFSET, SPEND, START_MONEY};
+use common::sim_game::{SimOptions, SimWorld, AMMO, MONEY, MONEY_OFFSET, SPEND, START_MONEY};
 
 /// The starter recipe for the money, as `recipe_starter` gives it.
 fn starter(w: &mut SimWorld) -> Value {
@@ -619,4 +619,137 @@ fn recipe_output_must_be_a_private_directory() {
     assert!(error);
     assert_eq!(fs::read(path).unwrap(), b"not a directory");
     assert!(w.game.played().is_empty());
+}
+
+/// The game with two numbers on screen, and the recipe that hunts both.
+fn two_values(tag: &str, opts: SimOptions) -> (SimWorld, Value) {
+    let mut w = SimWorld::start(tag, SimOptions { ammo: true, ..opts });
+    let s = w.ok("recipe_starter", &json!({ "kind": "values" }));
+    assert_eq!(s["left_out"], json!([]), "{s}");
+    let recipe = s["recipe"].clone();
+    assert_eq!(recipe["session"], json!({ "screen": "shop" }));
+    assert_eq!(
+        recipe["steps"],
+        json!([{ "do": "hunt_values", "values": [MONEY, AMMO] }])
+    );
+    (w, recipe)
+}
+
+/// What the `hunt_values` step says of value `id`.
+fn hunted(out: &Value, id: &str) -> Value {
+    out["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "1")
+        .and_then(|s| s["found"]["values"].as_array())
+        .and_then(|v| v.iter().find(|v| v["value"] == id))
+        .cloned()
+        .unwrap_or_else(|| panic!("nothing on {id}: {out}"))
+}
+
+fn observed_live(w: &SimWorld, id: &str) -> bool {
+    goal(w, id)["evidence"].as_array().is_some_and(|e| {
+        e.iter().any(|e| {
+            e["kind"] == "live_watchpoint"
+                && e["attested_by"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with("tool:mcp-watch-promote@"))
+        })
+    })
+}
+
+#[test]
+fn two_numbers_are_hunted_together_and_each_writer_is_promoted_to_its_own_goal() {
+    let (mut w, recipe) = two_values("both", SimOptions::default());
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+
+    let money = hunted(&out, MONEY);
+    assert_eq!(money["proven"], true, "{out}");
+    assert_eq!(money["promoted"]["insn_rva"], hex(w.exe.money_writer));
+    let ammo = hunted(&out, AMMO);
+    assert_eq!(ammo["proven"], true, "{out}");
+    assert_eq!(ammo["promoted"]["insn_rva"], hex(w.exe.ammo_writer));
+    assert!(observed_live(&w, MONEY) && observed_live(&w, AMMO));
+    assert_eq!(
+        goal(&w, AMMO)["candidate"]["signatures"][0]["kind"],
+        "field_insn"
+    );
+
+    // One pass over memory for both, in one game process.
+    assert_eq!(w.game.generation(), 1);
+    let (batches, firsts, watching) = w.game.with(|g| {
+        let count = |cmd: &str| g.sent.iter().filter(|r| r["cmd"] == cmd).count();
+        (
+            count("scan_batch"),
+            count("scan_first"),
+            !g.specs.is_empty(),
+        )
+    });
+    assert_eq!((batches, firsts), (1, 0));
+    assert!(!watching, "the watch is taken off");
+
+    // Neither the answer nor the journal holds an address.
+    let journal = serde_json::to_string(&w.journal()).unwrap();
+    for addr in w.game.with(|g| [g.money_addr(), g.ammo_addr()]) {
+        let addr = format!("{addr:x}");
+        assert!(!out.to_string().contains(&addr), "{out}");
+        assert!(!journal.contains(&addr));
+    }
+
+    // Both goals have their evidence now, so there is nothing open to hunt.
+    let why = w.refused("recipe_starter", &json!({ "kind": "values" }));
+    assert!(why.contains("no open goal"), "{why}");
+}
+
+#[test]
+fn a_number_that_is_not_proven_does_not_stop_the_other() {
+    // The game ignores `fire`, so the ammo never moves.
+    let (mut w, recipe) = two_values("still", SimOptions::default());
+    w.game.with(|g| g.deaf_to = Some("fire"));
+    let (_, out) = run(&mut w, &recipe);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(hunted(&out, MONEY)["proven"], true, "{out}");
+    let ammo = hunted(&out, AMMO);
+    assert_eq!(ammo["proven"], false, "{out}");
+    let why = ammo["why"].as_str().unwrap();
+    assert!(why.contains("fire did not change it on screen"), "{why}");
+    assert!(observed_live(&w, MONEY));
+    assert!(!observed_live(&w, AMMO));
+
+    // The ammo's writer cannot be promoted: the money, hunted before it, keeps its own.
+    let (mut w, recipe) = two_values("plain", SimOptions::default());
+    w.game.with(|g| g.plain_ammo_writer = true);
+    let (_, out) = run(&mut w, &recipe);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(hunted(&out, MONEY)["proven"], true, "{out}");
+    let ammo = hunted(&out, AMMO);
+    assert_eq!(ammo["proven"], false, "{out}");
+    let why = ammo["why"].as_str().unwrap();
+    assert!(why.contains("live_promote_watchpoint failed"), "{why}");
+    assert!(
+        w.game.with(|g| g.specs.is_empty()),
+        "the watch is taken off"
+    );
+    assert!(!observed_live(&w, AMMO));
+
+    // Two instructions write the money the same way: neither is taken for it.
+    let (mut w, recipe) = two_values(
+        "copy",
+        SimOptions {
+            display_copy: true,
+            ..SimOptions::default()
+        },
+    );
+    let (_, out) = run(&mut w, &recipe);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    let money = hunted(&out, MONEY);
+    assert_eq!(money["proven"], false, "{out}");
+    let why = money["why"].as_str().unwrap();
+    assert!(why.contains(&hex(w.exe.display_writer)), "{why}");
+    assert_eq!(hunted(&out, AMMO)["proven"], true, "{out}");
+    assert!(!observed_live(&w, MONEY));
+    assert!(observed_live(&w, AMMO));
 }
