@@ -4,7 +4,7 @@
 //! that the old function is NOT carried over to an unrelated new one.
 
 use sha2::{Digest, Sha256};
-use sledgehammer_discover::match_builds::{match_builds, MatchEntry, MatchReport};
+use sledgehammer_discover::match_builds::{match_builds, MatchEntry, MatchReason, MatchReport};
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
 use sledgehammer_scan::PeImage;
 
@@ -154,4 +154,33 @@ fn exact_fingerprint_still_follows_an_unchanged_function() {
     let hit = entry(&report, old_rva);
 
     assert_eq!(hit.new_rva, Some(new_rva), "{hit:?}");
+}
+
+/// Two compilers' versions of one loop share no bytes, instruction sequence or flow graph.
+/// They read and write the same fields, and that pairs them.
+#[test]
+fn a_recompiled_function_is_followed_by_what_it_does() {
+    // xor eax,eax; test edx,edx; jle 2f; 1: add eax,[rcx]; add rcx,4; dec edx; jnz 1b;
+    // 2: mov [r8+18h],eax; ret
+    let by_pointer = [
+        0x31, 0xC0, 0x85, 0xD2, 0x7E, 0x0A, 0x03, 0x01, 0x48, 0x83, 0xC1, 0x04, 0xFF, 0xCA, 0x75,
+        0xF6, 0x41, 0x89, 0x40, 0x18, 0xC3,
+    ];
+    // push rbx; xor ebx,ebx; xor r10d,r10d; jmp 2f; 1: movsxd r11,r10d;
+    // mov r9d,[rcx+r11*4]; lea ebx,[rbx+r9]; inc r10d; 2: cmp r10d,edx; jl 1b;
+    // mov [r8+18h],ebx; mov eax,ebx; pop rbx; ret
+    let by_index = [
+        0x53, 0x31, 0xDB, 0x45, 0x31, 0xD2, 0xEB, 0x0E, 0x4D, 0x63, 0xDA, 0x46, 0x8B, 0x0C, 0x99,
+        0x42, 0x8D, 0x1C, 0x0B, 0x41, 0xFF, 0xC2, 0x41, 0x39, 0xD2, 0x7C, 0xED, 0x41, 0x89, 0x58,
+        0x18, 0x89, 0xD8, 0x5B, 0xC3,
+    ];
+    let (old_exe, old_rva) = image(&by_pointer, false);
+    let (new_exe, new_rva) = image(&by_index, true);
+
+    let report = run(&old_exe, &new_exe);
+    let hit = entry(&report, old_rva);
+
+    assert_eq!(hit.new_rva, Some(new_rva), "{hit:?}");
+    assert_eq!(hit.reason, MatchReason::Behaviour);
+    assert_eq!(report.counts.matched_behaviour, 1);
 }

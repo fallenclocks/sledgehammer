@@ -117,7 +117,9 @@ function, and claims from other tools (a JSON array of `{id, road, evidence, rva
 Every road is filed under the evidence it rests on: `engine_key`, `rtti_slot`,
 `strings`, `code_shape`, `call_graph`, `position`, `structure` or `manual`. Two
 roads count as independent only when they rest on different evidence, so a string
-signature and the matcher's unique-string pass are one witness.
+signature and the matcher's unique-string pass are one witness. The matcher's
+`behaviour` pass is filed under `code_shape`, so a byte pattern and that pass are one
+witness too.
 
 * Every road agrees and they cover two kinds of evidence: `two_roads`.
 * Every road agrees on one kind of evidence: `single_witness`. When every road on

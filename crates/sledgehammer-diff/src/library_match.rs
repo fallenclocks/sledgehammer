@@ -566,7 +566,8 @@ pub fn subtract_directory(
             .map_err(|e| format!("library-refs: invalid PE for '{}': {e}", item.names.library))?;
         let ref_harvested =
             sledgehammer_index::address_db::harvest_image_for_db(&ref_img, &item.names.build)?;
-        let match_report = crate::match_builds::match_harvested(&ref_harvested, &game_harvested);
+        let match_report =
+            crate::match_builds::match_harvested(&ref_harvested, &game_harvested, &[]);
         let sub = subtract(&item.names, &match_report, opts)?;
         reports.push(sub);
     }

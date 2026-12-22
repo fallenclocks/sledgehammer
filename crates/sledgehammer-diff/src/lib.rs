@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod behaviour;
 pub mod calibration;
 pub mod carry;
 pub mod held_out;
