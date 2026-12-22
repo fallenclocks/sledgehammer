@@ -225,6 +225,43 @@ const fn word(role: &Role) -> &'static str {
     }
 }
 
+/// Why [`score`] cannot use a trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// A window wholly inside its spans is missing, or a span reaches before the trace.
+    Incomplete,
+    /// The game was loading or out of focus.
+    Interrupted,
+}
+
+/// Why [`score`] would drop a trial at `t_ms` of `trace`, or `None` when it can use it.
+/// Ask only once the trace reaches past the trial's span after.
+#[must_use]
+pub fn trial_gap(trace: &Trace, t_ms: u64, p: &Params) -> Option<Gap> {
+    gap(trace, &Breaks::of(trace), t_ms, p)
+}
+
+fn gap(trace: &Trace, breaks: &Breaks, t_ms: u64, p: &Params) -> Option<Gap> {
+    let w = u64::from(trace.window_ms.max(1));
+    let Some(lo) = t_ms.checked_sub(p.before_ms) else {
+        return Some(Gap::Incomplete);
+    };
+    let hi = t_ms + p.after_ms;
+    if breaks.interrupts(lo, hi) {
+        return Some(Gap::Interrupted);
+    }
+    // Window slots wholly inside each span on the window clock. A window that straddles a
+    // boundary is left out; the trial stays.
+    let whole = |a: u64, b: u64| {
+        let want = (b / w).saturating_sub(a.div_ceil(w));
+        let have = trace.windows.iter().filter(|x| x.t >= a && x.t + w <= b);
+        (want, u64::try_from(have.count()).unwrap_or(u64::MAX))
+    };
+    let (want_pre, pre) = whole(lo, t_ms);
+    let (want_post, post) = whole(t_ms, hi);
+    (want_post == 0 || pre != want_pre || post != want_post).then_some(Gap::Incomplete)
+}
+
 /// Scores functions by occurrence. `sessions` pairs each trace digest with its trace.
 #[must_use]
 pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occurrences {
@@ -300,36 +337,28 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
         let t = traces[l.trace.as_str()];
         let w = u64::from(t.window_ms.max(1));
         let (lo, hi) = span(l);
-        if l.t_ms < p.before_ms {
-            dropped.incomplete += 1;
-            continue;
+        match gap(t, &breaks[l.trace.as_str()], l.t_ms, p) {
+            Some(Gap::Incomplete) => {
+                dropped.incomplete += 1;
+                continue;
+            }
+            Some(Gap::Interrupted) => {
+                dropped.loading_or_focus += 1;
+                continue;
+            }
+            None => {}
         }
-        if breaks[l.trace.as_str()].interrupts(lo, hi) {
-            dropped.loading_or_focus += 1;
-            continue;
-        }
-        // Window slots wholly inside each span on the window clock. A window that
-        // straddles a boundary is left out; the trial stays.
-        let slots = |a: u64, b: u64| (b / w).saturating_sub(a.div_ceil(w));
-        let (want_pre, want_post) = (slots(lo, l.t_ms), slots(l.t_ms, hi));
         let mut pre = BTreeSet::new();
         let mut post = BTreeMap::new();
-        let (mut n_pre, mut n_post) = (0u64, 0u64);
         for win in &t.windows {
             let list = if leaf { &win.leaf } else { &win.hits };
             if win.t >= lo && win.t + w <= l.t_ms {
-                n_pre += 1;
                 pre.extend(list.iter().map(|h| h.0));
             } else if win.t >= l.t_ms && win.t + w <= hi {
-                n_post += 1;
                 for h in list {
                     post.entry(h.0).or_insert(win.t - l.t_ms);
                 }
             }
-        }
-        if want_post == 0 || n_pre != want_pre || n_post != want_post {
-            dropped.incomplete += 1;
-            continue;
         }
         trials.push(Trial {
             trace: l.trace.as_str(),

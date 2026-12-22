@@ -253,16 +253,18 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
                 quality: None,
                 inline: false,
                 crop: None,
+                thumb: false,
             },
         ),
         (
-            r#"{"cmd":"screenshot","label":"after-jump","max_side":960,"quality":70,"inline":true,"crop":[750,750,250,250]}"#,
+            r#"{"cmd":"screenshot","label":"after-jump","max_side":960,"quality":70,"inline":true,"crop":[750,750,250,250],"thumb":true}"#,
             Request::Screenshot {
                 label: Some("after-jump".into()),
                 max_side: Some(960),
                 quality: Some(70),
                 inline: true,
                 crop: Some([750, 750, 250, 250]),
+                thumb: true,
             },
         ),
         (
@@ -276,6 +278,7 @@ fn the_requests_of_an_ai_session_read_as_json_lines() {
                 wait_for_change: true,
             },
         ),
+        (r#"{"cmd":"thumbnail"}"#, Request::Thumbnail),
         (r#"{"cmd":"focus_game"}"#, Request::FocusGame),
         (
             r#"{"cmd":"probe_object","base":4096,"size":256}"#,

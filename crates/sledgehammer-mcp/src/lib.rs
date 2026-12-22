@@ -54,6 +54,7 @@ mod evidence;
 pub mod game;
 pub mod goals_server;
 mod harvest_tool;
+mod known_screens;
 mod live;
 mod live_driver;
 mod read_screen;

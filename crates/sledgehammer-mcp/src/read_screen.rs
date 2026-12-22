@@ -20,6 +20,13 @@
 //!   ([`GoalsServer::end_live_after_hazard`]); every later live tool of this server is
 //!   refused and says why.
 //!
+//! A screen that two reads agreed on in this game process is recognised again without a
+//! helper call when two new pictures, as far apart as a double read's, are practically the
+//! same as the picture read then ([`crate::known_screens`]). Whatever is drawn over it, a
+//! hazard included, makes it another picture, which the helper reads as always. A read
+//! that asks for values, and one while a mutation check holds a test value, always goes to
+//! the helper.
+//!
 //! The pictures go to the screens model as they are; with a cloud backend they leave
 //! the PC. With the `none` backend `read_screen` takes no picture and reads nothing.
 
@@ -37,8 +44,10 @@ use sledgehammer_autopilot::lead::HelperJob;
 use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::mission::Backend;
 use sledgehammer_autopilot::screen::{
-    self, Ask, Eyes, Picture, ReadOutcome, LIVE_STAGE, READ_SCREEN_STEP, READ_TIMEOUT, UNKNOWN,
+    self, Ask, Eyes, Picture, ReadOutcome, Waited, LIVE_STAGE, MIN_GAP, READ_SCREEN_STEP,
+    READ_TIMEOUT, UNKNOWN,
 };
+use sledgehammer_recorder::frame::Thumbnail;
 
 use crate::autopilot::AutopilotMode;
 use crate::goals_server::GoalsServer;
@@ -88,7 +97,7 @@ pub(crate) struct ScreenGate {
 pub(crate) fn tool(boot_seconds: u64) -> Value {
     json!({
         "name": TOOL,
-        "description": "Autopilot live session: reads the game's screen. Takes two pictures at least 750 ms apart (nothing else is sent to the game) and has the screens helper read each on its own against the run directions' states and the values you name. agreed: true only when both reads name the same listed state, sure enough, with the same values and no hazard; anything else confirms nothing and says why. Until read_screen has agreed on a known state since the game process started, session_act and live_play send nothing, and session_confirm takes only the state read_screen agreed on for the latest picture (or unknown). A hazard on screen (online mode or prompt, store or purchase, account sign-in, anti-cheat or protection warning, error or crash dialog, save or load prompt, any other warning) ends the live session and the run. With wait_for_known_s it reads again every few seconds until the screen is known, for a game that is still booting. The pictures go to the screens model, and every read costs a little.",
+        "description": "Autopilot live session: reads the game's screen. Takes two pictures at least 750 ms apart (nothing else is sent to the game) and has the screens helper read each on its own against the run directions' states and the values you name. agreed: true only when both reads name the same listed state, sure enough, with the same values and no hazard; anything else confirms nothing and says why. A screen it agreed on before in this game process is recognised without the helper when two new pictures are practically the same (rounds is then 0). Until read_screen has agreed on a known state since the game process started, session_act and live_play send nothing, and session_confirm takes only the state read_screen agreed on for the latest picture (or unknown). A hazard on screen (online mode or prompt, store or purchase, account sign-in, anti-cheat or protection warning, error or crash dialog, save or load prompt, any other warning) ends the live session and the run. With wait_for_known_s it reads again every few seconds until the screen is known, for a game that is still booting. The pictures go to the screens model, and every read costs a little.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -176,16 +185,77 @@ struct LiveEyes<'a> {
     stamp: u64,
     observed: Vec<String>,
     cancelled: bool,
+    /// A picture taken for [`LiveEyes::known_screen`] that the helper reads after all.
+    taken: Option<Picture>,
+    /// The brightness grids of the last pictures, by file.
+    grids: BTreeMap<String, Thumbnail>,
+}
+
+impl LiveEyes<'_> {
+    /// Two pictures of a screen the reads of the game process `pid` already agreed on, or
+    /// `None` when the helper has to look.
+    fn known_screen(&mut self, pid: u64) -> Result<Option<Waited>, String> {
+        self.keep_waiting()?;
+        let first = self.shoot()?;
+        let at = self.mode.live_clock().now_ms();
+        let Some((state, confidence)) = self.recognise(pid, &first) else {
+            self.taken = Some(first);
+            return Ok(None);
+        };
+        let clock = self.mode.live_clock();
+        let gap = MIN_GAP.saturating_sub(Duration::from_millis(clock.now_ms().saturating_sub(at)));
+        clock.sleep(gap);
+        self.keep_waiting()?;
+        let second = self.shoot()?;
+        if self
+            .recognise(pid, &second)
+            .is_some_and(|(s, _)| s == state)
+        {
+            return Ok(Some(Waited::known(&state, confidence, &first, second)));
+        }
+        self.taken = Some(second);
+        Ok(None)
+    }
+
+    fn recognise(&self, pid: u64, picture: &Picture) -> Option<(String, f64)> {
+        let grid = self.grids.get(&picture.file).filter(|_| !picture.blank)?;
+        self.session.live.screens.recognise(pid, grid)
+    }
+
+    /// Keeps the pictures of an agreed double read as what its state looks like.
+    fn learn(&mut self, pid: u64, waited: &Waited) {
+        let verdict = &waited.last.verdict;
+        if !verdict.agreed || !verdict.hazards.is_empty() {
+            return;
+        }
+        for read in &waited.last.reads {
+            if let (ReadOutcome::Read(_), Some(grid)) =
+                (&read.outcome, self.grids.remove(&read.file))
+            {
+                self.session
+                    .live
+                    .screens
+                    .learn(pid, &verdict.state, grid, verdict.confidence);
+            }
+        }
+    }
 }
 
 impl Eyes for LiveEyes<'_> {
     fn shoot(&mut self) -> Result<Picture, String> {
+        if let Some(picture) = self.taken.take() {
+            return Ok(picture);
+        }
         let shot = self
             .session
-            .live_screenshot(&json!({ "label": "read-screen" }))?;
+            .live_screenshot(&json!({ "label": "read-screen", "thumb": true }))?;
         let text = |key: &str| shot.get(key).and_then(Value::as_str).unwrap_or("");
+        let file = file_name(text("file"))?;
+        if let Some(grid) = Thumbnail::from_hex(text("thumb")) {
+            self.grids.insert(file.clone(), grid);
+        }
         Ok(Picture {
-            file: file_name(text("file"))?,
+            file,
             jpeg_base64: text("jpeg_base64").to_owned(),
             blank: shot.get("blank").and_then(Value::as_bool) == Some(true),
         })
@@ -441,8 +511,20 @@ impl GoalsServer {
             stamp: sledgehammer_autopilot::now_ms(),
             observed: Vec::new(),
             cancelled: false,
+            taken: None,
+            grids: BTreeMap::new(),
         };
-        let waited = screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait));
+        let may_know =
+            values.is_empty() && !self.screen.defer_hazard && self.screen.known_pid == Some(pid);
+        let known = if may_know {
+            eyes.known_screen(pid)
+        } else {
+            Ok(None)
+        };
+        let waited = known.and_then(|k| match k {
+            Some(waited) => Ok(waited),
+            None => screen::wait_for_known(&ask, &mut eyes, Duration::from_secs(wait)),
+        });
         // A game that no longer answers counts as another process: nothing is confirmed,
         // and a hazard the reads saw still ends the session.
         let same_process =
@@ -450,7 +532,12 @@ impl GoalsServer {
         // The owner can halt the run while the final status request is in flight.
         let cancelled = eyes.cancelled || (waited.is_ok() && eyes.keep_waiting().is_err());
         let waited = match waited {
-            Ok(w) if !cancelled => w,
+            Ok(w) if !cancelled => {
+                if same_process {
+                    eyes.learn(pid, &w);
+                }
+                w
+            }
             _ => {
                 let hazards = eyes.observed;
                 self.screen.cancelled = cancelled;
@@ -556,7 +643,9 @@ impl GoalsServer {
                     },
                     waited.rounds,
                     waited.cost_usd,
-                    if verdict.hazards.is_empty() {
+                    if waited.rounds == 0 {
+                        "known screen"
+                    } else if verdict.hazards.is_empty() {
                         "screen check"
                     } else {
                         "hazard"

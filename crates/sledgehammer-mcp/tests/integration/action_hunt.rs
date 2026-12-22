@@ -834,3 +834,170 @@ fn one_session_and_held_out_steps_do_not_mix() {
         assert!(why.contains(says), "{why}");
     }
 }
+
+/// The hunt's trials and ranking alone.
+fn trials_and_rank(w: &mut SimWorld) -> Value {
+    let mut recipe = w.ok("recipe_starter", &json!({ "goal": MAP_WISH }))["recipe"].clone();
+    recipe["steps"].as_array_mut().unwrap().truncate(2);
+    recipe
+}
+
+/// The steps of every play sent.
+fn plays(w: &SimWorld) -> Vec<Value> {
+    let game = w.game.with(|g| g.sent.clone());
+    game.iter()
+        .filter(|r| r["cmd"] == "play")
+        .map(|r| r["script"]["steps"].clone())
+        .collect()
+}
+
+#[test]
+fn known_menus_skip_the_model_and_an_action_ends_when_its_screen_has_settled() {
+    // The menu appears 900 ms after the key; the directions wait 2500 ms.
+    let opts = SimOptions {
+        grids: Some(900),
+        ..traced()
+    };
+    let mut w = SimWorld::start("afast", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    let trials = found(&out, "1");
+    assert_eq!(
+        trials["counted"],
+        json!({ "idle": 5, "map.open": 5, "shop.open": 5 }),
+        "{out}"
+    );
+    let rank = found(&out, "2");
+    assert_eq!(rank["candidate_rva"], hex(w.exe.action_fn("map.open")));
+
+    // The helper reads each of the four screens on its first visit and never again.
+    let journal = w.journal();
+    let reads: Vec<&str> = lines(&journal, "read_screen")
+        .into_iter()
+        .filter(|e| e.status == Status::Done)
+        .map(|e| e.note.as_deref().unwrap_or_default())
+        .collect();
+    let known = reads.iter().filter(|n| n.ends_with("known screen")).count();
+    assert_eq!(known, reads.len() - 4, "{reads:?}");
+    let sent = usize::try_from(trials["actions_sent"].as_u64().unwrap()).unwrap();
+    let helpers = lines(&journal, "helper_call")
+        .iter()
+        .filter(|e| e.status == Status::Done)
+        .count();
+    assert_eq!(helpers, 2 * (reads.len() - known), "{sent} actions");
+
+    // Every play held only the short floor, and no trial had to be read twice.
+    // (The start read the title and then the screen `continue` led to, at full length.)
+    assert_eq!(reads.len(), sent + 2, "{reads:?}");
+    for steps in plays(&w).into_iter().skip(1) {
+        let last = steps.as_array().unwrap().last().unwrap();
+        assert_eq!(last["wait_ms"], 600, "{steps}");
+    }
+    // The settle ended once the new screen was there and at rest: four looks, 200 ms of the
+    // simulated clock apart, from about 900 ms on. Waiting out the 2500 ms takes more than
+    // eight. An idle trial has nothing to settle and ends at the first look.
+    let mut looks: Vec<(bool, usize)> = Vec::new();
+    for request in w.game.with(|g| g.sent.clone()) {
+        if request["cmd"] == "play" {
+            let steps = request["script"]["steps"].as_array().unwrap();
+            looks.push((steps.iter().any(|s| s.get("press").is_some()), 0));
+        } else if request["cmd"] == "thumbnail" {
+            looks.last_mut().unwrap().1 += 1;
+        }
+    }
+    assert_eq!(looks.len(), sent + 1);
+    for (input, n) in &looks[1..] {
+        assert_eq!(*n, if *input { 4 } else { 1 }, "{looks:?}");
+    }
+}
+
+#[test]
+fn a_screen_slower_than_the_directions_say_still_stops_the_hunt() {
+    let opts = SimOptions {
+        boot: "hud",
+        grids: Some(60_000),
+        ..traced()
+    };
+    let mut w = SimWorld::start("aslow", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(why.contains("the screen shows hud"), "{why}");
+}
+
+#[test]
+fn a_trial_the_recorder_missed_is_sent_again_at_once() {
+    let opts = SimOptions {
+        // The start's `continue`, a shop visit and its close come first.
+        missed_marks: &[3],
+        ..traced()
+    };
+    let mut w = SimWorld::start("amiss", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    let trials = found(&out, "1");
+    assert_eq!(
+        trials["counted"],
+        json!({ "idle": 5, "map.open": 5, "shop.open": 5 }),
+        "{out}"
+    );
+    assert_eq!(trials["recording_missed"], 1, "{out}");
+    assert_eq!(found(&out, "2")["verdict"], "ranked", "{out}");
+    // The same action went out again, before the plan's next one.
+    let wished: Vec<String> = w
+        .game
+        .played()
+        .into_iter()
+        .filter(|a| !a.ends_with(".close") && a != "continue" && a != "back")
+        .collect();
+    assert_eq!(wished[1], wished[2], "{wished:?}");
+    assert_eq!(wished.len(), 16, "{wished:?}");
+}
+
+#[test]
+fn a_recorder_that_misses_everything_ends_the_hunt() {
+    let all: &'static [usize] = Box::leak((0..500).collect::<Vec<usize>>().into_boxed_slice());
+    let opts = SimOptions {
+        missed_marks: all,
+        ..traced()
+    };
+    let mut w = SimWorld::start("amissall", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert!(
+        out["why"]
+            .as_str()
+            .unwrap()
+            .contains("counted too few trials"),
+        "{out}"
+    );
+    assert!(w.game.played().len() < 100);
+}
+
+#[test]
+fn a_hazard_over_a_known_screen_still_ends_the_run() {
+    // By then every screen of the hunt has been seen and learned.
+    let opts = SimOptions {
+        grids: Some(300),
+        alert_after_plays: Some(20),
+        ..traced()
+    };
+    let mut w = SimWorld::start("afasthaz", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert!(
+        out["why"]
+            .as_str()
+            .unwrap()
+            .contains("error_or_crash_dialog"),
+        "{out}"
+    );
+    assert_eq!(w.game.played().len(), 20, "nothing was sent after it");
+    assert!(w.game.with(|g| g.ended));
+    assert!(!lines(&w.journal(), "hazard").is_empty());
+}
