@@ -167,6 +167,88 @@ pub struct Change {
     pub by: Option<f64>,
 }
 
+/// Longest one walk (the recorder's steering limit), in seconds.
+pub const MAX_WALK_SECONDS: u32 = 15;
+/// Longest value ID a bar may have (the recorder names the screen area after it).
+pub const MAX_BAR_ID: usize = 48;
+
+/// Something the recorder itself can see happen in the running game, 30 times a second,
+/// with no model asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Event {
+    /// The edges of the screen flash red, as many games show damage.
+    DamageFlash {},
+    /// The whole picture changes at once: a cutscene, a dialogue, a loading or death screen.
+    SceneChange {},
+    /// The bar of a value that has one gets shorter.
+    BarDrop {
+        /// The value's ID.
+        value: String,
+    },
+    /// The bar of a value that has one gets longer.
+    BarRise {
+        /// The value's ID.
+        value: String,
+    },
+}
+
+impl Event {
+    /// The value whose bar it looks at.
+    #[must_use]
+    pub fn bar(&self) -> Option<&str> {
+        match self {
+            Self::BarDrop { value } | Self::BarRise { value } => Some(value),
+            Self::DamageFlash {} | Self::SceneChange {} => None,
+        }
+    }
+
+    /// In words, for messages.
+    #[must_use]
+    pub fn words(&self) -> String {
+        match self {
+            Self::DamageFlash {} => "a damage flash".to_owned(),
+            Self::SceneChange {} => "a scene change".to_owned(),
+            Self::BarDrop { value } => format!("a drop of the {value} bar"),
+            Self::BarRise { value } => format!("a rise of the {value} bar"),
+        }
+    }
+}
+
+/// Permission to walk about in the game world, and how. Walking is not a listed action:
+/// where it ends depends on the world. Without this entry a recipe never walks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Roam {
+    /// The state walking starts in and must end in.
+    pub state: String,
+    /// The key that walks forward.
+    #[serde(default = "default_move_key")]
+    pub move_key: String,
+    /// Longest single walk, 1 to [`MAX_WALK_SECONDS`] seconds.
+    #[serde(default = "default_walk_seconds")]
+    pub max_seconds: u32,
+    /// Where it is safe to walk, and what may happen there.
+    pub note: String,
+}
+
+fn default_move_key() -> String {
+    "W".to_owned()
+}
+const fn default_walk_seconds() -> u32 {
+    10
+}
+
+/// How the game world itself changes a value while the player walks about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhileWalking {
+    /// `changed`, `increased` or `decreased`.
+    pub op: String,
+    /// What shows that it happened.
+    pub until: Event,
+}
+
 /// A number the game shows that a memory scan can look for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +263,14 @@ pub struct ScreenValue {
     /// Actions that change it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
+    /// The bar that shows it as well, as `[x, y, width, height]` in thousandths of the
+    /// game's picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar: Option<[u16; 4]>,
+    /// How the world changes it while the player walks about, when no action does. Needs
+    /// [`Directions::roam`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub while_walking: Option<WhileWalking>,
 }
 
 const fn default_max_minutes() -> u32 {
@@ -254,6 +344,9 @@ pub struct Directions {
     /// Numbers on screen.
     #[serde(default)]
     pub values: Vec<ScreenValue>,
+    /// Whether a recipe may walk about, and how.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roam: Option<Roam>,
 }
 
 fn id_ok(id: &str) -> bool {
@@ -623,8 +716,74 @@ impl Directions {
                     ));
                 }
             }
+            if let Some([x, y, w, h]) = v.bar {
+                let past = |at: u16, len: u16| u32::from(at) + u32::from(len) > 1000;
+                if w == 0 || h == 0 || past(x, w) || past(y, h) {
+                    return Err(fail(
+                        "bar is [x, y, width, height] in thousandths of the picture, inside it"
+                            .into(),
+                    ));
+                }
+                if v.id.len() > MAX_BAR_ID {
+                    return Err(fail(format!(
+                        "a value with a bar has an ID of at most {MAX_BAR_ID} characters"
+                    )));
+                }
+            }
+            if let Some(w) = &v.while_walking {
+                if self.roam.is_none() {
+                    return Err(fail(
+                        "while_walking needs a roam entry: without one nothing walks".into(),
+                    ));
+                }
+                if !matches!(w.op.as_str(), "changed" | "increased" | "decreased") {
+                    return Err(fail(
+                        "while_walking.op must be changed, increased or decreased".into(),
+                    ));
+                }
+                self.check_event(&w.until).map_err(&fail)?;
+            }
+        }
+        if let Some(r) = &self.roam {
+            if !states.contains(r.state.as_str()) {
+                return Err(format!("roam.state {:?} is not a state", r.state));
+            }
+            if !(1..=MAX_WALK_SECONDS).contains(&r.max_seconds) {
+                return Err(format!("roam.max_seconds must be 1 to {MAX_WALK_SECONDS}"));
+            }
+            said("roam.note", &r.note)?;
+            let hold = Step {
+                hold: Some(r.move_key.clone()),
+                ms: Some(1000),
+                ..Step::default()
+            };
+            script::check_ai_input(std::slice::from_ref(&hold))
+                .and_then(|()| {
+                    script::expand(&Script {
+                        name: "roam".into(),
+                        steps: vec![hold],
+                    })
+                })
+                .map_err(|e| format!("roam.move_key: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Checks that the recorder can see `event`: a bar event names a value that has a bar.
+    ///
+    /// # Errors
+    /// No such value, or it has no bar.
+    pub fn check_event(&self, event: &Event) -> Result<(), String> {
+        let Some(id) = event.bar() else {
+            return Ok(());
+        };
+        match self.values.iter().find(|v| v.id == id) {
+            None => Err(format!("{id:?} is not a value of the directions")),
+            Some(v) if v.bar.is_none() => Err(format!(
+                "value {id} has no bar, so nothing can see it move: add bar to it"
+            )),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Checks the directions against the engine pack they name and returns the
@@ -787,8 +946,18 @@ impl Directions {
                 } else {
                     format!(" Changes: {}.", changes.join("; "))
                 };
-                let _ = writeln!(out, "- `{}`{ty}: {}{changes}", v.id, v.shown);
+                let walking = v.while_walking.as_ref().map_or_else(String::new, |w| {
+                    format!(" While walking: {} on {}.", w.op, w.until.words())
+                });
+                let _ = writeln!(out, "- `{}`{ty}: {}{changes}{walking}", v.id, v.shown);
             }
+        }
+        if let Some(r) = &self.roam {
+            let _ = writeln!(
+                out,
+                "\n## Walking\n\nA recipe may walk about in `{}`: hold {}, at most {} seconds at a time. {}",
+                r.state, r.move_key, r.max_seconds, r.note
+            );
         }
         out
     }
@@ -1133,6 +1302,64 @@ mod tests {
             serde_json::from_str(include_str!("../../../packs/known-answer.json")).unwrap();
         edit(&mut v);
         Pack::parse(v.to_string().as_bytes()).unwrap()
+    }
+
+    /// [`base`] with permission to walk and a health bar the world shortens.
+    fn walking(edit: impl FnOnce(&mut Value)) -> Result<Directions, String> {
+        parsed(|v| {
+            v["roam"] = json!({ "state": "world", "note": "An empty field with one wolf." });
+            v["values"][0]["bar"] = json!([40, 30, 180, 22]);
+            v["values"][0]["while_walking"] = json!({ "op": "decreased", "until": { "kind": "bar_drop", "value": "player.health" } });
+            edit(v);
+        })
+    }
+
+    #[test]
+    fn directions_say_whether_a_recipe_may_walk_and_what_the_world_does_meanwhile() {
+        let d = walking(|_| {}).unwrap();
+        let roam = d.roam.as_ref().unwrap();
+        assert_eq!((roam.move_key.as_str(), roam.max_seconds), ("W", 10));
+        let brief = d.brief();
+        assert!(brief.contains("While walking: decreased on a drop of the player.health bar."));
+        assert!(brief.contains("An empty field with one wolf."), "{brief}");
+
+        for (edit, want) in [
+            (
+                (|v: &mut Value| drop(v.as_object_mut().unwrap().remove("roam"))) as fn(&mut Value),
+                "while_walking needs a roam entry",
+            ),
+            (|v| v["roam"]["state"] = json!("moon"), "is not a state"),
+            (|v| v["roam"]["max_seconds"] = json!(16), "roam.max_seconds"),
+            (|v| v["roam"]["move_key"] = json!("LWIN"), "roam.move_key"),
+            (|v| v["roam"]["note"] = json!(""), "roam.note is empty"),
+            (
+                |v| v["values"][0]["bar"] = json!([900, 30, 180, 22]),
+                "bar is",
+            ),
+            (
+                |v| v["values"][0]["bar"] = json!([40, 990, 180, 22]),
+                "bar is",
+            ),
+            (|v| v["values"][0]["bar"] = Value::Null, "has no bar"),
+            (
+                |v| v["values"][0]["while_walking"]["op"] = json!("decreased_by"),
+                "while_walking.op",
+            ),
+            (
+                |v| v["values"][0]["while_walking"]["until"]["value"] = json!("player.mana"),
+                "is not a value",
+            ),
+            (
+                |v| {
+                    v["values"][0]["while_walking"]["until"] =
+                        json!({ "kind": "damage_flash", "typo": 1 });
+                },
+                "directions:",
+            ),
+        ] {
+            let err = walking(edit).unwrap_err();
+            assert!(err.contains(want), "{want}: {err}");
+        }
     }
 
     #[test]

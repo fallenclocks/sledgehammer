@@ -55,7 +55,21 @@ In a narrated session a person plays and says what they do, and the tools recove
 - **`states`** are the screens an AI model can tell apart on a screenshot. `looks_like` says what such a screenshot shows, in your own words. `start` is the state trials begin in and a session returns to. `boot`, when given, is the state the game shows after launch, and a route of actions must lead from it to `start`.
 - **`actions`** are the only input a session sends. Each has the state it may be taken in (`from`), the state it ends in (`to`), the input as play-script steps (`wait_ms`, `press`, `hold` with `ms`, `mouse_move`, `click`) and `settle_ms`, the time the game needs before the next screenshot shows the result. An action with no steps is an idle trial: it only waits. `"from": "*"` allows an action in any state, for recovery such as backing out of a menu. `"to": "?"` says the end state is not known in advance and the screenshot decides.
 - **`wishes`** are what the framework wants named. A wish points at the action that makes it happen, says how many times to repeat it (default 6), and names its controls: a `negative` (a matched moment without the outcome, usually an idle trial) and `competing` actions (easy to confuse with it, such as another menu opening). Controls start in the same state as the action. A wish may have no action yet: it is listed, printed as open, and left out of plans, so a framework can write its wish list before anyone knows the input.
-- **`values`** are numbers on screen that a memory scan can look for (`type` is one of `u8`, `i16`, `i32`, `i64`, `f32`, `f64`), with the actions that change them (`changed`, `increased`, `decreased`, `increased_by`, `decreased_by` with `by`).
+- **`values`** are numbers on screen that a memory scan can look for (`type` is one of `u8`, `i16`, `i32`, `i64`, `f32`, `f64`), with the actions that change them (`changed`, `increased`, `decreased`, `increased_by`, `decreased_by` with `by`). A value the game also shows as a bar may give the bar's place, `bar`: `[x, y, width, height]` in thousandths of the picture. A value no action changes may say how the game world changes it while the player walks about, `while_walking`: the change (`op`) and the event that shows it (`until`).
+- **`roam`** allows a live recipe to walk about, which no listed action describes, because where a walk ends depends on the world. It names the state walking starts and must end in (`state`), the key that walks forward (`move_key`, default `W`), the longest single walk (`max_seconds`, 1 to 15, default 10) and, in `note`, where it is safe and what may happen there. Without it nothing walks.
+
+A health bar that something in the world shortens looks like this:
+
+```json
+"values": [
+  { "id": "player.health", "shown": "The number next to the red bar, top left.", "type": "i32",
+    "bar": [40, 30, 180, 22],
+    "while_walking": { "op": "decreased", "until": { "kind": "bar_drop", "value": "player.health" } } }
+],
+"roam": { "state": "world", "max_seconds": 8, "note": "An empty field with one wolf." }
+```
+
+The events are what the recorder itself can see in the picture, about 30 times a second: `bar_drop` and `bar_rise` of a value that has a `bar`, `damage_flash` (the edges of the screen flash red) and `scene_change` (the whole picture changes at once). None of them tells a person or an enemy from the scenery.
 
 Directions hold no addresses and no game bytes. Describe screens in your own words and do not paste the game's text beyond the few menu labels a reader needs to recognise a screen.
 
@@ -138,6 +152,7 @@ Pictures are saved beside the trace (`frames/` and `visual.jsonl`, each with its
 - An action's steps are plain input: no markers and no repeats. Its input takes at most 60 seconds and `settle_ms` is 100 to 600000.
 - Input that Windows or a store overlay handles before the game does is refused in every game: the Windows keys, Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc, Ctrl+Alt+Delete, Shift+Tab, Shift+F3, Print Screen, the Sleep key, the browser, media and app keys, and Pause, which belongs to the developer. A key your game's launcher uses for its own overlay belongs in no action.
 - A wish's action sends input. Its controls exist, are not listed twice and start in the same state. Every trial starts and ends in a named state, can be reached from `start`, and leads back to it.
+- A `bar` lies inside the picture. `while_walking` needs `roam`, and an event on a bar names a value that has one. `roam.state` is a state, and `roam.move_key` is a key a session may send.
 - With `--pack`: the pack is the one the directions name, it lists the title, and the EXE names agree. If a hazard of the pack refuses discovery probes or all work in that title, the check fails: no session may run in such a game, so there are no directions for it. The same holds for a title the pack does not list. Warnings and firewall requirements are printed.
 
 A check proves the file is consistent. It cannot prove a key does what the directions say in the game: the screenshot after each action is what confirms that.

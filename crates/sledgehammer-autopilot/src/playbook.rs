@@ -1128,12 +1128,7 @@ pub fn first_pass(run: &Run) -> Result<Option<RunEnd>, String> {
             .as_deref()
             .map(crate::input_bindings::discover_input_bindings)
             .unwrap_or_default();
-        let directions = mission
-            .live
-            .directions
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| Directions::parse(&b).ok());
+        let directions = run_directions(mission);
         let plan = crate::keystone::build_keystone_plan(&catalog, directions.as_ref(), &bindings);
         let _ = write_json_atomic(
             &run.dir().path().join(crate::keystone::KEYSTONE_PLAN_FILE),
@@ -1150,6 +1145,13 @@ pub fn first_pass(run: &Run) -> Result<Option<RunEnd>, String> {
             .ms(u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)),
     )?;
     Ok(None)
+}
+
+/// The run directions a mission plays by ([`directions_file`](crate::live_session::directions_file));
+/// `None` when there are none, or they are invalid.
+pub(crate) fn run_directions(mission: &Mission) -> Option<Directions> {
+    let bytes = std::fs::read(crate::live_session::directions_file(mission)?).ok()?;
+    Directions::parse(&bytes).ok()
 }
 
 /// S4 over every open goal. `Some` when the run ended between goals.

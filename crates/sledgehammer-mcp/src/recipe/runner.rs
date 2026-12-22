@@ -44,6 +44,7 @@ mod canary;
 mod explore;
 mod harvest;
 mod mutate;
+mod roam;
 mod values;
 mod verify_data;
 mod verify_hook;
@@ -590,6 +591,24 @@ impl Runner<'_> {
                     s,
                     json!({ "action": id, "times": repeats.unwrap_or(1), "state": self.believed, "round": round }),
                 );
+            }
+            Step::Walk {
+                seconds,
+                until,
+                tries,
+            } => {
+                let mut found = self.walk(*seconds, until, tries.unwrap_or(1))?;
+                found["round"] = json!(round);
+                self.note(path, s, found);
+            }
+            Step::React {
+                until,
+                seconds,
+                then,
+            } => {
+                let mut found = self.react(until, *seconds, then.as_deref())?;
+                found["round"] = json!(round);
+                self.note(path, s, found);
             }
             Step::Narrow {
                 until_at_most,
@@ -1435,7 +1454,8 @@ impl Runner<'_> {
             "done" if harvested => "the merged harvest is loaded: the offline tools see its names now; the file stays private in the run folder",
             "done" if self.recipe.hunts_values() => "every value has live watchpoint evidence from this session; the recipe_starter hunt for one goal confirms it in a fresh game process, and judge_goal shows where it stands",
             "failed" if self.recipe.hunts_values() => "the hunt_values step says which values were proven, and those keep their evidence; hunt the others alone with recipe_starter, or change the directions",
-            "done" => "the goal has live watchpoint evidence; judge_goal shows where it stands",
+            "done" if promoted.is_some() => "the goal has live watchpoint evidence; judge_goal shows where it stands",
+            "done" => "every step ran; judge_goal shows where the goal stands",
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",
         });

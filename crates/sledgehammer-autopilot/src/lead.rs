@@ -29,6 +29,7 @@ use crate::backend::{for_mission, HelperRequest, LeadRequest, ModelBackend};
 use crate::harness::{Run, RunEnd, LEAD_SESSION_STEP, PACKS_DIR};
 use crate::helper::{self, HelperAnswer, HelperCall, Outcome, HELPER_STEP};
 use crate::journal::{self, hash_value, Entry, NewEntry, Status, CRASH_STEP, TOOL_CALL_STEP};
+use crate::plan_follow;
 use crate::prompt::{self, Standing, STARTING_PROMPT};
 use crate::runner::{SessionOutcome, SessionReport};
 use crate::stop::Halt;
@@ -92,6 +93,12 @@ pub fn prompt_for_next_session(run: &Run) -> Result<String, String> {
     let summary = journal::Summary::of(&read);
     let sessions_before = sessions_so_far(run)?;
     let catalog = open_or_init_project(&run.mission().game.project).map(|(c, _)| c);
+    let directions = crate::playbook::run_directions(run.mission());
+    let plan = plan_follow::read_plan(run.dir().path()).ok().flatten();
+    let plan = catalog
+        .as_ref()
+        .ok()
+        .map(|c| plan_follow::stand(plan.as_ref(), c, directions.as_ref(), &read.entries));
     let standing = Standing {
         run_id: run.dir().id(),
         catalog: catalog.as_ref().map_err(String::as_str),
@@ -100,6 +107,7 @@ pub fn prompt_for_next_session(run: &Run) -> Result<String, String> {
         cap_usd: run.mission().settings.model_usd,
         sessions_before,
         max_sessions: run.mission().model.max_sessions,
+        plan: plan.as_ref(),
     };
     let mut state = prompt::where_things_stand(&standing);
     if run.mission().settings.redact {

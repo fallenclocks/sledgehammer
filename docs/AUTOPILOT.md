@@ -157,6 +157,7 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | `mission.toml` | The mission as the run started. A resumed run keeps it, and the MCP server reads it. |
 | `goals-at-start.json` | `sledgehammer.autopilot-goals-at-start/1`: every goal's state (and hold reason) when the run was created, before its first step; none when the project had no `goals.json` yet. Written once; a resumed run keeps it. The report compares the end with it |
 | `recon.json` | `sledgehammer.autopilot-recon/1`: the EXE's digest, the engine packs checked and their `identify` report, the hazards that bind, opaque code ranges, the install check and the live verdict |
+| `keystone-plan.json` | `sledgehammer.keystone-plan/1`: every open goal in one of five phases, written at the end of the first pass. See [Following the plan](#following-the-plan) |
 | `state.json` | `sledgehammer.autopilot-state/1`: `running`, `paused`, `stopped` or `finished`, with the stage, the reason and timestamps |
 | `policy.json` | `sledgehammer.autopilot-run-policy/1`: the run policy, written when the run starts. A resumed run keeps it, and the MCP server's `approve_goal` follows it. |
 | `journal.jsonl` | The journal |
@@ -702,6 +703,10 @@ A live recipe is a value hunt written as steps: read the value on screen, scan m
 | `promote` | `to` (`field_insn`), `insn_rva` | Picks the instruction whose writes equalled the number on screen in every round of the watch. Exactly one may qualify; otherwise `insn_rva` must name one that did. Then calls `live_promote_watchpoint` with the goal's ID, which records a FieldInsn locator with evidence attested `tool:mcp-watch-promote`, and disarms the watch. |
 | `hunt_values` | `values`, `max_rounds` | Hunts several values at once, alone in its recipe. See [Several values at once](#several-values-at-once). |
 | `confirm_in_fresh_session` | none | Ends the session and starts a new one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, then runs the steps again up to the `watch`. The promoted instruction must write the value again as the same `[object + offset]`. A match writes a `LiveWatchpoint` replication attested `tool:mcp-live-recipe-confirm`. A mismatch writes nothing and fails the step. |
+| `walk` | `seconds`, `until`, `tries` | Goes to the directions' `roam` state and holds the forward key through `live_steer`, which turns away from walls. Ends at the first of the `until` events, or after `seconds` (at most `roam.max_seconds`). With `until`, walks up to `tries` times (at most 5) and fails when no walk sees one. After every walk the screen is read, and anything but the `roam` state fails the step. Also allowed in `each_round` and `during`. Refused when the directions have no `roam` entry. |
+| `react` | `until`, `seconds`, `then` | Sends nothing and waits up to `seconds` (at most 30) for one of the `until` events, through `live_react`. When one happens, the recorder presses the key of the listed action `then` on that frame; the action must be a single key press that no `never` rule names. Then the screen is read, and must show the state the action leads to. Fails when nothing happens. |
+
+The events of `walk` and `react` are the ones the directions may name (see [run-directions/README.md](../run-directions/README.md#the-parts)): a bar that drops or rises, a damage flash, a scene change. The recorder sees them itself, with no model asked, so a reaction takes a frame and not seconds. It cannot recognise a person or an enemy, so neither step walks to somebody or aims.
 
 The read after an input also asks for the values the recipe has already read on the screen that input leads to. So a `read_screen` step right after an action takes its number from that read, and costs no read of its own. A screen that does not show the value is read without it, because a value asked for and not shown keeps two reads from agreeing.
 
@@ -759,6 +764,41 @@ Only the owner's PC shows a recipe finding a real value. The Cyberpunk 2077 dire
 2. When no listed action changes it, the action that does, with `from`, `to`, `steps` and `settle_ms`. It must be one no `never` rule forbids, or the starter skips it.
 
 Then, with a mission whose consent is `ask`, on a quiet save, with the owner at the PC: import the directions into the project so the value is a goal, and start the run. The lead model calls `recipe_starter` (or `plan_live_check`) for the goal, then `run_recipe`, and the owner answers both consent questions. Check that `promoted.insn_rva` names one instruction, that the confirmation says `matched: true`, and that the goal has the evidence and the replication. If two writers qualify (a display copy, for example), the model names the right one with `insn_rva` and runs the recipe again. Keep the result file private, as the run folder is.
+
+## Following the plan
+
+The first pass sorts every open goal into five phases and writes them to `keystone-plan.json`: offline work, menus and other safe actions, numbers on screen, the game world, then packaging. `plan_next` and `follow_plan` read that plan back, so a run works through it without the lead model choosing each step. Both are offered where the live recipes are.
+
+**`plan_next`** takes no arguments, reads only, and sends nothing to the game. It holds the plan against the goals and the journal as they are now. Every goal gets a state and the reason for it:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | A recipe can test it now; `road` says which kind |
+| `decide` | The game has answered: judge it, or wait for the owner's review |
+| `tried` | Its two recipes in this run did not prove it, or a rule refused one, which is final |
+| `blocked` | Nothing can test it yet, and `why` says what is missing: a wish or a value in the run directions, a candidate, offline work |
+| `done`, `held` | Counted, not listed |
+
+Numbers on screen come before menus, because they are the quickest exact evidence. The first phase in that order with a ready goal is where the run is (`current_phase`), and `next` holds the recipe to run there. The cheapest road comes first, and on it the goals tried least:
+
+| Road | For |
+| --- | --- |
+| `one_session` | Function goals a wish names by ID, up to eight at once ([Find and test in one session](#find-and-test-in-one-session)) |
+| `canary` | A function goal that already has a candidate: its calls are counted against the wish's controls. Without a wish, only a goal whose ID says it runs all the time (`tick`, `update`, `render`, `frame`) |
+| `values_hunt` | Several numbers that change from one screen, hunted together with no restart (`hunt_values`) |
+| `value_hunt` | One number a listed action changes, confirmed in a fresh game process ([Live recipes](#live-recipes)). Also for a number the joint hunt did not prove |
+| `walking_value_hunt` | A number only the game world changes, when the directions allow walking (`roam`, `while_walking`) |
+| `held_out_hunt` | A wish whose action the screen cannot confirm ([Action hunt](#action-hunt)) |
+
+**`follow_plan`** (`max_recipes`, 1 to 8, default 4) is a live tool. It runs the recipe `plan_next` names, looks at the plan again, and goes on, phase by phase. Each recipe runs exactly as `run_recipe` runs it, with its own journal lines and result file. A recipe that proves nothing does not stop the next. `follow_plan` stops, and says why, when nothing is ready, a rule refuses a step, the run is paused or stopped, the session has ended, or the game is not on the screen a recipe starts from. Its journal line ends `failed` when recipes ran and no goal moved, so the stop rule on misses still holds.
+
+Nothing is remembered outside the goals and the journal. A run that was paused or crashed goes on where it was. A recipe that the owner's pause cut short uses up no try. The lead model's prompt lists the same phases, so each session starts from them.
+
+What it needs is in the run directions. The Cyberpunk 2077 directions this repository ships have wishes but no `values` and no `roam`, so there only the menu phase has something ready.
+
+### Tested here
+
+`cargo test -p sledgehammer-autopilot --lib plan_follow` covers the states, the roads, their order, the two tries, a pause, a refusal and a plan for another build. `cargo test -p sledgehammer-mcp --test integration follow_plan::` runs whole plans against the simulated game: a number and two menu goals found with one call, two numbers in one hunt, a goal that cannot be proven, a stop on an unknown screen, a number that only walking changes, and `react`. No real game has run it.
 
 ## Action hunt
 

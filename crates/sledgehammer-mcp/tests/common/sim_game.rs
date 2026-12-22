@@ -391,6 +391,15 @@ pub fn sim_directions(opts: &SimOptions) -> Value {
             }),
         );
     }
+    if opts.thief {
+        let money = &mut d["values"][0];
+        money.as_object_mut().unwrap().remove("changes");
+        money["bar"] = json!([200, 0, 800, 1000]);
+        money["while_walking"] = json!({
+            "op": "decreased", "until": { "kind": "bar_drop", "value": MONEY }
+        });
+        d["roam"] = json!({ "state": "hud", "max_seconds": 6, "note": "A field with one thief." });
+    }
     d
 }
 
@@ -528,6 +537,9 @@ pub struct SimOptions {
     /// With `action_trace`: the shop's wish has its controls too (negative `idle`,
     /// competing `map.open`), so both wishes can be hunted.
     pub shop_wish: bool,
+    /// Nothing in the shop changes the money: a thief in the world takes some on every
+    /// second walk, and the directions let a recipe walk there.
+    pub thief: bool,
     /// With `action_trace`: the recorder answers with brightness grids of the screen, and
     /// the screen an action leads to appears this long after its play started its input.
     pub grids: Option<u64>,
@@ -556,6 +568,7 @@ impl Default for SimOptions {
             input_pause: false,
             own_trials: false,
             shop_wish: false,
+            thief: false,
             grids: None,
             missed_marks: &[],
             alert_after_plays: None,
@@ -682,6 +695,12 @@ pub struct SimState {
     pub plain_ammo_writer: bool,
     /// An action whose input the game ignores.
     pub deaf_to: Option<&'static str>,
+    /// Walks in this process.
+    pub walks: u32,
+    /// The screen every walk ends on, when it is not the world.
+    pub walk_ends_on: Option<&'static str>,
+    /// Whether what a `react` waits for happens.
+    pub event_happens: bool,
     /// Hits added to each armed `exe.background` function on each post-window `canary_read`.
     pub canary_background_hits: u64,
     /// When true, `canary_disarm` fails to confirm disarm (tests stop-flag latch).
@@ -755,6 +774,9 @@ impl SimState {
             canary_extra_runs: Vec::new(),
             plain_ammo_writer: false,
             deaf_to: None,
+            walks: 0,
+            walk_ends_on: None,
+            event_happens: true,
             canary_background_hits: 60,
             canary_disarm_fails: false,
             canary_hazard_on_play: false,
@@ -810,6 +832,7 @@ impl SimState {
         self.lingers = None;
         self.trace_from = self.clock;
         self.shop_opens = 0;
+        self.walks = 0;
         self.writes = 0;
         self.shown = None;
         self.canary_armed.clear();
@@ -1409,6 +1432,50 @@ impl SimState {
                     }
                 }
                 Ok(json!({ "written": value }))
+            }
+            "hud_watch" => {
+                let rois = field("rois").as_array().cloned().unwrap_or_default();
+                Ok(json!({ "backend": "sim", "rois_count": rois.len() }))
+            }
+            "steer" => {
+                if self.screen != "hud" {
+                    return Err("the simulated player walks only in the world".into());
+                }
+                self.walks += 1;
+                let robbed = self.opts.thief && self.walks.is_multiple_of(2);
+                if robbed {
+                    self.spend();
+                }
+                if let Some(to) = self.walk_ends_on {
+                    self.screen = to;
+                }
+                let first = req.pointer("/triggers/0").cloned();
+                Ok(json!({
+                    "triggered": robbed && first.is_some(), "backend": "sim",
+                    "elapsed_ms": 1450, "samples": 44, "unstuck_count": 1,
+                    "trigger": first.filter(|_| robbed).map(|t| json!({ "index": 0, "kind": t["kind"] })),
+                    "action_results": [], "guard_latched": false,
+                }))
+            }
+            "react" => {
+                let mut results = Vec::new();
+                if self.event_happens {
+                    for a in field("actions").as_array().into_iter().flatten() {
+                        let key = a["key"].as_str().unwrap_or_default().to_owned();
+                        if key.eq_ignore_ascii_case("B") {
+                            self.screen = "shop";
+                        }
+                        self.played.push(key);
+                        results.push(json!({ "action": a["action"], "ok": true }));
+                    }
+                }
+                let kind = req.pointer("/triggers/0/kind").cloned();
+                Ok(json!({
+                    "triggered": self.event_happens, "backend": "sim",
+                    "elapsed_ms": 133, "samples": 5,
+                    "trigger": kind.filter(|_| self.event_happens).map(|k| json!({ "index": 0, "kind": k })),
+                    "action_results": results, "guard_latched": false,
+                }))
             }
             "watch" => {
                 let specs = field("specs").as_array().cloned().unwrap_or_default();

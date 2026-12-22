@@ -99,6 +99,7 @@ pub mod live_session;
 pub mod live_setup;
 pub mod mission;
 pub mod patch_verify;
+pub mod plan_follow;
 pub mod playbook;
 pub mod policy;
 pub mod preflight;
@@ -107,6 +108,7 @@ pub mod recipe;
 pub mod recon;
 pub mod report;
 pub mod roads;
+pub mod roam;
 pub mod rundir;
 pub mod runner;
 pub mod saves;
@@ -122,11 +124,11 @@ pub mod vision_http;
 #[must_use]
 pub fn stage_for_tool(tool: &str) -> &'static str {
     match tool {
-        "plan_live_check" | "recipe_starter" => "S5",
+        "plan_live_check" | "recipe_starter" | "plan_next" => "S5",
         "trace_confirm" => "S7",
         "request_approval" | "check_approvals" | "hold_goal" | "approve_goal" => "S8",
         "export_preview" => "S9",
-        "read_screen" | "run_recipe" => "S6",
+        "read_screen" | "run_recipe" | "follow_plan" => "S6",
         "harvest_registries" => "S2",
         "autopilot_status" => journal::RUN_STAGE,
         t if t.starts_with("live_") || t.starts_with("session_") => "S6",
