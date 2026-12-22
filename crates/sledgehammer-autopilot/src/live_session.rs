@@ -1954,13 +1954,7 @@ pub fn mcp_live(
     if !mission.live.may_launch() || !recon.live.allowed {
         return Ok(None);
     }
-    let framework = crate::playbook::framework_paths(mission).ok().flatten();
-    let directions = mission.live.directions.clone().or_else(|| {
-        framework
-            .as_ref()
-            .and_then(|f| f.directions.clone())
-            .filter(|p| p.is_file())
-    });
+    let directions = crate::playbook::directions_path(mission);
     let Some(directions) = directions else {
         return Ok(Some(McpLive {
             directions: None,
@@ -1986,7 +1980,8 @@ pub fn mcp_live(
         }));
     };
     let mut candidates: Vec<PathBuf> = run_packs.to_vec();
-    if let Some(p) = framework.as_ref().and_then(|f| f.engine_pack.clone()) {
+    let framework = crate::playbook::framework_paths(mission).ok().flatten();
+    if let Some(p) = framework.and_then(|f| f.engine_pack.clone()) {
         candidates.push(p);
     }
     if let Some(found) = candidates

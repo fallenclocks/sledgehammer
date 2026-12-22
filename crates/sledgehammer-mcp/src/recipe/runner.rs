@@ -43,6 +43,7 @@ mod canary;
 mod explore;
 mod harvest;
 mod mutate;
+mod roam;
 mod verify_data;
 mod verify_hook;
 
@@ -582,6 +583,24 @@ impl Runner<'_> {
                     s,
                     json!({ "action": id, "times": repeats.unwrap_or(1), "state": self.believed, "round": round }),
                 );
+            }
+            Step::Walk {
+                seconds,
+                until,
+                tries,
+            } => {
+                let mut found = self.walk(*seconds, until, tries.unwrap_or(1))?;
+                found["round"] = json!(round);
+                self.note(path, s, found);
+            }
+            Step::React {
+                until,
+                seconds,
+                then,
+            } => {
+                let mut found = self.react(until, *seconds, then.as_deref())?;
+                found["round"] = json!(round);
+                self.note(path, s, found);
             }
             Step::Narrow {
                 until_at_most,
@@ -1375,7 +1394,8 @@ impl Runner<'_> {
         let harvested = self.recipe.is_harvest();
         answer["next"] = json!(match word {
             "done" if harvested => "the merged harvest is loaded: the offline tools see its names now; the file stays private in the run folder",
-            "done" => "the goal has live watchpoint evidence; judge_goal shows where it stands",
+            "done" if promoted.is_some() => "the goal has live watchpoint evidence; judge_goal shows where it stands",
+            "done" => "every step ran; judge_goal shows where the goal stands",
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",
         });

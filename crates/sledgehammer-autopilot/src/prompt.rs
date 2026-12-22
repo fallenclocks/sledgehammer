@@ -16,6 +16,7 @@ use sledgehammer_discover::goals::{GoalCatalog, GoalStatus};
 
 use crate::harness::PLAYBOOK_STEP;
 use crate::journal::{Entry, Status, Summary, RUN_STAGE};
+use crate::plan_follow::PlanStanding;
 
 /// The starting prompt. The same for every session of every run. The text is prose in
 /// `prompts/lead.md`, so it can be reviewed as such.
@@ -45,6 +46,8 @@ pub struct Standing<'a> {
     pub sessions_before: u32,
     /// Most lead sessions the run may start.
     pub max_sessions: u32,
+    /// Where the run stands in its plan, when the goals could be read.
+    pub plan: Option<&'a PlanStanding>,
 }
 
 fn short(s: &str) -> String {
@@ -162,6 +165,9 @@ pub fn where_things_stand(s: &Standing<'_>) -> String {
     }
 
     let _ = writeln!(out, "{}\n", first_pass_line(s.entries));
+    if let Some(plan) = s.plan {
+        let _ = writeln!(out, "{}", plan.prompt_lines());
+    }
 
     let steps: Vec<&Entry> = s
         .entries

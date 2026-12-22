@@ -17,6 +17,9 @@
 //!   for NPCs, quests, and world systems.
 //! - **Phase 4 (`root_pointers_and_packaging`):** Static root pointer chains
 //!   (`live_pointer_path`), fresh-restart verification, multi-witness signatures, and export.
+//!
+//! The first pass writes the plan; [`crate::plan_follow`] reads it back and says what the
+//! run does next.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -157,7 +160,8 @@ impl PlaybookPhase {
         }
     }
 
-    const ALL: [Self; 5] = [
+    /// The phases, in the order a run takes them.
+    pub const ALL: [Self; 5] = [
         Self::OfflineIntelligence,
         Self::BootUiCalibration,
         Self::SafeZoneBatchHarvest,
@@ -288,12 +292,6 @@ fn classify_phase(goal: &Goal, directions: Option<&Directions>) -> (PlaybookPhas
             "anchor heap object via live_pointer_path, confirm across restart, and synthesize multi-witness signatures",
         );
     }
-    let lower = goal.id.to_ascii_lowercase();
-    let wish_matched = directions.is_some_and(|d| {
-        d.wishes
-            .iter()
-            .any(|w| w.id.eq_ignore_ascii_case(&goal.id) || w.action.as_deref() == Some(&goal.id))
-    });
 
     // Existing offline Lead with static candidate -> verify & replicate offline first in Phase 0.
     if goal.status == GoalStatus::Lead
@@ -308,6 +306,22 @@ fn classify_phase(goal: &Goal, directions: Option<&Directions>) -> (PlaybookPhas
             "verify_candidates + run_replication + propagate_leads before spending live time",
         );
     }
+    phase_in_game(goal, directions)
+}
+
+/// The phase whose play reaches `goal`, whatever its status: where a goal goes once its
+/// offline work is over. [`PlaybookPhase::OfflineIntelligence`] when its ID names no kind
+/// of play.
+pub(crate) fn phase_in_game(
+    goal: &Goal,
+    directions: Option<&Directions>,
+) -> (PlaybookPhase, &'static str) {
+    let lower = goal.id.to_ascii_lowercase();
+    let wish_matched = directions.is_some_and(|d| {
+        d.wishes
+            .iter()
+            .any(|w| w.id.eq_ignore_ascii_case(&goal.id) || w.action.as_deref() == Some(&goal.id))
+    });
 
     // Reactive combat / vitals / NPC / quest / traversal loop -> Phase 3.
     const COMBAT_WORLD_KEYS: &[&str] = &[

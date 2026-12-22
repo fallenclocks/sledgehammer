@@ -28,6 +28,10 @@
 //!   address and on screen, writes a test value, waits for the screen to show it, and
 //!   restores the original on every way out. Place it where the screen shows the value.
 //!
+//! Two steps leave the menus ([`crate::roam`]): `walk {seconds?, until?, tries?}` walks
+//! about the way the directions' `roam` entry allows, and `react {until, seconds, then?}`
+//! waits for something to happen and answers with a listed key press.
+//!
 //! The action hunt (AP-14, [`crate::action_hunt`]) adds `trials {wish, repeats?}`,
 //! `rank {limit?}`, `freeze {candidate_rva?, rival_rva?}`, `held_out {repeats}` and
 //! `confirm {}`: a recipe hunts a value or an action, never both.
@@ -47,7 +51,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sledgehammer_discover::goals_ops::parse_rva_value;
-use sledgehammer_discover::run_directions::{Action, Directions, ANY_STATE, UNKNOWN_STATE};
+use sledgehammer_discover::run_directions::{Action, Directions, Event, ANY_STATE, UNKNOWN_STATE};
 
 pub use crate::action_hunt::{starter_action, ActionStarter, FnRva};
 use crate::harvest::MAX_HARVEST_STEPS;
@@ -599,6 +603,29 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repeats: Option<u32>,
     },
+    /// Walk about in the game world as the directions' `roam` entry allows, turning away
+    /// from walls, until something happens or the time is up.
+    Walk {
+        /// Longest single walk (default and most: `roam.max_seconds`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+        /// What ends the walk early. With any, a walk where none happens is a miss.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        until: Vec<Event>,
+        /// Walks to try before the step fails, with `until` (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tries: Option<u32>,
+    },
+    /// Watch the running game for something to happen, sending nothing, then answer it.
+    React {
+        /// What to wait for; the first one ends the wait.
+        until: Vec<Event>,
+        /// Longest wait before the step fails.
+        seconds: u32,
+        /// A listed action of one key press, sent on the frame it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then: Option<String>,
+    },
     /// Repeats `each_round` until the scan holds at most `until_at_most` addresses.
     Narrow {
         /// Enough addresses left to stop.
@@ -851,6 +878,8 @@ impl Step {
             Self::ReadScreen { .. } => "read_screen",
             Self::Memscan { .. } => "memscan",
             Self::Action { .. } => "action",
+            Self::Walk { .. } => "walk",
+            Self::React { .. } => "react",
             Self::Narrow { .. } => "narrow",
             Self::Watch { .. } => "watch",
             Self::Promote { .. } => "promote",
@@ -878,6 +907,7 @@ impl Step {
             Self::Action { repeats, .. } => {
                 usize::try_from(repeats.unwrap_or(1)).unwrap_or(usize::MAX)
             }
+            Self::Walk { tries, .. } => usize::try_from(tries.unwrap_or(1)).unwrap_or(usize::MAX),
             Self::Narrow {
                 max_rounds,
                 each_round,
@@ -1122,10 +1152,16 @@ impl Recipe {
                     | Step::ReadScreen { .. }
                     | Step::Memscan { .. }
                     | Step::Action { .. }
+                    | Step::Walk { .. }
+                    | Step::React { .. }
             ),
             Place::During => matches!(
                 s,
-                Step::Goto { .. } | Step::ReadScreen { .. } | Step::Action { .. }
+                Step::Goto { .. }
+                    | Step::ReadScreen { .. }
+                    | Step::Action { .. }
+                    | Step::Walk { .. }
+                    | Step::React { .. }
             ),
         };
         if !allowed {
@@ -1224,6 +1260,7 @@ impl Recipe {
                     return Err(format!("{}: repeats is at least 1", here()));
                 }
             }
+            Step::Walk { .. } | Step::React { .. } => crate::roam::check_step(&here(), s)?,
             Step::Narrow {
                 until_at_most,
                 max_rounds,
@@ -1963,6 +2000,9 @@ impl Recipe {
                         )));
                     }
                 }
+                Step::Walk { .. } | Step::React { .. } => {
+                    crate::roam::check_with(&at(&path, s), s, d, &never)?;
+                }
                 Step::Trials { wish, repeats, .. } => {
                     crate::action_hunt::check_trials_with(
                         &at(&path, s),
@@ -2058,8 +2098,8 @@ impl Place {
     const fn allows(self) -> &'static str {
         match self {
             Self::Top => "any step",
-            Self::Round => "goto, read_screen, memscan and action",
-            Self::During => "goto, read_screen and action",
+            Self::Round => "goto, read_screen, memscan, action, walk and react",
+            Self::During => "goto, read_screen, action, walk and react",
         }
     }
 }

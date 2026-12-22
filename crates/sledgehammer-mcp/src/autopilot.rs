@@ -492,7 +492,7 @@ fn is_live_tool(name: &str) -> bool {
     name.starts_with("live_")
         || name.starts_with("session_")
         || name == "read_screen"
-        || name == "run_recipe"
+        || matches!(name, "run_recipe" | "follow_plan")
         || name == sledgehammer_autopilot::harvest::HARVEST_TOOL
 }
 
@@ -855,6 +855,8 @@ impl GoalsServer {
             "approve_goal" => self.approve_goal(args).into(),
             "recipe_starter" => self.tool_recipe_starter(args).into(),
             "run_recipe" => self.tool_run_recipe(args),
+            "plan_next" => self.tool_plan_next(args).into(),
+            "follow_plan" => self.tool_follow_plan(args),
             sledgehammer_autopilot::harvest::HARVEST_TOOL => self.tool_harvest_registries(args),
             n if crate::live_driver::is_session_tool(n) => {
                 match crate::live_driver::call(

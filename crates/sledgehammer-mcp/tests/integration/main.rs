@@ -11,6 +11,7 @@ mod canary;
 mod directed;
 mod evidence_tools;
 mod explore_ui;
+mod follow_plan;
 mod game;
 mod goals_mcp;
 mod harvest;
