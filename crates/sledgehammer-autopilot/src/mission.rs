@@ -267,6 +267,14 @@ pub struct Live {
     /// How long the driver waits for the game's live link after a launch, in seconds.
     #[serde(default = "default_boot_seconds")]
     pub boot_seconds: u64,
+    /// Whether preflight stops a run whose directions press other keys than the game's
+    /// shipped files give (default yes; turn it off when the player rebound them).
+    #[serde(default = "default_check_keys")]
+    pub check_keys: bool,
+}
+
+const fn default_check_keys() -> bool {
+    true
 }
 
 impl Live {
@@ -432,6 +440,8 @@ struct LiveFile {
     ask_wait_seconds: u64,
     #[serde(default = "default_boot_seconds")]
     boot_seconds: u64,
+    #[serde(default = "default_check_keys")]
+    check_keys: bool,
 }
 
 impl Default for LiveFile {
@@ -447,6 +457,7 @@ impl Default for LiveFile {
             session_minutes: default_session_minutes(),
             ask_wait_seconds: default_ask_wait_seconds(),
             boot_seconds: default_boot_seconds(),
+            check_keys: default_check_keys(),
         }
     }
 }
@@ -966,6 +977,7 @@ consent = \"never\"                 # never | ask | standing; the fence decides 
 # session_minutes = 20             # longest live session, 1 to 240\n\
 # ask_wait_seconds = 600           # how long a consent request waits for your answer\n\
 # boot_seconds = 300               # how long to wait for the game's live link after a launch\n\
+# check_keys = true                # stop before launch when the directions' keys are not the game's; false if you rebound them\n\
 \n\
 [model]\n\
 backend = \"claude-code\"          # claude-code | none: `none` runs without a model (api and local are not built yet)\n\
@@ -1143,6 +1155,7 @@ fn live_section(file: LiveFile, base: &Path, save_backup: bool) -> Result<Live, 
         session_minutes: file.session_minutes,
         ask_wait_seconds: file.ask_wait_seconds,
         boot_seconds: file.boot_seconds,
+        check_keys: file.check_keys,
     })
 }
 

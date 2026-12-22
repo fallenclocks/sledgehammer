@@ -27,7 +27,7 @@ fn check_binds_directions_to_their_engine_pack() {
 
     let (code, out) = run(&["directions", "check", &directions, "--pack", &pack]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("ok   cyberpunk2077 v1:"), "{out}");
+    assert!(out.contains("ok   cyberpunk2077 v2:"), "{out}");
     assert!(out.contains("engine pack redengine4"), "{out}");
     // The pack's warning for the title is shown.
     assert!(out.contains("hazard other-mod-loaders:"), "{out}");
@@ -108,7 +108,7 @@ fn plan_writes_a_plan_and_a_play_script_the_recorder_accepts() {
         script.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("cyberpunk2077 v1, seed 5: 1 wishes,"), "{out}");
+    assert!(out.contains("cyberpunk2077 v2, seed 5: 1 wishes,"), "{out}");
 
     let plan: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
@@ -155,7 +155,7 @@ fn brief_prints_the_rules_an_operator_reads() {
     let pack = repo("packs/redengine4.json");
     let (code, out) = run(&["directions", "brief", &directions, "--pack", &pack]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("# Run directions cyberpunk2077 v1"), "{out}");
+    assert!(out.contains("# Run directions cyberpunk2077 v2"), "{out}");
     assert!(
         out.contains("Never choose an online or multiplayer mode"),
         "{out}"

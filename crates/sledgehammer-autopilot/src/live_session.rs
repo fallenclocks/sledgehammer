@@ -1937,6 +1937,19 @@ fn pack_id(path: &Path) -> Option<String> {
     v.get("id").and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The run directions a live session of this mission uses: the mission's own, else the
+/// framework profile's when it has them.
+#[must_use]
+pub fn directions_file(mission: &Mission) -> Option<PathBuf> {
+    mission.live.directions.clone().or_else(|| {
+        crate::playbook::framework_paths(mission)
+            .ok()
+            .flatten()
+            .and_then(|f| f.directions)
+            .filter(|p| p.is_file())
+    })
+}
+
 /// The live arguments of the run's MCP server: `None` unless consent is not `never` and
 /// the fence's live verdict allows live play. Directions that name an engine pack go with
 /// that pack: a file among `run_packs` or the framework profile's, else a built-in pack
@@ -1954,14 +1967,7 @@ pub fn mcp_live(
     if !mission.live.may_launch() || !recon.live.allowed {
         return Ok(None);
     }
-    let framework = crate::playbook::framework_paths(mission).ok().flatten();
-    let directions = mission.live.directions.clone().or_else(|| {
-        framework
-            .as_ref()
-            .and_then(|f| f.directions.clone())
-            .filter(|p| p.is_file())
-    });
-    let Some(directions) = directions else {
+    let Some(directions) = directions_file(mission) else {
         return Ok(Some(McpLive {
             directions: None,
             packs: Vec::new(),
@@ -1986,7 +1992,11 @@ pub fn mcp_live(
         }));
     };
     let mut candidates: Vec<PathBuf> = run_packs.to_vec();
-    if let Some(p) = framework.as_ref().and_then(|f| f.engine_pack.clone()) {
+    if let Some(p) = crate::playbook::framework_paths(mission)
+        .ok()
+        .flatten()
+        .and_then(|f| f.engine_pack)
+    {
         candidates.push(p);
     }
     if let Some(found) = candidates
