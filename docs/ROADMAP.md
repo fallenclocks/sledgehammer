@@ -33,7 +33,7 @@ Checked items refer to local development and generated fixtures. They do not imp
 
 ## Next field validation
 
-- [ ] Complete the [real Fable-EXT pilot](FRAMEWORK-PILOT.md) on two permitted builds. Confirm the requested actions and their outcomes first. The current directions describe four unscripted requests. A successful synthetic rehearsal cannot fill the real measurements.
+- [ ] Complete the [real Fable-EXT pilot](FRAMEWORK-PILOT.md) on two permitted builds. Confirm the requested actions and their outcomes first. The current directions hold eight actions and ten wishes, none with a verified action sequence yet. A successful synthetic rehearsal cannot fill the real measurements.
 
 ## Success criteria
 
