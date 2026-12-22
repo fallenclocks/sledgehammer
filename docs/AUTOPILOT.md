@@ -87,7 +87,8 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `saves` | `list`, or `restore --backup <id>`: the run's save backups. See [Save backups](#save-backups). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
 | `fixture` | `--out <folder> [--lead <model>] [--effort <level>]`: writes the generated fixture mission and its answer key for the lead comparison. See [The lead model](#the-lead-model). |
-| `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
+| `score` | `[--mission <file>] [--run <id>] [--out <play-score.json>] [--json]` scores how a run played: functions proven per game minute, time per action and wasted trials. `--compare <run folder or play-score.json> --compare <...>` lines two or more runs up. See [Play score](#play-score). |
+| `score --key` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
 Mission commands take `--mission <file>` (default `./autopilot.toml`). `game` builds its own offline mission. `status`, `pause`, `stop`, `report`, `consent`, `supervised` and `saves` take `--run <id>` and default to the newest run. Commands return `0` on success and `1` on error. `run` returns `2` when paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
@@ -107,8 +108,31 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 | Counts | Tool calls and refused calls, failed steps, game crashes, resumes and hazards. |
 | Clean runs | The game's consecutive clean runs and each run that counts, with its verdict and why. |
 | Live sessions | Only when the run had one or left a consent request: each session's kind, consent basis, length, end and whether the game crashed, and a request still open or expired. See [Live sessions](#live-sessions). |
+| Play score | Only when a live session reached the game. See [Play score](#play-score). |
 
 `report.json` (`sledgehammer.autopilot-report/2`) holds the same facts, plus the run's times and the step durations, in milliseconds (`*_ms`). It has no path fields. Free text (a model's reason, a warning) is masked the way the MCP server masks: absolute paths are always masked, and the signed-in user's names are masked in both files.
+
+## Play score
+
+A run that reached the game gets a play score, so the next run can be compared with the last one. `run` writes it into the run folder as `play-score.json` (`sledgehammer.autopilot-play-score/1`) whenever the run ends or pauses, and prints it. `score` makes it again for any run, also one from before this file existed. It needs no answer key and changes nothing.
+
+```powershell
+& $ap score --mission .\autopilot.toml                                  # the newest run
+& $ap score --compare <last run folder> --compare <new run folder>      # side by side
+```
+
+The folders may belong to different projects, such as two builds of one game. A folder is scored when you compare it, and its project must still be where the run's mission says; a saved `play-score.json` needs nothing else.
+
+| Measure | How it is counted |
+| --- | --- |
+| Proven | Goals whose last live check in this run confirmed them. Only checks that tool code ran and recorded count, never a model's own word, and offline checks do not count. Recipes whose held-out trials wait for your label review are listed apart, without their verdict |
+| Game time | From the live link's first answer to the session's end. After a crash it ends where the recording ends, because a crash can be noticed minutes later |
+| Time per action | From the start of one action to the start of the next, on the game's clock: the median and the mean. Two more rows give the median time to send an action and let the screen settle, and to read the screen |
+| Wasted trials | Trials nothing can be learned from: the owner touched the controls, another screen showed, the action did not finish, the game was loading or not in front, or the recorder missed part of the time around it. Actions that only move the game back to the start screen are moves, not trials |
+
+The recording is checked again for every trial that was compared through it, with the action hunt's own limits (1,000 ms before the marker and 500 ms after). A run whose session counted such trials without noticing is therefore judged like a newer one. A canary's trials do not use the recording. When a recording is gone, the score says how many trials it could not check.
+
+One run is a small sample. The proven rate compares two runs only when they tried the same goals; the comparison says so when they did not.
 
 ## Mission file
 
@@ -136,6 +160,7 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | `state.json` | `sledgehammer.autopilot-state/1`: `running`, `paused`, `stopped` or `finished`, with the stage, the reason and timestamps |
 | `policy.json` | `sledgehammer.autopilot-run-policy/1`: the run policy, written when the run starts. A resumed run keeps it, and the MCP server's `approve_goal` follows it. |
 | `journal.jsonl` | The journal |
+| `play-score.json` | `sledgehammer.autopilot-play-score/1`: how the run played, written when a run with a live session ends or pauses. See [Play score](#play-score) |
 | `packs/` | Extra engine packs given to `run --pack`, so a resume uses the same packs |
 | `mcp.json`, `mcp-empty.json` | The MCP configs of the `claude-code` backend: the lead session's (one server, `sledgehammer`) and the helpers' (no server). Rewritten at each start; they hold local paths and stay in the run folder |
 | `consent-request.json`, `consent-answer.json` | A consent question waiting for the owner, and the owner's answer; both move into `live/` once read. See [Consent](#consent) |

@@ -907,6 +907,11 @@ impl SimState {
             .to_string()
     }
 
+    /// The stem of the recording this process writes.
+    pub fn trace_name(&self) -> String {
+        format!("{}-g{}", self.trace_stem, self.generation)
+    }
+
     /// The functions `action`'s input runs when it takes effect.
     fn runs(&mut self, action: &str) -> Vec<u32> {
         let mut out: Vec<u32> = self

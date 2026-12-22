@@ -701,6 +701,7 @@ dependencies = [
  "sledgehammer-discover",
  "sledgehammer-gate",
  "sledgehammer-scan",
+ "sledgehammer-trace",
  "tempfile",
  "toml",
 ]

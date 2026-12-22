@@ -22,7 +22,7 @@ use crate::preflight;
 use crate::recon::{self, MIN_FREE_BYTES};
 use crate::report;
 use crate::roads;
-use crate::rundir::{write_atomic, Flag, RunDir, RunStatus};
+use crate::rundir::{write_atomic, write_json_atomic, Flag, RunDir, RunStatus};
 use crate::saves;
 use crate::score;
 use crate::stop::{self, StopInputs};
@@ -87,13 +87,17 @@ commands:
   fixture --out <dir> [--lead <model>] [--effort <level>]
           write the generated fixture mission (a game with known answers, its project and
           autopilot.toml) and its answer key into a new folder; for the lead comparison
+  score   [--mission <file>] [--run <id>] [--out <play-score.json>] [--json]
+          how well a run played: functions proven per game minute, time per action and
+          wasted trials. run writes the same score into the run folder when it ends
+  score   --compare <run folder or score.json> --compare <...> [...]
+          two or more runs side by side, as a Markdown table
   score   --key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]
           score a finished run's approvals against the fixture's answer key: wrong
           approvals, how many were flagged, goals reached, spend and time
   score   --inventory <capabilities.json> --key <private-answers.json>
           owner-only local locator counts as JSON (exit 1 on wrong answers)
-  score   --compare <score.json> --compare <score.json> [...]
-          two or more saved scores side by side, as a Markdown table
+          --compare lines saved scores of this kind up too
 
 The mission file defaults to ./autopilot.toml. --run picks a run by ID; the default
 is the newest. Exit codes: 0 done, 1 error, 2 the run paused or stopped.";
@@ -670,12 +674,19 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     };
     let end = run.drive()?;
     let summary = run.summary()?;
+    // A score that cannot be made never changes how the run ended.
+    let (score, score_error) = match score::play::save(run.dir()) {
+        Ok(s) => (s, None),
+        Err(e) => (None, Some(e)),
+    };
     print(&json!({
         "run_id": run.dir().id(),
         "run_dir": run.dir().path(),
         "resumed": resumed,
         "end": end,
         "spend_usd": summary.cost_usd(),
+        "play_score": score,
+        "play_score_error": score_error,
         "journal": summary.to_json(),
         "note": if resumed { "a resumed run keeps its own mission copy; edits to the mission file apply to the next new run (--new)" } else { "" },
     }))?;
@@ -1046,17 +1057,45 @@ fn score_command(args: &[String]) -> Result<i32, String> {
             return Err("--compare goes with score files only".into());
         }
         if o.compare.len() < 2 {
-            return Err("--compare needs two or more score files".into());
+            return Err("--compare needs two or more score files or run folders".into());
+        }
+        let mut play = 0;
+        for path in &o.compare {
+            play += usize::from(score::play::is_play(path)?);
+        }
+        if play == o.compare.len() {
+            let scores: Result<Vec<_>, String> =
+                o.compare.iter().map(|p| score::play::load(p)).collect();
+            print!("{}", score::play::compare(&scores?));
+            return Ok(0);
+        }
+        if play > 0 {
+            return Err(
+                "--compare cannot mix play scores with scores against an answer key".into(),
+            );
         }
         let scores: Result<Vec<_>, String> = o.compare.iter().map(|p| score::load(p)).collect();
         print!("{}", score::compare(&scores?));
         return Ok(0);
     }
-    let key = o
-        .key
-        .clone()
-        .ok_or_else(|| "score needs --key <answer-key.json>".to_owned())?;
     let (_, dir) = pick_run(&o)?;
+    let Some(key) = o.key.clone() else {
+        let s = score::play::score_run(&dir)?.ok_or_else(|| {
+            format!(
+                "no live session of run {} reached the game, so there is no play to score; --key <answer-key.json> scores its approvals",
+                dir.id()
+            )
+        })?;
+        if let Some(path) = &o.out {
+            write_json_atomic(path, &s)?;
+        }
+        if o.json {
+            print(&serde_json::to_value(&s).map_err(|e| e.to_string())?)?;
+        } else {
+            print!("{}", score::play::to_markdown(&s));
+        }
+        return Ok(0);
+    };
     let s = score::score_run(&dir, &key, &user_names())?;
     if let Some(path) = &o.out {
         let mut text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;

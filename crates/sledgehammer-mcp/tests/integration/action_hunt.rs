@@ -676,6 +676,34 @@ fn two_wishes() -> SimOptions {
 
 const SHOP_WISH: &str = "ui.shop.open";
 
+/// The run's play score, from the files the server and the simulated game really wrote.
+/// The server's working folder is the test's here and the run folder in a real run, and
+/// the simulated game records outside the session's folder, so both are copied over.
+fn play_score(w: &SimWorld) -> sledgehammer_autopilot::score::play::PlayScore {
+    let dir = w.run.dir();
+    let (local, out) = (
+        dir.path().join(".sledgehammer-local"),
+        dir.path().join("live/out-1"),
+    );
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    for (from, to, end) in [
+        (std::path::Path::new(".sledgehammer-local"), &local, ".json"),
+        (w.root.as_path(), &out, ".shtrace"),
+    ] {
+        for e in fs::read_dir(from).unwrap().flatten() {
+            let name = e.file_name().into_string().unwrap();
+            let trace = w.game.with(|g| g.trace_name());
+            if name.contains(&trace) && name.ends_with(end) {
+                fs::copy(e.path(), to.join(name)).unwrap();
+            }
+        }
+    }
+    sledgehammer_autopilot::score::play::score_run(dir)
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn one_session_finds_and_tests_two_goals_without_a_restart_or_a_label_review() {
     let mut w = SimWorld::start("aone", two_wishes());
@@ -718,6 +746,17 @@ fn one_session_finds_and_tests_two_goals_without_a_restart_or_a_label_review() {
             .any(|e| e["kind"] == "live_canary"));
     }
     assert!(w.game.with(|g| g.canary_armed.is_empty()));
+    let score = play_score(&w);
+    assert_eq!(score.goals.proven, [MAP_WISH, SHOP_WISH]);
+    assert_eq!(score.goals.tried, score.goals.proven);
+    assert_eq!(score.pace.actions, w.game.played().len());
+    assert!(score.trials.sent > 0 && score.trials.moves > 0, "{score:?}");
+    assert_eq!(
+        (score.trials.wasted, score.trials.unchecked),
+        (0, 0),
+        "{score:?}"
+    );
+    assert_eq!(score.notes, Vec::<String>::new());
 
     // Nothing is left to hunt, and the starter says why.
     let why = w.refused("recipe_starter", &json!({ "kind": "one_session" }));

@@ -29,6 +29,7 @@ use crate::playbook::FIRST_PASS_FILE;
 use crate::policy::read_run_policy;
 use crate::recon::read_recon;
 use crate::rundir::{read_limited, write_atomic, write_json_atomic, RunDir, RunStatus};
+use crate::score::play::{self, PlayScore};
 use crate::trust;
 
 /// Schema identifier of `report.json`. Version 2 replaced the minimal summary of the
@@ -591,6 +592,12 @@ pub struct Report {
     /// Live sessions and consent requests, when the run had any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveSection>,
+    /// How well the run played, when a live session reached the game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play: Option<PlayScore>,
+    /// Why the play could not be scored, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_error: Option<String>,
 }
 
 /// The name of a value as its JSON string (for enums with a serde name).
@@ -1024,6 +1031,10 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.get("counts").cloned());
     let live = live_section(dir, crate::now_ms(), &entries);
+    let (play, play_error) = match play::score_run(dir) {
+        Ok(play) => (play, None),
+        Err(e) => (None, Some(e)),
+    };
 
     // The top of the Markdown: what happened and what needs the owner.
     let mut what_happened = vec![format!(
@@ -1154,6 +1165,8 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
         recon,
         first_pass,
         live,
+        play,
+        play_error,
     };
     mask(report, names)
 }
@@ -1511,6 +1524,16 @@ pub fn to_markdown(report: &Report) -> String {
         if let Some(e) = &live.error {
             out.push_str(&format!("- The live records cannot be read: {e}\n\n"));
         }
+    }
+    if let Some(play) = &report.play {
+        out.push_str("## Play score\n\n");
+        out.push_str(&play::table(std::slice::from_ref(play)));
+        out.push('\n');
+    }
+    if let Some(e) = &report.play_error {
+        out.push_str(&format!(
+            "## Play score\n\n- The play cannot be scored: {e}\n\n"
+        ));
     }
     if let Some(recon) = &report.recon {
         out.push_str("## Recon\n\n");
