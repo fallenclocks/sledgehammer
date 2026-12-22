@@ -33,7 +33,9 @@ use sledgehammer_discover::{
         is_forbidden_answer_key_path, parse_rva_value, redact_live_hits_value,
         redact_live_registries_value, GoalWorkspace, GoalWorkspaceConfig,
     },
-    goals_trace::{trace_confirm, trace_freeze, trace_rank, trace_readiness},
+    goals_trace::{
+        trace_confirm, trace_confirm_own_session, trace_freeze, trace_rank, trace_readiness,
+    },
     offline::read_private_input,
     propagate::{run_propagation_indexed, IndexedPropagationOptions, PropagationSeed},
 };
@@ -175,6 +177,9 @@ pub struct GoalsServer {
     pub(crate) autopilot: Option<AutopilotMode>,
     /// What `read_screen` knows of the screen, in autopilot mode.
     pub(crate) screen: crate::read_screen::ScreenGate,
+    /// The completed plan of a held-out session the action hunt ran itself, set only around
+    /// its own `trace_confirm` call. No tool argument can set it.
+    pub(crate) own_trials: Option<Value>,
 }
 
 impl GoalsServer {
@@ -262,6 +267,7 @@ impl GoalsServer {
             agent: Attestation::agent(MCP_DEFAULT_AGENT)?,
             autopilot,
             screen: crate::read_screen::ScreenGate::default(),
+            own_trials: None,
         })
     }
 
@@ -1173,7 +1179,16 @@ impl GoalsServer {
             .get("auto_sig")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        trace_confirm(
+        let own = self
+            .own_trials
+            .take()
+            .is_some_and(|plan| args.get("plan") == Some(&plan));
+        let confirm = if own {
+            trace_confirm_own_session
+        } else {
+            trace_confirm
+        };
+        confirm(
             &mut self.workspace,
             &recordings_dir,
             goal_id,

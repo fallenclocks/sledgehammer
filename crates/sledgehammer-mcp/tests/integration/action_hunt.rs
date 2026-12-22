@@ -455,6 +455,95 @@ fn a_rival_that_runs_the_function_on_held_out_trials_rejects_it_and_nothing_is_p
     );
 }
 
+/// The traced game under a framework policy that lets the run confirm its own trials.
+fn own_trials() -> SimOptions {
+    SimOptions {
+        own_trials: true,
+        ..traced()
+    }
+}
+
+#[test]
+fn a_run_confirms_its_own_trials_when_the_games_policy_allows_it() {
+    let mut w = SimWorld::start("aown", own_trials());
+    let status = w.ok("autopilot_status", &json!({}));
+    assert_eq!(status["approvals"]["confirm_own_trials"], true, "{status}");
+    let recipe = w.ok("recipe_starter", &json!({ "goal": MAP_WISH }))["recipe"].clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+    assert!(out["next"]
+        .as_str()
+        .unwrap()
+        .contains("support the candidate"));
+    let confirm = found(&out, "5");
+    assert_eq!(confirm["verdict"], "supported", "{confirm}");
+    assert_eq!(confirm["owner_confirmed"], false);
+    assert_eq!(confirm["comparison_only"], false);
+    assert_eq!(confirm["goal_status"], "observed_live");
+    // Both sessions still asked the owner.
+    assert_eq!(w.yeses.load(Ordering::SeqCst), 2);
+
+    let g = goal(&w, MAP_WISH);
+    assert_eq!(g["status"], "observed_live", "{g}");
+    let e = g["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "live_differential")
+        .unwrap();
+    assert!(e["attested_by"]
+        .as_str()
+        .unwrap()
+        .starts_with("tool:goals-trace-confirm-own-session@"));
+    assert!(e["summary"]
+        .as_str()
+        .unwrap()
+        .contains("no person reviewed"));
+    let judged = w.ok("judge_goal", &json!({ "goal_id": MAP_WISH }));
+    assert!(judged.to_string().contains("semantic_observed"), "{judged}");
+
+    // The permission was for that one comparison. The same plan sent by the model compares
+    // only, and it cannot name the permission.
+    let out1 = w.run_dir().join("live").join("out-1");
+    let plan: Value = serde_json::from_slice(
+        &fs::read(out1.join(format!("action-hunt-{MAP_WISH}-1-confirm.json"))).unwrap(),
+    )
+    .unwrap();
+    let before = read_replications(&w.project()).unwrap().len();
+    let mut args =
+        json!({ "goal_id": MAP_WISH, "recordings_dir": out1.to_str().unwrap(), "plan": plan });
+    let again = w.call("trace_confirm", &args);
+    assert!(
+        again["isError"] == true || again["structuredContent"]["comparison_only"] == true,
+        "{again}"
+    );
+    args["own_trials"] = json!(true);
+    w.refused("trace_confirm", &args);
+    assert_eq!(read_replications(&w.project()).unwrap().len(), before);
+}
+
+#[test]
+fn a_runs_own_trials_reject_a_wrong_candidate_too() {
+    let mut w = SimWorld::start(
+        "aownrival",
+        SimOptions {
+            rival_runs_target_from: Some(2),
+            ..own_trials()
+        },
+    );
+    let recipe = w.ok("recipe_starter", &json!({ "goal": MAP_WISH }))["recipe"].clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    assert_eq!(found(&out, "5")["verdict"], "rejected", "{out}");
+    let g = goal(&w, MAP_WISH);
+    assert_ne!(g["status"], "observed_live", "{g}");
+    assert!(g.get("candidate").is_none(), "{g}");
+    let reps = read_replications(&w.project()).unwrap();
+    let rep = reps.iter().find(|r| r.goal_id == MAP_WISH).unwrap();
+    assert_eq!(rep.outcome, ReplicationOutcome::Failed);
+}
+
 #[test]
 fn a_rival_that_runs_the_function_in_training_leaves_nothing_to_freeze() {
     let mut w = SimWorld::start(
@@ -575,4 +664,173 @@ fn no_trial_goes_to_a_game_before_a_known_screen() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+/// Both wishes of the simulated game can be hunted.
+fn two_wishes() -> SimOptions {
+    SimOptions {
+        shop_wish: true,
+        ..traced()
+    }
+}
+
+const SHOP_WISH: &str = "ui.shop.open";
+
+#[test]
+fn one_session_finds_and_tests_two_goals_without_a_restart_or_a_label_review() {
+    let mut w = SimWorld::start("aone", two_wishes());
+    let s = w.ok("recipe_starter", &json!({ "kind": "one_session" }));
+    assert_eq!(s["left_out"], json!([]), "{s}");
+    assert_eq!(
+        s["recipe"]["steps"],
+        json!([
+            { "do": "trials", "wish": SHOP_WISH, "repeats": 5, "goal_id": SHOP_WISH },
+            { "do": "rank" },
+            { "do": "verify_now" },
+            { "do": "trials", "wish": MAP_WISH, "repeats": 5, "goal_id": MAP_WISH },
+            { "do": "rank" },
+            { "do": "verify_now" }
+        ])
+    );
+
+    let (error, out) = run(&mut w, &s["recipe"].clone());
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+
+    // One game process and one yes for both goals.
+    assert_eq!(w.game.generation(), 1);
+    assert_eq!(w.yeses.load(Ordering::SeqCst), 1);
+    // The second goal's trials were all sent already, for the first.
+    assert!(found(&out, "1")["actions_sent"].as_u64().unwrap() > 0);
+    assert_eq!(found(&out, "4")["actions_sent"], 0, "{out}");
+
+    for (step, id, action) in [("3", SHOP_WISH, "shop.open"), ("6", MAP_WISH, "map.open")] {
+        let f = found(&out, step);
+        assert_eq!(f["proven"], true, "{f}");
+        assert_eq!(f["disarmed"], true, "{f}");
+        let g = goal(&w, id);
+        assert_eq!(g["status"], "observed_live", "{g}");
+        assert_eq!(g["candidate"]["rva"], w.exe.action_fn(action));
+        assert!(g["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "live_canary"));
+    }
+    assert!(w.game.with(|g| g.canary_armed.is_empty()));
+
+    // Nothing is left to hunt, and the starter says why.
+    let why = w.refused("recipe_starter", &json!({ "kind": "one_session" }));
+    assert!(why.contains("already observed_live"), "{why}");
+}
+
+#[test]
+fn a_goal_that_fails_its_test_keeps_no_live_evidence_and_does_not_stop_the_next() {
+    let mut w = SimWorld::start("aoneno", two_wishes());
+    // Under the counters, opening the map also runs the shop's function: a shared one.
+    let shop = w.exe.action_fn("shop.open");
+    w.game
+        .with(|g| g.canary_extra_runs.push(("map.open".into(), shop)));
+    let recipe = w.ok("recipe_starter", &json!({ "kind": "one_session" }))["recipe"].clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert_eq!(out["outcome"], "failed", "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(why.contains("1 of 2 goals"), "{why}");
+    assert!(why.contains(SHOP_WISH), "{why}");
+
+    assert_eq!(found(&out, "3")["proven"], false, "{out}");
+    let g = goal(&w, SHOP_WISH);
+    assert_eq!(g["status"], "lead", "{g}");
+    assert!(!g["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "live_canary"));
+    assert!(read_replications(&w.project())
+        .unwrap()
+        .iter()
+        .any(|r| r.goal_id == SHOP_WISH && r.outcome == ReplicationOutcome::Failed));
+
+    assert_eq!(found(&out, "6")["proven"], true, "{out}");
+    assert_eq!(goal(&w, MAP_WISH)["status"], "observed_live");
+    assert_eq!(w.game.generation(), 1);
+}
+
+#[test]
+fn one_session_never_replaces_a_candidate_the_goal_already_has() {
+    let mut w = SimWorld::start("aonekeep", traced());
+    let other = w.exe.action_fn("shop.open");
+    w.ok(
+        "propose_candidate",
+        &json!({
+            "goal_id": MAP_WISH,
+            "rva": hex(other),
+            "counterevidence": "The map's own dispatcher is a rival; only a live test can separate the two functions.",
+            "evidence": [{
+                "kind": "ai_proposal",
+                "summary": "Guessed from the call graph.",
+                "source_ref": format!("fn:0x{other:08X}"),
+            }],
+        }),
+    );
+    let recipe = w.ok(
+        "recipe_starter",
+        &json!({ "kind": "one_session", "goal": MAP_WISH }),
+    )["recipe"]
+        .clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = found(&out, "3")["why"].as_str().unwrap().to_owned();
+    assert!(why.contains("nothing was replaced or tested"), "{why}");
+    assert_eq!(goal(&w, MAP_WISH)["candidate"]["rva"], other);
+    assert!(!w.game.cmds().iter().any(|c| c == "canary_arm"));
+}
+
+#[test]
+fn one_session_and_held_out_steps_do_not_mix() {
+    let mut w = SimWorld::start("aonemix", traced());
+    for (steps, says) in [
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "verify_now" }
+            ]),
+            "trials and rank come first",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "rank" },
+                { "do": "verify_now" },
+                { "do": "rank" }
+            ]),
+            "a trials step comes first",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "rank" },
+                { "do": "freeze" },
+                { "do": "verify_now" }
+            ]),
+            "not both",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH, "goal_id": MAP_WISH },
+                { "do": "rank" }
+            ]),
+            "only in a recipe with verify_now",
+        ),
+    ] {
+        let why = w.refused(
+            "run_recipe",
+            &json!({ "recipe": {
+                "schema": "sledgehammer.live-recipe/1", "goal": MAP_WISH,
+                "session": { "screen": "hud" }, "steps": steps,
+            } }),
+        );
+        assert!(why.contains(says), "{why}");
+    }
 }

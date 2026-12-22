@@ -582,9 +582,10 @@ fn read_screen_reads_twice_agrees_on_a_known_screen_and_journals_digests() {
         live,
         [
             ("read_screen", Status::Started, None),
+            // Both pictures are read at the same time.
+            ("helper_call", Status::Started, None),
             ("helper_call", Status::Started, None),
             ("helper_call", Status::Done, Some(0.0004)),
-            ("helper_call", Status::Started, None),
             ("helper_call", Status::Done, Some(0.0004)),
             ("read_screen", Status::Done, None),
         ]
@@ -617,7 +618,7 @@ fn stop_during_final_status_refuses_agreement_and_preserves_hazard_cleanup() {
         if hazard {
             fx.game.with(|w| w.screen = "online");
         }
-        let shots = if hazard { 1 } else { 2 };
+        let shots = 2;
         let game = fx.game.clone();
         let stop = fx.run_dir().join("stop");
         let mut interrupted = false;
@@ -784,8 +785,8 @@ fn a_hazard_on_screen_ends_the_live_session_and_the_run() {
     assert_eq!(out["hazards"], json!(["online_prompt"]), "{out}");
     assert_eq!(out["agreed"], false);
     assert_eq!(out["live_session"]["ended"], true, "{out}");
-    // One read was enough: a hazard needs no second opinion.
-    assert_eq!(fx.helper_runs(), 1);
+    // Both reads were under way when the first one saw it.
+    assert_eq!(fx.helper_runs(), 2);
     assert!(fx.game.cmds().contains(&"guarded_end".to_owned()));
     assert!(!fx.game.input_sent());
 

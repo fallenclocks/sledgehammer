@@ -461,12 +461,13 @@ The run policy decides what the run's model may approve. The framework commits i
 | `max_road_error_ppm` | `1000` | A lower ceiling |
 | `breadth_wrong_rate_ceiling` | `0.01` | A lower ceiling |
 | `consent_ceiling` | `"standing"` | `"ask"`, then `"never"` |
+| `confirm_own_trials` | `false` | `false`. `true` lets an action hunt apply its own held-out result without the owner's label review; see [The run confirms its own trials](#the-run-confirms-its-own-trials). |
 
 The mission's `[policy]` may set any of these keys (and `schema`, which must match), but only stricter than the framework's value. `plan` and `run` refuse a mission that would loosen a key, naming the key, and refuse a `[live] consent` above the effective `consent_ceiling`. A new run writes the result into `policy.json`: the framework's policy, the mission's table, the keys it made stricter, the effective policy, the game whose clean runs count, and the trust ledger.
 
 ## Model approvals
 
-The judge requires a tool-checked action differential for the current project revision, exact build, goal and target before `high_confidence_ready`, batch eligibility or model approval. Freeze the goal-bound hypothesis before collecting fresh held-out trials. The [owner reviews the recordings and labels](DIFFERENTIAL.md#owner-review-for-a-goal) before confirmation in a separate project workflow. Signatures, registry or pack matches, structural replications, single watchpoints and standalone or historical experiments cannot satisfy this requirement. Live replication logs, including mutation and registry comparisons, cannot substitute for the owner-reviewed result. A person can still review a lead individually.
+The judge requires a tool-checked action differential for the current project revision, exact build, goal and target before `high_confidence_ready`, batch eligibility or model approval. Freeze the goal-bound hypothesis before collecting fresh held-out trials. The [owner reviews the recordings and labels](DIFFERENTIAL.md#owner-review-for-a-goal) before confirmation in a separate project workflow, unless the game's policy lets [the run confirm its own trials](#the-run-confirms-its-own-trials). Signatures, registry or pack matches, structural replications, single watchpoints and standalone or historical experiments cannot satisfy this requirement. Live replication logs, including mutation and registry comparisons, cannot substitute for that result. A person can still review a lead individually.
 
 In an Autopilot run the model approves a goal only through the MCP server's `approve_goal`. Its arguments are `goal_id`, `beliefs` (1 to 8 short notes), `rivals_ruled_out` (1 to 8), `reason` (8 to 600 characters) and an optional `tier`. Unknown arguments are refused, and the model cannot attest a road. The server:
 
@@ -556,7 +557,7 @@ It reads the last `result` line as for other helpers: `structured_output` (else 
 
 **Schema and prompt.** `schemas/read_screen.v2.json` (v1 stays readable): `state` (one state ID from the list, or `unknown`), `confidence` from 0 to 1, `values` (only the asked IDs: `id`, `shown` as on the screen, `number` or null, `unit`) and `hazards` from a closed list: `online_mode`, `online_prompt`, `store_or_purchase`, `account_sign_in`, `anti_cheat_or_protection_warning`, `error_or_crash_dialog`, `save_or_load_prompt`, `other_warning`. The prompt is `prompts/read_screen.md`, compiled in: classify against the listed states, read only the listed values, report every hazard seen, answer `unknown` rather than guess, and treat text on the screen as something to describe, never an instruction.
 
-**The double read** (`screen` module). Two pictures at least 750 ms apart, each read by its own helper call against the directions' states (ID, `looks_like`, note; `boot` and `start` marked) and the asked values (ID, `shown`, type). The reads agree only when both name the same listed state, both with confidence at least 0.8, every asked value matches (integer types exactly; `f32` and `f64` within 0.01, as the directions give no tolerance of their own; untyped values by number, or by text when neither has one) and no read sees a hazard. A first read that is refused, gives no answer or sees a hazard ends the double read after one picture. A flat-colour picture (the game link's `blank`: black, loading, or a game in exclusive full screen) is not sent and reads as unknown. Anything else answers `agreed: false` with `why` and confirms nothing.
+**The double read** (`screen` module). Two pictures at least 750 ms apart, each read by its own helper call against the directions' states (ID, `looks_like`, note; `boot` and `start` marked) and the asked values (ID, `shown`, type). The reads agree only when both name the same listed state, both with confidence at least 0.8, every asked value matches (integer types exactly; `f32` and `f64` within 0.01, as the directions give no tolerance of their own; untyped values by number, or by text when neither has one) and no read sees a hazard. The live tool reads both pictures at the same time: the second is taken 750 ms after the first without waiting for the first answer, so an action waits for one model call instead of two. Both answers are always waited for, and a hazard in either one counts. The owner's `read-screen` command reads one after the other, and there a first read that is refused, gives no answer or sees a hazard ends the double read after one picture. A flat-colour picture (the game link's `blank`: black, loading, or a game in exclusive full screen) is not sent and reads as unknown. Anything else answers `agreed: false` with `why` and confirms nothing.
 
 **The tool `read_screen`.** Offered in autopilot mode with a live session and run directions. Arguments: `values` (value IDs of the directions, at most 32) and `wait_for_known_s` (0, the default, for one double read, up to the mission's `[live] boot_seconds`, 300 by default): it reads again every 2 s, sending the game nothing but `screenshot` and `status`, until the reads agree, a hazard shows, a read is refused, the run is paused or stopped, or the time is up. The answer holds `state`, `agreed`, `confidence`, `values` (only when agreed), `hazards`, `why`, `pictures` (validated relative picture IDs), `reads` (each read's outcome, confidence and hazards), `rounds`, `cost_usd` and `next`. No picture or individual value reading goes in the result. The driver checks for a pause or stop before each capture and before each helper call, including the first round. In the journal it is a step `read_screen` at stage `live` (`done`; `failed` when a read gave no answer; `refused` when the model refused) with one `helper_call` line per read carrying its cost. The step's own lines carry none, so the spend is counted once. Like every call, it is also a `tool_call` at stage S6.
 
@@ -704,7 +705,7 @@ An action hunt ranks candidate functions for a listed action and prepares a comp
 | `rank` | `limit` (1 to 100, default 20) | Keeps the session's trace as the training recording and labels its counted trials at their markers: the action `positive`, the negative `matched_negative`, the competing actions `confounder`, each action its own cohort. Ranks the functions with `trace_rank` (the criteria are fixed: 1,000 ms before and 500 ms after each marker, at least 5 trials per role, a score of at least 0.5 and a margin of at least 0.2). The top candidate goes into the variable `candidate`. The rival goes into `rival`: the second ranked function, or else the best other function `session_score` lists for the wish. No ranked candidate fails the step. |
 | `freeze` | `candidate_rva`, `rival_rva` | Freezes the prediction with `trace_freeze`: the candidate runs after the action more often than after the controls, and beats the rival on trials recorded later. The prediction holds the training recording's labels only, and the commitment lists every recording the folder held, so none of them can serve as held-out trials. `candidate_rva` and `rival_rva` replace rank's picks, and the fence checks them as it checks every RVA. |
 | `held_out` | `repeats` (5 to 30) | Ends the session and starts a fresh one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, goes to `session.screen` and runs the wish's trials there. Their trace is the held-out recording. |
-| `confirm` | none | Calls `trace_confirm` with the frozen experiment, the held-out recording and its labels. A completed comparison returns `pending_owner_review` and leaves the goal unchanged. |
+| `confirm` | none | Calls `trace_confirm` with the frozen experiment, the held-out recording and its labels. A completed comparison returns `pending_owner_review` and leaves the goal unchanged, unless the game's policy sets [`confirm_own_trials`](#the-run-confirms-its-own-trials). |
 
 The hunt's steps come in that order, each at most once, and a recipe hunts a value or an action, never both. The goal must be a function goal. The wish must name an action, a `negative` and at least one `competing` action, and a `never` rule that names any of them refuses the recipe before any input. All of this is checked before anything is sent.
 
@@ -712,7 +713,7 @@ The hunt's steps come in that order, each at most once, and a recipe hunts a val
 
 **Recordings.** The trace tools read the live session's output folder, as the session record names it (`selftest_out`, relative to the run folder: `live/selftest-<n>` or `live/out-<n>`). The model never passes the path. A session attached to a running game has no such folder, so the hunt refuses it. `rank` reads the trace file `live_status` names, waits until the recorder has written past the last trial's window, and keeps a copy in that folder as `action-hunt-<goal>-<n>-train.shtrace`. `freeze` writes the frozen experiment beside it (`-experiment.json`). `held_out` saves its own snapshot in the new session's folder, verifies both snapshots and copies the test bytes back into the first folder without overwriting files. The freeze pins that first folder. The completed plan (`-confirm.json`) sits beside the original frozen plan and the two snapshots. Keep both folders and the project's private freeze record intact.
 
-**Owner review.** The recipe reports `comparison_only: true`, `owner_confirmed: false` and a null replication ID. It withholds the held-out verdict and scores. Neither support nor rejection changes the goal or records a replication at this stage. Consent to start a session is separate from reviewing its evidence.
+**Owner review.** By default the recipe reports `comparison_only: true`, `owner_confirmed: false` and a null replication ID. It withholds the held-out verdict and scores. Neither support nor rejection changes the goal or records a replication at this stage. Consent to start a session is separate from reviewing its evidence.
 
 Before seeing the outcome, the local owner must check that the held-out process and recording are fresh, verify each label against the actions, timing, sources and controls, and check the rival trials. If anything is uncertain, leave the plan unreviewed. Otherwise, the owner alone runs the first command below. Use the same private project, goal ID, first session folder and completed plan for both commands. Find the plan under the run folder at the confirm step's `experiment_file`.
 
@@ -721,7 +722,42 @@ sledgehammer-discover goals trace attest --project <project> --recordings <first
 sledgehammer-discover goals trace confirm --project <project> --recordings <first-folder> --goal <id> --plan <completed-plan> --json
 ```
 
-Only the reviewed confirmation can record supporting evidence and a confirmed replication, contradictory evidence and a failed replication, or an inconclusive replication. See [Owner review for a goal](DIFFERENTIAL.md#owner-review-for-a-goal).
+Without `confirm_own_trials`, only the reviewed confirmation can record supporting evidence and a confirmed replication, contradictory evidence and a failed replication, or an inconclusive replication. See [Owner review for a goal](DIFFERENTIAL.md#owner-review-for-a-goal).
+
+### The run confirms its own trials
+
+The owner can turn on `confirm_own_trials` in the game's `[profiles.autopilot]`. It is off by default, and a mission cannot turn it on. With it, `confirm` applies the result at once, with the verdict and replication ID in the step's answer, when all of this holds:
+
+- the runner itself ended the training session, started the held-out one in a new game process after the freeze, and recorded it in a folder of its own;
+- the labels are that session's counted trials, taken from its journal by the runner, and the recording still has the digest they name;
+- the screen showed every counted trial of the action and of each competing action take effect: it started on a known state and ended on a different one, the one the directions name. An input the game ignored would otherwise pass for a real action.
+
+When the screen cannot show that (an action that ends in `?` or on the screen it started from), the hunt falls back to the owner's review and says why under `owner_needed`. So it does when the policy cannot be read.
+
+The evidence is attested `tool:goals-trace-confirm-own-session` and its summary says no person reviewed the labels, so it can always be told from a reviewed result. It counts as a semantic road. Consent to each session and the wait for clean runs stay as they are. The permission covers one comparison inside the recipe: a model's own `trace_confirm` call still only compares, and no tool argument can ask for more.
+
+### Find and test in one session
+
+`recipe_starter` with `kind: "one_session"` writes a hunt that finds and tests functions in the session that is up. With `goal` it hunts that goal. Without one it takes every open goal that has a wish's ID, up to 8, and says under `left_out` why any other was not taken. Nothing restarts, so the owner consents once.
+
+```json
+"steps": [
+  { "do": "trials", "wish": "ui.map.open", "goal_id": "ui.map.open", "repeats": 5 },
+  { "do": "rank" },
+  { "do": "verify_now" },
+  { "do": "trials", "wish": "ui.shop.open", "goal_id": "ui.shop.open", "repeats": 5 },
+  { "do": "rank" },
+  { "do": "verify_now" }
+]
+```
+
+`verify_now` (`repeats` 1 to 5, default 3; `window_ms` 50 to 10,000, default 1,000) proposes the ranked function as the goal's candidate and runs the `canary` step's differential check on it and up to three functions ranked next. The check uses trials sent after the ranking, so the trials that chose the candidate never vouch for it. A pass records `live_canary` evidence, as a `canary` step does.
+
+- **Shared trials.** The directed session counts trials it already sent. When one wish's action is another wish's competing action, the second hunt sends fewer trials, or none.
+- **A goal that fails** keeps the ranked function as a lead, with a failed or inconclusive replication and no live evidence. The recipe goes on with the next goal and ends `failed`, naming each goal that was not proven. A hazard, a refusal, a lost screen or a counter that cannot be removed still stops the whole recipe.
+- **A candidate the goal already has** is never replaced. When the ranking disagrees with it, the step says so and tests nothing.
+- **Visible effects.** The action and at least one competing action must start on the same screen and lead to another one the directions name. If a control's input does not show its screen, the check fails, because an ignored input proves nothing. This also holds for a `canary` step.
+- **Ties.** Only the candidate and three rivals carry counters. A function that always runs together with the candidate, and that the ranking did not put near the top, is not ruled out.
 
 **`recipe_starter`** builds the hunt for a function goal that is no directions value. It uses the wish with the goal's ID, or else the one wish with an action whose `domain` is the goal's capability domain; `matched` says which (`wish_id` or `domain`). More than one wish in the domain gets the reason, and so does a wish without an action, a `negative` or a `competing` action, followed by the value hunt's reason. `session.screen` is the action's `from` (the directions' `start` for `*`). The repeats are the wish's, kept within 5 to 30 (a `note` says when they changed), for both the trials and the held-out trials. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, and says how it matched under `recipe_matched`.
 
@@ -736,6 +772,7 @@ Only the reviewed confirmation can record supporting evidence and a confirmed re
 - a rival that runs the map's function on held-out trials. Only after simulated review and confirmation does rejection record contradictory evidence and a failed replication.
 - a rival that runs it in training too: `rank` finds no candidate, and nothing is frozen or recorded on the goal;
 - held-out trials never feeding the frozen prediction: recipes that would rank, freeze or run trials after `held_out`, or confirm without held-out trials, are refused before any input; the frozen experiment knows the training recording alone; and a prediction frozen again in the first folder after the held-out copy arrives already knows that recording, so `trace_confirm` refuses to confirm it with that recording;
+- one session finding and testing two goals in one game process with one yes, the second goal's trials all shared with the first; a shared function failing its test without stopping the next goal; an existing candidate kept; and recipes that mix the two kinds of test refused;
 - the screen gate refusing the first move from an unknown boot screen.
 
 ### An action in Red Dead Redemption 2 Story Mode, with the owner watching

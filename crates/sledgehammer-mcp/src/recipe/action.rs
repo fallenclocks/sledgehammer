@@ -22,9 +22,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sledgehammer_autopilot::action_hunt::{
-    criteria, prediction, role_of, AFTER_MS, BEFORE_MS, DEFAULT_RANK_LIMIT, FILE_PREFIX, MIN_TRIALS,
+    criteria, live_check, prediction, role_of, FnRva, AFTER_MS, BEFORE_MS, DEFAULT_RANK_LIMIT,
+    FILE_PREFIX, MIN_TRIALS,
 };
-use sledgehammer_autopilot::recipe::{Recipe, Step};
+use sledgehammer_autopilot::recipe::{CanaryMode, Recipe, Step, MAX_CANARIES};
 use sledgehammer_autopilot::screen::UNKNOWN;
 use sledgehammer_discover::goals::GoalStatus;
 use sledgehammer_discover::goals_ops::parse_rva_value;
@@ -33,8 +34,9 @@ use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::run_directions::{Wish, UNKNOWN_STATE};
 use sledgehammer_trace::Trace;
 
+use super::canary::{measured_against, CanaryParams};
 use super::{Runner, Stop};
-use crate::directed::marker_times;
+use crate::directed::{marker_times, TrialRecord};
 use crate::LEAD_MS;
 
 /// How many times `rank` and `held_out` read the trace for one that reaches past the last
@@ -54,7 +56,25 @@ pub(super) struct Hunt {
     rival: Option<u32>,
     frozen: Option<Value>,
     test: Option<Recording>,
+    /// Why the held-out trials cannot be confirmed without the owner, if they cannot.
+    unseen: Option<String>,
     pub(super) pending_review: bool,
+    /// The comparison was applied to the goal: its verdict.
+    pub(super) applied: Option<String>,
+    /// The goal the current trials hunt, when not the recipe's.
+    goal: Option<String>,
+    /// The functions ranked after the candidate, best first.
+    others: Vec<u32>,
+    /// Why the current trials gave `verify_now` nothing to test.
+    no_candidate: Option<String>,
+    /// In a one-session hunt: each goal tested, and why it was not proven, if it was not.
+    tested: Vec<(String, Option<String>)>,
+}
+
+/// What `verify_now` found.
+struct Tested {
+    found: Value,
+    unproven: Option<String>,
 }
 
 /// A recording the trace tools read: a copy of a session's trace in that session's output
@@ -179,6 +199,30 @@ fn pending_comparison(r: &Value, goal: &str, plan: &str) -> Result<Value, Stop> 
     }))
 }
 
+// A comparison applied from the run's own trials. The outcome is on the goal by now, so the
+// verdict may be told.
+fn applied_comparison(r: &Value, goal: &str, plan: &str) -> Result<(Value, String), Stop> {
+    let invalid = || Stop::failed("expected a comparison applied from the run's own trials");
+    let verdict = r["verdict"]
+        .as_str()
+        .filter(|v| matches!(*v, "supported" | "rejected" | "insufficient_evidence"))
+        .ok_or_else(invalid)?;
+    if r["goal_id"] != goal || r["comparison_only"] != false || !r["replication_id"].is_string() {
+        return Err(invalid());
+    }
+    let status: GoalStatus = serde_json::from_value(r["status"].clone()).map_err(|_| invalid())?;
+    let found = json!({
+        "comparison_only": false,
+        "owner_confirmed": r["owner_confirmed"] == true,
+        "labels_from": "session_journal",
+        "verdict": verdict,
+        "replication_id": r["replication_id"],
+        "goal_status": status.as_str(),
+        "experiment_file": plan,
+    });
+    Ok((found, verdict.to_owned()))
+}
+
 fn save_plan(path: &Path, plan: &Value) -> Result<(), Stop> {
     let bytes = serde_json::to_vec_pretty(&ExperimentFile::of(plan))
         .map_err(|e| Stop::failed(e.to_string()))?;
@@ -251,9 +295,34 @@ fn free_stem(dir: &Path, goal: &str) -> Result<String, Stop> {
 }
 
 /// What the answer says next, for a recipe that hunts an action.
-pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
+pub(super) fn next_words(
+    recipe: &Recipe,
+    word: &str,
+    applied: Option<&str>,
+) -> Option<&'static str> {
     if !recipe.hunts_action() {
         return None;
+    }
+    if recipe.verifies_now() {
+        return match word {
+            "done" => Some("every goal the recipe tested was seen running live in this session; judge_goal shows where each stands"),
+            "failed" => Some("the verify_now steps say which goals were proven, and those keep their evidence; for the others change the recipe (more repeats, another wish) or use the held-out hunt"),
+            _ => None,
+        };
+    }
+    if word == "done" {
+        match applied {
+            Some("supported") => {
+                return Some("the held-out trials support the candidate and the goal has the evidence; judge_goal shows where it stands")
+            }
+            Some("rejected") => {
+                return Some("the held-out trials rejected the candidate and the goal keeps that as contradictory evidence: do not approve it; hunt again with another candidate_rva or wish")
+            }
+            Some(_) => {
+                return Some("the held-out trials decide nothing: run the hunt again with more repeats")
+            }
+            None => {}
+        }
     }
     match word {
         "pending_owner_review" => Some(
@@ -269,11 +338,35 @@ pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
     }
 }
 
+/// The first counted trial whose effect the screen did not show, in words. An input the game
+/// ignored looks like a real action in the journal, so the run vouches only for actions that
+/// visibly moved the game to the state the directions name. The idle negative has no effect
+/// to show.
+fn unseen_trial(w: &Wish, trials: &[TrialRecord]) -> Option<String> {
+    trials
+        .iter()
+        .filter(|t| t.counted && !t.voided)
+        .filter(|t| w.action.as_ref() == Some(&t.action) || w.competing.contains(&t.action))
+        .find(|t| {
+            t.expected == UNKNOWN_STATE
+                || t.saw.as_ref() != Some(&t.expected)
+                || t.from.as_ref().is_none_or(|from| *from == t.expected)
+        })
+        .map(|t| format!("the screen does not show that {} took effect", t.action))
+}
+
 impl Runner<'_> {
     /// One step of the action hunt; what it found goes to the step log.
     pub(super) fn hunt_step(&mut self, path: &str, s: &Step) -> Result<(), Stop> {
         let found = match s {
-            Step::Trials { wish, repeats } => self.trials(wish, *repeats)?,
+            Step::Trials {
+                wish,
+                repeats,
+                goal_id,
+            } => {
+                self.hunt.goal.clone_from(goal_id);
+                self.trials(wish, *repeats)?
+            }
             Step::Rank { limit } => self.rank(limit.unwrap_or(DEFAULT_RANK_LIMIT))?,
             Step::Freeze {
                 candidate_rva,
@@ -281,9 +374,158 @@ impl Runner<'_> {
             } => self.freeze(candidate_rva.map(|r| r.0), rival_rva.map(|r| r.0))?,
             Step::HeldOut { repeats } => self.held_out(*repeats)?,
             Step::Confirm {} => self.confirm_hunt()?,
+            Step::VerifyNow { repeats, window_ms } => {
+                let t = self.verify_now(path, s, *repeats, *window_ms)?;
+                self.hunt.tested.push((self.hunted_goal(), t.unproven));
+                t.found
+            }
             _ => return Err(Stop::failed("not a step of the action hunt")),
         };
         self.note(path, s, found);
+        Ok(())
+    }
+
+    /// The goal the current step is about.
+    pub(super) fn hunted_goal(&self) -> String {
+        self.hunt
+            .goal
+            .clone()
+            .unwrap_or_else(|| self.recipe.goal.clone())
+    }
+
+    /// A one-session hunt goes on to the next goal when one is not proven; this is where
+    /// the recipe says so.
+    pub(super) fn unproven(&self) -> Result<(), Stop> {
+        let not: Vec<String> = self
+            .hunt
+            .tested
+            .iter()
+            .filter_map(|(goal, why)| why.as_ref().map(|why| format!("{goal}: {why}")))
+            .collect();
+        if not.is_empty() {
+            return Ok(());
+        }
+        Err(Stop::failed(format!(
+            "{} of {} goals were not proven ({})",
+            not.len(),
+            self.hunt.tested.len(),
+            not.join("; ")
+        )))
+    }
+
+    /// `verify_now`: the ranked function becomes the goal's candidate and is tested in this
+    /// session by the `canary` step's own check, against the functions ranked next. Its
+    /// trials are sent after the ranking, so what chose the candidate never vouches for it.
+    /// A goal that already has another candidate keeps it.
+    fn verify_now(
+        &mut self,
+        path: &str,
+        s: &Step,
+        repeats: Option<u32>,
+        window_ms: Option<u64>,
+    ) -> Result<Tested, Stop> {
+        let unproven = |why: String| Tested {
+            found: json!({ "proven": false, "why": why }),
+            unproven: Some(why),
+        };
+        if let Some(why) = self.hunt.no_candidate.clone() {
+            return Ok(unproven(why));
+        }
+        let (Some(w), Some(candidate)) = (self.hunt.wish.clone(), self.hunt.candidate) else {
+            return Err(Stop::failed("nothing is ranked: rank comes first"));
+        };
+        let goal = self.hunted_goal();
+        let check = live_check(&w.id, &self.d, &self.never).map_err(Stop::failed)?;
+        self.server
+            .workspace
+            .reload_goals()
+            .map_err(|e| Stop::failed(format!("cannot reload goals.json: {e}")))?;
+        let has = self
+            .server
+            .workspace
+            .catalog_mut()
+            .get(&goal)
+            .and_then(|g| g.candidate.as_ref())
+            .and_then(|c| c.rva);
+        match has {
+            Some(rva) if rva == candidate => {}
+            Some(rva) => {
+                return Ok(unproven(format!(
+                    "the goal's candidate is {}, and the live trials rank {} first: nothing was replaced or tested; propose_candidate decides which one to test",
+                    hex(rva),
+                    hex(candidate)
+                )))
+            }
+            None => self.propose_ranked(&goal, &w, candidate)?,
+        }
+        let rivals: Vec<FnRva> = self
+            .hunt
+            .others
+            .iter()
+            .take(MAX_CANARIES - 1)
+            .map(|&r| FnRva(r))
+            .collect();
+        let params = CanaryParams {
+            goal_id: Some(&goal),
+            candidate_rva: Some(FnRva(candidate)),
+            rivals: &rivals,
+            mode: CanaryMode::Differential,
+            action: Some(&check.action),
+            after_action: None,
+            competing: &check.competing,
+            expect_screen: Some(&check.shows),
+            repeats,
+            window_ms,
+            min_hits: None,
+            max_hits: None,
+            home: Some(&check.home),
+        };
+        match self.canary(path, s, &params) {
+            Ok(mut found) => {
+                found["proven"] = json!(true);
+                Ok(Tested {
+                    found,
+                    unproven: None,
+                })
+            }
+            Err(stop) if !stop.refused && measured_against(self.canary_word) => {
+                Ok(unproven(stop.why))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// Proposes the ranked function as the goal's candidate, as the model would with
+    /// `propose_candidate`: a lead, with the ranking as its cited evidence.
+    fn propose_ranked(&mut self, goal: &str, w: &Wish, candidate: u32) -> Result<(), Stop> {
+        let action = w.action.as_deref().unwrap_or("the action");
+        let rivals = self
+            .hunt
+            .others
+            .iter()
+            .take(MAX_CANARIES - 1)
+            .map(|&r| hex(r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.call(
+            "propose_candidate",
+            &json!({
+                "goal_id": goal,
+                "kind": "function",
+                "rva": hex(candidate),
+                "counterevidence": format!(
+                    "Live trials rank rival functions {rivals} below it; one that only {action} reaches as well would tie, so the execution canary tests them side by side next."
+                ),
+                "evidence": [{
+                    "kind": "ai_proposal",
+                    "summary": format!(
+                        "Ranked first after {action} against {} in live trials; not tested yet.",
+                        hunted(w)[1..].join(", ")
+                    ),
+                    "source_ref": format!("fn:0x{candidate:08X}"),
+                }],
+            }),
+        )?;
         Ok(())
     }
 
@@ -297,6 +539,9 @@ impl Runner<'_> {
         let repeats = repeats.unwrap_or(w.repeats);
         let found = self.run_trials(&w, repeats)?;
         self.hunt.wish = Some(w);
+        self.hunt.candidate = None;
+        self.hunt.others.clear();
+        self.hunt.no_candidate = None;
         Ok(found)
     }
 
@@ -435,7 +680,7 @@ impl Runner<'_> {
             .wish
             .clone()
             .ok_or_else(|| Stop::failed("no trials ran: a trials step comes first"))?;
-        let goal = self.recipe.goal.clone();
+        let goal = self.hunted_goal();
         let train = self.record(&w, "train")?;
         let plan = json!({
             "schema": 1,
@@ -481,7 +726,7 @@ impl Runner<'_> {
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            return Err(Stop::failed(format!(
+            let why = format!(
                 "trace_rank found {verdict}{} on the training trials: no function ran after {} that did not run after its controls as well",
                 if reasons.is_empty() {
                     String::new()
@@ -489,11 +734,34 @@ impl Runner<'_> {
                     format!(" ({})", reasons.join(", "))
                 },
                 w.action.as_deref().unwrap_or("the action")
-            )));
+            );
+            if !self.recipe.verifies_now() {
+                return Err(Stop::failed(why));
+            }
+            // The other goals of a one-session hunt still get their turn.
+            let found = json!({ "recording": train.found(), "verdict": verdict, "why": why });
+            self.hunt.no_candidate = Some(why);
+            return Ok(found);
         };
-        let (rival, from) = match rows.get(1).and_then(rva_of) {
-            Some(r) => (r, "ranking"),
-            None => (self.strongest_other(&w, candidate)?, "session_score"),
+        let mut others: Vec<u32> = rows
+            .iter()
+            .skip(1)
+            .filter_map(rva_of)
+            .filter(|&r| r != candidate)
+            .collect();
+        let (rival, from) = match others.first() {
+            Some(&r) => (r, "ranking"),
+            None => match self.strongest_other(&w, candidate) {
+                Ok(r) => {
+                    others.push(r);
+                    (r, "session_score")
+                }
+                Err(stop) if self.recipe.verifies_now() && !stop.refused => {
+                    self.hunt.no_candidate = Some(stop.why.clone());
+                    return Ok(json!({ "recording": train.found(), "why": stop.why }));
+                }
+                Err(stop) => return Err(stop),
+            },
         };
         self.vars.insert("candidate".into(), f64::from(candidate));
         self.vars.insert("rival".into(), f64::from(rival));
@@ -517,6 +785,7 @@ impl Runner<'_> {
         self.hunt.plan = Some(plan);
         self.hunt.candidate = Some(candidate);
         self.hunt.rival = Some(rival);
+        self.hunt.others = others;
         Ok(found)
     }
 
@@ -687,11 +956,14 @@ impl Runner<'_> {
             "recording": test.found(),
             "held_out_copy": format!("{}/{copy}", train.rel),
         });
+        self.hunt.unseen = unseen_trial(&w, &self.directed_trials()?);
         self.hunt.test = Some(test);
         Ok(found)
     }
 
-    /// Keep the owner blind to the comparison until the labels have been reviewed.
+    /// Applies the comparison when the game's policy lets the run confirm its own trials and
+    /// the screen showed each one. Otherwise the owner reviews the labels, and stays blind to
+    /// the comparison until then.
     fn confirm_hunt(&mut self) -> Result<Value, Stop> {
         let (Some(train), Some(mut experiment), Some(test)) =
             (&self.hunt.train, self.hunt.frozen.clone(), &self.hunt.test)
@@ -710,8 +982,26 @@ impl Runner<'_> {
             "recordings_dir": arg_path(&train.dir)?,
             "plan": experiment,
         });
+        // An unreadable policy leaves the review to the owner.
+        let own = self
+            .server
+            .autopilot
+            .as_ref()
+            .and_then(|mode| mode.policy().ok())
+            .is_some_and(|p| p.effective.confirm_own_trials);
+        if own && self.hunt.unseen.is_none() {
+            self.server.own_trials = Some(args["plan"].clone());
+            let r = self.call("trace_confirm", &args);
+            self.server.own_trials = None;
+            let (found, verdict) = applied_comparison(&r?, &self.recipe.goal, &plan)?;
+            self.hunt.applied = Some(verdict);
+            return Ok(found);
+        }
         let r = self.call("trace_confirm", &args)?;
-        let pending = pending_comparison(&r, &self.recipe.goal, &plan)?;
+        let mut pending = pending_comparison(&r, &self.recipe.goal, &plan)?;
+        if let Some(why) = self.hunt.unseen.as_ref().filter(|_| own) {
+            pending["owner_needed"] = json!(why);
+        }
         self.hunt.pending_review = true;
         Ok(pending)
     }
@@ -723,7 +1013,7 @@ impl Runner<'_> {
         let (bytes, trace) = self.trace_now()?;
         let sha256 = file_sha256(&bytes);
         let labels = self.labels(w, &trace, &sha256)?;
-        let stem = free_stem(&dir, &self.recipe.goal)?;
+        let stem = free_stem(&dir, &self.hunted_goal())?;
         let file = format!("{stem}-{what}.shtrace");
         save_new(&dir.join(&file), &bytes)?;
         Ok(Recording {
@@ -819,7 +1109,7 @@ impl Runner<'_> {
     }
 
     /// Every action the directed session sent so far.
-    fn directed_trials(&self) -> Result<Vec<crate::directed::TrialRecord>, Stop> {
+    fn directed_trials(&self) -> Result<Vec<TrialRecord>, Stop> {
         self.server
             .live_session
             .as_ref()
@@ -909,6 +1199,44 @@ mod tests {
             "owner_confirmed": false, "replication_id": null, "verified": null,
             "verdict": "supported", "evaluation": {"private": "do not forward"}
         })
+    }
+
+    #[test]
+    fn a_run_vouches_only_for_actions_the_screen_showed() {
+        let w: Wish = serde_json::from_value(json!({
+            "id": "ui.map.open", "action": "map.open", "negative": "idle",
+            "competing": ["shop.open"], "note": "",
+        }))
+        .unwrap();
+        let trial = |action: &str, from: Value, expected: &str, saw: Value| -> TrialRecord {
+            serde_json::from_value(json!({
+                "n": 0, "action": action, "from": from, "expected": expected, "t_ms": 0,
+                "completed": true, "paused_ms": 0, "refused_clicks": 0, "picture": null,
+                "saw": saw, "verdict": null, "counted": true,
+            }))
+            .unwrap()
+        };
+        let good = [
+            trial("map.open", json!("hud"), "map", json!("map")),
+            trial("shop.open", json!("hud"), "shop", json!("shop")),
+            trial("idle", json!("hud"), "hud", json!("hud")),
+        ];
+        assert_eq!(unseen_trial(&w, &good), None);
+        for bad in [
+            trial("map.open", json!("hud"), UNKNOWN_STATE, json!("map")),
+            trial("map.open", json!("hud"), "hud", json!("hud")),
+            trial("map.open", Value::Null, "map", json!("map")),
+            trial("shop.open", json!("hud"), "shop", Value::Null),
+        ] {
+            let action = bad.action.clone();
+            let mut trials = good.to_vec();
+            trials.push(bad);
+            let why = unseen_trial(&w, &trials).unwrap();
+            assert!(why.contains(&action), "{why}");
+            // A trial that is no label is no reason either.
+            trials.last_mut().unwrap().counted = false;
+            assert_eq!(unseen_trial(&w, &trials), None);
+        }
     }
 
     #[test]

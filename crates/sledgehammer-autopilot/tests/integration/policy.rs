@@ -140,6 +140,7 @@ fn plan_and_run_refuse_a_mission_that_loosens_any_key() {
             "breadth_wrong_rate_ceiling",
         ),
         ("consent_ceiling = \"standing\"", "consent_ceiling"),
+        ("confirm_own_trials = true", "confirm_own_trials"),
     ] {
         let w = world(FRAMEWORK, &format!("[policy]\n{table}\n"));
         for command in ["plan", "run"] {

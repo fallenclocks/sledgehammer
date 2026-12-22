@@ -337,6 +337,12 @@ pub fn sim_directions(opts: &SimOptions) -> Value {
         ] {
             push(&mut d["actions"], a);
         }
+        if opts.shop_wish {
+            let shop = &mut d["wishes"][0];
+            shop["repeats"] = json!(5);
+            shop["negative"] = json!("idle");
+            shop["competing"] = json!(["map.open"]);
+        }
         push(
             &mut d["wishes"],
             json!({
@@ -461,6 +467,11 @@ pub struct SimOptions {
     pub anti_cheat: bool,
     /// The mission asks for the user-input guard (`[settings] input_pause = true`).
     pub input_pause: bool,
+    /// The game's framework policy sets `confirm_own_trials`.
+    pub own_trials: bool,
+    /// With `action_trace`: the shop's wish has its controls too (negative `idle`,
+    /// competing `map.open`), so both wishes can be hunted.
+    pub shop_wish: bool,
 }
 
 impl Default for SimOptions {
@@ -477,6 +488,8 @@ impl Default for SimOptions {
             plain_names: false,
             anti_cheat: false,
             input_pause: false,
+            own_trials: false,
+            shop_wish: false,
         }
     }
 }
@@ -591,6 +604,8 @@ pub struct SimState {
     canary_primed: bool,
     /// Extra `(action, rva)` hits injected during `play` for testing rival ties / shared dispatchers.
     pub canary_extra_runs: Vec<(String, u32)>,
+    /// An action whose input the game ignores.
+    pub deaf_to: Option<&'static str>,
     /// Hits added to each armed `exe.background` function on each post-window `canary_read`.
     pub canary_background_hits: u64,
     /// When true, `canary_disarm` fails to confirm disarm (tests stop-flag latch).
@@ -660,6 +675,7 @@ impl SimState {
             canary_hits: std::collections::BTreeMap::new(),
             canary_primed: false,
             canary_extra_runs: Vec::new(),
+            deaf_to: None,
             canary_background_hits: 60,
             canary_disarm_fails: false,
             canary_hazard_on_play: false,
@@ -1008,7 +1024,9 @@ impl SimState {
                     action.clone()
                 });
                 let started = self.clock;
-                let took = if !action.is_empty() {
+                let took = if self.deaf_to == Some(action.as_str()) {
+                    None
+                } else if !action.is_empty() {
                     effect(&action, self.screen)
                 } else {
                     match (pressed.to_ascii_uppercase().as_str(), self.screen) {
@@ -1740,10 +1758,28 @@ impl SimWorld {
         } else {
             format!("\n[settings]\n{settings_lines}")
         };
+        let framework = if opts.own_trials {
+            let fw = root.join("fw");
+            fs::create_dir_all(&fw).unwrap();
+            fs::write(
+                fw.join("sledgehammer.toml"),
+                format!(
+                    "schema = 1\nid = \"sim-ext\"\nname = \"Sim EXT\"\n\n[[profiles]]\nid = \"sim\"\ntitle = \"Sim\"\nexe = {:?}\n\n[profiles.autopilot]\nschema = \"sledgehammer.autopilot-policy/1\"\nconfirm_own_trials = true\n",
+                    exe_path.file_name().unwrap().to_str().unwrap()
+                ),
+            )
+            .unwrap();
+            format!(
+                "framework = {:?}\nprofile = \"sim\"\n",
+                fw.to_str().unwrap()
+            )
+        } else {
+            String::new()
+        };
         fs::write(
             root.join("autopilot.toml"),
             format!(
-                "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n\n[model]\nbackend = \"claude-code\"\nclaude = {:?}\n\n[live]\nconsent = \"ask\"\nlauncher = {:?}\nsave_dirs = [\"{{Documents}}/Saves\"]\nask_wait_seconds = 5\n{boot}{settings}",
+                "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n{framework}\n[model]\nbackend = \"claude-code\"\nclaude = {:?}\n\n[live]\nconsent = \"ask\"\nlauncher = {:?}\nsave_dirs = [\"{{Documents}}/Saves\"]\nask_wait_seconds = 5\n{boot}{settings}",
                 exe_path.to_str().unwrap(),
                 project.to_str().unwrap(),
                 fake_claude().to_str().unwrap(),

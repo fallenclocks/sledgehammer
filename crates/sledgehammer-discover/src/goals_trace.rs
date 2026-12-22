@@ -642,6 +642,50 @@ pub fn trace_confirm(
     frozen_test_bytes: &[u8],
     auto_sig: bool,
 ) -> Result<Value, String> {
+    confirm(
+        ws,
+        recordings_dir,
+        goal_id,
+        frozen_test_bytes,
+        auto_sig,
+        false,
+    )
+}
+
+/// [`trace_confirm`] for trials the caller itself ran: applies the comparison without an
+/// owner's review, attested [`tool_names::TRACE_CONFIRM_OWN`].
+///
+/// Only the action hunt calls it, for a held-out session it started in a new game process
+/// after the freeze and labelled from that session's journal, under a policy with
+/// `confirm_own_trials`. Never call it for recordings or labels a caller supplies.
+///
+/// # Errors
+/// As [`trace_confirm`].
+pub fn trace_confirm_own_session(
+    ws: &mut GoalWorkspace,
+    recordings_dir: &Path,
+    goal_id: &str,
+    frozen_test_bytes: &[u8],
+    auto_sig: bool,
+) -> Result<Value, String> {
+    confirm(
+        ws,
+        recordings_dir,
+        goal_id,
+        frozen_test_bytes,
+        auto_sig,
+        true,
+    )
+}
+
+fn confirm(
+    ws: &mut GoalWorkspace,
+    recordings_dir: &Path,
+    goal_id: &str,
+    frozen_test_bytes: &[u8],
+    auto_sig: bool,
+    own_session: bool,
+) -> Result<Value, String> {
     ws.reload_goals()?;
     let build = ws.build().to_owned();
     let revision = ws.revision().to_owned();
@@ -653,7 +697,8 @@ pub fn trace_confirm(
         .clone();
 
     let (eval, review) = prepare_review(ws, recordings_dir, goal_id, frozen_test_bytes)?;
-    if !review.matches(&project_dir)? {
+    let owner_confirmed = review.matches(&project_dir)?;
+    if !owner_confirmed && !own_session {
         return Ok(json!({
             "goal_id": goal.id, "build": build, "redacted": ws.redact(),
             "verdict": eval["verdict"], "status": goal.status.as_str(),
@@ -707,8 +752,15 @@ pub fn trace_confirm(
     let source_ref = format!("fn:0x{cand_rva:08X}");
     // This code path evaluated the frozen experiment on held-out recordings, so it attests the
     // evidence and the replication it logs.
-    let attested_by =
-        Attestation::tool(tool_names::TRACE_CONFIRM_BOUND, env!("CARGO_PKG_VERSION"))?;
+    let (tool, labels_note) = if owner_confirmed {
+        (tool_names::TRACE_CONFIRM_BOUND, "")
+    } else {
+        (
+            tool_names::TRACE_CONFIRM_OWN,
+            " Labels come from the run's own session journal; no person reviewed them.",
+        )
+    };
+    let attested_by = Attestation::tool(tool, env!("CARGO_PKG_VERSION"))?;
     let mut verified_res = None;
     let updated_status;
     let rep_outcome;
@@ -775,7 +827,7 @@ pub fn trace_confirm(
                 .map(|c| format!(" [commitment {c}]"))
                 .unwrap_or_default();
             let summary = format!(
-                "Held-out differential trace supported 0x{cand_rva:X} over rival 0x{rival_rva:X} (test score {cand_score:.2} vs {rival_score:.2}, margin {test_margin:+.2}){commit_note}."
+                "Held-out differential trace supported 0x{cand_rva:X} over rival 0x{rival_rva:X} (test score {cand_score:.2} vs {rival_score:.2}, margin {test_margin:+.2}){commit_note}.{labels_note}"
             );
             let ev = EvidenceItem {
                 id: format!("trace-heldout:{}:0x{:X}", goal.id, cand_rva),
@@ -815,7 +867,7 @@ pub fn trace_confirm(
                 reasons.join(", ")
             };
             let summary = format!(
-                "Held-out differential trace REJECTED 0x{cand_rva:X} against rival 0x{rival_rva:X} (test score {cand_score:.2} vs {rival_score:.2}, margin {test_margin:+.2}; {reason_str})."
+                "Held-out differential trace REJECTED 0x{cand_rva:X} against rival 0x{rival_rva:X} (test score {cand_score:.2} vs {rival_score:.2}, margin {test_margin:+.2}; {reason_str}).{labels_note}"
             );
             let ev = EvidenceItem {
                 id: format!("trace-rejected:{}:0x{:X}", goal.id, cand_rva),
@@ -850,7 +902,7 @@ pub fn trace_confirm(
             updated_status = goal.status;
             rep_outcome = ReplicationOutcome::Inconclusive;
             rep_summary = format!(
-                "Held-out differential trace inconclusive for 0x{cand_rva:X} vs 0x{rival_rva:X}: {reason_str}."
+                "Held-out differential trace inconclusive for 0x{cand_rva:X} vs 0x{rival_rva:X}: {reason_str}.{labels_note}"
             );
             suggested_test = Some(format!(
                 "Collect additional held-out test trials for '{}' addressing: {reason_str}.",
@@ -897,7 +949,7 @@ pub fn trace_confirm(
         "rival_rva": format!("0x{rival_rva:X}"),
         "rival_label": ws.label_for_rva(rival_rva),
         "status": updated_status.as_str(),
-        "owner_confirmed": true, "comparison_only": false, "next_step": null,
+        "owner_confirmed": owner_confirmed, "comparison_only": false, "next_step": null,
         "verified": verified_res,
         "replication_id": rep_id,
         "evaluation": evaluation_for_output(&eval, ws.redact()),

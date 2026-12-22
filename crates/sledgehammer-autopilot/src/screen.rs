@@ -573,6 +573,15 @@ pub trait Eyes {
     /// model problem is an answer of its own.
     fn read(&mut self, ask: &Ask, picture: &Picture) -> Result<HelperAnswer, String>;
 
+    /// Starts reading a picture without waiting for the answer, which [`Eyes::read`] for the
+    /// same picture then waits for. `false` when these eyes read one picture at a time.
+    ///
+    /// # Errors
+    /// As [`Eyes::read`].
+    fn read_ahead(&mut self, _ask: &Ask, _picture: &Picture) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Asked before each capture and helper dispatch. An error ends the wait with the
     /// reason (the run's stop rules, the owner's flags).
     ///
@@ -602,6 +611,11 @@ pub fn read_once(ask: &Ask, eyes: &mut dyn Eyes, picture: &Picture) -> Result<Pi
         });
     }
     eyes.keep_waiting()?;
+    collect(ask, eyes, picture)
+}
+
+/// Waits for the helper's answer to one picture.
+fn collect(ask: &Ask, eyes: &mut dyn Eyes, picture: &Picture) -> Result<PictureRead, String> {
     let answer = eyes
         .read(ask, picture)
         .map_err(|_| "the screen helper call failed")?;
@@ -665,6 +679,10 @@ impl DoubleRead {
 /// Takes a picture, reads it, then (unless the first read was refused, gave no answer or
 /// saw a hazard) takes a second at least [`MIN_GAP`] after the first and reads it too.
 ///
+/// Eyes that can [`Eyes::read_ahead`] read both pictures at the same time: the second is
+/// taken [`MIN_GAP`] after the first, whatever the first read is about to say. Both answers
+/// are always waited for, so a hazard either of them saw is never lost.
+///
 /// # Errors
 /// A picture cannot be taken, or [`Eyes::read`] failed.
 pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String> {
@@ -672,6 +690,52 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
     let first = eyes.shoot().map_err(|_| "screen capture failed")?;
     let taken = Instant::now();
     let taken_ms = eyes.clock().map(Clock::now_ms);
+    if !first.blank {
+        eyes.keep_waiting()?;
+        if eyes
+            .read_ahead(ask, &first)
+            .map_err(|_| "the screen helper call failed")?
+        {
+            let second = second_picture(eyes, taken, taken_ms).and_then(|p| {
+                if !p.blank {
+                    eyes.read_ahead(ask, &p)
+                        .map_err(|_| "the screen helper call failed")?;
+                }
+                Ok(p)
+            });
+            let read = collect(ask, eyes, &first);
+            let second = match second {
+                Ok(p) => p,
+                Err(e) => {
+                    // The game may be gone. What the first picture showed still counts when
+                    // it needed no second one, such as a hazard.
+                    let read = read?;
+                    if read.goes_on() {
+                        return Err(e);
+                    }
+                    let reads = vec![read];
+                    let verdict = judge(ask, &reads);
+                    return Ok(DoubleRead {
+                        reads,
+                        verdict,
+                        latest: first,
+                    });
+                }
+            };
+            let again = if second.blank {
+                read_once(ask, eyes, &second)
+            } else {
+                collect(ask, eyes, &second)
+            };
+            let reads = vec![read?, again?];
+            let verdict = judge(ask, &reads);
+            return Ok(DoubleRead {
+                reads,
+                verdict,
+                latest: second,
+            });
+        }
+    }
     let read = read_once(ask, eyes, &first)?;
     let mut reads = vec![read];
     if !reads[0].goes_on() {
@@ -682,6 +746,22 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
             latest: first,
         });
     }
+    let second = second_picture(eyes, taken, taken_ms)?;
+    reads.push(read_once(ask, eyes, &second)?);
+    let verdict = judge(ask, &reads);
+    Ok(DoubleRead {
+        reads,
+        verdict,
+        latest: second,
+    })
+}
+
+/// The picture at least [`MIN_GAP`] after the one `taken` then.
+fn second_picture(
+    eyes: &mut dyn Eyes,
+    taken: Instant,
+    taken_ms: Option<u64>,
+) -> Result<Picture, String> {
     if let Some(clock) = eyes.clock() {
         let elapsed = Duration::from_millis(clock.now_ms().saturating_sub(taken_ms.unwrap_or(0)));
         let gap = MIN_GAP.saturating_sub(elapsed);
@@ -692,14 +772,7 @@ pub fn double_read(ask: &Ask, eyes: &mut dyn Eyes) -> Result<DoubleRead, String>
         std::thread::sleep(MIN_GAP.saturating_sub(taken.elapsed()));
     }
     eyes.keep_waiting()?;
-    let second = eyes.shoot().map_err(|_| "screen capture failed")?;
-    reads.push(read_once(ask, eyes, &second)?);
-    let verdict = judge(ask, &reads);
-    Ok(DoubleRead {
-        reads,
-        verdict,
-        latest: second,
-    })
+    eyes.shoot().map_err(|_| "screen capture failed".to_owned())
 }
 
 /// A wait for a known screen.

@@ -108,6 +108,7 @@ contract_after_clean_runs = 5
 | `max_road_error_ppm` | `1000` | A road kind whose measured error rate is above this, in parts per million, is flagged on every approval that uses it (0 to 1,000,000) |
 | `breadth_wrong_rate_ceiling` | `0.01` | When a scored run puts the breadth tier's wrong rate above this fraction, breadth approvals wait for the owner. Write floats with digits on both sides of the point |
 | `consent_ceiling` | `"standing"` | The most live consent a mission may set: `"never"`, `"ask"` or `"standing"` |
+| `confirm_own_trials` | `false` | `true` lets an action hunt apply its held-out result from the run's own session journal, without the owner reviewing the labels |
 
 A mission's `[policy]` table can only make these stricter. The policy, model approvals and clean runs are described in `docs/AUTOPILOT.md` in the repository.
 

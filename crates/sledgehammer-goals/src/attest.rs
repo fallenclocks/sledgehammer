@@ -88,6 +88,10 @@ pub mod tool_names {
     pub const TRACE_CONFIRM: &str = "goals-trace-confirm";
     /// Goal-bound held-out confirmation with locally reviewed freshness and labels.
     pub const TRACE_CONFIRM_BOUND: &str = "goals-trace-confirm-reviewed";
+    /// MCP `run_recipe`, action hunt `confirm`: goal-bound held-out confirmation on trials the
+    /// same run sent, watched on screen and labelled from its session journal, under a policy
+    /// with `confirm_own_trials`. No person reviewed the labels.
+    pub const TRACE_CONFIRM_OWN: &str = "goals-trace-confirm-own-session";
     /// `propagate`: a type propagated from a typed seed through the call graph.
     pub const PROPAGATE: &str = "discover-propagate";
     /// The catalog's own check that a new proposal disagrees with a live or approved location.
@@ -461,8 +465,13 @@ pub fn evidence_road_class(kind: EvidenceKind, attested_by: Option<&Attestation>
             RoadClass::Structural
         }
         EvidenceKind::LiveDifferential
-            if attested_by
-                .is_some_and(|a| !a.is_legacy() && a.name() == tool_names::TRACE_CONFIRM_BOUND) =>
+            if attested_by.is_some_and(|a| {
+                !a.is_legacy()
+                    && matches!(
+                        a.name(),
+                        tool_names::TRACE_CONFIRM_BOUND | tool_names::TRACE_CONFIRM_OWN
+                    )
+            }) =>
         {
             RoadClass::SemanticObserved
         }
@@ -1282,6 +1291,7 @@ mod tests {
             tool_names::TRACE_RANK,
             tool_names::TRACE_CONFIRM,
             tool_names::TRACE_CONFIRM_BOUND,
+            tool_names::TRACE_CONFIRM_OWN,
             tool_names::PROPAGATE,
             tool_names::CONFLICT_CHECK,
             tool_names::REPLICATE_STRUCT_SLICE,

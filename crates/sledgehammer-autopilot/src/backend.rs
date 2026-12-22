@@ -350,7 +350,10 @@ impl ModelBackend for LoopbackVisionHelpers {
 /// # Errors
 /// The `api` and `local` backends (not built yet), an invalid loopback endpoint, or
 /// `claude` cannot be found, or the empty MCP config cannot be written.
-pub fn helpers_for_mission(mission: &Mission, dir: &Path) -> Result<Box<dyn ModelBackend>, String> {
+pub fn helpers_for_mission(
+    mission: &Mission,
+    dir: &Path,
+) -> Result<Box<dyn ModelBackend + Send + Sync>, String> {
     if let Some(ep) = mission.model.screens_endpoint.as_deref() {
         return Ok(Box::new(LoopbackVisionHelpers::new(ep)?));
     }
