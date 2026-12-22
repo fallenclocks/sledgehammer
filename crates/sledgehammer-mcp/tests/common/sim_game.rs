@@ -1242,7 +1242,7 @@ impl SimState {
                     return Err("the simulated player walks only in the world".into());
                 }
                 self.walks += 1;
-                let robbed = self.opts.thief && self.walks % 2 == 0;
+                let robbed = self.opts.thief && self.walks.is_multiple_of(2);
                 if robbed {
                     self.spend();
                 }

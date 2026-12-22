@@ -24,9 +24,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, EXCEPTION_SINGLE_STEP, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, GetThreadContext, GetXStateFeaturesMask, LocateXStateFeature,
-    RtlLookupFunctionEntry, RtlVirtualUnwind, SetThreadContext, CONTEXT,
-    CONTEXT_DEBUG_REGISTERS_AMD64, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-    EXCEPTION_POINTERS,
+    RtlLookupFunctionEntry, SetThreadContext, CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -287,21 +286,19 @@ fn record(slot: usize, ctx: &CONTEXT) {
             c.0.Rip = unsafe { (c.0.Rsp as *const u64).read() };
             c.0.Rsp += 8;
         } else {
-            let mut handler_data = std::ptr::null_mut();
-            let mut establisher = 0u64;
             // SAFETY: `entry` belongs to `image_base`; `c` is a copy of this thread's
-            // context at the stop, so the walk reads this thread's own live stack.
-            unsafe {
-                RtlVirtualUnwind(
-                    0,
+            // context at the stop, so the walk reads this thread's own live stack. A read
+            // through a register that is no address ends the walk.
+            let stepped = unsafe {
+                sledgehammer_seh::try_virtual_unwind(
                     image_base,
                     pc,
-                    entry,
-                    &raw mut c.0,
-                    &raw mut handler_data,
-                    &raw mut establisher,
-                    std::ptr::null_mut(),
-                );
+                    entry.cast(),
+                    (&raw mut c.0).cast(),
+                )
+            };
+            if !stepped {
+                break;
             }
         }
         if c.0.Rsp == 0 || (stack_hi > stack_lo && (c.0.Rsp < stack_lo || c.0.Rsp > stack_hi)) {

@@ -12,7 +12,8 @@
 //! **never recovers** from a fault: the game's own handlers, or the process's
 //! unhandled-exception filter, decide what happens next. That is deliberate. A caught
 //! access violation can leave game state half-changed, so continuing would be worse
-//! than crashing with a clear attribution.
+//! than crashing with a clear attribution. The one exception is [`try_virtual_unwind`],
+//! which runs no callback and changes nothing but its caller's own context copy.
 //!
 //! # The dump-in-filter path
 //!
@@ -172,6 +173,29 @@ pub fn guarded<F: FnOnce() -> i32>(owner: &CStr, site: &CStr, on_panic: i32, f: 
     ffi::guarded(owner, site, on_panic, f)
 }
 
+/// Unwinds one frame with `RtlVirtualUnwind`, returning `false` when it faults.
+///
+/// Unlike [`guarded`], this recovers. A context taken from a running thread can hold a
+/// frame register that is not an address, and the unwinder follows it. After `false` the
+/// context may be partly updated: end the walk there. Always `false` on targets other
+/// than x86-64 MSVC.
+///
+/// # Safety
+///
+/// `function_entry` must be what `RtlLookupFunctionEntry` returned for `pc`, with
+/// `image_base` from the same call, and `context` a valid, aligned, writable `CONTEXT`.
+#[allow(unsafe_code)] // Thin wrapper over the FFI shim.
+#[must_use]
+pub unsafe fn try_virtual_unwind(
+    image_base: u64,
+    pc: u64,
+    function_entry: *mut c_void,
+    context: *mut c_void,
+) -> bool {
+    // SAFETY: The caller upholds the contract above.
+    unsafe { ffi::try_virtual_unwind(image_base, pc, function_entry, context) }
+}
+
 /// Runs `f`, returning `on_panic` instead if it panics. Use it at every `extern "C"`
 /// entry point so a Rust panic never unwinds into foreign code.
 pub fn ffi_boundary<R>(on_panic: R, f: impl FnOnce() -> R) -> R {
@@ -324,6 +348,12 @@ mod ffi {
             ctx: *mut c_void,
             dt_seconds: f32,
         ) -> i32;
+        fn sh_seh_try_virtual_unwind(
+            image_base: u64,
+            pc: u64,
+            function_entry: *mut c_void,
+            context: *mut c_void,
+        ) -> i32;
     }
 
     /// Called from the shim's exception filter. Allocation-free and lock-free.
@@ -389,6 +419,16 @@ mod ffi {
     ) -> i32 {
         // SAFETY: The strings are valid for the call; the caller upholds `f`'s contract.
         unsafe { sh_seh_call_tick(owner.as_ptr(), site.as_ptr(), Some(f), ctx, dt_seconds) }
+    }
+
+    pub(super) unsafe fn try_virtual_unwind(
+        image_base: u64,
+        pc: u64,
+        function_entry: *mut c_void,
+        context: *mut c_void,
+    ) -> bool {
+        // SAFETY: The caller upholds the unwinder's contract; the shim catches its faults.
+        unsafe { sh_seh_try_virtual_unwind(image_base, pc, function_entry, context) != 0 }
     }
 
     struct ClosureCtx<F> {
@@ -469,6 +509,15 @@ mod ffi {
     ) -> i32 {
         // SAFETY: The caller upholds `f`'s contract.
         unsafe { f(ctx, dt_seconds) }
+    }
+
+    pub(super) unsafe fn try_virtual_unwind(
+        _image_base: u64,
+        _pc: u64,
+        _function_entry: *mut c_void,
+        _context: *mut c_void,
+    ) -> bool {
+        false
     }
 
     pub(super) fn guarded<F: FnOnce() -> i32>(

@@ -173,6 +173,9 @@ pub fn preflight(mission: &Mission, tools_dir: &Path, min_free_bytes: u64) -> Pr
         }
         None => check("framework", true, "none named".to_owned()),
     }
+    if let Some((ok, detail)) = keys_check(mission) {
+        check("keys", ok, detail);
+    }
     let disk = existing_ancestor(project).map_or_else(
         || Err("no folder of the project path exists".to_owned()),
         |dir| fs4::available_space(dir).map_err(|e| e.to_string()),
@@ -210,6 +213,57 @@ pub fn preflight(mission: &Mission, tools_dir: &Path, min_free_bytes: u64) -> Pr
     );
     let ok = checks.iter().all(|c| c.ok);
     Preflight { ok, checks }
+}
+
+/// The run directions' keys against the ones the game's own files bind, for a mission that
+/// may go live: a wrong key wastes a launch. `None` when there is nothing to compare.
+fn keys_check(mission: &Mission) -> Option<(bool, String)> {
+    use crate::input_bindings::{check_directions_keys, discover_all_bindings, infer_install_root};
+
+    if !mission.live.may_launch() {
+        return None;
+    }
+    let file = crate::live_session::directions_file(mission)?;
+    // Directions that cannot be read are reported where they are bound.
+    let d = std::fs::read(file)
+        .ok()
+        .and_then(|b| sledgehammer_discover::run_directions::Directions::parse(&b).ok())?;
+    let root = mission
+        .game
+        .install
+        .clone()
+        .or_else(|| infer_install_root(&mission.game.exe))?;
+    let found = check_directions_keys(&d, &discover_all_bindings(&root));
+    if found.compared == 0 {
+        return None;
+    }
+    if found.wrong.is_empty() {
+        return Some((
+            true,
+            format!("{} key(s) match the game's own files", found.compared),
+        ));
+    }
+    let wrong = found
+        .wrong
+        .iter()
+        .map(|w| {
+            format!(
+                "{} presses {}, and the game's files say {}",
+                w.action,
+                w.pressed,
+                w.bound.join(" or ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(if mission.live.check_keys {
+        (
+            false,
+            format!("{wrong}. Correct the run directions, or set [live] check_keys = false if you rebound the keys"),
+        )
+    } else {
+        (true, format!("check_keys is off: {wrong}"))
+    })
 }
 
 fn existing_ancestor(path: &Path) -> Option<&Path> {

@@ -1147,21 +1147,10 @@ pub fn first_pass(run: &Run) -> Result<Option<RunEnd>, String> {
     Ok(None)
 }
 
-/// The run directions a mission plays by: its own, or else its framework profile's.
-pub(crate) fn directions_path(mission: &Mission) -> Option<PathBuf> {
-    mission.live.directions.clone().or_else(|| {
-        framework_paths(mission)
-            .ok()
-            .flatten()
-            .and_then(|f| f.directions)
-            .filter(|p| p.is_file())
-    })
-}
-
-/// The run directions at [`directions_path`]; `None` when there are none, or they are
-/// invalid.
+/// The run directions a mission plays by ([`directions_file`](crate::live_session::directions_file));
+/// `None` when there are none, or they are invalid.
 pub(crate) fn run_directions(mission: &Mission) -> Option<Directions> {
-    let bytes = std::fs::read(directions_path(mission)?).ok()?;
+    let bytes = std::fs::read(crate::live_session::directions_file(mission)?).ok()?;
     Directions::parse(&bytes).ok()
 }
 
