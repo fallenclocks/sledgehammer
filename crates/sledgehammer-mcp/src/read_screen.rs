@@ -23,14 +23,17 @@
 //! The pictures go to the screens model as they are; with a cloud backend they leave
 //! the PC. With the `none` backend `read_screen` takes no picture and reads nothing.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::backend::{helpers_for_mission, ModelBackend};
 use sledgehammer_autopilot::consent::Clock;
 use sledgehammer_autopilot::helper::HelperAnswer;
 use sledgehammer_autopilot::journal::{hash_value, Entry, NewEntry, Status, HAZARD_STEP};
-use sledgehammer_autopilot::lead::call_helper_observed;
+use sledgehammer_autopilot::lead::HelperJob;
 use sledgehammer_autopilot::live_session::end_reason;
 use sledgehammer_autopilot::mission::Backend;
 use sledgehammer_autopilot::screen::{
@@ -153,14 +156,23 @@ fn file_name(file: &str) -> Result<String, String> {
     Ok(format!("frames/{stem}-{sequence}-read-screen.jpg"))
 }
 
+/// A picture the screens helper is reading on a thread of its own.
+struct Ahead {
+    job: HelperJob,
+    thread: JoinHandle<(HelperAnswer, u64)>,
+    started: Instant,
+}
+
 /// The live link and the run's journal, as a double read needs them.
 struct LiveEyes<'a> {
     session: &'a mut Session,
     mode: &'a mut AutopilotMode,
-    backend: &'a dyn ModelBackend,
+    backend: Arc<dyn ModelBackend + Send + Sync>,
     model: &'a str,
     redact: bool,
     calls: &'a mut u64,
+    /// The reads under way, by picture.
+    ahead: BTreeMap<String, Ahead>,
     stamp: u64,
     observed: Vec<String>,
     cancelled: bool,
@@ -180,29 +192,69 @@ impl Eyes for LiveEyes<'_> {
     }
 
     fn read(&mut self, ask: &Ask, picture: &Picture) -> Result<HelperAnswer, String> {
+        if !self.ahead.contains_key(&picture.file) {
+            self.read_ahead(ask, picture)?;
+        }
+        let Ahead {
+            job,
+            thread,
+            started,
+        } = self
+            .ahead
+            .remove(&picture.file)
+            .ok_or("the picture is not being read")?;
+        let (answer, ms) = thread.join().unwrap_or_else(|_| {
+            (
+                HelperAnswer::no_answer(&job.request().call, "the helper call panicked"),
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            )
+        });
+        // Before the journal: a failed append must not hide a hazard.
+        if let Some(read) = answer
+            .answer
+            .as_ref()
+            .and_then(|a| screen::Read::parse(a).ok())
+        {
+            for h in read.hazards {
+                if !self.observed.contains(&h) {
+                    self.observed.push(h);
+                }
+            }
+        }
+        job.finish(self.mode.journal(), &answer, ms)?;
+        Ok(answer)
+    }
+
+    fn read_ahead(&mut self, ask: &Ask, picture: &Picture) -> Result<bool, String> {
         *self.calls += 1;
         let call = ask.call(
             &format!("screen-{}-{}", self.stamp, self.calls),
             self.model,
             picture,
         );
-        call_helper_observed(
+        let job = HelperJob::start(
             self.mode.journal(),
             LIVE_STAGE,
             self.redact,
-            self.backend,
             &call,
             READ_TIMEOUT,
-            |answer| {
-                if let Some(read) = answer
-                    .answer
-                    .as_ref()
-                    .and_then(|a| screen::Read::parse(a).ok())
-                {
-                    self.observed = read.hazards;
-                }
+        )?;
+        let (backend, request) = (Arc::clone(&self.backend), job.request().clone());
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            let answer = backend.helper_call(&request);
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (answer, ms)
+        });
+        self.ahead.insert(
+            picture.file.clone(),
+            Ahead {
+                job,
+                thread,
+                started,
             },
-        )
+        );
+        Ok(true)
     }
 
     fn keep_waiting(&mut self) -> Result<(), String> {
@@ -381,7 +433,8 @@ impl GoalsServer {
         let mut eyes = LiveEyes {
             session,
             mode,
-            backend: backend.as_ref(),
+            backend: Arc::from(backend),
+            ahead: BTreeMap::new(),
             model: &model,
             redact,
             calls: &mut self.screen.calls,

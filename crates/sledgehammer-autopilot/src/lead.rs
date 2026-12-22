@@ -378,6 +378,101 @@ pub fn call_helper_in(
     call_helper_observed(journal, stage, redact, backend, call, timeout, |_| {})
 }
 
+/// A helper call whose `started` line is in the journal. [`HelperJob::request`] may run on
+/// another thread; [`HelperJob::finish`] journals its answer.
+#[derive(Debug)]
+pub struct HelperJob {
+    started: Entry,
+    call: HelperCall,
+    request: HelperRequest,
+}
+
+impl HelperJob {
+    /// Checks and redacts the call and journals that it started.
+    ///
+    /// # Errors
+    /// The call is malformed or the journal cannot be written.
+    pub fn start(
+        journal: &journal::Journal,
+        stage: &str,
+        redact: bool,
+        call: &HelperCall,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        call.check()?;
+        let input = if redact {
+            helper::redact_value(&call.input, &helper::user_names())
+        } else {
+            call.input.clone()
+        };
+        // A call without pictures keeps the digest it always had.
+        let digest = if call.images.is_empty() {
+            hash_value(&json!({ "id": call.id, "model": call.model, "input": input }))
+        } else {
+            hash_value(&json!({
+                "id": call.id, "model": call.model, "input": input, "images": call.image_digests(),
+            }))
+        };
+        let started = journal.append(
+            NewEntry::new(stage, HELPER_STEP, Status::Started)
+                .tool(&call.helper)
+                .inputs(digest),
+        )?;
+        Ok(Self {
+            started,
+            call: call.clone(),
+            request: HelperRequest {
+                call: call.clone(),
+                input,
+                timeout,
+            },
+        })
+    }
+
+    /// What the backend is asked.
+    #[must_use]
+    pub const fn request(&self) -> &HelperRequest {
+        &self.request
+    }
+
+    /// Journals the answer, which took `ms`.
+    ///
+    /// # Errors
+    /// The journal cannot be written.
+    pub fn finish(
+        self,
+        journal: &journal::Journal,
+        answer: &HelperAnswer,
+        ms: u64,
+    ) -> Result<(), String> {
+        let call = &self.call;
+        let (status, note) = match answer.outcome {
+            Outcome::Answer => (Status::Done, format!("call {}: answer", call.id)),
+            Outcome::NoAnswer if call.helper == helper::READ_SCREEN_HELPER => {
+                (Status::Failed, format!("call {}: no_answer", call.id))
+            }
+            Outcome::NoAnswer => (
+                Status::Failed,
+                format!(
+                    "call {}: no_answer: {}",
+                    call.id,
+                    answer.reason.as_deref().unwrap_or("")
+                ),
+            ),
+            Outcome::Refused => (Status::Refused, format!("call {}: refused", call.id)),
+        };
+        let mut end = NewEntry::ending(&self.started, status).note(note).ms(ms);
+        if let Some(c) = answer.cost_usd {
+            end = end.cost_usd(c);
+        }
+        if let Some(a) = &answer.answer {
+            end = end.outputs(hash_value(a));
+        }
+        journal.append(end)?;
+        Ok(())
+    }
+}
+
 /// Observe a helper result before recording it, so a failed journal append cannot
 /// hide a screen hazard from the live session driver.
 ///
@@ -392,56 +487,10 @@ pub fn call_helper_observed(
     timeout: Duration,
     observe: impl FnOnce(&HelperAnswer),
 ) -> Result<HelperAnswer, String> {
-    call.check()?;
-    let input = if redact {
-        helper::redact_value(&call.input, &helper::user_names())
-    } else {
-        call.input.clone()
-    };
-    // A call without pictures keeps the digest it always had.
-    let digest = if call.images.is_empty() {
-        hash_value(&json!({ "id": call.id, "model": call.model, "input": input }))
-    } else {
-        hash_value(&json!({
-            "id": call.id, "model": call.model, "input": input, "images": call.image_digests(),
-        }))
-    };
-    let started = journal.append(
-        NewEntry::new(stage, HELPER_STEP, Status::Started)
-            .tool(&call.helper)
-            .inputs(digest),
-    )?;
+    let job = HelperJob::start(journal, stage, redact, call, timeout)?;
     let t0 = Instant::now();
-    let answer = backend.helper_call(&HelperRequest {
-        call: call.clone(),
-        input,
-        timeout,
-    });
+    let answer = backend.helper_call(job.request());
     observe(&answer);
-    let (status, note) = match answer.outcome {
-        Outcome::Answer => (Status::Done, format!("call {}: answer", call.id)),
-        Outcome::NoAnswer if call.helper == helper::READ_SCREEN_HELPER => {
-            (Status::Failed, format!("call {}: no_answer", call.id))
-        }
-        Outcome::NoAnswer => (
-            Status::Failed,
-            format!(
-                "call {}: no_answer: {}",
-                call.id,
-                answer.reason.as_deref().unwrap_or("")
-            ),
-        ),
-        Outcome::Refused => (Status::Refused, format!("call {}: refused", call.id)),
-    };
-    let mut end = NewEntry::ending(&started, status)
-        .note(note)
-        .ms(elapsed_ms(t0));
-    if let Some(c) = answer.cost_usd {
-        end = end.cost_usd(c);
-    }
-    if let Some(a) = &answer.answer {
-        end = end.outputs(hash_value(a));
-    }
-    journal.append(end)?;
+    job.finish(journal, &answer, elapsed_ms(t0))?;
     Ok(answer)
 }

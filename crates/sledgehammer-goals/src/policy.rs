@@ -19,6 +19,7 @@
 //! | `max_road_error_ppm` | `1000` | lower |
 //! | `breadth_wrong_rate_ceiling` | `0.01` | lower |
 //! | `consent_ceiling` | `"standing"` | lower (`never` < `ask` < `standing`) |
+//! | `confirm_own_trials` | `false` | `false`; a mission cannot turn it on |
 //!
 //! [`check_model_approval`] applies a policy to one approval the model asks for: whether
 //! the policy lets the model approve that tier, whether the approval waits for the owner's
@@ -46,7 +47,7 @@ pub const MAX_CLEAN_RUNS: u32 = 1_000;
 pub const MAX_ROAD_ERROR_PPM: u32 = 1_000_000;
 
 /// The keys of a policy, in the order the design lists them.
-pub const POLICY_KEYS: [&str; 8] = [
+pub const POLICY_KEYS: [&str; 9] = [
     "schema",
     "model_may_approve",
     "contract_after_clean_runs",
@@ -55,6 +56,7 @@ pub const POLICY_KEYS: [&str; 8] = [
     "max_road_error_ppm",
     "breadth_wrong_rate_ceiling",
     "consent_ceiling",
+    "confirm_own_trials",
 ];
 
 /// The tier of an ID the model approves.
@@ -177,6 +179,11 @@ pub struct AutopilotPolicy {
     pub breadth_wrong_rate_ceiling: f64,
     /// The most live consent a mission may set.
     pub consent_ceiling: ConsentCeiling,
+    /// An action hunt applies its held-out result when the run's own session journal vouches
+    /// for every trial, instead of waiting for the owner to review the labels. Off unless the
+    /// framework turns it on. A policy file from before the key reads as off.
+    #[serde(default)]
+    pub confirm_own_trials: bool,
 }
 
 impl Default for AutopilotPolicy {
@@ -194,6 +201,7 @@ impl Default for AutopilotPolicy {
             max_road_error_ppm: 1_000,
             breadth_wrong_rate_ceiling: 0.01,
             consent_ceiling: ConsentCeiling::Standing,
+            confirm_own_trials: false,
         }
     }
 }
@@ -228,6 +236,9 @@ pub struct PolicyOverrides {
     /// See [`AutopilotPolicy::consent_ceiling`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_ceiling: Option<ConsentCeiling>,
+    /// See [`AutopilotPolicy::confirm_own_trials`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_own_trials: Option<bool>,
 }
 
 impl PolicyOverrides {
@@ -441,6 +452,19 @@ impl AutopilotPolicy {
                 stricter.push("consent_ceiling");
             }
         }
+        if let Some(own) = mission.confirm_own_trials {
+            if own && !self.confirm_own_trials {
+                return loosens(
+                    "confirm_own_trials",
+                    "true".into(),
+                    "false".into(),
+                    "only the framework's policy for the game can turn it on",
+                );
+            }
+            if !own && self.confirm_own_trials {
+                stricter.push("confirm_own_trials");
+            }
+        }
         let mut effective = self.clone();
         effective.apply(mission);
         Ok((effective, stricter))
@@ -468,6 +492,9 @@ impl AutopilotPolicy {
         if let Some(v) = given.consent_ceiling {
             self.consent_ceiling = v;
         }
+        if let Some(v) = given.confirm_own_trials {
+            self.confirm_own_trials = v;
+        }
     }
 
     fn as_overrides(&self) -> PolicyOverrides {
@@ -480,6 +507,7 @@ impl AutopilotPolicy {
             max_road_error_ppm: Some(self.max_road_error_ppm),
             breadth_wrong_rate_ceiling: Some(self.breadth_wrong_rate_ceiling),
             consent_ceiling: Some(self.consent_ceiling),
+            confirm_own_trials: Some(self.confirm_own_trials),
         }
     }
 }
@@ -805,6 +833,7 @@ mod tests {
         assert_eq!(p.max_road_error_ppm, 1_000);
         assert!((p.breadth_wrong_rate_ceiling - 0.01).abs() < f64::EPSILON);
         assert_eq!(p.consent_ceiling, ConsentCeiling::Standing);
+        assert!(!p.confirm_own_trials);
         p.check().unwrap();
         // The keys, written out, are exactly the design's.
         let v = serde_json::to_value(&p).unwrap();
@@ -882,7 +911,10 @@ mod tests {
 
     #[test]
     fn a_mission_may_tighten_every_key() {
-        let framework = AutopilotPolicy::default();
+        let framework = AutopilotPolicy {
+            confirm_own_trials: true,
+            ..AutopilotPolicy::default()
+        };
         let mission = PolicyOverrides {
             schema: None,
             model_may_approve: Some(vec![ApprovalTier::Breadth]),
@@ -892,6 +924,7 @@ mod tests {
             max_road_error_ppm: Some(500),
             breadth_wrong_rate_ceiling: Some(0.005),
             consent_ceiling: Some(ConsentCeiling::Ask),
+            confirm_own_trials: Some(false),
         };
         let (effective, stricter) = framework.tighten(&mission).unwrap();
         assert_eq!(effective.model_may_approve, vec![ApprovalTier::Breadth]);
@@ -899,6 +932,7 @@ mod tests {
         assert_eq!(effective.carry_on_patch, CarryOnPatch::Off);
         assert_eq!(effective.max_road_error_ppm, 500);
         assert_eq!(effective.consent_ceiling, ConsentCeiling::Ask);
+        assert!(!effective.confirm_own_trials);
         assert_eq!(
             stricter,
             vec![
@@ -907,7 +941,8 @@ mod tests {
                 "carry_on_patch",
                 "max_road_error_ppm",
                 "breadth_wrong_rate_ceiling",
-                "consent_ceiling"
+                "consent_ceiling",
+                "confirm_own_trials"
             ]
         );
         // An empty [policy] changes nothing.

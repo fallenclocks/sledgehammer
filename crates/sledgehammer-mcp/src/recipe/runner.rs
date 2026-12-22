@@ -1373,7 +1373,7 @@ impl Runner<'_> {
             "refused" => "a rule refused the step: change the recipe, or do what the refusal says",
             _ => "change the recipe where it stopped (more rounds, another action, insn_rva) and run it again",
         });
-        if let Some(next) = action::next_words(&self.recipe, word) {
+        if let Some(next) = action::next_words(&self.recipe, word, self.hunt.applied.as_deref()) {
             answer["next"] = json!(next);
         }
         let note = match &at {

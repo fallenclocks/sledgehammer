@@ -306,7 +306,7 @@ impl AutopilotMode {
 
     /// The run's policy: its `policy.json`, or, for a run started before runs kept one, the
     /// policy its mission copy gives.
-    fn policy(&self) -> Result<RunPolicy, String> {
+    pub(crate) fn policy(&self) -> Result<RunPolicy, String> {
         if std::fs::symlink_metadata(run_policy_path(&self.run)).is_ok() {
             read_run_policy(&self.run)
         } else {
@@ -328,6 +328,7 @@ impl AutopilotMode {
                 "clean_runs": clean_runs,
                 "contract_after_clean_runs": p.effective.contract_after_clean_runs,
                 "contract_waits_for_owner": clean_runs < p.effective.contract_after_clean_runs,
+                "confirm_own_trials": p.effective.confirm_own_trials,
             }),
             Err(e) => json!({ "error": e, "note": "approve_goal is refused until this is fixed" }),
         }

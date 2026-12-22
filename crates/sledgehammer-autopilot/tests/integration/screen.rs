@@ -763,3 +763,77 @@ fn a_backend_answer_names_its_outcome() {
     });
     assert_eq!(a.outcome, Outcome::NoAnswer);
 }
+
+/// Eyes that answer from the script, but only once both pictures are being read: a double
+/// read that waited for the first answer before it took the second picture would never end.
+struct Together {
+    script: Scripted,
+    ahead: usize,
+    most: usize,
+}
+
+impl Eyes for Together {
+    fn shoot(&mut self) -> Result<Picture, String> {
+        self.script.shoot()
+    }
+
+    fn read(&mut self, ask: &Ask, picture: &Picture) -> Result<HelperAnswer, String> {
+        assert!(self.ahead > 0, "an answer nobody asked for");
+        self.ahead -= 1;
+        self.script.read(ask, picture)
+    }
+
+    fn read_ahead(&mut self, _ask: &Ask, _picture: &Picture) -> Result<bool, String> {
+        self.ahead += 1;
+        self.most = self.most.max(self.ahead);
+        Ok(true)
+    }
+
+    fn keep_waiting(&mut self) -> Result<(), String> {
+        self.script.keep_waiting()
+    }
+}
+
+fn together(script: Scripted) -> Together {
+    Together {
+        script,
+        ahead: 0,
+        most: 0,
+    }
+}
+
+#[test]
+fn eyes_that_read_ahead_have_both_pictures_read_at_once() {
+    let a = ask(&[]);
+    let world = || answer("world", 0.95, &json!([]), &json!([]));
+    let mut eyes = together(Scripted::new(two([WORLD, WORLD]), vec![world(), world()]));
+    let read = double_read(&a, &mut eyes).unwrap();
+    assert!(read.verdict.agreed, "{:?}", read.verdict);
+    assert_eq!((eyes.most, eyes.ahead), (2, 0));
+    // The pictures keep their distance.
+    assert!(eyes.script.shots[1] - eyes.script.shots[0] >= MIN_GAP);
+
+    // Reads that differ confirm nothing, and a hazard in either one is reported.
+    let store = json!(["store_or_purchase"]);
+    for (first, second) in [
+        (answer("world", 0.95, &json!([]), &store), world()),
+        (world(), answer("world", 0.95, &json!([]), &store)),
+    ] {
+        let mut eyes = together(Scripted::new(two([WORLD, WORLD]), vec![first, second]));
+        let read = double_read(&a, &mut eyes).unwrap();
+        assert!(!read.verdict.agreed);
+        assert_eq!(read.verdict.hazards, ["store_or_purchase"]);
+        assert_eq!(eyes.ahead, 0);
+    }
+}
+
+#[test]
+fn a_stop_between_the_pictures_still_waits_for_the_read_under_way() {
+    let a = ask(&[]);
+    let world = || answer("world", 0.95, &json!([]), &json!([]));
+    let mut script = Scripted::new(two([WORLD, WORLD]), vec![world(), world()]);
+    script.stop_after = Some(2);
+    let mut eyes = together(script);
+    assert!(double_read(&a, &mut eyes).is_err());
+    assert_eq!((eyes.script.reads, eyes.ahead), (2, 0));
+}

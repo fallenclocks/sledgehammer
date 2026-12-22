@@ -34,7 +34,7 @@ use sledgehammer_discover::run_directions::{Wish, UNKNOWN_STATE};
 use sledgehammer_trace::Trace;
 
 use super::{Runner, Stop};
-use crate::directed::marker_times;
+use crate::directed::{marker_times, TrialRecord};
 use crate::LEAD_MS;
 
 /// How many times `rank` and `held_out` read the trace for one that reaches past the last
@@ -54,7 +54,11 @@ pub(super) struct Hunt {
     rival: Option<u32>,
     frozen: Option<Value>,
     test: Option<Recording>,
+    /// Why the held-out trials cannot be confirmed without the owner, if they cannot.
+    unseen: Option<String>,
     pub(super) pending_review: bool,
+    /// The comparison was applied to the goal: its verdict.
+    pub(super) applied: Option<String>,
 }
 
 /// A recording the trace tools read: a copy of a session's trace in that session's output
@@ -179,6 +183,30 @@ fn pending_comparison(r: &Value, goal: &str, plan: &str) -> Result<Value, Stop> 
     }))
 }
 
+// A comparison applied from the run's own trials. The outcome is on the goal by now, so the
+// verdict may be told.
+fn applied_comparison(r: &Value, goal: &str, plan: &str) -> Result<(Value, String), Stop> {
+    let invalid = || Stop::failed("expected a comparison applied from the run's own trials");
+    let verdict = r["verdict"]
+        .as_str()
+        .filter(|v| matches!(*v, "supported" | "rejected" | "insufficient_evidence"))
+        .ok_or_else(invalid)?;
+    if r["goal_id"] != goal || r["comparison_only"] != false || !r["replication_id"].is_string() {
+        return Err(invalid());
+    }
+    let status: GoalStatus = serde_json::from_value(r["status"].clone()).map_err(|_| invalid())?;
+    let found = json!({
+        "comparison_only": false,
+        "owner_confirmed": r["owner_confirmed"] == true,
+        "labels_from": "session_journal",
+        "verdict": verdict,
+        "replication_id": r["replication_id"],
+        "goal_status": status.as_str(),
+        "experiment_file": plan,
+    });
+    Ok((found, verdict.to_owned()))
+}
+
 fn save_plan(path: &Path, plan: &Value) -> Result<(), Stop> {
     let bytes = serde_json::to_vec_pretty(&ExperimentFile::of(plan))
         .map_err(|e| Stop::failed(e.to_string()))?;
@@ -251,9 +279,27 @@ fn free_stem(dir: &Path, goal: &str) -> Result<String, Stop> {
 }
 
 /// What the answer says next, for a recipe that hunts an action.
-pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
+pub(super) fn next_words(
+    recipe: &Recipe,
+    word: &str,
+    applied: Option<&str>,
+) -> Option<&'static str> {
     if !recipe.hunts_action() {
         return None;
+    }
+    if word == "done" {
+        match applied {
+            Some("supported") => {
+                return Some("the held-out trials support the candidate and the goal has the evidence; judge_goal shows where it stands")
+            }
+            Some("rejected") => {
+                return Some("the held-out trials rejected the candidate and the goal keeps that as contradictory evidence: do not approve it; hunt again with another candidate_rva or wish")
+            }
+            Some(_) => {
+                return Some("the held-out trials decide nothing: run the hunt again with more repeats")
+            }
+            None => {}
+        }
     }
     match word {
         "pending_owner_review" => Some(
@@ -267,6 +313,23 @@ pub(super) fn next_words(recipe: &Recipe, word: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// The first counted trial whose effect the screen did not show, in words. An input the game
+/// ignored looks like a real action in the journal, so the run vouches only for actions that
+/// visibly moved the game to the state the directions name. The idle negative has no effect
+/// to show.
+fn unseen_trial(w: &Wish, trials: &[TrialRecord]) -> Option<String> {
+    trials
+        .iter()
+        .filter(|t| t.counted && !t.voided)
+        .filter(|t| w.action.as_ref() == Some(&t.action) || w.competing.contains(&t.action))
+        .find(|t| {
+            t.expected == UNKNOWN_STATE
+                || t.saw.as_ref() != Some(&t.expected)
+                || t.from.as_ref().is_none_or(|from| *from == t.expected)
+        })
+        .map(|t| format!("the screen does not show that {} took effect", t.action))
 }
 
 impl Runner<'_> {
@@ -687,11 +750,14 @@ impl Runner<'_> {
             "recording": test.found(),
             "held_out_copy": format!("{}/{copy}", train.rel),
         });
+        self.hunt.unseen = unseen_trial(&w, &self.directed_trials()?);
         self.hunt.test = Some(test);
         Ok(found)
     }
 
-    /// Keep the owner blind to the comparison until the labels have been reviewed.
+    /// Applies the comparison when the game's policy lets the run confirm its own trials and
+    /// the screen showed each one. Otherwise the owner reviews the labels, and stays blind to
+    /// the comparison until then.
     fn confirm_hunt(&mut self) -> Result<Value, Stop> {
         let (Some(train), Some(mut experiment), Some(test)) =
             (&self.hunt.train, self.hunt.frozen.clone(), &self.hunt.test)
@@ -710,8 +776,26 @@ impl Runner<'_> {
             "recordings_dir": arg_path(&train.dir)?,
             "plan": experiment,
         });
+        // An unreadable policy leaves the review to the owner.
+        let own = self
+            .server
+            .autopilot
+            .as_ref()
+            .and_then(|mode| mode.policy().ok())
+            .is_some_and(|p| p.effective.confirm_own_trials);
+        if own && self.hunt.unseen.is_none() {
+            self.server.own_trials = Some(args["plan"].clone());
+            let r = self.call("trace_confirm", &args);
+            self.server.own_trials = None;
+            let (found, verdict) = applied_comparison(&r?, &self.recipe.goal, &plan)?;
+            self.hunt.applied = Some(verdict);
+            return Ok(found);
+        }
         let r = self.call("trace_confirm", &args)?;
-        let pending = pending_comparison(&r, &self.recipe.goal, &plan)?;
+        let mut pending = pending_comparison(&r, &self.recipe.goal, &plan)?;
+        if let Some(why) = self.hunt.unseen.as_ref().filter(|_| own) {
+            pending["owner_needed"] = json!(why);
+        }
         self.hunt.pending_review = true;
         Ok(pending)
     }
@@ -819,7 +903,7 @@ impl Runner<'_> {
     }
 
     /// Every action the directed session sent so far.
-    fn directed_trials(&self) -> Result<Vec<crate::directed::TrialRecord>, Stop> {
+    fn directed_trials(&self) -> Result<Vec<TrialRecord>, Stop> {
         self.server
             .live_session
             .as_ref()
@@ -909,6 +993,44 @@ mod tests {
             "owner_confirmed": false, "replication_id": null, "verified": null,
             "verdict": "supported", "evaluation": {"private": "do not forward"}
         })
+    }
+
+    #[test]
+    fn a_run_vouches_only_for_actions_the_screen_showed() {
+        let w: Wish = serde_json::from_value(json!({
+            "id": "ui.map.open", "action": "map.open", "negative": "idle",
+            "competing": ["shop.open"], "note": "",
+        }))
+        .unwrap();
+        let trial = |action: &str, from: Value, expected: &str, saw: Value| -> TrialRecord {
+            serde_json::from_value(json!({
+                "n": 0, "action": action, "from": from, "expected": expected, "t_ms": 0,
+                "completed": true, "paused_ms": 0, "refused_clicks": 0, "picture": null,
+                "saw": saw, "verdict": null, "counted": true,
+            }))
+            .unwrap()
+        };
+        let good = [
+            trial("map.open", json!("hud"), "map", json!("map")),
+            trial("shop.open", json!("hud"), "shop", json!("shop")),
+            trial("idle", json!("hud"), "hud", json!("hud")),
+        ];
+        assert_eq!(unseen_trial(&w, &good), None);
+        for bad in [
+            trial("map.open", json!("hud"), UNKNOWN_STATE, json!("map")),
+            trial("map.open", json!("hud"), "hud", json!("hud")),
+            trial("map.open", Value::Null, "map", json!("map")),
+            trial("shop.open", json!("hud"), "shop", Value::Null),
+        ] {
+            let action = bad.action.clone();
+            let mut trials = good.to_vec();
+            trials.push(bad);
+            let why = unseen_trial(&w, &trials).unwrap();
+            assert!(why.contains(&action), "{why}");
+            // A trial that is no label is no reason either.
+            trials.last_mut().unwrap().counted = false;
+            assert_eq!(unseen_trial(&w, &trials), None);
+        }
     }
 
     #[test]
