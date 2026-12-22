@@ -38,7 +38,7 @@ pub(crate) const NOT_A_SESSION: &str =
 /// How long `live_play` waits unless told otherwise.
 const DEFAULT_PLAY_WAIT_S: u64 = 20;
 /// How often a waiting call asks the game.
-const POLL: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(100);
 /// Largest picture passed on to the client, as base64 text.
 const MAX_IMAGE_BASE64: usize = 16 << 20;
 /// Most markers listed by `live_trace`.
@@ -168,6 +168,9 @@ impl Session {
                 );
             }
             req["crop"] = json!(rect);
+        }
+        if args.get("thumb").and_then(Value::as_bool) == Some(true) {
+            req["thumb"] = json!(true);
         }
         let mut shot = self.ask(&req)?;
         let has_picture = shot

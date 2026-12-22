@@ -32,6 +32,7 @@ use sledgehammer_discover::goals_ops::parse_rva_value;
 use sledgehammer_discover::inventory;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::run_directions::{Wish, UNKNOWN_STATE};
+use sledgehammer_trace::occurrence::{trial_gap, Gap, Params};
 use sledgehammer_trace::Trace;
 
 use super::canary::{measured_against, CanaryParams};
@@ -227,6 +228,14 @@ fn save_plan(path: &Path, plan: &Value) -> Result<(), Stop> {
     let bytes = serde_json::to_vec_pretty(&ExperimentFile::of(plan))
         .map_err(|e| Stop::failed(e.to_string()))?;
     save_new(path, &bytes)
+}
+
+/// The end of the last window the recorder has written.
+fn written_until(trace: &Trace) -> u64 {
+    trace
+        .windows
+        .last()
+        .map_or(0, |w| w.t + u64::from(trace.window_ms))
 }
 
 fn hex(rva: u32) -> String {
@@ -566,7 +575,9 @@ impl Runner<'_> {
         // A planned trial may take a move there, one back and a few tries.
         let budget = planned.saturating_mul(6).saturating_add(10);
         let mut sent = 0u64;
+        let mut repeated = 0usize;
         let progress = loop {
+            repeated += self.check_recording(w, false)?;
             let n = self.call("session_next", &json!({}))?;
             let next = n.get("next").cloned().unwrap_or(Value::Null);
             let what = next
@@ -590,7 +601,7 @@ impl Runner<'_> {
                             "the directed session asked for {id:?}, which is not an action of the directions"
                         ))
                     })?;
-                    let read = self.act(&a)?;
+                    let read = self.act_at_pace(&a, true)?;
                     sent += 1;
                     if a.to != UNKNOWN_STATE && read.state != a.to {
                         return Err(Stop::failed(format!(
@@ -618,6 +629,13 @@ impl Runner<'_> {
                     self.believed = Some(read.state);
                 }
                 "session_score" | "session_end" | "nothing" => {
+                    // The last trials: once the recorder has written them, one it missed
+                    // is sent again too.
+                    let again = self.check_recording(w, true)?;
+                    repeated += again;
+                    if again > 0 && what == "session_score" {
+                        continue;
+                    }
                     break n.get("progress").cloned().unwrap_or(Value::Null);
                 }
                 _ => {
@@ -668,7 +686,68 @@ impl Runner<'_> {
             "repeats": repeats,
             "counted": counted,
             "actions_sent": sent,
+            "recording_missed": repeated,
         }))
+    }
+
+    /// Checks the recording at the wish's counted trials nobody has checked yet, as far as
+    /// the recorder has written it (`wait`: until it has written them all). A trial that
+    /// `trace_rank` would drop, because the recorder missed a window around it or the game
+    /// was loading or not in front, stops counting, and the directed session plans it
+    /// again at once. Only the windows' times are looked at, never which functions ran, so
+    /// the choice cannot favour a candidate. Answers how many trials were given back.
+    fn check_recording(&mut self, w: &Wish, wait: bool) -> Result<usize, Stop> {
+        let params = Params {
+            before_ms: BEFORE_MS,
+            after_ms: AFTER_MS,
+            ..Params::default()
+        };
+        let mut missed = 0;
+        for look in 0..if wait { TRACE_LOOKS } else { 1 } {
+            let unchecked: Vec<usize> = {
+                let trials = self.directed_trials()?;
+                self.session()?
+                    .directed_unchecked()
+                    .into_iter()
+                    .filter(|&n| role_of(w, &trials[n].action).is_some())
+                    .collect()
+            };
+            if unchecked.is_empty() {
+                break;
+            }
+            if look > 0 {
+                self.sleep(TRACE_WAIT);
+            }
+            let (_, trace) = self.read_trace()?;
+            let end = written_until(&trace);
+            let trials = self.directed_trials()?;
+            let times = marker_times(&trace, &trials);
+            for n in unchecked {
+                let at = times[n].unwrap_or(trials[n].t_ms + LEAD_MS);
+                if end < at + AFTER_MS {
+                    continue;
+                }
+                let why = match times[n] {
+                    None => Some("the recording does not hold its marker"),
+                    Some(at) => trial_gap(&trace, at, &params).map(|gap| match gap {
+                        Gap::Incomplete => "the recorder missed part of the time around it",
+                        Gap::Interrupted => "the game was loading or not in front",
+                    }),
+                };
+                self.session()?
+                    .directed_checked(n, why)
+                    .map_err(Stop::failed)?;
+                missed += usize::from(why.is_some());
+            }
+        }
+        Ok(missed)
+    }
+
+    fn session(&mut self) -> Result<&mut crate::Session, Stop> {
+        self.server
+            .live_session
+            .as_mut()
+            .ok_or_else(|| Stop::failed("the live session is not active"))
     }
 
     /// `rank`: the training recording, its labels and `trace_rank`. The top candidate and
@@ -1077,35 +1156,34 @@ impl Runner<'_> {
             if look > 0 {
                 self.sleep(TRACE_WAIT);
             }
-            let st = self.call("live_status", &json!({}))?;
-            let path = st
-                .pointer("/session/trace")
-                .and_then(Value::as_str)
-                .filter(|p| p.to_ascii_lowercase().ends_with(".shtrace"))
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    Stop::failed(
-                        "the game names no trace file: the action hunt needs a live session that records a trace (kind trace)",
-                    )
-                })?;
-            // The recorder shares the file for reading; a record cut off at its end is
-            // left out until the next read.
-            let read = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| Trace::read(&b).map(|t| (b, t)).map_err(|e| e.to_string()));
-            let (bytes, trace) =
-                read.map_err(|e| Stop::failed(format!("the session's trace cannot be read: {e}")))?;
-            let end = trace
-                .windows
-                .last()
-                .map_or(0, |w| w.t + u64::from(trace.window_ms));
-            if end >= need {
+            let (bytes, trace) = self.read_trace()?;
+            if written_until(&trace) >= need {
                 return Ok((bytes, trace));
             }
         }
         Err(Stop::failed(
             "the recorder has not written past the last trial yet: the trace ends before its window closes",
         ))
+    }
+
+    /// The session's trace as the recorder has written it now. The recorder shares the
+    /// file for reading; a record cut off at its end is left out until the next read.
+    fn read_trace(&mut self) -> Result<(Vec<u8>, Trace), Stop> {
+        let st = self.call("live_status", &json!({}))?;
+        let path = st
+            .pointer("/session/trace")
+            .and_then(Value::as_str)
+            .filter(|p| p.to_ascii_lowercase().ends_with(".shtrace"))
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                Stop::failed(
+                    "the game names no trace file: the action hunt needs a live session that records a trace (kind trace)",
+                )
+            })?;
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Trace::read(&b).map(|t| (b, t)).map_err(|e| e.to_string()))
+            .map_err(|e| Stop::failed(format!("the session's trace cannot be read: {e}")))
     }
 
     /// Every action the directed session sent so far.

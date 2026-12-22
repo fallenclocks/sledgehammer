@@ -65,6 +65,9 @@ pub struct Shot {
     /// unlabeled HUD health/stamina/mana bars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill_ratio: Option<f64>,
+    /// The picture's `96x60` brightness grid as hex, when the request asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 struct Inner {
@@ -204,6 +207,7 @@ impl Shooter {
             jpeg_base64: inline.then(|| base64(&jpeg)),
             capture_backend: None,
             fill_ratio: None,
+            thumb: None,
         })
     }
 
@@ -221,7 +225,7 @@ impl Shooter {
         quality: u8,
         inline: bool,
     ) -> Result<Shot, String> {
-        self.shoot_cropped(label, max_side, quality, inline, None)
+        self.shoot_cropped(label, max_side, quality, inline, None, false)
     }
 
     /// Like [`Shooter::shoot`], with an optional normalized `[x, y, w, h]` (`0..=1000`
@@ -238,6 +242,7 @@ impl Shooter {
         quality: u8,
         inline: bool,
         crop: Option<[u16; 4]>,
+        thumb: bool,
     ) -> Result<Shot, String> {
         if !shot_label_ok(label) {
             return Err(format!(
@@ -257,6 +262,7 @@ impl Shooter {
         if crop.is_some() {
             shot.fill_ratio = Some(frame.bar_fill_ratio());
         }
+        shot.thumb = thumb.then(|| frame.thumbnail().to_hex());
         Ok(shot)
     }
 }

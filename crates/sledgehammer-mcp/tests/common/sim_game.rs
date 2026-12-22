@@ -337,6 +337,11 @@ pub fn sim_directions(opts: &SimOptions) -> Value {
         ] {
             push(&mut d["actions"], a);
         }
+        if opts.grids.is_some() {
+            for a in d["actions"].as_array_mut().unwrap() {
+                a["settle_ms"] = json!(2500);
+            }
+        }
         if opts.shop_wish {
             let shop = &mut d["wishes"][0];
             shop["repeats"] = json!(5);
@@ -412,6 +417,11 @@ pub fn shows_money(screen: &str) -> bool {
 
 /// The picture of `screen` with `money` on it (base64 JPEG), and whether it is blank.
 pub fn picture(screen: &str, money: i32) -> (String, bool) {
+    let frame = frame(screen, money);
+    (base64(&frame.to_jpeg(85)), frame.is_blank())
+}
+
+fn frame(screen: &str, money: i32) -> Frame {
     let colour = screen_colour(screen);
     let n = money.clamp(0, 9999);
     let mut bands = [colour; BANDS as usize];
@@ -429,8 +439,7 @@ pub fn picture(screen: &str, money: i32) -> (String, bool) {
             rgb.extend_from_slice(&bands[(x * BANDS / WIDTH) as usize]);
         }
     }
-    let frame = Frame::new(WIDTH, HEIGHT, rgb).unwrap();
-    (base64(&frame.to_jpeg(85)), frame.is_blank())
+    Frame::new(WIDTH, HEIGHT, rgb).unwrap()
 }
 
 /// Where an action leads from a screen; `None` when the game ignores it there.
@@ -484,6 +493,14 @@ pub struct SimOptions {
     /// Nothing in the shop changes the money: a thief in the world takes some on every
     /// second walk, and the directions let a recipe walk there.
     pub thief: bool,
+    /// With `action_trace`: the recorder answers with brightness grids of the screen, and
+    /// the screen an action leads to appears this long after its play started its input.
+    pub grids: Option<u64>,
+    /// With `action_trace`: the recorder misses two windows right after these markers
+    /// (counted from 0 in each process).
+    pub missed_marks: &'static [usize],
+    /// The screen turns into a crash dialog once this many plays were sent.
+    pub alert_after_plays: Option<usize>,
 }
 
 impl Default for SimOptions {
@@ -503,6 +520,9 @@ impl Default for SimOptions {
             own_trials: false,
             shop_wish: false,
             thief: false,
+            grids: None,
+            missed_marks: &[],
+            alert_after_plays: None,
         }
     }
 }
@@ -598,6 +618,8 @@ pub struct SimState {
     /// With [`SimOptions::action_trace`]: this process's markers, and where its trace
     /// starts on the clock.
     pub marks: Vec<Mark>,
+    /// With [`SimOptions::grids`]: the screen still shown until the clock says so.
+    lingers: Option<(&'static str, u64)>,
     trace_from: u64,
     /// `shop.open` plays that took effect in this process.
     shop_opens: u32,
@@ -684,6 +706,7 @@ impl SimState {
             ended: true,
             last_play: json!({ "ok": true, "playing": false }),
             marks: Vec::new(),
+            lingers: None,
             trace_from: 0,
             shop_opens: 0,
             guard: None,
@@ -749,6 +772,7 @@ impl SimState {
         self.ended = false;
         self.last_play = json!({ "ok": true, "playing": false });
         self.marks.clear();
+        self.lingers = None;
         self.trace_from = self.clock;
         self.shop_opens = 0;
         self.walks = 0;
@@ -939,6 +963,15 @@ impl SimState {
         let step = u64::from(WINDOW_MS);
         let mut t = self.trace_from.div_ceil(step) * step;
         while t + step <= self.clock {
+            let missed = |&n: &usize| {
+                self.marks
+                    .get(n)
+                    .is_some_and(|m| (m.t..m.t + 200).contains(&t))
+            };
+            if self.opts.missed_marks.iter().any(missed) {
+                t += step;
+                continue;
+            }
             let mut leaf: Vec<(u32, u32)> = self.exe.background.iter().map(|&f| (f, 3)).collect();
             for m in self.marks.iter().filter(|m| t >= m.t && t < m.t + RUN_MS) {
                 for &f in &m.runs {
@@ -956,6 +989,14 @@ impl SimState {
         }
         let bytes = w.finish().map_err(io)?;
         fs::write(self.trace(), bytes).map_err(io)
+    }
+
+    /// The screen a picture shows now.
+    fn visible(&self) -> &'static str {
+        match self.lingers {
+            Some((old, until)) if self.clock < until => old,
+            _ => self.screen,
+        }
     }
 
     fn handle_status(&self) -> Result<Value, String> {
@@ -1021,12 +1062,21 @@ impl SimState {
                 self.shots += 1;
                 let label = req.get("label").and_then(Value::as_str).unwrap_or("shot");
                 let file = format!("frames/s-{:06}-{label}.jpg", self.shots);
-                let (jpeg, blank) =
-                    picture(self.screen, self.shown.unwrap_or_else(|| self.money()));
-                Ok(json!({
+                let money = self.shown.unwrap_or_else(|| self.money());
+                let (jpeg, blank) = picture(self.visible(), money);
+                let mut shot = json!({
                     "file": file, "path": format!("C:\\run\\{file}"), "t_ms": self.clock,
                     "width": WIDTH, "height": HEIGHT, "blank": blank, "jpeg_base64": jpeg,
-                }))
+                });
+                if self.opts.grids.is_some() && req["thumb"] == true {
+                    shot["thumb"] = json!(frame(self.visible(), money).thumbnail().to_hex());
+                }
+                Ok(shot)
+            }
+            "thumbnail" if self.opts.grids.is_some() => {
+                self.clock += 100;
+                let grid = frame(self.visible(), self.money()).thumbnail().to_hex();
+                Ok(json!({ "t_ms": self.clock, "thumb": grid }))
             }
             "play" => {
                 let script: Script = serde_json::from_value(field("script")).map_err(bad)?;
@@ -1047,6 +1097,7 @@ impl SimState {
                     action.clone()
                 });
                 let started = self.clock;
+                let old = self.screen;
                 let took = if self.deaf_to == Some(action.as_str()) {
                     None
                 } else if !action.is_empty() {
@@ -1119,7 +1170,12 @@ impl SimState {
                         action: action.clone(),
                         runs,
                     });
-                    self.clock = (started + timeline.duration_ms + 2000).div_ceil(100) * 100;
+                    let idle = if self.opts.grids.is_some() { 0 } else { 2000 };
+                    self.clock = (started + timeline.duration_ms + idle).div_ceil(100) * 100;
+                    self.lingers = self.opts.grids.map(|ms| (old, started + at + ms));
+                }
+                if self.opts.alert_after_plays == Some(self.played.len()) {
+                    self.screen = "alert";
                 }
                 self.last_play = json!({
                     "ok": true, "playing": false, "completed": true, "name": timeline.name,

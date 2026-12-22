@@ -99,6 +99,10 @@ const TESTS: &[Test] = &[
         run: live::live_model_hunts_checks_and_harvests_in_the_simulated_game,
     },
     Test {
+        name: "a_process_id_in_a_note_is_no_value",
+        run: live::a_process_id_in_a_note_is_no_value,
+    },
+    Test {
         name: "live_dummy_host",
         run: live::live_dummy_host,
     },

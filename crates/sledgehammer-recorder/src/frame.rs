@@ -38,6 +38,54 @@ impl Thumbnail {
         }
     }
 
+    /// How many of the `96x60` cells differ from `other` by more than `tolerance`.
+    #[must_use]
+    pub fn cells_over(&self, other: &Self, tolerance: u8) -> usize {
+        self.luma
+            .iter()
+            .zip(&other.luma)
+            .filter(|(a, b)| a.abs_diff(**b) > tolerance)
+            .count()
+    }
+
+    /// `true` when every cell has almost the same brightness: a black or fading screen.
+    #[must_use]
+    pub fn is_flat(&self) -> bool {
+        let lo = self.luma.iter().min().copied().unwrap_or(0);
+        let hi = self.luma.iter().max().copied().unwrap_or(0);
+        hi - lo < 16
+    }
+
+    /// The cells as lowercase hex, row by row, as the live link carries them.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        use std::fmt::Write as _;
+        self.luma
+            .iter()
+            .fold(String::with_capacity(self.luma.len() * 2), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            })
+    }
+
+    /// Reads what [`Thumbnail::to_hex`] wrote. `None` for anything else.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let mut luma = [0u8; (THUMB_W * THUMB_H) as usize];
+        if text.len() != luma.len() * 2 {
+            return None;
+        }
+        let digit = |b: u8| {
+            char::from(b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        for (cell, pair) in luma.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+            *cell = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Some(Self { luma })
+    }
+
     /// Normalized `[0.0, 1.0]` mean absolute luma difference against `other`.
     #[must_use]
     pub fn diff_ratio(&self, other: &Self) -> f64 {
@@ -998,6 +1046,32 @@ mod tests {
         assert!((make_bar(50).bar_fill_ratio() - 0.50).abs() <= 0.02);
         assert!((make_bar(75).bar_fill_ratio() - 0.75).abs() <= 0.02);
         assert_eq!(make_bar(100).bar_fill_ratio(), 1.0);
+    }
+
+    #[test]
+    fn a_grid_survives_its_hex_form_and_counts_the_cells_that_differ() {
+        let plain = flat(192, 120, [40, 40, 40]).thumbnail();
+        assert_eq!(Thumbnail::from_hex(&plain.to_hex()), Some(plain.clone()));
+        assert!(plain.is_flat());
+        // A 20 x 10 pixel patch covers 10 x 5 cells.
+        let mut rgb = vec![40u8; 192 * 120 * 3];
+        for y in 0..10 {
+            for x in 0..20 {
+                rgb[(y * 192 + x) * 3..][..3].fill(90);
+            }
+        }
+        let patch = Frame::new(192, 120, rgb).unwrap().thumbnail();
+        assert!(!patch.is_flat());
+        assert_eq!(plain.cells_over(&patch, 49), 50);
+        assert_eq!(plain.cells_over(&patch, 50), 0);
+        for bad in [
+            String::new(),
+            "zz".repeat(5760),
+            "00".repeat(5759),
+            "é".repeat(5760),
+        ] {
+            assert_eq!(Thumbnail::from_hex(&bad), None);
+        }
     }
 
     #[test]

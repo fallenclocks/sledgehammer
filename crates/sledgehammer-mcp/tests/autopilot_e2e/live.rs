@@ -324,7 +324,7 @@ fn assert_live_run(run_dir: &Path, project: &Path, before: &Snapshot) -> Vec<Ses
 }
 
 /// The journal holds no address and no value: none of `addrs` in hex anywhere, none of
-/// `values` as a word of a note.
+/// `values` as a word of a note. A process ID is no value, though it may be the same number.
 fn assert_journal_clean(run_dir: &Path, addrs: &[u64], values: &[i64]) {
     let raw = fs::read_to_string(run_dir.join("journal.jsonl"))
         .unwrap()
@@ -337,7 +337,7 @@ fn assert_journal_clean(run_dir: &Path, addrs: &[u64], values: &[i64]) {
     }
     for e in checks::journal_entries(run_dir) {
         let note = e.note.as_deref().unwrap_or_default();
-        let words: Vec<&str> = note.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        let words = note_words(note);
         for v in values {
             assert!(
                 !words.contains(&v.to_string().as_str()),
@@ -345,6 +345,22 @@ fn assert_journal_clean(run_dir: &Path, addrs: &[u64], values: &[i64]) {
             );
         }
     }
+}
+
+/// The words of a journal note, without the number that follows `pid`.
+fn note_words(note: &str) -> Vec<&str> {
+    let words: Vec<&str> = note.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let is_pid = |i: usize| i > 0 && words[i - 1] == "pid";
+    (0..words.len())
+        .filter(|&i| !is_pid(i))
+        .map(|i| words[i])
+        .collect()
+}
+
+pub fn a_process_id_in_a_note_is_no_value() {
+    let note = "selftest launcher started (pid 4288) for a session; the screen showed 4288";
+    assert_eq!(note_words(note).iter().filter(|w| **w == "4288").count(), 1);
+    assert!(!note_words("the live link answered (game pid 4288)").contains(&"4288"));
 }
 
 /// The run's mission, its run, the fake `claude`'s files and the fake model's plan.
