@@ -252,6 +252,34 @@ pub fn dr7(slots: &[Option<WatchSpec>]) -> u64 {
     v
 }
 
+/// Whether an AVX-512 masked access to `size` bytes at `at`, in elements of `element`
+/// bytes chosen by `mask`, reaches over the `len` watched bytes at `watched` but leaves
+/// every one of them out. `false` when the two ranges do not even meet.
+#[must_use]
+pub fn mask_leaves_out(
+    at: u64,
+    size: u64,
+    element: u64,
+    mask: u64,
+    watched: u64,
+    len: u64,
+) -> bool {
+    if element == 0 {
+        return false;
+    }
+    let mut met = false;
+    for byte in watched..watched.saturating_add(len) {
+        let Some(off) = byte.checked_sub(at).filter(|o| *o < size) else {
+            continue;
+        };
+        met = true;
+        if mask.checked_shr((off / element) as u32).unwrap_or(0) & 1 != 0 {
+            return false;
+        }
+    }
+    met
+}
+
 /// A request to the game.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "cmd")]
