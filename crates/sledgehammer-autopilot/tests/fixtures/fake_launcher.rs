@@ -17,14 +17,14 @@
 //   * copies every `harvest-*.json` of the control folder into its output folder (`--out`
 //     or `-OutDir`) before it waits, as a self-test that took a harvest leaves its files
 //     there;
-//   * never lives more than 60 seconds.
+//   * never lives more than ten minutes, longer than any test needs on a slow CI runner.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_LIFE: Duration = Duration::from_secs(60);
+const MAX_LIFE: Duration = Duration::from_secs(600);
 
 fn value_after(args: &[String], flag: &str) -> Option<String> {
     args.iter()
