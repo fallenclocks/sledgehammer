@@ -736,6 +736,29 @@ When the screen cannot show that (an action that ends in `?` or on the screen it
 
 The evidence is attested `tool:goals-trace-confirm-own-session` and its summary says no person reviewed the labels, so it can always be told from a reviewed result. It counts as a semantic road. Consent to each session and the wait for clean runs stay as they are. The permission covers one comparison inside the recipe: a model's own `trace_confirm` call still only compares, and no tool argument can ask for more.
 
+### Find and test in one session
+
+`recipe_starter` with `kind: "one_session"` writes a hunt that finds and tests functions in the session that is up. With `goal` it hunts that goal. Without one it takes every open goal that has a wish's ID, up to 8, and says under `left_out` why any other was not taken. Nothing restarts, so the owner consents once.
+
+```json
+"steps": [
+  { "do": "trials", "wish": "ui.map.open", "goal_id": "ui.map.open", "repeats": 5 },
+  { "do": "rank" },
+  { "do": "verify_now" },
+  { "do": "trials", "wish": "ui.shop.open", "goal_id": "ui.shop.open", "repeats": 5 },
+  { "do": "rank" },
+  { "do": "verify_now" }
+]
+```
+
+`verify_now` (`repeats` 1 to 5, default 3; `window_ms` 50 to 10,000, default 1,000) proposes the ranked function as the goal's candidate and runs the `canary` step's differential check on it and up to three functions ranked next. The check uses trials sent after the ranking, so the trials that chose the candidate never vouch for it. A pass records `live_canary` evidence, as a `canary` step does.
+
+- **Shared trials.** The directed session counts trials it already sent. When one wish's action is another wish's competing action, the second hunt sends fewer trials, or none.
+- **A goal that fails** keeps the ranked function as a lead, with a failed or inconclusive replication and no live evidence. The recipe goes on with the next goal and ends `failed`, naming each goal that was not proven. A hazard, a refusal, a lost screen or a counter that cannot be removed still stops the whole recipe.
+- **A candidate the goal already has** is never replaced. When the ranking disagrees with it, the step says so and tests nothing.
+- **Visible effects.** The action and at least one competing action must start on the same screen and lead to another one the directions name. If a control's input does not show its screen, the check fails, because an ignored input proves nothing. This also holds for a `canary` step.
+- **Ties.** Only the candidate and three rivals carry counters. A function that always runs together with the candidate, and that the ranking did not put near the top, is not ruled out.
+
 **`recipe_starter`** builds the hunt for a function goal that is no directions value. It uses the wish with the goal's ID, or else the one wish with an action whose `domain` is the goal's capability domain; `matched` says which (`wish_id` or `domain`). More than one wish in the domain gets the reason, and so does a wish without an action, a `negative` or a `competing` action, followed by the value hunt's reason. `session.screen` is the action's `from` (the directions' `start` for `*`). The repeats are the wish's, kept within 5 to 30 (a `note` says when they changed), for both the trials and the held-out trials. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, and says how it matched under `recipe_matched`.
 
 **Journal and private data.** As for [Live recipes](#live-recipes): each inner call is a `recipe_step` line pair at stage `live` with digests only, the note is the status word, and the run is a `recipe` line pair whose end note names the step (`failed at step 5 (confirm)`). No path, RVA or trace content reaches the journal. The answer's step log names the recordings' folders, files and digests, the counted trials, the ranked RVAs, the commitment and the relative plan name, and so does the result file `recipes/<goal>-<n>.json`. The recordings and the experiment files stay in the run folder: `.shtrace` files are on the content guard's refused list, and the experiment's schema (`sledgehammer.experiment/1`) is on both per-build lists.
@@ -749,6 +772,7 @@ The evidence is attested `tool:goals-trace-confirm-own-session` and its summary 
 - a rival that runs the map's function on held-out trials. Only after simulated review and confirmation does rejection record contradictory evidence and a failed replication.
 - a rival that runs it in training too: `rank` finds no candidate, and nothing is frozen or recorded on the goal;
 - held-out trials never feeding the frozen prediction: recipes that would rank, freeze or run trials after `held_out`, or confirm without held-out trials, are refused before any input; the frozen experiment knows the training recording alone; and a prediction frozen again in the first folder after the held-out copy arrives already knows that recording, so `trace_confirm` refuses to confirm it with that recording;
+- one session finding and testing two goals in one game process with one yes, the second goal's trials all shared with the first; a shared function failing its test without stopping the next goal; an existing candidate kept; and recipes that mix the two kinds of test refused;
 - the screen gate refusing the first move from an unknown boot screen.
 
 ### An action in Red Dead Redemption 2 Story Mode, with the owner watching

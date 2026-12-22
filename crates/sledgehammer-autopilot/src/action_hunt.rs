@@ -20,6 +20,11 @@
 //! * `confirm {}`: `trace_confirm` on the held-out recording; the step passes only when the
 //!   verdict is `supported`.
 //!
+//! Or, in one session: `trials`, `rank` and `verify_now {repeats?, window_ms?}`, once for
+//! each goal. `verify_now` makes the ranked function the goal's candidate and tests it at
+//! once with an execution canary, on trials sent after the ranking, against the functions
+//! ranked next. [`starter_one_session`] builds it for the goals the wishes name.
+//!
 //! A recipe hunts a value (`memscan` to `confirm_in_fresh_session`) or an action, never
 //! both; `goto`, `read_screen` and `action` may stand in either. [`starter_action`] builds
 //! the hunt for a goal a wish of the directions names. Plain logic, like
@@ -29,12 +34,15 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sledgehammer_discover::goals::Goal;
+use sledgehammer_discover::goals::{Goal, GoalStatus};
 use sledgehammer_discover::goals_ops::parse_rva_value;
-use sledgehammer_discover::run_directions::{Directions, Wish, ANY_STATE};
+use sledgehammer_discover::run_directions::{Directions, Wish, ANY_STATE, UNKNOWN_STATE};
 use sledgehammer_scan::TargetKind;
 
-use crate::recipe::{never_actions, Problem, Recipe, SessionSpec, Step, RECIPE_SCHEMA};
+use crate::recipe::{
+    never_actions, Problem, Recipe, SessionSpec, Step, MAX_CANARY_COMPETING, MAX_CANARY_REPEATS,
+    MAX_CANARY_WINDOW_MS, MIN_CANARY_WINDOW_MS, RECIPE_SCHEMA,
+};
 
 /// Fewest trials of each role and each control, per split: the comparison's
 /// `min_per_role` floor.
@@ -55,6 +63,8 @@ pub const MIN_PER_ROLE: u32 = 5;
 pub const MIN_SCORE: f64 = 0.5;
 /// How far above the rival the candidate must score (`criteria.min_margin`).
 pub const MIN_MARGIN: f64 = 0.2;
+/// Most goals one recipe hunts and tests in one session.
+pub const MAX_LIVE_GOALS: usize = 8;
 /// The start of every file name the hunt writes in a session's output folder.
 pub const FILE_PREFIX: &str = "action-hunt";
 
@@ -136,6 +146,8 @@ pub(crate) struct Flow {
     freeze: bool,
     held_out: bool,
     confirm: bool,
+    /// Goals tested by a `verify_now` step so far.
+    verified: usize,
 }
 
 fn repeats_ok(here: &str, repeats: u32) -> Result<(), String> {
@@ -160,8 +172,18 @@ pub(crate) fn check_step(here: &str, s: &Step, flow: &mut Flow) -> Result<(), St
         }
     };
     match s {
-        Step::Trials { wish, repeats } => {
+        Step::Trials {
+            wish,
+            repeats,
+            goal_id,
+        } => {
             once(flow.trials)?;
+            if goal_id
+                .as_ref()
+                .is_some_and(|g| g.is_empty() || g.trim() != g || g.chars().any(char::is_control))
+            {
+                return Err(format!("{here}: goal_id is no goal ID"));
+            }
             if wish.trim().is_empty() || wish.trim() != wish {
                 return Err(format!("{here}: wish names no wish of the directions"));
             }
@@ -223,6 +245,34 @@ pub(crate) fn check_step(here: &str, s: &Step, flow: &mut Flow) -> Result<(), St
             }
             flow.confirm = true;
         }
+        Step::VerifyNow { repeats, window_ms } => {
+            if !flow.rank {
+                return Err(format!(
+                    "{here}: there is no ranked function to test yet: trials and rank come first"
+                ));
+            }
+            if repeats.is_some_and(|n| n == 0 || n > MAX_CANARY_REPEATS) {
+                return Err(format!("{here}: repeats is 1 to {MAX_CANARY_REPEATS}"));
+            }
+            if window_ms
+                .is_some_and(|w| !(MIN_CANARY_WINDOW_MS..=MAX_CANARY_WINDOW_MS).contains(&w))
+            {
+                return Err(format!(
+                    "{here}: window_ms is {MIN_CANARY_WINDOW_MS} to {MAX_CANARY_WINDOW_MS}"
+                ));
+            }
+            let verified = flow.verified + 1;
+            if verified > MAX_LIVE_GOALS {
+                return Err(format!(
+                    "{here}: one session tests at most {MAX_LIVE_GOALS} goals"
+                ));
+            }
+            // The next goal starts over with its own trials.
+            *flow = Flow {
+                verified,
+                ..Flow::default()
+            };
+        }
         _ => {}
     }
     Ok(())
@@ -238,6 +288,7 @@ pub const fn is_hunt_step(s: &Step) -> bool {
             | Step::Freeze { .. }
             | Step::HeldOut { .. }
             | Step::Confirm {}
+            | Step::VerifyNow { .. }
     )
 }
 
@@ -255,6 +306,30 @@ pub(crate) fn check_kinds(steps: &[Step]) -> Result<(), String> {
     });
     if value && steps.iter().any(is_hunt_step) {
         return Err("a recipe hunts a value (memscan, narrow, watch, promote, confirm_in_fresh_session) or an action (trials, rank, freeze, held_out, confirm), not both".into());
+    }
+    let one_session = steps.iter().any(|s| matches!(s, Step::VerifyNow { .. }));
+    if one_session
+        && steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Freeze { .. } | Step::HeldOut { .. } | Step::Confirm {}
+            )
+        })
+    {
+        return Err("a recipe tests its candidate in the same session (verify_now) or on held-out trials in a fresh one (freeze, held_out, confirm), not both".into());
+    }
+    if !one_session
+        && steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Trials {
+                    goal_id: Some(_),
+                    ..
+                }
+            )
+        })
+    {
+        return Err("trials takes a goal_id only in a recipe with verify_now steps: a held-out hunt is for the recipe's own goal".into());
     }
     Ok(())
 }
@@ -343,6 +418,69 @@ fn usable(w: &Wish, d: &Directions, never: &BTreeSet<String>) -> Result<(), Prob
         }
     }
     Ok(())
+}
+
+/// The canary a `verify_now` step runs for a wish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCheck {
+    /// The screen every trial starts on.
+    pub home: String,
+    /// The wish's action.
+    pub action: String,
+    /// The screen the action leads to.
+    pub shows: String,
+    /// The competing actions that start on `home` and visibly change the screen.
+    pub competing: Vec<String>,
+}
+
+/// The same-session check of the wish `wish`. The screen must be able to show that each
+/// input took effect, or an input the game ignored would pass for a clean control.
+///
+/// # Errors
+/// The wish's action or all its competing actions start elsewhere or show no change.
+pub fn live_check(
+    wish: &str,
+    d: &Directions,
+    never: &BTreeSet<String>,
+) -> Result<LiveCheck, String> {
+    let w = d
+        .wish(wish)
+        .ok_or_else(|| format!("{wish:?} is not a wish of the directions"))?;
+    usable(w, d, never).map_err(|p| p.text().to_owned())?;
+    let id = w.action.as_deref().unwrap_or_default();
+    let action = d
+        .action(id)
+        .ok_or_else(|| format!("{id:?} is not an action of the directions"))?;
+    let home = if action.from == ANY_STATE {
+        d.start.clone()
+    } else {
+        action.from.clone()
+    };
+    if action.to == UNKNOWN_STATE || action.to == home {
+        return Err(format!(
+            "wish {wish}: {id} leads to no other screen the directions name, so the screen cannot show that it took effect, and verify_now needs that: use the held-out hunt"
+        ));
+    }
+    let competing: Vec<String> = w
+        .competing
+        .iter()
+        .filter_map(|c| d.action(c))
+        .filter(|c| c.id != id && (c.from == home || c.from == ANY_STATE))
+        .filter(|c| c.to != UNKNOWN_STATE && c.to != home)
+        .map(|c| c.id.clone())
+        .take(MAX_CANARY_COMPETING)
+        .collect();
+    if competing.is_empty() {
+        return Err(format!(
+            "wish {wish}: no competing action starts on {home} and leads to another screen the directions name, and verify_now needs one: use the held-out hunt"
+        ));
+    }
+    Ok(LiveCheck {
+        home,
+        action: id.to_owned(),
+        shows: action.to.clone(),
+        competing,
+    })
 }
 
 /// How a goal found its wish.
@@ -459,6 +597,7 @@ pub fn starter_action(goal: &Goal, d: &Directions) -> Result<ActionStarter, Stri
             Step::Trials {
                 wish: w.id.clone(),
                 repeats: Some(repeats),
+                goal_id: None,
             },
             Step::Rank { limit: None },
             Step::Freeze {
@@ -483,7 +622,93 @@ pub fn starter_action(goal: &Goal, d: &Directions) -> Result<ActionStarter, Stri
     })
 }
 
+/// The one-session hunt for `goals`: for each its trials, the ranking and `verify_now`, at
+/// most [`MAX_LIVE_GOALS`] of them. Answers the recipe and why each goal left out was.
+/// Goals that share actions share trials: the directed session counts those already sent.
+///
+/// # Errors
+/// No goal can be hunted in one session.
+pub fn starter_one_session(
+    goals: &[&Goal],
+    d: &Directions,
+) -> Result<(Recipe, Vec<(String, String)>), String> {
+    let never = never_actions(d);
+    let mut left_out = Vec::new();
+    let mut steps = Vec::new();
+    let mut first: Option<(String, String)> = None;
+    let mut taken = 0;
+    for goal in goals {
+        let hunt = || -> Result<(String, LiveCheck, u32), String> {
+            if taken == MAX_LIVE_GOALS {
+                return Err(format!(
+                    "one session tests at most {MAX_LIVE_GOALS} goals: ask again after this one"
+                ));
+            }
+            if goal.kind != TargetKind::Function {
+                return Err(format!(
+                    "a {} goal, and an action hunt finds a function",
+                    goal.kind.as_str()
+                ));
+            }
+            if !matches!(goal.status, GoalStatus::Pending | GoalStatus::Lead) {
+                return Err(format!("already {}", goal.status.as_str()));
+            }
+            let (w, _) =
+                matching_wish(goal, d)?.ok_or("no wish of the run directions names this goal")?;
+            let check = live_check(&w.id, d, &never)?;
+            Ok((w.id.clone(), check, w.repeats.clamp(MIN_TRIALS, MAX_TRIALS)))
+        };
+        match hunt() {
+            Ok((wish, check, repeats)) => {
+                taken += 1;
+                first.get_or_insert_with(|| (goal.id.clone(), check.home));
+                steps.extend([
+                    Step::Trials {
+                        wish,
+                        repeats: Some(repeats),
+                        goal_id: Some(goal.id.clone()),
+                    },
+                    Step::Rank { limit: None },
+                    Step::VerifyNow {
+                        repeats: None,
+                        window_ms: None,
+                    },
+                ]);
+            }
+            Err(why) => left_out.push((goal.id.clone(), why)),
+        }
+    }
+    let Some((goal, screen)) = first else {
+        return Err(if left_out.is_empty() {
+            "no goal to hunt".to_owned()
+        } else {
+            left_out
+                .iter()
+                .map(|(g, why)| format!("{g}: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+    };
+    let recipe = Recipe {
+        schema: RECIPE_SCHEMA.to_owned(),
+        goal,
+        session: SessionSpec { screen },
+        steps,
+    };
+    recipe.check()?;
+    recipe.check_with(d).map_err(|p| p.text().to_owned())?;
+    Ok((recipe, left_out))
+}
+
 impl Recipe {
+    /// Whether the recipe tests what it ranks in the same session.
+    #[must_use]
+    pub fn verifies_now(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::VerifyNow { .. }))
+    }
+
     /// Whether the recipe hunts an action (it has a step of the action hunt).
     #[must_use]
     pub fn hunts_action(&self) -> bool {

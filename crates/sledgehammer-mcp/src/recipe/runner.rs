@@ -285,6 +285,8 @@ struct Runner<'s> {
     pass: u32,
     boot: u64,
     hunt: action::Hunt,
+    /// How the latest canary check ended.
+    canary_word: &'static str,
 }
 
 /// Runs `recipe` (checked against `d`; `refused` is the up-front refusal of an action a
@@ -344,6 +346,7 @@ pub(super) fn run(
         pass: 1,
         boot,
         hunt: action::Hunt::default(),
+        canary_word: "",
     };
     let t0 = sledgehammer_autopilot::now_ms();
     let mut outcome = match refused {
@@ -412,7 +415,7 @@ impl Runner<'_> {
 
     /// One call, the way the model's own calls go.
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value, Stop> {
-        let goal = self.recipe.goal.clone();
+        let goal = self.hunted_goal();
         let line = Line {
             stage: LIVE_STAGE,
             step: RECIPE_STEP_LINE,
@@ -469,7 +472,8 @@ impl Runner<'_> {
             self.begin_pass()?;
         }
         let steps = self.recipe.steps.clone();
-        self.steps("", &steps, None)
+        self.steps("", &steps, None)?;
+        self.unproven()
     }
 
     /// The start of a pass: the screen read (waiting while the game boots) and confirmed,
@@ -627,7 +631,8 @@ impl Runner<'_> {
             | Step::Rank { .. }
             | Step::Freeze { .. }
             | Step::HeldOut { .. }
-            | Step::Confirm {} => self.hunt_step(path, s)?,
+            | Step::Confirm {}
+            | Step::VerifyNow { .. } => self.hunt_step(path, s)?,
             Step::Harvest {} => self.harvest_step(path, s)?,
             Step::Mutate { addr, test, ty } => {
                 let found = self.mutate(path, s, addr.as_deref(), test.as_ref(), *ty)?;
@@ -660,6 +665,7 @@ impl Runner<'_> {
                     window_ms: *window_ms,
                     min_hits: *min_hits,
                     max_hits: *max_hits,
+                    home: None,
                 };
                 let found = self.canary(path, s, &params)?;
                 self.note(path, s, found);

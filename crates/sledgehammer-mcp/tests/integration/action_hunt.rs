@@ -665,3 +665,172 @@ fn no_trial_goes_to_a_game_before_a_known_screen() {
         .unwrap()
         .is_empty());
 }
+
+/// Both wishes of the simulated game can be hunted.
+fn two_wishes() -> SimOptions {
+    SimOptions {
+        shop_wish: true,
+        ..traced()
+    }
+}
+
+const SHOP_WISH: &str = "ui.shop.open";
+
+#[test]
+fn one_session_finds_and_tests_two_goals_without_a_restart_or_a_label_review() {
+    let mut w = SimWorld::start("aone", two_wishes());
+    let s = w.ok("recipe_starter", &json!({ "kind": "one_session" }));
+    assert_eq!(s["left_out"], json!([]), "{s}");
+    assert_eq!(
+        s["recipe"]["steps"],
+        json!([
+            { "do": "trials", "wish": SHOP_WISH, "repeats": 5, "goal_id": SHOP_WISH },
+            { "do": "rank" },
+            { "do": "verify_now" },
+            { "do": "trials", "wish": MAP_WISH, "repeats": 5, "goal_id": MAP_WISH },
+            { "do": "rank" },
+            { "do": "verify_now" }
+        ])
+    );
+
+    let (error, out) = run(&mut w, &s["recipe"].clone());
+    assert!(!error, "{out}");
+    assert_eq!(out["outcome"], "done", "{out}");
+
+    // One game process and one yes for both goals.
+    assert_eq!(w.game.generation(), 1);
+    assert_eq!(w.yeses.load(Ordering::SeqCst), 1);
+    // The second goal's trials were all sent already, for the first.
+    assert!(found(&out, "1")["actions_sent"].as_u64().unwrap() > 0);
+    assert_eq!(found(&out, "4")["actions_sent"], 0, "{out}");
+
+    for (step, id, action) in [("3", SHOP_WISH, "shop.open"), ("6", MAP_WISH, "map.open")] {
+        let f = found(&out, step);
+        assert_eq!(f["proven"], true, "{f}");
+        assert_eq!(f["disarmed"], true, "{f}");
+        let g = goal(&w, id);
+        assert_eq!(g["status"], "observed_live", "{g}");
+        assert_eq!(g["candidate"]["rva"], w.exe.action_fn(action));
+        assert!(g["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "live_canary"));
+    }
+    assert!(w.game.with(|g| g.canary_armed.is_empty()));
+
+    // Nothing is left to hunt, and the starter says why.
+    let why = w.refused("recipe_starter", &json!({ "kind": "one_session" }));
+    assert!(why.contains("already observed_live"), "{why}");
+}
+
+#[test]
+fn a_goal_that_fails_its_test_keeps_no_live_evidence_and_does_not_stop_the_next() {
+    let mut w = SimWorld::start("aoneno", two_wishes());
+    // Under the counters, opening the map also runs the shop's function: a shared one.
+    let shop = w.exe.action_fn("shop.open");
+    w.game
+        .with(|g| g.canary_extra_runs.push(("map.open".into(), shop)));
+    let recipe = w.ok("recipe_starter", &json!({ "kind": "one_session" }))["recipe"].clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert_eq!(out["outcome"], "failed", "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(why.contains("1 of 2 goals"), "{why}");
+    assert!(why.contains(SHOP_WISH), "{why}");
+
+    assert_eq!(found(&out, "3")["proven"], false, "{out}");
+    let g = goal(&w, SHOP_WISH);
+    assert_eq!(g["status"], "lead", "{g}");
+    assert!(!g["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "live_canary"));
+    assert!(read_replications(&w.project())
+        .unwrap()
+        .iter()
+        .any(|r| r.goal_id == SHOP_WISH && r.outcome == ReplicationOutcome::Failed));
+
+    assert_eq!(found(&out, "6")["proven"], true, "{out}");
+    assert_eq!(goal(&w, MAP_WISH)["status"], "observed_live");
+    assert_eq!(w.game.generation(), 1);
+}
+
+#[test]
+fn one_session_never_replaces_a_candidate_the_goal_already_has() {
+    let mut w = SimWorld::start("aonekeep", traced());
+    let other = w.exe.action_fn("shop.open");
+    w.ok(
+        "propose_candidate",
+        &json!({
+            "goal_id": MAP_WISH,
+            "rva": hex(other),
+            "counterevidence": "The map's own dispatcher is a rival; only a live test can separate the two functions.",
+            "evidence": [{
+                "kind": "ai_proposal",
+                "summary": "Guessed from the call graph.",
+                "source_ref": format!("fn:0x{other:08X}"),
+            }],
+        }),
+    );
+    let recipe = w.ok(
+        "recipe_starter",
+        &json!({ "kind": "one_session", "goal": MAP_WISH }),
+    )["recipe"]
+        .clone();
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = found(&out, "3")["why"].as_str().unwrap().to_owned();
+    assert!(why.contains("nothing was replaced or tested"), "{why}");
+    assert_eq!(goal(&w, MAP_WISH)["candidate"]["rva"], other);
+    assert!(!w.game.cmds().iter().any(|c| c == "canary_arm"));
+}
+
+#[test]
+fn one_session_and_held_out_steps_do_not_mix() {
+    let mut w = SimWorld::start("aonemix", traced());
+    for (steps, says) in [
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "verify_now" }
+            ]),
+            "trials and rank come first",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "rank" },
+                { "do": "verify_now" },
+                { "do": "rank" }
+            ]),
+            "a trials step comes first",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH },
+                { "do": "rank" },
+                { "do": "freeze" },
+                { "do": "verify_now" }
+            ]),
+            "not both",
+        ),
+        (
+            json!([
+                { "do": "trials", "wish": MAP_WISH, "goal_id": MAP_WISH },
+                { "do": "rank" }
+            ]),
+            "only in a recipe with verify_now",
+        ),
+    ] {
+        let why = w.refused(
+            "run_recipe",
+            &json!({ "recipe": {
+                "schema": "sledgehammer.live-recipe/1", "goal": MAP_WISH,
+                "session": { "screen": "hud" }, "steps": steps,
+            } }),
+        );
+        assert!(why.contains(says), "{why}");
+    }
+}

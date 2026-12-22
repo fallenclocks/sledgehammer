@@ -41,7 +41,7 @@ use sledgehammer_discover::approvals::{
 };
 use sledgehammer_discover::attest::{tool_names, Attestation};
 use sledgehammer_discover::goals::{EvidenceItem, EvidenceKind, EvidenceStance};
-use sledgehammer_discover::run_directions::Action;
+use sledgehammer_discover::run_directions::{Action, UNKNOWN_STATE};
 use sledgehammer_scan::TargetKind;
 
 use super::{Runner, Stop};
@@ -66,6 +66,21 @@ pub(super) struct CanaryParams<'a> {
     pub(super) window_ms: Option<u64>,
     pub(super) min_hits: Option<u64>,
     pub(super) max_hits: Option<u64>,
+    /// The screen every trial starts on, when not `session.screen`.
+    pub(super) home: Option<&'a str>,
+}
+
+/// Whether a canary check ended by measuring the candidate and finding against it: the
+/// counters are gone, the evidence says so, and the session can go on.
+pub(super) fn measured_against(word: &str) -> bool {
+    matches!(
+        word,
+        "screen_mismatch"
+            | "background_firing"
+            | "competing_firing"
+            | "positive_missed"
+            | "rival_tie"
+    )
 }
 
 /// One measured trial window while canaries were armed.
@@ -222,6 +237,7 @@ impl Runner<'_> {
             _ => Status::Failed,
         };
         rec.outcome = word;
+        self.canary_word = word;
         self.addresses.push(rec.json(self.pass, path));
         if let Some(mode) = self.server.autopilot.as_ref() {
             let _ = mode.journal().append(
@@ -449,7 +465,9 @@ impl Runner<'_> {
         for id in params.competing {
             comp_actions.push(self.lookup_action(id)?);
         }
-        let home = self.recipe.session.screen.clone();
+        let home = params
+            .home
+            .map_or_else(|| self.recipe.session.screen.clone(), str::to_owned);
         let rounds = params.repeats.unwrap_or(DEFAULT_CANARY_REPEATS);
 
         for round in 1..=rounds {
@@ -686,17 +704,26 @@ impl Runner<'_> {
                 }
             }
             CanaryMode::Differential => {
-                let screen_mismatch = params.expect_screen.and_then(|want| {
-                    rec.trials
-                        .iter()
-                        .find(|t| t.role == "positive" && t.screen.as_deref() != Some(want))
-                        .map(|t| {
-                            (
-                                t.round,
-                                t.screen.clone().unwrap_or_else(|| "unknown".into()),
-                                want,
-                            )
-                        })
+                // A control the game ignored is no control, so a competing action must
+                // show the screen the directions name as well.
+                let screen_mismatch = rec.trials.iter().find_map(|t| {
+                    let id = t.action.as_deref()?;
+                    let want = match t.role {
+                        "positive" => params.expect_screen?,
+                        "competing" => {
+                            let to = self.d.action(id)?.to.as_str();
+                            (to != UNKNOWN_STATE).then_some(to)?
+                        }
+                        _ => return None,
+                    };
+                    (t.screen.as_deref() != Some(want)).then(|| {
+                        (
+                            t.round,
+                            id.to_owned(),
+                            t.screen.clone().unwrap_or_else(|| "unknown".into()),
+                            want.to_owned(),
+                        )
+                    })
                 });
                 let idle_fired = rec
                     .trials
@@ -721,12 +748,12 @@ impl Runner<'_> {
                 let pos_name = params.action.unwrap_or("action");
                 let rounds = rec.trials.iter().filter(|t| t.role == "positive").count();
 
-                if let Some((round, got, want)) = screen_mismatch {
+                if let Some((round, id, got, want)) = screen_mismatch {
                     (
                         ReplicationOutcome::Failed,
                         "screen_mismatch",
                         format!(
-                            "Differential canary round {round} after {pos_name} showed screen '{got}' instead of expected '{want}'."
+                            "Differential canary round {round} after {id} showed screen '{got}' instead of expected '{want}'."
                         ),
                     )
                 } else if idle_fired {

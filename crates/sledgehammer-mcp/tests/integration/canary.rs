@@ -576,3 +576,32 @@ fn batch_canary_verifies_multiple_goals_in_one_session() {
         "{second:?}"
     );
 }
+
+#[test]
+fn a_control_the_game_ignored_never_vouches_for_the_candidate() {
+    let opts = SimOptions {
+        action_trace: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("canary-deaf-control", opts);
+    let map_fn = w.exe.action_fn("map.open");
+    attach_verified_function_lead(&mut w, MAP_WISH, map_fn);
+    w.game.with(|g| g.deaf_to = Some("shop.open"));
+    let recipe = json!({
+        "schema": "sledgehammer.live-recipe/1",
+        "goal": MAP_WISH,
+        "session": { "screen": "hud" },
+        "steps": [{
+            "do": "canary", "mode": "differential", "action": "map.open",
+            "after_action": "map.close", "competing": ["shop.open"],
+            "expect_screen": "map", "repeats": 2, "window_ms": 100
+        }]
+    });
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(why.contains("after shop.open showed screen 'hud'"), "{why}");
+    assert!(w.game.with(|g| g.canary_armed.is_empty()));
+    let catalog = load_from_project(&w.project()).unwrap().unwrap();
+    assert_eq!(catalog.get(MAP_WISH).unwrap().status, GoalStatus::Lead);
+}

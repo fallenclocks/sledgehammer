@@ -635,6 +635,10 @@ pub enum Step {
         /// Trials of each role (default: the wish's own repeats).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repeats: Option<u32>,
+        /// The goal these trials hunt, in a recipe of `verify_now` steps (default:
+        /// `recipe.goal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
     },
     /// The action hunt: the training recording, labelled and ranked with `trace_rank`.
     Rank {
@@ -658,6 +662,17 @@ pub enum Step {
     },
     /// The action hunt: `trace_confirm` on the held-out trials.
     Confirm {},
+    /// The action hunt in one session: the ranked function becomes the goal's candidate and
+    /// is tested at once, with fresh trials, by an execution canary on it and its closest
+    /// rivals.
+    VerifyNow {
+        /// Canary rounds (`1..=MAX_CANARY_REPEATS`, default 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u32>,
+        /// Observation window of each trial in milliseconds (default 1000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
+    },
     /// A live harvest of the build's registries (`harvest_registries`). Only a recipe made
     /// of harvest steps alone holds them: the harvest has its own game process and no
     /// live link.
@@ -845,6 +860,7 @@ impl Step {
             Self::Freeze { .. } => "freeze",
             Self::HeldOut { .. } => "held_out",
             Self::Confirm {} => "confirm",
+            Self::VerifyNow { .. } => "verify_now",
             Self::Harvest {} => "harvest",
             Self::Mutate { .. } => "mutate",
             Self::Canary { .. } => "canary",
@@ -1828,7 +1844,10 @@ impl Recipe {
             | Step::Rank { .. }
             | Step::Freeze { .. }
             | Step::HeldOut { .. }
-            | Step::Confirm {} => crate::action_hunt::check_step(&here(), s, &mut flow.hunt)?,
+            | Step::Confirm {}
+            | Step::VerifyNow { .. } => {
+                crate::action_hunt::check_step(&here(), s, &mut flow.hunt)?;
+            }
         }
         Ok(())
     }
@@ -1944,8 +1963,18 @@ impl Recipe {
                         )));
                     }
                 }
-                Step::Trials { wish, repeats } => {
-                    crate::action_hunt::check_trials_with(&at(&path, s), wish, *repeats, d, &never)?
+                Step::Trials { wish, repeats, .. } => {
+                    crate::action_hunt::check_trials_with(
+                        &at(&path, s),
+                        wish,
+                        *repeats,
+                        d,
+                        &never,
+                    )?;
+                    if self.verifies_now() {
+                        crate::action_hunt::live_check(wish, d, &never)
+                            .map_err(|why| Problem::Invalid(format!("{}: {why}", at(&path, s))))?;
+                    }
                 }
                 Step::Canary {
                     action,

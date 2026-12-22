@@ -337,6 +337,12 @@ pub fn sim_directions(opts: &SimOptions) -> Value {
         ] {
             push(&mut d["actions"], a);
         }
+        if opts.shop_wish {
+            let shop = &mut d["wishes"][0];
+            shop["repeats"] = json!(5);
+            shop["negative"] = json!("idle");
+            shop["competing"] = json!(["map.open"]);
+        }
         push(
             &mut d["wishes"],
             json!({
@@ -463,6 +469,9 @@ pub struct SimOptions {
     pub input_pause: bool,
     /// The game's framework policy sets `confirm_own_trials`.
     pub own_trials: bool,
+    /// With `action_trace`: the shop's wish has its controls too (negative `idle`,
+    /// competing `map.open`), so both wishes can be hunted.
+    pub shop_wish: bool,
 }
 
 impl Default for SimOptions {
@@ -480,6 +489,7 @@ impl Default for SimOptions {
             anti_cheat: false,
             input_pause: false,
             own_trials: false,
+            shop_wish: false,
         }
     }
 }
@@ -594,6 +604,8 @@ pub struct SimState {
     canary_primed: bool,
     /// Extra `(action, rva)` hits injected during `play` for testing rival ties / shared dispatchers.
     pub canary_extra_runs: Vec<(String, u32)>,
+    /// An action whose input the game ignores.
+    pub deaf_to: Option<&'static str>,
     /// Hits added to each armed `exe.background` function on each post-window `canary_read`.
     pub canary_background_hits: u64,
     /// When true, `canary_disarm` fails to confirm disarm (tests stop-flag latch).
@@ -663,6 +675,7 @@ impl SimState {
             canary_hits: std::collections::BTreeMap::new(),
             canary_primed: false,
             canary_extra_runs: Vec::new(),
+            deaf_to: None,
             canary_background_hits: 60,
             canary_disarm_fails: false,
             canary_hazard_on_play: false,
@@ -1011,7 +1024,9 @@ impl SimState {
                     action.clone()
                 });
                 let started = self.clock;
-                let took = if !action.is_empty() {
+                let took = if self.deaf_to == Some(action.as_str()) {
+                    None
+                } else if !action.is_empty() {
                     effect(&action, self.screen)
                 } else {
                     match (pressed.to_ascii_uppercase().as_str(), self.screen) {
