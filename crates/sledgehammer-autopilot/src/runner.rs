@@ -258,6 +258,15 @@ pub fn run_process<S: Send + 'static>(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A screen read holds up the hunt while a game and other work fill the CPU (reads
+        // went from 6 s to 48 s on 2026-12-22). The child mostly waits for the network, so
+        // going first costs the game little. What it starts itself runs at normal priority.
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        command.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
@@ -654,6 +663,31 @@ mod tests {
 
     fn outcome(s: &StreamState, exit: Option<bool>) -> SessionReport {
         classify(s, exit, false, "", 60, 5)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_child_goes_before_normal_programs() {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let shell = Path::new(&root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let args = [
+            "-NoProfile",
+            "-Command",
+            "(Get-Process -Id $PID).PriorityClass",
+        ]
+        .map(str::to_owned);
+        let out = run_process(
+            &shell,
+            &args,
+            &std::env::temp_dir(),
+            b"",
+            Duration::from_secs(60),
+            Vec::new(),
+            |all: &mut Vec<u8>, chunk| all.extend_from_slice(chunk),
+        )
+        .unwrap();
+        let said = String::from_utf8_lossy(&out.sink);
+        assert_eq!(said.trim(), "AboveNormal", "{}", out.stderr);
     }
 
     #[test]
