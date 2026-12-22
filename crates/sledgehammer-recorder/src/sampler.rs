@@ -21,8 +21,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread,
-    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetThreadId, GetThreadPriority,
+    ResumeThread, SetThreadPriority, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST,
+    THREAD_QUERY_INFORMATION, THREAD_SET_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -349,13 +350,29 @@ impl Sampler<'_> {
 
         // While the thread is stopped: registers, one VirtualQuery, one copy into a
         // buffer allocated beforehand. Nothing here takes a user-mode lock or allocates.
+        // A thread stops only once it gets a core, and GetThreadContext waits for that: on
+        // a busy PC one pass over the threads took longer than a window. So it is first in
+        // line until it has stopped. Best effort: without the access it waits its turn.
+        // SAFETY: `thread` was opened with THREAD_QUERY_INFORMATION.
+        let priority = unsafe { GetThreadPriority(thread) };
+        // SAFETY: Only a priority changes; put back below, before the thread runs on.
+        let raised = priority < THREAD_PRIORITY_HIGHEST
+            && unsafe { SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) } != 0;
+        let restore = || {
+            if raised {
+                // SAFETY: As above.
+                unsafe { SetThreadPriority(thread, priority) };
+            }
+        };
         // SAFETY: `thread` was opened with THREAD_SUSPEND_RESUME.
         if unsafe { SuspendThread(thread) } == u32::MAX {
+            restore();
             return None;
         }
         let mut len = 0u64;
         // SAFETY: `ctx` is aligned and its flags are set; `thread` has THREAD_GET_CONTEXT.
         let ok = unsafe { GetThreadContext(thread, &raw mut ctx.0) } != 0;
+        restore();
         if ok {
             let rsp = ctx.0.Rsp;
             // SAFETY: A plain C struct; all zeros is a valid value.
@@ -497,7 +514,10 @@ impl Threads {
                 NtGetNextThread(
                     process,
                     at,
-                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    THREAD_SUSPEND_RESUME
+                        | THREAD_GET_CONTEXT
+                        | THREAD_QUERY_INFORMATION
+                        | THREAD_SET_LIMITED_INFORMATION,
                     0,
                     0,
                     &raw mut next,
@@ -577,6 +597,13 @@ fn run(
     start_signal: &StartSignal,
 ) -> io::Result<()> {
     let module = Module::current()?;
+    // At normal priority a busy PC (a build next to the game) leaves this thread waiting
+    // for whole windows, and one missing window voids the trial around it. It sleeps
+    // between passes, so it cannot starve the game. Best effort: recording goes on without.
+    // SAFETY: The pseudo handle of this thread; no preconditions.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let sha = match cfg
         .exe_sha256
         .as_deref()
