@@ -15,6 +15,7 @@ use sledgehammer_scan::sig::{scan_code_unique, MAX_FIELD_INSN_INDEX};
 use sledgehammer_scan::x64::{self, DecodedInsn};
 use sledgehammer_scan::{is_valid_sha256, PeImage, Rva, Signature, MAX_FIELD_OFFSET};
 
+use crate::leaf;
 use crate::naming::Evidence;
 use crate::watch_observation::{validate_access, validate_domain, validate_id};
 pub use crate::watch_observation::{
@@ -352,11 +353,34 @@ pub fn promote_recorded_hit(
     Ok(obs)
 }
 
+/// The function the instruction at `insn_rva` belongs to, and the code to decode up to it:
+/// its `.pdata` entry, or a whole leaf function, which has no entry.
+fn code_around(image: &PeImage<'_>, insn_rva: u32) -> Result<(Rva, u32, u32), String> {
+    let Some(rf) = image.runtime_function_for(insn_rva) else {
+        return leaf::around(image, insn_rva)
+            .map(|f| (Rva(f.start), f.start, f.end))
+            .ok_or_else(|| {
+                format!(
+                    "insn_rva 0x{insn_rva:X} is not inside a valid .pdata function, nor in a \
+                     leaf function that can be told from the code around it"
+                )
+            });
+    };
+    let fn_rva = image
+        .function_start(insn_rva)
+        .ok_or_else(|| format!("insn_rva 0x{insn_rva:X} is not inside a valid .pdata function"))?;
+    if !image.is_code(u64::from(rf.begin)) {
+        return Err(format!(
+            "the .pdata entry of insn_rva 0x{insn_rva:X} starts outside code, at 0x{:X}",
+            rf.begin
+        ));
+    }
+    Ok((fn_rva, rf.begin, rf.end))
+}
+
 fn decoded_base_register(image: &PeImage<'_>, insn_rva: u32) -> Result<&'static str, String> {
-    let rf = image
-        .runtime_function_for(insn_rva)
-        .ok_or_else(|| format!("insn_rva 0x{insn_rva:X} has no covering RUNTIME_FUNCTION entry"))?;
-    let (insns, idx) = decode_function_to_site(image, rf.begin, rf.end, insn_rva)?;
+    let (_, begin, end) = code_around(image, insn_rva)?;
+    let (insns, idx) = decode_function_to_site(image, begin, end, insn_rva)?;
     insns[idx]
         .1
         .memory
@@ -398,20 +422,8 @@ pub fn promote_watchpoint_hit(
         ));
     }
 
-    let fn_rva = image
-        .function_start(insn_rva)
-        .ok_or_else(|| format!("insn_rva 0x{insn_rva:X} is not inside a valid .pdata function"))?;
-    let rf = image
-        .runtime_function_for(insn_rva)
-        .ok_or_else(|| format!("insn_rva 0x{insn_rva:X} has no covering RUNTIME_FUNCTION entry"))?;
-    if !image.is_code(u64::from(rf.begin)) || insn_rva < rf.begin || insn_rva >= rf.end {
-        return Err(format!(
-            "insn_rva 0x{insn_rva:X} lies outside .pdata entry 0x{:X}..0x{:X}",
-            rf.begin, rf.end
-        ));
-    }
-
-    let (insns, target_idx) = decode_function_to_site(image, rf.begin, rf.end, insn_rva)?;
+    let (fn_rva, begin, end) = code_around(image, insn_rva)?;
+    let (insns, target_idx) = decode_function_to_site(image, begin, end, insn_rva)?;
     let target = insns[target_idx].1;
     let mem = target
         .memory

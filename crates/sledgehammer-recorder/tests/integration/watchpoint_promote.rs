@@ -44,6 +44,8 @@ struct SyntheticPe {
     insn_rip_global: u32,
     insn_neg_disp: u32,
     out_of_pdata_insn: u32,
+    fn_leaf: u32,
+    insn_leaf: u32,
     rdata_rva: u32,
     insn_indexed: u32,
 }
@@ -124,7 +126,19 @@ fn build_synthetic_pe(qword_disp_override: Option<u8>) -> SyntheticPe {
     pdata_entries.push((insn_indexed, insn_indexed + 5));
 
     // Out-of-pdata instruction at text+0x600 (no RUNTIME_FUNCTION covers it)
-    let out_of_pdata_insn = put_text(0x600, &[0x8B, 0x41, 0x20, 0xC3]);
+    // and it calls, so it is no leaf function either.
+    let out_of_pdata_insn = put_text(0x600, &[0x8B, 0x41, 0x20, 0xFF, 0xD0, 0xC3]);
+
+    // A leaf function, which has no `.pdata` entry, with another right after it: `test
+    // edx,edx; je +8; movss [rcx+1A0h],xmm1; ret`.
+    let fn_leaf = put_text(
+        0x640,
+        &[
+            0x85, 0xD2, 0x74, 0x08, 0xF3, 0x0F, 0x11, 0x89, 0xA0, 0x01, 0x00, 0x00, 0xC3,
+        ],
+    );
+    let insn_leaf = fn_leaf + 4;
+    put_text(0x650, &[0x33, 0xC0, 0xC3]);
 
     let pdata_size = (pdata_entries.len() * 12) as u32;
     let mut pdata = vec![0u8; pdata_size as usize];
@@ -203,6 +217,8 @@ fn build_synthetic_pe(qword_disp_override: Option<u8>) -> SyntheticPe {
         insn_rip_global,
         insn_neg_disp,
         out_of_pdata_insn,
+        fn_leaf,
+        insn_leaf,
         rdata_rva,
         insn_indexed,
     }
@@ -523,6 +539,23 @@ fn a_recorded_field_hit_promotes_with_an_ai_proposed_label() {
     assert!(obs.label_reason.is_none());
     let json = serde_json::to_string(&obs).unwrap();
     assert!(!json.contains("verified"), "{json}");
+}
+
+/// Cyberpunk 2077's health is written by a leaf function (2026-12-22).
+#[test]
+fn a_field_write_in_a_leaf_function_promotes() {
+    let pe = build_synthetic_pe(None);
+    let image = PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let promote =
+        |insn| promote_watchpoint_hit(&image, &pe.sha256, "player.health", None, insn, "write", 2);
+    let obs = promote(pe.insn_leaf).unwrap();
+    assert_eq!(obs.fn_rva, pe.fn_leaf);
+    assert_eq!((obs.offset, obs.width), (0x1A0, 4));
+    assert_eq!(obs.signature.resolve(&image), Ok(Rva(0x1A0)));
+    // Not an instruction of it, padding, and the leaf after it, which writes nothing.
+    for wrong in [pe.insn_leaf + 1, pe.fn_leaf + 13, pe.fn_leaf + 16] {
+        assert!(promote(wrong).is_err(), "{wrong:#x}");
+    }
 }
 
 #[test]
