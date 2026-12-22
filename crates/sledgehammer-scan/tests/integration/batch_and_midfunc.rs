@@ -683,7 +683,7 @@ fn issue140_verified_once_catches_disagreement_byte_mutation_and_fingerprint_cha
     };
 
     // 1. Tamper with one stored offset so it disagrees with its signatures:
-    //    first launch must refuse it and second launch must keep refusing with 0 passes.
+    //    every launch must refuse it, at the price of one shared pass.
     let orig_rva = table.builds[SHA_OLD].offsets["anchor.fn_000"];
     let other_rva = table.builds[SHA_OLD].offsets["anchor.fn_001"];
     table
@@ -723,14 +723,17 @@ fn issue140_verified_once_catches_disagreement_byte_mutation_and_fingerprint_cha
         ResolvePolicy::VerifiedOnce,
         4,
     );
-    assert_eq!(stats2.total_full_passes(), 0);
-    assert!(
-        second.failed.contains_key("anchor.fn_002"),
-        "byte change at resolved address must fail that ID on next launch"
-    );
-    assert!(second.failed["anchor.fn_002"]
+    assert_eq!(stats2.full_code_passes, 1);
+    assert_eq!(stats2.full_data_passes, 1);
+    assert!(second.failed["anchor.fn_000"]
         .summary()
-        .contains("verified bytes changed"));
+        .contains("disagrees"));
+    // The start pattern no longer matches, but the string reference still finds the function.
+    assert_eq!(second.rva("anchor.fn_002"), Some(target_rva));
+    assert!(matches!(
+        second.resolved["anchor.fn_002"].source,
+        ResolvedSource::Scan { .. }
+    ));
 
     // Restore original byte and change the table fingerprint -> triggers 1 full check, then 0.
     bytes[file_off] ^= 0xFF;

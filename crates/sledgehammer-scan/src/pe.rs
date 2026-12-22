@@ -79,6 +79,38 @@ pub struct RuntimeFunction {
     pub unwind: u32,
 }
 
+/// What [`PeImage::code_state`] concludes from a sample of function starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeState {
+    /// Function starts look like x64 code.
+    Readable,
+    /// Too few function starts look like x64 code: the code is encrypted, compressed or
+    /// not loaded yet.
+    Unreadable {
+        /// Sampled starts whose first byte is usual for a function.
+        plausible: usize,
+        /// Function starts sampled.
+        sampled: usize,
+    },
+    /// The image lists too few functions to tell.
+    Unknown,
+}
+
+/// Function starts sampled by [`PeImage::code_state`].
+const CODE_STATE_SAMPLES: usize = 256;
+/// Fewer usable starts than this give no verdict.
+const CODE_STATE_MIN_SAMPLES: usize = 32;
+
+/// First bytes that open most x64 functions: a REX prefix, a register push, `jmp rel32`,
+/// a two-byte opcode, `xor` or `mov`. In released DLLs 85% or more of the listed functions
+/// start with one of these. In random bytes it is 24 of 256 values, about 9%.
+const fn is_usual_function_start(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x40..=0x4F | 0x53 | 0x55 | 0x56 | 0x57 | 0xE9 | 0x0F | 0x33 | 0x8B
+    )
+}
+
 /// `UNW_FLAG_CHAININFO`: the unwind info continues another function's entry.
 const UNW_FLAG_CHAININFO: u8 = 0x4;
 /// Chained fragments followed before giving up (real chains are 1 or 2 deep).
@@ -341,6 +373,38 @@ impl<'a> PeImage<'a> {
         let end = self.read_u32_rva(at.checked_add(4)?)?;
         let unwind = self.read_u32_rva(at.checked_add(8)?)?;
         (begin < end).then_some(RuntimeFunction { begin, end, unwind })
+    }
+
+    /// Judges from a sample of function starts whether the code can be read yet.
+    ///
+    /// A protected game decrypts its code while it starts. A scan before that finds nothing,
+    /// and a hook written before that is destroyed. The sample is spread evenly over the
+    /// exception directory, so the check costs the same for any image size.
+    #[must_use]
+    pub fn code_state(&self) -> CodeState {
+        let count = self.runtime_function_count();
+        let take = count.min(CODE_STATE_SAMPLES);
+        let (mut sampled, mut plausible) = (0usize, 0usize);
+        for i in 0..take {
+            let Some(f) = self.runtime_function(i * count / take) else {
+                continue;
+            };
+            if !self.is_code(u64::from(f.begin)) {
+                continue;
+            }
+            let Some(first) = self.read(Rva(f.begin), 1) else {
+                continue;
+            };
+            sampled += 1;
+            plausible += usize::from(is_usual_function_start(first[0]));
+        }
+        if sampled < CODE_STATE_MIN_SAMPLES {
+            CodeState::Unknown
+        } else if plausible * 2 >= sampled {
+            CodeState::Readable
+        } else {
+            CodeState::Unreadable { plausible, sampled }
+        }
     }
 
     /// Finds the `RUNTIME_FUNCTION` whose range contains `rva` (binary search: the
