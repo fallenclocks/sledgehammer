@@ -87,7 +87,8 @@ $ap = ".\target\release\sledgehammer-autopilot.exe"
 | `saves` | `list`, or `restore --backup <id>`: the run's save backups. See [Save backups](#save-backups). |
 | `revert` | `--goal <id> --reason <text> [--by <label>]`: the owner reverts the model's approval of a goal. See [The owner's revert](#the-owners-revert). |
 | `fixture` | `--out <folder> [--lead <model>] [--effort <level>]`: writes the generated fixture mission and its answer key for the lead comparison. See [The lead model](#the-lead-model). |
-| `score` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
+| `score` | `[--mission <file>] [--run <id>] [--out <play-score.json>] [--json]` scores how a run played: functions proven per game minute, time per action and wasted trials. `--compare <run folder or play-score.json> --compare <...>` lines two or more runs up. See [Play score](#play-score). |
+| `score --key` | `--key <answer-key.json> [--mission <file>] [--run <id>] [--out <score.json>] [--json]` scores a finished run's approvals against the fixture's key; `--compare <score.json> --compare <score.json>` lines saved scores up. See [The lead model](#the-lead-model). |
 | `calibrate` | Measures the road error rates on generated fixtures and prints the table; `--out <file>` writes it, `--check` exits `1` when the committed table is stale, `--rates [--mission <file>]` prints the rates `approve_goal` shows. See [Road error rates](#road-error-rates). |
 
 Mission commands take `--mission <file>` (default `./autopilot.toml`). `game` builds its own offline mission. `status`, `pause`, `stop`, `report`, `consent`, `supervised` and `saves` take `--run <id>` and default to the newest run. Commands return `0` on success and `1` on error. `run` returns `2` when paused or stopped. `plan` returns `2` when preflight or recon would stop a run. `plan` also prints the run policy, and `plan` and `run` refuse a mission whose `[policy]` would loosen the framework's policy.
@@ -107,8 +108,31 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 | Counts | Tool calls and refused calls, failed steps, game crashes, resumes and hazards. |
 | Clean runs | The game's consecutive clean runs and each run that counts, with its verdict and why. |
 | Live sessions | Only when the run had one or left a consent request: each session's kind, consent basis, length, end and whether the game crashed, and a request still open or expired. See [Live sessions](#live-sessions). |
+| Play score | Only when a live session reached the game. See [Play score](#play-score). |
 
 `report.json` (`sledgehammer.autopilot-report/2`) holds the same facts, plus the run's times and the step durations, in milliseconds (`*_ms`). It has no path fields. Free text (a model's reason, a warning) is masked the way the MCP server masks: absolute paths are always masked, and the signed-in user's names are masked in both files.
+
+## Play score
+
+A run that reached the game gets a play score, so the next run can be compared with the last one. `run` writes it into the run folder as `play-score.json` (`sledgehammer.autopilot-play-score/1`) whenever the run ends or pauses, and prints it. `score` makes it again for any run, also one from before this file existed. It needs no answer key and changes nothing.
+
+```powershell
+& $ap score --mission .\autopilot.toml                                  # the newest run
+& $ap score --compare <last run folder> --compare <new run folder>      # side by side
+```
+
+The folders may belong to different projects, such as two builds of one game. A folder is scored when you compare it, and its project must still be where the run's mission says; a saved `play-score.json` needs nothing else.
+
+| Measure | How it is counted |
+| --- | --- |
+| Proven | Goals whose last live check in this run confirmed them. Only checks that tool code ran and recorded count, never a model's own word, and offline checks do not count. Recipes whose held-out trials wait for your label review are listed apart, without their verdict |
+| Game time | From the live link's first answer to the session's end. After a crash it ends where the recording ends, because a crash can be noticed minutes later |
+| Time per action | From the start of one action to the start of the next, on the game's clock: the median and the mean. Two more rows give the median time to send an action and let the screen settle, and to read the screen |
+| Wasted trials | Trials nothing can be learned from: the owner touched the controls, another screen showed, the action did not finish, the game was loading or not in front, or the recorder missed part of the time around it. Actions that only move the game back to the start screen are moves, not trials |
+
+The recording is checked again for every trial that was compared through it, with the action hunt's own limits (1,000 ms before the marker and 500 ms after). A run whose session counted such trials without noticing is therefore judged like a newer one. A canary's trials do not use the recording. When a recording is gone, the score says how many trials it could not check.
+
+One run is a small sample. The proven rate compares two runs only when they tried the same goals; the comparison says so when they did not.
 
 ## Mission file
 
@@ -137,6 +161,7 @@ Runs live in `<project>/autopilot/runs/<run-id>/`. Run IDs sort by time, as in `
 | `state.json` | `sledgehammer.autopilot-state/1`: `running`, `paused`, `stopped` or `finished`, with the stage, the reason and timestamps |
 | `policy.json` | `sledgehammer.autopilot-run-policy/1`: the run policy, written when the run starts. A resumed run keeps it, and the MCP server's `approve_goal` follows it. |
 | `journal.jsonl` | The journal |
+| `play-score.json` | `sledgehammer.autopilot-play-score/1`: how the run played, written when a run with a live session ends or pauses. See [Play score](#play-score) |
 | `packs/` | Extra engine packs given to `run --pack`, so a resume uses the same packs |
 | `mcp.json`, `mcp-empty.json` | The MCP configs of the `claude-code` backend: the lead session's (one server, `sledgehammer`) and the helpers' (no server). Rewritten at each start; they hold local paths and stay in the run folder |
 | `consent-request.json`, `consent-answer.json` | A consent question waiting for the owner, and the owner's answer; both move into `live/` once read. See [Consent](#consent) |
@@ -676,6 +701,7 @@ A live recipe is a value hunt written as steps: read the value on screen, scan m
 | `narrow` | `until_at_most`, `max_rounds`, `each_round` | Repeats its steps (`goto`, `read_screen`, `memscan`, `action`) until `live_candidates` holds at most `until_at_most` addresses. An empty scan, or running out of rounds, fails the step. |
 | `watch` | `kind` (`write` or `access`), `seconds`, `during` | Arms hardware watchpoints on the addresses left in the scan. At most four: more fails, and says to narrow further. Runs `during` (`goto`, `read_screen`, `action`) and calls `live_hits` after each read; each read is one round. Then waits up to `seconds` for a hit. |
 | `promote` | `to` (`field_insn`), `insn_rva` | Picks the instruction whose writes equalled the number on screen in every round of the watch. Exactly one may qualify; otherwise `insn_rva` must name one that did. Then calls `live_promote_watchpoint` with the goal's ID, which records a FieldInsn locator with evidence attested `tool:mcp-watch-promote`, and disarms the watch. |
+| `hunt_values` | `values`, `max_rounds` | Hunts several values at once, alone in its recipe. See [Several values at once](#several-values-at-once). |
 | `confirm_in_fresh_session` | none | Ends the session and starts a new one with `live_session_start`; where the mission asks, the owner consents again. Checks that the game is a new process, then runs the steps again up to the `watch`. The promoted instruction must write the value again as the same `[object + offset]`. A match writes a `LiveWatchpoint` replication attested `tool:mcp-live-recipe-confirm`. A mismatch writes nothing and fails the step. |
 | `walk` | `seconds`, `until`, `tries` | Goes to the directions' `roam` state and holds the forward key through `live_steer`, which turns away from walls. Ends at the first of the `until` events, or after `seconds` (at most `roam.max_seconds`). With `until`, walks up to `tries` times (at most 5) and fails when no walk sees one. After every walk the screen is read, and anything but the `roam` state fails the step. Also allowed in `each_round` and `during`. Refused when the directions have no `roam` entry. |
 | `react` | `until`, `seconds`, `then` | Sends nothing and waits up to `seconds` (at most 30) for one of the `until` events, through `live_react`. When one happens, the recorder presses the key of the listed action `then` on that frame; the action must be a single key press that no `never` rule names. Then the screen is read, and must show the state the action leads to. Fails when nothing happens. |
@@ -687,6 +713,23 @@ The read after an input also asks for the values the recipe has already read on 
 A value (`value`, `min`, `max`) is a number, a variable (`$v0`), or the difference or sum of two variables (`$v0-$v1`, `$v0+$v1`). Nothing else is accepted, and a variable must be read before it is used. A recipe has one `watch`, one `promote` after it, and its confirmations after the `promote`. Limits: 64 steps once rounds, repeats and the confirmations' second runs are counted out; 12 rounds per `narrow`; 120 seconds per `watch`; 3 confirmations; 64 KiB per recipe.
 
 **`recipe_starter`** (`goal`) builds the hunt for a goal whose ID is a directions `values[].id`. It takes the first `changes` entry whose action is listed, is named by no `never` rule, and whose `op` is a scan filter. `session.screen` is that action's `from`; for `*` it is the directions' `start`. The type comes from the value's `type` (`i32` by default). The narrowing scan is the change's `op`, with `by` as its value when there is one; without `by` the runner uses the difference of two reads. Each round and the watch go back to `from` first when the action leads elsewhere. A goal with no matching value, or a value with no usable change, gets the reason, and the model writes its own recipe. In an Autopilot run, `plan_live_check` for such a goal gives the same recipe under `recipe`, in place of its prose steps. Other goals and other modes keep the prose.
+
+#### Several values at once
+
+`recipe_starter` with `kind: "values"` writes a hunt for the numbers on screen, such as ammo, health and money, in the session that is up. With `goal` it hunts that value. Without one it takes every open goal that is a directions value and changes from the same screen as the first one, and says under `left_out` why any other was not taken. Nothing restarts, so the owner consents once.
+
+```json
+"steps": [{ "do": "hunt_values", "values": ["player.money", "player.ammo"] }]
+```
+
+1. It reads every value on `session.screen`. When the reads do not agree on all of them, it reads each on its own. A value with no agreed number is left unproven, and so is one that shows 0.
+2. One pass over memory (`live_scan` with `batch`) starts a scan for each value, at most 8 in all. A value without a `type` in the directions takes two, `i32` and `f32`.
+3. Each round sends the action of the open value with the fewest rounds, then narrows the scans of every open value the screen shows: by how far its number moved, or by `unchanged`. An action that leaves its number as it was twice in a row ends that value.
+4. When a value's scans hold at most four addresses each, they are watched while its action runs twice. The value is promoted to its own goal when exactly one instruction wrote the number on screen both times and it has a field offset.
+
+A value that is not proven does not stop the others. The step log says for each value whether it is `proven`, and `why` not. The recipe ends `done` when all were proven and `failed` otherwise, and the proven ones keep their evidence. A refusal, a hazard or a lost screen stops the recipe. `max_rounds` (1 to 24, all values together) is three a value by default, and at least 6. The step does not confirm in a fresh process: the hunt for one goal does that.
+
+It is tested in the simulated game only, not in a real one.
 
 **`run_recipe`** (`recipe`) checks the recipe, its goal and the directions before anything is sent. A recipe that names an action a `never` rule names is refused at that step, before any input. A recipe that names an address in an opaque range is refused whole by the fence, which reads every argument, nested ones included. The runner then makes each call through the same path as the model's own calls: the stop rules, the fence, the live gate, the screen gate, and the directed session's checks and limits. Whatever refuses a call there refuses the step. `run_recipe` blocks until the recipe ends or a step fails or is refused. It answers with `outcome` (`done`, `failed` or `refused`), `why` naming the step, the step log (what each step found: states, numbers on screen, candidate counts, the writers' RVAs and offsets), `promoted`, `confirmations`, and `result_file`. A recipe that fails or is refused is an error to the model, with the same answer as its text. A watch still armed when a recipe stops is disarmed.
 
@@ -736,13 +779,14 @@ The first pass sorts every open goal into five phases and writes them to `keysto
 | `blocked` | Nothing can test it yet, and `why` says what is missing: a wish or a value in the run directions, a candidate, offline work |
 | `done`, `held` | Counted, not listed |
 
-The first phase with a ready goal is where the run is (`current_phase`), and `next` holds the recipe to run there. The cheapest road comes first, and on it the goals tried least:
+Numbers on screen come before menus, because they are the quickest exact evidence. The first phase in that order with a ready goal is where the run is (`current_phase`), and `next` holds the recipe to run there. The cheapest road comes first, and on it the goals tried least:
 
 | Road | For |
 | --- | --- |
 | `one_session` | Function goals a wish names by ID, up to eight at once ([Find and test in one session](#find-and-test-in-one-session)) |
 | `canary` | A function goal that already has a candidate: its calls are counted against the wish's controls. Without a wish, only a goal whose ID says it runs all the time (`tick`, `update`, `render`, `frame`) |
-| `value_hunt` | A number a listed action changes ([Live recipes](#live-recipes)) |
+| `values_hunt` | Several numbers that change from one screen, hunted together with no restart (`hunt_values`) |
+| `value_hunt` | One number a listed action changes, confirmed in a fresh game process ([Live recipes](#live-recipes)). Also for a number the joint hunt did not prove |
 | `walking_value_hunt` | A number only the game world changes, when the directions allow walking (`roam`, `while_walking`) |
 | `held_out_hunt` | A wish whose action the screen cannot confirm ([Action hunt](#action-hunt)) |
 
@@ -754,7 +798,7 @@ What it needs is in the run directions. The Cyberpunk 2077 directions this repos
 
 ### Tested here
 
-`cargo test -p sledgehammer-autopilot --lib plan_follow` covers the states, the roads, their order, the two tries, a pause, a refusal and a plan for another build. `cargo test -p sledgehammer-mcp --test integration follow_plan::` runs whole plans against the simulated game: two menu goals and a number found and confirmed with one call, a goal that cannot be proven, a stop on an unknown screen, a number that only walking changes, and `react`. No real game has run it.
+`cargo test -p sledgehammer-autopilot --lib plan_follow` covers the states, the roads, their order, the two tries, a pause, a refusal and a plan for another build. `cargo test -p sledgehammer-mcp --test integration follow_plan::` runs whole plans against the simulated game: a number and two menu goals found with one call, two numbers in one hunt, a goal that cannot be proven, a stop on an unknown screen, a number that only walking changes, and `react`. No real game has run it.
 
 ## Action hunt
 

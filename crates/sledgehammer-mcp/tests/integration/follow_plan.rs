@@ -13,7 +13,7 @@ use sledgehammer_autopilot::keystone::{build_keystone_plan, KEYSTONE_PLAN_FILE};
 use sledgehammer_autopilot::recipe::RECIPE_LINE;
 use sledgehammer_discover::goals::load_from_project;
 
-use common::sim_game::{SimOptions, SimWorld, MAP_WISH, MONEY, SPEND, START_MONEY};
+use common::sim_game::{SimOptions, SimWorld, AMMO, MAP_WISH, MONEY, SPEND, START_MONEY};
 
 const SHOP_WISH: &str = "ui.shop.open";
 
@@ -71,7 +71,7 @@ fn state<'a>(out: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
-fn a_run_works_through_its_plan_from_menus_to_numbers_on_its_own() {
+fn a_run_works_through_its_plan_from_numbers_to_menus_on_its_own() {
     let mut w = SimWorld::start("fplan", menus_and_money());
     let catalog = load_from_project(&w.project()).unwrap().unwrap();
     let plan = build_keystone_plan(&catalog, None, &[]);
@@ -83,16 +83,16 @@ fn a_run_works_through_its_plan_from_menus_to_numbers_on_its_own() {
 
     let p = w.ok("plan_next", &json!({}));
     assert_eq!(p["plan_read"], true, "{p}");
-    assert_eq!(p["next"]["road"], "one_session", "{p}");
-    assert_eq!(state(&p, MONEY)["road"], "value_hunt", "{p}");
+    assert_eq!(p["next"]["road"], "value_hunt", "{p}");
+    assert_eq!(state(&p, MAP_WISH)["road"], "one_session", "{p}");
     assert!(w.game.played().is_empty(), "plan_next sent something");
 
     let (error, out) = answer(&mut w, "follow_plan", &json!({}));
     assert!(!error, "{out}");
     assert_eq!(out["recipes_run"], 2, "{out}");
     assert_eq!(out["goals_moved"], 3, "{out}");
-    assert_eq!(out["ran"][0]["road"], "one_session");
-    assert_eq!(out["ran"][1]["road"], "value_hunt");
+    assert_eq!(out["ran"][0]["road"], "value_hunt");
+    assert_eq!(out["ran"][1]["road"], "one_session");
     assert_eq!(out["stopped"], "no goal is ready to be tested in the game");
     assert_eq!(out["next_goals"], Value::Null);
     for id in [SHOP_WISH, MAP_WISH, MONEY] {
@@ -109,6 +109,30 @@ fn a_run_works_through_its_plan_from_menus_to_numbers_on_its_own() {
     assert!(!error, "{out}");
     assert_eq!(out["recipes_run"], 0, "{out}");
     assert_eq!(w.game.played().len(), sent);
+}
+
+#[test]
+fn numbers_are_hunted_together_and_one_that_is_not_proven_gets_its_own_hunt() {
+    let two_numbers = || SimOptions {
+        ammo: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("fboth", two_numbers());
+    let (error, out) = answer(&mut w, "follow_plan", &json!({}));
+    assert!(!error, "{out}");
+    assert_eq!(out["recipes_run"], 1, "{out}");
+    assert_eq!(out["ran"][0]["road"], "values_hunt");
+    assert_eq!(out["goals_moved"], 2, "{out}");
+    assert_eq!(w.game.generation(), 1);
+
+    let mut w = SimWorld::start("fdeaf", two_numbers());
+    w.game.with(|g| g.deaf_to = Some("fire"));
+    let (error, out) = answer(&mut w, "follow_plan", &json!({}));
+    assert!(!error, "one of the two was proven: {out}");
+    assert_eq!(out["ran"][0]["moved"], json!([MONEY]), "{out}");
+    assert_eq!(out["ran"][1]["road"], "value_hunt", "{out}");
+    assert_eq!(out["ran"][1]["goals"], json!([AMMO]));
+    assert_eq!(state(&out, AMMO)["state"], "tried", "{out}");
 }
 
 #[test]
@@ -132,9 +156,9 @@ fn a_goal_that_cannot_be_proven_gets_two_recipes_and_the_plan_goes_on() {
         ));
     }
     assert_eq!(roads.len(), 3, "{roads:?}");
-    assert_eq!(roads[0], ("one_session".to_owned(), json!([MAP_WISH])));
-    // The shop has a candidate now, so it is only counted again; the money comes last.
-    assert!(roads.contains(&("value_hunt".to_owned(), json!([MONEY]))));
+    assert_eq!(roads[0], ("value_hunt".to_owned(), json!([MONEY])));
+    // The shop has a candidate now, so it is only counted again.
+    assert!(roads.contains(&("one_session".to_owned(), json!([MAP_WISH]))));
     assert!(
         roads.contains(&("canary".to_owned(), json!([]))),
         "{roads:?}"

@@ -27,10 +27,11 @@ use sledgehammer_autopilot::action_hunt::{
     matching_wish, starter_one_session, MAX_LIVE_GOALS, MAX_TRIALS, MIN_TRIALS,
 };
 use sledgehammer_autopilot::recipe::{
-    harvest_starter, starter, starter_action, starter_canary, ActionStarter, Problem, Recipe, Step,
-    HARVEST_WHEN, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED, MAX_WATCH_SECONDS,
+    harvest_starter, starter, starter_action, starter_canary, starter_values, ActionStarter,
+    Problem, Recipe, Step, HARVEST_WHEN, MAX_CONFIRMS, MAX_ROUNDS, MAX_STEPS, MAX_WATCHED,
+    MAX_WATCH_SECONDS,
 };
-use sledgehammer_discover::goals::Goal;
+use sledgehammer_discover::goals::{Goal, GoalStatus};
 use sledgehammer_discover::run_directions::Directions;
 use sledgehammer_scan::TargetKind;
 
@@ -51,7 +52,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "goal": { "type": "string", "description": "The goal ID: a directions value's ID (for example player.money), a goal a wish names (for example ui.map.open), or a Function Lead goal for a canary starter" },
-                    "kind": { "type": "string", "enum": ["harvest", "canary", "one_session"], "description": "one_session: find and test action goals in the one live session that is up, with goal for that goal, without it for every open goal a wish names; harvest: the starter of a live harvest (no goal); canary: a passive execution-canary starter for a Function Lead goal" }
+                    "kind": { "type": "string", "enum": ["harvest", "canary", "one_session", "values"], "description": "values: hunt several numbers on screen at once in the live session that is up (one memory pass, every action narrows them all, then each one's writer is caught), with goal for one value, without it for every open value goal that changes from the same screen; one_session: find and test action goals in the one live session that is up, with goal for that goal, without it for every open goal a wish names; harvest: the starter of a live harvest (no goal); canary: a passive execution-canary starter for a Function Lead goal" }
                 },
                 "additionalProperties": false
             },
@@ -59,7 +60,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "run_recipe",
-            "description": format!("Run a live recipe (sledgehammer.live-recipe/1) in the live session that is up, step by step through the same fence, gates, directed-session checks and journal as your own calls: goto (the fewest listed actions, never one a never rule names, the screen read after each move), read_screen (an agreed double read into a variable), memscan (with type: a new scan; without: narrow), action, narrow (until the scan holds at most until_at_most addresses), watch (at most {MAX_WATCHED} addresses, during runs while it is armed), promote (the instruction that wrote the value on screen in every round of the watch, or insn_rva), confirm_in_fresh_session (end the session, start a new one with the owner's consent where the mission asks, run the steps up to the watch again, check the same instruction writes the value), mutate (the mutation check: read the value at the one address the scan holds, or at addr, and on screen; write a test value; see the screen show it; always restore the original, whatever happens in between), walk (hold the forward key in the roam state of the directions, turning away from walls, until one of its events happens: a bar that drops or rises, a damage flash, a scene change; refused when the directions have no roam entry; then the screen is read, and anything but that state stops the recipe), react (send nothing, wait for one of its events, and answer it on that frame with then, one listed single-key action), canary (passive execution canary on a Function goal: arm temporary ABI-agnostic hit counters on candidate_rva and up to 3 rivals, run differential action trials vs idle/competing controls or a cadence window, always disarm on every exit path, and attach LiveCanary semantic evidence on pass). Values: a number, $v0, $v0-$v1 or $v0+$v1. Or an action hunt: trials (the directed plan for one wish: its action, idle negative and competing actions, each sent, read and confirmed; only counted trials are used), rank (the session's trace kept as the training recording, labelled at the markers, ranked with trace_rank; the top candidate and the strongest rival), freeze (trace_freeze, candidate_rva and rival_rva to name others), held_out (a fresh session with the owner's consent where the mission asks, the trials again, a recording of their own), verify_now (instead of freeze, held_out and confirm: the ranked function becomes the goal's candidate and is tested at once, in the same session, by a canary on fresh trials against the functions ranked next; trials with goal_id, rank, verify_now may repeat for more goals, up to {MAX_LIVE_GOALS}, and a goal not proven does not stop the others), confirm (trace_confirm; comparison only, pending_owner_review leaves the goal unchanged; when the game's policy sets confirm_own_trials and the screen showed every action take effect, the result is applied to the goal). Repeats {MIN_TRIALS} to {MAX_TRIALS}. Limits: {MAX_STEPS} steps once rounds, repeats and confirmations are counted out; {MAX_ROUNDS} rounds per narrow; {MAX_WATCH_SECONDS} seconds per watch; {MAX_CONFIRMS} confirmations. Blocks until the recipe ends, or a step fails or is refused; answers what each step found (never memory contents), the promoted instruction, the confirmations and the private result file's name."),
+            "description": format!("Run a live recipe (sledgehammer.live-recipe/1) in the live session that is up, step by step through the same fence, gates, directed-session checks and journal as your own calls: goto (the fewest listed actions, never one a never rule names, the screen read after each move), read_screen (an agreed double read into a variable), memscan (with type: a new scan; without: narrow), action, narrow (until the scan holds at most until_at_most addresses), watch (at most {MAX_WATCHED} addresses, during runs while it is armed), promote (the instruction that wrote the value on screen in every round of the watch, or insn_rva), confirm_in_fresh_session (end the session, start a new one with the owner's consent where the mission asks, run the steps up to the watch again, check the same instruction writes the value), hunt_values (alone in its recipe: several values at once; one memory pass scans for all of them, every action narrows them all, then each is watched and its one writer promoted to its own goal; a value not proven does not stop the others), mutate (the mutation check: read the value at the one address the scan holds, or at addr, and on screen; write a test value; see the screen show it; always restore the original, whatever happens in between), walk (hold the forward key in the roam state of the directions, turning away from walls, until one of its events happens: a bar that drops or rises, a damage flash, a scene change; refused when the directions have no roam entry; then the screen is read, and anything but that state stops the recipe), react (send nothing, wait for one of its events, and answer it on that frame with then, one listed single-key action), canary (passive execution canary on a Function goal: arm temporary ABI-agnostic hit counters on candidate_rva and up to 3 rivals, run differential action trials vs idle/competing controls or a cadence window, always disarm on every exit path, and attach LiveCanary semantic evidence on pass). Values: a number, $v0, $v0-$v1 or $v0+$v1. Or an action hunt: trials (the directed plan for one wish: its action, idle negative and competing actions, each sent, read and confirmed; only counted trials are used), rank (the session's trace kept as the training recording, labelled at the markers, ranked with trace_rank; the top candidate and the strongest rival), freeze (trace_freeze, candidate_rva and rival_rva to name others), held_out (a fresh session with the owner's consent where the mission asks, the trials again, a recording of their own), verify_now (instead of freeze, held_out and confirm: the ranked function becomes the goal's candidate and is tested at once, in the same session, by a canary on fresh trials against the functions ranked next; trials with goal_id, rank, verify_now may repeat for more goals, up to {MAX_LIVE_GOALS}, and a goal not proven does not stop the others), confirm (trace_confirm; comparison only, pending_owner_review leaves the goal unchanged; when the game's policy sets confirm_own_trials and the screen showed every action take effect, the result is applied to the goal). Repeats {MIN_TRIALS} to {MAX_TRIALS}. Limits: {MAX_STEPS} steps once rounds, repeats and confirmations are counted out; {MAX_ROUNDS} rounds per narrow; {MAX_WATCH_SECONDS} seconds per watch; {MAX_CONFIRMS} confirmations. Blocks until the recipe ends, or a step fails or is refused; answers what each step found (never memory contents), the promoted instruction, the confirmations and the private result file's name."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,10 +105,13 @@ impl GoalsServer {
         if args.get("kind").and_then(Value::as_str) == Some("one_session") {
             return self.one_session_starter(args);
         }
+        if args.get("kind").and_then(Value::as_str) == Some("values") {
+            return self.values_starter(args);
+        }
         let want_canary = args.get("kind").and_then(Value::as_str) == Some("canary");
         if let Some(k) = args.get("kind").and_then(Value::as_str) {
             if !matches!(k, "harvest" | "canary") {
-                return Err("kind must be harvest, canary or one_session".into());
+                return Err("kind must be harvest, canary, one_session or values".into());
             }
         }
         if let Some(k) = args
@@ -216,6 +220,52 @@ impl GoalsServer {
                 .collect::<Vec<_>>(),
             "steps_counted_out": recipe.expanded_len(),
             "next": "run_recipe with it in the live session: it needs no restart and no label review, and each proven goal keeps its evidence even when another is not",
+        }))
+    }
+
+    /// `recipe_starter` with `kind: "values"`: the hunt for several numbers at once, for one
+    /// goal or for every value of the directions that is an open goal.
+    fn values_starter(&mut self, args: &Value) -> Result<Value, String> {
+        if let Some(k) = args
+            .as_object()
+            .and_then(|m| m.keys().find(|k| !matches!(k.as_str(), "goal" | "kind")))
+        {
+            return Err(format!(
+                "recipe_starter takes goal (and optional kind), not {k}"
+            ));
+        }
+        let d = self
+            .live_session
+            .as_ref()
+            .and_then(|s| s.directions())
+            .cloned()
+            .ok_or("recipe_starter needs the run directions (--directions)")?;
+        self.workspace.reload_goals()?;
+        let ids: Vec<String> = match args.get("goal") {
+            Some(g) => vec![g.as_str().ok_or("goal must be a goal ID")?.to_owned()],
+            None => {
+                let catalog = self.workspace.catalog_mut();
+                d.values
+                    .iter()
+                    .filter(|v| {
+                        catalog.get(&v.id).is_some_and(|g| {
+                            matches!(g.status, GoalStatus::Pending | GoalStatus::Lead)
+                        })
+                    })
+                    .map(|v| v.id.clone())
+                    .collect()
+            }
+        };
+        let (recipe, left_out) = starter_values(&ids, &d)?;
+        Ok(json!({
+            "hunt": "values",
+            "recipe": recipe,
+            "left_out": left_out
+                .iter()
+                .map(|(goal, why)| json!({ "goal": goal, "why": why }))
+                .collect::<Vec<_>>(),
+            "steps_counted_out": recipe.expanded_len(),
+            "next": "run_recipe with it in the live session: it needs no restart, and each proven value keeps its evidence even when another is not",
         }))
     }
 
@@ -358,6 +408,13 @@ impl GoalsServer {
             // Validate per-step target goal IDs and kinds across batch verification steps.
             for (_, s) in recipe.all_steps() {
                 match s {
+                    Step::HuntValues { values, .. } => {
+                        for id in values {
+                            if self.workspace.catalog_mut().get(id).is_none() {
+                                return Err(format!("hunt_values value {id} is not in goals.json"));
+                            }
+                        }
+                    }
                     Step::Trials {
                         goal_id: Some(gid), ..
                     } => {

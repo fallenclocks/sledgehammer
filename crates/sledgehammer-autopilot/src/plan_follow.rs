@@ -4,8 +4,9 @@
 //! of five phases, from offline work through menus and numbers to the game world.
 //! [`stand`] reads it back against the goals and the journal as they are now, and says for
 //! every goal whether it is finished, waiting for a decision, ready to be tested in the
-//! game, tried often enough, or blocked, and on what. The first phase with a ready goal is
-//! where the run is, and [`PlanStanding::next`] is the exact recipe to run there.
+//! game, tried often enough, or blocked, and on what. Numbers on screen are played before
+//! menus, because they are the quickest exact evidence ([`PLAY_ORDER`]). The first phase in
+//! that order with a ready goal is where the run is, and [`PlanStanding::next`] is the exact recipe to run there.
 //!
 //! Nothing is kept in memory or in a file of its own: a run that was paused or crashed
 //! stands exactly where its goals and journal say. The MCP server's `plan_next` answers a
@@ -17,6 +18,7 @@
 //! | --- | --- |
 //! | `one_session` | function goals a wish names, found and tested in the session that is up, several at once |
 //! | `canary` | a function goal that already has a candidate |
+//! | `values_hunt` | several numbers on screen, hunted together in the session that is up |
 //! | `value_hunt` | a number on screen that a listed action changes |
 //! | `walking_value_hunt` | a number the game world changes ([`crate::roam`]) |
 //! | `held_out_hunt` | a wish whose action the screen cannot confirm; it restarts the game |
@@ -41,13 +43,16 @@ use crate::keystone::{
     KEYSTONE_PLAN_SCHEMA,
 };
 use crate::recipe::{
-    never_actions, starter, starter_canary, CanaryMode, Recipe, Step, RECIPE_LINE, RECIPE_STEP_LINE,
+    never_actions, starter, starter_canary, starter_values, CanaryMode, Recipe, Step, RECIPE_LINE,
+    RECIPE_STEP_LINE,
 };
 
 /// Schema of a standing.
 pub const PLAN_STANDING_SCHEMA: &str = "sledgehammer.plan-standing/1";
 /// Recipes one goal gets in a run before the plan moves on without it.
 pub const MAX_TRIES: u32 = 2;
+/// The order the phases are played in.
+pub const PLAY_ORDER: [u8; 5] = [0, 2, 1, 3, 4];
 /// Largest plan file read.
 const MAX_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 /// Goals [`PlanStanding::prompt_lines`] names per phase.
@@ -82,6 +87,8 @@ pub enum Road {
     OneSession,
     /// Its candidate's calls are counted.
     Canary,
+    /// Several numbers listed actions change, in one hunt.
+    ValuesHunt,
     /// A number a listed action changes.
     ValueHunt,
     /// A number the game world changes while the player walks about.
@@ -149,7 +156,7 @@ pub struct PlanStanding {
     pub build: String,
     /// Whether the first pass's plan was read; otherwise it was made again from the goals.
     pub plan_read: bool,
-    /// The first phase with a goal ready to be tested.
+    /// The first phase, in [`PLAY_ORDER`], with a goal ready to be tested.
     pub current_phase: Option<u8>,
     /// The phases, in order.
     pub phases: Vec<PhaseStanding>,
@@ -477,7 +484,33 @@ fn next_in(p: &PhaseStanding, catalog: &GoalCatalog, d: &Directions) -> Option<N
             None
         }
         Road::Canary => one(starter_canary(goal(&first.id)?, d, &[])),
-        Road::ValueHunt => one(starter(&first.id, d)),
+        Road::ValueHunt => {
+            // Untried numbers are hunted together; one that was not proven there gets a
+            // hunt of its own, which also confirms it in a fresh game process.
+            let untried: Vec<String> = ready
+                .iter()
+                .filter(|g| g.road == Some(road) && g.tries == 0)
+                .map(|g| g.id.clone())
+                .collect();
+            if untried.len() > 1 {
+                if let Ok((recipe, left_out)) = starter_values(&untried, d) {
+                    let goals: Vec<String> = untried
+                        .into_iter()
+                        .filter(|id| !left_out.iter().any(|(l, _)| l == id))
+                        .collect();
+                    if goals.len() > 1 {
+                        return Some(NextWork {
+                            phase_index: p.phase_index,
+                            road: Road::ValuesHunt,
+                            goals,
+                            recipe,
+                        });
+                    }
+                }
+            }
+            one(starter(&first.id, d))
+        }
+        Road::ValuesHunt => None,
         Road::WalkingValueHunt => one(crate::roam::starter(&first.id, d)),
         Road::HeldOutHunt => one(starter_action(goal(&first.id)?, d).map(|s| s.recipe)),
     }
@@ -533,7 +566,11 @@ pub fn stand(
         let phase = phase_now(goal, planned.get(goal.id.as_str()).copied(), &at, d);
         phases[usize::from(phase.index())].goals.push(at);
     }
-    let next = d.and_then(|d| phases.iter().find_map(|p| next_in(p, catalog, d)));
+    let next = d.and_then(|d| {
+        PLAY_ORDER
+            .iter()
+            .find_map(|i| next_in(&phases[usize::from(*i)], catalog, d))
+    });
     PlanStanding {
         schema: PLAN_STANDING_SCHEMA,
         build: catalog.build.clone(),
@@ -698,13 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn a_run_goes_from_menus_to_numbers_to_the_world() {
+    fn a_run_goes_from_numbers_to_menus_to_the_world() {
         let mut c = catalog();
         let d = directions();
         let plan = build_keystone_plan(&c, Some(&d), &[]);
         let s = stand(Some(&plan), &c, Some(&d), &[]);
         assert!(s.plan_read);
-        assert_eq!(s.current_phase, Some(1));
+        assert_eq!(s.current_phase, Some(2));
         let mut walked = Vec::new();
         // Each recipe the plan names proves its goals; the plan moves on by itself.
         while let Some(n) = stand(Some(&plan), &c, Some(&d), &[]).next {
@@ -718,9 +755,9 @@ mod tests {
         assert_eq!(
             walked,
             [
+                (2, Road::ValueHunt, ids(&["player.ammo"])),
                 (1, Road::OneSession, ids(&["ui.bag.open", "ui.map.open"])),
                 (1, Road::HeldOutHunt, ids(&["player.jump"])),
-                (2, Road::ValueHunt, ids(&["player.ammo"])),
                 (3, Road::WalkingValueHunt, ids(&["player.health"])),
             ]
         );
@@ -735,7 +772,11 @@ mod tests {
 
     #[test]
     fn a_goal_that_fails_twice_lets_the_plan_go_on() {
-        let c = catalog();
+        let mut c = catalog();
+        // Numbers would come first: this is about the menus.
+        set(&mut c, "player.ammo", |g| {
+            g.status = GoalStatus::ObservedLive
+        });
         // The first hunt stops at its first goal: the second was never tried, so it leads.
         let once = [
             (RECIPE_LINE, "ui.bag.open", START, ""),

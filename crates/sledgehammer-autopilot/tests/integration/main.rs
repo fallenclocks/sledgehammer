@@ -13,6 +13,7 @@ mod live;
 mod live_cli;
 mod mission;
 mod model;
+mod play_score;
 mod playbook;
 mod policy;
 mod report;

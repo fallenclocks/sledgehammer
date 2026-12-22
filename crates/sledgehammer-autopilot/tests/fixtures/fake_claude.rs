@@ -28,7 +28,8 @@
 // number on it: band 0's mean colour is the screen's colour (it picks the `screens` line,
 // and goes to `N.colour`), and each further band is a digit, from the thousands down, as
 // a grey of level `digit * 25 + 10` (the nearest digit wins). The digits make a value,
-// written to `N.value` (one picture a line); `{value}` in the answer becomes it. A band's
+// written to `N.value` (one picture a line); `{value}` in the answer becomes it, and
+// `{high}` and `{low}` become the numbers above and in its last two digits. A band's
 // colour comes from the JPEG blocks that lie wholly inside it, so a block that straddles
 // two bands of a real capture mixes nothing in; a band no block fits in whole takes the
 // blocks whose middle lies in it.
@@ -143,7 +144,10 @@ pub fn main() {
             std::process::exit(99);
         };
         let answer = match value {
-            Some(v) => answer.replace("{value}", &v.to_string()),
+            Some(v) => answer
+                .replace("{value}", &v.to_string())
+                .replace("{high}", &(v / 100).to_string())
+                .replace("{low}", &(v % 100).to_string()),
             None => answer,
         };
         println!(r#"{{"type":"system","subtype":"init","session_id":"fake-screens"}}"#);

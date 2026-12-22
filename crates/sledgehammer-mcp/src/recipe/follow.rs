@@ -3,7 +3,7 @@
 //! [`sledgehammer_autopilot::plan_follow`] says where the run stands in the plan its first
 //! pass wrote, and which recipe comes next. `plan_next` answers that and changes nothing.
 //! `follow_plan` runs that recipe in the live session that is up, looks at the plan again,
-//! and goes on: menus first, then the numbers on screen, then the game world.
+//! and goes on: the numbers on screen first, then menus, then the game world.
 //!
 //! Every recipe runs as `run_recipe` would run it, with its own journal lines and result
 //! file. `follow_plan` stops as soon as going on needs a decision: a rule refused a step,
@@ -31,7 +31,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "plan_next",
-            "description": format!("Where this run stands in its own plan, and the exact recipe that comes next. The first pass sorted every open goal into phases: offline work, menus and other safe actions, numbers on screen, the game world, then packaging. For each goal: ready (a recipe can test it now, and road says which kind), decide (the game has answered; judge it), tried (its {MAX_TRIES} recipes in this run did not prove it, or a rule refused one), blocked (why says what is missing, for example a wish or a value in the run directions). next holds the recipe for the first phase with a ready goal, for run_recipe as it is or changed. Read-only, sends nothing to the game."),
+            "description": format!("Where this run stands in its own plan, and the exact recipe that comes next. The first pass sorted every open goal into phases: offline work, menus and other safe actions, numbers on screen, the game world, then packaging. Numbers on screen are played before menus. For each goal: ready (a recipe can test it now, and road says which kind), decide (the game has answered; judge it), tried (its {MAX_TRIES} recipes in this run did not prove it, or a rule refused one), blocked (why says what is missing, for example a wish or a value in the run directions). next holds the recipe for the first phase with a ready goal, for run_recipe as it is or changed. Read-only, sends nothing to the game."),
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),

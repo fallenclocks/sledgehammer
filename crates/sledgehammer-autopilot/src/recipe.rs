@@ -51,7 +51,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sledgehammer_discover::goals_ops::parse_rva_value;
-use sledgehammer_discover::run_directions::{Action, Directions, Event, ANY_STATE, UNKNOWN_STATE};
+use sledgehammer_discover::run_directions::{
+    Action, Directions, Event, ScreenValue, ANY_STATE, UNKNOWN_STATE,
+};
 
 pub use crate::action_hunt::{starter_action, ActionStarter, FnRva};
 use crate::harvest::MAX_HARVEST_STEPS;
@@ -99,6 +101,12 @@ pub const MAX_RECIPE_BYTES: usize = 64 * 1024;
 pub const MAX_STEPS: usize = 64;
 /// Most rounds of one `narrow`.
 pub const MAX_ROUNDS: u32 = 12;
+/// Most scans one `hunt_values` step starts (a value of an unknown type takes two).
+pub const MAX_HUNT_SCANS: usize = 8;
+/// Most rounds of one `hunt_values` step, all its values together.
+pub const MAX_HUNT_ROUNDS: u32 = 24;
+/// Rounds of the watch each value of a `hunt_values` step gets.
+pub const HUNT_WATCH_ROUNDS: u32 = 2;
 /// Longest wait of one `watch`, in seconds.
 pub const MAX_WATCH_SECONDS: u32 = 120;
 /// Most `confirm_in_fresh_session` steps in one recipe.
@@ -635,6 +643,16 @@ pub enum Step {
         /// The steps of one round.
         each_round: Vec<Step>,
     },
+    /// Several values at once: one pass over memory scans for all of them, every action
+    /// narrows them all, and each is then watched and its writer promoted to its goal.
+    /// Stands alone in its recipe.
+    HuntValues {
+        /// The directions values, each a goal of the project.
+        values: Vec<String>,
+        /// Most narrowing rounds, all values together (default [`default_hunt_rounds`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds: Option<u32>,
+    },
     /// Hardware watchpoints on the scan's addresses while `during` runs.
     Watch {
         /// Writes or every access.
@@ -881,6 +899,7 @@ impl Step {
             Self::Walk { .. } => "walk",
             Self::React { .. } => "react",
             Self::Narrow { .. } => "narrow",
+            Self::HuntValues { .. } => "hunt_values",
             Self::Watch { .. } => "watch",
             Self::Promote { .. } => "promote",
             Self::ConfirmInFreshSession {} => "confirm_in_fresh_session",
@@ -917,6 +936,13 @@ impl Step {
                 .saturating_mul(weight_of(each_round))
                 .saturating_add(1),
             Self::Watch { during, .. } => weight_of(during).saturating_add(1),
+            Self::HuntValues { values, max_rounds } => {
+                let rounds = max_rounds.unwrap_or_else(|| default_hunt_rounds(values.len()));
+                usize::try_from(rounds)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(values.len().saturating_mul(HUNT_WATCH_ROUNDS as usize))
+                    .saturating_add(1)
+            }
             // Each repeat is a round of the plan; a trials step without repeats takes the
             // wish's, counted here at the most it may be.
             Self::Trials { repeats, .. } => {
@@ -932,6 +958,14 @@ impl Step {
             _ => 1,
         }
     }
+}
+
+/// The rounds a `hunt_values` step of `values` values gets when it names none.
+#[must_use]
+pub fn default_hunt_rounds(values: usize) -> u32 {
+    u32::try_from(values.saturating_mul(3))
+        .unwrap_or(u32::MAX)
+        .clamp(6, MAX_HUNT_ROUNDS)
 }
 
 fn weight_of(steps: &[Step]) -> usize {
@@ -1062,6 +1096,9 @@ impl Recipe {
         if self.steps.is_empty() {
             return Err("a recipe has at least one step".into());
         }
+        if self.hunts_values() && self.steps.len() != 1 {
+            return Err("a hunt_values step stands alone in its recipe".into());
+        }
         crate::action_hunt::check_kinds(&self.steps)?;
         let mut flow = Flow::default();
         for (i, s) in self.steps.iter().enumerate() {
@@ -1081,6 +1118,14 @@ impl Recipe {
     #[must_use]
     pub fn is_harvest(&self) -> bool {
         !self.steps.is_empty() && self.steps.iter().all(|s| matches!(s, Step::Harvest {}))
+    }
+
+    /// Whether this recipe hunts several values at once ([`Step::HuntValues`]).
+    #[must_use]
+    pub fn hunts_values(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::HuntValues { .. }))
     }
 
     /// Whether this recipe contains any passive function `canary` step.
@@ -1286,6 +1331,22 @@ impl Recipe {
                 }
                 for (j, r) in each_round.iter().enumerate() {
                     Self::check_step(&format!("{path}.{}", j + 1), r, flow, Place::Round)?;
+                }
+            }
+            Step::HuntValues { values, max_rounds } => {
+                let unique: BTreeSet<&String> = values.iter().collect();
+                if values.is_empty()
+                    || values.len() > MAX_HUNT_SCANS
+                    || unique.len() != values.len()
+                    || values.iter().any(|v| v.trim().is_empty())
+                {
+                    return Err(format!(
+                        "{}: values names 1 to {MAX_HUNT_SCANS} different values of the directions",
+                        here()
+                    ));
+                }
+                if max_rounds.is_some_and(|n| n == 0 || n > MAX_HUNT_ROUNDS) {
+                    return Err(format!("{}: max_rounds is 1 to {MAX_HUNT_ROUNDS}", here()));
                 }
             }
             Step::Watch {
@@ -2003,6 +2064,23 @@ impl Recipe {
                 Step::Walk { .. } | Step::React { .. } => {
                     crate::roam::check_with(&at(&path, s), s, d, &never)?;
                 }
+                Step::HuntValues { values, .. } => {
+                    let invalid =
+                        |why: String| Problem::Invalid(format!("{}: {why}", at(&path, s)));
+                    let mut scans = 0;
+                    for id in values {
+                        let v = d.values.iter().find(|v| &v.id == id).ok_or_else(|| {
+                            invalid(format!("{id:?} is not a value of the directions"))
+                        })?;
+                        value_change(v, d, &never).map_err(invalid)?;
+                        scans += value_slots(v).map_err(invalid)?.len();
+                    }
+                    if scans > MAX_HUNT_SCANS {
+                        return Err(invalid(format!(
+                            "these values take {scans} scans, and one pass holds {MAX_HUNT_SCANS} (a value without a type takes two): hunt fewer, or give their types"
+                        )));
+                    }
+                }
                 Step::Trials { wish, repeats, .. } => {
                     crate::action_hunt::check_trials_with(
                         &at(&path, s),
@@ -2190,6 +2268,149 @@ pub fn harvest_starter(d: &Directions) -> Recipe {
 /// When to take the harvest starter, for the model.
 pub const HARVEST_WHEN: &str = "Use it when recon's thin_catalog share is low (the names and registries are built when the game starts, not stored in the file) and recon found no opaque code range. A live harvest launches the game for a short session with the owner's consent and merges what the running game built into the offline catalog. Autopilot never takes one of a build with any opaque (packed or encrypted) code section: the tool refuses it with the protected-code rule.";
 
+/// How the directions say a value can be changed.
+#[derive(Debug, Clone, Copy)]
+pub struct ValueChange<'a> {
+    /// The action that changes it.
+    pub action: &'a Action,
+    /// How the change filters a scan.
+    pub filter: Filter,
+    /// By how much, when the directions say.
+    pub by: Option<f64>,
+}
+
+/// The first change of `value` a recipe may use: its action is listed, no `never` rule
+/// names it, and a scan can filter by what it does.
+///
+/// # Errors
+/// Why there is none.
+pub fn value_change<'a>(
+    value: &'a ScreenValue,
+    d: &'a Directions,
+    never: &BTreeSet<String>,
+) -> Result<ValueChange<'a>, String> {
+    let mut skipped = Vec::new();
+    let mut chosen = None;
+    for change in &value.changes {
+        let Some(action) = d.action(&change.action) else {
+            skipped.push(format!("{} is not a listed action", change.action));
+            continue;
+        };
+        if never.contains(&action.id) {
+            skipped.push(format!("a never rule names {}", action.id));
+            continue;
+        }
+        let Some(filter) = Filter::from_change_op(&change.op) else {
+            skipped.push(format!(
+                "{} changes it by {:?}, which no scan filters",
+                action.id, change.op
+            ));
+            continue;
+        };
+        chosen = Some((action, filter, change.by));
+        break;
+    }
+    let Some((action, filter, by)) = chosen else {
+        return Err(format!(
+            "value {} lists no action that changes it{}, so there is no starter recipe: the directions need a changes entry, or write your own recipe",
+            value.id,
+            if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" that a recipe may send ({})", skipped.join("; "))
+            }
+        ));
+    };
+    Ok(ValueChange { action, filter, by })
+}
+
+/// The types a `hunt_values` step scans for `value`: its own, or a whole number and a float
+/// when the directions give none.
+///
+/// # Errors
+/// The directions give a type no scan knows.
+pub fn value_slots(value: &ScreenValue) -> Result<Vec<ScanType>, String> {
+    match &value.ty {
+        Some(t) => Ok(vec![ScanType::parse(t)?]),
+        None => Ok(vec![ScanType::I32, ScanType::F32]),
+    }
+}
+
+/// The recipe that hunts several values at once, for the directions values `ids`. They must
+/// change from one screen, so the first usable value's screen decides. Comes with the values
+/// left out and why.
+///
+/// # Errors
+/// No value can be hunted.
+pub fn starter_values(
+    ids: &[String],
+    d: &Directions,
+) -> Result<(Recipe, Vec<(String, String)>), String> {
+    let never = never_actions(d);
+    let mut left_out = Vec::new();
+    let mut values = Vec::new();
+    let mut screen: Option<String> = None;
+    let mut scans = 0;
+    for id in ids {
+        let taken = d
+            .values
+            .iter()
+            .find(|v| &v.id == id)
+            .ok_or_else(|| "the run directions list no such value".to_owned())
+            .and_then(|v| {
+                let change = value_change(v, d, &never)?;
+                let from = if change.action.from == ANY_STATE {
+                    d.start.clone()
+                } else {
+                    change.action.from.clone()
+                };
+                Ok((from, value_slots(v)?.len()))
+            });
+        match taken {
+            Err(why) => left_out.push((id.clone(), why)),
+            Ok((from, _)) if screen.as_ref().is_some_and(|s| *s != from) => left_out.push((
+                id.clone(),
+                format!("it changes from {from}: hunt it in a recipe of its own"),
+            )),
+            Ok((_, n)) if scans + n > MAX_HUNT_SCANS => left_out.push((
+                id.clone(),
+                format!("one pass holds {MAX_HUNT_SCANS} scans: hunt it in the next recipe"),
+            )),
+            Ok((from, n)) => {
+                screen.get_or_insert(from);
+                scans += n;
+                values.push(id.clone());
+            }
+        }
+    }
+    let (Some(screen), Some(goal)) = (screen, values.first().cloned()) else {
+        return Err(if left_out.is_empty() {
+            "there is no open goal that is a value of the run directions".to_owned()
+        } else {
+            format!(
+                "no value can be hunted: {}",
+                left_out
+                    .iter()
+                    .map(|(id, why)| format!("{id}: {why}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        });
+    };
+    let recipe = Recipe {
+        schema: RECIPE_SCHEMA.to_owned(),
+        goal,
+        session: SessionSpec { screen },
+        steps: vec![Step::HuntValues {
+            values,
+            max_rounds: None,
+        }],
+    };
+    recipe.check()?;
+    recipe.check_with(d).map_err(|p| p.text().to_owned())?;
+    Ok((recipe, left_out))
+}
+
 /// The starter value hunt for `goal`, a value the run directions list (`values[].id`):
 /// read it, scan for it, change it with the first listed action that changes it (from the
 /// state that action is taken in), narrow by the change the directions give, watch the
@@ -2217,37 +2438,7 @@ pub fn starter(goal: &str, d: &Directions) -> Result<Recipe, String> {
         )
     })?;
     let never = never_actions(d);
-    let mut skipped = Vec::new();
-    let mut chosen = None;
-    for change in &value.changes {
-        let Some(action) = d.action(&change.action) else {
-            skipped.push(format!("{} is not a listed action", change.action));
-            continue;
-        };
-        if never.contains(&action.id) {
-            skipped.push(format!("a never rule names {}", action.id));
-            continue;
-        }
-        let Some(filter) = Filter::from_change_op(&change.op) else {
-            skipped.push(format!(
-                "{} changes it by {:?}, which no scan filters",
-                action.id, change.op
-            ));
-            continue;
-        };
-        chosen = Some((action, filter, change.by));
-        break;
-    }
-    let Some((action, filter, by)) = chosen else {
-        return Err(format!(
-            "value {goal} lists no action that changes it{}, so there is no starter recipe: the directions need a changes entry, or write your own recipe",
-            if skipped.is_empty() {
-                String::new()
-            } else {
-                format!(" that a recipe may send ({})", skipped.join("; "))
-            }
-        ));
-    };
+    let ValueChange { action, filter, by } = value_change(value, d, &never)?;
     let from = if action.from == ANY_STATE {
         d.start.clone()
     } else {
@@ -3140,6 +3331,54 @@ mod tests {
             }
         ));
         cadence_starter.check_with(&d).unwrap();
+    }
+
+    #[test]
+    fn hunt_values_takes_listed_values_and_stands_alone() {
+        let spend = json!([{ "action": "spend", "op": "decreased_by", "by": 20 }]);
+        let d = directions(
+            &json!([
+                { "id": "player.money", "shown": "Top right.", "type": "i32", "changes": spend },
+                { "id": "player.ammo", "shown": "Bottom right.", "changes": spend },
+                { "id": "player.level", "shown": "Top left.", "changes": [] },
+                { "id": "shop.stock", "shown": "The shop.", "type": "i32",
+                  "changes": [{ "action": "buy", "op": "decreased" }] },
+            ]),
+            &never(),
+        );
+        let ids = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (r, left_out) = starter_values(
+            &ids(&["player.money", "player.level", "player.ammo", "shop.stock"]),
+            &d,
+        )
+        .unwrap();
+        assert_eq!(r.session.screen, "hud");
+        assert_eq!(
+            serde_json::to_value(&r.steps).unwrap(),
+            json!([{ "do": "hunt_values", "values": ["player.money", "player.ammo"] }])
+        );
+        let left: Vec<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(left, ["player.level", "shop.stock"]);
+        // Six rounds, two watch rounds a value, and the scan.
+        assert_eq!(r.expanded_len(), 11);
+        assert!(starter_values(&ids(&["player.level"]), &d).is_err());
+        assert!(starter_values(&[], &d).is_err());
+
+        let parse = |steps: Value| Recipe::from_value(&recipe(&steps));
+        let hunt = json!({ "do": "hunt_values", "values": ["player.money"] });
+        assert!(parse(json!([hunt])).is_ok());
+        let with_more = json!([hunt, { "do": "action", "id": "spend" }]);
+        assert!(parse(with_more).is_err());
+        for bad in [
+            json!({ "do": "hunt_values", "values": [] }),
+            json!({ "do": "hunt_values", "values": ["player.money", "player.money"] }),
+            json!({ "do": "hunt_values", "values": ["player.money"], "max_rounds": 0 }),
+            json!({ "do": "hunt_values", "values": ["player.money"], "max_rounds": 25 }),
+        ] {
+            assert!(parse(json!([bad])).is_err(), "{bad}");
+        }
+        let unknown = json!([{ "do": "hunt_values", "values": ["player.gold"] }]);
+        assert!(parse(unknown).unwrap().check_with(&d).is_err());
     }
 }
 

@@ -52,6 +52,11 @@
 //! [`SimOptions::rival_runs_target_from`], from that game process on, every other
 //! `shop.open` also runs the function `map.open` runs.
 //!
+//! With [`SimOptions::ammo`] the screen shows two numbers, two digits each: the money (from
+//! [`SMALL_MONEY`]) and the ammo ([`AMMO`], from [`START_AMMO`]), which `fire` in the shop
+//! takes [`SHOT`] from. The ammo has four copies that never change and one that `spend`
+//! changes, and the directions give it no type.
+//!
 //! The mutation check (AP-16): `read` answers the i32 at an address; [`SimState::trouble`]
 //! makes the game misbehave after the first `write` of a process (see [`Trouble`]); with
 //! [`SimOptions::input_pause`] the mission asks for the user-input guard, which the game
@@ -102,6 +107,15 @@ pub const MONEY: &str = "player.money";
 pub const START_MONEY: i32 = 1234;
 /// What one `spend` takes.
 pub const SPEND: i32 = 20;
+/// With [`SimOptions::ammo`]: the second value and its goal.
+pub const AMMO: &str = "player.ammo";
+/// The ammo's offset in the weapon object.
+pub const AMMO_OFFSET: u64 = 0x2A0;
+/// With [`SimOptions::ammo`]: the money and the ammo when a game process starts.
+pub const SMALL_MONEY: i32 = 97;
+pub const START_AMMO: i32 = 58;
+/// What one `fire` takes.
+pub const SHOT: i32 = 3;
 /// The money's offset in the player object.
 pub const MONEY_OFFSET: u64 = 0x130;
 /// The display copy's offset in the display object.
@@ -153,6 +167,11 @@ const DRIFT_DOWN: u64 = 0x5000;
 const DRIFT_UP: u64 = 0x5100;
 /// Drops by 20 on the first spend of a process only.
 const ONCE: u64 = 0x5200;
+/// With [`SimOptions::ammo`]: the weapon object, copies of the ammo that never change, and
+/// one that drops with every spend.
+const WEAPON: u64 = 0x6000;
+const AMMO_DECOYS: [u64; 4] = [0x7100, 0x7200, 0x7300, 0x7400];
+const AMMO_MIMIC: u64 = 0x7500;
 /// The field the other values sit at in their objects.
 const OTHER_OFFSET: u64 = 0x10;
 
@@ -169,6 +188,8 @@ pub struct SimExe {
     pub display_writer: u32,
     /// `mov [rbx+0x10],eax; ret`: writes the other values.
     pub other_writer: u32,
+    /// `mov [rsi+0x2A0],eax; ret`: writes the ammo (with [`SimOptions::ammo`]).
+    pub ammo_writer: u32,
     /// An instruction in the packed section, where the money is written with
     /// [`SimOptions::packed_writer`].
     pub packed_writer: u32,
@@ -221,6 +242,7 @@ pub fn sim_exe_with(tag: &str, action_trace: bool, packed_section: bool) -> SimE
                 0x48, 0x83, 0xEC, 0x28, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
             ],
         ),
+        (0x500, vec![0x89, 0x86, 0xA0, 0x02, 0x00, 0x00, 0xC3]),
     ];
     let traced = if action_trace {
         TRACED_ACTIONS.len() + BACKGROUND
@@ -257,13 +279,14 @@ pub fn sim_exe_with(tag: &str, action_trace: bool, packed_section: bool) -> SimE
     let bytes = builder
         .data_directory(3, pdata_rva, u32::try_from(functions.len() * 12).unwrap())
         .build_file();
-    let extra = &starts[4..];
+    let extra = &starts[5..];
     SimExe {
         sha256: sha(&bytes),
         bytes,
         money_writer: starts[0],
         display_writer: starts[1],
         other_writer: starts[2],
+        ammo_writer: starts[4],
         packed_writer: packed_rva + 0x100,
         packed: (packed_rva, packed_rva + packed_len),
         action_fns: TRACED_ACTIONS
@@ -324,6 +347,17 @@ pub fn directions_json() -> Value {
 /// [`SimOptions::action_trace`] the map, its actions, the idle trial and [`MAP_WISH`].
 pub fn sim_directions(opts: &SimOptions) -> Value {
     let mut d = directions_json();
+    if opts.ammo {
+        d["actions"].as_array_mut().unwrap().push(json!({
+            "id": "fire", "from": "shop", "to": "shop", "steps": [{ "press": "F" }],
+            "settle_ms": 500,
+        }));
+        d["values"].as_array_mut().unwrap().push(json!({
+            "id": AMMO,
+            "shown": "The last two grey digits; the first two are the money.",
+            "changes": [{ "action": "fire", "op": "decreased_by", "by": SHOT }],
+        }));
+    }
     if opts.action_trace {
         let push = |v: &mut Value, item: Value| v.as_array_mut().unwrap().push(item);
         push(
@@ -397,6 +431,19 @@ pub fn screens_file() -> String {
     .concat()
 }
 
+/// [`screens_file`], or with [`SimOptions::ammo`] the one that reads both numbers.
+pub fn screens_file_for(opts: &SimOptions) -> String {
+    let one = format!(r#"{{"id":"{MONEY}","shown":"{{value}}","number":{{value}},"unit":""}}"#);
+    let two = format!(
+        r#"{{"id":"{MONEY}","shown":"{{high}}","number":{{high}},"unit":""}},{{"id":"{AMMO}","shown":"{{low}}","number":{{low}},"unit":""}}"#
+    );
+    if opts.ammo {
+        screens_file().replace(&one, &two)
+    } else {
+        screens_file()
+    }
+}
+
 /// A screen's colour.
 pub fn screen_colour(screen: &str) -> [u8; 3] {
     match screen {
@@ -447,7 +494,7 @@ pub fn effect(action: &str, screen: &str) -> Option<&'static str> {
     Some(match (action, screen) {
         ("continue", "title") | ("shop.close", "shop") | ("back", _) => "hud",
         ("shop.open", "hud") => "shop",
-        ("spend" | "spend_all", "shop") => "shop",
+        ("spend" | "spend_all" | "fire", "shop") => "shop",
         ("map.open", "hud") => "map",
         ("map.close", "map") | ("idle", "hud") => "hud",
         _ => return None,
@@ -501,6 +548,8 @@ pub struct SimOptions {
     pub missed_marks: &'static [usize],
     /// The screen turns into a crash dialog once this many plays were sent.
     pub alert_after_plays: Option<usize>,
+    /// A second number on screen: the ammo ([`AMMO`]), which `fire` takes from.
+    pub ammo: bool,
 }
 
 impl Default for SimOptions {
@@ -523,6 +572,7 @@ impl Default for SimOptions {
             grids: None,
             missed_marks: &[],
             alert_after_plays: None,
+            ammo: false,
         }
     }
 }
@@ -601,6 +651,8 @@ pub struct SimState {
     pub screen: &'static str,
     pub mem: BufferMemory,
     pub scan: Option<Scanner>,
+    /// The named scans (`scan_batch`, then `scan_next` and `candidates` with a `slot`).
+    pub slots: std::collections::BTreeMap<String, Scanner>,
     /// The armed watch, one spec a slot.
     pub specs: Vec<Value>,
     pub watched_once: bool,
@@ -639,6 +691,8 @@ pub struct SimState {
     canary_primed: bool,
     /// Extra `(action, rva)` hits injected during `play` for testing rival ties / shared dispatchers.
     pub canary_extra_runs: Vec<(String, u32)>,
+    /// `fire` writes the ammo with an instruction no locator can tell from others.
+    pub plain_ammo_writer: bool,
     /// An action whose input the game ignores.
     pub deaf_to: Option<&'static str>,
     /// Walks in this process.
@@ -695,6 +749,7 @@ impl SimState {
             screen: "title",
             mem: BufferMemory::default(),
             scan: None,
+            slots: std::collections::BTreeMap::new(),
             specs: Vec::new(),
             watched_once: false,
             hits: Vec::new(),
@@ -717,6 +772,7 @@ impl SimState {
             canary_hits: std::collections::BTreeMap::new(),
             canary_primed: false,
             canary_extra_runs: Vec::new(),
+            plain_ammo_writer: false,
             deaf_to: None,
             walks: 0,
             walk_ends_on: None,
@@ -764,6 +820,7 @@ impl SimState {
             regions: vec![(self.heap, vec![0; HEAP_LEN])],
         };
         self.scan = None;
+        self.slots.clear();
         self.specs.clear();
         self.watched_once = false;
         self.hits.clear();
@@ -788,6 +845,55 @@ impl SimState {
         for at in DECOYS.into_iter().chain([DRIFT_DOWN, DRIFT_UP, ONCE]) {
             self.put(self.heap + at, START_MONEY);
         }
+        if self.opts.ammo {
+            let mut money = vec![self.money_addr()];
+            if self.opts.display_copy {
+                money.push(self.display_addr());
+            }
+            money.extend(
+                DECOYS
+                    .into_iter()
+                    .chain([DRIFT_DOWN, DRIFT_UP, ONCE])
+                    .map(|at| self.heap + at),
+            );
+            for addr in money {
+                self.put(addr, SMALL_MONEY);
+            }
+            self.put(self.ammo_addr(), START_AMMO);
+            for at in AMMO_DECOYS.into_iter().chain([AMMO_MIMIC]) {
+                self.put(self.heap + at, START_AMMO);
+            }
+            self.show_both();
+        }
+    }
+
+    pub fn ammo_addr(&self) -> u64 {
+        self.heap + WEAPON + AMMO_OFFSET
+    }
+
+    /// With [`SimOptions::ammo`]: puts the money and the ammo on screen, two digits each.
+    fn show_both(&mut self) {
+        self.shown = Some(self.money() * 100 + self.get(self.ammo_addr()));
+    }
+
+    /// `fire`: the ammo drops.
+    fn fire(&mut self) {
+        let addr = self.ammo_addr();
+        let w = if self.plain_ammo_writer {
+            Writer {
+                offset: AMMO_OFFSET,
+                ..self.other_writer()
+            }
+        } else {
+            Writer {
+                insn: self.exe.ammo_writer,
+                reg: "rsi",
+                offset: AMMO_OFFSET,
+                text: "mov [rsi+2A0h],eax",
+            }
+        };
+        self.write(addr, self.get(addr) - SHOT, w);
+        self.show_both();
     }
 
     pub fn money_addr(&self) -> u64 {
@@ -921,6 +1027,11 @@ impl SimState {
             let v = self.get(addr) + by;
             self.write(addr, v, other);
         }
+        if self.opts.ammo {
+            let mimic = self.heap + AMMO_MIMIC;
+            self.write(mimic, self.get(mimic) - 1, other);
+            self.show_both();
+        }
     }
 
     fn trace(&self) -> String {
@@ -928,6 +1039,11 @@ impl SimState {
             .join(format!("{}-g{}.shtrace", self.trace_stem, self.generation))
             .display()
             .to_string()
+    }
+
+    /// The stem of the recording this process writes.
+    pub fn trace_name(&self) -> String {
+        format!("{}-g{}", self.trace_stem, self.generation)
     }
 
     /// The functions `action`'s input runs when it takes effect.
@@ -1115,6 +1231,7 @@ impl SimState {
                 if let Some(to) = took {
                     match action.as_str() {
                         "spend" => self.spend(),
+                        "fire" => self.fire(),
                         "spend_all" => {
                             let (m, w) = (self.money_addr(), self.money_writer());
                             self.write(m, 0, w);
@@ -1198,20 +1315,47 @@ impl SimState {
                 self.scan = Some(s);
                 serde_json::to_value(r).map_err(|e| e.to_string())
             }
+            "scan_batch" => {
+                let queries = field("queries").as_array().cloned().unwrap_or_default();
+                if queries.is_empty() || queries.len() > 8 {
+                    return Err("scan_batch requires 1..=8 queries".into());
+                }
+                let mut specs = Vec::new();
+                for q in &queries {
+                    let ty: ValueType = serde_json::from_value(q["ty"].clone()).map_err(bad)?;
+                    let filter: Filter =
+                        serde_json::from_value(q["filter"].clone()).map_err(bad)?;
+                    specs.push((ty, filter, q["tolerance"].as_f64().unwrap_or(0.01)));
+                }
+                let found =
+                    Scanner::first_batch(&self.mem, &specs, None).map_err(|e| e.to_string())?;
+                let mut slots = Vec::new();
+                for (q, (scanner, report)) in queries.iter().zip(found) {
+                    let slot = q["slot"].as_str().ok_or("each query names a slot")?;
+                    slots.push(json!({
+                        "slot": slot, "type": scanner.value_type(),
+                        "candidates": report.candidates, "capped": report.capped,
+                    }));
+                    self.slots.insert(slot.to_owned(), scanner);
+                }
+                Ok(json!({ "batch_count": slots.len(), "scoped": false, "slots": slots }))
+            }
             "scan_next" => {
                 let filter: Filter = serde_json::from_value(field("filter")).map_err(bad)?;
-                let s = self
-                    .scan
-                    .as_mut()
-                    .ok_or("no scan yet: start with scan_first")?;
+                let s = match req.get("slot").and_then(Value::as_str) {
+                    Some(slot) => self.slots.get_mut(slot),
+                    None => self.scan.as_mut(),
+                }
+                .ok_or("no scan yet: start with scan_first")?;
                 let r = s.next(&self.mem, filter).map_err(|e| e.to_string())?;
                 serde_json::to_value(r).map_err(|e| e.to_string())
             }
             "candidates" => {
-                let s = self
-                    .scan
-                    .as_ref()
-                    .ok_or("no scan yet: start with scan_first")?;
+                let s = match req.get("slot").and_then(Value::as_str) {
+                    Some(slot) => self.slots.get(slot),
+                    None => self.scan.as_ref(),
+                }
+                .ok_or("no scan yet: start with scan_first")?;
                 let offset =
                     usize::try_from(req.get("offset").and_then(Value::as_u64).unwrap_or(0))
                         .unwrap();
@@ -1923,7 +2067,7 @@ impl SimWorld {
         assert_eq!(run.stage_recon().unwrap(), None);
         let control = run.dir().path().join("fake-claude");
         fs::create_dir_all(&control).unwrap();
-        fs::write(control.join("screens"), screens_file()).unwrap();
+        fs::write(control.join("screens"), screens_file_for(&opts)).unwrap();
         fs::write(control.join("bands"), format!("{BANDS}\n")).unwrap();
 
         let path = root.join("directions.json");

@@ -16,6 +16,7 @@
 //! report flagged, the goals reached, the spend and the time.
 
 pub(crate) mod inventory;
+pub mod play;
 
 use std::fmt::Write as _;
 use std::path::Path;
