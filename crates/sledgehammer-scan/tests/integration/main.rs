@@ -6,3 +6,4 @@ mod field_ids;
 mod hardening_checks;
 mod pattern;
 mod resolver;
+mod resolver_retry;

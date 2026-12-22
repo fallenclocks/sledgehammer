@@ -387,7 +387,7 @@ fn unknown_build_writes_cache_and_reuses_it() {
     let cache_text = std::fs::read_to_string(&cache_path).unwrap();
     assert!(
         cache_text.contains("world.spawn_item"),
-        "failure cached too"
+        "failure recorded too"
     );
 
     let second = resolve(&t, SHA_B, &image, &opts);
@@ -396,7 +396,11 @@ fn unknown_build_writes_cache_and_reuses_it() {
         .resolved
         .values()
         .all(|r| r.source == ResolvedSource::Cache));
-    assert!(second.failed["world.spawn_item"].attempts[0].starts_with("cached failure"));
+    // The failure is searched for again, not read back.
+    assert_eq!(
+        second.failed["world.spawn_item"],
+        first.failed["world.spawn_item"]
+    );
 
     // Changing a signature changes the fingerprint and invalidates the cache.
     let mut edited = t.clone();
@@ -446,7 +450,11 @@ fn known_build_caches_anchors_it_had_to_scan() {
         .exists());
 
     let second = resolve(&t, SHA_A, &image, &opts);
-    assert!(second.failed["world.spawn_item"].attempts[0].starts_with("cached failure"));
+    // The failure is searched for again, not read back.
+    assert_eq!(
+        second.failed["world.spawn_item"],
+        first.failed["world.spawn_item"]
+    );
     assert!(second
         .resolved
         .values()
