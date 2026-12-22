@@ -22,13 +22,13 @@ $result.local
 `sledgehammer-discover game` forwards to the adjacent `sledgehammer-autopilot game`. An [MCP host](AI-ASSISTANTS.md#start-with-a-game-folder) can begin the same workflow directly with `sledgehammer-mcp --game-dir <folder>`. The calling assistant supplies the reasoning. Sledgehammer makes no model request, launches no game, and grants no model approval rights in this mode.
 
 1. **Choose a target.** The inventory checks x64 PE headers and skips links and reparse points. Shared selection rules recognize Unreal shipping builds, Unity data folders and common helper programs. File size never breaks a tie. Use `--exe 'bin\Example.exe'` to select a compatible executable inside the installation explicitly. Folder mode accepts executables up to 512 MiB. The rest of the installation can be larger.
-2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact.
+2. **Prepare private work.** Sledgehammer uses a separate folder per installation, executable and build under `.sledgehammer-local/games` in the working directory. Use `--workspace 'D:\Private\Sledgehammer'` to choose another base. Keep the base outside the game. Use the same base on later calls. A changed executable gets a fresh project and keeps the old one intact. Approvals of the old project [carry over](#approvals-across-game-updates) where two kinds of evidence agree.
 3. **Run the offline pass.** The harness checks built-in engine packs, restrictions and code readability, indexes the selected EXE and seeds `jackpot` and `core_framework`. These nine starting questions cover engine registries, the frame loop, assets, saves, menus, the local player and camera. There is no guarantee the game exposes all of them on disk. An engine match can be absent or uncertain. A suggested anchor is a place to investigate.
 4. **Continue with the caller.** On `ready` the CLI returns `local.project`, `local.exe`, `local.run`, a Markdown report at `local.report`, `local.goals_mcp_argv` (to attach `sledgehammer-mcp --goals-project` directly to the indexed project), and `local.live_handoff` (live-session eligibility against single-player and built-in pack gates, plus `live_mcp_argv`, `autopilot_init_argv`, and a `recorder_hint` when eligible). By default folder mode stays redacted (`next_argv` passes `--redact`); pass `--local-context` explicitly on your local PC to propagate `--local-context` into `mcp_argv`, omit `--redact` from `next_argv` / `goals_mcp_argv` / `live_mcp_argv`, and enable strings/RTTI/registries plus `decompile_target`, `plan_live_check`, and `export_preview` in folder MCP mode. Pass each array as separate arguments to the trusted local tools. The CLI omits a command if the companion program is missing or linked and explains why in `local.handoff_diagnostics`. Keep the result private. The server's `game_start` supplies the shared summary without the CLI's local paths.
 
 Omit `--question` to explore the starting goals. Desktop keeps the installation root when you choose a nested executable. The ready response includes the following.
 
-- `installation_digest` identifies the EXE and selected sidecars. It does not cover the entire installation. After a patch or stale-session refusal, reconnect, run discovery again and compare the new inventory. Never copy an old approval or address forward.
+- `installation_digest` identifies the EXE and selected sidecars. It does not cover the entire installation. After a patch or stale-session refusal, reconnect, run discovery again and compare the new inventory. Never copy an old approval or address forward by hand. The offline pass carries the ones it can [prove twice](#approvals-across-game-updates).
 - `companions` reports selected adjacent DLLs and conventional Unity sidecars. Selection scans up to 4,096 directory entries and considers up to eight files with limits of 256 MiB each and 384 MiB combined. Check skipped counts, missing metadata and per-module status. An exceeded directory limit discards partial selection. Missing or unreadable inputs leave gaps. Only indexed native modules support address inspection. Managed table headers, IL2CPP metadata (with or without an assembly scan) and Unreal clues can guide investigation. They do not establish gameplay behavior.
 - `inventory` summarizes `sledgehammer.capabilities/1`. Read the private `capabilities.json` at `local.inventory` or page with `game_inventory` (up to 50 rows). Check verification, blockers, owner review and `semantic_status` separately. A prior-build comparison may be unavailable. Even a unique relocation needs fresh verification and review. Owners can [score the snapshot locally](CAPABILITY-SCORING.md) against private independent answers.
 - `package_preview` lists eligible locators and reasons for withholding others. Eligibility requires review of the locator and its entire prerequisite chain. Even then, behavioral evidence may be missing. Never call an unknown ABI. For a typed field writer, confirm object identity and lifetime before use. The preview neither exports nor activates anything.
@@ -116,7 +116,7 @@ The Markdown opens with what happened, what needs the owner and the spend, then 
 
 | Section | Keys, with defaults |
 | --- | --- |
-| `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`) and `road_calibration` (the owner's local road calibration table; see [Road error rates](#road-error-rates)) |
+| `[game]` | `exe` and `project`. Optional: `framework`, `profile` (a `[[profiles]]` ID in the framework's `sledgehammer.toml`), `install` (the install root when the EXE sits in a subfolder; by default the EXE's folder above `bin`, `x64`, `Binaries` or `Win64`) `trust_ledger` (a trust ledger file shared with other projects of the same game; by default `<project>/autopilot/trust.jsonl`), `carry_from` (the project of the previous build; see [Approvals across game updates](#approvals-across-game-updates)) and `road_calibration` (the owner's local road calibration table; see [Road error rates](#road-error-rates)) |
 | `[goals]` | `sources` (`framework_wish`, `framework_table_key`, `framework_screen_value`, `starter_pack`, `engine_pack`; by default all five with a framework, otherwise the last two), `starter_packs` (`["core_framework"]`), `breadth` (`false`) |
 | `[live]` | `consent` (`never`, `ask` or `standing`; the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, local time, required for `standing`), how the driver starts the game: `selftest` (the folder with `selftest.ps1` and `bin\`) with `game_profile` (`cyberpunk`, `rdr2`, `dummy` or a `.psd1` path), or `launcher` (a program), not both; `directions` (run directions for the MCP server), `save_dirs` (the game's save folders), `session_minutes` (`20`, at most `240`), `ask_wait_seconds` (`600`) and `boot_seconds` (`300`). `ask` and `standing` need `selftest` or `launcher`, and `save_dirs` while `save_backup` is on. See [Live sessions](#live-sessions). |
 | `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `effort` (optional: `low`, `medium`, `high`, `xhigh` or `max`, passed to the lead session as `claude --effort`; left out, `claude` uses its own default; helper calls take none), `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
@@ -274,6 +274,7 @@ Backend `none` runs Autopilot with no model: the cheap, deterministic first pass
 | --- | --- | --- |
 | S2 | `index` | Indexes the EXE with `sledgehammer_discover::offline::run`, the entry point behind `sledgehammer-discover run --exe-only`, into the mission's project folder. A folder that already holds a project of the same build is reused. A folder that holds another build's project, or a project that cannot be read, is refused with the reason, and the run stops without touching its goals. When the profile names both an engine pack and run directions, they are checked as the CLI does. The run folder already sits in the project folder, so the pass marks a folder that holds nothing else as a project folder first. |
 | S3 | `load_goals` | Loads the mission's `[goals] sources` into `goals.json`: `framework_wish` and `framework_screen_value` from the profile's run directions, `framework_table_key` from the profile's `[profiles.sync]` `requirements` file (else its `table_path`), `starter_pack` from `starter_packs`. `engine_pack` names a source that yields no goals today. Only the sources the mission lists are read. A fresh project keeps the default `jackpot` pack, as `goals init` does. Running it again adds nothing and writes nothing. A framework file that is missing, escapes the framework folder or does not parse stops the run. |
+| S3 | `carry_approvals` | Only with an older build's project to carry from: `[game] carry_from`, or in folder mode the earlier projects of the same game. Carries approvals as described in [Approvals across game updates](#approvals-across-game-updates). A failure ends only this step. |
 | S4 | per open goal | Pending, lead and observed-live goals, in the project's dependency order. Approved and held goals are the owner's and are left alone. |
 
 S4 runs these steps for each open goal, in this order, and skips the ones that do not apply:
@@ -292,7 +293,7 @@ S4 runs these steps for each open goal, in this order, and skips the ones that d
 
 A goal whose candidate lies inside an opaque range (recon's fog) gets one `fence` step, journaled `refused`, and no tool. The stop and pause rules are checked between goals. A paused run resumes with the goals it had not reached.
 
-**Journal.** Each step is journaled `started` and then `done`, `failed` or `refused`, with the digests of its inputs and outputs. The inputs name what the step works on (goal, candidate RVA, build, sources), not what it changes, so a resumed run skips a step it finished and runs again one that was cut. A tool that cannot run (a file cannot be read, a tool errors) ends its step `failed`, and the pass goes on with the next goal. A check that ran and said no, such as a signature that is not unique, is a `done` step whose note says so, so honest negatives never count toward the five-misses stop rule. A failure in S2 or S3 stops the run, because nothing after it is safe.
+**Journal.** Each step is journaled `started` and then `done`, `failed` or `refused`, with the digests of its inputs and outputs. The inputs name what the step works on (goal, candidate RVA, build, sources), not what it changes, so a resumed run skips a step it finished and runs again one that was cut. A tool that cannot run (a file cannot be read, a tool errors) ends its step `failed`, and the pass goes on with the next goal. A check that ran and said no, such as a signature that is not unique, is a `done` step whose note says so, so honest negatives never count toward the five-misses stop rule. A failure in S2 or in `load_goals` stops the run, because nothing after it is safe.
 
 **Result.** `first-pass.json` (`sledgehammer.autopilot-first-pass/1`) in the run folder lists every goal with its status, source, candidate RVA, whether it is verified on the build, its signature kinds, the judge's tier, its steps and, for goals with no candidate, the suggested anchors. It holds RVAs and goal IDs, so it stays in the private run folder.
 
@@ -456,7 +457,7 @@ The run policy decides what the run's model may approve. The framework commits i
 | --- | --- | --- |
 | `model_may_approve` | `["breadth", "patch_carry", "contract"]` | Fewer tiers |
 | `contract_after_clean_runs` | `3` | More clean runs before a contract-tier approval stops waiting for the owner |
-| `carry_on_patch` | `"two_roads"` | `"off"` |
+| `carry_on_patch` | `"two_roads"` | `"off"`. Covers a model's patch carries and the automatic [carry of standing approvals](#approvals-across-game-updates). |
 | `flag_without_semantic_road` | `true` | `true`: the run's report lists approvals without a tool-checked semantic road first. The record carries the flag either way. |
 | `max_road_error_ppm` | `1000` | A lower ceiling |
 | `breadth_wrong_rate_ceiling` | `0.01` | A lower ceiling |
@@ -480,6 +481,44 @@ In an Autopilot run the model approves a goal only through the MCP server's `app
 Every goal is contract tier today; work on breadth goals and patch carries adds the other tiers. A contract-tier approval waits for the owner while the game has fewer than `contract_after_clean_runs` clean runs. One that waits approves nothing yet: it goes into the owner's queue as an ordinary approval request. One that does not wait approves the goal exactly as the owner's approval would: every signature is re-verified on the game's EXE, and nothing is written without it. Its decision line names the model as `decided_by`.
 
 The record is an ordinary `sledgehammer.approval-request/1` line in `<project>/approvals/requests.jsonl` whose `requested_by` is `model:<id>` and whose `model_approval` field (`sledgehammer.model-approval/1`) keeps the run, the game, the tier, the decision, `decided_by`, the judge's tier, the roads, `road_error_ppm`, the model's beliefs, rivals ruled out and reason, the flags, the clean runs at the time, and whether and why it waits. Request files from before model approvals keep loading. Only `approve_goal` writes `model:` labels: the approvals code refuses a `model:` requester or decider from every other caller (the goals CLI, Desktop and the MCP server's `request_approval`), and a model approval whose record disagrees with itself fails to load.
+
+## Approvals across game updates
+
+An update moves addresses, so an approval of one build is not one of the next. Sledgehammer brings an approval over by itself when two independent kinds of evidence put the target at the same new place and nothing puts it elsewhere. Every other goal stays on hold with a reason.
+
+**Before the update.** Indexing a build saves what a later comparison needs in the private project, as `carry-baseline-<build>.json`, because the update replaces the executable. The file takes about 430 bytes per function. Projects made before this feature get the file the next time folder mode or a mission opens them, as long as the game has not been updated yet. Without it only the approved signatures can speak, or the old executable if you kept it.
+
+**What counts as evidence.** The approved byte patterns, strings and class slots; the build matcher; strings, class slots and registry names that belong to one function on both builds; and the function's place between its neighbours. Two answers of the same kind count once: two byte patterns, or a byte pattern and the matcher's code comparison, are one kind.
+
+| Target | What it needs |
+| --- | --- |
+| Function | Two kinds that agree. When every approved signature broke, new ones are made at the agreed address. A function that the new build shares with others is refused. |
+| Field offset | The function that reads the field, placed by two kinds, and an approved signature that still reads the field there. A changed offset also needs a second function that reads the same new offset. |
+| Vtable | Its class name and a second kind, such as an approved byte pattern. |
+| Data | Two kinds of approved signature. |
+
+**When it runs.** In folder mode, during the offline pass of the new build. It takes the newest earlier project first and goes back to older ones only for goals the newer ones never touched. In a mission, when `[game] carry_from` names the previous project. By hand, with the command below, which leaves out `--from` for a project that was indexed again in place:
+
+```powershell
+sledgehammer-discover goals carry --project <new project> --exe <game.exe> --from <old project> --dry-run
+```
+
+**What it never does.** It approves nothing for the first time. It leaves alone a goal that anyone held, proposed a candidate for or observed live on the new build, and a goal whose prerequisite is not approved there. In a run it obeys the fence. Set `carry_on_patch = "off"` to turn it off for runs. It does not depend on `model_may_approve`, because no model takes part.
+
+**What it leaves behind.** The new approval names the build and reason of your decision, the build it came from and the kinds of evidence. The run report lists it as `carried approval`. `goal-carry.json` (`sledgehammer.goal-carry/1`) in the private project lists every goal with its old and new place, or why it stayed on hold. When only a companion DLL changed, the executable is the same and approvals are copied unchanged.
+
+**What it does not say.** Agreement shows that this is the same function, not that it still behaves the same. `body_changed` in the report marks functions whose code changed. Check those first. A hold on a carried approval does not reset the clean-run count, even when a model gave the original approval.
+
+**Measured** on four pairs of public builds of Microsoft's DirectX Shader Compiler (NuGet `microsoft.direct3d.dxc`, x64 `dxcompiler.dll`), with their public symbols as the answer key. Every eleventh function that a signature could be made for stood in for an approval, about 3,600 per pair. "Right" means that the same public name is at the new address. "No key" means that the old function has no public name, or that its name is gone from the new build.
+
+| From | To | Carried | Right | Wrong | No key | Left on hold |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1.8.2505.32 | 1.9.2602.24 | 69% | 1,704 | 0 | 776 | 1,105 |
+| 1.9.2602.17 | 1.9.2602.24 | 78% | 1,931 | 0 | 872 | 812 |
+| 1.9.2602.24 | 1.9.2609.5 | 7% | 169 | 0 | 73 | 3,386 |
+| 1.8.2403.24 | 1.8.2407.12 | 0.4% | 13 | 0 | 1 | 3,559 |
+
+In the last two pairs most of the code was generated differently, and there almost everything waits for you. These are builds of a compiler. No pair of game builds has been measured yet.
 
 ## The owner's batch
 

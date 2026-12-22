@@ -532,12 +532,21 @@ pub fn run(
             },
             struct_diff.as_ref(),
             Some(&enrichment),
-            stopped,
+            &stopped,
             &writer,
             Some(descriptor),
         )?;
         let partial = partial || report.investigation_remaining > 0;
         result.partial = partial;
+        // An update replaces the executable, so what a later carry needs is saved now. The
+        // run is complete without it.
+        if !stopped() {
+            if let Err(e) =
+                crate::goal_carry::save_baseline(out, &main_img, &main_project.main_sha256)
+            {
+                eprintln!("Could not save the record for carrying approvals: {e}");
+            }
+        }
         Ok(Outcome {
             run: result,
             report,

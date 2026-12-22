@@ -755,7 +755,14 @@ fn verify_approved_goal_ready(
             goal.id
         ));
     }
-    if assess.has_stale_evidence {
+    // A carried approval keeps the evidence of older builds as history. It rests on the
+    // carry's own evidence, which is of this build.
+    let carried = goal.approval.as_ref().is_some_and(|a| a.carried.is_some());
+    let stale = goal
+        .evidence
+        .iter()
+        .any(|e| e.stale && (!carried || e.build == catalog.build));
+    if stale {
         return Err(format!(
             "approved goal '{}' has stale evidence; re-verify on the current build first",
             goal.id

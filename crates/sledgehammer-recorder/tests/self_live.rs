@@ -190,6 +190,62 @@ fn scan_then_watch_names_the_writer() {
     drop(boxed);
 }
 
+/// Writes 0x22 to the bytes of `block` that `mask` picks, with one AVX-512 masked store.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline(never)]
+fn masked_store(block: &mut [u8; 64], mask: u64) {
+    use std::arch::x86_64::{_mm512_mask_storeu_epi8, _mm512_set1_epi8};
+    // SAFETY: The store covers the 64 bytes of `block`.
+    unsafe {
+        _mm512_mask_storeu_epi8(block.as_mut_ptr().cast(), mask, _mm512_set1_epi8(0x22));
+    }
+}
+
+/// Some CPUs stop at a masked store that reaches over the watched bytes without writing
+/// them, and Windows' memory copy ends with one: it is no hit. One that writes them is.
+#[test]
+fn a_masked_store_that_leaves_the_value_out_is_not_a_hit() {
+    const MASK_PIPE: &str = "sledgehammer-live-selftest-mask";
+    if !is_x86_feature_detected!("avx512bw") {
+        eprintln!("skipped: this CPU has no AVX-512");
+        return;
+    }
+    let _turn = one_at_a_time();
+    let _watchdog = Watchdog::arm(
+        "a_masked_store_that_leaves_the_value_out_is_not_a_hit",
+        Duration::from_secs(60),
+    );
+    let ask = |req: &Value| {
+        let v = exchange_on(MASK_PIPE, req);
+        assert_eq!(v["ok"], true, "{req} -> {v}");
+        v
+    };
+    let mut server = LiveServer::start(MASK_PIPE, std::env::current_exe().unwrap()).unwrap();
+    let mut block = Box::new([0x11_u8; 64]);
+    // Four-byte aligned, as a watchpoint needs, and well inside the block.
+    let addr = (block.as_ptr() as u64 + 32).next_multiple_of(4);
+    let at = addr - block.as_ptr() as u64;
+    ask(&json!({ "cmd": "watch", "specs": [{ "addr": addr, "len": 4 }] }));
+    // The maintenance thread arms every thread on its first pass.
+    std::thread::sleep(Duration::from_millis(1500));
+    for mask in [0, 0xF, !(0xF << at)] {
+        // SAFETY: The CPU has AVX-512BW, checked above.
+        unsafe { masked_store(&mut block, mask) };
+    }
+    let h = ask(&json!({ "cmd": "hits" }));
+    assert_eq!(h["state"]["totals"][0], 0, "{h}");
+
+    // One watched byte is enough.
+    // SAFETY: As above.
+    unsafe { masked_store(&mut block, 1 << (at + 3)) };
+    let h = ask(&json!({ "cmd": "hits" }));
+    assert_eq!(h["state"]["totals"][0], 1, "{h}");
+    assert_eq!(h["hits"][0]["last_bits"], 0x2211_1111, "{h}");
+    ask(&json!({ "cmd": "unwatch" }));
+    server.stop();
+    drop(block);
+}
+
 // Descriptor objects as an engine registers them: behind a vtable of this module, with a
 // name, a category shared by all, a handler and flags; and reflected fields with a name,
 // an offset and a size.

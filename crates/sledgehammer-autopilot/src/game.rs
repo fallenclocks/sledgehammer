@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sledgehammer_discover::{
     anchor_queue::AnchorSignal,
     approvals::load_approval_queue,
+    goal_carry,
     goals::{load_from_project, GoalStatus},
     inventory,
     naming::{file_sha256, reader_sha256},
@@ -549,6 +550,10 @@ pub fn prepare_page_pinned(
     let indexed = Project::open(&project)?;
     if indexed.main_sha256 != build {
         return Err("project build mismatch".into());
+    }
+    // Projects made before this record existed get one while their build is current.
+    if let Err(e) = goal_carry::save_missing_baseline(&project, &exe, &build) {
+        eprintln!("Could not save the record for carrying approvals: {e}");
     }
     let main = indexed.main_index(&project)?;
     result.summary["index"] =

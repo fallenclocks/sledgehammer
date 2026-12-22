@@ -5,6 +5,7 @@
 //! Keep all game strings, names and key matching reports on your PC.
 
 mod approvals_cli;
+mod carry_cli;
 mod directions_cli;
 mod guide_stream;
 mod pack_cli;
@@ -1838,6 +1839,12 @@ fn run_offline(command: &str, args: &[String]) -> Result<ExitCode, String> {
                 }
                 if let Some(warning) = &report.warning {
                     println!("{warning}");
+                }
+                let waiting = sledgehammer_discover::goal_carry::waiting(out);
+                if waiting > 0 {
+                    println!(
+                        "{waiting} approvals are of an older build. `goals carry` brings over those that two kinds of evidence place on this one."
+                    );
                 }
                 println!(
                     "{} · import {} ms · report {} ms\nOpen {}\nShare counts only from {}",
@@ -5277,11 +5284,14 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
         Some("approve") => {
             "Usage: sledgehammer-discover goals approve --project <dir> --exe <game.exe> --goal <id> --reason <text> [--acknowledge-hold] [--json]"
         }
+        Some("carry") => {
+            "Usage: sledgehammer-discover goals carry --project <dir> --exe <game.exe> [--from <old_project>] [--old-exe <old_game.exe>] [--dry-run] [--json]\n\nMaintainer command after a game update. Approves each goal of the previous build again on this build when two independent kinds of evidence agree on its new place, and leaves the rest on hold with a reason. `--from` names the previous build's project; leave it out when the same project was indexed again. `--old-exe` helps when the old executable still exists. Agreement shows where a function went, not that it still behaves the same. The private report is `<project>/goal-carry.json`."
+        }
         Some("hold") => {
             "Usage: sledgehammer-discover goals hold --project <dir> --goal <id> --reason <text> [--json]\n\nOn a goal the Autopilot's model approved, or asked to approve, the hold also records the owner's `held` decision on that approval."
         }
         _ => {
-            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  watch           Guided live memscan, hardware watchpoints, FieldInsn promotion & struct slicing\n  trace           Guided differential action-trace readiness, training rank, freeze & held-out confirm\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
+            "Usage: sledgehammer-discover goals <subcommand> --project <dir> [...]\n\nSubcommands:\n  init            Initialize or update goals.json from packs / directions / framework table\n  add-pack        Enable a built-in starter pack (jackpot, core_framework, rpg_starter)\n  add-custom      Add a custom plain-English goal (supports --depends-on)\n  depend          Set or clear prerequisite dependencies (depends_on) on a goal\n  list            List goals and their lifecycle state (supports --ready-only)\n  brief           Show one goal's evidence packet, prerequisites, and suggested anchors\n  search          Search balanced anchors, RTTI classes, strings, registries, reflection\n  inspect         Inspect one function's callers, callees, globals, strings, and flow\n  struct-slice    Slice struct field accesses for a function or RTTI class\n  decompile       Run cached targeted Ghidra P-Code extraction (zero C output) and emit receipt\n  propose         Attach a Lead candidate + cited evidence + --counterevidence\n  auto-sig        Synthesize/repair and verify signatures for one goal or --all-leads\n  verify          Deterministically verify candidate locators against --exe\n  judge           Evaluate open goals with the 4-stage self-replication judge\n  replication-log Log an autonomous self-replication attempt to approvals/replications.jsonl\n  approval-request Queue a judged approval request (bounces until corroborated or self-replicated)\n  approvals       Inspect pending/decided HITL approval queue (supports --wait)\n  approval-decide Maintainer decision for one request or --all-clear batch\n  watch           Guided live memscan, hardware watchpoints, FieldInsn promotion & struct slicing\n  trace           Guided differential action-trace readiness, training rank, freeze & held-out confirm\n  plan            Generate a playbook-matched live verification recipe\n  export-preview  Preview Approved bindings vs. Held tombstones\n  export          Export verified portable bundle (dist/package/ + dev/)\n  sync-preview    Stage 1 read-only framework sync preview (`package-sync-v1`)\n  sync-apply      Stage 2 branch-only local commit of a verified sync preview\n  agent-prompt    Print a zero-config CLI prompt for coding agents\n  approve         Maintainer approval of a verified goal\n  carry           Bring approvals over to a new build where two kinds of evidence agree\n  hold            Put a goal on Hold with a reason\n\nRun `sledgehammer-discover goals <subcommand> --help` for subcommand flags."
         }
     }
 }
@@ -5295,7 +5305,7 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
 
     let Some((subcmd, rest)) = args.split_first() else {
         return Err(
-            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, decompile, propose, auto-sig, verify, plan, export-preview, export, sync-preview, sync-apply, agent-prompt, approve, hold; run `goals --help`)"
+            "goals: expected subcommand (init, add-pack, add-custom, depend, list, brief, search, inspect, struct-slice, decompile, propose, auto-sig, verify, plan, export-preview, export, sync-preview, sync-apply, agent-prompt, approve, carry, hold; run `goals --help`)"
                 .into(),
         );
     };
@@ -5323,6 +5333,9 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
             _ if error.starts_with("unknown goal '") => "Unknown goal. Use an ID from goals list --redact.".into(),
             _ => format!("Redacted goals {subcmd} failed. Check the project and arguments with goals {subcmd} --help."),
         });
+    }
+    if subcmd == "carry" {
+        return carry_cli::run_goals_carry(rest);
     }
     if subcmd == "export" {
         return run_goals_export(rest);

@@ -138,6 +138,11 @@ fn reviewed(cat: &GoalCatalog, g: &Goal, model: &HashSet<String>) -> bool {
         })
 }
 
+/// Whether the goal's approval came from an older build.
+fn is_carried(g: &Goal) -> bool {
+    g.approval.as_ref().is_some_and(|a| a.carried.is_some())
+}
+
 fn relocation(g: &Goal, image: &PeImage<'_>) -> (&'static str, Option<u32>) {
     let unavailable = ("unavailable", None);
     let Some(mut c) = g.candidate.clone() else {
@@ -165,23 +170,30 @@ fn relocation(g: &Goal, image: &PeImage<'_>) -> (&'static str, Option<u32>) {
     (if found == old { "unchanged" } else { "moved" }, found)
 }
 
-struct Prior {
+pub(crate) struct Prior {
+    pub(crate) dir: PathBuf,
     cat: GoalCatalog,
     model: HashSet<String>,
     digest: String,
 }
 
 fn previous(project: &Path, root: &Path, exe: &Path) -> Option<Prior> {
-    let base = project.parent()?;
+    prior_projects(project, root, exe).next()
+}
+
+/// The finished projects of other builds of the same game, newest first.
+pub(crate) fn prior_projects<'a>(
+    project: &Path,
+    root: &'a Path,
+    exe: &'a Path,
+) -> impl Iterator<Item = Prior> + 'a {
     let mut choices = Vec::new();
+    let base = project.parent().unwrap_or(project);
     let entries = fs::read_dir(base)
-        .ok()?
-        .take(257)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if entries.len() > 256 {
-        return None;
-    }
+        .and_then(|entries| entries.take(257).collect::<Result<Vec<_>, _>>())
+        .ok()
+        .filter(|entries| entries.len() <= 256)
+        .unwrap_or_default();
     for entry in entries {
         let dir = entry.path();
         let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
@@ -240,7 +252,7 @@ fn previous(project: &Path, root: &Path, exe: &Path) -> Option<Prior> {
         .into_iter()
         .rev()
         .take(8)
-        .find_map(|(_, dir, build, digest)| {
+        .filter_map(move |(_, dir, build, digest)| {
             let mission = super::offline(root, exe, &dir).ok()?;
             let run = super::existing(&mission).ok()??;
             if run.read_state().ok()?.status != crate::rundir::RunStatus::Finished
@@ -264,6 +276,7 @@ fn previous(project: &Path, root: &Path, exe: &Path) -> Option<Prior> {
             }
             Some(Prior {
                 model: models(&dir, &cat).ok()?,
+                dir,
                 cat,
                 digest,
             })
@@ -659,6 +672,8 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
             .goals
             .iter()
             .filter(|g| eligible.contains(&g.id))
+            // A carried approval is a current capability, no hypothesis.
+            .filter(|g| cat.get(&g.id).is_none_or(|now| !is_carried(now)))
             .take(MAX_PATCH + 1)
         {
             if rows.len() - cat.goals.len() == MAX_PATCH {
@@ -709,7 +724,7 @@ fn build_inventory(ready: &ReadyGame, digest: &str, modules: &Value) -> Result<I
         "package_preview":preview,"review_timing":review_timing(&queue),
         "schema":SCHEMA,"build":build,"installation_digest":digest,"modules":module_ids(modules),
         "goals":cat.goals.len(),"discovered":cat.goals.iter().filter(|g|g.candidate.is_some()).count(),
-        "structurally_reviewed":reviewed_count,"semantically_verified":count("semantic_status","tool_checked"),
+        "structurally_reviewed":reviewed_count,"carried":cat.goals.iter().filter(|g|is_carried(g)).count(),"semantically_verified":count("semantic_status","tool_checked"),
         "held":count("status","held"),"semantic_gaps":count("blocker","semantic_gap"),
         "previous_build":prior.as_ref().map(|p|&p.cat.build),
         "previous_installation_digest":prior.as_ref().map(|p|&p.digest),

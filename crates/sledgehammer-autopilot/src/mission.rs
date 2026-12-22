@@ -204,6 +204,10 @@ pub struct Game {
     /// same file to share the count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_ledger: Option<PathBuf>,
+    /// The project of the previous build. Its approvals carry over by themselves when two
+    /// independent roads agree on where each went, unless `carry_on_patch` is `"off"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_from: Option<PathBuf>,
     /// The owner's local road calibration table (`sledgehammer.road-calibration/1`), merged
     /// over the committed one ([`crate::roads`]). Results measured on the owner's own PC
     /// go here and are never committed.
@@ -388,6 +392,8 @@ struct GameFile {
     install: Option<String>,
     #[serde(default)]
     trust_ledger: Option<String>,
+    #[serde(default)]
+    carry_from: Option<String>,
     #[serde(default)]
     road_calibration: Option<String>,
 }
@@ -674,6 +680,12 @@ impl Mission {
             .as_deref()
             .map(|f| resolve("trust_ledger", f))
             .transpose()?;
+        let carry_from = file
+            .game
+            .carry_from
+            .as_deref()
+            .map(|f| resolve("carry_from", f))
+            .transpose()?;
         let road_calibration = file
             .game
             .road_calibration
@@ -794,6 +806,7 @@ impl Mission {
                 project,
                 install,
                 trust_ledger,
+                carry_from,
                 road_calibration,
             },
             goals: Goals {
@@ -838,6 +851,7 @@ impl Mission {
             .chain(self.game.framework.iter())
             .chain(self.game.install.iter())
             .chain(self.game.trust_ledger.iter())
+            .chain(self.game.carry_from.iter())
             .chain(self.game.road_calibration.iter())
             .chain(self.live.selftest.iter())
             .chain(self.live.launcher.iter())
@@ -928,6 +942,7 @@ exe = {exe}\n\
 project = {project}            # the private Sledgehammer project; runs go to autopilot/runs/ in it\n\
 # install = \"<game folder>\"          # the install root, when the EXE sits in a subfolder\n\
 # trust_ledger = \"<shared file>\"     # clean runs of this game; default <project>/autopilot/trust.jsonl\n\
+# carry_from = \"<old project>\"      # the project of the previous build; its approvals carry over\n\
 # road_calibration = \"<local table>\"  # your own road error rates, merged over the committed ones\n\
 \n\
 [goals]\n\

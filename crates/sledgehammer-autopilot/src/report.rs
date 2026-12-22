@@ -236,7 +236,7 @@ pub struct GoalChange {
     pub at_start: Option<String>,
     /// Its state now ([`MISSING`] when it is not in the catalogue).
     pub now: String,
-    /// What the run did: `model approval`, `held` or both; or, for a change no approval or
+    /// What the run did: `model approval`, `carried approval`, `held` or both; or, for a change no approval or
     /// hold explains, `added`, `removed` or `state changed`.
     pub by: String,
 }
@@ -852,6 +852,17 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
             changed.insert(s.request.goal_id.clone(), "model approval".to_owned());
         }
     }
+    let start = read_goals_at_start(dir)?;
+    // Carried in this run: approved now by a carry, and not yet approved when it started.
+    for goal in catalog.iter().flat_map(|c| &c.goals) {
+        let was = start
+            .iter()
+            .flat_map(|s| &s.goals)
+            .any(|g| g.id == goal.id && g.status == GoalStatus::Approved);
+        if start.is_some() && !was && goal.approval.as_ref().is_some_and(|a| a.carried.is_some()) {
+            changed.insert(goal.id.clone(), "carried approval".to_owned());
+        }
+    }
     let mut held: Vec<HeldGoal> = Vec::new();
     let cut: BTreeSet<u64> = summary.open_steps().iter().map(|e| e.seq).collect();
     let held_now = |goal: &str| {
@@ -875,7 +886,6 @@ pub fn build(dir: &RunDir, names: &[String]) -> Result<Report, String> {
             }
         }
     }
-    let start = read_goals_at_start(dir)?;
     if let (Some(start), Some(c)) = (&start, &catalog) {
         // A goal held now that was not held at the start was held in the run, whatever
         // held it: a tool's own check holds a goal with no `hold_goal` call
