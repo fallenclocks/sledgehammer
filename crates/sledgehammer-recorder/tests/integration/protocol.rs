@@ -457,3 +457,22 @@ fn live_feed_and_reflex_requests_round_trip_as_json_lines() {
         }
     );
 }
+
+#[test]
+fn a_mask_leaves_out_only_the_bytes_it_does_not_pick() {
+    use sledgehammer_recorder::protocol::mask_leaves_out;
+    // The stop seen on an AMD Zen 5 CPU: a byte-masked 64-byte store of 4 bytes, with the
+    // watched value 32 bytes in.
+    assert!(mask_leaves_out(0x1000, 64, 1, 0xF, 0x1020, 4));
+    // One watched byte picked is a write.
+    assert!(!mask_leaves_out(0x1000, 64, 1, 1 << 35, 0x1020, 4));
+    // Elements of 4 bytes: bit 8 covers bytes 32 to 35.
+    assert!(!mask_leaves_out(0x1000, 64, 4, 1 << 8, 0x1020, 4));
+    assert!(mask_leaves_out(0x1000, 64, 4, !(1 << 8), 0x1020, 4));
+    // Partly past the end: the bytes inside decide.
+    assert!(mask_leaves_out(0x1000, 64, 1, 1, 0x103C, 8));
+    assert!(!mask_leaves_out(0x1000, 64, 1, 1 << 63, 0x103C, 8));
+    // The ranges do not meet: not this access's doing, so not explained away.
+    assert!(!mask_leaves_out(0x1000, 64, 1, 0, 0x1040, 4));
+    assert!(!mask_leaves_out(0x1000, 64, 1, 0, 0x0FF0, 4));
+}

@@ -7,6 +7,11 @@
 //! instruction after the access and a few return addresses, as RVAs of the game module)
 //! in a fixed table, and lets the thread go on. No code is patched, nothing is
 //! allocated and no lock is taken in the handler.
+//!
+//! Some CPUs (AMD Zen 5) also stop at an AVX-512 masked store that reaches over the
+//! watched bytes but leaves them out. Windows' own memory copy ends with such a store, so
+//! copying into the heap block next door would count as a write. The handler reads the
+//! mask and lets those stops go uncounted.
 
 #![allow(unsafe_code)] // Debug registers, thread contexts and the exception handler are FFI.
 
@@ -18,9 +23,10 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, EXCEPTION_SINGLE_STEP, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
-    SetThreadContext, CONTEXT_DEBUG_REGISTERS_AMD64, EXCEPTION_CONTINUE_EXECUTION,
-    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    AddVectoredExceptionHandler, GetThreadContext, GetXStateFeaturesMask, LocateXStateFeature,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetThreadContext, CONTEXT,
+    CONTEXT_DEBUG_REGISTERS_AMD64, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -30,11 +36,14 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
 };
 
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register,
+};
 
 use crate::live::guarded_read;
 use crate::protocol::{
-    access_form, dr7, Access, AccessForm, Hit, WatchSpec, WatchState, HIT_FRAMES, WATCH_SLOTS,
+    access_form, dr7, mask_leaves_out, Access, AccessForm, Hit, WatchSpec, WatchState, HIT_FRAMES,
+    WATCH_SLOTS,
 };
 use crate::sampler::{AlignedContext, Module};
 
@@ -112,7 +121,10 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     for (slot, addr) in ADDR.iter().enumerate() {
         if dr6 & (1 << slot) != 0 && owned & (1 << slot) != 0 {
             ours = true;
-            if addr.load(Ordering::Relaxed) != 0 {
+            let watched = addr.load(Ordering::Relaxed);
+            let len = u64::from(LEN[slot].load(Ordering::Relaxed));
+            // SAFETY: As above; this thread just ran the instruction before its `Rip`.
+            if watched != 0 && !unsafe { masked_out(&*ctx, watched, len) } {
                 // SAFETY: As above.
                 record(slot, unsafe { &*ctx });
             }
@@ -126,7 +138,113 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_EXECUTION
 }
 
-fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+/// The general registers in [`reg_index`]'s order.
+fn general_registers(ctx: &CONTEXT) -> [u64; 16] {
+    [
+        ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9,
+        ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
+    ]
+}
+
+/// The state component that holds the AVX-512 mask registers (`XSTATE_AVX512_KMASK`).
+const XSTATE_KMASK: u32 = 5;
+
+/// The mask registers k0 to k7 at the stop; `None` when the context does not carry them.
+fn mask_registers(ctx: &CONTEXT) -> Option<[u64; 8]> {
+    let (mut present, mut len) = (0u64, 0u32);
+    // SAFETY: `ctx` is the context the system passed to the exception handler, followed
+    // by its extended state when its flags say so; both calls check those flags.
+    let at = unsafe {
+        if GetXStateFeaturesMask(ctx, &raw mut present) == 0 {
+            return None;
+        }
+        LocateXStateFeature(ctx, XSTATE_KMASK, &raw mut len)
+    };
+    if at.is_null() || (len as usize) < std::mem::size_of::<[u64; 8]>() {
+        return None;
+    }
+    if present & (1 << XSTATE_KMASK) == 0 {
+        // In its initial state: all zero, and the area holds stale bytes.
+        return Some([0; 8]);
+    }
+    // SAFETY: The feature's area is `len` bytes, checked above.
+    Some(unsafe { at.cast::<[u64; 8]>().read_unaligned() })
+}
+
+/// `true` when the instruction that just ran is an AVX-512 masked access whose mask leaves
+/// out all `len` watched bytes at `watched`: the CPU stopped, but nothing touched them.
+/// Anything not understood is a real hit.
+///
+/// # Safety
+///
+/// `ctx` must be this thread's context at a data breakpoint, so that the code before its
+/// `Rip` has just run.
+unsafe fn masked_out(ctx: &CONTEXT, watched: u64, len: u64) -> bool {
+    /// The first byte of every AVX-512 (EVEX) instruction, and the shortest one with a
+    /// memory operand and the longest.
+    const EVEX: u8 = 0x62;
+    const LENGTHS: std::ops::RangeInclusive<usize> = 6..=15;
+
+    let mut code = [0u8; 15];
+    for back in 1..=*LENGTHS.end() {
+        let Some(at) = ctx.Rip.checked_sub(back as u64) else {
+            return false;
+        };
+        // Only the page of the instruction's last byte is known to be readable.
+        if at >> 12 != (ctx.Rip - 1) >> 12 {
+            return false;
+        }
+        // SAFETY: In the page of code this thread just ran, checked above.
+        code[15 - back] = unsafe { (at as *const u8).read() };
+        if code[15 - back] != EVEX || !LENGTHS.contains(&back) {
+            continue;
+        }
+        let insn = Decoder::with_ip(64, &code[15 - back..], at, DecoderOptions::NONE).decode();
+        if insn.is_invalid() || insn.len() != back || insn.op_mask() == Register::None {
+            continue;
+        }
+        if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
+            continue;
+        }
+        // These do not pair mask bits with memory elements one to one.
+        let compressed = matches!(
+            insn.mnemonic(),
+            Mnemonic::Vcompressps
+                | Mnemonic::Vcompresspd
+                | Mnemonic::Vpcompressb
+                | Mnemonic::Vpcompressw
+                | Mnemonic::Vpcompressd
+                | Mnemonic::Vpcompressq
+                | Mnemonic::Vexpandps
+                | Mnemonic::Vexpandpd
+                | Mnemonic::Vpexpandb
+                | Mnemonic::Vpexpandw
+                | Mnemonic::Vpexpandd
+                | Mnemonic::Vpexpandq
+        );
+        if compressed || insn.is_vsib() || insn.is_broadcast() {
+            return false;
+        }
+        let (Some(start), Some(masks)) = (
+            effective_address(&insn, &general_registers(ctx)),
+            mask_registers(ctx),
+        ) else {
+            return false;
+        };
+        let size = insn.memory_size();
+        return mask_leaves_out(
+            start,
+            size.size() as u64,
+            size.element_size() as u64,
+            masks[insn.op_mask() as usize - Register::K0 as usize],
+            watched,
+            len,
+        );
+    }
+    false
+}
+
+fn record(slot: usize, ctx: &CONTEXT) {
     if TOTALS[slot].fetch_add(1, Ordering::Relaxed) + 1 >= BUDGET {
         OVER.fetch_or(1 << slot, Ordering::Relaxed);
     }
@@ -219,11 +337,7 @@ fn record(slot: usize, ctx: &windows_sys::Win32::System::Diagnostics::Debug::CON
             e.slot.store(slot as u32, Ordering::Relaxed);
             e.addr
                 .store(ADDR[slot].load(Ordering::Relaxed), Ordering::Relaxed);
-            let regs = [
-                ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8,
-                ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
-            ];
-            for (dst, src) in e.regs.iter().zip(regs) {
+            for (dst, src) in e.regs.iter().zip(general_registers(ctx)) {
                 dst.store(src, Ordering::Relaxed);
             }
             for (dst, src) in e.frames.iter().zip(&frames[..n]) {
@@ -282,6 +396,8 @@ impl Watcher {
         BASE.store(module.base, Ordering::Relaxed);
         SIZE.store(module.size, Ordering::Relaxed);
         if HANDLER.load(Ordering::Acquire) == 0 {
+            // The decoder allocates its tables on first use, which must not be in the handler.
+            let _ = Decoder::with_ip(64, &[0x90], 0, DecoderOptions::NONE).decode();
             // SAFETY: Registers a handler that stays valid for the life of the process
             // (a plain function); first in line so it sees its own stops first.
             let h = unsafe { AddVectoredExceptionHandler(1, Some(on_exception)) };
