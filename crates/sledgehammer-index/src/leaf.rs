@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
-use crate::cfg::{self, Exit};
+use crate::cfg::{self, Exit, Graph};
 
 /// Largest leaf function indexed. Leaf functions are small by nature; a longer run
 /// with no unwind data is more likely data or a decoding error than a function.
@@ -110,6 +110,60 @@ pub fn find(image: &PeImage<'_>, candidates: impl IntoIterator<Item = u32>) -> L
     scan.scan
 }
 
+/// Start alignment MSVC gives functions, with `int3` before it.
+const ALIGN: u32 = 16;
+
+/// The function without unwind data that runs the instruction at `rva`, from the padding
+/// around it. For one known instruction (a watchpoint hit) nothing says where its function
+/// starts, so the start is the last aligned address before it that follows padding, or the
+/// end of the function with unwind data before it. The next such start bounds it. `None`
+/// when a path from that start does not end as [`find`] requires, or none reaches `rva`.
+#[must_use]
+pub fn around(image: &PeImage<'_>, rva: u32) -> Option<LeafFunction> {
+    if !outside_unwind_code(image, rva) {
+        return None;
+    }
+    // The gap between the functions with unwind data (the table is sorted by `begin`).
+    let (mut lo, mut hi) = (0usize, image.runtime_function_count());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if image.runtime_function(mid)?.begin <= rva {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let gap_start = match lo.checked_sub(1) {
+        Some(i) => image.runtime_function(i)?.end,
+        None => 0,
+    };
+    let gap_end = image.runtime_function(lo).map_or(u32::MAX, |rf| rf.begin);
+
+    let byte = |at: u32| image.read(Rva(at), 1).map(|b| b[0]);
+    let starts_here = |at: u32| {
+        byte(at).is_some_and(|b| b != 0xCC)
+            && (at == gap_start || byte(at.wrapping_sub(1)) == Some(0xCC))
+    };
+    let first = gap_start.max(rva.saturating_sub(MAX_LEAF_BYTES));
+    let start = (first / ALIGN..=rva / ALIGN)
+        .rev()
+        .map(|n| n * ALIGN)
+        .find(|&at| at >= first && starts_here(at))?;
+    let last = gap_end.min(start.saturating_add(MAX_LEAF_BYTES));
+    let bound = (rva / ALIGN + 1..=last / ALIGN)
+        .map(|n| n * ALIGN)
+        .find(|&at| at < last && starts_here(at))
+        .unwrap_or(last);
+
+    let (end, _, graph) = decode_leaf(image, start, &[bound]).ok()?;
+    graph
+        .blocks
+        .values()
+        .flat_map(|b| &b.instructions)
+        .any(|i| i.ip() == u64::from(rva))
+        .then_some(LeafFunction { start, end })
+}
+
 fn outside_unwind_code(image: &PeImage<'_>, rva: u32) -> bool {
     rva != 0 && image.is_code(u64::from(rva)) && image.runtime_function_for(rva).is_none()
 }
@@ -139,7 +193,7 @@ fn scan_once(image: &PeImage<'_>, starts: &BTreeSet<u32>) -> Round {
     };
     for &start in starts {
         match decode_leaf(image, start, &bounds) {
-            Ok((end, tails)) => {
+            Ok((end, tails, _)) => {
                 round.scan.functions.push(LeafFunction { start, end });
                 round.tails.extend(tails);
             }
@@ -155,7 +209,11 @@ enum Reject {
     Bound,
 }
 
-fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<(u32, Vec<u32>), Reject> {
+fn decode_leaf(
+    image: &PeImage<'_>,
+    start: u32,
+    bounds: &[u32],
+) -> Result<(u32, Vec<u32>, Graph), Reject> {
     let section = image.section_for(u64::from(start)).ok_or(Reject::Bound)?;
     let section_end = section
         .virtual_address
@@ -205,5 +263,5 @@ fn decode_leaf(image: &PeImage<'_>, start: u32, bounds: &[u32]) -> Result<(u32, 
             end = end.max(next);
         }
     }
-    Ok((end, tails))
+    Ok((end, tails, graph))
 }
