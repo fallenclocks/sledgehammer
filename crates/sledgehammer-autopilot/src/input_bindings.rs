@@ -6,7 +6,7 @@
 //! `reload`, `attack`, `jump`, `crouch`, `heal`, `interact`) into safe Sledgehammer play
 //! script key names to pre-seed a freshly generated `directions.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -33,6 +33,8 @@ pub enum ActionRole {
     Character,
     /// Open/toggle the quest journal / log.
     Journal,
+    /// Open the menu hub that leads to the other menus.
+    Hub,
     /// Reload the active ranged weapon.
     Reload,
     /// Primary attack / fire weapon.
@@ -60,6 +62,7 @@ impl ActionRole {
             Self::Map => "ui.map.open",
             Self::Character => "ui.character.open",
             Self::Journal => "ui.journal.open",
+            Self::Hub => "ui.hub.open",
             Self::Reload => "gameplay.reload",
             Self::Attack => "gameplay.attack",
             Self::Jump => "gameplay.jump",
@@ -79,6 +82,7 @@ impl ActionRole {
             Self::Map => Some("map"),
             Self::Character => Some("character"),
             Self::Journal => Some("journal"),
+            Self::Hub => Some("hub"),
             _ => None,
         }
     }
@@ -129,18 +133,113 @@ pub fn infer_install_root(exe_path: &Path) -> Option<std::path::PathBuf> {
 /// files and returns one deduplicated safe binding per [`ActionRole`].
 #[must_use]
 pub fn discover_input_bindings(install_root: &Path) -> Vec<DiscoveredBinding> {
-    let mut found: BTreeMap<ActionRole, DiscoveredBinding> = BTreeMap::new();
-    let mut seen_entries = 0usize;
-    walk_dir(install_root, 0, &mut seen_entries, &mut found);
-    found.into_values().collect()
+    first_per_role(discover_all_bindings(install_root))
 }
 
-fn walk_dir(
-    dir: &Path,
-    depth: usize,
-    seen: &mut usize,
-    found: &mut BTreeMap<ActionRole, DiscoveredBinding>,
-) {
+/// Every keyboard and mouse binding the shipped files give each role, in the order found.
+/// One role often has several: a menu can open from more than one mapping.
+#[must_use]
+pub fn discover_all_bindings(install_root: &Path) -> Vec<DiscoveredBinding> {
+    let mut found = Vec::new();
+    let mut seen_entries = 0usize;
+    walk_dir(install_root, 0, &mut seen_entries, &mut found);
+    found
+}
+
+fn first_per_role(all: Vec<DiscoveredBinding>) -> Vec<DiscoveredBinding> {
+    let mut first = BTreeMap::new();
+    for b in all {
+        first.entry(b.role).or_insert(b);
+    }
+    first.into_values().collect()
+}
+
+/// An action of the run directions whose key the game's own files do not give that role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyMismatch {
+    /// The action's ID.
+    pub action: String,
+    /// The key the directions press.
+    pub pressed: String,
+    /// The keys the shipped files bind to the role.
+    pub bound: Vec<String>,
+}
+
+/// The run directions' keys held against the game's shipped bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyCheck {
+    /// Actions that could be compared.
+    pub compared: usize,
+    /// Those that press another key.
+    pub wrong: Vec<KeyMismatch>,
+}
+
+/// The role an action of the directions plays, when its ID says so plainly: `map.open`,
+/// `ui.inventory.open`, `jump`. Only menus, reload, jump and crouch are compared, whose keys
+/// do not depend on what the player holds or looks at. A closing action has no role.
+fn action_role(id: &str) -> Option<ActionRole> {
+    let mut parts: Vec<&str> = id.split('.').collect();
+    if parts.last() == Some(&"open") {
+        parts.pop();
+    }
+    let role = classify_action_name(parts.last()?)?;
+    matches!(
+        role,
+        ActionRole::Inventory
+            | ActionRole::Map
+            | ActionRole::Character
+            | ActionRole::Journal
+            | ActionRole::Hub
+            | ActionRole::Reload
+            | ActionRole::Jump
+            | ActionRole::Crouch
+    )
+    .then_some(role)
+}
+
+/// Compares each action of `d` that presses one key, and whose role is plain, with every key
+/// `bindings` gives that role. An action from another menu, a role the files do not bind and
+/// a key [`normalize_key`] does not know are not compared.
+#[must_use]
+pub fn check_directions_keys(d: &Directions, bindings: &[DiscoveredBinding]) -> KeyCheck {
+    let mut out = KeyCheck::default();
+    for a in &d.actions {
+        if a.from != d.start {
+            continue;
+        }
+        let mut inputs = a.steps.iter().filter(|s| {
+            s.press.is_some() || s.hold.is_some() || s.mouse_move.is_some() || s.click.is_some()
+        });
+        let (Some(step), None) = (inputs.next(), inputs.next()) else {
+            continue;
+        };
+        let Some(pressed) = step.press.as_deref().and_then(normalize_key) else {
+            continue;
+        };
+        let Some(role) = action_role(&a.id) else {
+            continue;
+        };
+        let bound: BTreeSet<&str> = bindings
+            .iter()
+            .filter(|b| b.role == role)
+            .map(|b| b.key.as_str())
+            .collect();
+        if bound.is_empty() {
+            continue;
+        }
+        out.compared += 1;
+        if !bound.contains(pressed.as_str()) {
+            out.wrong.push(KeyMismatch {
+                action: a.id.clone(),
+                pressed,
+                bound: bound.into_iter().map(str::to_owned).collect(),
+            });
+        }
+    }
+    out
+}
+
+fn walk_dir(dir: &Path, depth: usize, seen: &mut usize, found: &mut Vec<DiscoveredBinding>) {
     if depth > MAX_SCAN_DEPTH || *seen >= MAX_SCAN_ENTRIES {
         return;
     }
@@ -180,21 +279,15 @@ fn walk_dir(
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name == "defaultinput.ini" || name == "input.ini" {
             if let Ok(text) = fs::read_to_string(&path) {
-                for b in parse_unreal_ini(&text) {
-                    found.entry(b.role).or_insert(b);
-                }
+                found.extend(all_unreal_ini(&text));
             }
         } else if name.ends_with(".xml") && name.contains("input") && name.contains("mapping") {
             if let Ok(text) = fs::read_to_string(&path) {
-                for b in parse_xml_mappings(&text) {
-                    found.entry(b.role).or_insert(b);
-                }
+                found.extend(all_xml_mappings(&text));
             }
         } else if name.ends_with(".inputactions") {
             if let Ok(text) = fs::read_to_string(&path) {
-                for b in parse_unity_inputactions(&text) {
-                    found.entry(b.role).or_insert(b);
-                }
+                found.extend(all_unity_inputactions(&text));
             }
         }
     }
@@ -203,7 +296,11 @@ fn walk_dir(
 /// Parses Unreal Engine `DefaultInput.ini` / `Input.ini` `+ActionMappings=(...)` lines.
 #[must_use]
 pub fn parse_unreal_ini(text: &str) -> Vec<DiscoveredBinding> {
-    let mut out = BTreeMap::new();
+    first_per_role(all_unreal_ini(text))
+}
+
+fn all_unreal_ini(text: &str) -> Vec<DiscoveredBinding> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("+ActionMappings=") && !trimmed.starts_with("ActionMappings=") {
@@ -220,20 +317,24 @@ pub fn parse_unreal_ini(text: &str) -> Vec<DiscoveredBinding> {
             continue;
         }
         if let (Some(role), Some(key)) = (classify_action_name(action), normalize_key(raw_key)) {
-            out.entry(role).or_insert(DiscoveredBinding {
+            out.push(DiscoveredBinding {
                 role,
                 key,
                 source_kind: "unreal_ini",
             });
         }
     }
-    out.into_values().collect()
+    out
 }
 
 /// Parses XML input mapping files (`<mapping name="..."><button id="IK_..." /></mapping>`).
 #[must_use]
 pub fn parse_xml_mappings(text: &str) -> Vec<DiscoveredBinding> {
-    let mut out = BTreeMap::new();
+    first_per_role(all_xml_mappings(text))
+}
+
+fn all_xml_mappings(text: &str) -> Vec<DiscoveredBinding> {
+    let mut out = Vec::new();
     let mut current_role: Option<ActionRole> = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -244,7 +345,7 @@ pub fn parse_xml_mappings(text: &str) -> Vec<DiscoveredBinding> {
             if trimmed.contains("<button ") {
                 if let Some(id) = extract_xml_attr(trimmed, "id") {
                     if let Some(key) = normalize_key(id) {
-                        out.entry(role).or_insert(DiscoveredBinding {
+                        out.push(DiscoveredBinding {
                             role,
                             key,
                             source_kind: "xml_mapping",
@@ -257,13 +358,17 @@ pub fn parse_xml_mappings(text: &str) -> Vec<DiscoveredBinding> {
             current_role = None;
         }
     }
-    out.into_values().collect()
+    out
 }
 
 /// Parses Unity Input System `*.inputactions` JSON files.
 #[must_use]
 pub fn parse_unity_inputactions(text: &str) -> Vec<DiscoveredBinding> {
-    let mut out = BTreeMap::new();
+    first_per_role(all_unity_inputactions(text))
+}
+
+fn all_unity_inputactions(text: &str) -> Vec<DiscoveredBinding> {
+    let mut out = Vec::new();
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -282,7 +387,7 @@ pub fn parse_unity_inputactions(text: &str) -> Vec<DiscoveredBinding> {
                 continue;
             };
             if let (Some(role), Some(key)) = (classify_action_name(action), normalize_key(path)) {
-                out.entry(role).or_insert(DiscoveredBinding {
+                out.push(DiscoveredBinding {
                     role,
                     key,
                     source_kind: "unity_inputactions",
@@ -290,7 +395,7 @@ pub fn parse_unity_inputactions(text: &str) -> Vec<DiscoveredBinding> {
             }
         }
     }
-    out.into_values().collect()
+    out
 }
 
 fn extract_quoted_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -321,13 +426,18 @@ pub fn classify_action_name(raw: &str) -> Option<ActionRole> {
     if low.is_empty() || low.contains("gamepad") || low.contains("pad_") || low.contains("debug") {
         return None;
     }
-    if low.contains("inventory") || low.contains("backpack") || low == "open_inventory" {
+    // Some engines end every button's name in `_Button`.
+    let low = low.strip_suffix("_button").unwrap_or(&low);
+    if low == "hub" || low.contains("hubmenu") {
+        Some(ActionRole::Hub)
+    } else if low.contains("inventory") || low.contains("backpack") || low == "open_inventory" {
         Some(ActionRole::Inventory)
     } else if low == "map"
         || low.contains("open_map")
+        || low.contains("openmap")
         || low.contains("togglemap")
         || low.contains("worldmap")
-        || low.contains("map_button")
+        || low == "world_map"
     {
         Some(ActionRole::Map)
     } else if low.contains("character")
@@ -609,5 +719,93 @@ mod tests {
             Some("MOUSE_LEFT")
         );
         assert!(!map.contains_key(&ActionRole::Jump));
+    }
+
+    /// The mappings a REDengine game ships for its menus: two of them open the inventory.
+    const MENUS: &str = r#"
+<mapping name="Inventory_Button" type="Button" >
+    <button id="IK_I" />
+</mapping>
+<mapping name="OpenInventoryMenu_Button" type="Button" >
+    <button id="IK_B" overridableUI="inventory" />
+</mapping>
+<mapping name="OpenHubMenu_Button" type="Button" >
+    <button id="IK_H" overridableUI="hub" />
+    <button id="IK_Pad_Start" />
+</mapping>
+<mapping name="OpenMapMenu_Button" type="Button" >
+    <button id="IK_M" overridableUI="map" />
+</mapping>
+<mapping name="Jump_Button" type="Button" >
+    <button id="IK_Space" />
+</mapping>
+"#;
+
+    fn pressing(keys: &[(&str, &str, &str)]) -> Directions {
+        let actions: Vec<Value> = keys
+            .iter()
+            .map(|(id, to, key)| {
+                json!({ "id": id, "from": "world", "to": to, "steps": [{ "press": key }], "settle_ms": 500 })
+            })
+            .collect();
+        let d = json!({
+            "schema": "sledgehammer.run-directions/1",
+            "id": "keys",
+            "version": 1,
+            "maintained_in": "a test",
+            "game": { "title": "keys", "exe": "keys.exe" },
+            "mode": "Single player.",
+            "states": [
+                { "id": "world", "looks_like": "The world." },
+                { "id": "menu", "looks_like": "A menu." }
+            ],
+            "start": "world",
+            "actions": actions,
+            "wishes": [],
+            "values": []
+        });
+        Directions::parse(d.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_key_the_game_gives_another_menu_is_a_mismatch() {
+        let d = pressing(&[
+            ("map.open", "menu", "M"),
+            ("inventory.open", "menu", "O"),
+            ("hub.open", "menu", "I"),
+            ("jump", "world", "SPACE"),
+        ]);
+        let check = check_directions_keys(&d, &all_xml_mappings(MENUS));
+        assert_eq!(check.compared, 4);
+        let wrong: Vec<(&str, &str, Vec<&str>)> = check
+            .wrong
+            .iter()
+            .map(|w| {
+                (
+                    w.action.as_str(),
+                    w.pressed.as_str(),
+                    w.bound.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            wrong,
+            [
+                ("inventory.open", "O", vec!["B", "I"]),
+                ("hub.open", "I", vec!["H"])
+            ]
+        );
+    }
+
+    #[test]
+    fn any_key_bound_to_the_role_will_do_and_unknown_roles_are_left_alone() {
+        let d = pressing(&[
+            ("ui.inventory.open", "menu", "B"),
+            ("journal.open", "menu", "Z"),
+            ("inventory.close", "world", "X"),
+            ("dance", "world", "K"),
+        ]);
+        let check = check_directions_keys(&d, &all_xml_mappings(MENUS));
+        assert_eq!((check.compared, check.wrong.len()), (1, 0));
     }
 }
