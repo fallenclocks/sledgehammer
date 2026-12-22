@@ -1051,17 +1051,17 @@ impl Runner<'_> {
         }))
     }
 
-    /// The addresses a scan (`slot`, or the default one) holds, at most what a watch arms.
-    fn candidate_addrs(&mut self, slot: Option<&str>) -> Result<Vec<String>, Stop> {
-        let mut args = json!({ "limit": MAX_WATCHED + 1 });
+    /// The addresses a scan (`slot`, or the default one) holds, `most` of them at most.
+    fn candidate_addrs(&mut self, slot: Option<&str>, most: usize) -> Result<Vec<String>, Stop> {
+        let mut args = json!({ "limit": most + 1 });
         if let Some(slot) = slot {
             args["slot"] = json!(slot);
         }
         let list = self.call("live_candidates", &args)?;
         let total = list.get("total").and_then(Value::as_u64).unwrap_or(0);
-        if total > u64::try_from(MAX_WATCHED).unwrap_or(u64::MAX) {
+        if total > u64::try_from(most).unwrap_or(u64::MAX) {
             return Err(Stop::failed(format!(
-                "the scan holds {total} addresses and a watch arms at most {MAX_WATCHED}: narrow further"
+                "the scan holds {total} addresses and a watch takes at most {most}: narrow further"
             )));
         }
         Ok(list
@@ -1117,7 +1117,7 @@ impl Runner<'_> {
         seconds: u32,
         during: &[Step],
     ) -> Result<Value, Stop> {
-        let addrs = self.candidate_addrs(None)?;
+        let addrs = self.candidate_addrs(None, MAX_WATCHED)?;
         if addrs.is_empty() {
             return Err(Stop::failed("the scan holds no address to watch"));
         }

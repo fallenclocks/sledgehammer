@@ -172,6 +172,12 @@ const ONCE: u64 = 0x5200;
 const WEAPON: u64 = 0x6000;
 const AMMO_DECOYS: [u64; 4] = [0x7100, 0x7200, 0x7300, 0x7400];
 const AMMO_MIMIC: u64 = 0x7500;
+/// With [`SimOptions::ammo_copies`]: objects that hold the ammo too, and floats that start
+/// near it and never move.
+const AMMO_COPIES: [u64; 9] = [
+    0x6400, 0x6480, 0x6500, 0x6580, 0x6600, 0x6680, 0x6700, 0x6780, 0x6800,
+];
+const STILL_FLOATS: u64 = 0x7600;
 /// The field the other values sit at in their objects.
 const OTHER_OFFSET: u64 = 0x10;
 
@@ -355,7 +361,7 @@ pub fn sim_directions(opts: &SimOptions) -> Value {
         d["values"].as_array_mut().unwrap().push(json!({
             "id": AMMO,
             "shown": "The last two grey digits; the first two are the money.",
-            "changes": [{ "action": "fire", "op": "decreased_by", "by": SHOT }],
+            "changes": [{ "action": "fire", "op": "decreased_by", "by": opts.shot() }],
         }));
     }
     if opts.action_trace {
@@ -550,6 +556,20 @@ pub struct SimOptions {
     pub alert_after_plays: Option<usize>,
     /// A second number on screen: the ammo ([`AMMO`]), which `fire` takes from.
     pub ammo: bool,
+    /// With `ammo`: one `fire` takes 1, nine more objects hold the ammo, and floats near
+    /// it never move (Cyberpunk 2077, 2026-12-22).
+    pub ammo_copies: bool,
+}
+
+impl SimOptions {
+    /// What one `fire` takes.
+    fn shot(&self) -> i32 {
+        if self.ammo_copies {
+            1
+        } else {
+            SHOT
+        }
+    }
 }
 
 impl Default for SimOptions {
@@ -573,6 +593,7 @@ impl Default for SimOptions {
             missed_marks: &[],
             alert_after_plays: None,
             ammo: false,
+            ammo_copies: false,
         }
     }
 }
@@ -863,6 +884,17 @@ impl SimState {
             for at in AMMO_DECOYS.into_iter().chain([AMMO_MIMIC]) {
                 self.put(self.heap + at, START_AMMO);
             }
+            if self.opts.ammo_copies {
+                for at in AMMO_COPIES {
+                    self.put(self.heap + at, START_AMMO);
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let near = START_AMMO as f32 + 0.25;
+                for i in 0..64 {
+                    let bits = i32::from_le_bytes(near.to_le_bytes());
+                    self.put(self.heap + STILL_FLOATS + i * 4, bits);
+                }
+            }
             self.show_both();
         }
     }
@@ -892,7 +924,13 @@ impl SimState {
                 text: "mov [rsi+2A0h],eax",
             }
         };
-        self.write(addr, self.get(addr) - SHOT, w);
+        let now = self.get(addr) - self.opts.shot();
+        self.write(addr, now, w);
+        if self.opts.ammo_copies {
+            for at in AMMO_COPIES {
+                self.write(self.heap + at, now, w);
+            }
+        }
         self.show_both();
     }
 
