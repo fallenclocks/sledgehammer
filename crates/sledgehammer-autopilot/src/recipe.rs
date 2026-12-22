@@ -143,6 +143,9 @@ pub const DEFAULT_CANARY_REPEATS: u32 = 3;
 pub const MAX_CANARY_COMPETING: usize = 4;
 /// Most addresses one `watch` arms (the CPU's debug registers).
 pub const MAX_WATCHED: usize = 4;
+/// Most addresses of one scan a `hunt_values` step watches, [`MAX_WATCHED`] at a time. A
+/// game keeps copies of a number: ten of the ammo in the run of 2026-12-22.
+pub const MAX_HUNT_WATCHED: usize = 3 * MAX_WATCHED;
 /// The goal of a recipe made of harvest steps: it hunts no goal of the project.
 pub const HARVEST_GOAL: &str = "harvest";
 /// The type a starter recipe scans for when the directions give none.
@@ -965,7 +968,7 @@ impl Step {
 pub fn default_hunt_rounds(values: usize) -> u32 {
     u32::try_from(values.saturating_mul(3))
         .unwrap_or(u32::MAX)
-        .clamp(6, MAX_HUNT_ROUNDS)
+        .clamp(12, MAX_HUNT_ROUNDS)
 }
 
 fn weight_of(steps: &[Step]) -> usize {
@@ -3359,8 +3362,8 @@ mod tests {
         );
         let left: Vec<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(left, ["player.level", "shop.stock"]);
-        // Six rounds, two watch rounds a value, and the scan.
-        assert_eq!(r.expanded_len(), 11);
+        // Twelve rounds, two watch rounds a value, and the scan.
+        assert_eq!(r.expanded_len(), 17);
         assert!(starter_values(&ids(&["player.level"]), &d).is_err());
         assert!(starter_values(&[], &d).is_err());
 

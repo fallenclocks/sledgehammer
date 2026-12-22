@@ -2,14 +2,15 @@
 //!
 //! One pass over memory seeds a scan for every value. Every action then narrows all of
 //! them: the value it changed by how far the screen moved, the others by staying the same.
-//! A value whose scans are small enough gets a hardware watch on its own action, and the
-//! one instruction that wrote the number on screen in every round is promoted to its goal.
+//! A scan that is small enough gets hardware watches on its value's own action, whatever
+//! the value's other type still holds, and the one instruction that wrote the number on screen in every round is promoted to its goal.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::recipe::{
-    value_change, value_slots, ScanType, Step, WatchKind, HUNT_WATCH_ROUNDS, MAX_WATCHED,
+    value_change, value_slots, ScanType, Step, WatchKind, HUNT_WATCH_ROUNDS, MAX_HUNT_WATCHED,
+    MAX_WATCHED,
 };
 use sledgehammer_discover::run_directions::Action;
 
@@ -27,6 +28,37 @@ struct Slot {
     ty: ScanType,
     left: u64,
     capped: bool,
+    /// The last change of the number on screen left the scan as large as it was: what it
+    /// holds are copies of the number, and more rounds drop none of them.
+    settled: bool,
+}
+
+impl Slot {
+    /// Rounds its watch takes: one group of addresses after the other, and the group with
+    /// the writer once more when there are several, because only a hit of the watch that is
+    /// armed can be promoted.
+    fn watch_rounds(&self) -> u32 {
+        let groups = u32::try_from(self.left)
+            .unwrap_or(u32::MAX)
+            .div_ceil(u32::try_from(MAX_WATCHED).unwrap_or(u32::MAX));
+        let again = u32::from(groups > 1);
+        groups
+            .saturating_add(again)
+            .saturating_mul(HUNT_WATCH_ROUNDS)
+    }
+
+    /// Rounds of its watch that count toward the hunt's: those a scan of one group does
+    /// not need.
+    fn extra_rounds(&self) -> u32 {
+        self.watch_rounds().saturating_sub(HUNT_WATCH_ROUNDS)
+    }
+
+    /// Small enough to watch, with `rounds` of the hunt to spare.
+    fn ready(&self, rounds: u32) -> bool {
+        let at_most = |n: usize| self.left <= u64::try_from(n).unwrap_or(u64::MAX);
+        at_most(MAX_WATCHED)
+            || (self.settled && at_most(MAX_HUNT_WATCHED) && self.extra_rounds() <= rounds)
+    }
 }
 
 /// One value of the hunt.
@@ -40,18 +72,26 @@ struct Hunted {
     last: f64,
     rounds: u32,
     still: u32,
+    /// Why the watches so far promoted nothing, by type.
+    tried: Vec<String>,
     /// How it ended: what was promoted, or why nothing was.
     end: Option<Result<Value, String>>,
 }
 
 impl Hunted {
-    fn small_enough(&self) -> bool {
-        let most = u64::try_from(MAX_WATCHED).unwrap_or(u64::MAX);
-        self.slots.iter().all(|s| s.left <= most)
-    }
-
-    fn left(&self) -> u64 {
-        self.slots.iter().map(|s| s.left).sum()
+    /// What is left when the rounds are used up.
+    fn unfinished(&self, max_rounds: u32) -> String {
+        let left: Vec<String> = self
+            .slots
+            .iter()
+            .map(|s| format!("{} as {}", s.left, s.ty.as_str()))
+            .collect();
+        let mut why = self.tried.clone();
+        why.push(format!(
+            "addresses remain after the hunt's {max_rounds} rounds: {}",
+            left.join(", ")
+        ));
+        why.join("; ")
     }
 
     /// Drops the scans that hold nothing. With none left the value is given up.
@@ -59,6 +99,10 @@ impl Hunted {
         let capped = self.slots.iter().any(|s| s.capped);
         self.slots.retain(|s| s.left > 0);
         if self.slots.is_empty() && self.end.is_none() {
+            if !self.tried.is_empty() {
+                self.end = Some(Err(self.tried.join("; ")));
+                return;
+            }
             self.end = Some(Err(if capped {
                 "no address is left, and its first scan was cut short because the number is too common: change it to a rarer one first".to_owned()
             } else {
@@ -128,9 +172,20 @@ impl Runner<'_> {
     ) -> Result<(), Stop> {
         loop {
             for v in hunt.iter_mut() {
-                if v.end.is_none() && v.small_enough() {
-                    let end = self.watch_value(path, v)?;
-                    v.end = Some(end);
+                while v.end.is_none() {
+                    let spare = max_rounds.saturating_sub(*rounds);
+                    let Some(at) = v.slots.iter().position(|s| s.ready(spare)) else {
+                        break;
+                    };
+                    let slot = v.slots.remove(at);
+                    *rounds += slot.extra_rounds().min(spare);
+                    match self.watch_slot(path, v, &slot)? {
+                        Ok(found) => v.end = Some(Ok(found)),
+                        Err(why) => v.tried.push(format!("{}: {why}", slot.ty.as_str())),
+                    }
+                    if v.end.is_none() && v.slots.is_empty() {
+                        v.end = Some(Err(v.tried.join("; ")));
+                    }
                 }
             }
             // The value tried least goes next, so one stubborn value cannot use the rounds up.
@@ -143,12 +198,9 @@ impl Runner<'_> {
             else {
                 return Ok(());
             };
-            if *rounds == max_rounds {
+            if *rounds >= max_rounds {
                 for v in hunt.iter_mut().filter(|v| v.end.is_none()) {
-                    v.end = Some(Err(format!(
-                        "{} addresses remain after the hunt's {max_rounds} rounds",
-                        v.left()
-                    )));
+                    v.end = Some(Err(v.unfinished(max_rounds)));
                 }
                 return Ok(());
             }
@@ -185,6 +237,7 @@ impl Runner<'_> {
                 last: 0.0,
                 rounds: 0,
                 still: 0,
+                tried: Vec::new(),
                 end: None,
             };
             match shown.get(id) {
@@ -216,6 +269,7 @@ impl Runner<'_> {
                             ty,
                             left: 0,
                             capped: false,
+                            settled: false,
                         });
                     }
                 }
@@ -318,20 +372,29 @@ impl Runner<'_> {
                 continue;
             };
             let change = n - v.last;
-            let mut args = if change == 0.0 {
-                json!({ "op": "unchanged" })
-            } else if change > 0.0 {
-                json!({ "op": "increased_by", "value": change })
-            } else {
-                json!({ "op": "decreased_by", "value": -change })
-            };
             for slot in &mut v.slots {
+                // Within the tolerance a float that never moved also "changed by 1", and
+                // the hunt of 2026-12-22 kept 615,910 of those: a float has to be near
+                // the number itself every time.
+                let mut args = if slot.ty.is_float() {
+                    json!({ "op": "exact", "value": n })
+                } else if change == 0.0 {
+                    json!({ "op": "unchanged" })
+                } else if change > 0.0 {
+                    json!({ "op": "increased_by", "value": change })
+                } else {
+                    json!({ "op": "decreased_by", "value": -change })
+                };
                 args["slot"] = json!(slot.name);
+                let before = slot.left;
                 slot.left = self
                     .call("live_scan", &args)?
                     .get("candidates")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| Stop::failed("live_scan gave no candidate count"))?;
+                if change != 0.0 {
+                    slot.settled = slot.left == before;
+                }
             }
             v.last = n;
             v.drop_empty();
@@ -352,38 +415,40 @@ impl Runner<'_> {
         Ok(read.values)
     }
 
-    /// Watches what the scans of `v` hold while its action runs, and promotes the one
-    /// instruction that wrote the number on screen in every round. The inner result says
-    /// why nothing was promoted.
-    fn watch_value(&mut self, path: &str, v: &Hunted) -> Result<Result<Value, String>, Stop> {
-        let mut why = "nothing was left to watch".to_owned();
-        for slot in &v.slots {
-            let addrs = self.candidate_addrs(Some(&slot.name))?;
-            if addrs.is_empty() {
-                continue;
+    /// Watches the addresses `slot` holds while the action of `v` runs, a few at a time,
+    /// and promotes the one instruction that wrote the number on screen in every round.
+    /// The inner result says why nothing was promoted.
+    fn watch_slot(
+        &mut self,
+        path: &str,
+        v: &Hunted,
+        slot: &Slot,
+    ) -> Result<Result<Value, String>, Stop> {
+        let addrs = self.candidate_addrs(Some(&slot.name), MAX_HUNT_WATCHED)?;
+        let groups: Vec<&[String]> = addrs.chunks(MAX_WATCHED).collect();
+        // Each instruction that qualified: its last group, and whether it has an offset.
+        let mut writers: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
+        for (i, group) in groups.iter().enumerate() {
+            for (insn, has_field) in self.watch_group(path, v, slot.ty, group)? {
+                writers.insert(insn, (i, has_field));
             }
-            self.arm(path, WatchKind::Write, slot.ty, &addrs)?;
-            for _ in 0..HUNT_WATCH_ROUNDS {
-                let now = self.act_from(&v.from, &v.action)?;
-                let n = match now.get(&v.id) {
-                    Some(n) => *n,
-                    None => self.read_value(&v.id)?,
-                };
-                let hits = self.call("live_hits", &json!({}))?;
-                if let Some(w) = self.watch.as_mut() {
-                    w.observe(&hits, Some(n));
-                }
-            }
-            let (qualified, has_field) = self.watch.as_ref().map_or((Vec::new(), false), |w| {
-                let qualified = w.qualified();
-                let has_field = qualified
-                    .first()
-                    .and_then(|insn| w.writers.get(insn))
-                    .is_some_and(|x| x.offset.is_some());
-                (qualified, has_field)
-            });
-            why = match qualified.as_slice() {
-                [_] if has_field => {
+        }
+        let why = match writers.iter().collect::<Vec<_>>().as_slice() {
+            [] => format!(
+                "no instruction wrote the number on screen in all {HUNT_WATCH_ROUNDS} rounds of the watch"
+            ),
+            [(_, (_, false))] => "the instruction that writes it has no field offset".to_owned(),
+            [(insn, (i, true))] => {
+                // Only a hit of the watch that is armed can be promoted.
+                let again = i + 1 != groups.len();
+                if again
+                    && !self
+                        .watch_group(path, v, slot.ty, groups[*i])?
+                        .iter()
+                        .any(|(w, _)| w == *insn)
+                {
+                    "the instruction that wrote it did not write it again".to_owned()
+                } else {
                     self.value_goal = Some(v.id.clone());
                     let found = self.promote(None);
                     self.value_goal = None;
@@ -399,21 +464,50 @@ impl Runner<'_> {
                         Err(stop) => stop.why,
                     }
                 }
-                [_] => "the instruction that writes it has no field offset".to_owned(),
-                [] => format!(
-                    "no instruction wrote the number on screen in all {HUNT_WATCH_ROUNDS} rounds of the watch"
-                ),
-                many => format!(
-                    "{} instructions wrote the number on screen every time ({}): a display copy looks like the value itself, so hunt it alone and name the one to promote with insn_rva",
-                    many.len(),
-                    many.iter()
-                        .map(|r| format!("{r:#x}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            };
-            self.disarm()?;
-        }
+            }
+            many => format!(
+                "{} instructions wrote the number on screen every time ({}): a display copy looks like the value itself, so hunt it alone and name the one to promote with insn_rva",
+                many.len(),
+                many.iter()
+                    .map(|(r, _)| format!("{r:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        self.disarm()?;
         Ok(Err(why))
+    }
+
+    /// Arms a watch on `addrs` and runs the action of `v` with it. Answers the
+    /// instructions that wrote the number on screen every time, and whether each has a
+    /// field offset. The watch stays armed.
+    fn watch_group(
+        &mut self,
+        path: &str,
+        v: &Hunted,
+        ty: ScanType,
+        addrs: &[String],
+    ) -> Result<Vec<(u32, bool)>, Stop> {
+        self.arm(path, WatchKind::Write, ty, addrs)?;
+        for _ in 0..HUNT_WATCH_ROUNDS {
+            let now = self.act_from(&v.from, &v.action)?;
+            let n = match now.get(&v.id) {
+                Some(n) => *n,
+                None => self.read_value(&v.id)?,
+            };
+            let hits = self.call("live_hits", &json!({}))?;
+            if let Some(w) = self.watch.as_mut() {
+                w.observe(&hits, Some(n));
+            }
+        }
+        Ok(self.watch.as_ref().map_or_else(Vec::new, |w| {
+            w.qualified()
+                .into_iter()
+                .map(|insn| {
+                    let field = w.writers.get(&insn).is_some_and(|x| x.offset.is_some());
+                    (insn, field)
+                })
+                .collect()
+        }))
     }
 }

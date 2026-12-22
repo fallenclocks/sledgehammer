@@ -704,6 +704,26 @@ fn two_numbers_are_hunted_together_and_each_writer_is_promoted_to_its_own_goal()
     assert!(why.contains("no open goal"), "{why}");
 }
 
+/// Cyberpunk 2077, 2026-12-22: every shot took 1, ten addresses followed the ammo, and
+/// floats that never moved passed as "one less, give or take 1" for all the rounds.
+#[test]
+fn copies_of_a_number_and_floats_that_never_move_do_not_stop_the_hunt() {
+    let (mut w, recipe) = two_values(
+        "copies",
+        SimOptions {
+            ammo_copies: true,
+            ..SimOptions::default()
+        },
+    );
+    let (error, out) = run(&mut w, &recipe);
+    assert!(!error, "{out}");
+    let ammo = hunted(&out, AMMO);
+    assert_eq!(ammo["proven"], true, "{out}");
+    assert_eq!(ammo["promoted"]["insn_rva"], hex(w.exe.ammo_writer));
+    assert_eq!(hunted(&out, MONEY)["proven"], true, "{out}");
+    assert!(observed_live(&w, MONEY) && observed_live(&w, AMMO));
+}
+
 #[test]
 fn a_number_that_is_not_proven_does_not_stop_the_other() {
     // The game ignores `fire`, so the ammo never moves.
