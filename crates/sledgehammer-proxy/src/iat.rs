@@ -30,7 +30,7 @@ use crate::chain::{
     classify_host_exe, join_config_path, plan_bootstrap, proxy_chain_candidates, BootPath,
     BootstrapPlan, HostVerdict,
 };
-use crate::companions::{discover_companions, COMPANION_CORES_ENV};
+use crate::companions::{companions_for, COMPANION_CORES_ENV};
 use crate::config::ProxyConfig;
 
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
@@ -331,8 +331,9 @@ pub(crate) fn ensure_core_bootstrapped(path: BootPath) {
         set_env(config.boot_path_env, path.id());
 
         // Load `<exe_dir>\<core_dll>` (or proxy dir fallback), followed by any configured
-        // companion cores (S-11). Panics are caught per module so the host's call still
-        // reaches the real import and a failing companion cannot block another core.
+        // companion cores (S-11) if this proxy allows them. Panics are caught per module so
+        // the host's call still reaches the real import and a failing companion cannot
+        // block another core.
         let _ = std::panic::catch_unwind(|| load_and_bootstrap_core(config, path));
         load_and_bootstrap_companions(config);
 
@@ -447,14 +448,17 @@ fn load_and_bootstrap_core(config: &ProxyConfig, boot_path: BootPath) {
 }
 
 fn load_and_bootstrap_companions(config: &ProxyConfig) {
+    if !config.companion_cores {
+        return;
+    }
     let exe_dir = exe_module_dir();
     let proxy_dir = proxy_module_dir();
     let env_val = get_env_string(COMPANION_CORES_ENV);
-    let specs = discover_companions(
+    let specs = companions_for(
+        config,
         exe_dir.as_deref(),
         proxy_dir.as_deref(),
         env_val.as_deref(),
-        config.core_dll,
     );
     let primary_raw = CORE_HMODULE.load(Ordering::Acquire);
     let proxy_raw = PROXY_HMODULE.load(Ordering::Acquire);

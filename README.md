@@ -18,7 +18,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 ## Proxy DLL
 
-`sledgehammer-proxy` stands in for `version.dll`, `winhttp.dll` or `dinput8.dll`, forwards every export to the real DLL, and loads the framework's core DLL once the Windows loader lock is released. Each framework builds a thin `cdylib` with its own `ProxyConfig` (core DLL path, bootstrap export, environment variable names); `sledgehammer-proxy-dll` is the one for Sledgehammer's own layout.
+`sledgehammer-proxy` stands in for `version.dll`, `winhttp.dll` or `dinput8.dll`, forwards every export to the real DLL, and loads the framework's core DLL once the Windows loader lock is released. Each framework builds a thin `cdylib` with its own `ProxyConfig` (core DLL path, bootstrap export, environment variable names); `sledgehammer-proxy-dll` is the one for Sledgehammer's own layout. That one can also load extra development DLLs listed in `sledgehammer-companions.txt`; a proxy that ships to players should set `companion_cores: false`, as the `FABLEX` preset does.
 
 ## Finding things in a game
 

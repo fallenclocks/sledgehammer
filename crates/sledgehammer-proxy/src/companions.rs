@@ -7,7 +7,12 @@
 //! action marks (`sledgehammer.action-marks/1`) and a `.shtrace` share one process and one
 //! `QueryPerformanceCounter` clock.
 //!
-//! Companions are opt-in and configured outside the shipped binary:
+//! A companion loads outside the framework core's safety gate and mod checks, so
+//! [`ProxyConfig::companion_cores`] decides at build time whether a proxy honours the list
+//! at all. It is off in [`ProxyConfig::FABLEX`], which ships to players, and on in
+//! [`ProxyConfig::SLEDGEHAMMER_DEFAULT`].
+//!
+//! Where it is on, companions are configured outside the binary:
 //!
 //! - A `sledgehammer-companions.txt` file next to the game EXE or proxy DLL (one entry per
 //!   line; `#` starts a comment).
@@ -20,6 +25,8 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
+
+use crate::config::ProxyConfig;
 
 /// Environment variable listing semicolon-separated companion core DLLs to load alongside
 /// the proxy's primary core.
@@ -118,6 +125,21 @@ pub fn parse_companion_list(text: &str) -> Vec<CompanionSpec> {
 #[must_use]
 pub fn parse_companion_env(raw: &str) -> Vec<CompanionSpec> {
     raw.split(';').filter_map(parse_companion_entry).collect()
+}
+
+/// Companion cores `config`'s proxy should load: none when
+/// [`ProxyConfig::companion_cores`] is off, otherwise what [`discover_companions`] finds.
+#[must_use]
+pub fn companions_for(
+    config: &ProxyConfig,
+    exe_dir: Option<&Path>,
+    proxy_dir: Option<&Path>,
+    env_val: Option<&str>,
+) -> Vec<CompanionSpec> {
+    if !config.companion_cores {
+        return Vec::new();
+    }
+    discover_companions(exe_dir, proxy_dir, env_val, config.core_dll)
 }
 
 /// Discovers companion cores from `sledgehammer-companions.txt` in `exe_dir` / `proxy_dir`
@@ -251,5 +273,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn switched_off_config_ignores_the_file_and_the_variable() {
+        let dir =
+            std::env::temp_dir().join(format!("sh_proxy_companions_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(COMPANION_CORES_FILE), "from_file.dll\n").unwrap();
+        let load = |config: ProxyConfig| {
+            companions_for(&config, Some(&dir), Some(&dir), Some("from_env.dll")).len()
+        };
+
+        let shipped = load(ProxyConfig::FABLEX);
+        let switched_on = load(ProxyConfig::FABLEX.with_companion_cores(true));
+        let own = load(ProxyConfig::SLEDGEHAMMER_DEFAULT);
+        let own_off = load(ProxyConfig::SLEDGEHAMMER_DEFAULT.with_companion_cores(false));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!((shipped, switched_on, own, own_off), (0, 2, 2, 0));
     }
 }
