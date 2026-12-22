@@ -3362,8 +3362,8 @@ mod tests {
         );
         let left: Vec<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(left, ["player.level", "shop.stock"]);
-        // Six rounds, two watch rounds a value, and the scan.
-        assert_eq!(r.expanded_len(), 11);
+        // Twelve rounds, two watch rounds a value, and the scan.
+        assert_eq!(r.expanded_len(), 17);
         assert!(starter_values(&ids(&["player.level"]), &d).is_err());
         assert!(starter_values(&[], &d).is_err());
 
