@@ -38,6 +38,13 @@ pub struct ProxyConfig {
     /// Optional relative path (from the game EXE folder, or proxy folder fallback) where
     /// the proxy writes a one-line boot breadcrumb on every launch attempt.
     pub breadcrumb_file: Option<&'static str>,
+    /// Whether this proxy loads the extra DLLs named by `sledgehammer-companions.txt` or
+    /// `SLEDGEHAMMER_COMPANION_CORES` (see [`crate::companions`]).
+    ///
+    /// Companions load outside the framework core's safety gate, so a proxy that ships to
+    /// players should set this to `false`. It is fixed at build time: no file or
+    /// environment variable can turn it back on.
+    pub companion_cores: bool,
 }
 
 /// Problems [`ProxyConfig::validate`] reports.
@@ -64,10 +71,13 @@ impl ProxyConfig {
         force_fallback_marker: "Sledgehammer/_selftest/force_fallback",
         extra_denied_host_exes: &["sledgehammer-crashwatch.exe"],
         breadcrumb_file: Some("Sledgehammer/_runtime/logs/proxy_boot.txt"),
+        companion_cores: true,
     };
 
     /// fable-ext's current layout, kept identical so fable-ext can switch to this crate
     /// without changing its install layout, MO2/Vortex detection or docs.
+    ///
+    /// Companion cores are off, because this proxy ships to players.
     pub const FABLEX: Self = Self {
         variant: ProxyVariant::Version,
         core_dll: "FableExtMods/_bin/fablex_core.dll",
@@ -77,6 +87,7 @@ impl ProxyConfig {
         force_fallback_marker: "FableExtMods/_selftest/force_fallback",
         extra_denied_host_exes: &["fablex-crashwatch.exe"],
         breadcrumb_file: Some("FableExtMods/_runtime/logs/proxy_boot.txt"),
+        companion_cores: false,
     };
 
     /// Returns a copy with another variant.
@@ -104,6 +115,13 @@ impl ProxyConfig {
     #[must_use]
     pub const fn with_breadcrumb_file(mut self, breadcrumb_file: Option<&'static str>) -> Self {
         self.breadcrumb_file = breadcrumb_file;
+        self
+    }
+
+    /// Returns a copy that does or doesn't load companion cores.
+    #[must_use]
+    pub const fn with_companion_cores(mut self, companion_cores: bool) -> Self {
+        self.companion_cores = companion_cores;
         self
     }
 
