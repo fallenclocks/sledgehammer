@@ -2,7 +2,8 @@
 // Changed from the source: a library function any framework's watcher binary calls,
 // built on windows-sys, with argument parsing that is testable on every OS.
 
-//! The watcher process: waits for the host to crash, writes the minidump and the report.
+//! The watcher process: waits for the host to crash, writes the minidump and the report,
+//! and waits again, because a game may survive a crash and end with a later one.
 //!
 //! A framework's watcher binary is three lines:
 //!
@@ -16,7 +17,8 @@
 //! The watcher opens all of them before it marks the handshake READY, then waits for the
 //! trigger event or the host's exit. On a trigger it writes the dump (`ClientPointers =
 //! TRUE`, so the host's `EXCEPTION_POINTERS` are read across the process boundary), packs
-//! the report and signals the done event.
+//! the report and signals the done event. The host clears that event before it asks for
+//! the next report.
 
 use std::path::{Path, PathBuf};
 
@@ -105,7 +107,7 @@ pub struct BundleContext<'a> {
 }
 
 /// Runs the watcher with this process's arguments and returns its exit code: `0` after
-/// the host exited or a report was written, `1` when the host's objects could not be
+/// the host exited, `1` when the host's objects could not be
 /// opened, `2` for a bad command line. `prog` names the program in error messages.
 #[must_use]
 pub fn run(prog: &str) -> i32 {
@@ -113,11 +115,12 @@ pub fn run(prog: &str) -> i32 {
 }
 
 /// Same as [`run`], but invokes `before_pack` with a [`BundleContext`] after writing the
-/// minidump and before packing the final `crash_report_<ts>.zip` (`S-12`).
+/// minidump and before packing the final `crash_report_<ts>.zip` (`S-12`). It is called
+/// once per report.
 #[must_use]
 pub fn run_with_hook<F>(prog: &str, before_pack: F) -> i32
 where
-    F: FnOnce(&mut BundleContext<'_>),
+    F: FnMut(&mut BundleContext<'_>),
 {
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -160,8 +163,8 @@ mod win {
         MEMORY_MAPPED_VIEW_ADDRESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects, EVENT_ALL_ACCESS, INFINITE,
-        PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
+        OpenEventW, OpenProcess, ResetEvent, SetEvent, WaitForMultipleObjects, EVENT_ALL_ACCESS,
+        INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
     };
 
     use super::{Args, BundleContext};
@@ -190,9 +193,9 @@ mod win {
         }
     }
 
-    pub(super) fn run<F>(prog: &str, args: &Args, before_pack: F) -> i32
+    pub(super) fn run<F>(prog: &str, args: &Args, mut before_pack: F) -> i32
     where
-        F: FnOnce(&mut BundleContext<'_>),
+        F: FnMut(&mut BundleContext<'_>),
     {
         let mut opened = Opened::default();
 
@@ -265,54 +268,68 @@ mod win {
         shm.watcher_state
             .store(WATCHER_STATE_READY, Ordering::Release);
 
-        // Wait for a crash or for the host to exit.
+        // Wait for a crash or for the host to exit. A crash comes first when both are
+        // there: the host may end right after it asked.
         let waits = [trigger, host];
-        // SAFETY: Both handles are open for the duration of the wait.
-        let woke = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) };
-        if woke == WAIT_OBJECT_0 {
-            if shm.magic.load(Ordering::Acquire) == CRASH_SHM_MAGIC {
-                let tid = shm.faulting_thread_id.load(Ordering::Acquire);
-                let exc_code = shm.exception_code.load(Ordering::Acquire);
-                let exc_addr = shm.exception_address.load(Ordering::Acquire);
-                let exc_ptrs = shm.exception_pointers_addr.load(Ordering::Acquire);
-                let mut bundle = shm.to_bundle_data();
-
-                let _ = std::fs::create_dir_all(&args.crash_dir);
-                let tmp_dmp = args.crash_dir.join(format!(".tmp_crash_{}.dmp", args.pid));
-                write_minidump(host, args.pid, tid, exc_ptrs, &tmp_dmp);
-                let dmp_bytes = std::fs::read(&tmp_dmp).unwrap_or_default();
-                let _ = std::fs::remove_file(&tmp_dmp);
-
-                let stage_dir = args.crash_dir.join(format!(".tmp_bundle_{}", args.pid));
-                let _ = std::fs::remove_dir_all(&stage_dir);
-                let _ = std::fs::create_dir_all(&stage_dir);
-                {
-                    let mut ctx = BundleContext {
-                        args,
-                        host_process: host as usize,
-                        exception_code: exc_code,
-                        exception_address: exc_addr,
-                        thread_id: tid,
-                        bundle: &mut bundle,
-                        bundle_dir: &stage_dir,
-                    };
-                    before_pack(&mut ctx);
-                }
-
-                if let Err(e) = pack_crash_report_zip_with_dir(
-                    &args.crash_dir,
-                    &dmp_bytes,
-                    &bundle,
-                    Some(&stage_dir),
-                ) {
-                    eprintln!("{prog}: cannot write crash report: {e}");
-                }
-                let _ = std::fs::remove_dir_all(&stage_dir);
+        loop {
+            // SAFETY: Both handles are open for the duration of the wait.
+            let woke = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) };
+            if woke != WAIT_OBJECT_0 {
+                return 0;
             }
-            // SAFETY: Signalling the host's event, open until `opened` drops.
+            // Taken back before the report, so a crash during it is not lost.
+            // SAFETY: The host's event, open until `opened` drops.
+            let armed_again = unsafe { ResetEvent(trigger) } != 0;
+            if shm.magic.load(Ordering::Acquire) == CRASH_SHM_MAGIC {
+                write_report(prog, args, host, shm, &mut before_pack);
+            }
+            // SAFETY: As above.
             unsafe { SetEvent(done) };
+            if !armed_again {
+                return 0;
+            }
         }
-        0
+    }
+
+    /// Writes the dump and the report of the crash the host has in `shm`.
+    fn write_report(
+        prog: &str,
+        args: &Args,
+        host: HANDLE,
+        shm: &CrashSharedMemory,
+        before_pack: &mut impl FnMut(&mut BundleContext<'_>),
+    ) {
+        let tid = shm.faulting_thread_id.load(Ordering::Acquire);
+        let exc_code = shm.exception_code.load(Ordering::Acquire);
+        let exc_addr = shm.exception_address.load(Ordering::Acquire);
+        let exc_ptrs = shm.exception_pointers_addr.load(Ordering::Acquire);
+        let mut bundle = shm.to_bundle_data();
+
+        let _ = std::fs::create_dir_all(&args.crash_dir);
+        let tmp_dmp = args.crash_dir.join(format!(".tmp_crash_{}.dmp", args.pid));
+        write_minidump(host, args.pid, tid, exc_ptrs, &tmp_dmp);
+        let dmp_bytes = std::fs::read(&tmp_dmp).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp_dmp);
+
+        let stage_dir = args.crash_dir.join(format!(".tmp_bundle_{}", args.pid));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let _ = std::fs::create_dir_all(&stage_dir);
+        before_pack(&mut BundleContext {
+            args,
+            host_process: host as usize,
+            exception_code: exc_code,
+            exception_address: exc_addr,
+            thread_id: tid,
+            bundle: &mut bundle,
+            bundle_dir: &stage_dir,
+        });
+
+        if let Err(e) =
+            pack_crash_report_zip_with_dir(&args.crash_dir, &dmp_bytes, &bundle, Some(&stage_dir))
+        {
+            eprintln!("{prog}: cannot write crash report: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
     }
 
     fn write_minidump(host: HANDLE, pid: u32, thread_id: u32, exc_ptrs: u64, out: &Path) {

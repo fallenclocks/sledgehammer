@@ -191,7 +191,8 @@ pub enum BootEvent<'a> {
 ///
 /// Every method runs under the boot's lock, so they never run at the same time. A panic in
 /// any of them is caught: the boot moves to [`BootStage::Faulted`] and the framework is
-/// not called again. Don't call [`StagedBoot`] methods other than
+/// not called again. Only [`Framework::event`] and [`Framework::shutdown`] are different: a
+/// panic there is caught and changes nothing else. Don't call [`StagedBoot`] methods other than
 /// [`StagedBoot::on_present`] from inside these callbacks: they wait for the same lock.
 pub trait Framework: Send + 'static {
     /// Stage 0 work after the gate armed: logging, crashwatch, hooks. Should return quickly.
@@ -341,6 +342,15 @@ struct State<F> {
     ticks: u64,
 }
 
+impl<F: Framework> State<F> {
+    /// Hands the framework an event to log. A panic while logging goes no further: these
+    /// calls come from the game's own threads, and a lost log line must not keep the hooks
+    /// from coming out.
+    fn tell(&mut self, event: &BootEvent<'_>) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.framework.event(event)));
+    }
+}
+
 /// The two-stage boot of one framework in one process.
 pub struct StagedBoot<F: Framework> {
     opts: BootOptions,
@@ -436,7 +446,7 @@ impl<F: Framework> StagedBoot<F> {
             .unwrap_or_default();
         if let Err(refusal) = self.opts.exe_filter.check(&exe_name) {
             // Not the game: stay completely passive.
-            st.framework.event(&BootEvent::NotThisExe(&refusal));
+            st.tell(&BootEvent::NotThisExe(&refusal));
             return Err(BootError::NotThisExe(refusal));
         }
 
@@ -448,14 +458,14 @@ impl<F: Framework> StagedBoot<F> {
         st.verdict = Some(verdict.clone());
         st.exe_path = Some(exe_path.clone());
         if !verdict.is_armed() {
-            st.framework.event(&BootEvent::GateRefused {
+            st.tell(&BootEvent::GateRefused {
                 check: GateCheck::Stage0,
                 verdict: &verdict,
             });
             return Err(BootError::GateRefused(verdict));
         }
         if verdict.warnings().next().is_some() {
-            st.framework.event(&BootEvent::GateWarnings {
+            st.tell(&BootEvent::GateWarnings {
                 check: GateCheck::Stage0,
                 verdict: &verdict,
             });
@@ -477,7 +487,7 @@ impl<F: Framework> StagedBoot<F> {
         match catch_unwind(AssertUnwindSafe(|| st.framework.stage0(&cx))) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                st.framework.event(&BootEvent::Stage0Failed(&e));
+                st.tell(&BootEvent::Stage0Failed(&e));
                 return Err(BootError::Framework(e));
             }
             Err(_) => {
@@ -493,7 +503,7 @@ impl<F: Framework> StagedBoot<F> {
         // that takes the lock next always sees Stage 0 and never races it backwards.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.set_stage(BootStage::Stage0);
-        st.framework.event(&BootEvent::Stage0Complete);
+        st.tell(&BootEvent::Stage0Complete);
         drop(st);
 
         if self.opts.io_callbacks {
@@ -622,7 +632,7 @@ impl<F: Framework> StagedBoot<F> {
         if stage != BootStage::Faulted {
             let _ = catch_unwind(AssertUnwindSafe(|| st.framework.shutdown()));
         }
-        st.framework.event(&BootEvent::Shutdown);
+        st.tell(&BootEvent::Shutdown);
         // A disarmed or faulted runtime stays stopped until the game restarts.
         if matches!(stage, BootStage::Stage0 | BootStage::Running) {
             self.set_stage(BootStage::NotBooted);
@@ -647,14 +657,14 @@ impl<F: Framework> StagedBoot<F> {
         if self.recheck_locked(st, GateCheck::Stage1, OnlineState::Unknown) {
             return Err(BootError::Stopped(BootStage::Disarmed));
         }
-        st.framework.event(&BootEvent::Stage1Started(trigger));
+        st.tell(&BootEvent::Stage1Started(trigger));
         if catch_unwind(AssertUnwindSafe(|| st.framework.stage1(trigger))).is_err() {
             self.fault(st, "stage1");
             return Err(BootError::Panicked);
         }
         st.stage1_trigger = Some(trigger);
         self.set_stage(BootStage::Running);
-        st.framework.event(&BootEvent::Stage1Complete(trigger));
+        st.tell(&BootEvent::Stage1Complete(trigger));
         Ok(())
     }
 
@@ -693,13 +703,10 @@ impl<F: Framework> StagedBoot<F> {
             return false;
         }
         self.set_stage(BootStage::Disarmed);
-        // A handler that panics while logging must not keep the hooks from coming out.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            st.framework.event(&BootEvent::Disarmed {
-                check,
-                verdict: &fresh.verdict,
-            });
-        }));
+        st.tell(&BootEvent::Disarmed {
+            check,
+            verdict: &fresh.verdict,
+        });
         if catch_unwind(AssertUnwindSafe(|| st.framework.disarm(&fresh.verdict))).is_err() {
             self.fault(st, "disarm");
         }
@@ -708,10 +715,7 @@ impl<F: Framework> StagedBoot<F> {
 
     fn fault(&self, st: &mut MutexGuard<'_, State<F>>, callback: &'static str) {
         self.set_stage(BootStage::Faulted);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            st.framework
-                .event(&BootEvent::FrameworkPanicked { callback });
-        }));
+        st.tell(&BootEvent::FrameworkPanicked { callback });
     }
 
     fn spawn_stage1_fallback(self: &Arc<Self>, generation: u64, after: Duration) {
@@ -731,7 +735,7 @@ impl<F: Framework> StagedBoot<F> {
                 if !boot.fallback_still_needed(generation) {
                     return;
                 }
-                st.framework.event(&BootEvent::Stage1Fallback { after });
+                st.tell(&BootEvent::Stage1Fallback { after });
                 let _ = boot.stage1_locked(&mut st, Stage1Trigger::FallbackTimer);
             });
         // If the thread can't start, Stage 1 still runs at the first Present or tick.

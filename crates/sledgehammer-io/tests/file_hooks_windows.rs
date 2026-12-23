@@ -17,6 +17,7 @@ use sledgehammer_io::files::{
 const MODE_SUFFIX: u8 = 0;
 const MODE_PANIC: u8 = 1;
 const MODE_NESTED_OPEN: u8 = 2;
+const MODE_LOG_AFTER: u8 = 3;
 
 /// Delegates to a suffix index, or misbehaves on purpose.
 struct TestPolicy {
@@ -44,6 +45,11 @@ impl RedirectPolicy for TestPolicy {
             _ => {}
         }
         self.inner.redirect(request, open);
+        if self.mode.load(Ordering::Relaxed) == MODE_LOG_AFTER && is_ours(request) {
+            // What a policy with a log file does. It leaves its own last-error code behind.
+            let path = self.nested_path.lock().unwrap().clone().unwrap();
+            fs::write(path, "nested").unwrap();
+        }
     }
 }
 
@@ -92,6 +98,20 @@ fn create_file_w_is_redirected_by_the_policy() {
         policy.calls.load(Ordering::Relaxed) > 0,
         "opens reach the policy"
     );
+
+    // The game asks Windows why an open failed. It gets the answer for its own open, not
+    // for whatever the policy did afterwards.
+    policy.inner.publish(SuffixRedirects::build(
+        [("media/hero.bin", dir.join("mods").join("missing.bin"))],
+        None,
+    ));
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    for mode in [MODE_SUFFIX, MODE_LOG_AFTER] {
+        policy.mode.store(mode, Ordering::Relaxed);
+        let err = fs::File::open(&game_file).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_FILE_NOT_FOUND), "{mode}");
+    }
+    policy.mode.store(MODE_SUFFIX, Ordering::Relaxed);
 
     // Mounted: the replacement is served, and only for whole-component matches.
     policy.inner.publish(SuffixRedirects::build(

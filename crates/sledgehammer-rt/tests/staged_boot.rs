@@ -50,7 +50,8 @@ struct Recorder {
     log: Arc<Log>,
     fail_stage0: bool,
     panic_in_tick: bool,
-    panic_on_disarmed_event: bool,
+    /// Panic on events whose log line starts with this.
+    panic_on_event: Option<&'static str>,
     sleep_in_tick: Option<Duration>,
 }
 
@@ -98,11 +99,9 @@ impl Framework for Recorder {
             BootEvent::FrameworkPanicked { callback } => format!("event panicked {callback}"),
             BootEvent::Shutdown => "event shutdown".to_owned(),
         };
+        let panics = self.panic_on_event.is_some_and(|p| name.starts_with(p));
         self.log.push(name);
-        assert!(
-            !(self.panic_on_disarmed_event && matches!(event, BootEvent::Disarmed { .. })),
-            "event panic"
-        );
+        assert!(!panics, "event panic");
     }
 }
 
@@ -267,7 +266,7 @@ fn anti_cheat_after_stage0_disarms_before_stage1() {
 fn a_log_handler_that_panics_does_not_stop_the_disarm() {
     let fx = Fixture::new("Game.exe");
     let (b, log) = boot(fx.options());
-    b.with_framework(|f| f.panic_on_disarmed_event = true);
+    b.with_framework(|f| f.panic_on_event = Some("event disarmed"));
     b.stage0().unwrap();
     b.on_present(0.016);
     assert_eq!(b.stage(), BootStage::Running);
@@ -277,6 +276,41 @@ fn a_log_handler_that_panics_does_not_stop_the_disarm() {
     assert_eq!(log.count("event disarmed"), 1);
     assert_eq!(log.count("disarm "), 1, "the hooks must still come out");
     assert_eq!(b.stage(), BootStage::Disarmed);
+}
+
+#[test]
+fn a_log_handler_that_panics_never_reaches_the_game_or_stops_the_boot() {
+    let fx = Fixture::new("Game.exe");
+    let (b, log) = boot(fx.options());
+    // Every event of a normal run.
+    b.with_framework(|f| f.panic_on_event = Some("event "));
+    b.stage0().unwrap();
+    b.on_present(0.016);
+    assert_eq!(b.stage(), BootStage::Running);
+    assert_eq!((log.count("stage1 "), log.count("tick")), (1, 1));
+    b.shutdown();
+    assert_eq!(b.stage(), BootStage::NotBooted);
+    for event in ["stage0-c", "stage1-s", "stage1-c", "shutdown"] {
+        assert_eq!(log.count(&format!("event {event}")), 1, "{event}");
+    }
+
+    // Stage 1 started by the timer, on its own thread.
+    let mut opts = fx.options();
+    opts.stage1_fallback = Some(Duration::from_millis(1));
+    let (b, _) = boot(opts);
+    b.with_framework(|f| f.panic_on_event = Some("event stage1-fallback"));
+    b.stage0().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while b.stage() != BootStage::Running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(b.stage(), BootStage::Running);
+
+    // The refusals keep their own answer.
+    fx.world.load_module("BEClient_x64.dll");
+    let (b, _) = boot(fx.options());
+    b.with_framework(|f| f.panic_on_event = Some("event gate-refused"));
+    assert!(matches!(b.stage0(), Err(BootError::GateRefused(_))));
 }
 
 #[test]

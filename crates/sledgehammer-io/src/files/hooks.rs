@@ -7,6 +7,7 @@
 //! [`HookBackend`] instead of calling MinHook directly.
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -14,7 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sledgehammer_hook::{HookBackend, HookError, HookErrorKind};
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{E_FAIL, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    GetLastError, SetLastError, E_FAIL, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use super::{
@@ -279,10 +282,12 @@ unsafe extern "system" fn create_file_w_detour(
     }
     // SAFETY: `orig` is the trampoline for `CreateFileW`, stored before enabling.
     let func = unsafe { core::mem::transmute::<usize, CreateFileWFn>(orig) };
+    // Why the open failed, or whether the file was there before: part of the answer.
+    let last_error = Cell::new(0);
     let call = |name: *const u16| {
         // SAFETY: The game's own arguments, with `name` either the game's path or
         // a NUL-terminated replacement that outlives the call.
-        unsafe {
+        let handle = unsafe {
             func(
                 name,
                 desired_access,
@@ -292,17 +297,26 @@ unsafe extern "system" fn create_file_w_detour(
                 flags_and_attributes,
                 template_file,
             )
-        }
+        };
+        // SAFETY: Reads the calling thread's last-error code.
+        last_error.set(unsafe { GetLastError() });
+        handle
     };
 
-    let Some(_guard) = InHookGuard::try_enter() else {
+    let Some(guard) = InHookGuard::try_enter() else {
         return call(file_name);
     };
     let access = OpenAccess {
         desired_access,
         creation_disposition,
     };
-    offer(OpenApi::CreateFileW, file_name, access, call).unwrap_or_else(|| call(file_name))
+    let handle =
+        offer(OpenApi::CreateFileW, file_name, access, call).unwrap_or_else(|| call(file_name));
+    drop(guard);
+    // The policy may have used Windows after the open, which left its own code behind.
+    // SAFETY: Sets the calling thread's last-error code.
+    unsafe { SetLastError(last_error.get()) };
+    handle
 }
 
 unsafe extern "system" fn dstorage_open_file_detour(
