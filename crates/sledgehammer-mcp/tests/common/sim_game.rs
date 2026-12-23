@@ -559,9 +559,24 @@ pub struct SimOptions {
     /// With `ammo`: one `fire` takes 1, nine more objects hold the ammo, and floats near
     /// it never move (Cyberpunk 2077, 2026-12-22).
     pub ammo_copies: bool,
+    /// The game ignores this many of 10,000 key presses (`.1`), picked by a seed (`.0`).
+    pub ignored_keys: Option<(u64, u64)>,
 }
 
 impl SimOptions {
+    /// Whether the game ignores the key press number `n` (`ignored_keys`).
+    fn ignores(&self, n: usize) -> bool {
+        self.ignored_keys.is_some_and(|(seed, share)| {
+            let mut x = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((n as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+            x ^= x >> 31;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 29;
+            x % 10_000 < share
+        })
+    }
+
     /// What one `fire` takes.
     fn shot(&self) -> i32 {
         if self.ammo_copies {
@@ -594,6 +609,7 @@ impl Default for SimOptions {
             alert_after_plays: None,
             ammo: false,
             ammo_copies: false,
+            ignored_keys: None,
         }
     }
 }
@@ -1252,7 +1268,9 @@ impl SimState {
                 });
                 let started = self.clock;
                 let old = self.screen;
-                let took = if self.deaf_to == Some(action.as_str()) {
+                let took = if self.opts.ignores(self.played.len())
+                    || self.deaf_to == Some(action.as_str())
+                {
                     None
                 } else if !action.is_empty() {
                     effect(&action, self.screen)
@@ -2135,7 +2153,15 @@ impl SimWorld {
             hook: Arc::default(),
         };
         let (run_path, counted) = (run.dir().path().to_path_buf(), Arc::clone(&yeses));
+        let (slept, mut last) = (game.clone(), clock.now_ms());
         *clock.hook.lock().unwrap() = Some(Box::new(move |now| {
+            // A game with a slow screen gets on with it while the server waits.
+            slept.with(|g| {
+                if g.opts.grids.is_some() {
+                    g.clock += now - last;
+                }
+            });
+            last = now;
             let dir = RunDir::open(&run_path).unwrap();
             if let Ok(Some(req)) = consent::read_request(&dir) {
                 let owner = Attestation::person("owner").unwrap();

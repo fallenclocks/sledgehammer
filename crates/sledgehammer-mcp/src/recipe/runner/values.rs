@@ -405,7 +405,7 @@ impl Runner<'_> {
     /// Goes to `from`, sends `action`, and gives the numbers the screen then shows.
     fn act_from(&mut self, from: &str, action: &Action) -> Result<BTreeMap<String, f64>, Stop> {
         self.goto(from)?;
-        let read = self.act(action)?;
+        let read = self.act_again(action)?;
         if self.d.state(&action.to).is_some() && read.state != action.to {
             return Err(Stop::failed(format!(
                 "after {} the screen shows {}, and the directions say {}: nothing more is sent",

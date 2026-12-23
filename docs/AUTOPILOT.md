@@ -875,6 +875,8 @@ The evidence is attested `tool:goals-trace-confirm-own-session` and its summary 
 
 `verify_now` (`repeats` 1 to 5, default 3; `window_ms` 50 to 10,000, default 1,000) proposes the ranked function as the goal's candidate and runs the `canary` step's differential check on it and up to three functions ranked next. The check uses trials sent after the ranking, so the trials that chose the candidate never vouch for it. A pass records `live_canary` evidence, as a `canary` step does.
 
+**A key the game ignores.** When an action leaves the screen as it was, the runner waits 10 more seconds and reads it again. If the right screen came late, the step stops and names the action, because the `settle_ms` in the directions is too short. If the screen still did not change, the key is sent again, at most twice; a third ignored key of the same action stops the step. An action that works right after an ignored key does not reset that count, since a slow screen looks the same. A trial with an ignored key never counts. A canary trial is done again only when the candidate did not run in it.
+
 - **Shared trials.** The directed session counts trials it already sent. When one wish's action is another wish's competing action, the second hunt sends fewer trials, or none.
 - **A goal that fails** keeps the ranked function as a lead, with a failed or inconclusive replication and no live evidence. The recipe goes on with the next goal and ends `failed`, naming each goal that was not proven. A hazard, a refusal, a lost screen or a counter that cannot be removed still stops the whole recipe.
 - **A candidate the goal already has** is never replaced. When the ranking disagrees with it, the step says so and tests nothing.
