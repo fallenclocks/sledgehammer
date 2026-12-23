@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -218,13 +218,22 @@ fn send(inputs: &[INPUT]) {
 }
 
 fn mouse(flags: u32, dx: i32, dy: i32) -> INPUT {
+    mouse_input(flags, 0, dx, dy)
+}
+
+/// A press or release of side button `button` (1 or 2).
+fn mouse_button(flags: u32, button: u32) -> INPUT {
+    mouse_input(flags, button, 0, 0)
+}
+
+fn mouse_input(flags: u32, data: u32, dx: i32, dy: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx,
                 dy,
-                mouseData: 0,
+                mouseData: data,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: INPUT_TAG,
@@ -365,12 +374,44 @@ fn move_cursor_in_game(u: u16, v: u16) -> bool {
 const LEFT_BUTTON: u32 = 0x01;
 const RIGHT_BUTTON: u32 = 0x02;
 const MIDDLE_BUTTON: u32 = 0x04;
+/// The first of the two buttons on the side of the mouse; the second is the next code.
+const SIDE_BUTTON: u32 = 0x05;
+/// The sleep key.
+const SLEEP: u32 = 0x5F;
 
 const fn is_button(vk: u32) -> bool {
-    matches!(vk, LEFT_BUTTON | RIGHT_BUTTON | MIDDLE_BUTTON)
+    matches!(vk, LEFT_BUTTON | RIGHT_BUTTON | MIDDLE_BUTTON) || is_side_button(vk)
+}
+
+const fn is_side_button(vk: u32) -> bool {
+    matches!(vk, SIDE_BUTTON..=0x06)
+}
+
+/// The scan code Windows gives `vk`, and whether it carries the extended prefix. Without
+/// the prefix another key arrives: numpad `/` as `/`, volume up as `B`. `None` for a key
+/// that has no code of its own, such as Pause.
+fn scan_code(vk: u32) -> Option<(u16, bool)> {
+    // SAFETY: No preconditions.
+    let code = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+    let (prefix, scan) = (code >> 8, code & 0xFF);
+    if scan == 0 || !matches!(prefix, 0 | 0xE0) {
+        return None;
+    }
+    // The keys between the letters and the numpad share their codes with the numpad, and
+    // Windows gives the numpad's. The sleep key must not put the PC to sleep.
+    let between = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0xA3 | 0xA5 | 0x5B | 0x5C);
+    Some((scan as u16, vk != SLEEP && (between || prefix == 0xE0)))
 }
 
 fn key(vk: u32, down: bool) -> INPUT {
+    if is_side_button(vk) {
+        let flags = if down {
+            MOUSEEVENTF_XDOWN
+        } else {
+            MOUSEEVENTF_XUP
+        };
+        return mouse_button(flags, vk - SIDE_BUTTON + 1);
+    }
     let button = match (vk, down) {
         (LEFT_BUTTON, true) => Some(MOUSEEVENTF_LEFTDOWN),
         (LEFT_BUTTON, false) => Some(MOUSEEVENTF_LEFTUP),
@@ -384,13 +425,11 @@ fn key(vk: u32, down: bool) -> INPUT {
         return mouse(flags, 0, 0);
     }
     // Scan codes, so games that read DirectInput or raw input see the key too.
-    // SAFETY: No preconditions.
-    let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16;
-    let extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0xA3 | 0xA5 | 0x5B | 0x5C);
-    let mut flags = KEYEVENTF_SCANCODE;
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
+    let (scan, mut flags) = match scan_code(vk) {
+        Some((scan, true)) => (scan, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
+        Some((scan, false)) => (scan, KEYEVENTF_SCANCODE),
+        None => (0, 0),
+    };
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
@@ -605,6 +644,7 @@ fn play(
 mod tests {
     use super::*;
     use crate::script::{expand, Script};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK_EX;
 
     fn timeline(json: &str) -> Timeline {
         expand(&serde_json::from_str::<Script>(json).unwrap()).unwrap()
@@ -756,5 +796,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The key or button Windows makes of a press this module sends.
+    fn arrives_as(vk: u32) -> u32 {
+        let input = key(vk, true);
+        if input.r#type == INPUT_MOUSE {
+            // SAFETY: `key` filled in the mouse part, which is plain data.
+            let mi = unsafe { input.Anonymous.mi };
+            return match mi.dwFlags {
+                MOUSEEVENTF_LEFTDOWN => LEFT_BUTTON,
+                MOUSEEVENTF_RIGHTDOWN => RIGHT_BUTTON,
+                MOUSEEVENTF_MIDDLEDOWN => MIDDLE_BUTTON,
+                MOUSEEVENTF_XDOWN => SIDE_BUTTON + mi.mouseData - 1,
+                other => panic!("unknown button {other:#x}"),
+            };
+        }
+        // SAFETY: `key` filled in the keyboard part, which is plain data.
+        let ki = unsafe { input.Anonymous.ki };
+        if ki.dwFlags & KEYEVENTF_SCANCODE == 0 {
+            return ki.wVk.into();
+        }
+        let prefix = if ki.dwFlags & KEYEVENTF_EXTENDEDKEY == 0 {
+            0
+        } else {
+            0xE000
+        };
+        // SAFETY: No preconditions.
+        unsafe { MapVirtualKeyW(prefix | u32::from(ki.wScan), MAPVK_VSC_TO_VK_EX) }
+    }
+
+    #[test]
+    fn a_pressed_key_arrives_as_itself() {
+        // Left out: Shift, Ctrl and Alt arrive as their left key, the numpad's digits and
+        // its point as what they are with Num Lock off, and the sleep key as nothing.
+        let left_out = |vk: &u32| matches!(*vk, 0x10..=0x12 | 0x60..=0x69 | 0x6E | SLEEP);
+        // Buttons, the named keys, letters, digits, function keys, numpad, menu, volume
+        // and media keys, and the punctuation of a US keyboard.
+        let keys = (0x01..=0x02)
+            .chain(0x04..=0x06)
+            .chain([0x08, 0x09, 0x0D, 0x13, 0x14, 0x1B])
+            .chain(0x20..=0x28)
+            .chain([0x2D, 0x2E])
+            .chain(0x30..=0x39)
+            .chain(0x41..=0x5D)
+            .chain(0x6A..=0x6F)
+            .chain(0x70..=0x7B)
+            .chain([0x90, 0x91])
+            .chain(0xA0..=0xB7)
+            .chain(0xBA..=0xC0)
+            .chain(0xDB..=0xDE)
+            .filter(|vk| !left_out(vk));
+        let wrong: Vec<String> = keys
+            .map(|vk| (vk, arrives_as(vk)))
+            .filter(|(sent, got)| sent != got)
+            .map(|(sent, got)| format!("{sent:#x} arrives as {got:#x}"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_ne!(arrives_as(SLEEP), SLEEP, "the PC would go to sleep");
     }
 }
