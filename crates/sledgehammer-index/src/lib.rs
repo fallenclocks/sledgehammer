@@ -34,6 +34,7 @@ pub mod live_registry;
 #[doc(hidden)]
 pub mod locator_review;
 pub mod locator_synth;
+pub mod marked_save;
 pub mod memory_db;
 pub mod module_index;
 pub mod naming;

@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use sledgehammer_discover::engine_pack::recipe::{Invariant, Step};
+pub use sledgehammer_discover::marked_save::{Mark, MarkedReport, Moved, MAX_MARKS};
 pub use sledgehammer_discover::watch_promote::{
     access_form, Access, AccessForm, WatchKind, WatchSpec, PIPE_NAME, WATCH_SLOTS,
 };
@@ -315,6 +316,19 @@ pub enum Request {
         /// Optional half-width in bytes when `near` is set (default 64 KiB, `4 KiB..=4 MiB`).
         #[serde(default)]
         near_radius: Option<u64>,
+    },
+    /// Looks for the numbers of a marked save, all in one pass over the game's memory, and
+    /// works out what kind of object holds them ([`crate::marked_save`]). Replaces the last
+    /// such search.
+    Marked {
+        /// The numbers, 1 to [`MAX_MARKS`].
+        marks: Vec<Mark>,
+    },
+    /// The places of one mark that hold another number now, which its last `marked` search
+    /// found and the game changed since.
+    MarkedMoved {
+        /// The mark's name.
+        mark: String,
     },
     /// Narrows the scan.
     ScanNext {
@@ -698,7 +712,16 @@ pub struct Hit {
     pub frames: Vec<u32>,
     /// Function start of each frame, where the exception table knows it.
     pub functions: Vec<Option<u32>>,
-    /// The watched value after the latest hit here, as raw little-endian bits.
+    /// How many of them left another value than they found.
+    #[serde(default)]
+    pub changes: u64,
+    /// The place of its first change among those of all the code that changed something, from
+    /// 1; 0 when it changed nothing. What changes a number comes before what copies it.
+    #[serde(default)]
+    pub order: u64,
+    /// The watched value after the latest hit here that changed it, or after the latest hit
+    /// when none did, as raw little-endian bits. Code that writes the same value on every
+    /// frame would otherwise hide its one change before anyone asks.
     pub last_bits: u64,
     /// The value just before that hit (after the hit before it, from any place).
     pub old_bits: u64,

@@ -1,4 +1,4 @@
-//! CLI handler for `sledgehammer-discover goals watch <status|scan|candidates|write|arm|hits|stop|promote>`.
+//! CLI handler for `sledgehammer-discover goals watch <marked|status|scan|candidates|write|arm|hits|stop|promote>`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,6 +17,8 @@ Guided live memory scan, hardware watchpoints (`FieldInsn` promotion), and autom
 sibling `struct_slice` fan-out over `sledgehammer-recorder`'s named pipe (hazard-gated).
 
 Actions:
+  marked      Do it all from a save file edited to hold unmistakable numbers: search, watch,
+              promote (`goals watch marked --help`)
   status      Verify live pipe connection and build SHA-256 match
   scan        Start (`--type u8|i16|i32|i64|f32|f64`) or narrow a memory scan
                 --op exact|range|any|changed|unchanged|increased|decreased|increased_by|decreased_by
@@ -70,9 +72,15 @@ pub(crate) fn run_goals_watch(rest: &[String]) -> Result<ExitCode, String> {
         println!("{WATCH_USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
-    if matches!(action.as_str(), "-h" | "--help" | "help")
-        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
-    {
+    let help = args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
+    if action == "marked" {
+        if help {
+            println!("{}", super::marked_cli::MARKED_USAGE);
+            return Ok(ExitCode::SUCCESS);
+        }
+        return super::marked_cli::run_marked(args);
+    }
+    if help || matches!(action.as_str(), "-h" | "--help" | "help") {
         println!("{WATCH_USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -331,7 +339,7 @@ pub(crate) fn run_goals_watch(rest: &[String]) -> Result<ExitCode, String> {
         }
         other => {
             return Err(format!(
-                "goals watch: unknown action '{other}' (expected status, scan, candidates, write, arm, hits, stop, or promote)"
+                "goals watch: unknown action '{other}' (expected marked, status, scan, candidates, write, arm, hits, stop, or promote)"
             ))
         }
     };

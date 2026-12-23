@@ -80,6 +80,7 @@ For a saved project, follow the sequence below. In folder mode use only the offl
    - `needs_human_judgement`: only after self-replication fails or is inconclusive, queue via `goals approval-request --testing-suggestion "<plain-English test>"` and optionally wait with `goals approvals --project "<project>" --request-id <req_id> --wait --json`.
 8. **Guided Live Verification (when permitted by engine-pack hazards):**
    - For gameplay fields (`ValueWatchpoint`): use `goals watch <status|scan|candidates|arm|hits|stop|promote>` to capture a hardware watchpoint, synthesize a disk-verified `FieldInsn` + `field_spec`, mark `ObservedLive`, and automatically fan out sibling struct fields.
+   - When the user has a save edited to hold known, unusual numbers, `goals watch marked --mark <name>=<number> ... --goal <name>=<goal-id>` replaces the scan, arm, hits and promote steps. Never edit or replace a save yourself without asking.
    - For gameplay actions, `goals trace rank --attach-lead` stops at `Lead`. Follow the freeze and owner review sequence in [reference.md](reference.md#judging-evidence-and-trace-review). A comparison alone cannot update a goal.
    - Stop at the human approval boundary: once Desktop or `goals approval-decide` approves the verified bindings, run `goals export` or two-stage framework sync (`goals sync-preview` followed by `goals sync-apply`).
 
