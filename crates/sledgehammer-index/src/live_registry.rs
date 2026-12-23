@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::PeImage;
 
-use crate::reflection_live::GuardedMemory;
+use crate::reflection_live::{readable_parts, GuardedMemory};
 
 /// Section flag: the section is writable once mapped.
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -294,12 +294,15 @@ pub fn find_objects(
         let mut at = start;
         while at + 8 <= end {
             let take = usize::try_from((end - at).min(CHUNK as u64)).unwrap_or(CHUNK) & !7;
-            let Ok(va) = usize::try_from(at) else { break };
-            if memory.read(va, &mut buf[..take]).is_ok() {
-                for (i, word) in buf[..take].as_chunks::<8>().0.iter().enumerate() {
+            let parts = readable_parts(at, &mut buf[..take], |at, out| {
+                usize::try_from(at).is_ok_and(|va| memory.read(va, out).is_ok())
+            });
+            for part in parts {
+                let from = at + part.start as u64;
+                for (i, word) in buf[part].as_chunks::<8>().0.iter().enumerate() {
                     let value = u64::from_le_bytes(*word);
                     if let Some(vtable) = test.is_vtable(value) {
-                        found.entry(vtable).or_default().push(at + 8 * i as u64);
+                        found.entry(vtable).or_default().push(from + 8 * i as u64);
                         count += 1;
                         if count >= options.max_objects {
                             return (found, true);

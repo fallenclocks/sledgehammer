@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use sledgehammer_discover::reflection_live::readable_parts;
+
 use crate::memscan::Memory;
 
 /// Maximum pointer dereference depth supported by `live_pointer_path`.
@@ -184,6 +186,17 @@ fn overlaps_any(lo: u64, hi: u64, spans: &[(u64, u64)]) -> bool {
     spans.iter().any(|&(a, b)| lo < b && hi > a)
 }
 
+/// The aligned pointer-sized values of `bytes`, read from `at`, with the address of each.
+fn slots(bytes: &[u8], at: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let skip = ((8 - (at & 7)) & 7) as usize;
+    let words = bytes.get(skip..).unwrap_or_default().as_chunks::<8>().0;
+    let first = at.saturating_add(skip as u64);
+    words
+        .iter()
+        .enumerate()
+        .map(move |(i, word)| (first + 8 * i as u64, u64::from_le_bytes(*word)))
+}
+
 /// Binary-searches sorted `static_roots` (`(pointed_heap_addr, root_rva)`) for every entry
 /// whose pointed address satisfies `ptr <= slot_addr <= ptr + max_offset`.
 fn static_owners_for(
@@ -303,13 +316,10 @@ pub fn find_pointer_paths(
             }
             let chunk = (region_len - off).min(STATIC_CHUNK_BYTES);
             let va = region_base.saturating_add(off as u64);
-            if mem.read(va, &mut static_buf[..chunk]) {
-                bytes_read = bytes_read.saturating_add(chunk);
-                let align_skip = ((8 - (va & 7)) & 7) as usize;
-                let mut i = align_skip;
-                while i + 8 <= chunk {
-                    let q = u64::from_le_bytes(static_buf[i..i + 8].try_into().unwrap_or([0; 8]));
-                    let slot_va = va.saturating_add(i as u64);
+            for part in readable_parts(va, &mut static_buf[..chunk], |at, out| mem.read(at, out)) {
+                bytes_read = bytes_read.saturating_add(part.len());
+                let from = va.saturating_add(part.start as u64);
+                for (slot_va, q) in slots(&static_buf[part], from) {
                     if let Ok(root_rva) = u32::try_from(slot_va.saturating_sub(mod_base)) {
                         if q > 0 && q <= target && target - q <= u64::from(max_offset) {
                             let hop_off = (target - q) as u32;
@@ -334,7 +344,6 @@ pub fn find_pointer_paths(
                             }
                         }
                     }
-                    i += 8;
                 }
             }
             off += chunk;
@@ -387,30 +396,14 @@ pub fn find_pointer_paths(
                     span_of(&rev1_owners),
                     span_of(&heap_regions),
                 ];
-                let chunk_end = at.saturating_add(n as u64);
-                if overlaps_any(at, chunk_end, &own) {
-                    continue;
-                }
-                if !mem.read(at, &mut buf[..n]) {
-                    continue;
-                }
-                bytes_read = bytes_read.saturating_add(n);
-
-                let align_skip = ((8 - (at & 7)) & 7) as usize;
-                let mut i = align_skip;
-                while i + 8 <= n {
-                    let q = u64::from_le_bytes([
-                        buf[i],
-                        buf[i + 1],
-                        buf[i + 2],
-                        buf[i + 3],
-                        buf[i + 4],
-                        buf[i + 5],
-                        buf[i + 6],
-                        buf[i + 7],
-                    ]);
-                    if q >= lo && q <= hi {
-                        let slot_addr = at.saturating_add(i as u64);
+                for part in readable_parts(at, &mut buf[..n], |at, out| mem.read(at, out)) {
+                    bytes_read = bytes_read.saturating_add(part.len());
+                    let at = at.saturating_add(part.start as u64);
+                    for (slot_addr, q) in slots(&buf[part], at) {
+                        // The search's own buffers hold copies of what it read.
+                        if q < lo || q > hi || overlaps_any(slot_addr, slot_addr + 8, &own) {
+                            continue;
+                        }
                         let last_off = (target - q) as u32;
                         let mut matched_static = false;
                         for &(root_ptr, root_rva) in
@@ -441,7 +434,6 @@ pub fn find_pointer_paths(
                             }
                         }
                     }
-                    i += 8;
                 }
             }
         }
@@ -480,37 +472,21 @@ pub fn find_pointer_paths(
                         span_of(&rev1_owners),
                         span_of(&heap_regions),
                     ];
-                    let chunk_end = at.saturating_add(n as u64);
-                    if overlaps_any(at, chunk_end, &own) {
-                        continue;
-                    }
-                    if !mem.read(at, &mut buf[..n]) {
-                        continue;
-                    }
-                    bytes_read = bytes_read.saturating_add(n);
-
-                    let align_skip = ((8 - (at & 7)) & 7) as usize;
-                    let mut i = align_skip;
-                    while i + 8 <= n {
-                        let q = u64::from_le_bytes([
-                            buf[i],
-                            buf[i + 1],
-                            buf[i + 2],
-                            buf[i + 3],
-                            buf[i + 4],
-                            buf[i + 5],
-                            buf[i + 6],
-                            buf[i + 7],
-                        ]);
-                        if (q & 7) == 0
-                            && q >= min_owner
-                            && q <= max_owner
-                            && bloom_may_contain(&bloom, q)
-                        {
+                    for part in readable_parts(at, &mut buf[..n], |at, out| mem.read(at, out)) {
+                        bytes_read = bytes_read.saturating_add(part.len());
+                        let at = at.saturating_add(part.start as u64);
+                        for (slot2_addr, q) in slots(&buf[part], at) {
+                            if (q & 7) != 0
+                                || q < min_owner
+                                || q > max_owner
+                                || !bloom_may_contain(&bloom, q)
+                                || overlaps_any(slot2_addr, slot2_addr + 8, &own)
+                            {
+                                continue;
+                            }
                             let q_end = q.saturating_add(max_off_u64);
                             let idx = rev1_owners.partition_point(|&(addr, _)| addr < q);
                             if idx < rev1_owners.len() && rev1_owners[idx].0 <= q_end {
-                                let slot2_addr = at.saturating_add(i as u64);
                                 let roots =
                                     static_owners_for(&static_roots, slot2_addr, max_offset);
                                 if !roots.is_empty() {
@@ -539,7 +515,6 @@ pub fn find_pointer_paths(
                                 }
                             }
                         }
-                        i += 8;
                     }
                 }
             }
@@ -752,5 +727,99 @@ mod tests {
             report.chains[0].root_rva_u32,
             0x10_0000 + u32::try_from(real_root_off).unwrap()
         );
+    }
+
+    /// Eight objects in one region, each reached from its own static global and each with a
+    /// field that points to the target.
+    struct Heap {
+        list: std::cell::RefCell<Vec<(u64, usize)>>,
+        base: u64,
+        /// A page that went away since the region was listed.
+        gone: Option<u64>,
+    }
+
+    impl Heap {
+        const LEN: u64 = 0x8_0000;
+        const DATA: u64 = 0x1_4010_0000;
+        const TARGET: u64 = 0x7_0000_0000;
+
+        fn object(&self, i: u64) -> u64 {
+            self.base + i * 0x1_0000 + 0x100
+        }
+
+        fn find(&self) -> PointerSearchReport {
+            find_pointer_paths(
+                self,
+                (0x1_4000_0000, 0x20_0000),
+                &[(Self::DATA, 0x1000)],
+                Self::TARGET + 0x60,
+                2,
+                0x1000,
+                16,
+                Duration::from_secs(5),
+            )
+        }
+    }
+
+    impl Memory for Heap {
+        fn regions(&self) -> Vec<(u64, usize)> {
+            self.list.take()
+        }
+
+        fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+            let end = addr + buf.len() as u64;
+            let within = |lo: u64, len: u64| addr >= lo && end <= lo + len;
+            if !within(Self::DATA, 0x1000) && !within(self.base, Self::LEN)
+                || self.gone.is_some_and(|g| addr < g + 0x1000 && end > g)
+            {
+                return false;
+            }
+            buf.fill(0);
+            for i in 0..8 {
+                for (at, value) in [
+                    (Self::DATA + 0x20 + 8 * i, self.object(i)),
+                    (self.object(i) + 0x28, Self::TARGET),
+                ] {
+                    if at >= addr && at + 8 <= end {
+                        let o = usize::try_from(at - addr).unwrap();
+                        buf[o..o + 8].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_page_that_went_away_hides_only_itself_from_the_search() {
+        let base = 0x6_0000_0000u64;
+        let mem = Heap {
+            list: vec![(base, 0x8_0000)].into(),
+            base,
+            gone: Some(base + 0x3_0000),
+        };
+        let report = mem.find();
+        let roots: Vec<u32> = report.chains.iter().map(|c| c.root_rva_u32).collect();
+        let want = [0, 1, 2, 4, 5, 6, 7].map(|i| 0x10_0020 + 8 * i);
+        assert_eq!(roots, want, "{report:?}");
+        assert_eq!(report.chains[0].offsets, vec![0x28, 0x60]);
+        assert_eq!(report.bytes_read, 0x1000 + 0x7_F000);
+    }
+
+    #[test]
+    fn the_search_leaves_out_only_its_own_buffers_not_the_heap_around_them() {
+        // The list of regions is one of the search's buffers. Here it sits in the middle of the
+        // region it names, as when it comes from the game's own heap. The large read buffer may
+        // sit there too, but on one side of the list only.
+        let mut list = Vec::with_capacity(4);
+        let base = ((list.as_ptr() as u64) & !0xFFFF) - Heap::LEN / 2;
+        list.push((base, 0x8_0000));
+        let mem = Heap {
+            list: list.into(),
+            base,
+            gone: None,
+        };
+        let report = mem.find();
+        assert!(!report.chains.is_empty(), "{report:?}");
     }
 }

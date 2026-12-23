@@ -12,6 +12,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sledgehammer_discover::reflection_live::readable_parts;
 
 /// Most candidates kept. A first scan that finds more stops there and says so: scan
 /// for a rarer value or a narrower range.
@@ -271,38 +272,39 @@ impl Scanner {
                 {
                     continue;
                 }
-                if !mem.read(at, &mut buf[..n]) {
-                    continue;
-                }
-                report.bytes_read += n as u64;
-                // The scanner's own buffers hold copies of what it found: never report
-                // them. They move as they grow, so look them up per chunk.
-                let own = [span_of(&buf), span_of(&self.addrs), span_of(&self.values)];
-                let chunk_end = at + n as u64;
-                let check_own = own.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
+                for part in readable_parts(at, &mut buf[..n], |at, out| mem.read(at, out)) {
+                    let (at, n) = (at + part.start as u64, part.len());
+                    report.bytes_read += n as u64;
+                    // The scanner's own buffers hold copies of what it found: never report
+                    // them. They move as they grow, so look them up per chunk.
+                    let own = [span_of(&buf), span_of(&self.addrs), span_of(&self.values)];
+                    let chunk_end = at + n as u64;
+                    let check_own = own.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
 
-                if self.scan_chunk_fast(&buf[..n], at, filter, &own, check_own, &mut report) {
-                    if report.capped {
-                        break 'regions;
-                    }
-                    continue;
-                }
-
-                let mut i = 0usize;
-                while i + size <= n {
-                    let v = self.ty.decode(&buf[i..]);
-                    let a = at + i as u64;
-                    if filter.keeps(v, v, self.tolerance)
-                        && (!check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi))
-                    {
-                        if self.addrs.len() >= MAX_CANDIDATES {
-                            report.capped = true;
+                    let chunk = &buf[part];
+                    if self.scan_chunk_fast(chunk, at, filter, &own, check_own, &mut report) {
+                        if report.capped {
                             break 'regions;
                         }
-                        self.addrs.push(a);
-                        self.values.push(v);
+                        continue;
                     }
-                    i += size;
+
+                    let mut i = 0usize;
+                    while i + size <= n {
+                        let v = self.ty.decode(&chunk[i..]);
+                        let a = at + i as u64;
+                        if filter.keeps(v, v, self.tolerance)
+                            && (!check_own || !own.iter().any(|&(lo, hi)| a >= lo && a < hi))
+                        {
+                            if self.addrs.len() >= MAX_CANDIDATES {
+                                report.capped = true;
+                                break 'regions;
+                            }
+                            self.addrs.push(a);
+                            self.values.push(v);
+                        }
+                        i += size;
+                    }
                 }
             }
         }
@@ -357,51 +359,24 @@ impl Scanner {
                 {
                     continue;
                 }
-                if !mem.read(at, &mut buf[..n]) {
-                    continue;
-                }
-                own_spans.clear();
-                own_spans.push(span_of(&buf));
-                for (s, _) in &results {
-                    own_spans.push(span_of(&s.addrs));
-                    own_spans.push(span_of(&s.values));
-                }
-                let chunk_end = at + n as u64;
-                let check_own = own_spans.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
+                for part in readable_parts(at, &mut buf[..n], |at, out| mem.read(at, out)) {
+                    let (at, n) = (at + part.start as u64, part.len());
+                    own_spans.clear();
+                    own_spans.push(span_of(&buf));
+                    for (s, _) in &results {
+                        own_spans.push(span_of(&s.addrs));
+                        own_spans.push(span_of(&s.values));
+                    }
+                    let chunk_end = at + n as u64;
+                    let check_own = own_spans.iter().any(|&(lo, hi)| at < hi && chunk_end > lo);
 
-                for ((s, report), &(_, filter, _)) in results.iter_mut().zip(queries) {
-                    if report.capped {
-                        continue;
-                    }
-                    report.bytes_read += n as u64;
-                    let size = s.ty.size();
-                    let rem = (at as usize) % size;
-                    let start = if rem == 0 { 0 } else { size - rem };
-                    if start >= n {
-                        continue;
-                    }
-                    let slice = &buf[start..n];
-                    let slice_at = at + start as u64;
-                    if !check_own
-                        && s.scan_chunk_fast(slice, slice_at, filter, &[(0, 0); 3], false, report)
-                    {
-                        continue;
-                    }
-                    let mut i = 0usize;
-                    while i + size <= slice.len() {
-                        let v = s.ty.decode(&slice[i..]);
-                        let a = slice_at + i as u64;
-                        if filter.keeps(v, v, s.tolerance)
-                            && (!check_own || !own_spans.iter().any(|&(lo, hi)| a >= lo && a < hi))
-                        {
-                            if s.addrs.len() >= MAX_CANDIDATES {
-                                report.capped = true;
-                                break;
-                            }
-                            s.addrs.push(a);
-                            s.values.push(v);
+                    let chunk = &buf[part];
+                    for ((s, report), &(_, filter, _)) in results.iter_mut().zip(queries) {
+                        if report.capped {
+                            continue;
                         }
-                        i += size;
+                        report.bytes_read += n as u64;
+                        s.scan_chunk(chunk, at, filter, check_own.then_some(&own_spans), report);
                     }
                 }
             }
@@ -466,6 +441,47 @@ impl Scanner {
         self.values = keep_v;
         report.candidates = self.addrs.len();
         Ok(report)
+    }
+
+    /// One query of [`Scanner::first_batch`] over one chunk, which may start between two
+    /// aligned values. `own` holds the address ranges never to report, if any are near.
+    fn scan_chunk(
+        &mut self,
+        chunk: &[u8],
+        at: u64,
+        filter: Filter,
+        own: Option<&Vec<(u64, u64)>>,
+        report: &mut ScanReport,
+    ) {
+        let size = self.ty.size();
+        let rem = (at as usize) % size;
+        let start = if rem == 0 { 0 } else { size - rem };
+        if start >= chunk.len() {
+            return;
+        }
+        let slice = &chunk[start..];
+        let slice_at = at + start as u64;
+        if own.is_none()
+            && self.scan_chunk_fast(slice, slice_at, filter, &[(0, 0); 3], false, report)
+        {
+            return;
+        }
+        let mut i = 0usize;
+        while i + size <= slice.len() {
+            let v = self.ty.decode(&slice[i..]);
+            let a = slice_at + i as u64;
+            if filter.keeps(v, v, self.tolerance)
+                && !own.is_some_and(|own| own.iter().any(|&(lo, hi)| a >= lo && a < hi))
+            {
+                if self.addrs.len() >= MAX_CANDIDATES {
+                    report.capped = true;
+                    return;
+                }
+                self.addrs.push(a);
+                self.values.push(v);
+            }
+            i += size;
+        }
     }
 
     /// Tight native-width fast path for the two hot first-scan shapes (`i32` and `f32`
@@ -788,5 +804,73 @@ mod tests {
         assert_eq!(out[0].0.candidates(0, 4)[0].addr, 0x20_0010);
         assert_eq!(out[1].0.candidates(0, 4)[0].addr, 0x20_0024);
         assert_eq!(out[2].0.candidates(0, 4)[0].addr, 0x20_0040);
+    }
+
+    #[test]
+    fn a_page_that_went_away_hides_only_itself_from_a_first_scan() {
+        // The game freed one page between the listing and the read.
+        struct Holed {
+            inner: BufferMemory,
+            gone: u64,
+        }
+        impl Memory for Holed {
+            fn regions(&self) -> Vec<(u64, usize)> {
+                self.inner.regions()
+            }
+            fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+                (addr >= self.gone + 0x1000 || addr + buf.len() as u64 <= self.gone)
+                    && self.inner.read(addr, buf)
+            }
+        }
+
+        let mut bytes = vec![0u8; CHUNK + 0x3000];
+        let places = [0x0u64, 0x4FFC, 0x5010, 0x6000, 0xF_F000, 0x10_1000];
+        for at in places {
+            let at = usize::try_from(at).unwrap();
+            bytes[at..at + 4].copy_from_slice(&118i32.to_le_bytes());
+        }
+        let base = 0x20_0000u64;
+        let mem = Holed {
+            inner: BufferMemory {
+                regions: vec![(base, bytes)],
+            },
+            gone: base + 0x5000,
+        };
+        let want: Vec<u64> = [0x0u64, 0x4FFC, 0x6000, 0xF_F000, 0x10_1000]
+            .iter()
+            .map(|at| base + at)
+            .collect();
+        let found =
+            |s: &Scanner| -> Vec<u64> { s.candidates(0, 10).iter().map(|c| c.addr).collect() };
+
+        let mut one = Scanner::new(ValueType::I32, 0.0);
+        let report = one.first(&mem, Filter::Exact(118.0)).unwrap();
+        assert_eq!(found(&one), want);
+        assert_eq!(report.bytes_read, (CHUNK + 0x2000) as u64);
+
+        // The generic loop, and a start that is not on a page boundary.
+        let mut range = Scanner::new(ValueType::I64, 0.0);
+        range
+            .first_in_range(
+                &mem,
+                Filter::Exact(118.0),
+                Some((base + 0x10, base + 0x7000)),
+            )
+            .unwrap();
+        assert_eq!(found(&range), vec![base + 0x6000]);
+
+        let batch = Scanner::first_batch(
+            &mem,
+            &[
+                (ValueType::I32, Filter::Exact(118.0), 0.0),
+                (ValueType::I16, Filter::Exact(118.0), 0.0),
+            ],
+            None,
+        )
+        .unwrap();
+        for (s, report) in &batch {
+            assert_eq!(found(s), want);
+            assert_eq!(report.bytes_read, (CHUNK + 0x2000) as u64);
+        }
     }
 }
