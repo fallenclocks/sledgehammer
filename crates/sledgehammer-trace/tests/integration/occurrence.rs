@@ -1,5 +1,5 @@
 //! Card 20: the deterministic occurrence fixture and its failure cases.
-use sledgehammer_trace::occurrence::{score, Label, Params, Role, Source, Status};
+use sledgehammer_trace::occurrence::{score, trial_gap, Gap, Label, Params, Role, Source, Status};
 use sledgehammer_trace::{Event, Trace, TraceWriter};
 
 const BRIEF: u32 = 0x100;
@@ -261,4 +261,269 @@ fn press_and_release_of_one_action_merge_and_weak_labels_never_certify() {
     labels[0].uncertainty_ms = 2000;
     let o = score(&[(ID, &t)], &labels, &Params::default());
     assert_eq!(o.dropped.uncertain, 1);
+}
+
+/// A leaf trace of `n` windows of 100 ms, with what `hits` answers for each window.
+fn trace_of(n: u64, hits: impl Fn(u64) -> Vec<u32>) -> Trace {
+    let mut w = TraceWriter::new(Vec::new(), 100, &"ab".repeat(32)).unwrap();
+    for i in 0..n {
+        let mut h: Vec<(u32, u32)> = hits(i).into_iter().map(|f| (f, 1)).collect();
+        h.push((LOOP, 1));
+        let mut l = h.clone();
+        w.window_with_leaf(i * 100, 10, &mut h, &mut l).unwrap();
+    }
+    Trace::read(&w.finish().unwrap()).unwrap()
+}
+
+fn label(t_ms: u64, role: Role) -> Label {
+    Label {
+        trace: ID.into(),
+        t_ms,
+        uncertainty_ms: 0,
+        role,
+        cohort: "a".into(),
+        source: Source::Marker,
+        instant: Default::default(),
+        notes: None,
+    }
+}
+
+/// Positives at 2 s, 5 s, ... and as many controls after them.
+fn alternating(each: u64) -> Vec<Label> {
+    (0..2 * each)
+        .map(|k| {
+            let role = if k < each {
+                Role::Positive
+            } else {
+                Role::MatchedNegative
+            };
+            label(2000 + k * 3000, role)
+        })
+        .collect()
+}
+
+/// A function that is busy all through the recording and happens to miss the controls
+/// scores higher, but the one that runs only after the action comes first.
+#[test]
+fn a_function_that_runs_all_the_time_ranks_below_one_that_does_not() {
+    const BUSY: u32 = 0x50;
+    let labels = alternating(10);
+    let trial = |t: u64| {
+        labels
+            .iter()
+            .position(|l| (l.t_ms..l.t_ms + 500).contains(&t))
+    };
+    let t = trace_of(640, |i| {
+        let mut f = Vec::new();
+        match trial(i * 100) {
+            Some(k) if k < 7 => f.extend([BRIEF, BUSY]),
+            Some(k) if k < 9 => f.push(BUSY),
+            Some(_) => {}
+            None if i % 2 == 0 => f.push(BUSY),
+            None => {}
+        }
+        f
+    });
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    let order: Vec<u32> = o.functions.iter().map(|f| f.rva).collect();
+    assert_eq!(order, [BRIEF, LOOP, BUSY]);
+    // The scores say what they always said.
+    assert!((find(&o, BRIEF) - 0.7).abs() < 1e-9);
+    assert!((find(&o, BUSY) - 0.9).abs() < 1e-9);
+    assert_eq!(o.functions[0].background, Some(0.0));
+    assert_eq!(o.functions[1].background, Some(1.0));
+    assert!(o.functions[2].background.unwrap() > 0.8);
+}
+
+/// Of two functions alike in the trials, the one that runs less elsewhere comes first.
+#[test]
+fn ties_go_to_the_function_that_runs_least_elsewhere() {
+    let labels = alternating(5);
+    let t = trace_of(400, |i| match i * 100 {
+        // Every positive has both.
+        t if t < 17_000 && (t + 1000) % 3000 < 500 && t >= 2000 => vec![BRIEF, PANEL, REWARD],
+        // The first control has all three, so the score is 0.8 for each.
+        17_000 => vec![BRIEF, PANEL, REWARD],
+        38_000 => vec![BRIEF],
+        39_000 => vec![BRIEF, PANEL],
+        _ => vec![],
+    });
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    let order: Vec<u32> = o.functions.iter().map(|f| f.rva).collect();
+    assert_eq!(order, [REWARD, PANEL, BRIEF, LOOP]);
+    // 400 windows less the 25 after the positives; a window counts for the five spans that
+    // hold it.
+    let elsewhere: Vec<f64> = o.functions.iter().map(|f| f.background.unwrap()).collect();
+    let share = |spans: f64| spans / 375.0;
+    assert_eq!(elsewhere[..3], [share(5.0), share(10.0), share(15.0)]);
+}
+
+/// Windows close together share spans, and those are counted once.
+#[test]
+fn a_run_of_windows_counts_each_span_once() {
+    let labels = alternating(5);
+    let t = trace_of(400, |i| match i {
+        20 | 370..=379 => vec![BRIEF],
+        _ => vec![],
+    });
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    let brief = o.functions.iter().find(|f| f.rva == BRIEF).unwrap();
+    assert_eq!(brief.background, Some(14.0 / 375.0));
+}
+
+/// The span after a positive nobody could use is still not the rest of the recording.
+#[test]
+fn dropped_positives_do_not_count_as_background() {
+    let labels = alternating(5);
+    let mut t = trace_of(400, |i| match i {
+        20..=24 | 50..=54 => vec![BRIEF],
+        _ => vec![],
+    });
+    // The second positive lacks a window.
+    t.windows.remove(51);
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.dropped.incomplete, 1);
+    let brief = o.functions.iter().find(|f| f.rva == BRIEF).unwrap();
+    assert_eq!(brief.background, Some(0.0));
+}
+
+/// Too little besides the trials: no background, and the score alone orders.
+#[test]
+fn a_short_recording_has_no_background() {
+    let labels = [
+        label(1000, Role::Positive),
+        label(3000, Role::Positive),
+        label(5000, Role::MatchedNegative),
+    ];
+    let hits = |i| match i {
+        10 | 30 => vec![BRIEF],
+        _ => vec![],
+    };
+    // Ten windows belong to the positives, so 109 leave 99 and 110 leave 100.
+    for (n, some) in [(109, false), (110, true)] {
+        let t = trace_of(n, hits);
+        let o = score(&[(ID, &t)], &labels, &Params::default());
+        assert_eq!(o.functions[0].rva, BRIEF);
+        assert_eq!(o.functions[0].background.is_some(), some, "{n} windows");
+    }
+}
+
+#[test]
+fn a_trial_needs_every_whole_window_of_its_spans() {
+    let p = Params::default();
+    let full = trace_of(60, |_| vec![]);
+    let without = |t: u64| {
+        let mut x = full.clone();
+        x.windows.retain(|w| w.t != t);
+        trial_gap(&x, 2000, &p)
+    };
+    assert_eq!(trial_gap(&full, 2000, &p), None);
+    // The first and last window of [1000, 2500) are needed, their neighbours are not.
+    for (t, gap) in [
+        (900, None),
+        (1000, Some(Gap::Incomplete)),
+        (1900, Some(Gap::Incomplete)),
+        (2000, Some(Gap::Incomplete)),
+        (2400, Some(Gap::Incomplete)),
+        (2500, None),
+    ] {
+        assert_eq!(without(t), gap, "without the window at {t}");
+    }
+    assert_eq!(trial_gap(&full, 999, &p), Some(Gap::Incomplete));
+    assert_eq!(trial_gap(&full, 1000, &p), None);
+    // A span after the trigger that holds no whole window says nothing.
+    let short = Params { after_ms: 50, ..p };
+    assert_eq!(trial_gap(&full, 2000, &short), Some(Gap::Incomplete));
+}
+
+#[test]
+fn labels_nobody_can_score_are_counted_by_reason() {
+    let (t, mut labels) = fixture(true);
+    labels[0].role = Role::Unknown;
+    labels[1].trace = "another".into();
+    // As uncertain as the span after is long: still usable.
+    labels[2].uncertainty_ms = 500;
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.dropped.unknown_role, 1);
+    assert_eq!(o.dropped.unknown_trace, 1);
+    assert_eq!(o.dropped.uncertain, 0);
+    assert_eq!(o.trials["positive/brief"], 8);
+}
+
+/// Triggers merge below 500 ms, and spans that only touch do not overlap.
+#[test]
+fn triggers_merge_and_overlap_at_their_exact_limits() {
+    let t = trace_of(200, |_| vec![]);
+    let run = |gap: u64, same: bool| {
+        let mut b = label(3000 + gap, Role::Positive);
+        if !same {
+            b.cohort = "b".into();
+        }
+        let labels = [label(3000, Role::Positive), b];
+        score(&[(ID, &t)], &labels, &Params::default()).dropped
+    };
+    assert_eq!(run(499, true).merged_duplicates, 1);
+    assert_eq!(run(500, true).merged_duplicates, 0);
+    assert_eq!(run(499, false).merged_duplicates, 0);
+    assert_eq!(run(1400, true).overlapping, 2);
+    assert_eq!(run(1500, true).overlapping, 0);
+}
+
+/// The same times in two recordings are different trials.
+#[test]
+fn trials_of_two_recordings_neither_merge_nor_overlap() {
+    let (t, labels) = fixture(true);
+    let mut both = labels.clone();
+    both.extend(labels.iter().map(|l| Label {
+        trace: "trace-b".into(),
+        ..l.clone()
+    }));
+    let o = score(&[(ID, &t), ("trace-b", &t)], &both, &Params::default());
+    assert_eq!(o.dropped, Default::default());
+    let brief = &o.functions[0];
+    assert_eq!((brief.rva, brief.positive), (BRIEF, 14));
+    assert_eq!(brief.sessions, 2);
+}
+
+/// The time to the first window a function ran in, and what ran before the trigger.
+#[test]
+fn lag_and_the_span_before_are_told_apart() {
+    let labels = alternating(5);
+    let t = trace_of(400, |i| {
+        let t = i * 100;
+        let k = labels
+            .iter()
+            .position(|l| t >= l.t_ms - 1000 && t < l.t_ms + 500);
+        match k {
+            Some(k) if k < 5 && t == labels[k].t_ms + 200 => vec![BRIEF],
+            Some(k) if k < 5 && t == labels[k].t_ms + 300 => vec![BRIEF, PANEL],
+            Some(k) if k < 5 && t == labels[k].t_ms - 100 => vec![PANEL],
+            _ => vec![],
+        }
+    });
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    let row = |rva| o.functions.iter().find(|f| f.rva == rva).unwrap();
+    assert_eq!(row(BRIEF).median_lag_ms, Some(200));
+    assert_eq!(row(BRIEF).preceding, Some(0.0));
+    assert_eq!(row(PANEL).preceding, Some(1.0));
+    assert_eq!(row(PANEL).examples.len(), 3);
+}
+
+/// Exactly the fewest positives and controls are enough to certify.
+#[test]
+fn certification_starts_at_the_smallest_allowed_counts() {
+    let t = trace_of(400, |i| if i == 20 { vec![BRIEF] } else { vec![] });
+    for (each, ok) in [(4, false), (5, true)] {
+        let o = score(&[(ID, &t)], &alternating(each), &Params::default());
+        assert_eq!(o.status, Status::Scored);
+        assert_eq!(o.can_certify, ok, "{each} of each");
+    }
+    let two = Params {
+        min_positives: 2,
+        min_controls: 2,
+        ..Params::default()
+    };
+    let o = score(&[(ID, &t)], &alternating(2), &two);
+    assert_eq!(o.status, Status::Scored);
+    assert!(o.can_certify);
 }

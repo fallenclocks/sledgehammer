@@ -101,11 +101,13 @@ pub fn discover(found: &Import, input: &[u8], limit: usize) -> Result<Value, Str
         plan.train.iter(),
         &plan.labels,
     )?;
-    // One extra ranked row distinguishes a full page from a truncated one.
-    let (result, reasons) = study.score(&plan.train, limit + 1);
-    let mut ranked = result.functions.iter().take_while(|f| {
-        reasons.is_empty() && f.score.is_some_and(|s| s >= plan.criteria.min_score)
-    });
+    // Every row: the order also weighs how often a function runs elsewhere, so one below the
+    // score asked for can stand before one above it.
+    let (result, reasons) = study.score(&plan.train, usize::MAX);
+    let mut ranked = result
+        .functions
+        .iter()
+        .filter(|f| reasons.is_empty() && f.score.is_some_and(|s| s >= plan.criteria.min_score));
     let candidates: Vec<_> = ranked.by_ref().take(limit).map(candidate).collect();
     let truncated = ranked.next().is_some();
     let verdict = if !reasons.is_empty() {
@@ -258,6 +260,29 @@ mod tests {
         let checked = comparison::evaluate(&found, &serde_json::to_vec(&plan).unwrap()).unwrap();
         assert_eq!(checked["train"]["candidate"]["score"], rows[0]["score"]);
         assert_eq!(checked["verdict"], "supported");
+    }
+
+    /// The rest of the recording orders the functions, but the score decides who is listed.
+    #[test]
+    fn functions_that_run_all_the_time_move_down_but_stay_listed() {
+        let (mut found, plan, _) = fixture();
+        let last = found.traces[0].windows.last().unwrap().clone();
+        for n in 45..245 {
+            let mut w = last.clone();
+            w.t = n * 100;
+            w.leaf = vec![(10, 1), (20, 1), (100, 1)];
+            w.hits.clone_from(&w.leaf);
+            found.traces[0].windows.push(w);
+        }
+        let out = run(&found, &plan, 20).unwrap();
+        let rows = out["candidates"].as_array().unwrap();
+        let rvas: Vec<_> = rows.iter().map(|r| r["rva"].as_u64().unwrap()).collect();
+        // 40 scores 0 and stands between 50 and the busy two.
+        assert_eq!(rvas, [50, 10, 20]);
+        assert_eq!(rows[1]["score"], 1.0);
+        assert!(rows[1]["background"].as_f64().unwrap() > 0.8);
+        let one = run(&found, &plan, 1).unwrap();
+        assert_eq!(one["truncated"], true);
     }
 
     #[test]

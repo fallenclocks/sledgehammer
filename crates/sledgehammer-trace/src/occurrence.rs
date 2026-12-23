@@ -16,6 +16,9 @@
 //! * Without a valid control the result is `insufficient_controls` with counts only.
 //!   A single positive is exploratory. Stack-only counts, recollected times, too few
 //!   controls and labels less certain than the span after never certify a role.
+//! * Functions are ordered by the score or, when that is lower, by the positive rate minus
+//!   how often the function runs in the rest of the recording ([`Scored::background`]).
+//!   Ties go to the function that runs least elsewhere. The score itself never changes.
 //! * Co-occurrence is not a call: nothing here says one function called another or
 //!   how many times it ran.
 
@@ -180,6 +183,11 @@ pub struct Scored {
     /// The same comparison over the span before the trigger: for changes that can
     /// precede what the label marks (a visible confirmation lags its cause).
     pub preceding: Option<f64>,
+    /// How often it runs when none of the positives did: the share of spans as long as the
+    /// one after a trigger, anywhere else in the same recordings, that hold it. `None`
+    /// when too little else was recorded. Only the order of the functions uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<f64>,
     /// Median ms from the trigger to the first window it was seen in, positives only.
     pub median_lag_ms: Option<u64>,
     /// Sessions its positive trials came from.
@@ -204,6 +212,63 @@ pub struct Occurrences {
     pub dropped: Dropped,
     /// Functions, best first.
     pub functions: Vec<Scored>,
+}
+
+/// Fewest spans outside the positive trials that say how often a function runs anyway.
+const MIN_BACKGROUND_SPANS: u64 = 100;
+
+/// For each of `candidates`, the share of spans of `after_ms`, one starting at every window
+/// slot, that hold the function. Windows after a trigger of `positives` (usable as a trial or
+/// not) are left out.
+fn background(
+    traces: &BTreeMap<&str, &Trace>,
+    positives: &[&Label],
+    candidates: &BTreeSet<u32>,
+    after_ms: u64,
+    leaf: bool,
+) -> Option<BTreeMap<u32, f64>> {
+    let mut covered: BTreeMap<u32, u64> = candidates.iter().map(|&f| (f, 0)).collect();
+    let mut spans = 0;
+    for (id, trace) in traces {
+        let w = u64::from(trace.window_ms.max(1));
+        let long = (after_ms / w).max(1);
+        let after: Vec<u64> = positives
+            .iter()
+            .filter(|t| t.trace == *id)
+            .map(|t| t.t_ms)
+            .collect();
+        // The first span start of each function not counted yet.
+        let mut next: BTreeMap<u32, u64> = BTreeMap::new();
+        for win in &trace.windows {
+            if after
+                .iter()
+                .any(|&t| win.t + w > t && win.t < t.saturating_add(after_ms))
+            {
+                continue;
+            }
+            spans += 1;
+            let slot = win.t / w;
+            for (f, _) in if leaf { &win.leaf } else { &win.hits } {
+                let Some(n) = covered.get_mut(f) else {
+                    continue;
+                };
+                let from = next
+                    .get(f)
+                    .copied()
+                    .unwrap_or(0)
+                    .max((slot + 1).saturating_sub(long));
+                *n += (slot + 1).saturating_sub(from);
+                next.insert(*f, slot + 1);
+            }
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    (spans >= MIN_BACKGROUND_SPANS).then(|| {
+        covered
+            .into_iter()
+            .map(|(f, n)| (f, (n as f64 / spans as f64).min(1.0)))
+            .collect()
+    })
 }
 
 struct Trial<'a> {
@@ -397,6 +462,12 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
         .iter()
         .flat_map(|t| t.post.keys().copied())
         .collect();
+    let triggers: Vec<&Label> = events
+        .iter()
+        .copied()
+        .filter(|l| l.role == Role::Positive)
+        .collect();
+    let elsewhere = background(&traces, &triggers, &candidates, p.after_ms, leaf);
     #[allow(clippy::cast_precision_loss)]
     let rate = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 / d as f64 };
     let mut functions: Vec<Scored> = candidates
@@ -448,6 +519,7 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 controls,
                 score: has_controls.then(|| rate(seen.len(), positives.len()) - worst(false)),
                 preceding: has_controls.then(|| rate(pre_seen, positives.len()) - worst(true)),
+                background: elsewhere.as_ref().and_then(|b| b.get(&rva).copied()),
                 median_lag_ms: lags.get(lags.len() / 2).copied(),
                 sessions: sessions.len(),
                 examples: seen
@@ -458,11 +530,23 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
             }
         })
         .collect();
+    // The rest of the recording is one more control for the order: a function that runs all
+    // the time may miss the few control trials by chance.
+    let order = |f: &Scored| {
+        #[allow(clippy::cast_precision_loss)]
+        let seen = f.positive as f64 / f.positive_trials.max(1) as f64;
+        f.score
+            .map_or(f64::MIN, |s| f.background.map_or(s, |b| s.min(seen - b)))
+    };
     functions.sort_by(|a, b| {
-        b.score
-            .unwrap_or(f64::MIN)
-            .total_cmp(&a.score.unwrap_or(f64::MIN))
+        order(b)
+            .total_cmp(&order(a))
             .then(b.positive.cmp(&a.positive))
+            .then(
+                a.background
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.background.unwrap_or(0.0)),
+            )
             .then(a.rva.cmp(&b.rva))
     });
     functions.truncate(p.limit);
