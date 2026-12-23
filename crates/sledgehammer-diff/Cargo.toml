@@ -12,6 +12,7 @@ publish.workspace = true
 ships = "developer"
 
 [dependencies]
+sledgehammer-emu = { path = "../sledgehammer-emu" }
 sledgehammer-index = { path = "../sledgehammer-index" }
 sledgehammer-scan = { path = "../sledgehammer-scan" }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }

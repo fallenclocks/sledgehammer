@@ -12,7 +12,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use iced_x86::{Decoder, DecoderOptions, Instruction};
 use sledgehammer_scan::pe::PeImage;
 
-use super::cpu::{is_valid, Cpu, Memory, R8, R9, RAX, RCX, RDX, RSP};
+use sledgehammer_emu::cpu::{is_valid, Cpu, Memory, R8, R9, RAX, RCX, RDX, RSP};
 
 const INPUTS: usize = 4;
 /// Jumps, calls and returns one input may take. Loops over made-up data rarely end by

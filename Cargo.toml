@@ -5,6 +5,7 @@ members = [
     "crates/sledgehammer-autopilot",
     "crates/sledgehammer-diff",
     "crates/sledgehammer-discover",
+    "crates/sledgehammer-emu",
     "crates/sledgehammer-gate",
     "crates/sledgehammer-goals",
     "crates/sledgehammer-hook",
