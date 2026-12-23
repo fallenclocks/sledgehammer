@@ -44,6 +44,7 @@ pub mod recordings;
 pub mod reflection;
 pub mod reflection_live;
 pub mod reflection_scan;
+pub mod registered;
 pub mod run_directions;
 pub mod shrt_writer;
 pub mod static_vtables;

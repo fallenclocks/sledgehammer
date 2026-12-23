@@ -1,8 +1,8 @@
 // Ported from fable-ext: crates/fablex-addrlib/src/sig.rs @ f52db8f
 //! Signature kinds that locate an anchor on an unknown build, and their resolution.
 //!
-//! Every signature must resolve to exactly one location. Three anchor kinds locate code
-//! and data, and a fourth reads a field offset:
+//! Every signature must resolve to exactly one location. These kinds locate code and data,
+//! or read a field offset:
 //!
 //! * [`Signature::Pattern`]: an IDA-style byte pattern that must match once across
 //!   all executable sections.
@@ -12,6 +12,9 @@
 //! * [`Signature::VtableSlot`]: an MSVC RTTI type name (for example `.?AVPlayer@@`),
 //!   followed through its complete object locator to the primary vtable, then to a
 //!   slot index. Survives any change that does not reorder virtual methods.
+//! * [`Signature::RegisteredName`]: the function that the game registers under a name in one
+//!   of its own lists (script functions, console commands). Survives any change to the
+//!   function itself.
 //!
 //! * [`Signature::FieldDisp`]: an instruction that reads a field (for example
 //!   `mov eax, [rcx+130h]`), found by a pattern or a string anchor; the field offset is the
@@ -26,9 +29,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::batch::BatchScanStats;
 use crate::error::SigError;
 use crate::pattern::{BytePattern, ScanError};
 use crate::pe::PeImage;
+use crate::registered::{self, Query, RegistryKey, RegistryVia};
 use crate::rva::Rva;
 use crate::x64;
 
@@ -136,6 +141,19 @@ pub enum Signature {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_reg: Option<u8>,
     },
+    /// The function that the game itself registers under `name`, read from the game's own
+    /// list of names. See [`crate::registered`].
+    RegisteredName {
+        /// The name, or its hash as `0x...` when `key` is a hash.
+        name: String,
+        /// What the list uses as its key.
+        #[serde(default, skip_serializing_if = "crate::registered::is_text")]
+        key: RegistryKey,
+        /// Other names in the same list, which identify the list.
+        beside: Vec<String>,
+        /// How the list pairs names with functions.
+        via: RegistryVia,
+    },
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -175,6 +193,9 @@ impl Signature {
                 (None, None, Some(t), Some(sl)) => format!("field instruction in vtable {t}[{sl}]"),
                 _ => "field instruction (invalid anchor)".to_owned(),
             },
+            Self::RegisteredName { .. } => {
+                Query::of(self).map_or_else(String::new, |q| q.describe())
+            }
         }
     }
 
@@ -235,6 +256,16 @@ impl Signature {
                     .ok_or_else(|| SigError::NotFound { what: what.clone() })??;
                 read_field_insn(image, &what, anchor, *offset, *insn_index, *base_reg)
             }
+            Self::RegisteredName { .. } => {
+                let query: Vec<Query<'_>> = Query::of(self).into_iter().collect();
+                registered::resolve_all(image, &query, &mut BatchScanStats::default())
+                    .pop()
+                    .unwrap_or_else(|| {
+                        Err(SigError::NotFound {
+                            what: self.describe(),
+                        })
+                    })
+            }
         }
     }
 
@@ -250,7 +281,10 @@ impl Signature {
                     .and_then(|text| find_unique_lea_ref(image, string, text)),
             ),
             // Field offsets are not addresses: patch repair does not move them.
-            Self::VtableSlot { .. } | Self::FieldDisp { .. } | Self::FieldInsn { .. } => None,
+            Self::VtableSlot { .. }
+            | Self::FieldDisp { .. }
+            | Self::FieldInsn { .. }
+            | Self::RegisteredName { .. } => None,
         }
     }
 
@@ -259,12 +293,14 @@ impl Signature {
     ///
     /// Unlike [`Self::anchor`], this also resolves the code anchor of [`Self::FieldDisp`]
     /// and [`Self::FieldInsn`] (pattern match, string `lea`, or vtable slot method RVA),
-    /// returning `None` only for [`Self::VtableSlot`] or malformed field signatures.
+    /// returning `None` only for [`Self::VtableSlot`], [`Self::RegisteredName`] or malformed
+    /// field signatures.
     pub fn code_anchor(&self, image: &PeImage<'_>) -> Option<Result<Rva, SigError>> {
         match self {
-            Self::Pattern { .. } | Self::StringRef { .. } | Self::VtableSlot { .. } => {
-                self.anchor(image)
-            }
+            Self::Pattern { .. }
+            | Self::StringRef { .. }
+            | Self::VtableSlot { .. }
+            | Self::RegisteredName { .. } => self.anchor(image),
             Self::FieldDisp {
                 pattern, string, ..
             } => match (pattern, string) {
@@ -300,7 +336,10 @@ impl Signature {
             Self::Pattern { offset, rip, .. } | Self::StringRef { offset, rip, .. } => {
                 Some((*offset, *rip))
             }
-            Self::VtableSlot { .. } | Self::FieldDisp { .. } | Self::FieldInsn { .. } => None,
+            Self::VtableSlot { .. }
+            | Self::FieldDisp { .. }
+            | Self::FieldInsn { .. }
+            | Self::RegisteredName { .. } => None,
         }
     }
 
@@ -387,6 +426,7 @@ impl Signature {
                 }
                 Ok(())
             }
+            Self::RegisteredName { .. } => Query::of(self).map_or(Ok(()), |q| q.validate()),
         }
     }
 }

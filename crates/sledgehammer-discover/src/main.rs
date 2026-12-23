@@ -67,9 +67,12 @@ Private offline projects (share only the report's counts.json):
                                         compare two builds cleanly across the five
                                         epistemic diff buckets without carrying forward
                                         prior review approvals
-  synth-locators --exe <game.exe> (--function <0xRVA> | --field <0xOFFSET> --sites <fn:site,...>) [--json]
+  synth-locators --exe <game.exe> (--function <0xRVA> | --name <registered name>
+        | --field <0xOFFSET> --sites <fn:site,...>) [--json]
                                         synthesize orthogonal, check_locators-validated
-                                        multi-locators for a function or field offset
+                                        multi-locators for a function or field offset;
+                                        --name takes the name the game itself registers
+                                        the function under (a hash as 0x...)
   patch-diff --table <anchors.json> --new-exe <new.exe> [--old-exe <old.exe>]
         [--struct-diff <diff.json>] [--apply none|high] [--out-table <updated.json>]
         [--out-report <report.json>] [--json]
@@ -846,10 +849,10 @@ fn bind(
         print(&c)?;
     } else {
         println!(
-            "bound: {} ({} with a string signature, {} pattern only, {} typed)
+            "bound: {} ({} by registered name, {} with a string signature, {} pattern only, {} typed)
 below the evidence floor: {}
 no working signature: {}",
-            c.bound, c.with_string_ref, c.pattern_only, c.typed, c.below_floor, c.skipped
+            c.bound, c.with_registered_name, c.with_string_ref, c.pattern_only, c.typed, c.below_floor, c.skipped
         );
         println!(
             "anchors.json and bindings.rs written to {out} (hold game names: keep them on your PC)"
@@ -3091,6 +3094,7 @@ fn run_synth_locators(args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::locator_synth::{
         synthesize_field_locators, synthesize_function_locators,
     };
+    use sledgehammer_index::registered::functions_named;
     use sledgehammer_scan::Rva;
 
     if matches!(
@@ -3118,8 +3122,10 @@ fn run_synth_locators(args: &[String]) -> Result<ExitCode, String> {
             .next()
             .filter(|v| !v.is_empty() && !v.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
-        if !matches!(flag, "--exe" | "--function" | "--field" | "--sites")
-            || flags.insert(flag, value).is_some()
+        if !matches!(
+            flag,
+            "--exe" | "--function" | "--name" | "--field" | "--sites"
+        ) || flags.insert(flag, value).is_some()
         {
             return Err(format!(
                 "unexpected or duplicate option for synth-locators: {flag}"
@@ -3132,16 +3138,18 @@ fn run_synth_locators(args: &[String]) -> Result<ExitCode, String> {
         .copied()
         .ok_or("synth-locators needs --exe <game.exe>")?;
     let func_raw = flags.get("--function").copied();
+    let name_raw = flags.get("--name").copied();
     let field_raw = flags.get("--field").copied();
     let sites_raw = flags.get("--sites").copied();
 
-    if func_raw.is_some() == field_raw.is_some() {
+    if [func_raw, name_raw, field_raw].iter().flatten().count() != 1 {
         return Err(
-            "synth-locators requires exactly one of --function <0xRVA> or --field <0xOFFSET>"
+            "synth-locators requires exactly one of --function <0xRVA>, --name <registered name> \
+             or --field <0xOFFSET>"
                 .into(),
         );
     }
-    if func_raw.is_some() && sites_raw.is_some() {
+    if field_raw.is_none() && sites_raw.is_some() {
         return Err("--sites is only valid with --field".into());
     }
     if field_raw.is_some() && sites_raw.is_none() {
@@ -3155,6 +3163,19 @@ fn run_synth_locators(args: &[String]) -> Result<ExitCode, String> {
     let synth = if let Some(raw) = func_raw {
         let rva = parse_rva_token(raw)?;
         synthesize_function_locators(&img, &cat, Rva(rva))?
+    } else if let Some(name) = name_raw {
+        match functions_named(&cat, name).as_slice() {
+            [] => return Err(format!("no list in this EXE registers \"{name}\"")),
+            [only] => synthesize_function_locators(&img, &cat, *only)?,
+            many => {
+                let at: Vec<String> = many.iter().map(ToString::to_string).collect();
+                return Err(format!(
+                    "\"{name}\" is registered for {} functions: pick one with --function: {}",
+                    many.len(),
+                    at.join(", ")
+                ));
+            }
+        }
     } else {
         let offset = parse_rva_token(field_raw.ok_or("missing --field")?)?;
         let sites = parse_field_sites(sites_raw.ok_or("missing --sites")?)?;

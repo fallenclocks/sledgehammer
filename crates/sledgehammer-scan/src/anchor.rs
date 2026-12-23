@@ -445,6 +445,13 @@ impl Anchor {
                     }
                 ));
             }
+            if matches!(sig, Signature::RegisteredName { .. }) && self.kind != TargetKind::Function
+            {
+                return Err(format!(
+                    "signature #{idx}: a registered_name finds functions, not a {}",
+                    self.kind.as_str()
+                ));
+            }
         }
         if let Some(domain) = &self.domain {
             validate_domain(domain)?;

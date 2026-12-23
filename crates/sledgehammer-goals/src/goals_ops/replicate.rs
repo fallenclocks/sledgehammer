@@ -921,6 +921,7 @@ fn signature_family(sig: &Signature) -> &'static str {
         Signature::VtableSlot { .. } => "vtable_slot",
         Signature::FieldDisp { .. } => "field_disp",
         Signature::FieldInsn { .. } => "field_insn",
+        Signature::RegisteredName { .. } => "registered_name",
     }
 }
 

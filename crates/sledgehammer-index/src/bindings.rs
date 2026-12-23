@@ -2,6 +2,7 @@
 //!
 //! [`bind`] turns the names in a [`NameBook`] into an [`AnchorTable`]: one function
 //! anchor per name whose [`Evidence`] reaches a floor, with signatures proposed by
+//! [`propose_registered`] (the name the game registers it under, if any) and
 //! [`discover::propose_signatures`] (strings the function uses first, a byte pattern
 //! as the fallback) and checked to resolve back to the same function. The table also
 //! records every bound RVA for the scanned build, so a framework skips the scan on that
@@ -28,6 +29,7 @@ use crate::catalog::Catalog;
 use crate::discover::{data_strings, propose_signatures, CodeRef, StringHit};
 use crate::locator_synth::detect_icf_shared_rvas;
 use crate::naming::{Evidence, NameBook, NameRecord};
+use crate::registered::propose_registered;
 
 /// Most parameters a [`FnSig`] may have.
 pub const MAX_PARAMS: usize = 16;
@@ -283,6 +285,9 @@ pub struct BindCounts {
     pub bound: usize,
     /// Anchors with a string signature.
     pub with_string_ref: usize,
+    /// Anchors with the name the game registers the function under.
+    #[serde(default)]
+    pub with_registered_name: usize,
     /// Anchors with only a byte pattern.
     pub pattern_only: usize,
     /// Anchors with a typed signature.
@@ -297,15 +302,16 @@ impl Bindings {
     /// Counts only.
     #[must_use]
     pub fn counts(&self) -> BindCounts {
-        let with_string_ref = self
-            .bound
-            .iter()
-            .filter(|b| b.signature_kinds.contains(&"string_ref"))
-            .count();
+        let with = |kind| {
+            let has = |b: &&BoundName| b.signature_kinds.contains(&kind);
+            self.bound.iter().filter(has).count()
+        };
+        let pattern_only = |b: &&BoundName| b.signature_kinds.iter().all(|k| *k == "pattern");
         BindCounts {
             bound: self.bound.len(),
-            with_string_ref,
-            pattern_only: self.bound.len() - with_string_ref,
+            with_string_ref: with("string_ref"),
+            with_registered_name: with("registered_name"),
+            pattern_only: self.bound.iter().filter(pattern_only).count(),
             typed: self
                 .bound
                 .iter()
@@ -324,6 +330,7 @@ fn signature_kind(sig: &Signature) -> &'static str {
         Signature::VtableSlot { .. } => "vtable_slot",
         Signature::FieldDisp { .. } => "field_disp",
         Signature::FieldInsn { .. } => "field_insn",
+        Signature::RegisteredName { .. } => "registered_name",
     }
 }
 
@@ -386,6 +393,13 @@ pub fn bind(
         *name_count.entry(r.name.as_str()).or_default() += 1;
     }
 
+    let rvas: Vec<Rva> = book.names.values().map(|r| r.rva).collect();
+    let mut registered: HashMap<Rva, Signature> = propose_registered(image, catalog, &rvas)
+        .into_iter()
+        .zip(rvas)
+        .filter_map(|(proposals, rva)| Some((rva, proposals.into_iter().next()?.signature)))
+        .collect();
+
     let icf_shared_rvas = detect_icf_shared_rvas(catalog);
     let mut table = AnchorTable::new();
     let mut offsets = BTreeMap::new();
@@ -425,6 +439,9 @@ pub fn bind(
             let keep_string = signatures[first_string].clone();
             signatures.retain(|s| !matches!(s, Signature::StringRef { .. }));
             signatures.insert(0, keep_string);
+        }
+        if let Some(by_name) = registered.remove(&rva) {
+            signatures.insert(0, by_name);
         }
         if signatures.is_empty() {
             skipped.push(Skipped {

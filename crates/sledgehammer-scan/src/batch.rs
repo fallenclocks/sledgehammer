@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use crate::error::SigError;
 use crate::pattern::{BytePattern, ScanError, MAX_REPORTED_MATCHES};
 use crate::pe::PeImage;
+use crate::registered::{self, Query};
 use crate::rva::Rva;
 use crate::sig::{
     ambiguous, apply, read_field_disp, read_field_insn, vtable_slot_target, Signature, MAX_REPORTED,
@@ -587,6 +588,8 @@ pub(crate) fn resolve_signatures_batched(
                 }
                 _ => {}
             },
+            // Swept on their own below.
+            Signature::RegisteredName { .. } => {}
         }
     }
 
@@ -842,6 +845,9 @@ pub(crate) fn resolve_signatures_batched(
         &mut stats,
     );
 
+    let queries: Vec<Query<'_>> = signatures.iter().filter_map(|s| Query::of(s)).collect();
+    let mut registered = registered::resolve_all(image, &queries, &mut stats).into_iter();
+
     // 6. Apply O(1) follow-ups (`offset`, `rip`, `field_disp`, `field_insn`, `vtable_slot`).
     let results = signatures
         .iter()
@@ -914,6 +920,12 @@ pub(crate) fn resolve_signatures_batched(
                 };
                 read_field_insn(image, &what, anchor, *offset, *insn_index, *base_reg)
             }
+            // One answer per query, in the same order.
+            Signature::RegisteredName { .. } => registered.next().unwrap_or_else(|| {
+                Err(SigError::NotFound {
+                    what: sig.describe(),
+                })
+            }),
         })
         .collect();
 
