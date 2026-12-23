@@ -103,6 +103,12 @@ fn create_file_w_is_redirected_by_the_policy() {
     assert_eq!(fs::read_to_string(verbatim).unwrap(), "replacement");
     assert_eq!(policy.inner.current().hit_count("media/hero.bin"), 2);
 
+    // A write goes to the game's own file and leaves the mod's file alone.
+    fs::write(&game_file, "saved by the game").unwrap();
+    assert_eq!(fs::read_to_string(&mod_file).unwrap(), "replacement");
+    assert_eq!(fs::read_to_string(&game_file).unwrap(), "replacement");
+    fs::write(&game_file, "original").unwrap();
+
     // A nested open from inside the policy goes straight through.
     policy.mode.store(MODE_NESTED_OPEN, Ordering::Relaxed);
     assert_eq!(fs::read_to_string(&game_file).unwrap(), "replacement");
