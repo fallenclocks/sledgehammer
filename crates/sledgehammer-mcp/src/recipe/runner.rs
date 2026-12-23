@@ -45,9 +45,12 @@ mod explore;
 mod harvest;
 mod mutate;
 mod roam;
+mod stored;
 mod values;
 mod verify_data;
 mod verify_hook;
+
+use stored::Stored;
 
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
@@ -128,6 +131,9 @@ struct Watch {
     addrs: Vec<String>,
     kind: WatchKind,
     ty: ScanType,
+    /// What a write must be in to match the number on screen, when that is not the number
+    /// itself: the way a hunt found it stored, and the highest number shown.
+    stored: Option<(Stored, f64)>,
     rounds: usize,
     writers: BTreeMap<u32, Writer>,
     counts: BTreeMap<(u64, u32), u64>,
@@ -203,7 +209,14 @@ impl Watch {
             if delta > 0 {
                 wrote.insert(insn);
                 if let (Some(n), Some(new)) = (read, h.get("new").and_then(Value::as_f64)) {
-                    if (new - n).abs() <= tol {
+                    let same = match self.stored {
+                        Some((stored, top)) => {
+                            let (lo, hi) = stored.range(n, top);
+                            lo <= new && new <= hi
+                        }
+                        None => (new - n).abs() <= tol,
+                    };
+                    if same {
                         matched.insert(insn);
                     }
                 }
@@ -1167,6 +1180,7 @@ impl Runner<'_> {
             addrs: addrs.to_vec(),
             kind,
             ty,
+            stored: None,
             rounds: 0,
             writers: BTreeMap::new(),
             counts: BTreeMap::new(),

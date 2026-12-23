@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use sledgehammer_autopilot::recipe::{
-    value_change, value_slots, ScanType, Step, WatchKind, HUNT_WATCH_ROUNDS, MAX_HUNT_WATCHED,
-    MAX_WATCHED,
+    value_change, value_slots, Step, WatchKind, HUNT_WATCH_ROUNDS, MAX_HUNT_WATCHED, MAX_WATCHED,
 };
 use sledgehammer_discover::run_directions::Action;
 
+use super::stored::Stored;
 use super::{Runner, Stop};
 
 /// How far a float in memory may be from the number on screen, or two of them from the
@@ -22,10 +22,21 @@ const FLOAT_TOLERANCE: f64 = 1.0;
 /// Times a value's action may leave its number as it was before the hunt gives it up.
 const MAX_STILL: u32 = 2;
 
-/// One scan of a value: its slot in the game, its type and the addresses it holds.
+/// Changes on screen a scan of another way to store the number must follow before it is
+/// watched: with many ways to store it, one alone often fits by chance.
+const MIN_FOLLOWED: u32 = 2;
+/// Most scans one pass over memory starts.
+const MAX_BATCH: usize = 8;
+
+/// One scan of a value: its slot in the game, how it takes the number to be stored and the
+/// addresses it holds.
 struct Slot {
     name: String,
-    ty: ScanType,
+    stored: Stored,
+    /// One of the other ways to store the number, tried after the number itself.
+    other: bool,
+    /// Changes on screen it has followed.
+    followed: u32,
     left: u64,
     capped: bool,
     /// The last change of the number on screen left the scan as large as it was: what it
@@ -55,10 +66,21 @@ impl Slot {
 
     /// Small enough to watch, with `rounds` of the hunt to spare.
     fn ready(&self, rounds: u32) -> bool {
+        if self.other && self.followed < MIN_FOLLOWED {
+            return false;
+        }
         let at_most = |n: usize| self.left <= u64::try_from(n).unwrap_or(u64::MAX);
         at_most(MAX_WATCHED)
             || (self.settled && at_most(MAX_HUNT_WATCHED) && self.extra_rounds() <= rounds)
     }
+}
+
+/// Why the watch of a scan promoted nothing.
+struct NotFound {
+    /// The number itself is there, and what writes it is not one instruction with an
+    /// offset. Other ways to store it would only find it again.
+    there: bool,
+    text: String,
 }
 
 /// One value of the hunt.
@@ -70,6 +92,17 @@ struct Hunted {
     slots: Vec<Slot>,
     /// The number on screen at the last scan.
     last: f64,
+    /// The highest number seen on screen.
+    top: f64,
+    /// A first scan stopped at the most addresses it may hold.
+    capped: bool,
+    /// It has changed on screen since the hunt began.
+    changed: bool,
+    /// The number itself was not found: the other ways to store it are next, once it has
+    /// changed.
+    look_wider: bool,
+    /// The other ways to store it have been scanned for.
+    widened: bool,
     rounds: u32,
     still: u32,
     /// Why the watches so far promoted nothing, by type.
@@ -84,7 +117,7 @@ impl Hunted {
         let left: Vec<String> = self
             .slots
             .iter()
-            .map(|s| format!("{} as {}", s.left, s.ty.as_str()))
+            .map(|s| format!("{} as {}", s.left, s.stored.text()))
             .collect();
         let mut why = self.tried.clone();
         why.push(format!(
@@ -96,19 +129,21 @@ impl Hunted {
 
     /// Drops the scans that hold nothing. With none left the value is given up.
     fn drop_empty(&mut self) {
-        let capped = self.slots.iter().any(|s| s.capped);
+        self.capped |= self.slots.iter().any(|s| s.capped);
         self.slots.retain(|s| s.left > 0);
         if self.slots.is_empty() && self.end.is_none() {
-            if !self.tried.is_empty() {
-                self.end = Some(Err(self.tried.join("; ")));
+            if !self.widened {
+                self.look_wider = true;
                 return;
             }
-            self.end = Some(Err(if capped {
-                "no address is left, and its first scan was cut short because the number is too common: change it to a rarer one first".to_owned()
+            let mut why = self.tried.clone();
+            why.push(if self.capped {
+                "no address is left, and a first scan was cut short because the number is too common: change it to a rarer one first".to_owned()
             } else {
-                "no address is left: the game keeps it as another type, or not as the number shown"
+                "no address is left, and none held it as another type, times 10 or 100, or as a share of the highest number shown"
                     .to_owned()
-            }));
+            });
+            self.end = Some(Err(why.join("; ")));
         }
     }
 }
@@ -171,7 +206,10 @@ impl Runner<'_> {
         rounds: &mut u32,
     ) -> Result<(), Stop> {
         loop {
-            for v in hunt.iter_mut() {
+            for (n, v) in hunt.iter_mut().enumerate() {
+                if v.look_wider && v.changed && v.end.is_none() {
+                    self.widen(n, v)?;
+                }
                 while v.end.is_none() {
                     let spare = max_rounds.saturating_sub(*rounds);
                     let Some(at) = v.slots.iter().position(|s| s.ready(spare)) else {
@@ -181,7 +219,15 @@ impl Runner<'_> {
                     *rounds += slot.extra_rounds().min(spare);
                     match self.watch_slot(path, v, &slot)? {
                         Ok(found) => v.end = Some(Ok(found)),
-                        Err(why) => v.tried.push(format!("{}: {why}", slot.ty.as_str())),
+                        Err(why) => {
+                            v.widened |= why.there;
+                            v.tried
+                                .push(format!("{}: {}", slot.stored.text(), why.text));
+                        }
+                    }
+                    if v.end.is_none() && v.slots.is_empty() && !v.widened {
+                        v.look_wider = true;
+                        break;
                     }
                     if v.end.is_none() && v.slots.is_empty() {
                         v.end = Some(Err(v.tried.join("; ")));
@@ -235,6 +281,11 @@ impl Runner<'_> {
                 from,
                 slots: Vec::new(),
                 last: 0.0,
+                top: 0.0,
+                capped: false,
+                changed: false,
+                look_wider: false,
+                widened: false,
                 rounds: 0,
                 still: 0,
                 tried: Vec::new(),
@@ -255,6 +306,7 @@ impl Runner<'_> {
                 }
                 Some(n) => {
                     v.last = *n;
+                    v.top = *n;
                     for ty in types {
                         let name = format!("hunt{}.{}", hunt.len(), ty.as_str());
                         let mut q = json!({
@@ -266,7 +318,9 @@ impl Runner<'_> {
                         batch.push(q);
                         v.slots.push(Slot {
                             name,
-                            ty,
+                            stored: Stored::shown(ty),
+                            other: false,
+                            followed: 0,
                             left: 0,
                             capped: false,
                             settled: false,
@@ -279,22 +333,7 @@ impl Runner<'_> {
         if batch.is_empty() {
             return Ok(hunt);
         }
-        let r = self.call("live_scan", &json!({ "batch": batch }))?;
-        let counted: BTreeMap<&str, (u64, bool)> = r
-            .get("slots")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|s| {
-                Some((
-                    s.get("slot")?.as_str()?,
-                    (
-                        s.get("candidates")?.as_u64()?,
-                        s.get("capped").and_then(Value::as_bool) == Some(true),
-                    ),
-                ))
-            })
-            .collect();
+        let counted = self.start_scans(&batch)?;
         for v in &mut hunt {
             for slot in &mut v.slots {
                 (slot.left, slot.capped) = *counted
@@ -304,6 +343,70 @@ impl Runner<'_> {
             v.drop_empty();
         }
         Ok(hunt)
+    }
+
+    /// Scans for the other ways to store the number of `v`, value `n` of the hunt.
+    fn widen(&mut self, n: usize, v: &mut Hunted) -> Result<(), Stop> {
+        v.look_wider = false;
+        v.widened = true;
+        let value = self.d.values.iter().find(|d| d.id == v.id);
+        let tried = value
+            .map_or(Ok(Vec::new()), value_slots)
+            .map_err(Stop::failed)?;
+        let forms = Stored::others(&tried, v.last, v.top);
+        for (pass, some) in forms.chunks(MAX_BATCH).enumerate() {
+            let named: Vec<(String, Stored)> = some
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("hunt{n}.other{}", pass * MAX_BATCH + i), *s))
+                .collect();
+            let batch: Vec<Value> = named
+                .iter()
+                .map(|(name, s)| {
+                    let mut q = s.scan(v.last, v.top);
+                    q["slot"] = json!(name);
+                    q["type"] = json!(s.ty.as_str());
+                    q
+                })
+                .collect();
+            let counted = self.start_scans(&batch)?;
+            for (name, stored) in named {
+                let (left, capped) = *counted
+                    .get(&name)
+                    .ok_or_else(|| Stop::failed("the scan did not answer for every value"))?;
+                v.slots.push(Slot {
+                    name,
+                    stored,
+                    other: true,
+                    followed: 0,
+                    left,
+                    capped,
+                    settled: false,
+                });
+            }
+        }
+        v.drop_empty();
+        Ok(())
+    }
+
+    /// Starts the scans of `batch` in one pass over memory: how many addresses each holds,
+    /// and whether it was cut short.
+    fn start_scans(&mut self, batch: &[Value]) -> Result<BTreeMap<String, (u64, bool)>, Stop> {
+        let r = self.call("live_scan", &json!({ "batch": batch }))?;
+        Ok(r.get("slots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some((
+                    s.get("slot")?.as_str()?.to_owned(),
+                    (
+                        s.get("candidates")?.as_u64()?,
+                        s.get("capped").and_then(Value::as_bool) == Some(true),
+                    ),
+                ))
+            })
+            .collect())
     }
 
     /// The numbers of `ids` on the screen now. Values asked for together must all be shown
@@ -372,11 +475,15 @@ impl Runner<'_> {
                 continue;
             };
             let change = n - v.last;
+            v.top = v.top.max(n);
+            v.changed |= change != 0.0;
             for slot in &mut v.slots {
                 // Within the tolerance a float that never moved also "changed by 1", and
                 // the hunt of 2026-12-22 kept 615,910 of those: a float has to be near
                 // the number itself every time.
-                let mut args = if slot.ty.is_float() {
+                let mut args = if slot.other {
+                    slot.stored.scan(n, v.top)
+                } else if slot.stored.ty.is_float() {
                     json!({ "op": "exact", "value": n })
                 } else if change == 0.0 {
                     json!({ "op": "unchanged" })
@@ -394,6 +501,7 @@ impl Runner<'_> {
                     .ok_or_else(|| Stop::failed("live_scan gave no candidate count"))?;
                 if change != 0.0 {
                     slot.settled = slot.left == before;
+                    slot.followed += 1;
                 }
             }
             v.last = n;
@@ -423,13 +531,13 @@ impl Runner<'_> {
         path: &str,
         v: &Hunted,
         slot: &Slot,
-    ) -> Result<Result<Value, String>, Stop> {
+    ) -> Result<Result<Value, NotFound>, Stop> {
         let addrs = self.candidate_addrs(Some(&slot.name), MAX_HUNT_WATCHED)?;
         let groups: Vec<&[String]> = addrs.chunks(MAX_WATCHED).collect();
         // Each instruction that qualified: its last group, and whether it has an offset.
         let mut writers: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
         for (i, group) in groups.iter().enumerate() {
-            for (insn, has_field) in self.watch_group(path, v, slot.ty, group)? {
+            for (insn, has_field) in self.watch_group(path, v, slot, group)? {
                 writers.insert(insn, (i, has_field));
             }
         }
@@ -443,7 +551,7 @@ impl Runner<'_> {
                 let again = i + 1 != groups.len();
                 if again
                     && !self
-                        .watch_group(path, v, slot.ty, groups[*i])?
+                        .watch_group(path, v, slot, groups[*i])?
                         .iter()
                         .any(|(w, _)| w == *insn)
                 {
@@ -455,12 +563,14 @@ impl Runner<'_> {
                     // Each value's own entry says what was promoted for it.
                     self.promoted = None;
                     match found {
-                        Ok(found) => {
+                        Ok(mut found) => {
+                            found["stored_as"] = json!(slot.stored.text());
                             self.disarm()?;
                             return Ok(Ok(found));
                         }
                         Err(stop) if stop.refused => return Err(stop),
-                        // For example an instruction no locator can tell from others.
+                        // For example an instruction no locator can tell from others, or one
+                        // that stores fewer bytes: a small number looks the same as a wider one.
                         Err(stop) => stop.why,
                     }
                 }
@@ -475,7 +585,10 @@ impl Runner<'_> {
             ),
         };
         self.disarm()?;
-        Ok(Err(why))
+        Ok(Err(NotFound {
+            there: writers.len() > 1 || writers.values().any(|(_, field)| !field),
+            text: why,
+        }))
     }
 
     /// Arms a watch on `addrs` and runs the action of `v` with it. Answers the
@@ -485,10 +598,13 @@ impl Runner<'_> {
         &mut self,
         path: &str,
         v: &Hunted,
-        ty: ScanType,
+        slot: &Slot,
         addrs: &[String],
     ) -> Result<Vec<(u32, bool)>, Stop> {
-        self.arm(path, WatchKind::Write, ty, addrs)?;
+        self.arm(path, WatchKind::Write, slot.stored.ty, addrs)?;
+        if let Some(w) = self.watch.as_mut().filter(|_| slot.other) {
+            w.stored = Some((slot.stored, v.top));
+        }
         for _ in 0..HUNT_WATCH_ROUNDS {
             let now = self.act_from(&v.from, &v.action)?;
             let n = match now.get(&v.id) {
