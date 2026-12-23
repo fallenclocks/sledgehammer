@@ -122,24 +122,7 @@ const ALIGN: u32 = 16;
 /// when a path from that start does not end as [`find`] requires, or none reaches `rva`.
 #[must_use]
 pub fn around(image: &PeImage<'_>, rva: u32) -> Option<LeafFunction> {
-    if !outside_unwind_code(image, rva) {
-        return None;
-    }
-    // The gap between the functions with unwind data (the table is sorted by `begin`).
-    let (mut lo, mut hi) = (0usize, image.runtime_function_count());
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if image.runtime_function(mid)?.begin <= rva {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let gap_start = match lo.checked_sub(1) {
-        Some(i) => image.runtime_function(i)?.end,
-        None => 0,
-    };
-    let gap_end = image.runtime_function(lo).map_or(u32::MAX, |rf| rf.begin);
+    let (gap_start, gap_end) = gap_around(image, rva)?;
 
     let byte = |at: u32| image.read(Rva(at), 1).map(|b| b[0]);
     let starts_here = |at: u32| {
@@ -164,6 +147,31 @@ pub fn around(image: &PeImage<'_>, rva: u32) -> Option<LeafFunction> {
         .flat_map(|b| &b.instructions)
         .any(|i| i.ip() == u64::from(rva))
         .then_some(LeafFunction { start, end })
+}
+
+/// The stretch of code without unwind data around `rva`: the end of the function with unwind
+/// data before it and the start of the one after it. `None` inside a function with unwind
+/// data and outside code.
+pub(crate) fn gap_around(image: &PeImage<'_>, rva: u32) -> Option<(u32, u32)> {
+    if !outside_unwind_code(image, rva) {
+        return None;
+    }
+    // The table is sorted by `begin`.
+    let (mut lo, mut hi) = (0usize, image.runtime_function_count());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if image.runtime_function(mid)?.begin <= rva {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start = match lo.checked_sub(1) {
+        Some(i) => image.runtime_function(i)?.end,
+        None => 0,
+    };
+    let end = image.runtime_function(lo).map_or(u32::MAX, |rf| rf.begin);
+    Some((start, end))
 }
 
 fn outside_unwind_code(image: &PeImage<'_>, rva: u32) -> bool {

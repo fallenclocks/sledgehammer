@@ -41,6 +41,7 @@ use crate::attest::{tool_names, Attestation, AttestationForm};
 use sledgehammer_index::run_directions::Directions;
 use sledgehammer_index::watch_observation::{validate_domain, validate_id};
 use sledgehammer_index::{
+    locator_review::{check_field_function, check_reach},
     project::{self, Project},
     watch_promote::WatchValueType,
 };
@@ -696,6 +697,24 @@ impl GoalCandidate {
             && self.field_spec == other.field_spec
             && self.icf_shared == other.icf_shared
             && self.hook_mechanism == other.hook_mechanism
+    }
+
+    /// SHA-256 of what a person approves in this candidate: the target, the function it was
+    /// seen in, its contract, field type and hook choice. The signatures are not part of it.
+    /// They are ways to find that target, verified again whenever they are used, so one more
+    /// of them does not make another candidate.
+    #[must_use]
+    pub fn binding_digest(&self) -> String {
+        let binding = serde_json::json!([
+            self.kind,
+            self.rva,
+            self.fn_rva,
+            self.contract,
+            self.field_spec,
+            self.icf_shared,
+            self.hook_mechanism,
+        ]);
+        sledgehammer_index::naming::file_sha256(binding.to_string().as_bytes())
     }
 }
 
@@ -2376,6 +2395,7 @@ impl GoalCatalog {
         let mut errors = Vec::new();
         let mut resolved_value = None;
         let mut auto_held = false;
+        let approved = goal.status == GoalStatus::Approved;
 
         match goal.candidate.as_mut() {
             None => {
@@ -2396,6 +2416,11 @@ impl GoalCatalog {
                                     errors.push(format!("signature #{idx}: {e}"));
                                     continue;
                                 }
+                                if !approved {
+                                    if let Err(e) = check_reach(image, sig) {
+                                        errors.push(format!("signature #{idx}: {e}"));
+                                    }
+                                }
                                 match agreed {
                                     None => agreed = Some(rva),
                                     Some(prev) if prev == rva => {}
@@ -2407,6 +2432,14 @@ impl GoalCatalog {
                             Err(e) => {
                                 errors.push(format!("signature #{idx}: {e}"));
                             }
+                        }
+                    }
+                    if let (TargetKind::FieldOffset, Some(function), false) =
+                        (cand.kind, cand.fn_rva, approved)
+                    {
+                        if let Err(e) = check_field_function(image, Rva(function), &cand.signatures)
+                        {
+                            errors.push(e);
                         }
                     }
                     if errors.is_empty() {

@@ -31,14 +31,14 @@ use sledgehammer_scan::PeImage;
 use crate::approvals::{
     append_jsonl_record, check_plain_dir, clean_text, evidence_refs_of, judge_goal,
     next_request_id, now_ms, read_decisions, read_replications, read_requests, replications_for,
-    ApprovalDecision, ApprovalDecisionRecord, ApprovalRequest, ApprovalRequestKind, GoalJudgement,
-    JudgedRoad, JudgementTier, DECISIONS_FILE, DECISION_SCHEMA, MAX_TESTING_SUGGESTIONS,
-    REQUESTS_FILE, REQUEST_SCHEMA,
+    request_is_for_candidate, ApprovalDecision, ApprovalDecisionRecord, ApprovalRequest,
+    ApprovalRequestKind, GoalJudgement, JudgedRoad, JudgementTier, DECISIONS_FILE, DECISION_SCHEMA,
+    MAX_TESTING_SUGGESTIONS, REQUESTS_FILE, REQUEST_SCHEMA,
 };
 use crate::attest::{Attestation, AttestationForm};
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceStance, Goal,
-    GoalCatalog, GoalStatus,
+    GoalCandidate, GoalCatalog, GoalStatus,
 };
 use crate::policy::{
     check_model_approval, goal_tier, ApprovalFlag, ApprovalTier, AutopilotPolicy,
@@ -334,6 +334,7 @@ pub fn record_model_approval(
         s.request.goal_id == goal.id
             && s.request.build == catalog.build
             && s.standing == ModelApprovalStanding::Waiting
+            && request_is_for_candidate(&goal, &s.request)
     }) {
         return Err(format!(
             "goal '{}' already waits for the owner on model approval '{}'",
@@ -379,6 +380,7 @@ pub fn record_model_approval(
         kind: ApprovalRequestKind::ApproveGoal,
         tier: judgement.tier,
         candidate_rva: goal.candidate.as_ref().and_then(|c| c.rva),
+        candidate_binding: goal.candidate.as_ref().map(GoalCandidate::binding_digest),
         signatures_count: goal.candidate.as_ref().map_or(0, |c| c.signatures.len()),
         verified_on_build: catalog.assess(&goal).locator_verified_on_build,
         summary: reason.clone(),

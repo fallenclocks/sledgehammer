@@ -2,6 +2,8 @@
 
 use sledgehammer_scan::{Anchor, PeImage, Rva, Signature, TargetKind};
 
+use crate::leaf;
+
 /// Require every reviewed locator to work. Runtime fallback allows individual
 /// locators to go missing or become ambiguous on later builds.
 #[doc(hidden)]
@@ -38,6 +40,92 @@ pub fn check_locators(
         }
     }
     Ok(())
+}
+
+/// Whether the code at `a` and at `b` belongs to one function. Functions with unwind data are
+/// told apart by it, the ones without by the code around them (see [`leaf::around`]). `None`
+/// when that does not say.
+#[must_use]
+pub fn same_function(image: &PeImage<'_>, a: Rva, b: Rva) -> Option<bool> {
+    match (
+        image.runtime_function_for(a.0),
+        image.runtime_function_for(b.0),
+    ) {
+        (Some(x), Some(y)) => {
+            Some(image.primary_function_start(x)? == image.primary_function_start(y)?)
+        }
+        (None, None) => {
+            let gap = leaf::gap_around(image, a.0)?;
+            if leaf::gap_around(image, b.0) != Some(gap) {
+                return Some(false);
+            }
+            Some(leaf::around(image, a.0)?.start == leaf::around(image, b.0)?.start)
+        }
+        _ => Some(false),
+    }
+}
+
+/// Refuses a pattern or string signature whose `offset` leaves the function it matches in.
+///
+/// Such a signature lands on the right place on the build it was made on, whatever it
+/// matches: the offset is just the distance between two places. It says nothing about the
+/// target, and an edit to any function in between makes it point somewhere else. A place
+/// inside the matched bytes themselves is fine, since those bytes hold the distance.
+///
+/// # Errors
+/// Says where the signature matches and what it reaches from there. A signature that matches
+/// nowhere, or whose function cannot be told, passes: resolving it is another check.
+pub fn check_reach(image: &PeImage<'_>, signature: &Signature) -> Result<(), String> {
+    let (Some(Ok(anchor)), Some((offset, _))) = (signature.anchor(image), signature.follow())
+    else {
+        return Ok(());
+    };
+    let Ok(reached) = u32::try_from(i64::from(anchor.0) + i64::from(offset)) else {
+        return Ok(());
+    };
+    let in_match = match signature {
+        Signature::Pattern { pattern, .. } => {
+            usize::try_from(offset).is_ok_and(|at| at < pattern.len())
+        }
+        _ => offset == 0,
+    };
+    if in_match || same_function(image, anchor, Rva(reached)) != Some(false) {
+        return Ok(());
+    }
+    Err(format!(
+        "it matches at {anchor}, in another function than {}, and only reaches it by a fixed distance of {offset} bytes; use a pattern or string of the target itself",
+        Rva(reached)
+    ))
+}
+
+/// Requires that at least one of a field's `signatures` reads it in the function at
+/// `function`, the one the field was seen in. The same offset elsewhere can belong to another
+/// structure, so a number that agrees proves nothing.
+///
+/// # Errors
+/// When every signature that matches reads its instruction in another function.
+pub fn check_field_function(
+    image: &PeImage<'_>,
+    function: Rva,
+    signatures: &[Signature],
+) -> Result<(), String> {
+    let mut elsewhere = Vec::new();
+    for signature in signatures {
+        let Some(Ok(anchor)) = signature.code_anchor(image) else {
+            continue;
+        };
+        if same_function(image, anchor, function) != Some(false) {
+            return Ok(());
+        }
+        elsewhere.push(anchor.to_string());
+    }
+    if elsewhere.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "none of the signatures reads the field in the function it was seen in, {function}: they match at {}, where the same offset can belong to another structure",
+        elsewhere.join(", ")
+    ))
 }
 
 #[cfg(test)]
