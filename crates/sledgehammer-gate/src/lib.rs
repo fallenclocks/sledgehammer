@@ -184,6 +184,8 @@ pub enum GateReasonKind {
     OnlineLaunchFlag = 5,
     /// Anti-cheat files ship with the game but no module is loaded (warning only).
     AntiCheatFiles = 6,
+    /// The loaded modules couldn't be listed, so anti-cheat can't be ruled out.
+    ModulesUnreadable = 7,
 }
 
 impl GateReasonKind {
@@ -197,6 +199,7 @@ impl GateReasonKind {
             4 => Self::OnlineSession,
             5 => Self::OnlineLaunchFlag,
             6 => Self::AntiCheatFiles,
+            7 => Self::ModulesUnreadable,
             _ => return None,
         })
     }
@@ -229,6 +232,8 @@ pub enum GateReason {
         /// The files or folders found.
         files: Vec<String>,
     },
+    /// Windows didn't list the loaded modules, so anti-cheat can't be ruled out.
+    ModulesUnreadable,
 }
 
 impl GateReason {
@@ -242,6 +247,7 @@ impl GateReason {
             Self::OnlineSession => GateReasonKind::OnlineSession,
             Self::OnlineLaunchFlag { .. } => GateReasonKind::OnlineLaunchFlag,
             Self::AntiCheatFiles { .. } => GateReasonKind::AntiCheatFiles,
+            Self::ModulesUnreadable => GateReasonKind::ModulesUnreadable,
         }
     }
 }
@@ -276,6 +282,9 @@ impl fmt::Display for GateReason {
                 f,
                 "anti-cheat files next to the game EXE, no module loaded: {}",
                 files.join(", ")
+            ),
+            Self::ModulesUnreadable => f.write_str(
+                "Windows did not list the loaded modules, so anti-cheat can't be ruled out",
             ),
         }
     }
@@ -389,6 +398,8 @@ pub struct GateInputs {
     pub store_marker_files: Vec<String>,
     /// Base names of modules loaded in the process.
     pub loaded_modules: Vec<String>,
+    /// The module list couldn't be read, so `loaded_modules` says nothing about anti-cheat.
+    pub modules_unreadable: bool,
     /// Anti-cheat files or folders found next to the EXE.
     pub anti_cheat_files: Vec<String>,
     /// Command-line arguments, without the program name.
@@ -454,6 +465,12 @@ pub fn evaluate(inputs: &GateInputs) -> Verdict {
     if ac_loaded_any {
         findings.push(Finding {
             reason: GateReason::AntiCheatModule { modules: ac_loaded },
+            forces: SafetyMode::Disabled,
+        });
+    }
+    if inputs.modules_unreadable {
+        findings.push(Finding {
+            reason: GateReason::ModulesUnreadable,
             forces: SafetyMode::Disabled,
         });
     }
@@ -789,13 +806,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_module_list_disables_even_with_recon() {
+        let mut i = steam_inputs();
+        let armed = evaluate(&i);
+        assert!(armed.is_armed());
+        i.loaded_modules.clear();
+        i.modules_unreadable = true;
+        i.policy.recon_enabled = true;
+        let v = evaluate(&i);
+        assert_eq!(v.mode, SafetyMode::Disabled);
+        assert_eq!(v.findings[0].reason, GateReason::ModulesUnreadable);
+        assert!(recheck(&armed, &i).must_disarm);
+    }
+
+    #[test]
     fn reason_kinds_round_trip() {
-        for raw in 1..=6 {
+        for raw in 1..=7 {
             let kind = GateReasonKind::from_raw(raw).expect("known value");
             assert_eq!(kind as u32, raw);
         }
         assert_eq!(GateReasonKind::from_raw(0), None);
-        assert_eq!(GateReasonKind::from_raw(7), None);
+        assert_eq!(GateReasonKind::from_raw(8), None);
     }
 
     #[test]

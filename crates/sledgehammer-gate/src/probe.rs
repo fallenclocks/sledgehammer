@@ -71,11 +71,13 @@ fn launch_args() -> Vec<String> {
 #[must_use]
 pub fn probe(exe_path: &Path, profile: &GateProfile, online: OnlineState) -> GateInputs {
     let exe_dir = exe_path.parent().unwrap_or(Path::new("."));
+    let modules = platform::loaded_module_names();
     GateInputs {
         exe_path: exe_path.to_path_buf(),
         is_packaged_process: platform::is_packaged_process(),
         store_marker_files: files_present(exe_dir, STORE_MARKER_FILES),
-        loaded_modules: platform::loaded_module_names(),
+        modules_unreadable: modules.is_none(),
+        loaded_modules: modules.unwrap_or_default(),
         anti_cheat_files: files_present(exe_dir, ANTI_CHEAT_FILES),
         launch_args: launch_args(),
         kill_switch: profile.read_kill_switch(),
@@ -108,11 +110,13 @@ pub fn recheck_current_process(
 mod platform {
     use core::ffi::c_void;
 
-    type Handle = *mut c_void;
+    pub(super) type Handle = *mut c_void;
     type HModule = *mut c_void;
 
     const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
     const MAX_PATH: usize = 260;
+    /// Windows documents that listing modules can fail while one loads or unloads.
+    const LIST_ATTEMPTS: usize = 8;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -142,34 +146,18 @@ mod platform {
         rc != APPMODEL_ERROR_NO_PACKAGE
     }
 
-    /// Lowercase base names of all modules loaded in this process.
-    pub(super) fn loaded_module_names() -> Vec<String> {
+    /// Lowercase base names of all modules loaded in this process, or `None` when Windows
+    /// doesn't give the whole list.
+    pub(super) fn loaded_module_names() -> Option<Vec<String>> {
         // SAFETY: Returns a pseudo-handle for the current process; it needs no closing.
-        let process = unsafe { GetCurrentProcess() };
-        let mut modules: Vec<HModule> = vec![core::ptr::null_mut(); 1024];
-        let mut count = 0usize;
-        // Modules can load between calls, so grow and retry a few times.
-        for _ in 0..4 {
-            let cb =
-                u32::try_from(modules.len() * core::mem::size_of::<HModule>()).unwrap_or(u32::MAX);
-            let mut needed = 0u32;
-            // SAFETY: `modules` is writable for `cb` bytes and `needed` is a valid u32.
-            let ok =
-                unsafe { K32EnumProcessModules(process, modules.as_mut_ptr(), cb, &mut needed) };
-            if ok == 0 {
-                return Vec::new();
-            }
-            let total = needed as usize / core::mem::size_of::<HModule>();
-            if total <= modules.len() {
-                count = total;
-                break;
-            }
-            modules.resize(total + 64, core::ptr::null_mut());
-            count = modules.len().min(total);
-        }
-        let mut out = Vec::with_capacity(count);
+        module_names(unsafe { GetCurrentProcess() })
+    }
+
+    pub(super) fn module_names(process: Handle) -> Option<Vec<String>> {
+        let modules = module_handles(process)?;
+        let mut out = Vec::with_capacity(modules.len());
         let mut buf = [0u16; MAX_PATH];
-        for &module in &modules[..count] {
+        for module in modules {
             // SAFETY: `module` came from K32EnumProcessModules (a module that has since
             // unloaded makes the call fail and return 0), and `buf` is writable for
             // `buf.len()` UTF-16 units.
@@ -180,7 +168,31 @@ mod platform {
                 out.push(String::from_utf16_lossy(&buf[..n.min(buf.len())]).to_ascii_lowercase());
             }
         }
-        out
+        // The EXE itself is always a module, so no name at all is a failure too.
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn module_handles(process: Handle) -> Option<Vec<HModule>> {
+        let mut modules: Vec<HModule> = vec![core::ptr::null_mut(); 1024];
+        // Modules can load between calls, so grow and retry a few times.
+        for _ in 0..LIST_ATTEMPTS {
+            let cb =
+                u32::try_from(modules.len() * core::mem::size_of::<HModule>()).unwrap_or(u32::MAX);
+            let mut needed = 0u32;
+            // SAFETY: `modules` is writable for `cb` bytes and `needed` is a valid u32.
+            let ok =
+                unsafe { K32EnumProcessModules(process, modules.as_mut_ptr(), cb, &mut needed) };
+            if ok == 0 {
+                continue;
+            }
+            let total = needed as usize / core::mem::size_of::<HModule>();
+            if total <= modules.len() {
+                modules.truncate(total);
+                return Some(modules);
+            }
+            modules.resize(total + 64, core::ptr::null_mut());
+        }
+        None
     }
 }
 
@@ -190,8 +202,8 @@ mod platform {
         false
     }
 
-    pub(super) fn loaded_module_names() -> Vec<String> {
-        Vec::new()
+    pub(super) fn loaded_module_names() -> Option<Vec<String>> {
+        Some(Vec::new())
     }
 }
 
@@ -276,6 +288,13 @@ mod tests {
         std::env::remove_var(&var);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_module_list_windows_refuses_to_give_is_reported_as_unreadable() {
+        // No process has a null handle, so Windows refuses the call.
+        assert_eq!(platform::module_names(core::ptr::null_mut()), None);
+    }
+
     #[test]
     fn current_process_probe_runs_and_arms_on_a_clean_host() {
         // CI hosts load no anti-cheat and aren't packaged; the test binary takes no online flags.
@@ -283,7 +302,7 @@ mod tests {
         assert!(v.is_armed(), "{v}");
         #[cfg(windows)]
         {
-            let modules = platform::loaded_module_names();
+            let modules = platform::loaded_module_names().unwrap();
             assert!(modules.iter().any(|m| m == "kernel32.dll"), "{modules:?}");
         }
         let r = recheck_current_process(&v, &GateProfile::default(), OnlineState::Online);
