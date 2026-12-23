@@ -42,13 +42,11 @@ fn fold(u: u16) -> u16 {
 
 /// `\\?\` and `\??\` prefixes say nothing about where a file is.
 fn strip_prefix(path: &[u16]) -> &[u16] {
-    let lead: Vec<u16> = path.iter().take(4).map(|&u| fold(u)).collect();
-    let verbatim = [0x5C, 0x5C, 0x3F, 0x5C]; // \\?\
-    let nt = [0x5C, 0x3F, 0x3F, 0x5C]; // \??\
-    if lead == verbatim || lead == nt {
-        &path[4..]
-    } else {
-        path
+    const VERBATIM: [u16; 4] = [0x5C, 0x5C, 0x3F, 0x5C]; // \\?\
+    const NT: [u16; 4] = [0x5C, 0x3F, 0x3F, 0x5C]; // \??\
+    match path.split_first_chunk::<4>() {
+        Some((lead, rest)) if [VERBATIM, NT].contains(&lead.map(fold)) => rest,
+        _ => path,
     }
 }
 

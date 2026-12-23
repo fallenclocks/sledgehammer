@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use sledgehammer_hook::HookBackend;
 use windows::core::{s, w, IUnknown, Interface, BOOL, HRESULT, PCWSTR};
@@ -55,9 +55,28 @@ static ORIG_RESIZE_BUFFERS1: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_COLOR_SPACE1: AtomicUsize = AtomicUsize::new(0);
 static ORIG_EXIT_PROCESS: AtomicUsize = AtomicUsize::new(0);
 
-/// Targets with a created hook, with the point each one is for. Shared by the one-time
-/// install and the lazy swapchain-vtable install, so no target is hooked twice.
-static HOOK_TARGETS: Mutex<Vec<(usize, HookPoint)>> = Mutex::new(Vec::new());
+/// Every created hook. Shared by the one-time install and the lazy swapchain-vtable
+/// install, so no target is hooked twice.
+static HOOKS: Mutex<Hooks> = Mutex::new(Hooks {
+    created: Vec::new(),
+    stopped: false,
+});
+
+struct Hooks {
+    created: Vec<CreatedHook>,
+    /// Set by [`disable_all`]: the module that holds the detours may be unloaded soon.
+    stopped: bool,
+}
+
+struct CreatedHook {
+    target: usize,
+    point: HookPoint,
+    enabled: bool,
+}
+
+fn hooks() -> MutexGuard<'static, Hooks> {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 thread_local! {
     static IN_DXGI_PRESENT: Cell<bool> = const { Cell::new(false) };
@@ -138,32 +157,61 @@ fn detour(point: HookPoint) -> usize {
 /// method: a second, different implementation (a wrapper swapchain created after the
 /// native one, or the other way round) would overwrite the slot and make the first
 /// implementation's detour call the wrong original, so only the first hook is kept.
+///
+/// A hook that was created but could not be enabled is enabled by the next call for the
+/// same target and point.
 fn hook(point: HookPoint, target: usize) -> Result<bool, SwapchainHookError> {
     let Some(backend) = BACKEND.get() else {
-        return Err(SwapchainHookError::new(
-            SwapchainErrorKind::NotInstalled,
-            "swapchain::install has not run",
-        ));
+        return Err(not_installed("swapchain::install has not run"));
     };
-    let orig = slot(point);
-    if target == 0 || orig.load(Ordering::Acquire) != 0 {
+    if target == 0 {
         return Ok(false);
     }
-    let mut targets = HOOK_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if targets.iter().any(|(t, _)| *t == target) {
-        return Ok(false);
+    // Held to the end, so two threads cannot both find the slot free.
+    let mut hooks = hooks();
+    if hooks.stopped {
+        return Err(not_installed("swapchain::disable_all has run"));
     }
-    let trampoline = backend
-        .create(target, detour(point))
-        .map_err(|e| SwapchainHookError::hook(point, &e))?;
-    orig.store(trampoline, Ordering::Release);
-    targets.push((target, point));
-    drop(targets);
+    let at = match hooks.created.iter().position(|h| h.target == target) {
+        Some(at) if hooks.created[at].enabled || hooks.created[at].point != point => {
+            return Ok(false);
+        }
+        Some(at) => at,
+        None => {
+            let orig = slot(point);
+            if orig.load(Ordering::Acquire) != 0 {
+                return Ok(false);
+            }
+            let trampoline = backend
+                .create(target, detour(point))
+                .map_err(|e| SwapchainHookError::hook(point, &e))?;
+            orig.store(trampoline, Ordering::Release);
+            hooks.created.push(CreatedHook {
+                target,
+                point,
+                enabled: false,
+            });
+            hooks.created.len() - 1
+        }
+    };
     backend
         .enable(target)
         .map_err(|e| SwapchainHookError::hook(point, &e))?;
+    hooks.created[at].enabled = true;
+    drop(hooks);
     tracing::debug!(hook = %point, target = format_args!("{target:#x}"), "swapchain hook enabled");
     Ok(true)
+}
+
+fn not_installed(message: &str) -> SwapchainHookError {
+    SwapchainHookError::new(SwapchainErrorKind::NotInstalled, message)
+}
+
+fn is_enabled(point: HookPoint) -> bool {
+    hooks()
+        .created
+        .iter()
+        .any(|h| h.enabled && h.point == point)
 }
 
 pub(super) fn install(
@@ -239,11 +287,11 @@ pub(super) fn install(
 }
 
 pub(super) fn hooked_points() -> Vec<HookPoint> {
-    let mut points: Vec<HookPoint> = HOOK_TARGETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut points: Vec<HookPoint> = hooks()
+        .created
         .iter()
-        .map(|(_, p)| *p)
+        .filter(|h| h.enabled)
+        .map(|h| h.point)
         .collect();
     points.sort_unstable();
     points
@@ -253,11 +301,15 @@ pub(super) fn disable_all() -> Result<(), SwapchainHookError> {
     let Some(backend) = BACKEND.get() else {
         return Ok(());
     };
-    let targets = std::mem::take(&mut *HOOK_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut hooks = hooks();
+    hooks.stopped = true;
     let mut first_err = None;
-    for (target, point) in targets {
-        if let Err(e) = backend.disable(target) {
-            first_err.get_or_insert(SwapchainHookError::hook(point, &e));
+    for hook in hooks.created.iter_mut().filter(|h| h.enabled) {
+        match backend.disable(hook.target) {
+            Ok(()) => hook.enabled = false,
+            Err(e) => {
+                first_err.get_or_insert(SwapchainHookError::hook(hook.point, &e));
+            }
         }
     }
     first_err.map_or(Ok(()), Err)
@@ -310,12 +362,7 @@ fn hook_swapchain_vtable(
         "swapchain vtable hooked"
     );
     match first_err {
-        Some(e)
-            if !hooked.contains(&HookPoint::Present)
-                && ORIG_PRESENT.load(Ordering::Acquire) == 0 =>
-        {
-            Err(e)
-        }
+        Some(e) if !is_enabled(HookPoint::Present) => Err(e),
         _ => Ok(hooked),
     }
 }
@@ -324,10 +371,7 @@ pub(super) unsafe fn hook_from_existing(
     swapchain: usize,
 ) -> Result<Vec<HookPoint>, SwapchainHookError> {
     if BACKEND.get().is_none() {
-        return Err(SwapchainHookError::new(
-            SwapchainErrorKind::NotInstalled,
-            "swapchain::install has not run",
-        ));
+        return Err(not_installed("swapchain::install has not run"));
     }
     hook_swapchain_vtable(swapchain as *mut c_void, "framework swapchain")
 }
@@ -354,8 +398,8 @@ fn spawn_late_swapchain_watch() {
                     LATE_SWAPCHAIN_POLL_MS,
                 )));
                 total_ms += LATE_SWAPCHAIN_POLL_MS;
-                if ORIG_PRESENT.load(Ordering::Acquire) != 0 {
-                    return; // A game swapchain creation was observed and hooked.
+                if is_enabled(HookPoint::Present) || hooks().stopped {
+                    return; // A game swapchain creation was observed and hooked, or all is off.
                 }
                 if process_has_visible_window() {
                     visible_ms += LATE_SWAPCHAIN_POLL_MS;
@@ -422,12 +466,9 @@ unsafe extern "system" fn probe_wnd_proc(
 
 pub(super) fn hook_from_probe_swapchain() -> Result<bool, SwapchainHookError> {
     if BACKEND.get().is_none() {
-        return Err(SwapchainHookError::new(
-            SwapchainErrorKind::NotInstalled,
-            "swapchain::install has not run",
-        ));
+        return Err(not_installed("swapchain::install has not run"));
     }
-    if ORIG_PRESENT.load(Ordering::Acquire) != 0 {
+    if is_enabled(HookPoint::Present) {
         return Ok(true);
     }
     let class_name = w!("SledgehammerSwapchainProbe");
@@ -477,7 +518,7 @@ pub(super) fn hook_from_probe_swapchain() -> Result<bool, SwapchainHookError> {
         // SAFETY: Unregistering the class we registered above.
         let _ = unsafe { UnregisterClassW(class_name, Some(hinstance)) };
     }
-    result.map(|_| ORIG_PRESENT.load(Ordering::Acquire) != 0)
+    result.map(|_| is_enabled(HookPoint::Present))
 }
 
 fn graphics(what: &str, e: windows::core::Error) -> SwapchainHookError {
