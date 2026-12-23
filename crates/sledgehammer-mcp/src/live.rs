@@ -2015,6 +2015,8 @@ mod pipe_tests {
 
     const GONE: Duration = Duration::from_millis(30);
     const BUSY: Duration = Duration::from_millis(500);
+    /// For a pipe that does open: a slow machine must not run out of time first.
+    const PLENTY: Duration = Duration::from_secs(60);
 
     /// An opener that fails with each of `errors` in turn and then succeeds, and the
     /// count of its calls.
@@ -2042,15 +2044,15 @@ mod pipe_tests {
         // What a client sees after an answer: the old instance is still closing (busy),
         // then no instance exists (gone), then the game listens again.
         let (open, tries) = opener(vec![busy(), busy(), gone(), gone()]);
-        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(open_when_free(open, PLENTY, PLENTY).unwrap(), 7);
         assert_eq!(tries.get(), 5);
         // A pipe that was only gone is waited for as well.
         let (open, tries) = opener(vec![gone(), gone(), gone()]);
-        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(open_when_free(open, PLENTY, PLENTY).unwrap(), 7);
         assert_eq!(tries.get(), 4);
         // And one that is there is opened once.
         let (open, tries) = opener(vec![]);
-        assert_eq!(open_when_free(open, GONE, BUSY).unwrap(), 7);
+        assert_eq!(open_when_free(open, PLENTY, PLENTY).unwrap(), 7);
         assert_eq!(tries.get(), 1);
     }
 
