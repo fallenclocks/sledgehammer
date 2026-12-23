@@ -12,7 +12,7 @@ pub const FROM_FILE: u64 = 0x3000_0000_0000;
 pub struct File { pub path: String, pub write: bool, pub data: Vec<u8>, pub labels: Vec<L>, pub at: usize, pub opened: u64, pub stack: Vec<u64>, pub written: usize }
 
 #[derive(Default)]
-pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
+pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, folders: Vec<String>, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
 
 fn text(s: &mut Space<'_>, a: u64, wide: bool) -> String {
     let mut o = String::new();
@@ -92,7 +92,7 @@ impl Os {
             }
             "GetFileAttributesExW" => { let p = self.path(s, a, true); let q = p.replace('\\', "/").to_lowercase(); let n = self.files.iter().rev().find(|f| f.write && f.path == p).map(|f| f.data.len()).or_else(|| self.given.iter().find(|g| q.ends_with(&g.0.to_lowercase())).map(|g| g.1.len()));
                 let folder = n.is_none() && !q.rsplit('/').next().is_some_and(|n| n.contains('.')); if n.is_none() && !folder { Self::error(s, 2); c.gpr[RAX] = 0; return Some(()) } let mut v = [0; 36]; v[0] = if folder { 0x10 } else { 0x80 }; v[32..36].copy_from_slice(&(n.unwrap_or(0) as u32).to_le_bytes()); s.write(d, &v); 1 }
-            "CreateDirectoryW" | "CreateDirectoryA" => { Self::error(s, 183); 0 }
+            "CreateDirectoryW" | "CreateDirectoryA" => { let p = self.path(s, a, name.ends_with('W')); if self.folders.contains(&p) { Self::error(s, 183); 0 } else { self.folders.push(p); 1 } }
             "DeleteFileW" | "DeleteFileA" | "MoveFileExW" | "MoveFileW" | "MoveFileA" | "MoveFileExA" | "CopyFileW" | "RemoveDirectoryW" | "ReplaceFileW" => { let w = !name.ends_with('A'); let p = self.path(s, a, w); self.removed.push(format!("{name} {p}")); if name.starts_with("Move") { let q = self.path(s, b, w); if let Some(f) = self.files.iter_mut().rev().find(|f| f.path == p) { f.path = q } } 1 }
             "FindFirstFileW" | "FindFirstFileExW" | "FindFirstFileA" => { Self::error(s, 2); BAD }
             "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => { self.clock += 10_000; s.write(a, &(0x1DB_0000_0000_0000u64 + self.clock).to_le_bytes()); 0 }

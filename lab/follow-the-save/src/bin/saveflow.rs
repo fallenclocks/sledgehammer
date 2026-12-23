@@ -56,7 +56,7 @@ fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
     for l in &used { if *l & label::SET != 0 && *l != label::MANY { writeln!(o, "SET {l:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
     let mut a: Vec<_> = ta.access.iter().collect(); a.sort_by_key(|x| x.0);
     for (at, x) in a { writeln!(o, "A {at:x} {} {} {:x} {:x} {:x} {}", x.size, u8::from(x.float), x.base, x.pointer, x.rip, x.step).unwrap() }
-    for (step, rip, l) in &ta.branches { writeln!(o, "B {step} {rip:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() }
+    if !std::env::args().any(|a| a == "--no-branches") { for (step, rip, l) in &ta.branches { writeln!(o, "B {step} {rip:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
 }
 
 #[cfg(windows)]
@@ -126,6 +126,7 @@ fn main() {
             if let Some(o) = get("--out") { dump(&t, &w, &o) }
         }
         "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),
+        "types" => types(&w, &get("--new").expect("--new out.json of classes-without-rtti"), &get("--base").expect("--base base.json")),
         c => panic!("{c}?"),
     }
     let _ = std::io::stdout().flush();
@@ -183,4 +184,40 @@ fn blind(w: &World<'_>, out: &str, budget: u64, skip: String) {
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     for r in &rows { writeln!(o, "{:x} arg {:x} {} cells {} objects {} bytes {} {:?} steps {} files {}", r.3, r.4, if r.5 { "given" } else { "tried" }, r.0, r.1, r.2, r.6, r.7, r.8).unwrap() }
     eprintln!("{:?}: done", t0.elapsed());
+}
+
+/// Scores recovered classes against a type list that the game itself keeps: engines often give every object a first virtual
+/// function that returns its type. Each table's first function is called with an empty object, and what comes back is kept
+/// when it is a record that points at another such record at a fixed place: its parent.
+fn types(w: &World<'_>, new: &str, base: &str) {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let load = |p: &str| -> serde_json::Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() }; let (n, b) = (load(new), load(base));
+    let pairs = |v: &serde_json::Value| -> Vec<(u64, u64)> { v.as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap())).collect() };
+    let old: Vec<(u64, u64)> = b["vtables"].as_array().unwrap().iter().flat_map(|v| { let c = v["rva"].as_u64().unwrap(); v["base_vtable_hints"].as_array().unwrap().iter().map(move |p| (c, p.as_u64().unwrap())).collect::<Vec<_>>() }).collect();
+    let mut tables: BTreeSet<u64> = n["tables"].as_object().unwrap().keys().map(|k| k.parse().unwrap()).collect(); tables.extend(b["vtables"].as_array().unwrap().iter().map(|v| v["rva"].as_u64().unwrap()));
+    let mut t = Trace::new(w, false); let mut of: BTreeMap<u64, u64> = BTreeMap::new(); let blank = w.scratch_at();
+    for &table in &tables {
+        let Some(f) = w.u64(w.base + table).filter(|f| w.is_function(*f)) else { continue };
+        t.clear(); t.space.write(blank, &(w.base + table).to_le_bytes()); let mut c = t.start(f, [blank, 0, 0, 0]);
+        if t.go(&mut c, 20_000, None, |_, _| {}) != sledgehammer_emu::frozen::End::Returned { continue }
+        let r = c.gpr[0]; if r % 8 != 0 || !w.region(r).is_some_and(|x| x.writable) || w.is_library(r) { continue }
+        of.insert(table, r);
+    }
+    let records: BTreeSet<u64> = of.values().copied().collect();
+    let votes: Vec<(usize, usize, u64)> = (0..32u64).map(|i| (records.iter().filter(|r| w.u64(**r + i * 8).is_some_and(|p| p != **r && records.contains(&p))).count(), records.iter().filter(|r| w.u64(**r + i * 8) == Some(0)).count(), i * 8)).collect();
+    let best = votes.iter().max().unwrap(); println!("{} tables, {} give a record, {} different records; parent at +{:x} ({} records, {} empty there); next best {:?}", tables.len(), of.len(), records.len(), best.2, best.0, best.1, { let mut v = votes.clone(); v.sort(); v.reverse(); v[1] });
+    let at = best.2; let up = |r: u64| w.u64(r + at).filter(|p| *p != 0);
+    let line = |r: u64| { let mut v = vec![r]; while let Some(p) = up(*v.last().unwrap()) { if v.contains(&p) || v.len() > 60 { break } v.push(p) } v };
+    // a record is a type when its line ends where most lines end
+    let mut roots: HashMap<u64, usize> = HashMap::new(); for r in &records { *roots.entry(*line(*r).last().unwrap()).or_default() += 1 } let mut top: Vec<_> = roots.iter().map(|(a, b)| (*b, *a)).collect(); top.sort(); top.reverse(); println!("lines end at {:?}", top.iter().take(5).map(|x| x.0).collect::<Vec<_>>());
+    let good: BTreeSet<u64> = top.iter().filter(|x| x.0 >= 5).map(|x| x.1).collect(); let ty = |t: u64| of.get(&t).copied().filter(|r| good.contains(line(*r).last().unwrap()));
+    println!("{} tables belong to {} types", tables.iter().filter(|t| ty(**t).is_some()).count(), tables.iter().filter_map(|t| ty(*t)).collect::<BTreeSet<_>>().len());
+    for (name, list) in [("new", pairs(&n["pairs"])), ("new, by write order only", pairs(&n["byorder"])), ("today", old)] {
+        let mut c = [0usize; 7]; let mut hasparent: BTreeSet<u64> = BTreeSet::new();
+        for (a, p) in &list {
+            let (Some(x), Some(y)) = (ty(*a), ty(*p)) else { c[6] += 1; continue }; let l = line(x);
+            let k = if x == y { 0 } else if l.get(1) == Some(&y) { 1 } else if l.contains(&y) { 2 } else if line(y).contains(&x) { 3 } else { 4 }; c[k] += 1; if k < 3 { hasparent.insert(x); }
+        }
+        println!("{name}: {} pairs: same type {}, direct parent {}, further ancestor {}, reversed {}, wrong {}; {} not in the game's list; {} types with a right pair", list.len(), c[0], c[1], c[2], c[3], c[4], c[6], hasparent.len());
+    }
 }

@@ -164,12 +164,12 @@ impl<'w> Trace<'w> {
                     if self.back(c).is_none() { break End::Fault }
                     continue;
                 }
-                if away.is_none() { away = Some(Away { cpu: c.clone(), since: steps, name: c.rip }) }
+                if away.is_none() { away = Some(Away { cpu: c.clone(), since: self.steps + steps, name: c.rip }) }
             }
             // a thread that spins, or that runs very long, lets the others go on
             if self.team.as_ref().is_some_and(|t| t.pauses > 200 || self.steps + steps - t.since > 20_000_000) && !self.switch(c, &mut away, Wait::Run, self.steps + steps) { self.stopped = "nobody goes on".into(); break End::Returned }
             let at = c.rip;
-            let stuck = away.as_ref().is_some_and(|a| steps - a.since > self.max_away);
+            let stuck = away.as_ref().is_some_and(|a| self.steps + steps - a.since > self.max_away);
             let ins = if stuck { None } else { self.fetch(at) };
             let stop = match ins {
                 Some(i) => {

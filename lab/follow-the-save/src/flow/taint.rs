@@ -149,7 +149,7 @@ impl<'w> Taint<'w> {
     }
     fn branch(&mut self, ins: &Instruction) {
         let l = self.labels.value(self.flags, self.w);
-        if l != 0 { self.branches.push((self.step, ins.ip(), l)) }
+        if l != 0 && self.branches.len() < 30_000_000 { self.branches.push((self.step, ins.ip(), l)) }
     }
 
     /// Follows `ins`, which `cpu` is about to run.
