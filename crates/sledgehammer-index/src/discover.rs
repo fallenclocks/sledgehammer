@@ -13,6 +13,8 @@
 //!   anchored on a unique string used once inside the function, and the shortest
 //!   unique byte pattern at the start. Each proposal is resolved against the image
 //!   before it is returned, so a proposal never points anywhere else.
+//! * [`propose_data_signatures`] does the same for a global, from the instructions that
+//!   refer to it, and [`globals_used_by`] lists the globals of one function.
 //! * [`self_check`] runs that pipeline on a deterministic sample of the EXE's own
 //!   strings, to prove the tools work on a new game before anyone needs them.
 //!
@@ -346,6 +348,16 @@ const LOOKALIKE_BYTES: usize = 2;
 /// [`LOOKALIKE_BYTES`] fixed bytes different. Such a pattern is unique today only because
 /// of a field offset or a constant, which a game update can change on both sides.
 fn has_lookalike(image: &PeImage<'_>, pattern: &BytePattern, target: Rva) -> bool {
+    has_lookalike_unless(image, pattern, target, |_| false)
+}
+
+/// Like [`has_lookalike`], and ignores the places that `harmless` accepts.
+fn has_lookalike_unless(
+    image: &PeImage<'_>,
+    pattern: &BytePattern,
+    target: Rva,
+    harmless: impl Fn(Rva) -> bool,
+) -> bool {
     let fixed: Vec<(usize, u8)> = pattern
         .bytes()
         .iter()
@@ -376,7 +388,8 @@ fn has_lookalike(image: &PeImage<'_>, pattern: &BytePattern, target: Rva) -> boo
                     .iter()
                     .any(|&(i, pair)| u16::from_le_bytes([w[i], w[i + 1]]) == pair)
             });
-            possible && section.virtual_address + at as u32 != target.0 && near(w)
+            let rva = Rva(section.virtual_address + at as u32);
+            possible && rva != target && near(w) && !harmless(rva)
         })
     })
 }
@@ -608,6 +621,341 @@ fn instructions_before(image: &PeImage<'_>, insn: Rva) -> Vec<u32> {
     }
     out
 }
+
+/// Most instructions that refer to one global that [`propose_data_signatures`] tries.
+/// Checking one pattern scans all code, and a common global has thousands of users.
+const MAX_GLOBAL_REFS: usize = 24;
+
+/// Longest instruction part before a displacement: prefixes, opcode and `ModRM`.
+const MAX_DISP_OFFSET: u32 = 11;
+
+/// An instruction with a RIP-relative operand.
+#[derive(Debug, Clone, Copy)]
+struct RipInsn {
+    insn: Rva,
+    len: u8,
+    disp_at: u8,
+    target: u32,
+}
+
+/// The RIP-relative operand of the instruction that starts `code`, which is at `insn`.
+fn rip_operand(code: &[u8], insn: Rva) -> Option<RipInsn> {
+    let decoded = decode_insn(code)?;
+    let mem = decoded.memory.filter(|m| m.rip_relative)?;
+    let target = i64::from(insn.0) + i64::from(decoded.len) + i64::from(mem.disp);
+    Some(RipInsn {
+        insn,
+        len: decoded.len,
+        disp_at: mem.disp_offset,
+        target: u32::try_from(target).ok()?,
+    })
+}
+
+/// Places in the code whose next four bytes could be a RIP-relative displacement to
+/// `global`, allowing for an immediate after it. Not checked against instructions yet.
+fn displacements_to(image: &PeImage<'_>, global: Rva) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (section, bytes) in image.code_sections() {
+        for (i, w) in bytes.windows(4).enumerate() {
+            let at = i64::from(section.virtual_address) + i as i64;
+            let disp = i64::from(i32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            // What is left between the displacement and the next instruction.
+            if matches!(i64::from(global.0) - at - 4 - disp, 0 | 1 | 2 | 4) {
+                out.push(at as u32);
+            }
+        }
+    }
+    out
+}
+
+/// The instruction that holds the displacement at `disp`, if it refers to `global`.
+///
+/// Inside a function with unwind data it must start where decoding from the function start
+/// puts an instruction. Without unwind data the longest instruction that fits is taken.
+fn instruction_with_disp(image: &PeImage<'_>, disp: u32, global: Rva) -> Option<RipInsn> {
+    let starts = image.runtime_function_for(disp).map(|chunk| {
+        instruction_starts(image, chunk.begin, disp)
+            .into_iter()
+            .map(|s| chunk.begin + s)
+            .collect::<Vec<u32>>()
+    });
+    (1..=MAX_DISP_OFFSET.min(disp)).rev().find_map(|before| {
+        let insn = disp - before;
+        if starts
+            .as_ref()
+            .is_some_and(|s| s.binary_search(&insn).is_err())
+        {
+            return None;
+        }
+        let found = rip_operand(code_at(image, insn)?, Rva(insn))?;
+        (u32::from(found.disp_at) == before && found.target == global.0).then_some(found)
+    })
+}
+
+/// Up to one instruction's worth of bytes at `rva`, fewer at the end of the section.
+fn code_at<'a>(image: &PeImage<'a>, rva: u32) -> Option<&'a [u8]> {
+    (1..=MAX_INSN_LEN)
+        .rev()
+        .find_map(|len| image.read(Rva(rva), len))
+}
+
+/// Tells apart the functions that hold two instructions. Without unwind data the padding
+/// before the code stands in for the function start.
+fn function_key(image: &PeImage<'_>, insn: u32) -> u32 {
+    if let Some(f) = image.function_start(insn) {
+        return f.0;
+    }
+    (1..=256)
+        .take_while(|&back| back <= insn)
+        .map(|back| insn - back)
+        .find(|&at| image.read(Rva(at), 1).is_none_or(|b| b == [0xCC]))
+        .map_or(insn, |at| at + 1)
+}
+
+/// A checked pattern for a global.
+struct DataPattern {
+    signature: Signature,
+    note: String,
+    function: u32,
+    /// First byte of the pattern and the byte after it.
+    span: (u32, u32),
+    lookalike: bool,
+}
+
+/// The shortest unique pattern that covers the instruction `r` and follows its operand. It
+/// starts at the instruction or up to about 32 bytes before it. One without a look-alike is
+/// preferred, then one that does not run into the next function, which an update can change
+/// or move away. A near-copy that refers to the same global is harmless.
+fn data_pattern(image: &PeImage<'_>, r: RipInsn) -> Option<DataPattern> {
+    let rip = serde_json::json!({ "disp_at": r.disp_at, "insn_len": r.len });
+    let end = image.runtime_function_for(r.insn.0).map(|f| f.end);
+    let (mut fallback, mut beyond) = (None, None);
+    for back in instructions_before(image, r.insn) {
+        let start = Rva(r.insn.0 - back);
+        for len in PATTERN_LENGTHS {
+            // The pattern must reach the operand: a change between the two would otherwise
+            // make some other bytes the displacement.
+            if len < (back + u32::from(r.len)) as usize {
+                continue;
+            }
+            let Some(code) = image.read(start, len) else {
+                break;
+            };
+            let text = wildcard_pattern(code);
+            if text.split(' ').filter(|p| *p != "??").count() < 8 {
+                continue;
+            }
+            let Ok(signature) = serde_json::from_value::<Signature>(serde_json::json!({
+                "kind": "pattern", "pattern": text, "offset": back, "rip": rip,
+            })) else {
+                continue;
+            };
+            if signature.resolve(image) != Ok(Rva(r.target)) {
+                continue;
+            }
+            let Signature::Pattern { pattern, .. } = &signature else {
+                continue;
+            };
+            let same_global = |at: Rva| {
+                let insn = Rva(at.0 + back);
+                code_at(image, insn.0)
+                    .and_then(|code| rip_operand(code, insn))
+                    .is_some_and(|o| o.target == r.target && o.disp_at == r.disp_at)
+            };
+            let lookalike = has_lookalike_unless(image, pattern, start, same_global);
+            let found = DataPattern {
+                note: if back == 0 {
+                    format!("{len} bytes at {}, which refers to the global", r.insn)
+                } else {
+                    format!(
+                        "{len} bytes that start {back} bytes before {}, which refers to the global",
+                        r.insn
+                    )
+                },
+                span: (start.0, start.0 + pattern.len() as u32),
+                function: function_key(image, r.insn.0),
+                signature,
+                lookalike,
+            };
+            if lookalike {
+                fallback.get_or_insert(found);
+            } else if end.is_some_and(|end| found.span.1 > end) {
+                beyond.get_or_insert(found);
+                break;
+            } else {
+                return Some(found);
+            }
+        }
+    }
+    beyond.or(fallback)
+}
+
+/// Proposes signatures that resolve to the global (or other data) at `global`, from the
+/// instructions that refer to it.
+///
+/// Returns up to two patterns, from two different functions when possible, each with a `rip`
+/// operand to follow. With two, an update that sends one of them to another global makes the
+/// anchor refuse instead of returning the wrong address. The strings are notes for the user,
+/// as in [`propose_signatures`].
+#[must_use]
+pub fn propose_data_signatures(image: &PeImage<'_>, global: Rva) -> (Vec<Proposal>, Vec<String>) {
+    let refuse = |why: String| (Vec::new(), vec![why]);
+    if image.is_code(u64::from(global.0)) {
+        return refuse(format!("{global} is in an executable section, not data"));
+    }
+    if image.section_for(u64::from(global.0)).is_none() {
+        return refuse(format!("{global} is not in any section"));
+    }
+    let places = displacements_to(image, global);
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    let mut order: Vec<(usize, u32)> = places
+        .iter()
+        .map(|&at| {
+            let nth = seen.entry(function_key(image, at)).or_default();
+            *nth += 1;
+            (*nth, at)
+        })
+        .collect();
+    // One instruction from each function first, then the second ones, and so on.
+    order.sort_unstable();
+
+    let mut refs = 0;
+    let mut clean: Vec<DataPattern> = Vec::new();
+    let mut risky: Vec<DataPattern> = Vec::new();
+    let two_functions = |found: &[DataPattern]| {
+        found
+            .first()
+            .is_some_and(|a| found.iter().any(|b| b.function != a.function))
+    };
+    for r in spread(&order, seen.len())
+        .filter_map(|at| instruction_with_disp(image, at, global))
+        .take(MAX_GLOBAL_REFS)
+    {
+        refs += 1;
+        if let Some(found) = data_pattern(image, r) {
+            if found.lookalike {
+                risky.push(found);
+            } else {
+                clean.push(found);
+            }
+        }
+        if two_functions(&clean) {
+            break;
+        }
+    }
+    if refs == 0 {
+        return refuse(format!("no instruction refers to {global}"));
+    }
+    let mut notes = Vec::new();
+    // A pattern with a look-alike never joins a clean one: when the clean one stops
+    // matching, the other could answer alone.
+    let mut found = if clean.is_empty() { risky } else { clean };
+    if found.is_empty() {
+        return refuse(format!(
+            "no unique pattern at the {refs} instructions tried that refer to {global}"
+        ));
+    }
+    if found[0].lookalike {
+        notes.push(LOOKALIKE_NOTE.to_owned());
+    }
+    let first = found.remove(0);
+    let apart = |b: &DataPattern| b.span.0 >= first.span.1 || b.span.1 <= first.span.0;
+    let second = found
+        .iter()
+        .position(|b| b.function != first.function)
+        .or_else(|| found.iter().position(apart))
+        .map(|k| found.swap_remove(k));
+    if second.is_none() {
+        notes.push(
+            "only one signature was found, so nothing checks it after a game update".to_owned(),
+        );
+    }
+    let proposals = std::iter::once(first)
+        .chain(second)
+        .map(|p| Proposal {
+            signature: p.signature,
+            note: p.note,
+        })
+        .collect();
+    (proposals, notes)
+}
+
+/// The places to try, in order. The first `functions` of `order` are one per function; when
+/// that is more than can be tried, takes them from all over the code, because near-copies of
+/// a function usually sit together.
+fn spread(order: &[(usize, u32)], functions: usize) -> impl Iterator<Item = u32> + '_ {
+    let step = (functions / MAX_GLOBAL_REFS).max(1);
+    let (firsts, rest) = order.split_at(functions);
+    (0..step)
+        .flat_map(move |from| firsts.iter().skip(from).step_by(step))
+        .chain(rest)
+        .map(|&(_, at)| at)
+}
+
+/// A global that a function uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GlobalUse {
+    /// RVA of the instruction.
+    pub insn: Rva,
+    /// RVA of the global.
+    pub global: Rva,
+    /// `true` for `mov r64, [rip+X]`, which is how code loads a pointer kept in a global.
+    pub loads_pointer: bool,
+}
+
+/// Every instruction of the function at (or around) `function` that refers to a writable
+/// data section, in address order. Constants, strings and the import table are read-only
+/// and are left out. [`propose_data_signatures`] turns a `global` into signatures.
+#[must_use]
+pub fn globals_used_by(image: &PeImage<'_>, function: Rva) -> Vec<GlobalUse> {
+    let mut out = Vec::new();
+    let mut look = |rva: u32| -> Option<()> {
+        let r = rip_operand(code_at(image, rva)?, Rva(rva))?;
+        let section = image.section_for(u64::from(r.target))?;
+        if !section.is_executable() && section.characteristics & SCN_MEM_WRITE != 0 {
+            let head = image.read(r.insn, 3)?;
+            out.push(GlobalUse {
+                insn: r.insn,
+                global: Rva(r.target),
+                loads_pointer: matches!(head, [0x48..=0x4F, 0x8B, modrm] if modrm & 0xC7 == 0x05),
+            });
+        }
+        Some(())
+    };
+    if let Some(start) = image.function_start(function.0) {
+        for range in image.function_ranges(start) {
+            for at in instruction_starts(image, range.begin, range.end) {
+                look(range.begin + at);
+            }
+        }
+        return out;
+    }
+    // A leaf function has no unwind data: read on until it first returns or jumps away.
+    let mut at = function.0;
+    while at - function.0 < MAX_LEAF_LEN && image.runtime_function_for(at).is_none() {
+        if !image.is_code(u64::from(at)) {
+            break;
+        }
+        let Some(code) = code_at(image, at) else {
+            break;
+        };
+        let Some(insn) = decode_insn(code) else {
+            break;
+        };
+        look(at);
+        if matches!(code[0], 0xC2 | 0xC3 | 0xCC | 0xE9 | 0xEB) {
+            break;
+        }
+        at += u32::from(insn.len);
+    }
+    out
+}
+
+/// Most bytes of a function without unwind data that [`globals_used_by`] reads.
+const MAX_LEAF_LEN: u32 = 0x400;
+
+/// `IMAGE_SCN_MEM_WRITE`.
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 /// A vtable and its slot targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1126,5 +1474,241 @@ mod field_tests {
             Some((2, 1))
         );
         assert!(propose_field_signature(&image, insn, 0x999).is_err());
+    }
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+    use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
+
+    /// A piece of test code.
+    enum Op {
+        Raw(&'static [u8]),
+        /// Bytes up to a RIP-relative displacement, its target, and the immediate after it.
+        Rip(&'static [u8], u32, &'static [u8]),
+    }
+    use Op::{Raw, Rip};
+
+    /// `.data`, where the test globals live.
+    fn global(at: u32) -> u32 {
+        section_rva(3) + at
+    }
+
+    /// An image with a function every 0x80 bytes. `unwind` gives them unwind data.
+    fn image_file(functions: &[Vec<Op>], unwind: bool) -> Vec<u8> {
+        let (text_rva, rdata_rva) = (section_rva(0), section_rva(1));
+        let mut text = Blob::code(text_rva, 0x1000);
+        let mut rdata = Blob::data(rdata_rva, 0x100);
+        rdata.put(0, &[1, 0, 0, 0]);
+        let mut pdata = Blob::data(section_rva(2), 0x200);
+        for (k, ops) in functions.iter().enumerate() {
+            let start = 0x40 + k * 0x80;
+            let mut at = start;
+            for op in ops {
+                match op {
+                    Raw(bytes) => {
+                        text.put(at, bytes);
+                        at += bytes.len();
+                    }
+                    Rip(head, target, tail) => {
+                        let end = at + head.len() + 4 + tail.len();
+                        let disp = i64::from(*target) - (i64::from(text_rva) + end as i64);
+                        text.put(at, head);
+                        text.put(at + head.len(), &(disp as i32).to_le_bytes());
+                        text.put(at + head.len() + 4, tail);
+                        at = end;
+                    }
+                }
+            }
+            pdata.put_u32(k * 12, text_rva + start as u32);
+            pdata.put_u32(k * 12 + 4, text_rva + at as u32);
+            pdata.put_u32(k * 12 + 8, rdata_rva);
+        }
+        let table = if unwind {
+            functions.len() as u32 * 12
+        } else {
+            0
+        };
+        PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .section(".pdata", SCN_RDATA, pdata.bytes)
+            .section(".data", SCN_DATA, vec![0; 0x200])
+            .data_directory(3, section_rva(2), table)
+            .build_file()
+    }
+
+    const PROLOGUE: Op = Raw(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20]);
+    const LOAD: &[u8] = &[0x48, 0x8B, 0x05];
+
+    /// Reads `target` through a pointer load, with `tail` after it.
+    fn reader(target: u32, tail: &'static [u8]) -> Vec<Op> {
+        vec![PROLOGUE, Rip(LOAD, target, &[]), Raw(tail)]
+    }
+
+    const TAIL_A: &[u8] = &[
+        0x48, 0x85, 0xC0, 0x74, 0x09, 0xF3, 0x0F, 0x10, 0x80, 0x30, 0x01, 0, 0, 0xC3,
+    ];
+    const TAIL_B: &[u8] = &[
+        0x8B, 0x88, 0x44, 0x02, 0, 0, 0x03, 0xCA, 0x89, 0x88, 0x44, 0x02, 0, 0, 0xC3,
+    ];
+
+    fn pattern_parts(p: &Proposal) -> (i32, u8, u8) {
+        let Signature::Pattern {
+            offset,
+            rip: Some(rip),
+            ..
+        } = &p.signature
+        else {
+            panic!("{p:?}")
+        };
+        (*offset, rip.disp_at, rip.insn_len)
+    }
+
+    #[test]
+    fn a_global_gets_one_signature_from_each_of_two_functions() {
+        let g = global(0x40);
+        let file = image_file(&[reader(g, TAIL_A), reader(g, TAIL_B)], true);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let (proposals, notes) = propose_data_signatures(&image, Rva(g));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(proposals.len(), 2);
+        let functions: HashSet<u32> = proposals
+            .iter()
+            .map(|p| {
+                assert_eq!(p.signature.resolve(&image), Ok(Rva(g)));
+                let at = p.signature.anchor(&image).unwrap().unwrap();
+                image.function_start(at.0).unwrap().0
+            })
+            .collect();
+        assert_eq!(functions.len(), 2);
+
+        // An update moves the code and the global: both still find it.
+        let g = global(0x90);
+        let moved = image_file(
+            &[
+                reader(global(0x10), &[0x90, 0xC3]),
+                reader(g, TAIL_B),
+                reader(g, TAIL_A),
+            ],
+            true,
+        );
+        let moved = PeImage::from_file_bytes(&moved).unwrap();
+        for p in &proposals {
+            assert_eq!(p.signature.resolve(&moved), Ok(Rva(g)));
+        }
+    }
+
+    #[test]
+    fn an_immediate_after_the_displacement_counts_as_part_of_the_instruction() {
+        let g = global(0x44);
+        // cmp dword [rip+X], 7
+        let function = vec![PROLOGUE, Rip(&[0x83, 0x3D], g, &[0x07]), Raw(TAIL_A)];
+        for unwind in [true, false] {
+            let file = image_file(std::slice::from_ref(&function), unwind);
+            let image = PeImage::from_file_bytes(&file).unwrap();
+            let (proposals, _) = propose_data_signatures(&image, Rva(g));
+            assert_eq!(proposals.len(), 1);
+            let (_, disp_at, insn_len) = pattern_parts(&proposals[0]);
+            assert_eq!((disp_at, insn_len), (2, 7));
+            assert_eq!(proposals[0].signature.resolve(&image), Ok(Rva(g)));
+        }
+    }
+
+    #[test]
+    fn a_pattern_can_start_before_the_instruction() {
+        // Readers that are the same from the load up to the next function's load, so only
+        // what comes before tells the first one apart.
+        let (g, other) = (global(0x40), global(0x48));
+        let read = |first: &'static [u8], target| {
+            vec![PROLOGUE, Raw(first), Rip(LOAD, target, &[]), Raw(&[0xC3])]
+        };
+        let file = image_file(
+            &[
+                read(&[0xBA, 0x11, 0x22, 0x33, 0x44], g),
+                read(&[0xBA, 0x55, 0x66, 0x77, 0x08], other),
+                read(&[0xBA, 0x55, 0x66, 0x77, 0x08], other),
+            ],
+            true,
+        );
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let (proposals, notes) = propose_data_signatures(&image, Rva(g));
+        assert_eq!(proposals.len(), 1, "{notes:?}");
+        let (offset, disp_at, insn_len) = pattern_parts(&proposals[0]);
+        assert!((8..=32).contains(&offset), "{offset}");
+        assert_eq!((disp_at, insn_len), (3, 7));
+        assert_eq!(proposals[0].signature.resolve(&image), Ok(Rva(g)));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("only one signature"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_near_copy_is_a_problem_only_when_it_reads_another_global() {
+        const ONE: &[u8] = &[0x8B, 0x88, 0x40, 0x02, 0, 0, 0x03, 0xCA, 0xC3];
+        const TWO: &[u8] = &[0x8B, 0x88, 0x48, 0x02, 0, 0, 0x03, 0xCA, 0xC3];
+        let g = global(0x40);
+        for (target, risky) in [(g, false), (global(0x48), true)] {
+            let file = image_file(
+                &[reader(g, ONE), reader(target, TWO), reader(target, TWO)],
+                true,
+            );
+            let image = PeImage::from_file_bytes(&file).unwrap();
+            let (proposals, notes) = propose_data_signatures(&image, Rva(g));
+            assert!(!proposals.is_empty(), "{notes:?}");
+            assert_eq!(notes.iter().any(|n| n == LOOKALIKE_NOTE), risky);
+        }
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_referenced_global() {
+        let file = image_file(&[reader(global(0x40), TAIL_A)], true);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        for (rva, why) in [
+            (global(0x80), "no instruction refers to"),
+            (section_rva(0) + 0x40, "executable section"),
+            (section_rva(5), "not in any section"),
+        ] {
+            let (proposals, notes) = propose_data_signatures(&image, Rva(rva));
+            assert!(proposals.is_empty());
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains(why), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn lists_the_globals_of_one_function() {
+        let (a, b, constant) = (global(0x40), global(0x50), section_rva(1) + 0x40);
+        let functions = [
+            reader(global(0x60), TAIL_B),
+            vec![
+                PROLOGUE,
+                Rip(LOAD, a, &[]),
+                // movss xmm0, [constant]; cmp byte [b], 1
+                Rip(&[0xF3, 0x0F, 0x10, 0x05], constant, &[]),
+                Rip(&[0x80, 0x3D], b, &[0x01]),
+                Raw(TAIL_A),
+            ],
+        ];
+        let start = section_rva(0) + 0xC0;
+        for unwind in [true, false] {
+            let file = image_file(&functions, unwind);
+            let image = PeImage::from_file_bytes(&file).unwrap();
+            assert_eq!(
+                globals_used_by(&image, Rva(start)),
+                [
+                    GlobalUse {
+                        insn: Rva(start + 10),
+                        global: Rva(a),
+                        loads_pointer: true
+                    },
+                    GlobalUse {
+                        insn: Rva(start + 25),
+                        global: Rva(b),
+                        loads_pointer: false
+                    },
+                ]
+            );
+        }
     }
 }
