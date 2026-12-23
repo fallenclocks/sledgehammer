@@ -206,6 +206,7 @@ const fn signature_row(sig: &Signature) -> Evidence {
     match sig {
         Signature::StringRef { .. } => Evidence::Strings,
         Signature::VtableSlot { .. } => Evidence::RttiSlot,
+        Signature::RegisteredName { .. } => Evidence::EngineKey,
         _ => Evidence::CodeShape,
     }
 }

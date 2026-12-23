@@ -19,7 +19,8 @@
 //!
 //! Signature kinds: unique byte [patterns](sig::Signature::Pattern), the code that
 //! references a unique [string](sig::Signature::StringRef), a [vtable
-//! slot](sig::Signature::VtableSlot) found through MSVC RTTI, and the displacement of an
+//! slot](sig::Signature::VtableSlot) found through MSVC RTTI, the [name](registered) the
+//! game registers a function under, and the displacement of an
 //! instruction that reads a field ([`FieldDisp`](sig::Signature::FieldDisp) or the
 //! instruction-decoded [`FieldInsn`](sig::Signature::FieldInsn)). [`rtti`] enumerates
 //! every RTTI class in an image, which is how an explorer browses an undocumented engine.
@@ -45,6 +46,7 @@ pub mod package;
 pub mod pattern;
 pub mod pe;
 pub mod pe_imports;
+pub mod registered;
 pub mod resolver;
 pub mod rtti;
 pub mod runtime_table;
@@ -71,6 +73,7 @@ pub use pe_imports::{
     parse_pe64_imports_from_file_bytes, parse_pe64_imports_from_mapped_image, PeImportEntry,
     PeImportSlot, PeImportTable,
 };
+pub use registered::{RegistryKey, RegistryVia};
 pub use resolver::{
     missing_ids, resolve, resolve_with_holds, resolve_with_policy, resolve_with_stats, scan_anchor,
     scan_id, CacheFile, DomainLookupError, DomainQuarantine, Resolution, ResolutionHolds,

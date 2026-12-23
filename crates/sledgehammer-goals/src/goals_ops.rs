@@ -3394,7 +3394,22 @@ pub fn synthesize_candidate_signatures(
                 }
             }
 
-            // 3. Mine a primary RTTI VtableSlot if this function sits in a known RTTI vtable.
+            // 3. Use the name the game registers this function under, if it does.
+            let has_registered = out
+                .iter()
+                .any(|s| matches!(s, Signature::RegisteredName { .. }));
+            if let Some(idx) = index.filter(|_| !has_registered) {
+                let proposals = sledgehammer_index::registered::propose_registered(
+                    image,
+                    &idx.harvest.catalog,
+                    &[target],
+                );
+                if let Some(p) = proposals.into_iter().flatten().next() {
+                    push_verified(&mut out, p.signature);
+                }
+            }
+
+            // 4. Mine a primary RTTI VtableSlot if this function sits in a known RTTI vtable.
             let has_vtable = out
                 .iter()
                 .any(|s| matches!(s, Signature::VtableSlot { .. }));
@@ -3424,7 +3439,7 @@ pub fn synthesize_candidate_signatures(
                 }
             }
 
-            // 4. Synthesize a unique masked byte pattern (prologue or interior window).
+            // 5. Synthesize a unique masked byte pattern (prologue or interior window).
             let has_pattern = out.iter().any(|s| matches!(s, Signature::Pattern { .. }));
             if !has_pattern {
                 if let Ok((sig, _, _)) =
@@ -3478,6 +3493,7 @@ fn signature_kind_name(sig: &Signature) -> &'static str {
         Signature::VtableSlot { .. } => "vtable_slot",
         Signature::FieldDisp { .. } => "field_disp",
         Signature::FieldInsn { .. } => "field_insn",
+        Signature::RegisteredName { .. } => "registered_name",
     }
 }
 

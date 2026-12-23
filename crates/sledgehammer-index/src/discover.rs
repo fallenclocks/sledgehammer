@@ -1113,7 +1113,8 @@ pub fn self_check(image: &PeImage<'_>, samples: usize) -> SelfCheckReport {
                 }
                 Signature::VtableSlot { .. }
                 | Signature::FieldDisp { .. }
-                | Signature::FieldInsn { .. } => {}
+                | Signature::FieldInsn { .. }
+                | Signature::RegisteredName { .. } => {}
             }
         }
         if sref {

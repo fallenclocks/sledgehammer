@@ -26,6 +26,7 @@ use crate::cfg::FunctionIndex;
 use crate::discover::{self, CodeRef, StringHit};
 use crate::locator_review::check_locators;
 use crate::object_graph::ClassHierarchy;
+use crate::registered::propose_registered;
 
 /// Maximum number of independent accessing-function `FieldInsn` locators emitted
 /// for a single field offset anchor.
@@ -296,6 +297,7 @@ pub struct SynthesisIndex {
     method_to_vtable_hits: HashMap<u32, Vec<(String, String, u32)>>,
     function_string_refs: HashMap<u32, Vec<(String, Rva)>>,
     unowned_string_refs: Vec<(String, Rva)>,
+    registered: HashMap<u32, Signature>,
 }
 
 impl SynthesisIndex {
@@ -399,8 +401,30 @@ impl SynthesisIndex {
             method_to_vtable_hits,
             function_string_refs,
             unowned_string_refs,
+            registered: registered_signatures(image, catalog),
         }
     }
+
+    /// The signature that finds the function by the name the game registers it under.
+    #[must_use]
+    pub fn registered(&self, function: Rva) -> Option<&Signature> {
+        self.registered.get(&function.0)
+    }
+}
+
+/// One [`Signature::RegisteredName`] for every function that a list of `catalog` names.
+fn registered_signatures(image: &PeImage<'_>, catalog: &Catalog) -> HashMap<u32, Signature> {
+    let functions: BTreeSet<Rva> = catalog
+        .registries
+        .iter()
+        .flat_map(|r| r.entries.iter().map(|e| e.target))
+        .collect();
+    let functions: Vec<Rva> = functions.into_iter().collect();
+    propose_registered(image, catalog, &functions)
+        .into_iter()
+        .zip(functions)
+        .filter_map(|(found, f)| Some((f.0, found.into_iter().next()?.signature)))
+        .collect()
 }
 
 /// Request to synthesize multi-locator signatures for one anchor inside a draft table.
@@ -460,6 +484,7 @@ enum AnchorMechanism {
     StringRef,
     Pattern,
     FieldDisp,
+    RegisteredName,
 }
 
 fn signature_mechanism(sig: &Signature) -> AnchorMechanism {
@@ -468,6 +493,7 @@ fn signature_mechanism(sig: &Signature) -> AnchorMechanism {
         Signature::StringRef { .. } => AnchorMechanism::StringRef,
         Signature::Pattern { .. } => AnchorMechanism::Pattern,
         Signature::FieldDisp { .. } => AnchorMechanism::FieldDisp,
+        Signature::RegisteredName { .. } => AnchorMechanism::RegisteredName,
         Signature::FieldInsn {
             type_name, string, ..
         } => {
@@ -698,7 +724,8 @@ fn propose_function_pattern(image: &PeImage<'_>, target_rva: Rva) -> Option<Sign
     None
 }
 
-/// Synthesizes up to 3 orthogonal signatures (`VtableSlot`, `StringRef`, `Pattern`)
+/// Synthesizes up to 4 orthogonal signatures (`RegisteredName`, `VtableSlot`, `StringRef`,
+/// `Pattern`)
 /// for the function at `target_rva`.
 ///
 /// Always validates the returned signature list through
@@ -739,6 +766,13 @@ pub fn synthesize_function_locators_indexed(
 
     let mut signatures = Vec::new();
     let mut warnings = Vec::new();
+
+    if let Some(sig) = index.registered(target_rva) {
+        let only = std::slice::from_ref(sig);
+        if check_locators(image, TargetKind::Function, target_rva, only).is_ok() {
+            signatures.push(sig.clone());
+        }
+    }
 
     match find_unique_vtable_slot_indexed(image, index, target_rva) {
         Ok(Some((type_name, slot))) => {

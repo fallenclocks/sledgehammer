@@ -1471,6 +1471,13 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             let anchors = self.anchor_hits(new_start, new_end);
             let (proposals, notes) = discover::propose_signatures(self.new, c.target, &anchors);
             c.signatures = proposals.into_iter().map(|p| p.signature).collect();
+            // A registered name that still leads here stays the best way to find it.
+            let named = entry
+                .signatures
+                .iter()
+                .filter(|s| matches!(s, Signature::RegisteredName { .. }))
+                .filter(|s| s.resolve(self.new) == Ok(c.target));
+            c.signatures.splice(0..0, named.cloned());
             c.notes = notes.into_iter().map(|n| scrub(&n)).collect();
             if c.signatures.is_empty() && c.notes.is_empty() {
                 c.notes

@@ -1284,6 +1284,15 @@ fn p4_cli_synth_locators_and_patch_diff_end_to_end() {
     assert_eq!(field_json["orthogonal_kinds"], 2);
     assert_eq!(field_json["signatures"].as_array().unwrap().len(), 2);
 
+    // A name that no list in the EXE registers, and two targets at once, exit 1.
+    for extra in [
+        &["--name", "NoSuchName"][..],
+        &["--name", "x", "--function", &fn_arg],
+    ] {
+        let args = [&["synth-locators", "--exe", exe1.to_str().unwrap()], extra].concat();
+        assert_eq!(run_cli(&args).0, 1);
+    }
+
     // Invalid synth-locators usage exits 1.
     assert_eq!(
         run_cli(&[

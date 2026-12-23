@@ -327,6 +327,9 @@ pub fn auto_bind(
     let mut bound_registries = Vec::new();
     for item in pending_registries {
         let mut signatures = Vec::new();
+        if let Some(named) = index.registered(item.rva) {
+            signatures.push(named.clone());
+        }
         if let Some(sref) = string_sigs_by_rva.get(&item.rva.0) {
             signatures.push(sref.clone());
         }
