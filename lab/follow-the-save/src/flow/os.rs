@@ -12,7 +12,7 @@ pub const FROM_FILE: u64 = 0x3000_0000_0000;
 pub struct File { pub path: String, pub write: bool, pub data: Vec<u8>, pub labels: Vec<L>, pub at: usize, pub opened: u64, pub stack: Vec<u64>, pub written: usize }
 
 #[derive(Default)]
-pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, /** The game's own crash report has started. */ pub crashed: bool, folders: Vec<String>, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
+pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, asked: u64, /** Instructions of earlier parts of this run. */ pub steps_before: u64, /** The game's own crash report has started. */ pub crashed: bool, folders: Vec<String>, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
 
 fn text(s: &mut Space<'_>, a: u64, wide: bool) -> String {
     let mut o = String::new();
@@ -24,7 +24,7 @@ pub fn known(name: &str) -> bool {
     matches!(name, "CreateFileW" | "CreateFileA" | "CreateFile2" | "WriteFile" | "ReadFile" | "CloseHandle" | "NtClose" | "FlushFileBuffers" | "SetEndOfFile" | "SetFilePointer" | "SetFilePointerEx" | "GetFileSize" | "GetFileSizeEx" | "GetFileType" | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
         | "GetFileAttributesW" | "GetFileAttributesA" | "GetFileAttributesExW" | "SetFileAttributesW" | "CreateDirectoryW" | "CreateDirectoryA" | "DeleteFileW" | "DeleteFileA" | "MoveFileExW" | "MoveFileW" | "MoveFileA" | "MoveFileExA" | "CopyFileW" | "RemoveDirectoryW" | "ReplaceFileW" | "FindFirstFileW" | "FindFirstFileExW" | "FindFirstFileA" | "FindClose" | "GetConsoleMode" | "WriteConsoleW" | "LockFile" | "UnlockFile" | "LockFileEx" | "UnlockFileEx"
         | "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" | "GetTickCount" | "GetTickCount64" | "SetFileTime" | "GetFileTime" | "NtCreateFile" | "NtOpenFile" | "NtWriteFile" | "NtReadFile" | "GetVolumeInformationW" | "GetDriveTypeW" | "CreateThread" | "GetLastError" | "SetLastError" | "MessageBoxA" | "MessageBoxW" | "GetFullPathNameW"
-        | "VirtualAlloc" | "VirtualAllocEx" | "VirtualAllocExNuma" | "VirtualAlloc2" | "VirtualQuery" | "PeekMessageW" | "PeekMessageA" | "GetMessageW" | "GetMessageA" | "_aligned_malloc" | "MsgWaitForMultipleObjectsEx" | "MsgWaitForMultipleObjects" | "MiniDumpWriteDump" )
+        | "VirtualAlloc" | "VirtualAllocEx" | "VirtualAllocExNuma" | "VirtualAlloc2" | "VirtualQuery" | "QueryPerformanceCounter" | "RtlQueryPerformanceCounter" | "PeekMessageW" | "PeekMessageA" | "GetMessageW" | "GetMessageA" | "_aligned_malloc" | "MsgWaitForMultipleObjectsEx" | "MsgWaitForMultipleObjects" | "MiniDumpWriteDump" )
 }
 
 impl Os {
@@ -43,6 +43,11 @@ impl Os {
             "VirtualAlloc" | "VirtualAllocEx" | "VirtualAllocExNuma" | "VirtualAlloc2" => {
                 let (at, len) = if name == "VirtualAlloc" { (a, b) } else { (b, d) };
                 if at == 0 { let r = s.allocate_at(len.next_multiple_of(0x1000), 0x1_0000); if r == 0 { self.removed.push(format!("{name} of {len:x} bytes failed")) } r } else { s.map(at & !0xFFF, len + (at & 0xFFF)); at & !0xFFF }
+            }
+            "QueryPerformanceCounter" | "RtlQueryPerformanceCounter" => {
+                // the time since the start of Windows that the system left in its shared page, and 300 instructions for each tenth of a microsecond
+                let since = { let mut v = [0; 8]; if s.read(0x7FFE_0008, &mut v) && v != [0; 8] { u64::from_le_bytes(v) } else { 1 << 40 } };
+                self.asked += 1; s.write(a, &(since + (self.steps_before + step) / 300 + self.asked).to_le_bytes()); 1
             }
             "_aligned_malloc" => s.allocate_at(a, b.max(32).next_power_of_two()),
             "VirtualQuery" => {

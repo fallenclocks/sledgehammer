@@ -60,11 +60,12 @@ impl Team {
                         n if n.contains("WaitForMultipleObjects") => Wait::Objects { handles: vec![], all: false, ends: false },
                         n if n.contains("Sleep") || n.contains("Delay") || n.contains("Yield") => Wait::Later,
                         n if n.contains("CriticalSection") || n.contains("SRWLock") => Wait::Run,
-                        _ => Wait::Never,
+                        // stopped in the middle of a Windows function, not inside the system: it goes on from there
+                        _ => { let mut b = [0; 2]; if w.read(th.rip - 2, &mut b) && b != [0x0F, 0x05] { e.cpu.gpr = th.gpr; e.cpu.rip = th.rip; Wait::Run } else { Wait::Never } }
                     };
                 }
                 if own.is_none() { e.wait = Wait::Never }
-                if let (Some(o), true) = (own, frames[k].module != 0) { let f = &frames[o]; let mut c = e.cpu.clone(); c.gpr = f.gpr; c.gpr[RSP] = f.rsp - 8; c.rip = f.at; e.away = Some(Away { cpu: c, since: 0, name: frames[k].function }) }
+                if let (Some(o), true) = (own, frames[k].module != 0 || e.cpu.rip == th.rip) { let f = &frames[o]; let mut c = e.cpu.clone(); c.gpr = f.gpr; c.gpr[RSP] = f.rsp - 8; c.rip = f.at; e.away = Some(Away { cpu: c, since: 0, name: frames[k].function }) }
             }
             if e.at.is_empty() { e.at = unwind::place(&modules, th.rip) }
             t.members.push(e);

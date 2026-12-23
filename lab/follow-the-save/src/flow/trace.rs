@@ -125,7 +125,7 @@ impl<'w> Trace<'w> {
 
     /// Runs from the registers in `c` until it returns to `DONE`, `until`, or for `budget` instructions.
     pub fn go(&mut self, c: &mut Cpu, budget: u64, until: Option<(u64, u64)>, mut on_call: impl FnMut(u64, &Cpu)) -> End {
-        let w = self.space.world(); self.stand();
+        let w = self.space.world(); self.stand(); self.os.steps_before = self.steps;
         let mut away: Option<Away> = self.away.take();
         let mut steps = 0;
         let end = loop {

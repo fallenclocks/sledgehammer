@@ -122,12 +122,14 @@ fn main() {
             if has("--team") { let m = moment.as_ref().expect("a moment file"); let team = sledgehammer_emu::flow::team::Team::new(m, &w); for e in &team.members { eprintln!("  thread {} {:?} in {}", e.id, e.wait, e.at) } t.team = Some(team); } let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
             if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
             let max: u64 = get("--max").map_or(3000, |m| m.parse().unwrap()); let count: Vec<u64> = get("--count").map_or(vec![], |c| c.split(',').map(|x| w.base + h(x)).collect()); let mut met: std::collections::BTreeMap<(u64, u64), u32> = Default::default(); let mut functions: sledgehammer_emu::frozen::FastSet<u64> = Default::default(); let mut said = std::time::Instant::now();
+            // other values in chosen cells, to see that they and nothing else change the save
+            if let Some(p) = get("--poke") { let mut n = 0; for l in std::fs::read_to_string(p).unwrap().lines() { let (at, v) = l.split_once(' ').unwrap(); let b: Vec<u8> = (0..v.len() / 2).map(|i| h(&v[i * 2..i * 2 + 2]) as u8).collect(); n += u32::from(t.space.write(h(at), &b)); } eprintln!("  {n} cells changed before the run") }
             let end = loop { let end = t.go(&mut c, 1_000_000, None, |to, c| { hit_stop |= stop_at == Some(to); functions.insert(to); if count.contains(&to) { *met.entry((to, w.u64(c.gpr[1]).unwrap_or(0))).or_default() += 1; } });
                 if said.elapsed().as_secs() >= 20 { said = std::time::Instant::now(); eprintln!("  .. {} M instructions, {} functions, {} files, thread {}, {:?}", t.steps / 1_000_000, functions.len(), t.os.files.len(), t.team.as_ref().map_or(0, |x| x.members[x.now].id), t1.elapsed()) } let now = (t.os.files.len(), t.os.files.iter().map(|f| f.written).sum::<usize>()); quiet = if now == last { quiet + 1 } else { 0 }; last = now; if end != sledgehammer_emu::frozen::End::Budget || hit_stop || low() || quiet >= quiet_for || t.steps > max * 1_000_000 { break end } };
             eprintln!("{end:?} {} after {} M instructions, {:?}", t.stopped, t.steps as f64 / 1e6, t1.elapsed());
             t.finish(); if low() { eprintln!("  stopped: this PC runs out of memory") }
             for r in &t.os.removed { eprintln!("  {r}") }
-            if end != sledgehammer_emu::frozen::End::Budget { let b = sledgehammer_emu::flow::trace::backtrace(&w, &mut t.space, &c); eprintln!("  stack: {}", b.iter().take(16).map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(" < ")) }
+            { let b = sledgehammer_emu::flow::trace::backtrace(&w, &mut t.space, &c); eprintln!("  stack: {}", b.iter().take(16).map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(" < ")) }
             for f in &t.os.files { eprintln!("  file {} {} bytes write {}", f.path, f.data.len(), f.write) }
             for (n, k) in &t.given_up { eprintln!("  given up x{k}: {n}") }
             eprintln!("  {} different functions ran", functions.len());
