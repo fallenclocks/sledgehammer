@@ -1040,3 +1040,127 @@ fn a_hazard_over_a_known_screen_still_ends_the_run() {
     assert!(w.game.with(|g| g.ended));
     assert!(!lines(&w.journal(), "hazard").is_empty());
 }
+
+/// Whether a goal got its proof from a live check of the running game.
+fn proven_live(w: &SimWorld, id: &str) -> bool {
+    goal(w, id)["evidence"].as_array().is_some_and(|e| {
+        e.iter()
+            .any(|e| e["kind"] == "live_canary" || e["kind"] == "live_watchpoint")
+    })
+}
+
+#[test]
+fn a_hunt_survives_the_keys_a_game_ignores() {
+    for seed in 1..=6 {
+        let opts = SimOptions {
+            ignored_keys: Some((seed, 500)),
+            ..two_wishes()
+        };
+        let mut w = SimWorld::start(&format!("aignored{seed}"), opts);
+        let s = w.ok("recipe_starter", &json!({ "kind": "one_session" }));
+        let (error, out) = run(&mut w, &s["recipe"].clone());
+        assert!(!error, "seed {seed}: {out}");
+        for (id, action) in [(SHOP_WISH, "shop.open"), (MAP_WISH, "map.open")] {
+            assert!(proven_live(&w, id), "seed {seed}: {id}");
+            assert_eq!(
+                goal(&w, id)["candidate"]["rva"],
+                w.exe.action_fn(action),
+                "seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_the_game_never_takes_stops_the_hunt_after_three_presses() {
+    let mut w = SimWorld::start("adeaf", traced());
+    w.game.with(|g| g.deaf_to = Some("map.open"));
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(
+        why.contains("after map.open the screen shows hud, and the directions say map"),
+        "{why}"
+    );
+    let sent = w.game.played().iter().filter(|a| *a == "map.open").count();
+    assert_eq!(sent, 3);
+}
+
+#[test]
+fn a_screen_that_comes_a_few_seconds_late_is_named_and_the_key_is_not_sent_again() {
+    let opts = SimOptions {
+        boot: "hud",
+        grids: Some(8_000),
+        ..traced()
+    };
+    let mut w = SimWorld::start("alate", opts);
+    let recipe = trials_and_rank(&mut w);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let why = out["why"].as_str().unwrap();
+    assert!(
+        why.contains("the screen shows hud")
+            && why.contains("settle_ms of the directions is too short"),
+        "{why}"
+    );
+    assert_eq!(w.game.played().len(), 1);
+}
+
+/// How often the hunts finish when the game ignores a share of the key presses. Prints a
+/// table: `cargo test -p sledgehammer-mcp --test integration -- ignored_keys_table
+/// --ignored --nocapture`, with `RUNS` for the runs per row.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn ignored_keys_table() {
+    let runs: u64 = std::env::var("RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    for values in [false, true] {
+        for share in [0, 100, 200, 500] {
+            let next = std::sync::atomic::AtomicU64::new(1);
+            let done = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| loop {
+                        let seed = next.fetch_add(1, Ordering::SeqCst);
+                        if seed > runs {
+                            break;
+                        }
+                        let base = if values {
+                            SimOptions {
+                                ammo: true,
+                                ..SimOptions::default()
+                            }
+                        } else {
+                            two_wishes()
+                        };
+                        let opts = SimOptions {
+                            ignored_keys: Some((seed, share)),
+                            ..base
+                        };
+                        let mut w = SimWorld::start(&format!("atable{values}{share}-{seed}"), opts);
+                        let kind = if values { "values" } else { "one_session" };
+                        let s = w.ok("recipe_starter", &json!({ "kind": kind }));
+                        run(&mut w, &s["recipe"].clone());
+                        let goals = if values {
+                            ["player.money", "player.ammo"]
+                        } else {
+                            [SHOP_WISH, MAP_WISH]
+                        };
+                        if goals.iter().all(|id| proven_live(&w, id)) {
+                            done.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            println!(
+                "{} hunt, {}% ignored: {} of {runs} finished",
+                if values { "value" } else { "action" },
+                share / 100,
+                done.load(Ordering::SeqCst)
+            );
+        }
+    }
+}

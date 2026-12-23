@@ -17,7 +17,9 @@ use sledgehammer_discover::approvals::{
     read_replications, ReplicationOutcome, ReplicationStrategy,
 };
 
-use common::sim_game::{SimOptions, SimWorld, AMMO, MONEY, MONEY_OFFSET, SPEND, START_MONEY};
+use common::sim_game::{
+    AmmoBytes, SimOptions, SimWorld, AMMO, MONEY, MONEY_OFFSET, SPEND, START_MONEY,
+};
 
 /// The starter recipe for the money, as `recipe_starter` gives it.
 fn starter(w: &mut SimWorld) -> Value {
@@ -772,4 +774,78 @@ fn a_number_that_is_not_proven_does_not_stop_the_other() {
     assert_eq!(hunted(&out, AMMO)["proven"], true, "{out}");
     assert!(!observed_live(&w, MONEY));
     assert!(observed_live(&w, AMMO));
+}
+
+/// The ways a game may store the ammo it shows, by the words the hunt has for them.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn ways_to_store() -> Vec<(&'static str, AmmoBytes)> {
+    vec![
+        ("i32", |n, _| (n as i32).to_le_bytes().to_vec()),
+        ("f32", |n, _| (n as f32).to_le_bytes().to_vec()),
+        ("f32", |n, _| (n as f32 + 0.37).to_le_bytes().to_vec()),
+        ("f64", |n, _| (n + 0.2).to_le_bytes().to_vec()),
+        ("i16", |n, _| (n as i16).to_le_bytes().to_vec()),
+        ("u8", |n, _| vec![n as u8]),
+        ("i32, the number times 10", |n, _| {
+            (n as i32 * 10 + 4).to_le_bytes().to_vec()
+        }),
+        ("i32, the number times 100", |n, _| {
+            (n as i32 * 100 + 99).to_le_bytes().to_vec()
+        }),
+        ("f32, a percentage of the highest number shown", |n, top| {
+            ((100.0 * (n + 0.2) / (top + 0.2)) as f32)
+                .to_le_bytes()
+                .to_vec()
+        }),
+        ("f32, a share of the highest number shown", |n, top| {
+            ((n / top) as f32).to_le_bytes().to_vec()
+        }),
+        ("f64, a share of the highest number shown", |n, top| {
+            (n / top).to_le_bytes().to_vec()
+        }),
+        (
+            "f32, what is missing from the highest number shown",
+            |n, top| ((top - n) as f32).to_le_bytes().to_vec(),
+        ),
+        (
+            "i32, what is missing from the highest number shown",
+            |n, top| ((top - n) as i32).to_le_bytes().to_vec(),
+        ),
+    ]
+}
+
+#[test]
+fn a_number_is_found_however_the_game_stores_it() {
+    for (i, (stored, bytes)) in ways_to_store().into_iter().enumerate() {
+        let opts = SimOptions {
+            ammo_bytes: Some(bytes),
+            ..SimOptions::default()
+        };
+        let (mut w, recipe) = two_values(&format!("stored{i}"), opts);
+        let (error, out) = run(&mut w, &recipe);
+        assert!(!error, "{stored}: {out}");
+        assert_eq!(hunted(&out, MONEY)["proven"], true, "{stored}: {out}");
+        let ammo = hunted(&out, AMMO);
+        assert_eq!(ammo["promoted"]["stored_as"], stored, "{out}");
+        assert_eq!(ammo["promoted"]["insn_rva"], hex(w.exe.ammo_writer));
+        assert!(observed_live(&w, AMMO), "{stored}");
+    }
+}
+
+#[test]
+fn a_number_stored_in_no_known_way_is_not_proven() {
+    // Mixed with a constant, as a game that hides its numbers does.
+    let opts = SimOptions {
+        ammo_bytes: Some(|n, _| (n as i32 ^ 0x5A5A_1234).to_le_bytes().to_vec()),
+        ..SimOptions::default()
+    };
+    let (mut w, recipe) = two_values("hidden", opts);
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    let ammo = hunted(&out, AMMO);
+    assert_eq!(ammo["proven"], false, "{out}");
+    let why = ammo["why"].as_str().unwrap();
+    assert!(why.contains("none held it as another type"), "{why}");
+    assert_eq!(hunted(&out, MONEY)["proven"], true, "{out}");
+    assert!(!observed_live(&w, AMMO));
 }

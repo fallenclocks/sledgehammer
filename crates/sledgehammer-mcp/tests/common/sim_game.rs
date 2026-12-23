@@ -230,6 +230,24 @@ pub fn sim_exe(tag: &str) -> SimExe {
 /// `mov eax,imm32; ret` with an unwind entry. With `packed_section`, the packed section
 /// too; without it every executable section can be read on disk, as recon measures it.
 pub fn sim_exe_with(tag: &str, action_trace: bool, packed_section: bool) -> SimExe {
+    sim_exe_storing(tag, action_trace, packed_section, 4)
+}
+
+/// [`sim_exe_with`], with an ammo writer that stores this many bytes.
+fn sim_exe_storing(
+    tag: &str,
+    action_trace: bool,
+    packed_section: bool,
+    ammo_width: usize,
+) -> SimExe {
+    // `mov [rsi+0x2A0]` from al, ax, eax or rax.
+    let ammo_op: &[u8] = match ammo_width {
+        1 => &[0x88],
+        2 => &[0x66, 0x89],
+        4 => &[0x89],
+        8 => &[0x48, 0x89],
+        other => panic!("no instruction stores {other} bytes"),
+    };
     let text_rva = section_rva(0);
     let rdata_rva = section_rva(1);
     let pdata_rva = section_rva(2);
@@ -248,7 +266,10 @@ pub fn sim_exe_with(tag: &str, action_trace: bool, packed_section: bool) -> SimE
                 0x48, 0x83, 0xEC, 0x28, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
             ],
         ),
-        (0x500, vec![0x89, 0x86, 0xA0, 0x02, 0x00, 0x00, 0xC3]),
+        (
+            0x500,
+            [ammo_op, &[0x86, 0xA0, 0x02, 0x00, 0x00, 0xC3]].concat(),
+        ),
     ];
     let traced = if action_trace {
         TRACED_ACTIONS.len() + BACKGROUND
@@ -559,9 +580,30 @@ pub struct SimOptions {
     /// With `ammo`: one `fire` takes 1, nine more objects hold the ammo, and floats near
     /// it never move (Cyberpunk 2077, 2026-12-22).
     pub ammo_copies: bool,
+    /// The game ignores this many of 10,000 key presses (`.1`), picked by a seed (`.0`).
+    pub ignored_keys: Option<(u64, u64)>,
+    /// With `ammo`: how the game stores it (default: as an `i32`).
+    pub ammo_bytes: Option<AmmoBytes>,
 }
 
+/// A way the simulated game stores its ammo: the bytes for the number on screen, given the
+/// number and the most the weapon holds.
+pub type AmmoBytes = fn(f64, f64) -> Vec<u8>;
+
 impl SimOptions {
+    /// Whether the game ignores the key press number `n` (`ignored_keys`).
+    fn ignores(&self, n: usize) -> bool {
+        self.ignored_keys.is_some_and(|(seed, share)| {
+            let mut x = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((n as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+            x ^= x >> 31;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 29;
+            x % 10_000 < share
+        })
+    }
+
     /// What one `fire` takes.
     fn shot(&self) -> i32 {
         if self.ammo_copies {
@@ -594,6 +636,8 @@ impl Default for SimOptions {
             alert_after_plays: None,
             ammo: false,
             ammo_copies: false,
+            ignored_keys: None,
+            ammo_bytes: None,
         }
     }
 }
@@ -678,6 +722,8 @@ pub struct SimState {
     pub specs: Vec<Value>,
     pub watched_once: bool,
     pub hits: Vec<SimHit>,
+    /// The ammo as the screen shows it, however it is stored.
+    ammo_shown: i32,
     /// Spends in this process.
     pub spends: u32,
     /// Every request on the link, in order, all processes.
@@ -794,6 +840,7 @@ impl SimState {
             canary_primed: false,
             canary_extra_runs: Vec::new(),
             plain_ammo_writer: false,
+            ammo_shown: 0,
             deaf_to: None,
             walks: 0,
             walk_ends_on: None,
@@ -880,7 +927,8 @@ impl SimState {
             for addr in money {
                 self.put(addr, SMALL_MONEY);
             }
-            self.put(self.ammo_addr(), START_AMMO);
+            self.ammo_shown = START_AMMO;
+            self.put_bytes(self.ammo_addr(), &self.ammo_stored());
             for at in AMMO_DECOYS.into_iter().chain([AMMO_MIMIC]) {
                 self.put(self.heap + at, START_AMMO);
             }
@@ -905,7 +953,7 @@ impl SimState {
 
     /// With [`SimOptions::ammo`]: puts the money and the ammo on screen, two digits each.
     fn show_both(&mut self) {
-        self.shown = Some(self.money() * 100 + self.get(self.ammo_addr()));
+        self.shown = Some(self.money() * 100 + self.ammo_shown);
     }
 
     /// `fire`: the ammo drops.
@@ -924,8 +972,9 @@ impl SimState {
                 text: "mov [rsi+2A0h],eax",
             }
         };
-        let now = self.get(addr) - self.opts.shot();
-        self.write(addr, now, w);
+        self.ammo_shown -= self.opts.shot();
+        let now = self.ammo_shown;
+        self.write_bytes(addr, &self.ammo_stored(), w);
         if self.opts.ammo_copies {
             for at in AMMO_COPIES {
                 self.write(self.heap + at, now, w);
@@ -964,18 +1013,42 @@ impl SimState {
         self.get(self.money_addr())
     }
 
+    /// The ammo as the game stores it.
+    fn ammo_stored(&self) -> Vec<u8> {
+        match self.opts.ammo_bytes {
+            Some(f) => f(f64::from(self.ammo_shown), f64::from(START_AMMO)),
+            None => self.ammo_shown.to_le_bytes().to_vec(),
+        }
+    }
+
     /// Stores a number without a watchpoint seeing it (the game's start, or `write`).
     fn put(&mut self, addr: u64, value: i32) {
+        self.put_bytes(addr, &value.to_le_bytes());
+    }
+
+    fn put_bytes(&mut self, addr: u64, value: &[u8]) {
         let (base, bytes) = &mut self.mem.regions[0];
         let at = usize::try_from(addr - *base).unwrap();
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        bytes[at..at + value.len()].copy_from_slice(value);
     }
 
     /// An instruction of the game writes a number: the armed slots it touches record it.
     fn write(&mut self, addr: u64, value: i32, w: Writer) {
-        let old = self.get(addr);
-        self.put(addr, value);
-        let bits = |v: i32| u64::from(u32::from_le_bytes(v.to_le_bytes()));
+        self.write_bytes(addr, &value.to_le_bytes(), w);
+    }
+
+    fn write_bytes(&mut self, addr: u64, value: &[u8], w: Writer) {
+        let bits = |b: &[u8]| {
+            let mut all = [0; 8];
+            all[..b.len()].copy_from_slice(b);
+            u64::from_le_bytes(all)
+        };
+        let mut old = vec![0; value.len()];
+        assert!(
+            self.mem.read(addr, &mut old),
+            "{addr:#x} is not in the heap"
+        );
+        self.put_bytes(addr, value);
         let touched: Vec<usize> = self
             .specs
             .iter()
@@ -983,7 +1056,7 @@ impl SimState {
             .filter(|(_, s)| {
                 let at = s.get("addr").and_then(Value::as_u64).unwrap_or(0);
                 let len = s.get("len").and_then(Value::as_u64).unwrap_or(0);
-                addr < at + len && at < addr + 4
+                addr < at + len && at < addr + value.len() as u64
             })
             .map(|(i, _)| i)
             .collect();
@@ -995,14 +1068,14 @@ impl SimState {
             {
                 Some(h) => {
                     h.count += 1;
-                    h.old_bits = bits(old);
+                    h.old_bits = bits(&old);
                     h.last_bits = bits(value);
                 }
                 None => self.hits.push(SimHit {
                     slot,
                     insn: w.insn,
                     count: 1,
-                    old_bits: bits(old),
+                    old_bits: bits(&old),
                     last_bits: bits(value),
                     access: json!({
                         "insn_rva": w.insn, "text": w.text, "form": "field",
@@ -1252,7 +1325,9 @@ impl SimState {
                 });
                 let started = self.clock;
                 let old = self.screen;
-                let took = if self.deaf_to == Some(action.as_str()) {
+                let took = if self.opts.ignores(self.played.len())
+                    || self.deaf_to == Some(action.as_str())
+                {
                     None
                 } else if !action.is_empty() {
                     effect(&action, self.screen)
@@ -2015,7 +2090,8 @@ impl SimWorld {
     pub fn new(tag: &str, opts: SimOptions) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let exe = sim_exe_with(tag, opts.action_trace, !opts.readable_code);
+        let ammo_width = opts.ammo_bytes.map_or(4, |f| f(1.0, 1.0).len());
+        let exe = sim_exe_storing(tag, opts.action_trace, !opts.readable_code, ammo_width);
         let game_dir = root.join("game");
         let project = root.join("project");
         fs::create_dir_all(&game_dir).unwrap();
@@ -2135,7 +2211,15 @@ impl SimWorld {
             hook: Arc::default(),
         };
         let (run_path, counted) = (run.dir().path().to_path_buf(), Arc::clone(&yeses));
+        let (slept, mut last) = (game.clone(), clock.now_ms());
         *clock.hook.lock().unwrap() = Some(Box::new(move |now| {
+            // A game with a slow screen gets on with it while the server waits.
+            slept.with(|g| {
+                if g.opts.grids.is_some() {
+                    g.clock += now - last;
+                }
+            });
+            last = now;
             let dir = RunDir::open(&run_path).unwrap();
             if let Ok(Some(req)) = consent::read_request(&dir) {
                 let owner = Attestation::person("owner").unwrap();

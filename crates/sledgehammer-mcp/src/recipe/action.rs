@@ -557,7 +557,7 @@ impl Runner<'_> {
     /// Plans the wish's trials in the directed session and runs them in plan order, as
     /// `session_next` gives them: each action through `session_act`, then an agreed read
     /// of the screen and `session_confirm` (the runner's `act`). Stops at the first screen
-    /// that is not where the directions say. Answers what the directed session counted.
+    /// that is not where the directions say, unless the game only ignored the key. Answers what the directed session counted.
     fn run_trials(&mut self, w: &Wish, repeats: u32) -> Result<Value, Stop> {
         let brief = self.call(
             "session_brief",
@@ -603,6 +603,10 @@ impl Runner<'_> {
                     })?;
                     let read = self.act_at_pace(&a, true)?;
                     sent += 1;
+                    if read.ignored {
+                        // The trial does not count, and the directed session plans it again.
+                        continue;
+                    }
                     if a.to != UNKNOWN_STATE && read.state != a.to {
                         return Err(Stop::failed(format!(
                             "after {} the screen shows {}, and the directions say {}: nothing more is sent",

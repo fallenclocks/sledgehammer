@@ -45,9 +45,12 @@ mod explore;
 mod harvest;
 mod mutate;
 mod roam;
+mod stored;
 mod values;
 mod verify_data;
 mod verify_hook;
+
+use stored::Stored;
 
 /// Why a recipe stopped before its end.
 #[derive(Debug)]
@@ -101,6 +104,10 @@ struct ScreenRead {
     agreed: bool,
     values: BTreeMap<String, f64>,
     why: String,
+    /// The game seems to have ignored the key: the screen is still the one the action was
+    /// sent from. The caller may send it again; past [`MAX_IGNORED`] ignored keys
+    /// this stays false, and the read is a miss like any other.
+    ignored: bool,
 }
 
 /// An instruction that wrote a watched address.
@@ -124,11 +131,21 @@ struct Watch {
     addrs: Vec<String>,
     kind: WatchKind,
     ty: ScanType,
+    /// What a write must be in to match the number on screen, when that is not the number
+    /// itself: the way a hunt found it stored, and the highest number shown.
+    stored: Option<(Stored, f64)>,
     rounds: usize,
     writers: BTreeMap<u32, Writer>,
     counts: BTreeMap<(u64, u32), u64>,
     hits_seen: bool,
 }
+
+/// Keys of one action the game may ignore, with no first try that works in between,
+/// before a miss counts as one.
+const MAX_IGNORED: u32 = 2;
+/// How much longer the runner looks at a screen that did not change before it takes the key
+/// for ignored. A key sent again while a slow screen is still opening could close it.
+const IGNORED_WAIT: Duration = Duration::from_secs(10);
 
 fn parse_hex_u64(v: &Value) -> Option<u64> {
     let s = v.as_str()?.trim();
@@ -192,7 +209,14 @@ impl Watch {
             if delta > 0 {
                 wrote.insert(insn);
                 if let (Some(n), Some(new)) = (read, h.get("new").and_then(Value::as_f64)) {
-                    if (new - n).abs() <= tol {
+                    let same = match self.stored {
+                        Some((stored, top)) => {
+                            let (lo, hi) = stored.range(n, top);
+                            lo <= new && new <= hi
+                        }
+                        None => (new - n).abs() <= tol,
+                    };
+                    if same {
                         matched.insert(insn);
                     }
                 }
@@ -269,6 +293,9 @@ struct Runner<'s> {
     hunted: Option<String>,
     /// The state the runner last confirmed in this game process.
     believed: Option<String>,
+    /// By action: the keys the game ignored since the action last worked at its first try,
+    /// and whether the last one was ignored.
+    ignored: BTreeMap<String, (u32, bool)>,
     /// The latest agreed read, while no input was sent after it.
     fresh: Option<ScreenRead>,
     /// A read agreed in this game process.
@@ -336,6 +363,7 @@ pub(super) fn run(
         at_scan: BTreeMap::new(),
         hunted: None,
         believed: None,
+        ignored: BTreeMap::new(),
         fresh: None,
         known: false,
         ty: None,
@@ -578,7 +606,7 @@ impl Runner<'_> {
                     Stop::failed(format!("{id} is not an action of the directions"))
                 })?;
                 for _ in 0..repeats.unwrap_or(1) {
-                    let read = self.act(&a)?;
+                    let read = self.act_again(&a)?;
                     if a.to != UNKNOWN_STATE && read.state != a.to {
                         return Err(Stop::failed(format!(
                             "after {id} the screen shows {}, and the directions say {}: nothing more is sent",
@@ -838,6 +866,7 @@ impl Runner<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            ignored: false,
         };
         if agreed {
             self.known = true;
@@ -893,6 +922,10 @@ impl Runner<'_> {
     /// [`Runner::act`], or with `early` the same without waiting longer than the screen
     /// needs to settle. If the screen then does not show where the action leads, the rest
     /// of the settle time passes and it is read once more before anything is confirmed.
+    ///
+    /// A screen that did not change at all is read again after [`IGNORED_WAIT`]. If it then
+    /// shows where the action leads, the screen is slower than the directions say, and that
+    /// stops the run. If it still did not change, the read says the key was ignored.
     fn act_at_pace(&mut self, a: &Action, early: bool) -> Result<ScreenRead, Stop> {
         if self.never.contains(&a.id) {
             return Err(Stop::refused(format!(
@@ -901,6 +934,7 @@ impl Runner<'_> {
             )));
         }
         self.fresh = None;
+        let from = self.believed.clone();
         let sent = if early {
             json!({ "action": a.id, "early": true, "picture": false })
         } else {
@@ -923,6 +957,21 @@ impl Runner<'_> {
                 read = self.read(0, &shown)?;
             }
         }
+        let unchanged = |read: &ScreenRead| {
+            read.agreed
+                && a.to != UNKNOWN_STATE
+                && read.state != a.to
+                && from.as_deref() == Some(read.state.as_str())
+        };
+        let mut slow = None;
+        if unchanged(&read) {
+            let first = read.state;
+            self.sleep(IGNORED_WAIT);
+            read = self.read(0, &shown)?;
+            if read.agreed && read.state == a.to {
+                slow = Some(first);
+            }
+        }
         if !read.agreed && !shown.is_empty() {
             // The screen may not show the value this time: the state is what matters here.
             read = self.read(0, &[])?;
@@ -938,7 +987,39 @@ impl Runner<'_> {
         }
         self.call("session_confirm", &json!({ "state": read.state }))?;
         self.believed = Some(read.state.clone());
+        if let Some(first) = slow {
+            return Err(Stop::failed(format!(
+                "after {} the screen shows {first}, and shows {} only up to {} s later: the settle_ms of the directions is too short for it, and nothing more is sent",
+                a.id,
+                a.to,
+                IGNORED_WAIT.as_secs()
+            )));
+        }
+        if unchanged(&read) {
+            let row = self.ignored.entry(a.id.clone()).or_default();
+            row.0 += 1;
+            row.1 = true;
+            read.ignored = row.0 <= MAX_IGNORED;
+        } else if let Some(row) = self.ignored.get_mut(&a.id) {
+            // Right after an ignored key this may be that key's screen, coming late. Only
+            // an action that works at its first try shows that the game is not just slow.
+            if row.1 {
+                row.1 = false;
+            } else {
+                self.ignored.remove(&a.id);
+            }
+        }
         Ok(read)
+    }
+
+    /// [`Runner::act`], sending the action again while the game ignores its key.
+    fn act_again(&mut self, a: &Action) -> Result<ScreenRead, Stop> {
+        loop {
+            let read = self.act(a)?;
+            if !read.ignored {
+                return Ok(read);
+            }
+        }
     }
 
     /// Reaches `state` with the fewest listed actions no `never` rule names.
@@ -956,7 +1037,7 @@ impl Runner<'_> {
             .collect();
         let mut moves = Vec::new();
         for a in &path {
-            let read = self.act(a)?;
+            let read = self.act_again(a)?;
             moves.push(a.id.clone());
             if read.state != a.to {
                 return Err(Stop::failed(format!(
@@ -1099,6 +1180,7 @@ impl Runner<'_> {
             addrs: addrs.to_vec(),
             kind,
             ty,
+            stored: None,
             rounds: 0,
             writers: BTreeMap::new(),
             counts: BTreeMap::new(),

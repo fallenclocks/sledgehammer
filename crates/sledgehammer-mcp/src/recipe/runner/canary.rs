@@ -374,7 +374,9 @@ impl Runner<'_> {
 
         let run_result = match params.mode {
             CanaryMode::Cadence => self.run_cadence(window_ms, &mut rec.trials),
-            CanaryMode::Differential => self.run_differential(params, window_ms, &mut rec.trials),
+            CanaryMode::Differential => {
+                self.run_differential(cand_rva, params, window_ms, &mut rec.trials)
+            }
             CanaryMode::Boot => unreachable!(),
         };
 
@@ -449,6 +451,7 @@ impl Runner<'_> {
 
     fn run_differential(
         &mut self,
+        cand_rva: u32,
         params: &CanaryParams<'_>,
         window_ms: u64,
         trials: &mut Vec<Trial>,
@@ -492,45 +495,26 @@ impl Runner<'_> {
 
             // (b) Competing control trials.
             for comp in &comp_actions {
-                self.return_to_screen(&home)?;
-                self.check_abort()?;
-                self.link_canary_read(true).map_err(|e| {
-                    Abort::Stop(Stop::failed(format!("canary_read reset failed: {e}")))
-                })?;
-                let read = self.act_under_canary(comp)?;
-                self.sleep(Duration::from_millis(window_ms));
-                self.check_abort()?;
-                let counts = self
-                    .link_canary_read(true)
-                    .map_err(|e| Abort::Stop(Stop::failed(format!("canary_read failed: {e}"))))?;
-                trials.push(Trial {
+                trials.push(self.action_trial(
+                    cand_rva,
                     round,
-                    role: "competing",
-                    action: Some(comp.id.clone()),
-                    screen: Some(read.state),
-                    counts,
-                });
+                    "competing",
+                    comp,
+                    &home,
+                    window_ms,
+                )?);
                 self.return_to_screen(&home)?;
             }
 
             // (c) Positive action trial.
-            self.return_to_screen(&home)?;
-            self.check_abort()?;
-            self.link_canary_read(true)
-                .map_err(|e| Abort::Stop(Stop::failed(format!("canary_read reset failed: {e}"))))?;
-            let read = self.act_under_canary(&pos_action)?;
-            self.sleep(Duration::from_millis(window_ms));
-            self.check_abort()?;
-            let counts = self
-                .link_canary_read(true)
-                .map_err(|e| Abort::Stop(Stop::failed(format!("canary_read failed: {e}"))))?;
-            trials.push(Trial {
+            trials.push(self.action_trial(
+                cand_rva,
                 round,
-                role: "positive",
-                action: Some(pos_action.id.clone()),
-                screen: Some(read.state),
-                counts,
-            });
+                "positive",
+                &pos_action,
+                &home,
+                window_ms,
+            )?);
 
             // (d) Optional explicit recovery action, then return to home screen.
             if let Some(after) = &after_action {
@@ -539,6 +523,43 @@ impl Runner<'_> {
             self.return_to_screen(&home)?;
         }
         Ok(())
+    }
+
+    /// One trial: the canary counts of `action`, sent from `home`. A trial whose key the
+    /// game ignored is done again, but only when the candidate did not run in it: a
+    /// candidate that ran without the screen changing is evidence, and stays in the record.
+    #[allow(clippy::too_many_arguments)]
+    fn action_trial(
+        &mut self,
+        cand_rva: u32,
+        round: u32,
+        role: &'static str,
+        action: &Action,
+        home: &str,
+        window_ms: u64,
+    ) -> Result<Trial, Abort> {
+        loop {
+            self.return_to_screen(home)?;
+            self.check_abort()?;
+            self.link_canary_read(true)
+                .map_err(|e| Abort::Stop(Stop::failed(format!("canary_read reset failed: {e}"))))?;
+            let read = self.act_under_canary(action)?;
+            self.sleep(Duration::from_millis(window_ms));
+            self.check_abort()?;
+            let counts = self
+                .link_canary_read(true)
+                .map_err(|e| Abort::Stop(Stop::failed(format!("canary_read failed: {e}"))))?;
+            if read.ignored && counts.get(&cand_rva).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            return Ok(Trial {
+                round,
+                role,
+                action: Some(action.id.clone()),
+                screen: Some(read.state),
+                counts,
+            });
+        }
     }
 
     fn lookup_action(&self, id: &str) -> Result<Action, Abort> {
