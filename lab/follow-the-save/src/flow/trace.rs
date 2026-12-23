@@ -67,12 +67,14 @@ pub struct Trace<'w> {
     pub team: Option<Team>,
     /// Instructions after which a thread that has not waited lets another one go on.
     pub turn: u64,
+    /// Stack of the thread that runs now.
+    stack: (u64, u64),
     away: Option<Away>,
 }
 
 impl<'w> Trace<'w> {
     pub fn new(w: &'w World<'w>, follow: bool) -> Self {
-        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, turn: 20_000_000, away: None }
+        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, turn: 20_000_000, stack: (0, 0), away: None }
     }
     pub fn clear(&mut self) { self.space.reset(); let (given, follow_files) = (std::mem::take(&mut self.os.given), self.os.follow_files); self.os = Os::default(); self.os.given = given; self.os.follow_files = follow_files; self.fpu = Fpu::default(); self.sites.clear(); self.buffers = Buffers::default(); self.given_up.clear(); self.stopped.clear(); self.steps = 0; }
 
@@ -100,6 +102,8 @@ impl<'w> Trace<'w> {
     fn stored(&mut self, site: u64, at: u64, n: usize) {
         let Some(t) = &self.taint else { return };
         if self.space.gs == at & !0xFFF { return }
+        // the stack holds passing values, not a save
+        if self.by_buffer && (self.stack.0..self.stack.1).contains(&at) { return }
         if self.by_buffer { let mut b = [0; 64]; let mut b2; let v: &mut [u8] = if n <= 64 { &mut b[..n] } else { b2 = vec![0; n]; &mut b2 }; self.space.read(at, v); self.buffers.stored(at, v, (0..n as u64).map(|i| t.get(at + i, &self.space)), t.step); return }
         let s = self.sites.entry(site).or_default();
         let next = s.now.start + s.now.bytes.len() as u64;
@@ -121,7 +125,7 @@ impl<'w> Trace<'w> {
 
     /// Runs from the registers in `c` until it returns to `DONE`, `until`, or for `budget` instructions.
     pub fn go(&mut self, c: &mut Cpu, budget: u64, until: Option<(u64, u64)>, mut on_call: impl FnMut(u64, &Cpu)) -> End {
-        let w = self.space.world();
+        let w = self.space.world(); self.stand();
         let mut away: Option<Away> = self.away.take();
         let mut steps = 0;
         let end = loop {
@@ -216,6 +220,7 @@ impl<'w> Trace<'w> {
         for s in self.sites.values_mut() { if s.now.bytes.len() >= 24 { s.runs.push(std::mem::take(&mut s.now)) } }
         end
     }
+    fn stand(&mut self) { self.stack = ends(&self.space, self.space.gs) }
     /// Closes the buffers that are still open, for a run that was ended from outside.
     pub fn finish(&mut self) { self.buffers.finish() }
     /// Puts the present thread aside and lets the next one go on.
@@ -226,13 +231,17 @@ impl<'w> Trace<'w> {
         if let Some(t) = &mut self.taint { e.g = t.g; e.x = t.x; e.flags = t.flags; e.st = t.st }
         let Some(k) = team.next() else { return false };
         team.now = k; team.since = step; team.pauses = 0; team.turns += 1;
-        let e = &mut team.members[k]; *c = e.cpu.clone(); *away = e.away.take().map(|a| Away { since: step - a.since, ..a }); self.space.gs = e.teb;
+        let e = &mut team.members[k]; *c = e.cpu.clone(); *away = e.away.take().map(|a| Away { since: step - a.since, ..a }); let teb = e.teb; self.space.gs = teb;
         std::mem::swap(&mut e.fpu, &mut self.fpu);
+        self.stack = ends(&self.space, teb);
         if let Some(t) = &mut self.taint { t.g = e.g; t.x = e.x; t.flags = e.flags; t.st = e.st }
         true
     }
     fn back(&mut self, c: &mut Cpu) -> Option<()> { c.rip = c.pop(&mut self.space).ok()?; Some(()) }
 }
+
+/// Lowest and highest address of a thread's stack, from its environment block.
+fn ends(s: &Space<'_>, teb: u64) -> (u64, u64) { let w = s.world(); (w.u64(teb + 0x10).unwrap_or(0), w.u64(teb + 8).unwrap_or(0)) }
 
 /// MMX bookkeeping and the flags register on the stack.
 fn simple(ins: &Instruction, c: &mut Cpu, s: &mut Space<'_>) -> bool {

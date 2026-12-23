@@ -9,6 +9,7 @@ use super::label::{Labels, L, MANY};
 
 const RSI: usize = 6;
 const RDI: usize = 7;
+const NEAR: usize = 1 << 13;
 
 /// How a byte of the frozen moment was first reached.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +30,10 @@ pub struct Taint<'w> {
     pub x: [[L; 16]; 16],
     pub flags: L,
     pub st: [L; 8],
-    mem: FastMap<u64, Box<[L; PAGE]>>,
+    mem: Vec<(u64, Box<[L; PAGE]>)>,
+    index: FastMap<u64, u32>,
+    /// Page number and its place in `mem`, or `u32::MAX` when nothing was stored there yet, by the low bits of the page number.
+    near: Box<[std::cell::Cell<(u64, u32)>]>,
     pub access: FastMap<u64, Access>,
     /// (step, address of the branch, label): decisions taken on values of the frozen moment.
     pub branches: Vec<(u64, u64, L)>,
@@ -48,7 +52,7 @@ fn slot(r: Register) -> (usize, usize) {
 
 impl<'w> Taint<'w> {
     pub fn new(w: &'w World<'w>) -> Self {
-        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], flags: 0, st: [0; 8], mem: FastMap::default(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0 }
+        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], flags: 0, st: [0; 8], mem: vec![], index: FastMap::default(), near: vec![std::cell::Cell::new((u64::MAX, u32::MAX)); NEAR].into_boxed_slice(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0 }
     }
     fn page(&self, p: u64, s: &Space<'_>) -> Box<[L; PAGE]> {
         let a = p * PAGE as u64;
@@ -56,17 +60,21 @@ impl<'w> Taint<'w> {
         if !s.is_scratch(a) { for (i, l) in b.iter_mut().enumerate() { *l = a + i as u64 } }
         b
     }
+    fn place(&self, p: u64) -> u32 {
+        let c = &self.near[p as usize % NEAR]; let (q, i) = c.get();
+        if q == p { return i }
+        let i = self.index.get(&p).copied().unwrap_or(u32::MAX); c.set((p, i)); i
+    }
     pub fn get(&self, a: u64, s: &Space<'_>) -> L {
-        match self.mem.get(&(a / PAGE as u64)) {
-            Some(p) => p[a as usize % PAGE],
-            None if s.is_scratch(a) => 0,
-            None => a,
+        match self.place(a / PAGE as u64) {
+            u32::MAX => if s.is_scratch(a) { 0 } else { a },
+            i => self.mem[i as usize].1[a as usize % PAGE],
         }
     }
     pub fn set(&mut self, a: u64, l: L, s: &Space<'_>) {
-        let p = a / PAGE as u64;
-        if !self.mem.contains_key(&p) { let b = self.page(p, s); self.mem.insert(p, b); }
-        self.mem.get_mut(&p).unwrap()[a as usize % PAGE] = l;
+        let p = a / PAGE as u64; let mut i = self.place(p);
+        if i == u32::MAX { let b = self.page(p, s); i = self.mem.len() as u32; self.mem.push((p, b)); self.index.insert(p, i); self.near[p as usize % NEAR].set((p, i)); }
+        self.mem[i as usize].1[a as usize % PAGE] = l;
     }
     pub fn copy(&mut self, to: u64, from: u64, n: u64, s: &Space<'_>) {
         let ls: Vec<L> = (0..n).map(|i| self.get(from + i, s)).collect();

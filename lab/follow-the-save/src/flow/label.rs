@@ -13,7 +13,10 @@ const MAX: usize = 96;
 #[derive(Default)]
 pub struct Labels {
     pub sets: Vec<Box<[u64]>>,
-    intern: std::collections::HashMap<Box<[u64]>, u32>,
+    /// Sets by a hash of their members; a later set with the same hash goes on the list in `more`.
+    intern: FastMap<u64, u32>,
+    more: FastMap<u32, u32>,
+    spare: Vec<u64>,
     unions: FastMap<u64, FastMap<u64, L>>,
     values: FastMap<L, L>,
     vias: FastMap<L, L>,
@@ -32,15 +35,26 @@ impl Labels {
             0 => 0,
             1 => v[0],
             n if n > MAX => MANY,
-            _ => {
-                let b = v.into_boxed_slice();
-                if let Some(&i) = self.intern.get(&b) { return SET | u64::from(i) }
-                let i = self.sets.len() as u32;
-                self.sets.push(b.clone());
-                self.intern.insert(b, i);
-                SET | u64::from(i)
+            _ => self.numbered(&v),
+        }
+    }
+    /// The number of a sorted set of two or more.
+    fn numbered(&mut self, v: &[u64]) -> L {
+        let mut h = v.len() as u64;
+        for x in v { h = (h.rotate_left(5) ^ x).wrapping_mul(0x517C_C1B7_2722_0A95) }
+        let new = self.sets.len() as u32;
+        match self.intern.entry(h) {
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(new); }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let mut i = *e.get();
+                loop {
+                    if *self.sets[i as usize] == *v { return SET | u64::from(i) }
+                    match self.more.get(&i) { Some(n) => i = *n, None => { self.more.insert(i, new); break } }
+                }
             }
         }
+        self.sets.push(v.into());
+        SET | u64::from(new)
     }
     pub fn join(&mut self, a: L, b: L) -> L {
         if a == b || b == 0 { return a }
@@ -48,11 +62,16 @@ impl Labels {
         if a == MANY || b == MANY { return MANY }
         let (a, b) = if a < b { (a, b) } else { (b, a) };
         if let Some(&l) = self.unions.get(&a).and_then(|m| m.get(&b)) { return l }
-        let mut v = self.list(a);
-        v.extend(self.list(b));
-        v.sort_unstable();
-        v.dedup();
-        let l = self.make(v);
+        // both are sorted: one pass puts them together
+        let mut v = std::mem::take(&mut self.spare); v.clear();
+        let (one, two) = ([a], [b]);
+        let x: &[u64] = if a & SET == 0 { &one } else { &self.sets[(a & !SET) as usize] };
+        let y: &[u64] = if b & SET == 0 { &two } else { &self.sets[(b & !SET) as usize] };
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() && j < y.len() { let (p, q) = (x[i], y[j]); v.push(p.min(q)); i += usize::from(p <= q); j += usize::from(q <= p); }
+        v.extend_from_slice(&x[i..]); v.extend_from_slice(&y[j..]);
+        let l = if v.len() > MAX { MANY } else { self.numbered(&v) };
+        self.spare = v;
         self.unions.entry(a).or_default().insert(b, l);
         l
     }
