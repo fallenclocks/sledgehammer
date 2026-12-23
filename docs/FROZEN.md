@@ -53,28 +53,32 @@ Calls into Windows and the C runtime have stand-ins for memory, strings and lock
 
 ## Measured
 
-On two free games built from source with symbols, so that every find could be checked against its name. Windows program under Wine with `--copy pause`, 4 cores, each game freshly started and running:
+On three free games built from source, so that every find could be checked against its name. Each was freshly started and running. The Windows program ran under Wine with `--copy pause` on 4 cores:
 
-| Game | Functions | Time | `leads` | `unsure_leads` |
-| --- | --- | --- | --- | --- |
-| Flare 1.14 | 6,830 | 32 s | 5, all right | 4, of which 2 right |
-| Dungeon Crawl Stone Soup | 27,143 | 95 s | 18, all right | 2, both wrong |
+| Game | Functions | Time | `leads` | `unsure_leads` | Answer key |
+| --- | --- | --- | --- | --- | --- |
+| Flare 1.15.100 (C++, GCC) | 6,830 | 35 s | 5, all right | 6, of which 2 right | none |
+| Dungeon Crawl Stone Soup, development version after 0.34 (C++, GCC) | 27,143 | 92 s | 18, all right | 3, all wrong | 15 of 16 found |
+| Angband, development version (C, Clang), not used for tuning | 4,016 | 10 s | 3, all right | 0 | 3 of 3 found |
 
-The seven Flare functions that change health, gold and experience by an argument were known beforehand, and all seven are among the nine finds. `weak_leads` had 93 and 245 entries and was not checked.
+The answer key names the functions that change those numbers by an argument, written down from the source before the first run. Flare had none, so what the tool may have missed there is not known. The rule that splits `leads` from `unsure_leads` was made while looking at the first two games. Angband was run once, after the code was final. Its health is a 16-bit number, which the tool does not look for, so it was tried with experience and gold.
+
+`weak_leads` had 151, 255 and 8 entries, and most of them are wrong.
 
 Two of the Flare functions were then called once in the running game and did what the copy had said.
 
-The rule that splits `leads` from `unsure_leads` was made while looking at these two games, so expect it to be less clean on the next one. Both were built with GCC. No commercial game and no game built with Microsoft's compiler has been measured.
+No commercial game and no game built with Microsoft's compiler has been measured.
 
 ## Limits
 
-Expect fewer finds on a large commercial game than on these two:
+Expect fewer finds on a large commercial game than on these three:
 
 - **Changes that wait.** Many engines put a damage or money request in a queue and apply it in a later frame. The call then changes no number, and the function is missed.
 - **Script calls.** Functions that scripts call may take their arguments from a script's own stack instead of registers, such as REDengine's script functions and RAGE's natives. The tool passes registers only.
 - **Numbers far from the player.** Health can live in a shared table of stats, reached through an ID. Functions that take the ID as an argument are only found when the ID is among the test numbers.
 - **Encrypted or packed code** stays closed.
 - **Full health.** Healing at full health changes nothing, so it is missed.
+- **Other kinds of numbers.** Only 32-bit whole and decimal numbers are looked for. A number kept in 16 bits, as a 64-bit decimal, or scrambled is not found.
 - **Two objects.** A function that needs a real object as its second or third argument gets a number or blank memory there.
 - **Instructions** the interpreter does not know end a run: x87, AVX-512, and a few rare ones.
 - **Time** grows with the number of functions. A game with ten times as many as Dungeon Crawl may take a quarter of an hour or more on 4 cores, and `--minutes` cuts it off.
