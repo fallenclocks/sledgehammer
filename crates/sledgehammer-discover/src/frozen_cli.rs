@@ -177,14 +177,15 @@ fn hunt(request: &Request) -> Result<ExitCode, String> {
         "{} MB of the game's memory were needed",
         (found.bytes.max(world.bytes_read())) >> 20
     );
-    if let Some(path) = &request.out {
-        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    // Printed first: a bad path must not cost the result of a long search.
     if request.json {
         super::print(&report)?;
     } else {
         print!("{}", frozen::summary(&report));
+    }
+    if let Some(path) = &request.out {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
