@@ -277,7 +277,7 @@ impl WatchClient<'_> {
     fn check_goals(&mut self, params: &MarkedParams) -> Result<(), String> {
         let mut names = BTreeSet::new();
         for mark in &params.marks {
-            mark.patterns()?;
+            mark.patterns().map(drop)?;
             if !names.insert(mark.name.as_str()) {
                 return Err(format!("two marks are called '{}'", mark.name));
             }

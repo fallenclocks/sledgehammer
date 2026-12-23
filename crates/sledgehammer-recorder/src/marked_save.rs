@@ -8,9 +8,10 @@
 //!
 //! The search runs inside the game and must not find itself. The patterns stay on the
 //! stack, which [`Memory::exclude`] leaves out, everything read goes through one buffer
-//! that is left out too, and what is kept holds addresses, never the numbers. Then every
-//! place is read once more: a number that was only passing through a stack or a buffer is gone
-//! by then.
+//! that is left out too, and what is kept holds addresses, never the numbers. No block that
+//! a search frees may hold them either, or the next search finds them all together, like an
+//! object of the game (`tests/marked_search_leaves_no_numbers.rs`). Then every place is read
+//! once more: a number that was only passing through a stack or a buffer is gone by then.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -331,7 +332,7 @@ pub fn moved(mem: &dyn Memory, search: &MarkedSearch, name: &str) -> Result<Vec<
         }
         let bits = u64::from_le_bytes(bits);
         let now = ty.decode_bits(bits);
-        if !patterns.contains(&(ty, bits)) && plausible_change(was, now) {
+        if patterns.clone().all(|p| p != (ty, bits)) && plausible_change(was, now) {
             out.push(Moved {
                 addr: f.addr,
                 ty,

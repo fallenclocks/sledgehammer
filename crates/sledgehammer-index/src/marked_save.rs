@@ -49,7 +49,7 @@ impl Mark {
             value: value.chars().filter(|c| !matches!(c, ',' | ' ')).collect(),
             ty,
         };
-        mark.patterns()?;
+        mark.patterns().map(drop)?;
         Ok(mark)
     }
 
@@ -72,9 +72,11 @@ impl Mark {
 
     /// The bytes to look for, one entry for each way the game may store the number.
     ///
+    /// They never touch the heap: a freed list of them would be found by the next search.
+    ///
     /// # Errors
     /// The name is empty or too long, the value is not a number, or the type cannot hold it.
-    pub fn patterns(&self) -> Result<Vec<(WatchValueType, u64)>, String> {
+    pub fn patterns(&self) -> Result<impl Iterator<Item = (WatchValueType, u64)> + Clone, String> {
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
         if self.name.is_empty() || self.name.len() > 48 || !self.name.chars().all(plain) {
             return Err(format!(
@@ -83,25 +85,20 @@ impl Mark {
             ));
         }
         let number = self.number()?;
-        if let Some(ty) = self.ty {
-            return bits(ty, number)
-                .map(|b| vec![(ty, b)])
-                .ok_or_else(|| format!("{} does not fit the type {}", self.value, ty.as_str()));
-        }
-        let mut out = Vec::new();
-        for ty in [
-            WatchValueType::I32,
-            WatchValueType::I64,
-            WatchValueType::F32,
-            WatchValueType::F64,
-        ] {
-            // A small 64-bit integer is found by its low half.
-            if ty == WatchValueType::I64 && !out.is_empty() {
-                continue;
-            }
-            out.extend(bits(ty, number).map(|b| (ty, b)));
-        }
-        Ok(out)
+        let stored = |ty| bits(ty, number).map(|b| (ty, b));
+        let forms = if let Some(ty) = self.ty {
+            let only = stored(ty)
+                .ok_or_else(|| format!("{} does not fit the type {}", self.value, ty.as_str()))?;
+            [Some(only), None, None]
+        } else {
+            [
+                // A small 64-bit integer is found by its low half.
+                stored(WatchValueType::I32).or_else(|| stored(WatchValueType::I64)),
+                stored(WatchValueType::F32),
+                stored(WatchValueType::F64),
+            ]
+        };
+        Ok(forms.into_iter().flatten())
     }
 }
 
@@ -229,7 +226,7 @@ mod tests {
             ("money", "1217663")
         );
         assert_eq!(
-            money.patterns().unwrap(),
+            money.patterns().unwrap().collect::<Vec<_>>(),
             [
                 (WatchValueType::I32, 1_217_663),
                 (WatchValueType::F32, u64::from(1_217_663f32.to_bits())),
@@ -238,7 +235,7 @@ mod tests {
         );
         let health = Mark::parse("health=83.7").unwrap();
         assert_eq!(
-            health.patterns().unwrap(),
+            health.patterns().unwrap().collect::<Vec<_>>(),
             [
                 (WatchValueType::F32, u64::from(83.7f32.to_bits())),
                 (WatchValueType::F64, 83.7f64.to_bits()),
@@ -281,15 +278,14 @@ mod tests {
     #[test]
     fn a_type_narrows_the_search_and_a_large_number_is_64_bits_wide() {
         let level = Mark::parse("level=47:i16").unwrap();
-        assert_eq!(level.patterns().unwrap(), [(WatchValueType::I16, 47)]);
+        assert!(level.patterns().unwrap().eq([(WatchValueType::I16, 47)]));
         let debt = Mark::parse("debt=-5:i16").unwrap();
-        assert_eq!(debt.patterns().unwrap(), [(WatchValueType::I16, 0xFFFB)]);
+        assert!(debt.patterns().unwrap().eq([(WatchValueType::I16, 0xFFFB)]));
         let types: Vec<_> = Mark::parse("money=5000000000")
             .unwrap()
             .patterns()
             .unwrap()
-            .iter()
-            .map(|(ty, _)| *ty)
+            .map(|(ty, _)| ty)
             .collect();
         assert_eq!(
             types,
