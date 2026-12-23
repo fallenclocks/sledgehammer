@@ -487,6 +487,51 @@ fn a_walk_recipe_runs_on_a_copy_of_the_module_and_fails_cleanly() {
     server.stop();
 }
 
+/// Probes read data. An address inside the module's own code is refused, whichever probe
+/// asks, and data of the same size is still read.
+#[test]
+fn probes_refuse_the_modules_own_code() {
+    const CODE_PIPE: &str = "sledgehammer-live-selftest-code";
+    let _watchdog = Watchdog::arm(
+        "probes_refuse_the_modules_own_code",
+        Duration::from_secs(60),
+    );
+    let mut server = LiveServer::start(CODE_PIPE, std::env::current_exe().unwrap()).unwrap();
+    let st = exchange_on(CODE_PIPE, &json!({ "cmd": "status" }));
+    let module = st["module_base"].as_str().unwrap();
+    let module = u64::from_str_radix(module.trim_start_matches("0x"), 16).unwrap();
+    let code = set_value as *const () as u64;
+    let boxed = Box::new([7i32; 256]);
+    let data = std::ptr::from_ref(&*boxed) as u64;
+    for (what, req) in [
+        (
+            "object",
+            json!({ "cmd": "probe_object", "base": code, "size": 64 }),
+        ),
+        (
+            "diff",
+            json!({ "cmd": "probe_diff", "base": code, "size": 64 }),
+        ),
+        (
+            "memory",
+            json!({ "cmd": "probe_memory", "rva": code - module, "ty": "i32", "count": 4 }),
+        ),
+    ] {
+        let r = exchange_on(CODE_PIPE, &req);
+        assert_eq!(r["ok"], false, "{what}: {r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("game's code"),
+            "{what}: {r}"
+        );
+    }
+    let r = exchange_on(
+        CODE_PIPE,
+        &json!({ "cmd": "probe_object", "base": data, "size": 64 }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    server.stop();
+}
+
 /// A client that asks again the moment it has its answer finds the pipe: a spare
 /// instance listens while each request is answered. The burst opens the pipe once per
 /// request and never tries twice, as a tool that sends several requests in a row does.

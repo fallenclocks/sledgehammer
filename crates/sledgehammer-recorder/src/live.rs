@@ -617,6 +617,24 @@ fn is_executable_page(mbi: &MEMORY_BASIC_INFORMATION) -> bool {
     )
 }
 
+/// Refuses a probe of the game's own code. Probes read data; on a protected build the
+/// code in memory is the unprotected copy, and an address given here is not an RVA, so
+/// the caller's own check for protected sections cannot see where it points.
+fn refuse_game_code(what: &str, module: (u64, u64), addr: u64, len: u64) -> Result<(), String> {
+    let (base, size) = module;
+    let last = addr.saturating_add(len.saturating_sub(1));
+    // A probe is far smaller than a page, so its two ends name every page it touches.
+    let is_code = [addr, last].into_iter().any(|at| {
+        at >= base && at - base < size && query(at).is_some_and(|mbi| is_executable_page(&mbi))
+    });
+    if is_code {
+        return Err(format!(
+            "{what} refused: the address is in the game's code; probes read data only"
+        ));
+    }
+    Ok(())
+}
+
 fn read_u64_guarded(addr: u64) -> Option<u64> {
     if !(0x1_0000..0x7FFF_FFFF_0000).contains(&addr) {
         return None;
@@ -781,6 +799,8 @@ fn probe_memory(
         addr = next.saturating_add(u64::from(off));
     }
     let elem_size = ty.size();
+    let whole = u64::from(count) * elem_size as u64;
+    refuse_game_code("probe_memory", module, addr, whole)?;
     let mut values = Vec::with_capacity(count as usize);
     for i in 0..count {
         let mut buf = [0u8; 8];
@@ -808,6 +828,7 @@ fn probe_object(module: (u64, u64), base: u64, size: u32) -> Result<Value, Strin
         return Err("probe_object base address is null or outside user-mode range".into());
     }
     let span = (size.clamp(64, 1024) & !7) as usize;
+    refuse_game_code("probe_object", module, base, span as u64)?;
     let mut buf = vec![0u8; span];
     if !guarded_read(base, &mut buf) {
         return Err("probe_object failed: base address is not readable".into());
@@ -943,6 +964,7 @@ fn capture_object_snapshot(
         return Err("probe_diff base address is null or outside user-mode range".into());
     }
     let span = (size.clamp(64, 1024) & !7) as usize;
+    refuse_game_code("probe_diff", module, base, span as u64)?;
     let mut bytes = vec![0u8; span];
     if !guarded_read(base, &mut bytes) {
         return Err("probe_diff failed: base address is not readable".into());
