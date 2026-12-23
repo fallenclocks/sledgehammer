@@ -108,6 +108,28 @@ uses the sibling Fable-EXT crates with generated images to check that a
 conflict disables the affected mod and its dependent while an independent
 Lua mod continues to run.
 
+## The build matcher checks every address on patch day
+
+A signature and a repair both go by a function's own bytes. Generated code is full of
+near-copies that differ in one number, such as an enum value or a table index. When the
+new build adds an enum value, every such number moves up by one: the bytes that one
+function had are now its neighbour's, and a signature still matches exactly one place,
+the wrong one. So `patch-diff` with the old EXE also runs the build matcher, which goes
+by callers, callees and vtables as well, and holds its answer against each address:
+
+* An ID that resolved, or was repaired, to a place where the matcher sees another
+  function is `suspect`, with the reason in its note.
+* A repair is rated `high`, and so applied without review, only when the matcher puts
+  the function at the same place. Otherwise it is `medium` at most.
+* A match the matcher did not make says nothing: an ID that resolved keeps its place.
+
+`--match-report` uses that report instead of matching again. Without the old EXE, or
+without unwind data, nothing is checked. The patch drill scores the body comparison alone,
+so it is a little stricter than patch day.
+
+Measured with public symbols as the answer key, as in
+[BENCHMARK.md](BENCHMARK.md#signatures-and-repairs-checked-by-the-matcher).
+
 ## Two roads per ID on patch day
 
 `patch-diff --match-report <match.json> [--calibration <cal.json>] [--claims <claims.json>]`

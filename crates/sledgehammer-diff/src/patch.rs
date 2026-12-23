@@ -6,7 +6,10 @@
 //!
 //! * **checks** every anchor that resolved: do all of its signatures agree, and does a
 //!   function anchor still land on a function start? A signature that matches but lands
-//!   mid-function is the dangerous case, because nothing fails until a hook crashes.
+//!   mid-function is the dangerous case, because nothing fails until a hook crashes. With
+//!   the previous EXE at hand, the build matcher ([`crate::match_builds`]) must not put
+//!   the function somewhere else either: after an enum gained a member, a near-copy can
+//!   have exactly the bytes the right function had.
 //! * **repairs** every broken or suspect anchor with [`crate::repair`], comparing the
 //!   new build with the previous one when its EXE is available locally.
 //! * **applies** `high` confidence repairs (when asked) and the candidates a
@@ -29,6 +32,7 @@ use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions,
 use crate::roads::{self, IdRoads, RoadCount, RoadInputs, RoadVerdict};
 use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
 use crate::use_pairs::pairs_through_uses;
+use crate::witness::Witness;
 use sledgehammer_index::catalog::{self, Catalog};
 use sledgehammer_index::discover;
 use sledgehammer_index::locator_review::check_locators;
@@ -438,6 +442,21 @@ fn patch_inner(
     let empty = BTreeMap::new();
     let old_offsets = baseline_entry.as_ref().map_or(&empty, |(_, b)| &b.offsets);
 
+    let witness = match (old_image, previous.as_deref(), road_inputs) {
+        (
+            _,
+            _,
+            Some(RoadInputs {
+                matches: Some(report),
+                ..
+            }),
+        ) => Witness::of(report),
+        (Some(old), Some(old_sha), _) => {
+            Witness::run(old, old_sha, new_image, &diff.new_build.exe_sha256)?
+        }
+        _ => None,
+    };
+
     // Checks on everything that resolved.
     let mut checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut struct_diff_failed: HashSet<String> = HashSet::new();
@@ -479,6 +498,11 @@ fn patch_inner(
                 failed.push("not a function start on the new build".to_owned());
             }
         }
+        if let (Some(witness), Some(old_rva)) = (&witness, e.old_rva) {
+            failed.extend(check_against_witness(
+                entry, old_rva, new_rva, old_image, new_image, witness,
+            ));
+        }
         if let (Some(sd), Some(old_rva)) = (struct_diff, e.old_rva) {
             let before = failed.len();
             check_resolved_against_struct_diff(entry, old_rva, new_rva, old_image, sd, &mut failed);
@@ -510,7 +534,8 @@ fn patch_inner(
         new_image,
         &anchors,
         RepairOptions::default(),
-    );
+    )
+    .with_witness(witness.as_ref());
     ctx.prepare(&to_repair);
 
     let new_catalog: Option<Catalog> = if struct_diff.is_some() && !to_repair.is_empty() {
@@ -815,6 +840,38 @@ fn apply_roads(
     }
     final_table.validate().map_err(|e| e.to_string())?;
     Ok(verdicts)
+}
+
+/// Why the build matcher does not believe that `entry` moved from `old_rva` to `new_rva`.
+///
+/// Data, vtables and fields are not functions: for them the function that each signature
+/// reads is compared, and one signature without an objection is enough, because all of them
+/// gave the same address.
+fn check_against_witness(
+    entry: &Anchor,
+    old_rva: Rva,
+    new_rva: Rva,
+    old_image: Option<&PeImage<'_>>,
+    new_image: &PeImage<'_>,
+    witness: &Witness,
+) -> Option<String> {
+    if entry.kind == TargetKind::Function {
+        return witness.verdict(old_rva.0, new_rva.0).objection();
+    }
+    let old_image = old_image?;
+    let mut objection = None;
+    for signature in &entry.signatures {
+        let reads = |image: &PeImage<'_>| {
+            let at = signature.code_anchor(image)?.ok()?;
+            Some(image.function_start(at.0)?.0)
+        };
+        let (Some(before), Some(after)) = (reads(old_image), reads(new_image)) else {
+            continue;
+        };
+        let why = witness.verdict(before, after).objection()?;
+        objection.get_or_insert(format!("the code it is read from is another: {why}"));
+    }
+    objection
 }
 
 fn check_resolved_against_struct_diff(
@@ -1592,6 +1649,95 @@ mod tests {
             evidence,
             rva,
         }
+    }
+
+    /// Three getters that differ only in one number, each called from a function of its own.
+    fn getters(first: u32, size_text: &'static str) -> Vec<crate::use_pairs::tests::Function> {
+        use crate::use_pairs::tests::{body, code, Op};
+        let getter = |number: u32| code(&[body(9, 4), vec![Op::Imm(number)], body(8, 3)]);
+        let caller = |seed: u32, text: &'static str, callee: &'static str| {
+            code(&[body(seed, 9), vec![Op::Text(text), Op::Call(callee)]])
+        };
+        vec![
+            ("uses id", caller(1, "node id is missing", "id")),
+            ("uses size", caller(2, size_text, "size")),
+            ("uses kind", caller(3, "node kind is missing", "kind")),
+            ("id", getter(first)),
+            ("size", getter(first + 1)),
+            ("kind", getter(first + 2)),
+        ]
+    }
+
+    const OLD_TEXT: &str = "node size is missing";
+
+    /// Patch day for the getter `size`, which `signature` finds on the old build. Returns its
+    /// entry and where each function is on the new build.
+    fn patch_getter(
+        apply: ApplyPolicy,
+        signature: &dyn Fn(&PeImage<'_>, Rva) -> Signature,
+    ) -> (PatchEntry, BTreeMap<&'static str, u32>) {
+        use crate::use_pairs::tests::game;
+        let (old_file, at) = game(&getters(5, OLD_TEXT), &[], 0);
+        // An enum got a new first member, so every number is one higher.
+        let (new_file, to) = game(&getters(6, "node has no size"), &[], 0x100);
+        let old = PeImage::from_file_bytes(&old_file).unwrap();
+        let new = PeImage::from_file_bytes(&new_file).unwrap();
+        let mut table = AnchorTable::new();
+        table.anchors.insert(
+            "node.size".to_owned(),
+            Anchor::new(TargetKind::Function, vec![signature(&old, Rva(at["size"]))]),
+        );
+        let (table, _) = regenerate(&table, &build(&old_file, 100), &old).unwrap();
+        let options = PatchOptions {
+            apply,
+            ..PatchOptions::default()
+        };
+        let (_, report) =
+            patch(&table, &build(&new_file, 200), &new, Some(&old), &options).unwrap();
+        (entry(&report, "node.size").clone(), to)
+    }
+
+    fn exact(image: &PeImage<'_>, start: Rva, len: usize) -> Signature {
+        let bytes = image.read(start, len).unwrap();
+        let text: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        Signature::Pattern {
+            pattern: sledgehammer_scan::BytePattern::parse(&text.join(" ")).unwrap(),
+            offset: 0,
+            rip: None,
+        }
+    }
+
+    #[test]
+    fn a_signature_that_now_matches_a_near_copy_is_suspect() {
+        let (entry, to) = patch_getter(ApplyPolicy::None, &|old, start| exact(old, start, 40));
+        // Its bytes are now those of `id`, one place, at a function start.
+        assert_eq!(entry.new_rva, Some(Rva(to["id"])), "{entry:#?}");
+        assert_eq!(entry.status, PatchStatus::Suspect, "{entry:#?}");
+        assert!(
+            entry.checks.iter().any(|c| c.contains("build matcher")),
+            "{entry:#?}"
+        );
+    }
+
+    #[test]
+    fn a_repair_that_lands_on_a_near_copy_is_not_applied() {
+        let through_text = |old: &PeImage<'_>, start: Rva| {
+            let at = |offset| Signature::StringRef {
+                string: OLD_TEXT.to_owned(),
+                offset,
+                rip: None,
+            };
+            let used = at(0).resolve(old).unwrap();
+            at(i32::try_from(i64::from(start.0) - i64::from(used.0)).unwrap())
+        };
+        let (entry, to) = patch_getter(ApplyPolicy::High, &through_text);
+        let repair = entry.repair.as_ref().unwrap();
+        // By its bytes the best candidate is `id`, by a wide margin.
+        assert_eq!(repair.candidates[0].target, Rva(to["id"]), "{repair:#?}");
+        assert_eq!(entry.status, PatchStatus::NeedsReview, "{entry:#?}");
+        assert_eq!(entry.applied, None);
+        assert_eq!(entry.new_rva, None);
+        assert_eq!(repair.confidence, Some(Confidence::Medium), "{repair:#?}");
     }
 
     #[test]

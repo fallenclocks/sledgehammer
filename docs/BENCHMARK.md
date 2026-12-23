@@ -317,6 +317,35 @@ Limits:
 
 In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally exercises the complete clean-room `Build 1 -> Build 2` release lifecycle on synthetic x64 PEs: moved functions, single-signature `FieldInsn` survival across a `disp8 (0x74) -> disp32 (0x90)` shift, fail-closed `Held` tombstone for a rewritten function, `match-builds --calibrate` (`0` exact disagreements), multi-road `patch-diff`, and `goals export --release 2 --parent` verified with `Package::open` + `Package::open_parent`.
 
+### Signatures and repairs checked by the matcher
+
+`patch-diff` holds every address against the build matcher
+([AGREEMENT.md](AGREEMENT.md#the-build-matcher-checks-every-address-on-patch-day)). To
+measure it, functions with a public symbol were picked at random on the old build, each
+got the signatures the tool proposes for it, and patch day ran with high repairs applied.
+The new build's symbols say which addresses are right. Wrong means an address that
+shipped without a flag and belongs to another function.
+
+| Old build to new build | IDs | Wrong before | Wrong now | Right before | Right now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| D3D12 Core 1.602.4 to 1.606.4 | 896 | 5 | 1 | 777 | 773 |
+| D3D12 Core 1.606.4 to 1.608.3 | 932 | 2 | 0 | 831 | 831 |
+| D3D12 Core 1.608.3 to 1.610.5 | 920 | 0 | 0 | 886 | 886 |
+| D3D12 Core 1.610.5 to 1.611.2 | 800 | 2 | 0 | 497 | 497 |
+| D3D12 Core 1.611.2 to 1.613.3 | 819 | 4 | 0 | 78 | 78 |
+| D3D12 Core 1.613.3 to 1.614.1 | 1,680 | 1 | 1 | 1,108 | 1,089 |
+| D3D12 Core 1.614.1 to 1.615.1 | 1,526 | 4 | 3 | 1,178 | 1,170 |
+| D3D12 Core 1.615.1 to 1.616.1 | 1,501 | 6 | 2 | 639 | 636 |
+| D3D12 Core 1.616.1 to 1.618.5 | 1,389 | 2 | 0 | 750 | 747 |
+| DXC 1.8.2502.8 to 1.8.2505.32 | 1,457 | 19 | 5 | 742 | 742 |
+| DXC 1.9.2602.24 to 1.9.2607.13 | 1,477 | 0 | 0 | 186 | 181 |
+| All | 13,397 | 45 | 12 | 7,672 | 7,630 |
+
+Of the 42 right addresses that no longer go through on their own, 12 are flagged
+`suspect` and 30 are repairs that now wait for review. The 12 wrong ones that are left
+are near-copies the matcher could not match, or matched wrongly too. The matcher adds 1
+to 4 seconds on D3D12 Core (4.5 MB) and 7 to 12 seconds on DXC (18 MB).
+
 ## Live In-Game Watchpoint & Approval Inbox Field Trial (`-WatchOnly`, M6 — counts only)
 
 To validate the complete live-discovery loop without starting the 1 kHz thread-suspending stack sampler (which causes VEH collisions in engines such as Unreal Engine 5), `scripts/live-session.ps1 -WatchOnly` opens `\\.\pipe\sledgehammer-live` (`memscan` + `DR0..=DR3` hardware watchpoints) with kernel-checked `ReadProcessMemory` / `WriteProcessMemory`, TEB stack-bounds checks inside the single-step VEH, and full-FPS gameplay until exit.
