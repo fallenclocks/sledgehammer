@@ -65,6 +65,8 @@ pub struct PeImage<'a> {
     sections: Vec<PeSection>,
     /// Exception directory (`.pdata`): RVA and size, when present.
     exception_dir: Option<(u32, u32)>,
+    /// Entries the header claims for it, readable or not.
+    claimed_functions: usize,
 }
 
 /// One x64 `RUNTIME_FUNCTION` entry from the exception directory: the bounds of a
@@ -208,7 +210,7 @@ impl<'a> PeImage<'a> {
             });
         }
 
-        let image = Self {
+        let mut image = Self {
             data,
             layout,
             image_base: load_base.unwrap_or(preferred_base),
@@ -216,8 +218,20 @@ impl<'a> PeImage<'a> {
             size_of_image,
             sections,
             exception_dir,
+            claimed_functions: exception_dir.map_or(0, |(_, size)| size as usize / 12),
         };
         for section in &image.sections {
+            // Every address in the image is an RVA, so none may lie past 32 bits.
+            if section
+                .virtual_address
+                .checked_add(section.virtual_size.max(section.raw_size))
+                .is_none()
+            {
+                return Err(bad(&format!(
+                    "section {} runs past the 32-bit address space",
+                    section.name
+                )));
+            }
             if image.section_bytes(section).is_none() {
                 return Err(bad(&format!(
                     "section {} lies outside the supplied bytes",
@@ -225,6 +239,16 @@ impl<'a> PeImage<'a> {
                 )));
             }
         }
+        // The header states the size of the exception table; only the bytes there count.
+        image.exception_dir = image.exception_dir.and_then(|(rva, size)| {
+            let section = image.section_for(u64::from(rva))?;
+            let bytes = image.section_bytes(section)?.len();
+            let there = u32::try_from(bytes)
+                .unwrap_or(u32::MAX)
+                .saturating_sub(rva - section.virtual_address);
+            let size = size.min(there);
+            (size >= 12).then_some((rva, size))
+        });
         Ok(image)
     }
 
@@ -355,7 +379,15 @@ impl<'a> PeImage<'a> {
         read_u32(self.read(Rva(rva), 4)?, 0)
     }
 
-    /// Number of `RUNTIME_FUNCTION` entries in the exception directory (0 if none).
+    /// Entries the header claims for the exception directory. More than
+    /// [`Self::runtime_function_count`] when part of the table is missing: a damaged file.
+    #[must_use]
+    pub const fn claimed_function_count(&self) -> usize {
+        self.claimed_functions
+    }
+
+    /// Number of `RUNTIME_FUNCTION` entries in the exception directory (0 if none), as far
+    /// as the image holds them.
     #[must_use]
     pub fn runtime_function_count(&self) -> usize {
         self.exception_dir.map_or(0, |(_, size)| size as usize / 12)

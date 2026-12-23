@@ -298,8 +298,8 @@ fn bases(image: &PeImage<'_>, hierarchy: u32) -> Vec<String> {
     if hierarchy == 0 {
         return Vec::new();
     }
-    let (Some(count), Some(array)) = (u32_at(image, hierarchy + 8), u32_at(image, hierarchy + 12))
-    else {
+    let field = |at: u32| u32_at(image, hierarchy.checked_add(at)?);
+    let (Some(count), Some(array)) = (field(8), field(12)) else {
         return Vec::new();
     };
     // Entry 0 is the class itself.
@@ -349,7 +349,8 @@ pub fn enumerate_classes(image: &PeImage<'_>, max_slots: u32) -> Vec<RttiClass> 
         };
         let mut slots = Vec::new();
         for s in 0..max_slots {
-            let Some(ptr) = image.read_u64(Rva(vtable + s * 8)) else {
+            let slot = s.checked_mul(8).and_then(|at| vtable.checked_add(at));
+            let Some(ptr) = slot.and_then(|at| image.read_u64(Rva(at))) else {
                 break;
             };
             if by_va.contains_key(&ptr) {

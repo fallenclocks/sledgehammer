@@ -82,16 +82,9 @@ pub struct ModuleIndex {
 
 fn parse_checked(bytes: &[u8]) -> Result<PeImage<'_>, String> {
     let image = PeImage::from_file_bytes(bytes).map_err(|e| e.to_string())?;
-    // Reject impossible sizes before the harvester enumerates the exception
-    // directory or adds a byte offset to a section's RVA.
-    if image.runtime_function_count() > bytes.len() / 12
-        || image.sections().iter().any(|s| {
-            s.virtual_address
-                .checked_add(s.virtual_size.max(s.raw_size))
-                .is_none()
-        })
-    {
-        return Err("invalid module section or exception directory size".into());
+    // An impossible size means a damaged header, not a table that ends early.
+    if image.claimed_function_count() > bytes.len() / 12 {
+        return Err("invalid exception directory size".into());
     }
     Ok(image)
 }
