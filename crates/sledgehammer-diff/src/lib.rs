@@ -20,11 +20,12 @@ pub mod registry_carry;
 pub mod repair;
 pub mod roads;
 pub mod struct_diff;
+pub mod use_pairs;
 
 pub use patch::{
     drill, drill_table, patch, patch_with_structure_diff, triage_packets, Accept, ApplyPolicy,
-    DrillReport, DrillScore, PatchEntry, PatchOptions, PatchReport, PatchStatus, TriageCandidate,
-    TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
+    DrillGroup, DrillReport, DrillScore, PatchEntry, PatchOptions, PatchReport, PatchStatus,
+    TriageCandidate, TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
 };
 pub use regen::{regenerate, DiffEntry, DiffReport, DiffStatus, NewBuild};
 pub use repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
