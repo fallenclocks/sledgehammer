@@ -126,7 +126,7 @@ pub mod worker;
 
 pub use sledgehammer_diff::{
     drill, drill_table, patch_with_structure_diff, regenerate, triage_packets, Accept, ApplyPolicy,
-    Candidate, Confidence, DiffEntry, DiffReport, DiffStatus, DrillReport, DrillScore, NewBuild,
-    PatchEntry, PatchOptions, PatchReport, PatchStatus, Repair, RepairContext, RepairOptions,
-    Source, TriageCandidate, TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
+    Candidate, Confidence, DiffEntry, DiffReport, DiffStatus, DrillGroup, DrillReport, DrillScore,
+    NewBuild, PatchEntry, PatchOptions, PatchReport, PatchStatus, Repair, RepairContext,
+    RepairOptions, Source, TriageCandidate, TriagePacket, MAX_TRIAGE_PACKETS, PATCH_REPORT_SCHEMA,
 };

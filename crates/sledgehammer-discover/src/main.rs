@@ -20,7 +20,7 @@ use serde::Serialize;
 use sledgehammer_discover::bindings::{self, BindOptions};
 use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{file_sha256, Evidence, NameBook};
-use sledgehammer_discover::{catalog, discover, drill};
+use sledgehammer_discover::{catalog, discover, drill, DrillScore};
 use sledgehammer_scan::{enumerate_classes, PeImage};
 
 const USAGE: &str = "\
@@ -951,6 +951,15 @@ fn self_check(path: &str, samples: usize, json: bool) -> Result<ExitCode, String
     Ok(exit(report.passed()))
 }
 
+fn print_drill_scores(full: &DrillScore, bytes_only: &DrillScore) {
+    for (label, s) in [("all evidence", full), ("bytes only", bytes_only)] {
+        println!(
+            "{label}: high {} ({} right), best candidate right {}, answer among candidates {}, no candidate {}",
+            s.high, s.high_correct, s.top1_correct, s.in_candidates, s.no_candidate
+        );
+    }
+}
+
 fn run_drill(old: &str, new: &str, samples: usize, json: bool) -> Result<ExitCode, String> {
     let (old_bytes, new_bytes) = (read(old)?, read(new)?);
     let (old_img, new_img) = (image(old, &old_bytes)?, image(new, &new_bytes)?);
@@ -962,14 +971,18 @@ fn run_drill(old: &str, new: &str, samples: usize, json: bool) -> Result<ExitCod
             "functions: {} old, {} new\nsampled {}, with known answer {}, moved {}",
             report.functions.0, report.functions.1, report.sampled, report.with_truth, report.moved
         );
-        for (label, s) in [
-            ("all evidence", &report.full),
-            ("bytes only", &report.bytes_only),
-        ] {
+        print_drill_scores(&report.full, &report.bytes_only);
+        let group = &report.without_string;
+        if group.known == 0 {
             println!(
-                "{label}: high {} ({} right), best candidate right {}, answer among candidates {}, no candidate {}",
-                s.high, s.high_correct, s.top1_correct, s.in_candidates, s.no_candidate
+                "functions without a unique string: NOT CHECKED, because no caller or vtable led to one whose new location is known"
             );
+        } else {
+            println!(
+                "functions without a unique string: {} with known answer (from their callers and vtables), sampled {}, changed {}, moved {}",
+                group.known, group.sampled, group.changed, group.moved
+            );
+            print_drill_scores(&group.full, &group.bytes_only);
         }
         println!("drill: {}", if report.passed { "PASS" } else { "FAIL" });
     }

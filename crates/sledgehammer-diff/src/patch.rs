@@ -19,6 +19,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,7 @@ use crate::regen::{regenerate_from, DiffStatus, NewBuild};
 use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
 use crate::roads::{self, IdRoads, RoadCount, RoadInputs, RoadVerdict};
 use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
+use crate::use_pairs::pairs_through_uses;
 use sledgehammer_index::catalog::{self, Catalog};
 use sledgehammer_index::discover;
 use sledgehammer_index::locator_review::check_locators;
@@ -1258,6 +1261,35 @@ pub struct DrillScore {
     pub no_candidate: usize,
 }
 
+impl DrillScore {
+    const fn all_right(&self) -> bool {
+        self.high == self.high_correct
+    }
+
+    /// Counts one repair of a function that truly is at `want`.
+    fn count(&mut self, repair: &Repair, want: Rva) {
+        let Some(best) = repair.candidates.first() else {
+            self.no_candidate += 1;
+            return;
+        };
+        let right = best.target == want;
+        self.top1_correct += usize::from(right);
+        self.in_candidates += usize::from(repair.candidates.iter().any(|c| c.target == want));
+        if repair.confidence == Some(Confidence::High) {
+            self.high += 1;
+            self.high_correct += usize::from(right);
+        }
+    }
+
+    const fn add(&mut self, other: &Self) {
+        self.high += other.high;
+        self.high_correct += other.high_correct;
+        self.top1_correct += other.top1_correct;
+        self.in_candidates += other.in_candidates;
+        self.no_candidate += other.no_candidate;
+    }
+}
+
 /// Result of [`drill`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrillReport {
@@ -1274,14 +1306,137 @@ pub struct DrillReport {
     pub full: DrillScore,
     /// Without strings: how well byte similarity alone does (strings can change).
     pub bytes_only: DrillScore,
-    /// `true` when every `high` answer was right in both modes.
+    /// The same rehearsal on functions without a unique string.
+    #[serde(default)]
+    pub without_string: DrillGroup,
+    /// `true` when every `high` answer was right in both modes, in both groups.
     pub passed: bool,
+}
+
+/// The part of a [`DrillReport`] about functions that use no unique string. They are the
+/// hard ones: template copies, generated destructors and other near-identical code. Where
+/// each one went is known from the callers and vtables that lead to it
+/// ([`pairs_through_uses`](crate::use_pairs::pairs_through_uses)).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrillGroup {
+    /// Functions whose new location is known. `0` means that this group checked nothing.
+    pub known: usize,
+    /// How many of them were tried. Functions whose own code changed come first: the others
+    /// are easy to find.
+    pub sampled: usize,
+    /// Tried functions whose own code changed.
+    pub changed: usize,
+    /// Tried functions whose location moved.
+    pub moved: usize,
+    /// With all evidence.
+    pub full: DrillScore,
+    /// Without strings.
+    pub bytes_only: DrillScore,
+}
+
+impl DrillGroup {
+    /// `true` when every `high` answer was right in both modes.
+    const fn all_right(&self) -> bool {
+        self.full.all_right() && self.bytes_only.all_right()
+    }
+}
+
+/// Functions that the drill asks the matcher to find, with the right answers.
+#[derive(Default)]
+struct DrillSet {
+    ids: BTreeMap<String, Anchor>,
+    old_offsets: BTreeMap<String, Rva>,
+    truth: BTreeMap<String, Rva>,
+}
+
+impl DrillSet {
+    fn add(&mut self, id: String, old: Rva, new: Option<Rva>) {
+        self.ids.insert(
+            id.clone(),
+            Anchor::new(
+                TargetKind::Function,
+                vec![Signature::StringRef {
+                    string: "unused".to_owned(),
+                    offset: 0,
+                    rip: None,
+                }],
+            ),
+        );
+        self.old_offsets.insert(id.clone(), old);
+        if let Some(new) = new {
+            self.truth.insert(id, new);
+        }
+    }
+
+    /// `(old, new)` of every function whose answer is known.
+    fn pairs(&self) -> Vec<(Rva, Rva)> {
+        self.truth
+            .iter()
+            .filter_map(|(id, t)| Some((*self.old_offsets.get(id)?, *t)))
+            .collect()
+    }
+
+    fn moved(&self) -> usize {
+        self.pairs().iter().filter(|(o, n)| o != n).count()
+    }
+
+    /// Asks the matcher to find each function as if its signatures had broken.
+    fn score(
+        &self,
+        old: &PeImage<'_>,
+        new: &PeImage<'_>,
+        anchors: &[(Rva, Rva)],
+        use_strings: bool,
+    ) -> DrillScore {
+        let mut score = DrillScore::default();
+        let names: Vec<String> = self.truth.keys().cloned().collect();
+        if names.is_empty() {
+            return score;
+        }
+        let mut ctx = RepairContext::with_ids(
+            &self.ids,
+            Some(old),
+            &self.old_offsets,
+            new,
+            anchors,
+            RepairOptions { use_strings },
+        );
+        ctx.prepare(&names);
+        // Every repair only reads the context, so they can run side by side. The counts do not
+        // depend on the order.
+        let ctx = &ctx;
+        let truth: Vec<(&String, Rva)> = self.truth.iter().map(|(id, t)| (id, *t)).collect();
+        let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut score = DrillScore::default();
+            while let Some(&(id, want)) = truth.get(next.fetch_add(1, Ordering::Relaxed)) {
+                score.count(&ctx.repair(id), want);
+            }
+            score
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(truth.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            for worker in workers {
+                match worker.join() {
+                    Ok(part) => score.add(&part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+        score
+    }
 }
 
 /// Rehearses patch repair on two real builds of a game, with no anchor table: picks
 /// `samples` functions on the old build that reference a unique string, finds where
 /// each one truly is on the new build through that string, then asks the matcher to
-/// find each one as if its signatures had broken. Counts only, safe to share.
+/// find each one as if its signatures had broken.
+///
+/// Then does the same with up to `samples` functions that use no unique string
+/// ([`DrillReport::without_string`]). Counts only, safe to share.
 #[must_use]
 pub fn drill(old: &PeImage<'_>, new: &PeImage<'_>, samples: usize) -> DrillReport {
     let mut report = DrillReport {
@@ -1296,79 +1451,92 @@ pub fn drill(old: &PeImage<'_>, new: &PeImage<'_>, samples: usize) -> DrillRepor
     let all: Vec<(&String, &(u32, u32))> = old_map.iter().collect();
     let n = samples.min(all.len());
     let step = all.len() / n;
-    let mut ids: BTreeMap<String, Anchor> = BTreeMap::new();
-    let mut old_offsets: BTreeMap<String, Rva> = BTreeMap::new();
-    let mut truth: BTreeMap<String, Rva> = BTreeMap::new();
+    let mut set = DrillSet::default();
     let mut seen_functions = HashSet::new();
     for k in 0..n {
         let (text, (f, _)) = all[k * step];
         if !seen_functions.insert(*f) {
             continue;
         }
-        let id = format!("drill.f{k:04}");
         report.sampled += 1;
-        ids.insert(
-            id.clone(),
-            Anchor::new(
-                TargetKind::Function,
-                vec![Signature::StringRef {
-                    string: "unused".to_owned(),
-                    offset: 0,
-                    rip: None,
-                }],
-            ),
-        );
-        old_offsets.insert(id.clone(), Rva(*f));
-        if let Some((nf, _)) = new_map.get(text) {
-            truth.insert(id, Rva(*nf));
-        }
+        let truth = new_map.get(text).map(|(nf, _)| Rva(*nf));
+        set.add(format!("drill.f{k:04}"), Rva(*f), truth);
     }
-    report.with_truth = truth.len();
-    report.moved = truth
-        .iter()
-        .filter(|(id, t)| old_offsets.get(*id) != Some(t))
-        .count();
-    let names: Vec<String> = truth.keys().cloned().collect();
+    report.with_truth = set.truth.len();
+    report.moved = set.moved();
     // Other samples act as the "IDs that still resolved" a real patch day has.
-    let anchors: Vec<(Rva, Rva)> = truth
+    let anchors = set.pairs();
+    report.full = set.score(old, new, &anchors, true);
+    report.bytes_only = set.score(old, new, &anchors, false);
+
+    let known = pairs_without_string(old, new, &old_map, &new_map);
+    let (changed, same): (Vec<_>, Vec<_>) = known
         .iter()
-        .filter_map(|(id, t)| Some((*old_offsets.get(id)?, *t)))
-        .collect();
-    for (use_strings, score) in [(true, &mut report.full), (false, &mut report.bytes_only)] {
-        let mut ctx = RepairContext::with_ids(
-            &ids,
-            Some(old),
-            &old_offsets,
-            new,
-            &anchors,
-            RepairOptions { use_strings },
-        );
-        ctx.prepare(&names);
-        for id in &names {
-            let want = truth[id];
-            let r = ctx.repair(id);
-            if r.candidates.is_empty() {
-                score.no_candidate += 1;
-                continue;
-            }
-            if r.candidates[0].target == want {
-                score.top1_correct += 1;
-            }
-            if r.candidates.iter().any(|c| c.target == want) {
-                score.in_candidates += 1;
-            }
-            if r.confidence == Some(Confidence::High) {
-                score.high += 1;
-                if r.candidates[0].target == want {
-                    score.high_correct += 1;
-                }
-            }
+        .copied()
+        .partition(|&(o, n)| body_changed(old, new, o, n));
+    let mut picked = spread(&changed, samples);
+    let from_changed = picked.len();
+    picked.extend(spread(&same, samples - from_changed));
+    let mut set = DrillSet::default();
+    for (k, &(o, n)) in picked.iter().enumerate() {
+        set.add(format!("drill.u{k:04}"), Rva(o), Some(Rva(n)));
+    }
+    // The matcher gets no answer of this group, only the functions found by text.
+    report.without_string = DrillGroup {
+        known: known.len(),
+        sampled: picked.len(),
+        changed: from_changed,
+        moved: set.moved(),
+        full: set.score(old, new, &anchors, true),
+        bytes_only: set.score(old, new, &anchors, false),
+    };
+    report.passed = report.with_truth > 0
+        && report.full.all_right()
+        && report.bytes_only.all_right()
+        && report.without_string.all_right();
+    report
+}
+
+/// Up to `n` of `all`, evenly spaced.
+fn spread(all: &[(u32, u32)], n: usize) -> Vec<(u32, u32)> {
+    let n = n.min(all.len());
+    (0..n).map(|k| all[k * all.len() / n]).collect()
+}
+
+/// Whether a function has other instructions on the new build, apart from moving operands.
+fn body_changed(old: &PeImage<'_>, new: &PeImage<'_>, o: u32, n: u32) -> bool {
+    let pattern = |image: &PeImage<'_>, rva: u32| {
+        let f = image.runtime_function_for(rva)?;
+        let code = image.read(Rva(rva), (f.end - rva) as usize)?;
+        Some(discover::wildcard_pattern(code))
+    };
+    pattern(old, o) != pattern(new, n)
+}
+
+/// Functions that use no unique string on the old build, `(old, new)` start, found through
+/// the callers and vtables that lead to them.
+fn pairs_without_string(
+    old: &PeImage<'_>,
+    new: &PeImage<'_>,
+    old_map: &BTreeMap<String, (u32, u32)>,
+    new_map: &BTreeMap<String, (u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut seeds: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut unsure: HashSet<u32> = HashSet::new();
+    for (text, (o, _)) in old_map {
+        let Some((n, _)) = new_map.get(text) else {
+            continue;
+        };
+        if *seeds.entry(*o).or_insert(*n) != *n {
+            unsure.insert(*o);
         }
     }
-    report.passed = report.with_truth > 0
-        && report.full.high == report.full.high_correct
-        && report.bytes_only.high == report.bytes_only.high_correct;
-    report
+    seeds.retain(|o, _| !unsure.contains(o));
+    let with_string: HashSet<u32> = old_map.values().map(|(f, _)| *f).collect();
+    pairs_through_uses(old, new, &seeds)
+        .into_iter()
+        .filter(|(o, _)| !with_string.contains(o))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1889,6 +2057,82 @@ mod tests {
         assert!(d.passed, "{d:#?}");
         assert_eq!(d.full.top1_correct, d.with_truth, "{d:#?}");
         assert!(d.bytes_only.high_correct > 0, "{d:#?}");
+        // Nothing here calls anything and there are no classes, so the second group is empty.
+        assert_eq!(d.without_string, DrillGroup::default(), "{d:#?}");
+    }
+
+    /// Two builds in which a class has two functions that are almost the same and use no
+    /// string. The update rewrites the first one.
+    fn builds_with_near_copies() -> (Vec<u8>, Vec<u8>) {
+        use crate::use_pairs::tests::{body, code, game, Op};
+
+        let copy = |constant| code(&[body(1, 30), vec![Op::Imm(constant)], body(2, 30)]);
+        let named = |text, seed| code(&[vec![Op::Text(text)], body(seed, 30)]);
+        let functions = |first| {
+            vec![
+                ("named", named("Player: no such item", 3)),
+                ("first", first),
+                ("second", copy(0x77)),
+                ("other", body(4, 40)),
+            ]
+        };
+        let classes: &[(&str, &[&str])] = &[(".?AVPlayer@@", &["first", "second", "other"])];
+        let mut new = functions(body(5, 40));
+        new.rotate_left(1);
+        (
+            game(&functions(copy(0x66)), classes, 0).0,
+            game(&new, classes, 0x100).0,
+        )
+    }
+
+    #[test]
+    fn drill_tries_near_copies_that_use_no_string() {
+        let (old, new) = builds_with_near_copies();
+        let old = PeImage::from_file_bytes(&old).unwrap();
+        let new = PeImage::from_file_bytes(&new).unwrap();
+        let d = drill(&old, &new, 50);
+        let group = &d.without_string;
+        assert_eq!((group.known, group.sampled), (3, 3), "{d:#?}");
+        assert_eq!((group.changed, group.moved), (1, 3), "{d:#?}");
+        // "other" is found. The body of "first" is now most like "second", so an answer that
+        // is sure of either copy would be a guess.
+        for score in [&group.full, &group.bytes_only] {
+            assert_eq!((score.high, score.high_correct), (1, 1), "{d:#?}");
+        }
+        assert!(d.passed, "{d:#?}");
+        // The function that changed is tried first.
+        let d = drill(&old, &new, 1);
+        assert_eq!(d.without_string.sampled, 1, "{d:#?}");
+        assert_eq!(d.without_string.changed, 1, "{d:#?}");
+    }
+
+    #[test]
+    fn a_wrong_sure_answer_in_either_group_fails_the_drill() {
+        let right = DrillScore {
+            high: 2,
+            high_correct: 2,
+            ..DrillScore::default()
+        };
+        let wrong = DrillScore {
+            high_correct: 1,
+            ..right.clone()
+        };
+        let group = |full: &DrillScore, bytes_only: &DrillScore| DrillGroup {
+            full: full.clone(),
+            bytes_only: bytes_only.clone(),
+            ..DrillGroup::default()
+        };
+        assert!(group(&right, &right).all_right());
+        assert!(!group(&wrong, &right).all_right());
+        assert!(!group(&right, &wrong).all_right());
+    }
+
+    #[test]
+    fn a_drill_report_from_before_the_second_group_is_still_read() {
+        let mut json = serde_json::to_value(DrillReport::default()).unwrap();
+        json.as_object_mut().unwrap().remove("without_string");
+        let report: DrillReport = serde_json::from_value(json).unwrap();
+        assert_eq!(report, DrillReport::default());
     }
 
     #[test]
