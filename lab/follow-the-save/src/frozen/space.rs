@@ -274,6 +274,8 @@ impl<'w> Space<'w> {
         for (page, now) in &self.own { let a = page * PAGE as u64; if self.has_scratch(a) { continue } let Some(old) = self.world.page(a) else { continue }; for i in 0..PAGE { if now[i] != old[i] { out.push((a + i as u64, now[i])) } } }
         out.sort_unstable(); out
     }
+    /// The pages this run wrote, by number.
+    pub fn written(&self) -> impl Iterator<Item = (u64, &Page)> + '_ { self.own.iter().map(|(p, b)| (*p, &**b)) }
     /// Whether this run has a private copy of the page that holds `address`.
     pub(crate) fn touched(&self, address: u64) -> bool {
         self.index.contains_key(&page_of(address))

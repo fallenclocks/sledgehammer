@@ -2,6 +2,8 @@
 pub mod label;
 pub mod os;
 pub mod taint;
+mod vex;
+pub mod look;
 pub mod trace;
 pub mod x87;
 pub mod team;

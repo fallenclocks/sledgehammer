@@ -28,7 +28,7 @@ pub fn open(path: &str, exe: &str, gs: u64) -> Snap {
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 /// Writes the files, the busiest append streams, the sources and the decisions of one run.
-fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
+fn dump(t: &Trace<'_>, w: &World<'_>, out: &str, saved: Option<(&[u8], &[sledgehammer_emu::flow::look::Piece])>) {
     let mut o = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
     let ta = t.taint.as_ref().unwrap(); let mut used = std::collections::BTreeSet::new();
     let mut line = |o: &mut dyn Write, tag: &str, bytes: &[u8], labels: &[u64], steps: &[u64]| {
@@ -36,6 +36,9 @@ fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
         writeln!(o, "{}", labels.iter().map(|l| { used.insert(*l); format!("{l:x}") }).collect::<Vec<_>>().join(" ")).unwrap();
         writeln!(o, "{}", steps.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
     };
+    // pieces of the real save, by their place in it
+    if let Some((b, pieces)) = saved { for p in pieces { let n = p.labels.len(); line(&mut o, &format!("STREAM {:x} {n} {n} 1 saved", p.from), &b[p.from..p.from + n], &p.labels, &[]) } }
+    else {
     for f in &t.os.files { if f.write { line(&mut o, &format!("FILE {} {} {}", f.opened, f.stack.iter().map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(","), f.path), &f.data, &f.labels, &[]) } }
     // rank the streams by how many different bytes of the game's writable memory they carry unmixed
     let mut rank: Vec<(usize, usize, u64)> = vec![];
@@ -53,6 +56,7 @@ fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
     let mut rank: Vec<(usize, usize)> = t.buffers.done.iter().enumerate().map(|(i, r)| { let mut seen = std::collections::HashSet::new(); for l in &r.labels { if *l == label::MANY || *l == 0 { continue } let v = ta.labels.list(*l); if v.len() <= 24 { for a in v { let a = a & !label::VIA; if w.region(a).is_some_and(|r| r.writable) && !w.is_library(a) { seen.insert(a); } } } } (seen.len(), i) }).collect();
     rank.sort_unstable(); rank.reverse();
     for (k, i) in rank.iter().take(std::env::args().position(|a| a == "--top").map_or(24, |i| std::env::args().nth(i + 1).unwrap().parse().unwrap())) { let r = &t.buffers.done[*i]; line(&mut o, &format!("STREAM {:x} {k} {} 1 buffer", r.start, r.bytes.len()), &r.bytes, &r.labels, &r.steps); }
+    }
     for l in &used { if *l & label::SET != 0 && *l != label::MANY { writeln!(o, "SET {l:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
     let mut a: Vec<_> = ta.access.iter().collect(); a.sort_by_key(|x| x.0);
     for (at, x) in a { writeln!(o, "A {at:x} {} {} {:x} {:x} {:x} {}", x.size, u8::from(x.float), x.base, x.pointer, x.rip, x.step).unwrap() }
@@ -108,7 +112,7 @@ fn main() {
                 t.taint = Some(ta);
             }
             if let Some(o) = get("--mem") { let mut o = std::io::BufWriter::new(std::fs::File::create(o).unwrap()); for (at, b) in t.space.different() { writeln!(o, "{at:x} {b}").unwrap() } }
-            if let Some(o) = get("--out") { if t.taint.is_some() { dump(&t, &w, &o) } else { for (i, f) in t.os.files.iter().filter(|f| f.write).enumerate() { std::fs::write(format!("{o}.{i}"), &f.data).unwrap() } } }
+            if let Some(o) = get("--out") { if t.taint.is_some() { dump(&t, &w, &o, None) } else { for (i, f) in t.os.files.iter().filter(|f| f.write).enumerate() { std::fs::write(format!("{o}.{i}"), &f.data).unwrap() } } }
         }
         // goes on from where a live thread stood (G and X lines of the copy) until nothing more is written for a while
         "resume" => {
@@ -135,7 +139,15 @@ fn main() {
             eprintln!("  {} different functions ran", functions.len());
             for ((f, class), n) in &met { eprintln!("  entered {:x} with {:x} x{n}", f - w.base, class.wrapping_sub(w.base)) }
             if let Some(team) = &t.team { eprintln!("  {} turns", team.turns); for e in &team.members { eprintln!("  thread {} ran {} now {:?}", e.id, e.ran, e.wait) } }
-            if let (Some(o), true) = (get("--out"), t.taint.is_some()) { dump(&t, &w, &o) }
+            if let Some(t) = &t.taint { eprintln!("  {} AVX instructions followed", t.avx) }
+            // the real save, unpacked: which of its bytes stand in what the copy wrote, and where they came from
+            if let Some(p) = get("--look") {
+                let save = std::fs::read(p).unwrap(); let t2 = std::time::Instant::now(); let found = sledgehammer_emu::flow::look::look(&t, &save);
+                let n: usize = found.iter().map(|p| p.labels.len()).sum(); let k = found.iter().flat_map(|p| &p.labels).filter(|l| **l != 0 && **l != label::MANY).count(); let many = found.iter().flat_map(|p| &p.labels).filter(|l| **l == label::MANY).count();
+                eprintln!("  of the {} bytes of the real save {n} stand in what the copy wrote ({:.1}%), {k} of them with a known place, {many} from too many places; {} pieces, {:?}", save.len(), 100.0 * n as f64 / save.len() as f64, found.len(), t2.elapsed());
+                if let (Some(o), true) = (get("--saved"), t.taint.is_some()) { dump(&t, &w, &o, Some((&save, &found))) }
+            }
+            if let (Some(o), true) = (get("--out"), t.taint.is_some()) { dump(&t, &w, &o, None) }
         }
         "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),
         "types" => types(&w, &get("--new").expect("--new out.json of classes-without-rtti"), &get("--base").expect("--base base.json")),

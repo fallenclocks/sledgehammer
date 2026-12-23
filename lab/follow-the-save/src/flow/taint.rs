@@ -24,10 +24,12 @@ pub struct Access {
 }
 
 pub struct Taint<'w> {
-    w: &'w World<'w>,
+    pub(super) w: &'w World<'w>,
     pub labels: Labels,
     pub g: [[L; 8]; 16],
     pub x: [[L; 16]; 16],
+    /// The high halves of the 256-bit registers.
+    pub y: [[L; 16]; 16],
     pub flags: L,
     pub st: [L; 8],
     mem: Vec<(u64, Box<[L; PAGE]>)>,
@@ -41,6 +43,8 @@ pub struct Taint<'w> {
     /// (address, bytes) stored by the current instruction.
     pub stores: Vec<(u64, u32)>,
     pub step: u64,
+    /// AVX instructions met.
+    pub avx: u64,
 }
 
 fn slot(r: Register) -> (usize, usize) {
@@ -52,7 +56,7 @@ fn slot(r: Register) -> (usize, usize) {
 
 impl<'w> Taint<'w> {
     pub fn new(w: &'w World<'w>) -> Self {
-        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], flags: 0, st: [0; 8], mem: vec![], index: FastMap::default(), near: vec![std::cell::Cell::new((u64::MAX, u32::MAX)); NEAR].into_boxed_slice(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0 }
+        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], y: [[0; 16]; 16], flags: 0, st: [0; 8], mem: vec![], index: FastMap::default(), near: vec![std::cell::Cell::new((u64::MAX, u32::MAX)); NEAR].into_boxed_slice(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0, avx: 0 }
     }
     fn page(&self, p: u64, s: &Space<'_>) -> Box<[L; PAGE]> {
         let a = p * PAGE as u64;
@@ -85,7 +89,7 @@ impl<'w> Taint<'w> {
     pub fn whole(&mut self, r: usize) -> L { let v = self.g[r]; self.labels.all(&v) }
     fn register(&mut self, r: Register) -> L { if r == Register::None || r == Register::RIP || !r.is_gpr() { 0 } else { self.whole(r.full_register().number()) } }
 
-    fn address(ins: &Instruction, cpu: &Cpu, s: &Space<'_>) -> u64 {
+    pub(super) fn address(ins: &Instruction, cpu: &Cpu, s: &Space<'_>) -> u64 {
         ins.virtual_address((0..ins.op_count()).find(|&i| ins.op_kind(i) == OpKind::Memory).unwrap_or(0), 0, |r, _, _| match r {
             Register::GS => Some(s.gs),
             r if r.is_segment_register() => Some(0),
@@ -93,7 +97,7 @@ impl<'w> Taint<'w> {
         }).unwrap_or(0)
     }
     /// The labels of `n` bytes read from memory by `ins`.
-    fn load(&mut self, ins: &Instruction, cpu: &Cpu, n: usize, s: &Space<'_>) -> [L; 16] {
+    pub(super) fn load(&mut self, ins: &Instruction, cpu: &Cpu, n: usize, s: &Space<'_>) -> [L; 16] {
         let at = Self::address(ins, cpu, s);
         let mut out = [0; 16];
         for (i, o) in out.iter_mut().enumerate().take(n.min(16)) { *o = self.get(at + i as u64, s) }
@@ -116,10 +120,10 @@ impl<'w> Taint<'w> {
         }
         out
     }
-    fn size(ins: &Instruction, op: u32) -> usize {
+    pub(super) fn size(ins: &Instruction, op: u32) -> usize {
         match ins.op_kind(op) { OpKind::Register => ins.op_register(op).size(), OpKind::Memory => ins.memory_size().size(), _ => 8 }
     }
-    fn operand(&mut self, ins: &Instruction, op: u32, cpu: &Cpu, s: &Space<'_>) -> ([L; 16], usize) {
+    pub(super) fn operand(&mut self, ins: &Instruction, op: u32, cpu: &Cpu, s: &Space<'_>) -> ([L; 16], usize) {
         let n = Self::size(ins, op);
         match ins.op_kind(op) {
             OpKind::Register => {
@@ -135,8 +139,8 @@ impl<'w> Taint<'w> {
             _ => ([0; 16], n),
         }
     }
-    fn join_of(&mut self, o: &([L; 16], usize)) -> L { self.labels.all(&o.0[..o.1.min(16)]) }
-    fn put(&mut self, ins: &Instruction, op: u32, v: &[L; 16], cpu: &Cpu, s: &Space<'_>) {
+    pub(super) fn join_of(&mut self, o: &([L; 16], usize)) -> L { self.labels.all(&o.0[..o.1.min(16)]) }
+    pub(super) fn put(&mut self, ins: &Instruction, op: u32, v: &[L; 16], cpu: &Cpu, s: &Space<'_>) {
         match ins.op_kind(op) {
             OpKind::Register => {
                 let r = ins.op_register(op);
@@ -166,6 +170,7 @@ impl<'w> Taint<'w> {
     pub fn follow(&mut self, ins: &Instruction, cpu: &Cpu, s: &mut Space<'w>) {
         self.stores.clear();
         let m = ins.mnemonic();
+        if ins.encoding() == iced_x86::EncodingKind::VEX && self.vex(ins, cpu, s) { return }
         if ins.is_jcc_short_or_near() { self.branch(ins); return }
         if ins.is_string_instruction() { self.string(ins, cpu, s); return }
         let n0 = if ins.op_count() > 0 { Self::size(ins, 0) } else { 0 };
@@ -326,10 +331,7 @@ impl<'w> Taint<'w> {
             self.put(ins, 0, &r, cpu, s);
             return;
         }
-        let bytewise = matches!(m, M::Pand | M::Pandn | M::Por | M::Pxor | M::Andps | M::Andpd | M::Andnps | M::Andnpd | M::Orps | M::Orpd | M::Xorps | M::Xorpd | M::Pminub | M::Pmaxub | M::Paddb | M::Psubb | M::Pcmpeqb | M::Pcmpgtb | M::Paddusb | M::Psubusb | M::Pavgb);
-        let words = matches!(m, M::Paddw | M::Psubw | M::Pmullw | M::Pmulhw | M::Pmulhuw | M::Pcmpeqw | M::Pcmpgtw | M::Psllw | M::Psrlw | M::Psraw | M::Pminsw | M::Pmaxsw);
-        let dwords = matches!(m, M::Paddd | M::Psubd | M::Pmulld | M::Pcmpeqd | M::Pcmpgtd | M::Pslld | M::Psrld | M::Psrad | M::Addps | M::Subps | M::Mulps | M::Divps | M::Minps | M::Maxps | M::Cvtdq2ps | M::Cvttps2dq | M::Cvtps2dq | M::Pmaddwd);
-        let lane = if bytewise { 1 } else if words { 2 } else if dwords { 4 } else if matches!(m, M::Paddq | M::Psubq | M::Pmuludq | M::Psllq | M::Psrlq | M::Psadbw | M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Minpd | M::Maxpd | M::Cvtdq2pd | M::Cvtps2pd) { 8 } else { 16 };
+        let lane = lane_of(m);
         let mut sources = vec![];
         let first = u32::from(ins.op_count() > 1 && matches!(m, M::Cvtdq2ps | M::Cvttps2dq | M::Cvtps2dq | M::Cvtdq2pd | M::Cvtps2pd | M::Sqrtps | M::Sqrtpd));
         for op in first..ins.op_count() { if ins.op_kind(op) != OpKind::Immediate8 { sources.push(self.operand(ins, op, cpu, s).0) } }
@@ -362,6 +364,14 @@ impl<'w> Taint<'w> {
         let _ = s; out.sort_unstable(); out
     }
     pub fn is_many(l: L) -> bool { l == MANY }
+}
+
+/// Bytes that go together in an operation on vectors.
+pub(super) fn lane_of(m: M) -> usize {
+    let bytewise = matches!(m, M::Pand | M::Pandn | M::Por | M::Pxor | M::Andps | M::Andpd | M::Andnps | M::Andnpd | M::Orps | M::Orpd | M::Xorps | M::Xorpd | M::Pminub | M::Pmaxub | M::Paddb | M::Psubb | M::Pcmpeqb | M::Pcmpgtb | M::Paddusb | M::Psubusb | M::Pavgb);
+    let words = matches!(m, M::Paddw | M::Psubw | M::Pmullw | M::Pmulhw | M::Pmulhuw | M::Pcmpeqw | M::Pcmpgtw | M::Psllw | M::Psrlw | M::Psraw | M::Pminsw | M::Pmaxsw);
+    let dwords = matches!(m, M::Paddd | M::Psubd | M::Pmulld | M::Pcmpeqd | M::Pcmpgtd | M::Pslld | M::Psrld | M::Psrad | M::Addps | M::Subps | M::Mulps | M::Divps | M::Minps | M::Maxps | M::Cvtdq2ps | M::Cvttps2dq | M::Cvtps2dq | M::Pmaddwd);
+    if bytewise { 1 } else if words { 2 } else if dwords { 4 } else if matches!(m, M::Paddq | M::Psubq | M::Pmuludq | M::Psllq | M::Psrlq | M::Psadbw | M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Minpd | M::Maxpd | M::Cvtdq2pd | M::Cvtps2pd) { 8 } else { 16 }
 }
 
 fn is_shuffle(m: M) -> bool {

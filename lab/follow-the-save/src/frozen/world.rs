@@ -89,6 +89,19 @@ pub struct World<'s> {
 }
 
 impl<'s> World<'s> {
+    /// A moment without a game, for tests of single instructions.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        struct None_;
+        impl Source for None_ {
+            fn regions(&self) -> &[Region] { &[] }
+            fn read(&self, _: u64, _: &mut [u8]) -> bool { false }
+            fn modules(&self) -> &[u64] { &[] }
+            fn thread(&self) -> u64 { 0 }
+        }
+        Self { source: &None_, pages: vec![], read: AtomicU64::new(0), base: 0, code: (0, 0), starts: Default::default(), functions: vec![], read_only: vec![], writable: vec![], libraries: FastMap::default(), names: FastMap::default(), library_spans: vec![], scratch: free_range(&[]), image: vec![] }
+    }
+
     /// Reads the program image from `source` and lists its functions.
     ///
     /// # Errors

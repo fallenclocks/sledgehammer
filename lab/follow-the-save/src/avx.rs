@@ -16,7 +16,7 @@ type Wide = [u128; 2];
 macro_rules! sse_forms {
     ($($avx:ident => $sse:ident,)*) => {
         /// The SSE instruction that computes the same on 128 bits.
-        fn sse_form(m: Mnemonic) -> Option<Mnemonic> {
+        pub(crate) fn sse_form(m: Mnemonic) -> Option<Mnemonic> {
             Some(match m {
                 $(Mnemonic::$avx => Mnemonic::$sse,)*
                 _ => return None,
@@ -361,6 +361,11 @@ fn is_shift(m: Mnemonic) -> bool {
             | Mnemonic::Pslldq
             | Mnemonic::Psrldq
     )
+}
+
+/// Bytes in a lane of a fused multiply-add, and whether it works on the lowest lane alone.
+pub(crate) fn fused_lanes(m: Mnemonic) -> Option<(usize, bool)> {
+    fused(m).map(|f| (f.size, f.scalar))
 }
 
 impl Cpu {
