@@ -50,6 +50,7 @@ struct Recorder {
     log: Arc<Log>,
     fail_stage0: bool,
     panic_in_tick: bool,
+    panic_on_disarmed_event: bool,
     sleep_in_tick: Option<Duration>,
 }
 
@@ -98,6 +99,10 @@ impl Framework for Recorder {
             BootEvent::Shutdown => "event shutdown".to_owned(),
         };
         self.log.push(name);
+        assert!(
+            !(self.panic_on_disarmed_event && matches!(event, BootEvent::Disarmed { .. })),
+            "event panic"
+        );
     }
 }
 
@@ -256,6 +261,22 @@ fn anti_cheat_after_stage0_disarms_before_stage1() {
         b.stage0(),
         Err(BootError::Stopped(BootStage::Disarmed))
     ));
+}
+
+#[test]
+fn a_log_handler_that_panics_does_not_stop_the_disarm() {
+    let fx = Fixture::new("Game.exe");
+    let (b, log) = boot(fx.options());
+    b.with_framework(|f| f.panic_on_disarmed_event = true);
+    b.stage0().unwrap();
+    b.on_present(0.016);
+    assert_eq!(b.stage(), BootStage::Running);
+
+    fx.world.load_module("EasyAntiCheat_x64.dll");
+    assert!(b.notify_online(OnlineState::Unknown));
+    assert_eq!(log.count("event disarmed"), 1);
+    assert_eq!(log.count("disarm "), 1, "the hooks must still come out");
+    assert_eq!(b.stage(), BootStage::Disarmed);
 }
 
 #[test]
