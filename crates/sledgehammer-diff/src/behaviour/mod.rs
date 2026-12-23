@@ -13,7 +13,6 @@
 //! A pair is one witness, of the code itself: it is filed under
 //! [`Evidence::CodeShape`](crate::roads::Evidence::CodeShape).
 
-mod cpu;
 mod trace;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

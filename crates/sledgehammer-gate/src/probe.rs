@@ -70,19 +70,29 @@ fn launch_args() -> Vec<String> {
 /// [`OnlineState::Unknown`] in Stage 0).
 #[must_use]
 pub fn probe(exe_path: &Path, profile: &GateProfile, online: OnlineState) -> GateInputs {
-    let exe_dir = exe_path.parent().unwrap_or(Path::new("."));
     let modules = platform::loaded_module_names();
     GateInputs {
-        exe_path: exe_path.to_path_buf(),
         is_packaged_process: platform::is_packaged_process(),
-        store_marker_files: files_present(exe_dir, STORE_MARKER_FILES),
         modules_unreadable: modules.is_none(),
         loaded_modules: modules.unwrap_or_default(),
-        anti_cheat_files: files_present(exe_dir, ANTI_CHEAT_FILES),
         launch_args: launch_args(),
         kill_switch: profile.read_kill_switch(),
         online,
         policy: profile.policy.clone(),
+        ..probe_folder(exe_path)
+    }
+}
+
+/// Gathers what the files next to `exe_path` show, for a process other than this one. The
+/// caller fills in what only that process knows: modules, arguments, package identity.
+#[must_use]
+pub fn probe_folder(exe_path: &Path) -> GateInputs {
+    let exe_dir = exe_path.parent().unwrap_or(Path::new("."));
+    GateInputs {
+        exe_path: exe_path.to_path_buf(),
+        store_marker_files: files_present(exe_dir, STORE_MARKER_FILES),
+        anti_cheat_files: files_present(exe_dir, ANTI_CHEAT_FILES),
+        ..GateInputs::default()
     }
 }
 

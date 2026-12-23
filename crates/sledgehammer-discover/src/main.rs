@@ -1,12 +1,14 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
-//! Commands read local files and run no game code. `survey`, `self-check`
+//! Commands read local files and run no game code; `frozen` alone reads a running game, and
+//! runs its code in an interpreter, on a copy. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
 mod approvals_cli;
 mod carry_cli;
 mod directions_cli;
+mod frozen_cli;
 mod guide_stream;
 mod pack_cli;
 mod trace_cli;
@@ -285,6 +287,13 @@ Game strings and names (keep on your PC):
                                         (from several recordings) into one; prints
                                         what each file added
 
+A running single-player game (Windows; the game is only read):
+  frozen --process <game.exe> --number <name>=<value>... [--copy auto|clone|pause]
+        [--minutes N] [--out <report.json>] [--json]
+                                        call every function in a frozen copy of the game's
+                                        memory and list the ones that change these numbers
+                                        from the screen (sledgehammer.frozen-hunt/1)
+
 Engine packs (sledgehammer.engine-pack/1; reads files only):
   pack check <pack.json>...             load and check packs: schema, source lanes,
                                         recipe grades and origins, hazards, titles
@@ -506,6 +515,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "goals" {
         return run_goals(rest);
+    }
+    if command == "frozen" {
+        return frozen_cli::run_frozen(rest);
     }
     if command == "game" {
         return Ok(run_autopilot(args));

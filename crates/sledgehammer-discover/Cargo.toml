@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 sledgehammer-diff = { path = "../sledgehammer-diff" }
+sledgehammer-emu = { path = "../sledgehammer-emu" }
 sledgehammer-goals = { path = "../sledgehammer-goals" }
 sledgehammer-index = { path = "../sledgehammer-index" }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["package-signing"] }

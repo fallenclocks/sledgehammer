@@ -10,7 +10,7 @@ It is a library for framework authors. Mods never see Sledgehammer: they build o
 
 | Ships inside frameworks | Developer-only, never in a player download |
 | --- | --- |
-| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-desktop`, `sledgehammer-discover`, `sledgehammer-index`, `sledgehammer-diff`, `sledgehammer-goals`, `sledgehammer-mcp`, `sledgehammer-autopilot`, `sledgehammer-trace`, `sledgehammer-recorder`, optional managed Ghidra P-Code toolchain and live-probe tooling (behind `dev-` features) |
+| `sledgehammer-abi`, `-gate`, `-seh`, `-hook`, `-io`, `-proxy`, `-rt`, `-scan` | `sledgehammer-desktop`, `sledgehammer-discover`, `sledgehammer-index`, `sledgehammer-diff`, `sledgehammer-emu`, `sledgehammer-goals`, `sledgehammer-mcp`, `sledgehammer-autopilot`, `sledgehammer-trace`, `sledgehammer-recorder`, optional managed Ghidra P-Code toolchain and live-probe tooling (behind `dev-` features) |
 
 - **Single player only, fail closed.** Sledgehammer refuses to arm when an anti-cheat module is loaded, on Microsoft Store / GDK builds, and on online launch flags.
 - **No game code or files** in this repository, its issues, CI or releases. See [CLEAN_ROOM.md](CLEAN_ROOM.md).
@@ -75,6 +75,8 @@ An AI session is such a session with the model watching. The developer starts a 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
 
 Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), including `--research-only` MCP conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
+
+[`frozen`](docs/FROZEN.md) takes one copy of a running game's memory, calls every function of the game in that copy, and lists the ones that change the numbers on the screen. It needs one paused screen and no play, and the game itself is only read.
 
 Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, clean-room live structural metadata harvesting, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](docs/READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](docs/AGREEMENT.md), compile stripped O(1) runtime tables with `compile-runtime`, and run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
 

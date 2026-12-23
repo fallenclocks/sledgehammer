@@ -33,7 +33,9 @@ pub use sledgehammer_abi::ShStatus;
 
 mod probe;
 
-pub use probe::{evaluate_current_process, probe, recheck_current_process, GateProfile};
+pub use probe::{
+    evaluate_current_process, probe, probe_folder, recheck_current_process, GateProfile,
+};
 
 /// Anti-cheat user-mode modules, matched exactly (lowercase base names). Any of these
 /// loaded in the game process disables the framework completely, recon included.

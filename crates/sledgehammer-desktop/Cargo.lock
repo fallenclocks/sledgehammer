@@ -2635,6 +2635,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "sledgehammer-abi"
+version = "0.0.0"
+
+[[package]]
 name = "sledgehammer-desktop"
 version = "0.0.0"
 dependencies = [
@@ -2656,6 +2660,7 @@ dependencies = [
  "iced-x86",
  "serde",
  "serde_json",
+ "sledgehammer-emu",
  "sledgehammer-index",
  "sledgehammer-scan",
 ]
@@ -2670,11 +2675,30 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sledgehammer-diff",
+ "sledgehammer-emu",
  "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",
+]
+
+[[package]]
+name = "sledgehammer-emu"
+version = "0.0.0"
+dependencies = [
+ "iced-x86",
+ "sledgehammer-gate",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sledgehammer-gate"
+version = "0.0.0"
+dependencies = [
+ "sledgehammer-abi",
 ]
 
 [[package]]

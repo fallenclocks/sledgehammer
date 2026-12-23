@@ -713,6 +713,7 @@ dependencies = [
  "iced-x86",
  "serde",
  "serde_json",
+ "sledgehammer-emu",
  "sledgehammer-index",
  "sledgehammer-scan",
 ]
@@ -731,12 +732,24 @@ dependencies = [
  "sha2 0.11.3",
  "sledgehammer-abi",
  "sledgehammer-diff",
+ "sledgehammer-emu",
  "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-rt",
  "sledgehammer-scan",
  "sledgehammer-trace",
  "tempfile",
+]
+
+[[package]]
+name = "sledgehammer-emu"
+version = "0.0.0"
+dependencies = [
+ "iced-x86",
+ "sledgehammer-gate",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

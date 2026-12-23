@@ -1,365 +1,72 @@
 //! A small x86-64 interpreter for running one function of a file on disk.
 //!
-//! It covers the integer, SSE and SSE2 instructions compilers emit by default, and the
-//! common later ones. Anything else ends the run ([`Stop::Unsupported`]). It never runs
-//! native code: every register, flag and byte of memory is data here.
+//! It covers the integer and SSE instructions compilers emit by default, and AVX, AVX2,
+//! FMA and BMI for programs built for those (`avx.rs`). Anything else ends the run
+//! ([`Stop::Unsupported`]). It never runs native code: every register, flag and byte of
+//! memory is data here.
 //!
-//! Known gaps, all of which end a run early or cost one recorded value: no AVX, no x87,
-//! no exceptions (a fault is a stop), and the auxiliary carry flag is not kept.
+//! Known gaps, all of which end a run early or cost one recorded value: no AVX-512, no
+//! x87, no exceptions (a fault is a stop), and the auxiliary carry flag is not kept.
 
-use iced_x86::{Code, ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+
+use crate::simd::{self, lane, mask, sign_bit, sign_extend, to_int};
 
 /// Why a run cannot go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stop {
+pub enum Stop {
     /// A read or write outside every known region, or a division fault.
     Fault,
     /// An instruction this interpreter does not know.
     Unsupported,
 }
 
-type Step<T = ()> = Result<T, Stop>;
+pub(crate) type Step<T = ()> = Result<T, Stop>;
 
 /// Memory as the interpreted function sees it. Sizes are 1 to 16 bytes.
-pub(super) trait Memory {
+pub trait Memory {
+    /// The bytes at `address`, or `None` where there is no memory.
     fn read(&mut self, address: u64, size: usize) -> Option<u128>;
+    /// Stores the low `size` bytes, or `None` where nothing can be written.
     fn write(&mut self, address: u64, size: usize, value: u128) -> Option<()>;
     /// Base address the GS segment stands for.
     fn gs_base(&self) -> u64;
 }
 
+/// The registers and flags.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Cpu {
+pub struct Cpu {
     /// RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 to R15.
-    pub(super) gpr: [u64; 16],
-    pub(super) xmm: [u128; 16],
-    pub(super) rip: u64,
-    cf: bool,
-    pf: bool,
-    zf: bool,
-    sf: bool,
-    of: bool,
-    df: bool,
+    pub gpr: [u64; 16],
+    /// XMM0 to XMM15, the low halves of YMM0 to YMM15.
+    pub xmm: [u128; 16],
+    /// The high halves of YMM0 to YMM15.
+    pub ymm_high: [u128; 16],
+    /// Address of the next instruction.
+    pub rip: u64,
+    pub(crate) cf: bool,
+    pub(crate) pf: bool,
+    pub(crate) zf: bool,
+    pub(crate) sf: bool,
+    pub(crate) of: bool,
+    pub(crate) df: bool,
 }
 
-pub(super) const RAX: usize = 0;
-pub(super) const RCX: usize = 1;
-pub(super) const RDX: usize = 2;
-pub(super) const RSP: usize = 4;
+/// Index of RAX in [`Cpu::gpr`].
+pub const RAX: usize = 0;
+/// Index of RCX in [`Cpu::gpr`].
+pub const RCX: usize = 1;
+/// Index of RDX in [`Cpu::gpr`].
+pub const RDX: usize = 2;
+/// Index of RSP in [`Cpu::gpr`].
+pub const RSP: usize = 4;
 const RBP: usize = 5;
 const RSI: usize = 6;
 const RDI: usize = 7;
-pub(super) const R8: usize = 8;
-pub(super) const R9: usize = 9;
-
-fn mask(size: usize) -> u64 {
-    if size >= 8 {
-        u64::MAX
-    } else {
-        (1 << (size * 8)) - 1
-    }
-}
-
-fn sign_bit(size: usize) -> u64 {
-    1 << (size * 8 - 1)
-}
-
-fn sign_extend(value: u64, size: usize) -> i64 {
-    let shift = 64 - size * 8;
-    ((value << shift) as i64) >> shift
-}
-
-/// Applies `f` to every `size`-byte lane of two vectors.
-fn lanes(a: u128, b: u128, size: usize, mut f: impl FnMut(u64, u64) -> u64) -> u128 {
-    let m = mask(size);
-    let mut out = 0;
-    for i in 0..16 / size {
-        let at = i * size * 8;
-        let lane = f((a >> at) as u64 & m, (b >> at) as u64 & m) & m;
-        out |= u128::from(lane) << at;
-    }
-    out
-}
-
-fn lane(v: u128, index: usize, size: usize) -> u64 {
-    (v >> (index * size * 8)) as u64 & mask(size)
-}
-
-fn f32_op(a: u64, b: u64, f: impl Fn(f32, f32) -> f32) -> u64 {
-    u64::from(f(f32::from_bits(a as u32), f32::from_bits(b as u32)).to_bits())
-}
-
-fn f64_op(a: u64, b: u64, f: impl Fn(f64, f64) -> f64) -> u64 {
-    f(f64::from_bits(a), f64::from_bits(b)).to_bits()
-}
-
-/// Interleaves the low (or high) halves of `a` and `b`, lane by lane.
-fn unpack(a: u128, b: u128, size: usize, high: bool) -> u128 {
-    let count = 16 / size;
-    let from = if high { count / 2 } else { 0 };
-    let mut out = 0;
-    for i in 0..count / 2 {
-        out |= u128::from(lane(a, from + i, size)) << (2 * i * size * 8);
-        out |= u128::from(lane(b, from + i, size)) << ((2 * i + 1) * size * 8);
-    }
-    out
-}
-
-/// Narrows the lanes of `a` then `b` to half their width with saturation.
-fn pack(a: u128, b: u128, size: usize, low: i64, high: i64) -> u128 {
-    let count = 16 / size;
-    let mut out = 0;
-    for (half, v) in [a, b].into_iter().enumerate() {
-        for i in 0..count {
-            let x = sign_extend(lane(v, i, size), size).clamp(low, high) as u64 & mask(size / 2);
-            out |= u128::from(x) << ((half * count + i) * size * 4);
-        }
-    }
-    out
-}
-
-/// The arithmetic a packed or scalar float instruction does.
-#[derive(Clone, Copy)]
-enum Float {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Min,
-    Max,
-    Sqrt,
-}
-
-/// The lanes a float instruction works on.
-#[derive(Clone, Copy)]
-enum Shape {
-    Ss,
-    Sd,
-    Ps,
-    Pd,
-}
-
-impl Shape {
-    fn lane_size(self) -> usize {
-        match self {
-            Self::Ss | Self::Ps => 4,
-            Self::Sd | Self::Pd => 8,
-        }
-    }
-}
-
-fn float_kind(m: Mnemonic) -> Option<(Float, Shape)> {
-    use Float::{Add, Div, Max, Min, Mul, Sqrt, Sub};
-    use Shape::{Pd, Ps, Sd, Ss};
-    Some(match m {
-        Mnemonic::Addss => (Add, Ss),
-        Mnemonic::Addsd => (Add, Sd),
-        Mnemonic::Addps => (Add, Ps),
-        Mnemonic::Addpd => (Add, Pd),
-        Mnemonic::Subss => (Sub, Ss),
-        Mnemonic::Subsd => (Sub, Sd),
-        Mnemonic::Subps => (Sub, Ps),
-        Mnemonic::Subpd => (Sub, Pd),
-        Mnemonic::Mulss => (Mul, Ss),
-        Mnemonic::Mulsd => (Mul, Sd),
-        Mnemonic::Mulps => (Mul, Ps),
-        Mnemonic::Mulpd => (Mul, Pd),
-        Mnemonic::Divss => (Div, Ss),
-        Mnemonic::Divsd => (Div, Sd),
-        Mnemonic::Divps => (Div, Ps),
-        Mnemonic::Divpd => (Div, Pd),
-        Mnemonic::Minss => (Min, Ss),
-        Mnemonic::Minsd => (Min, Sd),
-        Mnemonic::Minps => (Min, Ps),
-        Mnemonic::Minpd => (Min, Pd),
-        Mnemonic::Maxss => (Max, Ss),
-        Mnemonic::Maxsd => (Max, Sd),
-        Mnemonic::Maxps => (Max, Ps),
-        Mnemonic::Maxpd => (Max, Pd),
-        Mnemonic::Sqrtss => (Sqrt, Ss),
-        Mnemonic::Sqrtsd => (Sqrt, Sd),
-        Mnemonic::Sqrtps => (Sqrt, Ps),
-        Mnemonic::Sqrtpd => (Sqrt, Pd),
-        _ => return None,
-    })
-}
-
-fn float_apply(op: Float, size: usize, a: u64, b: u64) -> u64 {
-    // MINxx and MAXxx give the second operand when either is NaN or both are zero.
-    macro_rules! with {
-        ($wrap:ident) => {
-            match op {
-                Float::Add => $wrap(a, b, |x, y| x + y),
-                Float::Sub => $wrap(a, b, |x, y| x - y),
-                Float::Mul => $wrap(a, b, |x, y| x * y),
-                Float::Div => $wrap(a, b, |x, y| x / y),
-                Float::Min => $wrap(a, b, |x, y| if x < y { x } else { y }),
-                Float::Max => $wrap(a, b, |x, y| if x > y { x } else { y }),
-                Float::Sqrt => $wrap(a, b, |_, y| y.sqrt()),
-            }
-        };
-    }
-    if size == 4 {
-        with!(f32_op)
-    } else {
-        with!(f64_op)
-    }
-}
-
-/// The predicate of CMPPS and its relatives, on already widened values.
-fn float_compare(predicate: u8, x: f64, y: f64) -> bool {
-    let unordered = x.is_nan() || y.is_nan();
-    let plain = match predicate & 3 {
-        0 => x == y,
-        1 => x < y,
-        2 => x <= y,
-        _ => unordered,
-    };
-    plain != (predicate & 4 != 0)
-}
-
-/// Float to integer as the CPU does it: out of range gives the smallest integer.
-fn to_int(x: f64, size: usize) -> u64 {
-    let limit = if size == 8 {
-        2f64.powi(63)
-    } else {
-        2f64.powi(31)
-    };
-    if x >= -limit && x < limit {
-        x as i64 as u64 & mask(size)
-    } else {
-        sign_bit(size)
-    }
-}
-
-/// The vector operation of a two-operand integer SIMD instruction, if it has one.
-fn vector_op(m: Mnemonic, a: u128, b: u128) -> Option<u128> {
-    let add = |s| lanes(a, b, s, u64::wrapping_add);
-    let sub = |s| lanes(a, b, s, u64::wrapping_sub);
-    let eq = |s| lanes(a, b, s, |x, y| if x == y { u64::MAX } else { 0 });
-    let gt = |s| {
-        lanes(a, b, s, |x, y| {
-            if sign_extend(x, s) > sign_extend(y, s) {
-                u64::MAX
-            } else {
-                0
-            }
-        })
-    };
-    let signed = |s, f: fn(i64, i64) -> i64| {
-        lanes(a, b, s, |x, y| {
-            f(sign_extend(x, s), sign_extend(y, s)) as u64
-        })
-    };
-    let saturate = |s: usize, f: fn(i64, i64) -> i64| {
-        let top = (1i64 << (s * 8 - 1)) - 1;
-        lanes(a, b, s, |x, y| {
-            f(sign_extend(x, s), sign_extend(y, s)).clamp(-top - 1, top) as u64
-        })
-    };
-    let count = b as u64;
-    let shift = |s: usize, f: fn(u64, u32) -> u64| {
-        if count >= s as u64 * 8 {
-            0
-        } else {
-            lanes(a, 0, s, |x, _| f(x, count as u32))
-        }
-    };
-    let shift_signed = |s: usize| {
-        let by = count.min(s as u64 * 8 - 1) as u32;
-        lanes(a, 0, s, |x, _| (sign_extend(x, s) >> by) as u64)
-    };
-    Some(match m {
-        Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd => a & b,
-        Mnemonic::Pandn | Mnemonic::Andnps | Mnemonic::Andnpd => !a & b,
-        Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd => a | b,
-        Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => a ^ b,
-        Mnemonic::Paddb => add(1),
-        Mnemonic::Paddw => add(2),
-        Mnemonic::Paddd => add(4),
-        Mnemonic::Paddq => add(8),
-        Mnemonic::Psubb => sub(1),
-        Mnemonic::Psubw => sub(2),
-        Mnemonic::Psubd => sub(4),
-        Mnemonic::Psubq => sub(8),
-        Mnemonic::Paddsb => saturate(1, |x, y| x + y),
-        Mnemonic::Paddsw => saturate(2, |x, y| x + y),
-        Mnemonic::Psubsb => saturate(1, |x, y| x - y),
-        Mnemonic::Psubsw => saturate(2, |x, y| x - y),
-        Mnemonic::Paddusb => lanes(a, b, 1, |x, y| (x + y).min(0xFF)),
-        Mnemonic::Paddusw => lanes(a, b, 2, |x, y| (x + y).min(0xFFFF)),
-        Mnemonic::Psubusb => lanes(a, b, 1, u64::saturating_sub),
-        Mnemonic::Psubusw => lanes(a, b, 2, u64::saturating_sub),
-        Mnemonic::Pcmpeqb => eq(1),
-        Mnemonic::Pcmpeqw => eq(2),
-        Mnemonic::Pcmpeqd => eq(4),
-        Mnemonic::Pcmpeqq => eq(8),
-        Mnemonic::Pcmpgtb => gt(1),
-        Mnemonic::Pcmpgtw => gt(2),
-        Mnemonic::Pcmpgtd => gt(4),
-        Mnemonic::Pcmpgtq => gt(8),
-        Mnemonic::Pmullw => signed(2, i64::wrapping_mul),
-        Mnemonic::Pmulld => signed(4, i64::wrapping_mul),
-        Mnemonic::Pmulhw => signed(2, |x, y| (x * y) >> 16),
-        Mnemonic::Pmulhuw => lanes(a, b, 2, |x, y| (x * y) >> 16),
-        Mnemonic::Pmuludq => lanes(a, b, 8, |x, y| (x & mask(4)) * (y & mask(4))),
-        Mnemonic::Pmaddwd => lanes(a, b, 4, |x, y| {
-            let part = |s: u32| sign_extend(x >> s, 2) * sign_extend(y >> s, 2);
-            (part(0) + part(16)) as u64
-        }),
-        Mnemonic::Psadbw => lanes(a, b, 8, |x, y| {
-            (0..8)
-                .map(|i| (x >> (i * 8) & 0xFF).abs_diff(y >> (i * 8) & 0xFF))
-                .sum()
-        }),
-        Mnemonic::Pavgb => lanes(a, b, 1, |x, y| (x + y + 1) >> 1),
-        Mnemonic::Pavgw => lanes(a, b, 2, |x, y| (x + y + 1) >> 1),
-        Mnemonic::Pminub => lanes(a, b, 1, u64::min),
-        Mnemonic::Pmaxub => lanes(a, b, 1, u64::max),
-        Mnemonic::Pminuw => lanes(a, b, 2, u64::min),
-        Mnemonic::Pmaxuw => lanes(a, b, 2, u64::max),
-        Mnemonic::Pminud => lanes(a, b, 4, u64::min),
-        Mnemonic::Pmaxud => lanes(a, b, 4, u64::max),
-        Mnemonic::Pminsb => signed(1, i64::min),
-        Mnemonic::Pmaxsb => signed(1, i64::max),
-        Mnemonic::Pminsw => signed(2, i64::min),
-        Mnemonic::Pmaxsw => signed(2, i64::max),
-        Mnemonic::Pminsd => signed(4, i64::min),
-        Mnemonic::Pmaxsd => signed(4, i64::max),
-        Mnemonic::Psllw => shift(2, |x, n| x << n),
-        Mnemonic::Pslld => shift(4, |x, n| x << n),
-        Mnemonic::Psllq => shift(8, |x, n| x << n),
-        Mnemonic::Psrlw => shift(2, |x, n| x >> n),
-        Mnemonic::Psrld => shift(4, |x, n| x >> n),
-        Mnemonic::Psrlq => shift(8, |x, n| x >> n),
-        Mnemonic::Psraw => shift_signed(2),
-        Mnemonic::Psrad => shift_signed(4),
-        Mnemonic::Pslldq if count < 16 => a << (count * 8),
-        Mnemonic::Psrldq if count < 16 => a >> (count * 8),
-        Mnemonic::Pslldq | Mnemonic::Psrldq => 0,
-        Mnemonic::Punpcklbw => unpack(a, b, 1, false),
-        Mnemonic::Punpcklwd => unpack(a, b, 2, false),
-        Mnemonic::Punpckldq | Mnemonic::Unpcklps => unpack(a, b, 4, false),
-        Mnemonic::Punpcklqdq | Mnemonic::Unpcklpd | Mnemonic::Movlhps => unpack(a, b, 8, false),
-        Mnemonic::Punpckhbw => unpack(a, b, 1, true),
-        Mnemonic::Punpckhwd => unpack(a, b, 2, true),
-        Mnemonic::Punpckhdq | Mnemonic::Unpckhps => unpack(a, b, 4, true),
-        Mnemonic::Punpckhqdq | Mnemonic::Unpckhpd => unpack(a, b, 8, true),
-        Mnemonic::Movhlps => (a >> 64 << 64) | (b >> 64),
-        Mnemonic::Packsswb => pack(a, b, 2, -128, 127),
-        Mnemonic::Packssdw => pack(a, b, 4, -32768, 32767),
-        Mnemonic::Packuswb => pack(a, b, 2, 0, 255),
-        Mnemonic::Packusdw => pack(a, b, 4, 0, 65535),
-        Mnemonic::Pshufb => lanes(b, 0, 1, |i, _| {
-            if i & 0x80 != 0 {
-                0
-            } else {
-                lane(a, i as usize & 15, 1)
-            }
-        }),
-        _ => return None,
-    })
-}
+/// Index of R8 in [`Cpu::gpr`].
+pub const R8: usize = 8;
+/// Index of R9 in [`Cpu::gpr`].
+pub const R9: usize = 9;
 
 impl Cpu {
     fn gpr_slot(register: Register) -> Step<(usize, u32)> {
@@ -399,7 +106,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn address<M: Memory>(&self, ins: &Instruction, op: u32, mem: &M) -> Step<u64> {
+    pub(crate) fn address<M: Memory>(&self, ins: &Instruction, op: u32, mem: &M) -> Step<u64> {
         ins.virtual_address(op, 0, |register, _, _| match register {
             Register::GS => Some(mem.gs_base()),
             r if r.is_segment_register() => Some(0),
@@ -410,7 +117,7 @@ impl Cpu {
         .ok_or(Stop::Unsupported)
     }
 
-    fn op_size(ins: &Instruction, op: u32) -> usize {
+    pub(crate) fn op_size(ins: &Instruction, op: u32) -> usize {
         match ins.op_kind(op) {
             OpKind::Register => ins.op_register(op).size(),
             OpKind::Memory => ins.memory_size().size(),
@@ -418,7 +125,7 @@ impl Cpu {
         }
     }
 
-    fn load<M: Memory>(&self, ins: &Instruction, op: u32, mem: &mut M) -> Step<u128> {
+    pub(crate) fn load<M: Memory>(&self, ins: &Instruction, op: u32, mem: &mut M) -> Step<u128> {
         match ins.op_kind(op) {
             OpKind::Register => self.register(ins.op_register(op)),
             OpKind::Memory => {
@@ -436,7 +143,13 @@ impl Cpu {
         }
     }
 
-    fn store<M: Memory>(&mut self, ins: &Instruction, op: u32, value: u128, mem: &mut M) -> Step {
+    pub(crate) fn store<M: Memory>(
+        &mut self,
+        ins: &Instruction,
+        op: u32,
+        value: u128,
+        mem: &mut M,
+    ) -> Step {
         match ins.op_kind(op) {
             OpKind::Register => self.set_register(ins.op_register(op), value),
             OpKind::Memory => {
@@ -448,13 +161,34 @@ impl Cpu {
         }
     }
 
-    pub(super) fn push<M: Memory>(&mut self, value: u64, mem: &mut M) -> Step {
+    /// The status flags as RFLAGS holds them: carry, parity, zero, sign, direction and
+    /// overflow.
+    #[must_use]
+    pub fn flag_bits(&self) -> u64 {
+        u64::from(self.cf)
+            | u64::from(self.pf) << 2
+            | u64::from(self.zf) << 6
+            | u64::from(self.sf) << 7
+            | u64::from(self.df) << 10
+            | u64::from(self.of) << 11
+    }
+
+    /// Sets the status flags from RFLAGS bits.
+    pub fn set_flag_bits(&mut self, bits: u64) {
+        let on = |at: u32| bits >> at & 1 != 0;
+        (self.cf, self.pf, self.zf) = (on(0), on(2), on(6));
+        (self.sf, self.df, self.of) = (on(7), on(10), on(11));
+    }
+
+    /// Pushes 8 bytes.
+    pub fn push<M: Memory>(&mut self, value: u64, mem: &mut M) -> Step {
         self.gpr[RSP] = self.gpr[RSP].wrapping_sub(8);
         mem.write(self.gpr[RSP], 8, u128::from(value))
             .ok_or(Stop::Fault)
     }
 
-    pub(super) fn pop<M: Memory>(&mut self, mem: &mut M) -> Step<u64> {
+    /// Pops 8 bytes.
+    pub fn pop<M: Memory>(&mut self, mem: &mut M) -> Step<u64> {
         let value = mem.read(self.gpr[RSP], 8).ok_or(Stop::Fault)? as u64;
         self.gpr[RSP] = self.gpr[RSP].wrapping_add(8);
         Ok(value)
@@ -467,7 +201,7 @@ impl Cpu {
         self.pf = (r as u8).count_ones().is_multiple_of(2);
     }
 
-    fn logic_flags(&mut self, result: u64, size: usize) {
+    pub(crate) fn logic_flags(&mut self, result: u64, size: usize) {
         self.flags_of(result, size);
         self.cf = false;
         self.of = false;
@@ -514,7 +248,12 @@ impl Cpu {
     }
 
     /// Runs one instruction, or one round of a repeated string instruction.
-    pub(super) fn step<M: Memory>(&mut self, ins: &Instruction, mem: &mut M) -> Step {
+    pub fn step<M: Memory>(&mut self, ins: &Instruction, mem: &mut M) -> Step {
+        // AVX-512 has registers and masks that this interpreter does not hold.
+        let encoding = ins.code().encoding();
+        if !matches!(encoding, EncodingKind::Legacy | EncodingKind::VEX) {
+            return Err(Stop::Unsupported);
+        }
         let next = ins.next_ip();
         self.rip = next;
         let m = ins.mnemonic();
@@ -621,9 +360,39 @@ impl Cpu {
             Mnemonic::Cwd => self.spread_sign(Register::DX, 2),
             Mnemonic::Cdq => self.spread_sign(Register::EDX, 4),
             Mnemonic::Cqo => self.spread_sign(Register::RDX, 8),
+            // With a memory source these name no vector register at all.
+            Mnemonic::Cvttss2si | Mnemonic::Cvttsd2si | Mnemonic::Cvtss2si | Mnemonic::Cvtsd2si => {
+                self.convert(ins, mem)
+            }
+            // The rounding mode and the masks stay as a thread starts with them.
+            Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.load(ins, 0, mem).map(|_| ()),
+            Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.store(ins, 0, 0x1F80, mem),
+            _ if ins.encoding() == EncodingKind::VEX && !Self::is_bit_manipulation(m) => {
+                self.avx(ins, mem)
+            }
             _ if ins.op_count() > 0 && Self::is_integer(ins) => self.integer(ins, mem),
             _ => self.vector(ins, mem),
         }
+    }
+
+    /// The VEX-encoded instructions that work on general registers.
+    fn is_bit_manipulation(m: Mnemonic) -> bool {
+        matches!(
+            m,
+            Mnemonic::Andn
+                | Mnemonic::Bextr
+                | Mnemonic::Blsi
+                | Mnemonic::Blsmsk
+                | Mnemonic::Blsr
+                | Mnemonic::Bzhi
+                | Mnemonic::Mulx
+                | Mnemonic::Pdep
+                | Mnemonic::Pext
+                | Mnemonic::Rorx
+                | Mnemonic::Sarx
+                | Mnemonic::Shlx
+                | Mnemonic::Shrx
+        )
     }
 
     /// Whether every operand that is a register is a general one.
@@ -798,13 +567,27 @@ impl Cpu {
                     Mnemonic::Lzcnt => b.leading_zeros() + bits - 64,
                     _ => b.count_ones(),
                 };
-                self.logic_flags(u64::from(r), size);
                 if m == Mnemonic::Popcnt {
+                    self.logic_flags(1, size);
+                    self.pf = false;
                     self.zf = b == 0;
                 } else {
+                    self.logic_flags(u64::from(r), size);
                     self.cf = b == 0;
                 }
                 u64::from(r)
+            }
+            Mnemonic::Crc32 => {
+                let from = Self::op_size(ins, 1);
+                let (sum, b) = pair(self)?;
+                b.to_le_bytes()[..from]
+                    .iter()
+                    .fold(sum as u32, |sum, &byte| {
+                        (0..8).fold(sum ^ u32::from(byte), |s, _| {
+                            s >> 1 ^ if s & 1 == 0 { 0 } else { 0x82F6_3B78 }
+                        })
+                    })
+                    .into()
             }
             Mnemonic::Bswap => {
                 let a = self.load(ins, 0, mem)? as u64;
@@ -815,6 +598,43 @@ impl Cpu {
                 let r = (!a & b) as u64;
                 self.logic_flags(r, size);
                 r
+            }
+            Mnemonic::Blsi | Mnemonic::Blsmsk | Mnemonic::Blsr => {
+                let a = self.load(ins, 1, mem)? as u64;
+                let less = a.wrapping_sub(1);
+                let r = match m {
+                    Mnemonic::Blsi => a & a.wrapping_neg(),
+                    Mnemonic::Blsmsk => a ^ less,
+                    _ => a & less,
+                };
+                self.logic_flags(r, size);
+                self.cf = (a == 0) != (m == Mnemonic::Blsi);
+                r
+            }
+            Mnemonic::Bzhi | Mnemonic::Bextr => {
+                let a = self.load(ins, 1, mem)? as u64;
+                let how = self.load(ins, 2, mem)? as u32;
+                let (from, count) = if m == Mnemonic::Bzhi {
+                    (0, how & 0xFF)
+                } else {
+                    (how & 0xFF, how >> 8 & 0xFF)
+                };
+                let kept = 1u64.checked_shl(count).map_or(u64::MAX, |top| top - 1);
+                let r = a.checked_shr(from).unwrap_or(0) & kept;
+                self.logic_flags(r, size);
+                self.cf = m == Mnemonic::Bzhi && count >= bits;
+                r
+            }
+            Mnemonic::Mulx => {
+                let a = u128::from(self.gpr[RDX] & mask(size));
+                let wide = a * self.load(ins, 2, mem)?;
+                // The low half goes first: with both to one register the high half stays.
+                self.set_register(ins.op1_register(), wide & u128::from(mask(size)))?;
+                (wide >> bits) as u64
+            }
+            Mnemonic::Movbe => {
+                let a = self.load(ins, 1, mem)? as u64;
+                a.swap_bytes() >> (64 - bits)
             }
             Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx | Mnemonic::Rorx => {
                 let a = self.load(ins, 1, mem)? as u64;
@@ -1064,34 +884,8 @@ impl Cpu {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)] // one arm per instruction family
     fn vector<M: Memory>(&mut self, ins: &Instruction, mem: &mut M) -> Step {
         let m = ins.mnemonic();
-        if let Some((op, shape)) = float_kind(m) {
-            let b = self.load(ins, 1, mem)?;
-            let a = self.load(ins, 0, mem)?;
-            let size = shape.lane_size();
-            let r = match shape {
-                Shape::Ps | Shape::Pd => lanes(a, b, size, |x, y| float_apply(op, size, x, y)),
-                Shape::Ss | Shape::Sd => Self::low(
-                    a,
-                    float_apply(op, size, lane(a, 0, size), lane(b, 0, size)),
-                    size,
-                ),
-            };
-            return self.store(ins, 0, r, mem);
-        }
-        // Whatever takes two whole vectors, or a vector and a shift count.
-        if ins.op_count() == 2 && ins.op_kind(0) == OpKind::Register && ins.op0_register().is_xmm()
-        {
-            let known = vector_op(m, 0, 0).is_some();
-            if known {
-                let a = self.load(ins, 0, mem)?;
-                let b = self.load(ins, 1, mem)?;
-                let r = vector_op(m, a, b).ok_or(Stop::Unsupported)?;
-                return self.store(ins, 0, r, mem);
-            }
-        }
         match m {
             Mnemonic::Movaps
             | Mnemonic::Movapd
@@ -1101,7 +895,9 @@ impl Cpu {
             | Mnemonic::Movdqu
             | Mnemonic::Lddqu
             | Mnemonic::Movntps
+            | Mnemonic::Movntpd
             | Mnemonic::Movntdq
+            | Mnemonic::Movntdqa
             | Mnemonic::Movd
             | Mnemonic::Movq => {
                 let v = self.load(ins, 1, mem)?;
@@ -1126,7 +922,7 @@ impl Cpu {
                 let v = self.load(ins, 1, mem)? as u64 & mask(size);
                 let both = ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register;
                 let r = if both {
-                    Self::low(self.load(ins, 0, mem)?, v, size)
+                    simd::low(self.load(ins, 0, mem)?, v, size)
                 } else {
                     u128::from(v)
                 };
@@ -1148,7 +944,7 @@ impl Cpu {
                 let r = if high {
                     (old & u128::from(u64::MAX)) | v << 64
                 } else {
-                    Self::low(old, v as u64, 8)
+                    simd::low(old, v as u64, 8)
                 };
                 self.store(ins, 0, r, mem)
             }
@@ -1166,14 +962,9 @@ impl Cpu {
             }
             Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd => {
                 let single = matches!(m, Mnemonic::Ucomiss | Mnemonic::Comiss);
-                let a = Self::float(self.load(ins, 0, mem)?, single);
-                let b = Self::float(self.load(ins, 1, mem)?, single);
-                let unordered = a.is_nan() || b.is_nan();
-                self.zf = unordered || a == b;
-                self.pf = unordered;
-                self.cf = unordered || a < b;
-                self.sf = false;
-                self.of = false;
+                let a = simd::float(self.load(ins, 0, mem)?, single);
+                let b = simd::float(self.load(ins, 1, mem)?, single);
+                self.compare_floats(a, b);
                 Ok(())
             }
             Mnemonic::Ptest => {
@@ -1183,49 +974,6 @@ impl Cpu {
                 self.cf = !a & b == 0;
                 self.pf = false;
                 Ok(())
-            }
-            Mnemonic::Shufps | Mnemonic::Pshufd | Mnemonic::Shufpd => {
-                let order = ins.immediate8() as usize;
-                let b = self.load(ins, 1, mem)?;
-                let a = if m == Mnemonic::Pshufd {
-                    b
-                } else {
-                    self.load(ins, 0, mem)?
-                };
-                let (size, count, bits) = if m == Mnemonic::Shufpd {
-                    (8, 2, 1)
-                } else {
-                    (4, 4, 2)
-                };
-                let mut r = 0;
-                for i in 0..count {
-                    let from = if i < count / 2 { a } else { b };
-                    let pick = order >> (i * bits) & (count - 1);
-                    r |= u128::from(lane(from, pick, size)) << (i * size * 8);
-                }
-                self.store(ins, 0, r, mem)
-            }
-            Mnemonic::Pshuflw | Mnemonic::Pshufhw => {
-                let order = ins.immediate8() as usize;
-                let v = self.load(ins, 1, mem)?;
-                let base = if m == Mnemonic::Pshufhw { 4 } else { 0 };
-                let mut r = v & !(u128::from(u64::MAX) << (base * 16));
-                for i in 0..4 {
-                    let x = lane(v, base + (order >> (i * 2) & 3), 2);
-                    r |= u128::from(x) << ((base + i) * 16);
-                }
-                self.store(ins, 0, r, mem)
-            }
-            Mnemonic::Palignr => {
-                let n = u32::from(ins.immediate8());
-                let (a, b) = (self.load(ins, 0, mem)?, self.load(ins, 1, mem)?);
-                let r = match n {
-                    0 => b,
-                    1..=15 => b >> (n * 8) | a << (128 - n * 8),
-                    16..=31 => a >> ((n - 16) * 8),
-                    _ => 0,
-                };
-                self.store(ins, 0, r, mem)
             }
             Mnemonic::Pinsrb | Mnemonic::Pinsrw | Mnemonic::Pinsrd | Mnemonic::Pinsrq => {
                 let size = Self::inserted_size(m);
@@ -1241,28 +989,66 @@ impl Cpu {
                 let x = lane(v, ins.immediate8() as usize % (16 / size), size);
                 self.store(ins, 0, u128::from(x), mem)
             }
-            Mnemonic::Cmpss | Mnemonic::Cmpsd | Mnemonic::Cmpps | Mnemonic::Cmppd => {
-                let predicate = ins.immediate8();
-                let single = matches!(m, Mnemonic::Cmpss | Mnemonic::Cmpps);
-                let size = if single { 4 } else { 8 };
+            Mnemonic::Extractps => {
+                let v = self.load(ins, 1, mem)?;
+                let x = lane(v, ins.immediate8() as usize & 3, 4);
+                self.store(ins, 0, u128::from(x), mem)
+            }
+            Mnemonic::Pblendvb | Mnemonic::Blendvps | Mnemonic::Blendvpd => {
+                let size = match m {
+                    Mnemonic::Pblendvb => 1,
+                    Mnemonic::Blendvps => 4,
+                    _ => 8,
+                };
                 let (a, b) = (self.load(ins, 0, mem)?, self.load(ins, 1, mem)?);
-                let hit = |x: u64, y: u64| {
-                    let (x, y) = (u128::from(x), u128::from(y));
-                    if float_compare(predicate, Self::float(x, single), Self::float(y, single)) {
-                        mask(size)
-                    } else {
-                        0
-                    }
-                };
-                let r = if matches!(m, Mnemonic::Cmpps | Mnemonic::Cmppd) {
-                    lanes(a, b, size, hit)
-                } else {
-                    Self::low(a, hit(lane(a, 0, size), lane(b, 0, size)), size)
-                };
+                let r = simd::choose(a, b, self.xmm[0], size);
                 self.store(ins, 0, r, mem)
             }
-            _ => self.convert(ins, mem),
+            _ => match self.combined(ins, mem)? {
+                Some(r) => self.store(ins, 0, r, mem),
+                None => self.convert(ins, mem),
+            },
         }
+    }
+
+    /// The flags of UCOMISS and its relatives.
+    pub(crate) fn compare_floats(&mut self, a: f64, b: f64) {
+        let unordered = a.is_nan() || b.is_nan();
+        self.zf = unordered || a == b;
+        self.pf = unordered;
+        self.cf = unordered || a < b;
+        self.sf = false;
+        self.of = false;
+    }
+
+    /// The result of an instruction [`simd::combine`] knows: one or two vectors, or a
+    /// vector and a shift count, with or without an immediate.
+    fn combined<M: Memory>(&self, ins: &Instruction, mem: &mut M) -> Step<Option<u128>> {
+        let m = ins.mnemonic();
+        let count = ins.op_count();
+        if count < 2
+            || ins.op_kind(0) != OpKind::Register
+            || !ins.op0_register().is_xmm()
+            || (ins.op_kind(1) == OpKind::Register && !ins.op1_register().is_xmm())
+        {
+            return Ok(None);
+        }
+        let mut imm = if count == 3 && ins.op_kind(2) == OpKind::Immediate8 {
+            ins.immediate8()
+        } else {
+            0
+        };
+        match m {
+            // SSE knows 8 predicates and ignores the rest of the byte.
+            Mnemonic::Cmpss | Mnemonic::Cmpsd | Mnemonic::Cmpps | Mnemonic::Cmppd => imm &= 7,
+            // Memory holds the one lane to insert, a register the four to pick from.
+            Mnemonic::Insertps if ins.op_kind(1) == OpKind::Memory => imm &= 0x3F,
+            Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd => return Ok(None),
+            _ => {}
+        }
+        let a = self.load(ins, 0, mem)?;
+        let b = self.load(ins, 1, mem)?;
+        Ok(simd::combine(m, a, b, imm))
     }
 
     fn convert<M: Memory>(&mut self, ins: &Instruction, mem: &mut M) -> Step {
@@ -1270,20 +1056,19 @@ impl Cpu {
         if ins.op_count() < 2 {
             return Err(Stop::Unsupported);
         }
-        let single = |x: f64| u64::from((x as f32).to_bits());
         let old = |cpu: &Self| cpu.register(ins.op0_register());
         let r = match m {
             Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd => {
                 let v = sign_extend(self.load(ins, 1, mem)? as u64, Self::op_size(ins, 1));
                 if m == Mnemonic::Cvtsi2ss {
-                    Self::low(old(self)?, u64::from((v as f32).to_bits()), 4)
+                    simd::low(old(self)?, u64::from((v as f32).to_bits()), 4)
                 } else {
-                    Self::low(old(self)?, (v as f64).to_bits(), 8)
+                    simd::low(old(self)?, (v as f64).to_bits(), 8)
                 }
             }
             Mnemonic::Cvttss2si | Mnemonic::Cvttsd2si | Mnemonic::Cvtss2si | Mnemonic::Cvtsd2si => {
                 let from_single = matches!(m, Mnemonic::Cvttss2si | Mnemonic::Cvtss2si);
-                let x = Self::float(self.load(ins, 1, mem)?, from_single);
+                let x = simd::float(self.load(ins, 1, mem)?, from_single);
                 let x = if matches!(m, Mnemonic::Cvttss2si | Mnemonic::Cvttsd2si) {
                     x.trunc()
                 } else {
@@ -1291,53 +1076,12 @@ impl Cpu {
                 };
                 u128::from(to_int(x, Self::op_size(ins, 0)))
             }
-            Mnemonic::Cvtss2sd => {
-                let x = Self::float(self.load(ins, 1, mem)?, true);
-                Self::low(old(self)?, x.to_bits(), 8)
-            }
-            Mnemonic::Cvtsd2ss => {
-                let x = Self::float(self.load(ins, 1, mem)?, false);
-                Self::low(old(self)?, single(x), 4)
-            }
-            Mnemonic::Cvtdq2ps => {
-                let v = self.load(ins, 1, mem)?;
-                lanes(v, 0, 4, |x, _| {
-                    u64::from((sign_extend(x, 4) as f32).to_bits())
-                })
-            }
-            Mnemonic::Cvtdq2pd => {
-                let v = self.load(ins, 1, mem)?;
-                let part = |i| u128::from((sign_extend(lane(v, i, 4), 4) as f64).to_bits());
-                part(0) | part(1) << 64
-            }
-            Mnemonic::Cvttps2dq | Mnemonic::Cvtps2dq => {
-                let v = self.load(ins, 1, mem)?;
-                lanes(v, 0, 4, |x, _| {
-                    let x = Self::float(u128::from(x), true);
-                    let x = if m == Mnemonic::Cvttps2dq {
-                        x.trunc()
-                    } else {
-                        x.round_ties_even()
-                    };
-                    to_int(x, 4)
-                })
-            }
-            Mnemonic::Cvtps2pd => {
-                let v = self.load(ins, 1, mem)?;
-                let part = |i| u128::from(Self::float(u128::from(lane(v, i, 4)), true).to_bits());
-                part(0) | part(1) << 64
-            }
-            Mnemonic::Cvtpd2ps => {
-                let v = self.load(ins, 1, mem)?;
-                let part = |i| u128::from(single(f64::from_bits(lane(v, i, 8))));
-                part(0) | part(1) << 32
-            }
             _ => return Err(Stop::Unsupported),
         };
         self.store(ins, 0, r, mem)
     }
 
-    fn inserted_size(m: Mnemonic) -> usize {
+    pub(crate) fn inserted_size(m: Mnemonic) -> usize {
         match m {
             Mnemonic::Pinsrb | Mnemonic::Pextrb => 1,
             Mnemonic::Pinsrw | Mnemonic::Pextrw => 2,
@@ -1345,24 +1089,10 @@ impl Cpu {
             _ => 8,
         }
     }
-
-    /// `old` with its lowest lane replaced.
-    fn low(old: u128, value: u64, size: usize) -> u128 {
-        (old & !u128::from(mask(size))) | u128::from(value & mask(size))
-    }
-
-    /// The lowest lane as a number.
-    fn float(v: u128, single: bool) -> f64 {
-        if single {
-            f64::from(f32::from_bits(v as u32))
-        } else {
-            f64::from_bits(v as u64)
-        }
-    }
 }
 
 /// Whether decoding gave a real instruction.
-pub(super) fn is_valid(ins: &Instruction) -> bool {
+pub fn is_valid(ins: &Instruction) -> bool {
     ins.code() != Code::INVALID
 }
 
@@ -1502,10 +1232,46 @@ mod tests {
     }
 
     #[test]
+    fn a_float_in_memory_converts_to_an_integer() {
+        // mov dword ptr [rcx],0C1480000h (-12.5); cvttss2si eax,[rcx]; cvtss2si edx,[rcx]; ret
+        let (cpu, _) = run(&[
+            0xC7, 0x01, 0x00, 0x00, 0x48, 0xC1, 0xF3, 0x0F, 0x2C, 0x01, 0xF3, 0x0F, 0x2D, 0x11,
+            0xC3,
+        ])
+        .unwrap();
+        assert_eq!(cpu.gpr[RAX] as u32 as i32, -12);
+        assert_eq!(cpu.gpr[RDX] as u32 as i32, -12);
+    }
+
+    #[test]
+    fn avx_uses_both_halves_and_a_128_bit_result_clears_the_upper_one() {
+        // vbroadcastss ymm1,[rcx]; vaddps ymm2,ymm1,ymm1; vextractf128 xmm3,ymm2,1; ret
+        let code = [
+            0xC4, 0xE2, 0x7D, 0x18, 0x09, 0xC5, 0xF4, 0x58, 0xD1, 0xC4, 0xE3, 0x7D, 0x19, 0xD3,
+            0x01, 0xC3,
+        ];
+        let (cpu, _) = run(&code).unwrap();
+        let one = f32::from_bits(0x1312_1110);
+        let twice = u128::from((one + one).to_bits()) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+        assert_eq!((cpu.xmm[2], cpu.ymm_high[2]), (twice, twice));
+        assert_eq!((cpu.xmm[3], cpu.ymm_high[3]), (twice, 0));
+        // vpcmpeqd ymm0,ymm0,ymm0; vfmadd231ss xmm0,xmm1,xmm1 (0 * 0 + NaN); vmovd eax,xmm0; ret
+        let (cpu, _) = run(&[
+            0xC5, 0xFD, 0x76, 0xC0, 0xC4, 0xE2, 0x71, 0xB9, 0xC1, 0xC5, 0xF9, 0x7E, 0xC0, 0xC3,
+        ])
+        .unwrap();
+        assert!(f32::from_bits(cpu.gpr[RAX] as u32).is_nan());
+        assert_eq!(cpu.ymm_high[0], 0);
+    }
+
+    #[test]
     fn an_unknown_instruction_and_a_wild_address_stop_the_run() {
-        // vaddps ymm0,ymm0,ymm0; ret
-        let avx = run(&[0xC5, 0xFC, 0x58, 0xC0, 0xC3]);
-        assert_eq!(avx.err(), Some(Stop::Unsupported));
+        // vaddps zmm0,zmm0,zmm0; ret
+        let avx512 = run(&[0x62, 0xF1, 0x7C, 0x48, 0x58, 0xC0, 0xC3]);
+        assert_eq!(avx512.err(), Some(Stop::Unsupported));
+        // fld1; ret
+        let x87 = run(&[0xD9, 0xE8, 0xC3]);
+        assert_eq!(x87.err(), Some(Stop::Unsupported));
         // mov eax,[rcx+1000h]; ret
         let wild = run(&[0x8B, 0x81, 0x00, 0x10, 0x00, 0x00, 0xC3]);
         assert_eq!(wild.err(), Some(Stop::Fault));
