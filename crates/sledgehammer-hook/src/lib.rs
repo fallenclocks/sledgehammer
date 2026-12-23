@@ -27,6 +27,8 @@ pub mod relay;
 pub mod vtable;
 
 #[cfg(windows)]
+mod entry;
+#[cfg(windows)]
 mod minhook_backend;
 mod page_protect;
 #[cfg(windows)]

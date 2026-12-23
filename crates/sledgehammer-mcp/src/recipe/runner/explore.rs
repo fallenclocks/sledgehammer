@@ -150,10 +150,10 @@ impl Runner<'_> {
             canaries_armed,
         );
 
-        if canaries_armed {
-            if let Some(session) = self.server.live_session.as_mut() {
-                let _ = session.ask(&json!({ "cmd": "canary_disarm" }));
-            }
+        // On every way out, and before anything the loop found counts.
+        if canaries_armed && self.disarm_canaries().is_err() {
+            let goal_id = self.recipe.goal.clone();
+            return Err(self.canary_disarm_failed(&goal_id));
         }
         let observations = probe_res?;
 

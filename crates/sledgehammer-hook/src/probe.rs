@@ -193,10 +193,11 @@ mod windows_impl {
         ProbeSnapshot, PROBE_MODE_CAPTURE_RCX, PROBE_MODE_RETURN_U64, PROBE_PAGE,
         PROBE_SLOTS_PER_BLOCK, PROBE_STUB, PROBE_STUB_LEN,
     };
-    use crate::{HookBackend, HookError, HookErrorKind, MinHookBackend};
+    use crate::{entry, HookBackend, HookError, HookErrorKind, MinHookBackend};
 
     #[derive(Clone, Copy)]
     struct Slot {
+        stub: usize,
         value: *const AtomicU64,
         counter: *const AtomicU64,
         trampoline: *const AtomicUsize,
@@ -254,19 +255,19 @@ mod windows_impl {
             Ok(Self { code_va, next: 0 })
         }
 
-        fn take_slot(&mut self) -> Option<(usize, Slot)> {
+        fn take_slot(&mut self) -> Option<Slot> {
             if self.next >= PROBE_SLOTS_PER_BLOCK {
                 return None;
             }
             let stub_va = self.code_va + self.next * PROBE_STUB_LEN;
             self.next += 1;
-            let slot = Slot {
+            Some(Slot {
+                stub: stub_va,
                 value: value_slot_addr(stub_va) as *const AtomicU64,
                 counter: probe_counter_addr(stub_va) as *const AtomicU64,
                 trampoline: probe_trampoline_addr(stub_va) as *const AtomicUsize,
                 mode: probe_mode_addr(stub_va) as *const AtomicU64,
-            };
-            Some((stub_va, slot))
+            })
         }
     }
 
@@ -276,7 +277,7 @@ mod windows_impl {
     /// Automatically disarms on [`Self::disarm`] and on [`Drop`], restoring original
     /// prologue bytes while keeping stub and trampoline pages valid for in-flight threads.
     pub struct ProbeBank {
-        backend: MinHookBackend,
+        backend: Box<dyn HookBackend>,
         blocks: Vec<ProbeBlock>,
         slots: BTreeMap<usize, Slot>,
         active: Option<(usize, ProbeKind)>,
@@ -292,8 +293,16 @@ mod windows_impl {
         /// Creates a new empty behavioral probe bank backed by [`MinHookBackend`].
         #[must_use]
         pub fn new() -> Self {
+            Self::with_backend(Box::new(MinHookBackend))
+        }
+
+        /// Creates an empty bank on `backend`, which must end in [`MinHookBackend`]: the
+        /// jump at a function's entry belongs to the process, not to one bank. For tests
+        /// that make a step fail.
+        #[must_use]
+        pub fn with_backend(backend: Box<dyn HookBackend>) -> Self {
             Self {
-                backend: MinHookBackend,
+                backend,
                 blocks: Vec::new(),
                 slots: BTreeMap::new(),
                 active: None,
@@ -306,23 +315,21 @@ mod windows_impl {
             self.active.is_some()
         }
 
-        fn alloc_slot(&mut self) -> Result<(usize, Slot), HookError> {
-            if let Some(block) = self.blocks.last_mut() {
-                if let Some(pair) = block.take_slot() {
-                    return Ok(pair);
-                }
+        fn alloc_slot(&mut self) -> Result<Slot, HookError> {
+            if let Some(slot) = self.blocks.last_mut().and_then(ProbeBlock::take_slot) {
+                return Ok(slot);
             }
             let mut block = ProbeBlock::alloc()?;
-            let pair = block
+            let slot = block
                 .take_slot()
                 .ok_or_else(|| HookError::new(HookErrorKind::MemoryAlloc, "empty probe block"))?;
             self.blocks.push(block);
-            Ok(pair)
+            Ok(slot)
         }
 
         #[allow(unsafe_code)]
         fn arm_inner(&mut self, target: usize, kind: ProbeKind) -> Result<(), HookError> {
-            let _ = self.disarm();
+            self.disarm()?;
             if target == 0 {
                 return Err(HookError::new(
                     HookErrorKind::Other,
@@ -332,10 +339,7 @@ mod windows_impl {
             let slot = if let Some(&existing) = self.slots.get(&target) {
                 existing
             } else {
-                let (stub_va, slot) = self.alloc_slot()?;
-                let trampoline = self.backend.create(target, stub_va)?;
-                // SAFETY: `slot.trampoline` points to a permanently allocated RW atomic.
-                unsafe { (*slot.trampoline).store(trampoline, Ordering::Release) };
+                let slot = self.alloc_slot()?;
                 self.slots.insert(target, slot);
                 slot
             };
@@ -351,7 +355,10 @@ mod windows_impl {
                 (*slot.counter).store(0, Ordering::Release);
                 (*slot.mode).store(mode_val, Ordering::Release);
             }
-            self.backend.enable(target)?;
+            entry::arm(&*self.backend, target, slot.stub, |trampoline| {
+                // SAFETY: `slot.trampoline` points to a permanently allocated RW atomic.
+                unsafe { (*slot.trampoline).store(trampoline, Ordering::Release) };
+            })?;
             self.active = Some((target, kind));
             Ok(())
         }
@@ -398,12 +405,15 @@ mod windows_impl {
         /// Returns `Ok(true)` if an active probe was disarmed, `Ok(false)` if none was armed.
         ///
         /// # Errors
-        /// Returns [`HookError`] if MinHook fails to disable the active detour.
+        /// Returns [`HookError`] if the jump could not be taken out. The probe then stays
+        /// armed, for [`Self::is_armed`] and another try, but the function already runs
+        /// its original code, without a return override.
         pub fn disarm(&mut self) -> Result<bool, HookError> {
-            let Some((target, _)) = self.active.take() else {
+            let Some((target, _)) = self.active else {
                 return Ok(false);
             };
-            self.backend.disable(target)?;
+            entry::disarm(&*self.backend, target)?;
+            self.active = None;
             Ok(true)
         }
     }

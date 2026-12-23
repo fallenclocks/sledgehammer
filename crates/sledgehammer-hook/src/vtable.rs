@@ -12,7 +12,7 @@
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::ledger::{patch_ledger, PatchState};
 use crate::{HookError, HookErrorKind, HookMechanism};
@@ -26,11 +26,17 @@ pub const MAX_SHADOW_VTABLE_SLOTS: usize = 4096;
 pub const VTABLE_META_SLOTS: usize = 1;
 
 /// Shadow copies made so far, by `(original vtable, slot count, hooked slot, detour)`.
-/// Every instance hooked the same way shares one copy.
+/// Every instance hooked the same way shares one copy, as long as the original vtable
+/// holds the same words.
 type ShadowKey = (usize, usize, usize, usize);
 
-/// Returns the shared shadow copy for `key` (the address of its slot 0), making it on
-/// first use.
+/// Returns the shared shadow copy of the vtable at `orig_vtable` as it is now (the
+/// address of the copy's slot 0), making it on first use.
+///
+/// The original can change after a copy was made: another mod hooks a slot of it in
+/// place ([`RdataVtableSlotGuard`]) or takes such a hook out and unloads. A copy from
+/// before would skip the new hook, or still call the one that is gone, so a copy only
+/// serves again while it matches.
 ///
 /// A copy is never freed: a thread that read an object's vtable pointer just before a
 /// restore may still be about to call through it. Sharing keeps the total small.
@@ -46,26 +52,30 @@ unsafe fn shared_shadow(
     hook_slot: usize,
     detour: usize,
 ) -> *const usize {
-    static SHADOWS: OnceLock<Mutex<BTreeMap<ShadowKey, usize>>> = OnceLock::new();
+    static SHADOWS: Mutex<BTreeMap<ShadowKey, Vec<&'static [usize]>>> = Mutex::new(BTreeMap::new());
+    // SAFETY: The caller guarantees the words in front of and from `orig_vtable`.
+    let whole = unsafe {
+        core::slice::from_raw_parts(
+            orig_vtable.sub(VTABLE_META_SLOTS),
+            VTABLE_META_SLOTS + slot_count,
+        )
+    };
+    let mut wanted = whole.to_vec();
+    wanted[VTABLE_META_SLOTS + hook_slot] = detour;
     let key = (orig_vtable as usize, slot_count, hook_slot, detour);
     let mut shadows = SHADOWS
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let slot0 = *shadows.entry(key).or_insert_with(|| {
-        // SAFETY: The caller guarantees the words in front of and from `orig_vtable`.
-        let whole = unsafe {
-            core::slice::from_raw_parts(
-                orig_vtable.sub(VTABLE_META_SLOTS),
-                VTABLE_META_SLOTS + slot_count,
-            )
-        };
-        let mut copy = whole.to_vec().into_boxed_slice();
-        copy[VTABLE_META_SLOTS + hook_slot] = detour;
-        let copy: &'static mut [usize] = Box::leak(copy);
-        copy[VTABLE_META_SLOTS..].as_ptr() as usize
-    });
-    slot0 as *const usize
+    let copies = shadows.entry(key).or_default();
+    let copy = match copies.iter().find(|copy| ***copy == *wanted) {
+        Some(copy) => copy,
+        None => {
+            let copy: &'static [usize] = Box::leak(wanted.into_boxed_slice());
+            copies.push(copy);
+            copy
+        }
+    };
+    copy[VTABLE_META_SLOTS..].as_ptr()
 }
 
 /// Callback used by [`RdataVtableSlotGuard`] to make the slot's page writable and
@@ -102,7 +112,7 @@ impl InstanceShadowVtable {
     ///
     /// Copies the object's original vtable (the [`VTABLE_META_SLOTS`] words in front
     /// of it and `slot_count` entries) into a shadow shared by every instance hooked
-    /// the same way, replaces `hook_slot` with `detour`, swaps the shadow into
+    /// the same way while the original does not change, replaces `hook_slot` with `detour`, swaps the shadow into
     /// `instance_vptr_slot` if it still holds the vtable that was copied, and records
     /// the hook in [`patch_ledger()`].
     ///

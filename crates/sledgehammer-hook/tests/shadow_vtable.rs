@@ -3,7 +3,9 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use sledgehammer_hook::{HookErrorKind, InstanceShadowVtable, VTABLE_META_SLOTS};
+use sledgehammer_hook::{
+    HookErrorKind, InstanceShadowVtable, RdataVtableSlotGuard, VTABLE_META_SLOTS,
+};
 
 type Method = extern "C" fn() -> u64;
 
@@ -190,4 +192,53 @@ fn stacked_hooks_come_off_in_reverse_order_only() {
     unsafe { lower.restore() }.unwrap();
     assert_eq!(object.vptr(), slot0(&CLASS));
     assert_eq!((object.call(0), object.call(1)), (1, 2));
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn a_copy_follows_hooks_that_came_and_went_in_the_original_table() {
+    // A table of its own, which another mod patches in place.
+    let table: &'static mut Table = Box::leak(Box::new(Table {
+        locator: 0x0FAC_ADE5,
+        slots: [one, two, three],
+    }));
+    let slot2 = (&raw mut table.slots[2]).cast::<usize>();
+    let table: &'static Table = table;
+    let hooked = |object: &Object| {
+        // SAFETY: Every object outlives its guard; `table` has the meta word and three
+        // slots.
+        unsafe { InstanceShadowVtable::install(object.vptr_slot(), 3, 0, addr(detour_a)) }.unwrap()
+    };
+
+    let early = Object::new(table);
+    let early_guard = hooked(&early);
+    assert_eq!((early.call(0), early.call(2)), (100, 3));
+
+    // Another mod hooks slot 2 for every object of the class.
+    // SAFETY: `slot2` is a live slot of the leaked table.
+    let mut other = unsafe { RdataVtableSlotGuard::install(slot2, 2, addr(detour_b)) }.unwrap();
+    let during = Object::new(table);
+    let during_guard = hooked(&during);
+    assert_eq!(
+        (during.call(0), during.call(2)),
+        (100, 200),
+        "an object hooked now must run the other mod's hook too"
+    );
+
+    // The other mod leaves, and its code may be unloaded.
+    // SAFETY: As above.
+    unsafe { other.restore() }.unwrap();
+    let after = Object::new(table);
+    let after_guard = hooked(&after);
+    assert_eq!(
+        (after.call(0), after.call(2)),
+        (100, 3),
+        "an object hooked now must not call the hook that is gone"
+    );
+    assert_eq!(
+        after_guard.shadow_vtable_ptr(),
+        early_guard.shadow_vtable_ptr(),
+        "the table is as it was, so the first copy serves again"
+    );
+    drop((early_guard, during_guard, after_guard));
 }
