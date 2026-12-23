@@ -9,13 +9,18 @@
 //!
 //! * Intervals are half-open: `[t - before_ms, t)` before and `[t, t + after_ms)`
 //!   after. A window that straddles a boundary is left out, not the trial; a trial
-//!   missing a window wholly inside its spans is incomplete.
+//!   missing a window wholly inside its span after is incomplete. One missing a window
+//!   of its span before still counts for the score, which never looks there, but not for
+//!   [`Scored::preceding`].
 //! * Incomplete, overlapping, out-of-focus and loading trials are dropped from the
 //!   comparison, with a count per reason. Duplicate triggers of one event merge.
 //! * A label from the detector itself is never independent proof and is not used.
 //! * Without a valid control the result is `insufficient_controls` with counts only.
 //!   A single positive is exploratory. Stack-only counts, recollected times, too few
 //!   controls and labels less certain than the span after never certify a role.
+//! * Functions are ordered by the score or, when that is lower, by the positive rate minus
+//!   how often the function runs in the rest of the recording ([`Scored::background`]).
+//!   Ties go to the function that runs least elsewhere. The score itself never changes.
 //! * Co-occurrence is not a call: nothing here says one function called another or
 //!   how many times it ran.
 
@@ -144,7 +149,7 @@ pub enum Status {
 /// Trials left out, by reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dropped {
-    /// A window was missing.
+    /// A window after the trigger was missing.
     pub incomplete: usize,
     /// Its span overlaps another trial.
     pub overlapping: usize,
@@ -178,8 +183,14 @@ pub struct Scored {
     /// Positive rate minus the highest control rate (`None` without controls).
     pub score: Option<f64>,
     /// The same comparison over the span before the trigger: for changes that can
-    /// precede what the label marks (a visible confirmation lags its cause).
+    /// precede what the label marks (a visible confirmation lags its cause). Only trials
+    /// with every window before the trigger count; `None` when a group has none.
     pub preceding: Option<f64>,
+    /// How often it runs when none of the positives did: the share of spans as long as the
+    /// one after a trigger, anywhere else in the same recordings, that hold it. `None`
+    /// when too little else was recorded. Only the order of the functions uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<f64>,
     /// Median ms from the trigger to the first window it was seen in, positives only.
     pub median_lag_ms: Option<u64>,
     /// Sessions its positive trials came from.
@@ -206,14 +217,89 @@ pub struct Occurrences {
     pub functions: Vec<Scored>,
 }
 
+/// Fewest spans outside the positive trials that say how often a function runs anyway.
+const MIN_BACKGROUND_SPANS: u64 = 100;
+
+/// For each of `candidates`, the share of spans of `after_ms`, one starting at every window
+/// slot, that hold the function. Windows after a trigger of `positives` (usable as a trial or
+/// not) are left out.
+fn background(
+    traces: &BTreeMap<&str, &Trace>,
+    positives: &[&Label],
+    candidates: &BTreeSet<u32>,
+    after_ms: u64,
+    leaf: bool,
+) -> Option<BTreeMap<u32, f64>> {
+    let mut covered: BTreeMap<u32, u64> = candidates.iter().map(|&f| (f, 0)).collect();
+    let mut spans = 0;
+    for (id, trace) in traces {
+        let w = u64::from(trace.window_ms.max(1));
+        let long = (after_ms / w).max(1);
+        let after: Vec<u64> = positives
+            .iter()
+            .filter(|t| t.trace == *id)
+            .map(|t| t.t_ms)
+            .collect();
+        // The first span start of each function not counted yet.
+        let mut next: BTreeMap<u32, u64> = BTreeMap::new();
+        for win in &trace.windows {
+            if after
+                .iter()
+                .any(|&t| win.t + w > t && win.t < t.saturating_add(after_ms))
+            {
+                continue;
+            }
+            spans += 1;
+            let slot = win.t / w;
+            for (f, _) in if leaf { &win.leaf } else { &win.hits } {
+                let Some(n) = covered.get_mut(f) else {
+                    continue;
+                };
+                let from = next
+                    .get(f)
+                    .copied()
+                    .unwrap_or(0)
+                    .max((slot + 1).saturating_sub(long));
+                *n += (slot + 1).saturating_sub(from);
+                next.insert(*f, slot + 1);
+            }
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    (spans >= MIN_BACKGROUND_SPANS).then(|| {
+        covered
+            .into_iter()
+            .map(|(f, n)| (f, (n as f64 / spans as f64).min(1.0)))
+            .collect()
+    })
+}
+
 struct Trial<'a> {
     trace: &'a str,
     source: Source,
     t: u64,
     role: Role,
     cohort: String,
-    pre: BTreeSet<u32>,
+    /// `None` when the recorder missed a window of the span before.
+    pre: Option<BTreeSet<u32>>,
     post: BTreeMap<u32, u64>,
+}
+
+/// The rate of the positives minus the highest rate of a control cohort. `None` without
+/// controls, or when a group has no rate.
+fn over_controls(
+    positives: &[&Trial],
+    cohorts: &BTreeMap<String, Vec<&Trial>>,
+    rate: impl Fn(&[&Trial]) -> Option<f64>,
+) -> Option<f64> {
+    if cohorts.is_empty() {
+        return None;
+    }
+    let mut worst = 0.0_f64;
+    for trials in cohorts.values() {
+        worst = worst.max(rate(trials)?);
+    }
+    Some(rate(positives)? - worst)
 }
 
 const fn word(role: &Role) -> &'static str {
@@ -228,7 +314,8 @@ const fn word(role: &Role) -> &'static str {
 /// Why [`score`] cannot use a trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gap {
-    /// A window wholly inside its spans is missing, or a span reaches before the trace.
+    /// A window wholly inside the span after is missing, or the span before reaches before
+    /// the trace.
     Incomplete,
     /// The game was loading or out of focus.
     Interrupted,
@@ -242,7 +329,6 @@ pub fn trial_gap(trace: &Trace, t_ms: u64, p: &Params) -> Option<Gap> {
 }
 
 fn gap(trace: &Trace, breaks: &Breaks, t_ms: u64, p: &Params) -> Option<Gap> {
-    let w = u64::from(trace.window_ms.max(1));
     let Some(lo) = t_ms.checked_sub(p.before_ms) else {
         return Some(Gap::Incomplete);
     };
@@ -250,16 +336,16 @@ fn gap(trace: &Trace, breaks: &Breaks, t_ms: u64, p: &Params) -> Option<Gap> {
     if breaks.interrupts(lo, hi) {
         return Some(Gap::Interrupted);
     }
-    // Window slots wholly inside each span on the window clock. A window that straddles a
-    // boundary is left out; the trial stays.
-    let whole = |a: u64, b: u64| {
-        let want = (b / w).saturating_sub(a.div_ceil(w));
-        let have = trace.windows.iter().filter(|x| x.t >= a && x.t + w <= b);
-        (want, u64::try_from(have.count()).unwrap_or(u64::MAX))
-    };
-    let (want_pre, pre) = whole(lo, t_ms);
-    let (want_post, post) = whole(t_ms, hi);
-    (want_post == 0 || pre != want_pre || post != want_post).then_some(Gap::Incomplete)
+    (!complete(trace, t_ms, hi)).then_some(Gap::Incomplete)
+}
+
+/// Whether the trace holds every window slot wholly inside `[a, b)` on the window clock, and
+/// there is one. A window that straddles a boundary is left out; the trial stays.
+fn complete(trace: &Trace, a: u64, b: u64) -> bool {
+    let w = u64::from(trace.window_ms.max(1));
+    let want = (b / w).saturating_sub(a.div_ceil(w));
+    let have = trace.windows.iter().filter(|x| x.t >= a && x.t + w <= b);
+    want != 0 && u64::try_from(have.count()) == Ok(want)
 }
 
 /// Scores functions by occurrence. `sessions` pairs each trace digest with its trace.
@@ -366,7 +452,7 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
             t: l.t_ms,
             role: l.role,
             cohort: l.cohort.clone(),
-            pre,
+            pre: complete(t, lo, l.t_ms).then_some(pre),
             post,
         });
     }
@@ -397,6 +483,12 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
         .iter()
         .flat_map(|t| t.post.keys().copied())
         .collect();
+    let triggers: Vec<&Label> = events
+        .iter()
+        .copied()
+        .filter(|l| l.role == Role::Positive)
+        .collect();
+    let elsewhere = background(&traces, &triggers, &candidates, p.after_ms, leaf);
     #[allow(clippy::cast_precision_loss)]
     let rate = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 / d as f64 };
     let mut functions: Vec<Scored> = candidates
@@ -406,7 +498,6 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 .iter()
                 .filter(|t| t.post.contains_key(&rva))
                 .collect();
-            let pre_seen = positives.iter().filter(|t| t.pre.contains(&rva)).count();
             let controls: BTreeMap<String, (usize, usize)> = cohorts
                 .iter()
                 .map(|(k, ts)| {
@@ -419,25 +510,15 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                     )
                 })
                 .collect();
-            let worst = |pre: bool| {
-                cohorts
-                    .values()
-                    .map(|ts| {
-                        let n = ts
-                            .iter()
-                            .filter(|t| {
-                                if pre {
-                                    t.pre.contains(&rva)
-                                } else {
-                                    t.post.contains_key(&rva)
-                                }
-                            })
-                            .count();
-                        rate(n, ts.len())
-                    })
-                    .fold(0.0, f64::max)
+            let after = |ts: &[&Trial]| {
+                let n = ts.iter().filter(|t| t.post.contains_key(&rva)).count();
+                Some(rate(n, ts.len()))
             };
-            let has_controls = !cohorts.is_empty();
+            let before = |ts: &[&Trial]| {
+                let whole: Vec<_> = ts.iter().filter_map(|t| t.pre.as_ref()).collect();
+                let n = whole.iter().filter(|p| p.contains(&rva)).count();
+                (!whole.is_empty()).then(|| rate(n, whole.len()))
+            };
             let mut lags: Vec<u64> = seen.iter().map(|t| t.post[&rva]).collect();
             lags.sort_unstable();
             let sessions: BTreeSet<&str> = seen.iter().map(|t| t.trace).collect();
@@ -446,8 +527,9 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 positive: seen.len(),
                 positive_trials: positives.len(),
                 controls,
-                score: has_controls.then(|| rate(seen.len(), positives.len()) - worst(false)),
-                preceding: has_controls.then(|| rate(pre_seen, positives.len()) - worst(true)),
+                score: over_controls(&positives, &cohorts, after),
+                preceding: over_controls(&positives, &cohorts, before),
+                background: elsewhere.as_ref().and_then(|b| b.get(&rva).copied()),
                 median_lag_ms: lags.get(lags.len() / 2).copied(),
                 sessions: sessions.len(),
                 examples: seen
@@ -458,11 +540,23 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
             }
         })
         .collect();
+    // The rest of the recording is one more control for the order: a function that runs all
+    // the time may miss the few control trials by chance.
+    let order = |f: &Scored| {
+        #[allow(clippy::cast_precision_loss)]
+        let seen = f.positive as f64 / f.positive_trials.max(1) as f64;
+        f.score
+            .map_or(f64::MIN, |s| f.background.map_or(s, |b| s.min(seen - b)))
+    };
     functions.sort_by(|a, b| {
-        b.score
-            .unwrap_or(f64::MIN)
-            .total_cmp(&a.score.unwrap_or(f64::MIN))
+        order(b)
+            .total_cmp(&order(a))
             .then(b.positive.cmp(&a.positive))
+            .then(
+                a.background
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.background.unwrap_or(0.0)),
+            )
             .then(a.rva.cmp(&b.rva))
     });
     functions.truncate(p.limit);

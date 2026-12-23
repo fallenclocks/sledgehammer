@@ -810,157 +810,172 @@ fn scan_call_site_clusters<'a>(
     hash_lookup: &'a HashLookup,
 ) -> Vec<ReflectedCluster> {
     let boundaries = crate::decode::branch_targets(image);
-    let mut calls_by_callee: BTreeMap<u32, Vec<CallCandidate<'a>>> = BTreeMap::new();
-    let mut state = RegState::default();
-    let mut factory = InstructionInfoFactory::new();
-    let mut previous: Option<(u64, Option<sledgehammer_scan::Rva>)> = None;
+    let parts = crate::decode::in_parts(image, |part| {
+        let mut calls_by_callee: BTreeMap<u32, Vec<CallCandidate<'a>>> = BTreeMap::new();
+        let mut state = RegState::default();
+        let mut factory = InstructionInfoFactory::new();
+        let mut previous: Option<(u64, Option<sledgehammer_scan::Rva>)> = None;
 
-    crate::decode::walk(image, |insn, owner| {
-        if previous != Some((insn.ip(), owner)) || boundaries.contains(&(owner, insn.ip())) {
-            state.clear_all();
-        }
-        previous = Some((insn.next_ip(), owner));
+        part.walk(|insn, owner| {
+            if previous != Some((insn.ip(), owner)) || boundaries.contains(&(owner, insn.ip())) {
+                state.clear_all();
+            }
+            previous = Some((insn.next_ip(), owner));
 
-        match insn.flow_control() {
-            FlowControl::Next => {
-                let is_tracked_op = matches!(
-                    insn.mnemonic(),
-                    Mnemonic::Lea | Mnemonic::Mov | Mnemonic::Xor | Mnemonic::Push | Mnemonic::Pop
-                );
-                if !is_tracked_op && state.is_empty() {
-                    return;
-                }
-
-                // Compute incoming loaded ArgVal before clearing clobbered destination.
-                let new_val = match insn.mnemonic() {
-                    Mnemonic::Lea if insn.is_ip_rel_memory_operand() => {
-                        u32::try_from(insn.ip_rel_memory_address())
-                            .ok()
-                            .and_then(|t| {
-                                if let Some(ident) = ident_map.get(&t) {
-                                    Some(ArgVal::IdentStr {
-                                        text: ident.text.as_str(),
-                                        wide: ident.wide,
-                                    })
-                                } else if image.is_code(u64::from(t)) {
-                                    Some(ArgVal::CodePtr(t))
-                                } else {
-                                    read_member_ptr_descriptor(image, t).map(ArgVal::MemberPtr)
-                                }
-                            })
+            match insn.flow_control() {
+                FlowControl::Next => {
+                    let is_tracked_op = matches!(
+                        insn.mnemonic(),
+                        Mnemonic::Lea
+                            | Mnemonic::Mov
+                            | Mnemonic::Xor
+                            | Mnemonic::Push
+                            | Mnemonic::Pop
+                    );
+                    if !is_tracked_op && state.is_empty() {
+                        return;
                     }
-                    Mnemonic::Xor
-                        if insn.op0_kind() == OpKind::Register
-                            && insn.op1_kind() == OpKind::Register
-                            && insn.op0_register() == insn.op1_register()
-                            && insn.op0_register().size() >= 4 =>
-                    {
-                        Some(ArgVal::Imm(0))
-                    }
-                    Mnemonic::Mov => match (insn.op0_kind(), insn.op1_kind()) {
-                        (OpKind::Register, OpKind::Register)
-                            if insn.op0_register().size() >= 4
-                                && insn.op1_register().size() >= 4 =>
+
+                    // Compute incoming loaded ArgVal before clearing clobbered destination.
+                    let new_val = match insn.mnemonic() {
+                        Mnemonic::Lea if insn.is_ip_rel_memory_operand() => {
+                            u32::try_from(insn.ip_rel_memory_address())
+                                .ok()
+                                .and_then(|t| {
+                                    if let Some(ident) = ident_map.get(&t) {
+                                        Some(ArgVal::IdentStr {
+                                            text: ident.text.as_str(),
+                                            wide: ident.wide,
+                                        })
+                                    } else if image.is_code(u64::from(t)) {
+                                        Some(ArgVal::CodePtr(t))
+                                    } else {
+                                        read_member_ptr_descriptor(image, t).map(ArgVal::MemberPtr)
+                                    }
+                                })
+                        }
+                        Mnemonic::Xor
+                            if insn.op0_kind() == OpKind::Register
+                                && insn.op1_kind() == OpKind::Register
+                                && insn.op0_register() == insn.op1_register()
+                                && insn.op0_register().size() >= 4 =>
                         {
-                            gpr_index(insn.op1_register()).and_then(|idx| state.regs[idx])
+                            Some(ArgVal::Imm(0))
                         }
-                        (OpKind::Register, _) if insn.op0_register().size() >= 4 => {
-                            mov_imm_arg(insn, image, hash_lookup)
-                        }
-                        (OpKind::Memory, OpKind::Register)
-                            if insn.memory_size().size() >= 4
-                                && insn.op1_register().size() >= 4 =>
-                        {
-                            gpr_index(insn.op1_register()).and_then(|idx| state.regs[idx])
-                        }
-                        (OpKind::Memory, _) if insn.memory_size().size() >= 4 => {
-                            mov_imm_arg(insn, image, hash_lookup)
-                        }
+                        Mnemonic::Mov => match (insn.op0_kind(), insn.op1_kind()) {
+                            (OpKind::Register, OpKind::Register)
+                                if insn.op0_register().size() >= 4
+                                    && insn.op1_register().size() >= 4 =>
+                            {
+                                gpr_index(insn.op1_register()).and_then(|idx| state.regs[idx])
+                            }
+                            (OpKind::Register, _) if insn.op0_register().size() >= 4 => {
+                                mov_imm_arg(insn, image, hash_lookup)
+                            }
+                            (OpKind::Memory, OpKind::Register)
+                                if insn.memory_size().size() >= 4
+                                    && insn.op1_register().size() >= 4 =>
+                            {
+                                gpr_index(insn.op1_register()).and_then(|idx| state.regs[idx])
+                            }
+                            (OpKind::Memory, _) if insn.memory_size().size() >= 4 => {
+                                mov_imm_arg(insn, image, hash_lookup)
+                            }
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                };
+                    };
 
-                let dst_reg = (insn.op0_kind() == OpKind::Register
-                    && insn.op0_register().size() >= 4)
-                    .then(|| gpr_index(insn.op0_register()))
-                    .flatten();
-                let rsp_slot = (insn.op0_kind() == OpKind::Memory
-                    && insn.memory_base() == Register::RSP
-                    && insn.memory_index() == Register::None
-                    && insn.memory_size().size() >= 4)
-                    .then(|| insn.memory_displacement64());
+                    let dst_reg = (insn.op0_kind() == OpKind::Register
+                        && insn.op0_register().size() >= 4)
+                        .then(|| gpr_index(insn.op0_register()))
+                        .flatten();
+                    let rsp_slot = (insn.op0_kind() == OpKind::Memory
+                        && insn.memory_base() == Register::RSP
+                        && insn.memory_index() == Register::None
+                        && insn.memory_size().size() >= 4)
+                        .then(|| insn.memory_displacement64());
 
-                // Invalidate any register or stack slot written by this instruction.
-                let info = factory.info(insn);
-                for reg_info in info
-                    .used_registers()
-                    .iter()
-                    .filter(|r| writes_access(r.access()))
-                {
-                    if let Some(idx) = gpr_index(reg_info.register()) {
-                        state.regs[idx] = None;
-                        if idx == 4 {
-                            // RSP changed -> invalidate outgoing stack arg slots.
-                            state.stack_20 = None;
-                            state.stack_28 = None;
+                    // Invalidate any register or stack slot written by this instruction.
+                    let info = factory.info(insn);
+                    for reg_info in info
+                        .used_registers()
+                        .iter()
+                        .filter(|r| writes_access(r.access()))
+                    {
+                        if let Some(idx) = gpr_index(reg_info.register()) {
+                            state.regs[idx] = None;
+                            if idx == 4 {
+                                // RSP changed -> invalidate outgoing stack arg slots.
+                                state.stack_20 = None;
+                                state.stack_28 = None;
+                            }
                         }
                     }
-                }
-                if info.used_memory().iter().any(|m| writes_access(m.access()))
-                    && insn.memory_base() == Register::RSP
-                {
-                    match insn.memory_displacement64() {
-                        0x20 => state.stack_20 = None,
-                        0x28 => state.stack_28 = None,
-                        _ => {}
-                    }
-                }
-
-                // Store newly loaded value if applicable.
-                if let Some(val) = new_val {
-                    if let Some(idx) = dst_reg {
-                        if idx != 4 {
-                            state.regs[idx] = Some(val);
-                        }
-                    } else if let Some(disp) = rsp_slot {
-                        match disp {
-                            0x20 => state.stack_20 = Some(val),
-                            0x28 => state.stack_28 = Some(val),
+                    if info.used_memory().iter().any(|m| writes_access(m.access()))
+                        && insn.memory_base() == Register::RSP
+                    {
+                        match insn.memory_displacement64() {
+                            0x20 => state.stack_20 = None,
+                            0x28 => state.stack_28 = None,
                             _ => {}
                         }
                     }
-                }
-            }
-            FlowControl::Call if insn.op0_kind() == OpKind::NearBranch64 => {
-                if let Ok(callee) = u32::try_from(insn.near_branch_target()) {
-                    if image.is_code(u64::from(callee)) {
-                        let slots = state.capture_abi_slots();
-                        let has_key = slots.iter().any(|s| s.and_then(ArgVal::as_key).is_some());
-                        let has_target = slots.iter().any(|s| {
-                            matches!(
-                                s,
-                                Some(ArgVal::Imm(_) | ArgVal::CodePtr(_) | ArgVal::MemberPtr(_))
-                            )
-                        });
-                        if has_key && has_target {
-                            calls_by_callee
-                                .entry(callee)
-                                .or_default()
-                                .push(CallCandidate {
-                                    site_rva: insn.ip() as u32,
-                                    slots,
-                                });
+
+                    // Store newly loaded value if applicable.
+                    if let Some(val) = new_val {
+                        if let Some(idx) = dst_reg {
+                            if idx != 4 {
+                                state.regs[idx] = Some(val);
+                            }
+                        } else if let Some(disp) = rsp_slot {
+                            match disp {
+                                0x20 => state.stack_20 = Some(val),
+                                0x28 => state.stack_28 = Some(val),
+                                _ => {}
+                            }
                         }
                     }
                 }
-                state.clear_volatile_and_stack();
+                FlowControl::Call if insn.op0_kind() == OpKind::NearBranch64 => {
+                    if let Ok(callee) = u32::try_from(insn.near_branch_target()) {
+                        if image.is_code(u64::from(callee)) {
+                            let slots = state.capture_abi_slots();
+                            let has_key =
+                                slots.iter().any(|s| s.and_then(ArgVal::as_key).is_some());
+                            let has_target = slots.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    Some(
+                                        ArgVal::Imm(_) | ArgVal::CodePtr(_) | ArgVal::MemberPtr(_)
+                                    )
+                                )
+                            });
+                            if has_key && has_target {
+                                calls_by_callee
+                                    .entry(callee)
+                                    .or_default()
+                                    .push(CallCandidate {
+                                        site_rva: insn.ip() as u32,
+                                        slots,
+                                    });
+                            }
+                        }
+                    }
+                    state.clear_volatile_and_stack();
+                }
+                _ => {
+                    state.clear_all();
+                }
             }
-            _ => {
-                state.clear_all();
-            }
-        }
+        });
+        calls_by_callee
     });
+    // In address order, as one pass finds them.
+    let mut calls_by_callee: BTreeMap<u32, Vec<CallCandidate<'a>>> = BTreeMap::new();
+    for (callee, sites) in parts.into_iter().flatten() {
+        calls_by_callee.entry(callee).or_default().extend(sites);
+    }
 
     let mut accessor_cache: AccessorCache = HashMap::new();
     let mut clusters = Vec::new();

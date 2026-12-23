@@ -1132,3 +1132,90 @@ fn inline_prologue_hook_preference_rejected_on_non_function_targets() {
         );
     }
 }
+
+#[test]
+fn a_section_past_the_32_bit_address_space_is_refused() {
+    let at = |rva: u32| {
+        let mut file = build_sparse_pe(&[(".text", 0x1000, SCN_CODE, vec![0xC3; 0x100])], None);
+        let header = file.windows(5).position(|w| w == b".text").unwrap();
+        file[header + 12..header + 16].copy_from_slice(&rva.to_le_bytes());
+        file
+    };
+    assert!(PeImage::from_file_bytes(&at(0xFFFF_F000)).is_ok());
+    let Err(e) = PeImage::from_file_bytes(&at(0xFFFF_FF80)) else {
+        panic!("the section ends past 4 GiB");
+    };
+    assert!(e.to_string().contains(".text"), "{e}");
+}
+
+/// A damaged header can claim hundreds of millions of functions in a small file.
+#[test]
+fn the_exception_table_ends_where_its_bytes_do() {
+    let (text, pdata) = (0x1000u32, 0x2000u32);
+    let mut table = Vec::new();
+    for n in 0..3 {
+        for v in [text + n * 16, text + n * 16 + 8, pdata] {
+            table.extend(v.to_le_bytes());
+        }
+    }
+    let count = |rva: u32, size: u32| {
+        let file = build_sparse_pe(
+            &[
+                (".text", text, SCN_CODE, vec![0xC3; 0x40]),
+                (".pdata", pdata, SCN_RDATA, table.clone()),
+            ],
+            Some((rva, size)),
+        );
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        assert_eq!(image.claimed_function_count(), size as usize / 12);
+        let n = image.runtime_function_count();
+        assert!((0..n).all(|i| image.runtime_function(i).is_some()));
+        assert!(image.runtime_function(n).is_none());
+        n
+    };
+    assert_eq!(count(pdata, 36), 3);
+    assert_eq!(count(pdata, 24), 2);
+    assert_eq!(count(pdata, 0xFFFF_FFF0), 3);
+    assert_eq!(count(pdata + 12, 0xFFFF_FFF0), 2);
+    assert_eq!(count(pdata + 30, 36), 0);
+    assert_eq!(count(0x9000, 36), 0);
+}
+
+/// Class data that points at the very end of the address space costs the base classes, not
+/// the scan.
+#[test]
+fn a_class_hierarchy_at_the_end_of_the_address_space_is_skipped() {
+    use sledgehammer_scan::rtti::enumerate_classes;
+    let mut file = sample_game(0, false, false).builder.build_file();
+    let before = enumerate_classes(&PeImage::from_file_bytes(&file).unwrap(), 64);
+    assert!(!before.is_empty());
+    let word = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+    let locators: Vec<usize> = {
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        image
+            .sections()
+            .iter()
+            .filter(|s| !s.is_executable())
+            .flat_map(|s| {
+                let (raw, rva) = (s.raw_offset as usize, s.virtual_address);
+                (0..s.raw_size.min(s.virtual_size).saturating_sub(24))
+                    .step_by(4)
+                    .map(move |o| (raw + o as usize, rva + o))
+            })
+            .filter(|&(at, rva)| word(&file, at) == 1 && word(&file, at + 20) == rva)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    assert!(!locators.is_empty());
+    for hierarchy in [0xFFFF_FFF7u32, 0xFFFF_FFF9, u32::MAX] {
+        for &at in &locators {
+            file[at + 16..at + 20].copy_from_slice(&hierarchy.to_le_bytes());
+        }
+        let after = enumerate_classes(&PeImage::from_file_bytes(&file).unwrap(), 64);
+        let names = |c: &[sledgehammer_scan::rtti::RttiClass]| -> Vec<String> {
+            c.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names(&after), names(&before));
+        assert!(after.iter().all(|c| c.bases.is_empty()));
+    }
+}

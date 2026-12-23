@@ -8,7 +8,7 @@ use iced_x86::{
 };
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::{PeImage, Rva};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How control reached a candidate registrar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -200,6 +200,16 @@ fn import_thunk_slot(
     iat_by_rva.get(&slot_rva).copied()
 }
 
+/// What the pass over one part of the code found, in address order.
+#[derive(Default)]
+struct Found {
+    calls: BTreeMap<Rva, Vec<Transfer>>,
+    uses: BTreeMap<u32, Vec<StringUse>>,
+    import_uses: BTreeMap<usize, Vec<ImportUse>>,
+    consumers: BTreeSet<u32>,
+    bases: BTreeSet<u32>,
+}
+
 pub(super) fn scan(
     image: &PeImage<'_>,
     strings: &HashMap<u32, &str>,
@@ -210,7 +220,41 @@ pub(super) fn scan(
     bases: &mut BTreeSet<u32>,
 ) -> (Vec<Registry>, Vec<RegistrationSite>) {
     let boundaries = crate::decode::branch_targets(image);
+    let parts = crate::decode::in_parts(image, |part| {
+        scan_part(image, part, &boundaries, strings, iat_by_rva)
+    });
     let mut calls = BTreeMap::<Rva, Vec<Transfer>>::new();
+    for part in parts {
+        for (registrar, found) in part.calls {
+            calls.entry(registrar).or_default().extend(found);
+        }
+        for (rva, found) in part.uses {
+            uses.entry(rva).or_default().extend(found);
+        }
+        for (slot, found) in part.import_uses {
+            import_uses.entry(slot).or_default().extend(found);
+        }
+        consumers.extend(part.consumers);
+        bases.extend(part.bases);
+    }
+    classify(calls, strings)
+}
+
+fn scan_part(
+    image: &PeImage<'_>,
+    part: &crate::decode::Part<'_, '_>,
+    boundaries: &HashSet<(Option<Rva>, u64)>,
+    strings: &HashMap<u32, &str>,
+    iat_by_rva: &HashMap<u32, usize>,
+) -> Found {
+    let mut found = Found::default();
+    let Found {
+        calls,
+        uses,
+        import_uses,
+        consumers,
+        bases,
+    } = &mut found;
     let mut block = Block::default();
     let mut factory = InstructionInfoFactory::new();
     let mut previous = None;
@@ -218,7 +262,7 @@ pub(super) fn scan(
     // terminator (ret, unconditional jmp, int3 padding) or a decoding gap: the
     // start of a function, as far as linear decoding can tell.
     let mut entry: Option<u64> = None;
-    crate::decode::walk(image, |i, caller| {
+    part.walk(|i, caller| {
         if previous != Some((i.ip(), caller)) {
             block.clear();
             entry = Some(i.ip());
@@ -352,7 +396,7 @@ pub(super) fn scan(
         )
         .then(|| i.next_ip());
     });
-    classify(calls, strings)
+    found
 }
 
 fn classify(

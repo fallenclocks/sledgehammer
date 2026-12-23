@@ -88,7 +88,9 @@ sledgehammer-discover narration-align --trace <session.shtrace> --transcript <fi
 1. Check `trials`, `dropped` and `reasons`. Nearby triggers of the same
    role and cohort merge within the after span. Overlapping trials, gaps,
    loads, pauses, lost focus or uncertainty longer than the after span can
-   exclude trials. Inadequate role support, missing cohorts, unmatched
+   exclude trials. Only a gap in the after span excludes one: the score
+   does not look before the event, so a gap there leaves the trial out of
+   `preceding` alone. Inadequate role support, missing cohorts, unmatched
    sessions or stack-only recordings yield `insufficient_evidence` and no
    candidates. Invalid clocks, duplicate windows, unknown digests and
    mixed sampling modes are errors.
@@ -100,8 +102,15 @@ sledgehammer-discover narration-align --trace <session.shtrace> --transcript <fi
    `positive_trials` and each `controls` pair alongside `positive_rate`
    and `control_rates`. The separate `preceding` score describes the
    before span and does not affect ranking.
-3. `ranked` lists functions scoring at least `min_score`, descending by
-   score, then by positive hits, then ascending by RVA. `--limit` accepts
+3. `ranked` lists functions scoring at least `min_score`, best first. The
+   order is by the score or, when that is lower, by the positive rate minus
+   `background`: how often the function runs in the rest of the same
+   recordings, as the share of spans of `after_ms` that hold it. A function
+   that runs all the time can miss a handful of controls by chance; this
+   puts it below one that runs only after the event. Ties go to more
+   positive hits, then to the lower background, then to the lower RVA.
+   `background` never changes a score, and it is absent when fewer than 100
+   windows lie outside the spans after the positives. `--limit` accepts
    1 through 100. `truncated` signals additional qualifying rows.
    `no_candidates` means adequate trials but no qualifying rows.
    `min_margin` applies later when testing a fixed rival.
