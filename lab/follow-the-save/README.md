@@ -1,0 +1,17 @@
+# Follow the save: experiment
+
+Lab code, not reviewed, never shipped. It answers one question: where in memory does everything in a save come from? It stops a running single-player game at the moment it saves, copies its memory, and runs the game's own save code on in the copy, following every byte.
+
+**`catch`** (Windows) attaches as a debugger and uses only the processor's four debug registers. No code of the game is changed and nothing is put into it. The safety gate decides first. It writes every stop with its stack to `stops.txt` and, at a chosen stop, keeps a copy of the memory (`PssCaptureSnapshot`, in memory only) and every thread's registers (`moment-N.json`). It leaves by itself after `--seconds`, or when a file called `stop` appears in the output folder. **Never kill it**: the debug registers would stay set and the game would crash at the next stop. The copy lives until a file called `release` appears.
+
+```
+catch --process Game.exe --out <private folder> --folder "<part of the save folder's path>" --seconds 60
+catch ... --find 20000:<class table>:78        a cell that holds 20000, 0x78 bytes into an object of that class
+catch ... --entry <function> --take 0:1 --once copy when that function starts
+```
+
+**`saveflow <moment.json> resume --buffers --out trace.txt`** goes on in the copy from where the stopped thread stood. Nothing it does reaches the game or the disk; files it would write are caught. `py/flow.py` turns the trace into fields.
+
+**`toysave <folder>`** is a small stand-in for a game with a job system, for trying all this without a game.
+
+The feature `free-games` can write the memory to a file, for free games in the lab only. Everything written stays in the private output folder; share counts and offsets only.

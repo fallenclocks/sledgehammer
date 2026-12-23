@@ -1,0 +1,182 @@
+// saveflow <moment.json> <command> ... [--thread ID] [--file <copy of a free game>]
+// saveflow <copy.bin> <exe> <gs hex> <command> ...   (copies of free games made by other lab tools)
+use sledgehammer_emu::flow::{label, trace::{Run, Trace}};
+use sledgehammer_emu::frozen::{Region, Source, World};
+use std::io::Write;
+
+pub struct Snap { map: memmap2::Mmap, regions: Vec<Region>, off: Vec<usize>, mods: Vec<u64>, gs: u64 }
+impl Source for Snap {
+    fn regions(&self) -> &[Region] { &self.regions }
+    fn read(&self, a: u64, into: &mut [u8]) -> bool { let i = self.regions.partition_point(|r| r.start <= a); if i == 0 { return false } let r = &self.regions[i - 1]; let o = (a - r.start) as usize; if o + into.len() > r.len as usize { return false } into.copy_from_slice(&self.map[self.off[i - 1] + o..self.off[i - 1] + o + into.len()]); true }
+    fn modules(&self) -> &[u64] { &self.mods }
+    fn thread(&self) -> u64 { self.gs }
+}
+fn h(s: &str) -> u64 { u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap() }
+pub fn open(path: &str, exe: &str, gs: u64) -> Snap {
+    let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).unwrap()).unwrap() };
+    let mut v = vec![]; let mut mods = vec![];
+    for l in std::fs::read_to_string(format!("{path}.txt")).unwrap().lines() {
+        let p: Vec<&str> = l.splitn(6, ' ').collect(); if p[0] != "R" { continue }
+        let fl: u8 = p[4].parse().unwrap(); let name = p.get(5).unwrap_or(&"").to_string(); let (s, n, o) = (h(p[1]), h(p[2]), h(p[3]) as usize);
+        if n % 4096 != 0 { continue }
+        if map[o..].starts_with(b"MZ") && (name.ends_with(".dll") || name.ends_with(".exe")) { if name.ends_with(exe) { mods.insert(0, s) } else { mods.push(s) } }
+        v.push((Region { start: s, len: n, writable: fl & 1 != 0, executable: fl & 2 != 0, private: name.is_empty() }, o));
+    }
+    v.sort_by_key(|x| x.0.start);
+    Snap { map, regions: v.iter().map(|x| x.0).collect(), off: v.iter().map(|x| x.1).collect(), mods, gs }
+}
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+/// Writes the files, the busiest append streams, the sources and the decisions of one run.
+fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
+    let mut o = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
+    let ta = t.taint.as_ref().unwrap(); let mut used = std::collections::BTreeSet::new();
+    let mut line = |o: &mut dyn Write, tag: &str, bytes: &[u8], labels: &[u64], steps: &[u64]| {
+        writeln!(o, "{tag}").unwrap(); writeln!(o, "{}", hex(bytes)).unwrap();
+        writeln!(o, "{}", labels.iter().map(|l| { used.insert(*l); format!("{l:x}") }).collect::<Vec<_>>().join(" ")).unwrap();
+        writeln!(o, "{}", steps.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+    };
+    for f in &t.os.files { if f.write { line(&mut o, &format!("FILE {} {} {}", f.opened, f.stack.iter().map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(","), f.path), &f.data, &f.labels, &[]) } }
+    // rank the streams by how many different bytes of the game's writable memory they carry unmixed
+    let mut rank: Vec<(usize, usize, u64)> = vec![];
+    for (site, s) in &t.sites {
+        let mut seen = std::collections::HashSet::new(); let mut n = 0;
+        for r in &s.runs { n += r.bytes.len(); for l in &r.labels { if *l == label::MANY { continue } let v = ta.labels.list(*l); if v.len() <= 24 { for a in v { let a = a & !label::VIA; if w.region(a).is_some_and(|r| r.writable) && !w.is_library(a) { seen.insert(a); } } } } }
+        rank.push((seen.len(), n, *site));
+    }
+    rank.sort_unstable(); rank.reverse();
+    for (k, n, site) in rank.iter().take(12) {
+        let s = &t.sites[site]; let runs: Vec<&Run> = s.runs.iter().collect();
+        let b: Vec<u8> = runs.iter().flat_map(|r| r.bytes.iter().copied()).collect(); let l: Vec<u64> = runs.iter().flat_map(|r| r.labels.iter().copied()).collect(); let st: Vec<u64> = runs.iter().flat_map(|r| r.steps.iter().copied()).collect();
+        line(&mut o, &format!("STREAM {site:x} {k} {n} {} {}", runs.len(), sledgehammer_emu::flow::trace::nearest(w, *site)), &b, &l, &st);
+    }
+    let mut rank: Vec<(usize, usize)> = t.buffers.done.iter().enumerate().map(|(i, r)| { let mut seen = std::collections::HashSet::new(); for l in &r.labels { if *l == label::MANY || *l == 0 { continue } let v = ta.labels.list(*l); if v.len() <= 24 { for a in v { let a = a & !label::VIA; if w.region(a).is_some_and(|r| r.writable) && !w.is_library(a) { seen.insert(a); } } } } (seen.len(), i) }).collect();
+    rank.sort_unstable(); rank.reverse();
+    for (k, i) in rank.iter().take(24) { let r = &t.buffers.done[*i]; line(&mut o, &format!("STREAM {:x} {k} {} 1 buffer", r.start, r.bytes.len()), &r.bytes, &r.labels, &r.steps); }
+    for l in &used { if *l & label::SET != 0 && *l != label::MANY { writeln!(o, "SET {l:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
+    let mut a: Vec<_> = ta.access.iter().collect(); a.sort_by_key(|x| x.0);
+    for (at, x) in a { writeln!(o, "A {at:x} {} {} {:x} {:x} {:x} {}", x.size, u8::from(x.float), x.base, x.pointer, x.rip, x.step).unwrap() }
+    for (step, rip, l) in &ta.branches { writeln!(o, "B {step} {rip:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() }
+}
+
+#[cfg(windows)]
+fn still(m: &sledgehammer_emu::moment::Moment, teb: u64) -> Box<dyn Source> {
+    let pid = m.copy.strip_prefix("pid:").expect("a copy in a process").parse().unwrap();
+    Box::new(sledgehammer_emu::process::Still::open(pid, m.modules.iter().map(|m| m.0).collect(), teb).unwrap())
+}
+#[cfg(not(windows))]
+fn still(_: &sledgehammer_emu::moment::Moment, _: u64) -> Box<dyn Source> { panic!("a running copy is read on Windows; give --file here") }
+
+fn main() {
+    let mut a: Vec<String> = std::env::args().collect(); let args = a.clone();
+    let get = |n: &str| args.iter().position(|x| x == n).map(|i| args[i + 1].clone());
+    let has = |n: &str| args.iter().any(|x| x == n);
+    let moment = a[1].ends_with(".json").then(|| sledgehammer_emu::moment::Moment::load(&a[1]));
+    let mut from = None;
+    let source: Box<dyn Source> = if let Some(m) = &moment {
+        let id = get("--thread").map_or(m.hit, |t| t.parse().unwrap()); let t = m.threads.iter().find(|t| t.id == id).expect("that thread"); from = Some(t.clone());
+        let source: Box<dyn Source> = if let Some(f) = get("--file") { let exe = m.modules[0].1.clone(); Box::new(open(&f, &exe, t.teb)) } else { still(m, t.teb) };
+        a.splice(2..2, [String::new(), String::new()]); source
+    } else { Box::new(open(&a[1], &a[2], h(&a[3]))) };
+    let t0 = std::time::Instant::now(); let w = World::new(&*source).unwrap();
+    eprintln!("world {:?}, {} functions, {} library names", t0.elapsed(), w.functions.len(), w.names.len());
+    match a[4].as_str() {
+        "trace" => {
+            let f = w.base + h(&a[5]); let args: Vec<u64> = a[6].split(',').map(|x| if let Some(p) = x.strip_prefix('*') { w.u64(h(p)).unwrap() } else { h(x) }).collect();
+            let mut args4 = [0; 4]; args4[..args.len()].copy_from_slice(&args);
+            let mut t = Trace::new(&w, !has("--plain")); t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; t.until_open = has("--until-open"); t.os.follow_files = has("--cells");
+            if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
+            if let Some(p) = get("--poke") { for l in std::fs::read_to_string(p).unwrap().lines() { let (at, v) = l.split_once(' ').unwrap(); let b: Vec<u8> = (0..v.len() / 2).map(|i| h(&v[i * 2..i * 2 + 2]) as u8).collect(); assert!(t.space.write(h(at), &b)); } }
+            let mut c = t.start(f, args4); let t1 = std::time::Instant::now();
+            let end = t.go(&mut c, get("--budget").map_or(2_000_000_000, |b| b.parse().unwrap()), None, |_, _| {});
+            eprintln!("{end:?} {} after {} M instructions, {:?}", t.stopped, t.steps as f64 / 1e6, t1.elapsed());
+            for (n, k) in &t.os.calls { eprintln!("  os {n} x{k}") }
+            for (n, k) in &t.given_up { eprintln!("  given up x{k}: {n}") }
+            for r in &t.os.removed { eprintln!("  {r}") }
+            for f in &t.os.files { eprintln!("  file {} {} bytes write {}", f.path, f.data.len(), f.write) }
+            if let Some(ta) = &t.taint { eprintln!("  label sets {} accesses {} decisions {}", ta.labels.sets.len(), ta.access.len(), ta.branches.len()) }
+            // which cells of memory hold something that came out of a file, and what they held before and after
+            if let Some(o) = get("--cells") {
+                let ta = t.taint.take().unwrap(); let mut o = std::io::BufWriter::new(std::fs::File::create(o).unwrap());
+                for (i, f) in t.os.files.iter().enumerate() { writeln!(o, "OPEN {i} {} {} {}", u8::from(f.write), f.data.len(), f.path).unwrap() }
+                for (at, l) in ta.written(&t.space) { let v: Vec<String> = ta.labels.list(l).iter().filter(|a| (**a & !label::VIA) >> 40 == 0x30).map(|a| format!("{a:x}")).collect(); if !v.is_empty() { let mut b = [0]; t.space.read(at, &mut b); let mut c = [0]; let old = w.read(at, &mut c); writeln!(o, "C {at:x} {} {} {}", b[0], if old { c[0] as i32 } else { -1 }, v.join(" ")).unwrap() } }
+                t.taint = Some(ta);
+            }
+            if let Some(o) = get("--mem") { let mut o = std::io::BufWriter::new(std::fs::File::create(o).unwrap()); for (at, b) in t.space.different() { writeln!(o, "{at:x} {b}").unwrap() } }
+            if let Some(o) = get("--out") { if t.taint.is_some() { dump(&t, &w, &o) } else { for (i, f) in t.os.files.iter().filter(|f| f.write).enumerate() { std::fs::write(format!("{o}.{i}"), &f.data).unwrap() } } }
+        }
+        // goes on from where a live thread stood (G and X lines of the copy) until nothing more is written for a while
+        "resume" => {
+            let mut c = sledgehammer_emu::cpu::Cpu::default();
+            if let Some(t) = &from { c.gpr = t.gpr; c.rip = t.rip; for i in 0..16 { c.xmm[i] = t.xmm[i] } c.set_flag_bits(t.flags & !0x100) } else {
+                let regs = |tag: &str| -> Vec<String> { std::fs::read_to_string(format!("{}.txt", a[1])).unwrap().lines().find(|l| l.starts_with(tag)).unwrap().split(' ').skip(1).map(str::to_string).collect() };
+                let g = regs("G "); for i in 0..16 { c.gpr[i] = h(&g[i]) } c.rip = h(&g[16]);
+                for (i, x) in regs("X ").iter().enumerate() { c.xmm[i] = u128::from_str_radix(x, 16).unwrap() }
+            }
+            let mut t = Trace::new(&w, true); t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0); let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
+            if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
+            let end = loop { let end = t.go(&mut c, 1_000_000, None, |_, _| {}); let now = (t.os.files.len(), t.os.files.iter().map(|f| f.written).sum::<usize>()); quiet = if now == last { quiet + 1 } else { 0 }; last = now; if end != sledgehammer_emu::frozen::End::Budget || quiet >= quiet_for || t.steps > 3_000_000_000 { break end } };
+            eprintln!("{end:?} {} after {} M instructions, {:?}", t.stopped, t.steps as f64 / 1e6, t1.elapsed());
+            for f in &t.os.files { eprintln!("  file {} {} bytes write {}", f.path, f.data.len(), f.write) }
+            for (n, k) in &t.given_up { eprintln!("  given up x{k}: {n}") }
+            if let Some(o) = get("--out") { dump(&t, &w, &o) }
+        }
+        "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),
+        c => panic!("{c}?"),
+    }
+    let _ = std::io::stdout().flush();
+}
+
+/// Calls every function of the game with the objects its callers hand to it, and lists those that open a file to write.
+/// Then runs each of those once more with provenance and counts how many different cells of the game it writes out.
+fn blind(w: &World<'_>, out: &str, budget: u64, skip: String) {
+    use sledgehammer_emu::frozen::{End, FastMap, FastSet};
+    use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, Mutex};
+    let t0 = std::time::Instant::now();
+    let wanted: FastSet<u64> = w.functions.iter().map(|f| f.start).collect();
+    let mut known: FastMap<u64, Vec<u64>> = FastMap::default();
+    for _ in 0..3 { let more = w.first_arguments(&wanted, &known); let mut n = 0; for (f, v) in more { let k = known.entry(f).or_default(); for a in v { if k.len() < 12 && !k.contains(&a) { k.push(a); n += 1 } } } if n == 0 { break } }
+    eprintln!("{:?}: arguments known for {} of {} functions", t0.elapsed(), known.len(), w.functions.len());
+    let calls = AtomicU64::new(0); let steps = AtomicU64::new(0); let hits = Mutex::new(vec![]); let returned = AtomicUsize::new(0);
+    let seen: Mutex<FastMap<u64, Vec<[u64; 4]>>> = Mutex::new(FastMap::default());
+    // round 1: arguments that the callers' code spells out. Round 2 and 3: arguments that were seen on the way.
+    let mut jobs: Vec<(u64, Vec<[u64; 4]>, bool)> = w.functions.iter().map(|f| match known.get(&f.start) { Some(k) => (f.start, k.iter().map(|a| [*a, 0, 0, 0]).collect(), true), None => (f.start, vec![[0; 4]], false) }).collect();
+    let mut tried: FastSet<(u64, [u64; 4])> = FastSet::default();
+    for round in 0..3 {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| { for _ in 0..2 { s.spawn(|| {
+            let mut t = Trace::new(w, false); t.until_open = true; t.max_away = 100_000; let mut mine: FastMap<u64, Vec<[u64; 4]>> = FastMap::default();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed); let Some((f, args, own)) = jobs.get(i) else { break };
+                let mut ok = false; let mut slow = 0;
+                for a in args {
+                    t.clear(); let mut c = t.start(*f, *a);
+                    let end = t.go(&mut c, budget, None, |to, c| { let k = mine.entry(to).or_default(); if k.len() < 4 { let v = [c.gpr[1], c.gpr[2], c.gpr[8], c.gpr[9]]; let scratch = |x: u64| x >> 40 == w.scratch_at() >> 40; if !v.iter().any(|x| scratch(*x)) && !k.iter().any(|q| q[0] == v[0]) { k.push(v) } } });
+                    calls.fetch_add(1, Ordering::Relaxed); steps.fetch_add(t.steps, Ordering::Relaxed); ok |= end == End::Returned;
+                    if let Some(x) = t.os.files.iter().find(|x| x.write) { hits.lock().unwrap().push((*f, *a, *own, x.path.clone(), t.steps)); break }
+                    if end == End::Budget { slow += 1; if slow > 2 { break } }
+                }
+                if ok && round == 0 { returned.fetch_add(1, Ordering::Relaxed); }
+            }
+            let mut all = seen.lock().unwrap(); for (f, v) in mine { let k = all.entry(f).or_default(); for a in v { if k.len() < 6 && !k.iter().any(|q| q[0] == a[0]) { k.push(a) } } }
+        }); } });
+        for (f, a, _) in &jobs { for a in a { tried.insert((*f, *a)); } }
+        let done: FastSet<u64> = hits.lock().unwrap().iter().map(|h| h.0).collect();
+        jobs = seen.lock().unwrap().iter().filter(|(f, _)| !done.contains(f)).map(|(f, v)| (*f, v.iter().filter(|a| !tried.contains(&(*f, **a))).copied().collect::<Vec<_>>(), false)).filter(|j| !j.1.is_empty()).collect();
+        eprintln!("{:?}: round {round}: {} calls, {} M instructions, {} open a file to write; {} functions with new arguments", t0.elapsed(), calls.load(Ordering::Relaxed), steps.load(Ordering::Relaxed) / 1_000_000, hits.lock().unwrap().len(), jobs.len());
+    }
+    let mut hits = hits.into_inner().unwrap(); hits.sort();
+    eprintln!("{:?}: {} calls, {} M instructions, {} functions returned at least once, {} open a file to write", t0.elapsed(), calls.load(Ordering::Relaxed), steps.load(Ordering::Relaxed) / 1_000_000, returned.load(Ordering::Relaxed), hits.len());
+    let mut o = std::io::BufWriter::new(std::fs::File::create(out).unwrap()); let mut rows = vec![];
+    for (f, a, own, path, _) in &hits {
+        if !skip.is_empty() && path.contains(&skip) { continue }
+        let mut t = Trace::new(w, true); let mut c = t.start(*f, *a); let end = t.go(&mut c, 60_000_000, None, |_, _| {});
+        let ta = t.taint.as_ref().unwrap(); let mut cells = std::collections::HashSet::new(); let mut objects = std::collections::HashSet::new(); let mut bytes = 0; let mut files = vec![];
+        for x in t.os.files.iter().filter(|x| x.write) { bytes += x.data.len(); files.push(x.path.rsplit(['/', '\\']).next().unwrap_or("").to_string());
+            for l in &x.labels { if *l == label::MANY { continue } for e in ta.labels.list(*l) { let e = e & !label::VIA; if w.region(e).is_some_and(|r| r.writable) && !w.is_library(e) { cells.insert(e & !3); if let Some(k) = ta.access.get(&e) { objects.insert(k.pointer); } } } } }
+        rows.push((cells.len(), objects.len(), bytes, *f - w.base, a[0], *own, end, t.steps, files.join(","))); files.clear();
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    for r in &rows { writeln!(o, "{:x} arg {:x} {} cells {} objects {} bytes {} {:?} steps {} files {}", r.3, r.4, if r.5 { "given" } else { "tried" }, r.0, r.1, r.2, r.6, r.7, r.8).unwrap() }
+    eprintln!("{:?}: done", t0.elapsed());
+}
