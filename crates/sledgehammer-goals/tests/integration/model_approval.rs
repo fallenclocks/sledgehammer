@@ -666,6 +666,30 @@ fn the_owner_reverts_a_model_approval() {
 }
 
 #[test]
+fn a_revert_that_cannot_be_recorded_changes_nothing_and_can_be_tried_again() {
+    let w = world();
+    semantic_lead(&w);
+    approve(&w, &Ask::default()).unwrap();
+
+    // The decisions file is full: it still reads, but takes no further line.
+    let path = w.project.join(APPROVALS_DIR).join(DECISIONS_FILE);
+    let records = fs::read_to_string(&path).unwrap();
+    let blank = "\n".repeat(16 * 1024 * 1024 - records.len());
+    fs::write(&path, format!("{records}{blank}")).unwrap();
+
+    let owner = Attestation::person("cli").unwrap();
+    let revert = || revert_model_approval(&w.project, GOAL, "It is the menu tick.", &owner);
+    let err = revert().unwrap_err();
+    assert!(err.contains("safety limit"), "{err}");
+    assert_eq!(status(&w), GoalStatus::Approved);
+
+    fs::write(&path, records).unwrap();
+    revert().unwrap();
+    assert_eq!(status(&w), GoalStatus::Held);
+    assert_eq!(lines(&w, DECISIONS_FILE), 2);
+}
+
+#[test]
 fn a_run_may_hold_only_an_approval_of_its_own() {
     const RUN: &str = "20261219T061530Z-01";
     const OTHER_RUN: &str = "20261219T061530Z-02";

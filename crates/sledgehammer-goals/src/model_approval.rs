@@ -682,6 +682,10 @@ pub fn hold_goal_as_owner(
 /// queue shows the revert. The Autopilot records the revert in its trust ledger first, which
 /// resets the game's clean runs to zero.
 ///
+/// The decision is written before the goal. The other way round, a decision that could not
+/// be written left a goal that is no longer Approved, so the revert could not be repeated,
+/// and an approval that reads as standing again on the next build.
+///
 /// # Errors
 /// `by` is not a `person:` label, the reason is outside 3 to 600 characters, no model
 /// approval of the goal stands ([`revertable_model_approval`]), or a file cannot be read or
@@ -702,7 +706,6 @@ pub fn revert_model_approval(
     let (mut catalog, _) = open_or_init_project(&project_canon)?;
     let state = revertable_in(&project_canon, &catalog, goal_id)?;
     catalog.hold_goal(goal_id, &format!("Reverted by the owner ({by}): {reason}"))?;
-    save_to_project(&project_canon, &catalog)?;
     let decision = ApprovalDecisionRecord {
         schema: DECISION_SCHEMA.to_owned(),
         request_id: state.request.id.clone(),
@@ -715,6 +718,7 @@ pub fn revert_model_approval(
         decided_by: by.to_string(),
     };
     append_jsonl_record(&project_canon, DECISIONS_FILE, &decision)?;
+    save_to_project(&project_canon, &catalog)?;
     let approval = state.approval();
     Ok((
         ModelApprovalRevert {
