@@ -297,3 +297,58 @@ fn leaves_reached_by_pointers_lea_and_jumps_are_indexed() {
     assert_eq!(leaves, vec![by_pointer, by_lea, chained, by_jump]);
     assert!(db.functions.iter().all(|f| f.rva != padding));
 }
+
+/// `mov rax, [rcx]` and then one indirect jump, for each of `jumps`: the leaves found.
+fn leaves_ending_in(jumps: &[&[u8]]) -> Vec<bool> {
+    let text_rva = section_rva(0);
+    let mut text = Blob::code(text_rva, 0x1000);
+    let starts: Vec<u32> = jumps
+        .iter()
+        .enumerate()
+        .map(|(i, jump)| {
+            let at = 0x100 + i * 0x20;
+            text.put(at, &[0xCC; 0x20]);
+            let start = text.put(at, &[0x48, 0x8B, 0x01]);
+            text.put(at + 3, jump);
+            start
+        })
+        .collect();
+    let exe = PeBuilder::new()
+        .section(".text", SCN_CODE, text.bytes)
+        .build_file();
+    let pe = PeImage::from_file_bytes(&exe).unwrap();
+    let scan = leaf::find(&pe, starts.iter().copied());
+    for f in &scan.functions {
+        let i = starts.iter().position(|&s| s == f.start).unwrap();
+        assert_eq!(f.end as usize, f.start as usize + 3 + jumps[i].len());
+    }
+    starts
+        .iter()
+        .map(|&s| scan.functions.iter().any(|f| f.start == s))
+        .collect()
+}
+
+#[test]
+fn a_jump_through_a_pointer_that_ends_a_function_keeps_the_leaf() {
+    let kept = leaves_ending_in(&[
+        &[0x48, 0xFF, 0x60, 0x08], // rex.w jmp [rax+8]: a virtual call at the end
+        &[0x48, 0xFF, 0xE0],       // rex.w jmp rax
+        &[0x49, 0xFF, 0xE0],       // rex.w jmp r8
+        &[0xF2, 0x48, 0xFF, 0xE0], // bnd rex.w jmp rax
+        &[0xFF, 0x25, 0x00, 0x10, 0x00, 0x00], // jmp [rip+1000h]: an import
+    ]);
+    assert_eq!(kept, [true; 5]);
+}
+
+/// Nothing says these leave the function: each could be a `switch` whose arms follow.
+#[test]
+fn a_jump_that_may_be_a_switch_still_rejects_the_leaf() {
+    let kept = leaves_ending_in(&[
+        &[0xFF, 0xE0],                               // jmp rax
+        &[0x41, 0xFF, 0xE0],                         // jmp r8: a REX prefix without W
+        &[0xFF, 0x60, 0x08],                         // jmp [rax+8]
+        &[0xFF, 0x24, 0xC8],                         // jmp [rax+rcx*8]
+        &[0x48, 0xFF, 0x2D, 0x00, 0x10, 0x00, 0x00], // jmp far [rip+1000h]
+    ]);
+    assert_eq!(kept, [false; 5]);
+}

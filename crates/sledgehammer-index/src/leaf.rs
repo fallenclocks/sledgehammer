@@ -12,13 +12,15 @@
 //! or a jump into it from a leaf already found (followed for a few rounds). Starts that an unwind
 //! range already covers are not leaves. Each candidate is then decoded along its own
 //! control flow, bounded by the next start anyone knows about, and kept only when
-//! every path ends in a `ret` or a jump to code outside it. A call, an indirect
-//! jump, an undecodable byte or a path that runs into the bound rejects it: a leaf
+//! every path ends in a `ret` or a jump to code outside it, through a pointer included
+//! when the jump is marked as the function's end. A call, any other indirect jump, an
+//! undecodable byte or a path that runs into the bound rejects it: a leaf
 //! cannot call (calling moves the stack pointer, which requires unwind data), and
 //! anything else this decoder cannot follow is not counted.
 
 use std::collections::BTreeSet;
 
+use iced_x86::{Code, Instruction};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
@@ -64,7 +66,7 @@ pub struct LeafScan {
     pub functions: Vec<LeafFunction>,
     /// Candidate starts outside unwind data that were considered.
     pub candidates: usize,
-    /// Rejected: a path calls, jumps through a register, or does something the
+    /// Rejected: a path calls, jumps through a register without leaving, or does something the
     /// decoder does not follow.
     pub rejected_flow: usize,
     /// Rejected: a path runs past the bound (the next known start, the end of the
@@ -204,6 +206,23 @@ fn scan_once(image: &PeImage<'_>, starts: &BTreeSet<u32>) -> Round {
     round
 }
 
+/// Whether `last` is an indirect jump that leaves the function, not one into a table of
+/// its own. A jump through one fixed pointer (an import, the control flow guard's check)
+/// has no table. For a jump through a register the Windows x64 convention asks compilers
+/// for a REX.W prefix, which changes nothing else, so that an unwinder can tell the end
+/// of a function from a `switch`.
+fn leaves_for_good(last: &Instruction, start: u32, bytes: &[u8]) -> bool {
+    if last.is_ip_rel_memory_operand() {
+        return last.code() == Code::Jmp_rm64;
+    }
+    // Other prefixes (`bnd`, `notrack`) stand before the REX one.
+    let at = usize::try_from(last.ip().saturating_sub(u64::from(start)));
+    let rex = at
+        .ok()
+        .and_then(|at| bytes.get(at..)?.iter().find(|b| !matches!(b, 0xF2 | 0x3E)));
+    last.code() == Code::Jmp_rm64 && rex.is_some_and(|b| b & 0xF8 == 0x48)
+}
+
 enum Reject {
     Flow,
     Bound,
@@ -255,6 +274,11 @@ fn decode_leaf(
             Exit::Return | Exit::Branch | Exit::Next => {}
             // A jump out of the leaf must land on code that is not part of it.
             Exit::Tail(target) if image.is_code(u64::from(target)) => tails.push(target),
+            Exit::Unresolved
+                if block
+                    .instructions
+                    .last()
+                    .is_some_and(|i| leaves_for_good(i, start, bytes)) => {}
             Exit::Gap => return Err(Reject::Bound),
             Exit::Call(_) | Exit::Tail(_) | Exit::Unresolved => return Err(Reject::Flow),
         }
