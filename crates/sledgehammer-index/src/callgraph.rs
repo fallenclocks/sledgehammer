@@ -163,9 +163,6 @@ impl CallGraph {
     /// data; a call from a leaf function without unwind data is skipped.
     #[must_use]
     pub fn build(image: &PeImage<'_>) -> Self {
-        let mut g = Self::default();
-        let mut info = InstructionInfoFactory::new();
-        let mut thunk_cache: HashMap<u32, Option<u32>> = HashMap::new();
         let iat_slots: HashSet<u32> = image
             .imports()
             .map(|t| t.slots.into_iter().map(|s| s.iat_rva).collect())
@@ -176,113 +173,123 @@ impl CallGraph {
                     .is_ok_and(|rva| iat_slots.contains(&rva))
         };
 
-        crate::decode::walk_with_invalid(
-            image,
-            |insn, owner| {
-                let Some(from) = owner else { return };
-                let flow = insn.flow_control();
-                if matches!(flow, FlowControl::Call | FlowControl::UnconditionalBranch)
-                    && insn.op0_kind() == OpKind::NearBranch64
-                {
-                    let Ok(raw_target) = u32::try_from(insn.near_branch_target()) else {
+        let parts = crate::decode::in_parts(image, |part| {
+            let mut g = Self::default();
+            let mut info = InstructionInfoFactory::new();
+            let mut thunk_cache: HashMap<u32, Option<u32>> = HashMap::new();
+            part.walk_with_invalid(
+                |insn, owner| {
+                    let Some(from) = owner else { return };
+                    let flow = insn.flow_control();
+                    if matches!(flow, FlowControl::Call | FlowControl::UnconditionalBranch)
+                        && insn.op0_kind() == OpKind::NearBranch64
+                    {
+                        let Ok(raw_target) = u32::try_from(insn.near_branch_target()) else {
+                            return;
+                        };
+                        // Collapse single-jump direct thunks into aliases of their real target (S-03).
+                        let resolved = resolve_direct_thunk(image, raw_target, &mut thunk_cache);
+                        if let Some(canon) = resolved {
+                            g.thunk_aliases.insert(raw_target, canon);
+                        }
+                        let target = resolved.unwrap_or(raw_target);
+                        let from_is_thunk =
+                            resolve_direct_thunk(image, from.0, &mut thunk_cache).is_some();
+                        if let Some(canon) = resolve_direct_thunk(image, from.0, &mut thunk_cache) {
+                            g.thunk_aliases.insert(from.0, canon);
+                        }
+                        let call = flow == FlowControl::Call && image.is_code(u64::from(target));
+                        // A jmp is a tail call when it lands on the start of another function (or a
+                        // collapsed thunk target outside the current unwind range).
+                        let tail = flow == FlowControl::UnconditionalBranch
+                            && target != from.0
+                            && ((image.function_start(target) == Some(Rva(target))
+                                && image.function_start(target)
+                                    != image.function_start(insn.ip() as u32))
+                                || (resolved.is_some()
+                                    && image.runtime_function_for(target).is_none()));
+                        if (call || tail) && !from_is_thunk {
+                            g.callees.entry(from.0).or_default().insert(target);
+                            g.callers.entry(target).or_default().insert(from.0);
+                        }
+                        // A jump or call-via-thunk to code that no unwind range covers leaves this
+                        // function for one without unwind data.
+                        if image.is_code(u64::from(target))
+                            && image.runtime_function_for(target).is_none()
+                            && (flow == FlowControl::UnconditionalBranch || resolved.is_some())
+                        {
+                            g.code_refs.insert(target);
+                        }
+                        return;
+                    }
+                    if flow == FlowControl::IndirectBranch && !is_iat_slot(insn) {
+                        g.computed_transfers.push(TransferSite {
+                            site_rva: insn.ip() as u32,
+                            function_rva: from.0,
+                        });
+                        return;
+                    }
+                    if flow == FlowControl::IndirectCall && !is_iat_slot(insn) {
+                        g.indirect_calls.push(TransferSite {
+                            site_rva: insn.ip() as u32,
+                            function_rva: from.0,
+                        });
+                        return;
+                    }
+                    if !insn.is_ip_rel_memory_operand() {
+                        return;
+                    }
+                    let Ok(target) = u32::try_from(insn.ip_rel_memory_address()) else {
                         return;
                     };
-                    // Collapse single-jump direct thunks into aliases of their real target (S-03).
-                    let resolved = resolve_direct_thunk(image, raw_target, &mut thunk_cache);
-                    if let Some(canon) = resolved {
-                        g.thunk_aliases.insert(raw_target, canon);
-                    }
-                    let target = resolved.unwrap_or(raw_target);
-                    let from_is_thunk =
-                        resolve_direct_thunk(image, from.0, &mut thunk_cache).is_some();
-                    if let Some(canon) = resolve_direct_thunk(image, from.0, &mut thunk_cache) {
-                        g.thunk_aliases.insert(from.0, canon);
-                    }
-                    let call = flow == FlowControl::Call && image.is_code(u64::from(target));
-                    // A jmp is a tail call when it lands on the start of another function (or a
-                    // collapsed thunk target outside the current unwind range).
-                    let tail = flow == FlowControl::UnconditionalBranch
-                        && target != from.0
-                        && ((image.function_start(target) == Some(Rva(target))
-                            && image.function_start(target)
-                                != image.function_start(insn.ip() as u32))
-                            || (resolved.is_some()
-                                && image.runtime_function_for(target).is_none()));
-                    if (call || tail) && !from_is_thunk {
-                        g.callees.entry(from.0).or_default().insert(target);
-                        g.callers.entry(target).or_default().insert(from.0);
-                    }
-                    // A jump or call-via-thunk to code that no unwind range covers leaves this
-                    // function for one without unwind data.
-                    if image.is_code(u64::from(target))
-                        && image.runtime_function_for(target).is_none()
-                        && (flow == FlowControl::UnconditionalBranch || resolved.is_some())
-                    {
+                    if insn.mnemonic() == Mnemonic::Lea && image.is_code(u64::from(target)) {
+                        let canon = resolve_direct_thunk(image, target, &mut thunk_cache);
+                        if let Some(real) = canon {
+                            g.thunk_aliases.insert(target, real);
+                            g.code_refs.insert(real);
+                        }
                         g.code_refs.insert(target);
+                        return;
                     }
-                    return;
-                }
-                if flow == FlowControl::IndirectBranch && !is_iat_slot(insn) {
-                    g.computed_transfers.push(TransferSite {
-                        site_rva: insn.ip() as u32,
-                        function_rva: from.0,
+                    // Writable data only: mutable state. Constants and strings in read-only
+                    // sections are not "globals".
+                    let data = image.section_for(u64::from(target)).is_some_and(|s| {
+                        !s.is_executable() && s.characteristics & SCN_MEM_WRITE != 0
                     });
-                    return;
-                }
-                if flow == FlowControl::IndirectCall && !is_iat_slot(insn) {
-                    g.indirect_calls.push(TransferSite {
-                        site_rva: insn.ip() as u32,
-                        function_rva: from.0,
-                    });
-                    return;
-                }
-                if !insn.is_ip_rel_memory_operand() {
-                    return;
-                }
-                let Ok(target) = u32::try_from(insn.ip_rel_memory_address()) else {
-                    return;
-                };
-                if insn.mnemonic() == Mnemonic::Lea && image.is_code(u64::from(target)) {
-                    let canon = resolve_direct_thunk(image, target, &mut thunk_cache);
-                    if let Some(real) = canon {
-                        g.thunk_aliases.insert(target, real);
-                        g.code_refs.insert(real);
+                    if !data {
+                        return;
                     }
-                    g.code_refs.insert(target);
-                    return;
-                }
-                // Writable data only: mutable state. Constants and strings in read-only
-                // sections are not "globals".
-                let data = image
-                    .section_for(u64::from(target))
-                    .is_some_and(|s| !s.is_executable() && s.characteristics & SCN_MEM_WRITE != 0);
-                if !data {
-                    return;
-                }
-                g.globals.entry(from.0).or_default().insert(target);
-                g.users.entry(target).or_default().insert(from.0);
-                if insn.mnemonic() == Mnemonic::Lea {
-                    return;
-                }
-                let writes = info.info(insn).used_memory().iter().any(|m| {
-                    matches!(
-                        m.access(),
-                        OpAccess::Write
-                            | OpAccess::CondWrite
-                            | OpAccess::ReadWrite
-                            | OpAccess::ReadCondWrite
-                    )
-                });
-                if writes {
-                    g.writes.entry(from.0).or_default().insert(target);
-                }
-            },
-            |start, end, owner| {
-                if owner.is_some() {
-                    g.undecodable_ranges.push((start, end));
-                }
-            },
-        );
+                    g.globals.entry(from.0).or_default().insert(target);
+                    g.users.entry(target).or_default().insert(from.0);
+                    if insn.mnemonic() == Mnemonic::Lea {
+                        return;
+                    }
+                    let writes = info.info(insn).used_memory().iter().any(|m| {
+                        matches!(
+                            m.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        )
+                    });
+                    if writes {
+                        g.writes.entry(from.0).or_default().insert(target);
+                    }
+                },
+                |start, end, owner| {
+                    if owner.is_some() {
+                        g.undecodable_ranges.push((start, end));
+                    }
+                },
+            );
+            g
+        });
+        let mut parts = parts.into_iter();
+        let mut g = parts.next().unwrap_or_default();
+        for part in parts {
+            g.absorb(part);
+        }
         g.computed_transfers.sort_unstable();
         g.computed_transfers.dedup();
         g.indirect_calls.sort_unstable();
@@ -290,6 +297,26 @@ impl CallGraph {
         g.undecodable_ranges.sort_unstable();
         g.undecodable_ranges.dedup();
         g
+    }
+
+    /// Adds what another part of the same image's code showed.
+    fn absorb(&mut self, part: Self) {
+        for (into, from) in [
+            (&mut self.callees, part.callees),
+            (&mut self.callers, part.callers),
+            (&mut self.globals, part.globals),
+            (&mut self.users, part.users),
+            (&mut self.writes, part.writes),
+        ] {
+            for (key, set) in from {
+                into.entry(key).or_default().extend(set);
+            }
+        }
+        self.code_refs.extend(part.code_refs);
+        self.thunk_aliases.extend(part.thunk_aliases);
+        self.computed_transfers.extend(part.computed_transfers);
+        self.indirect_calls.extend(part.indirect_calls);
+        self.undecodable_ranges.extend(part.undecodable_ranges);
     }
 
     /// Direct single-jump thunks collapsed during [`Self::build`] (`thunk_rva -> target_rva`).

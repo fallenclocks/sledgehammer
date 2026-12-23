@@ -181,100 +181,105 @@ pub fn discover_static_vtables(
     // Pass 1: find all `lea reg, [rip + rdata_rva]` followed by `mov [obj_reg + off], reg`
     // within the same basic block of a function.
     let boundaries = crate::decode::branch_targets(image);
-    let mut reg_rdata: [Option<u32>; 16] = [None; 16];
-    let mut previous: Option<(u64, Option<Rva>)> = None;
-    let mut stores: Vec<VtableStoreObs> = Vec::new();
+    let parts = crate::decode::in_parts(image, |part| {
+        let mut reg_rdata: [Option<u32>; 16] = [None; 16];
+        let mut previous: Option<(u64, Option<Rva>)> = None;
+        let mut stores: Vec<VtableStoreObs> = Vec::new();
 
-    crate::decode::walk(image, |insn: &Instruction, owner| {
-        if previous != Some((insn.ip(), owner)) || boundaries.contains(&(owner, insn.ip())) {
-            reg_rdata = [None; 16];
-        }
-        previous = Some((insn.next_ip(), owner));
-
-        let Some(from) = owner else {
-            return;
-        };
-
-        match insn.flow_control() {
-            FlowControl::Next => {}
-            FlowControl::Call | FlowControl::IndirectCall => {
-                // Volatile registers clobbered across calls.
-                for idx in [0usize, 1, 2, 8, 9, 10, 11] {
-                    reg_rdata[idx] = None;
-                }
-                return;
-            }
-            _ => {
+        part.walk(|insn: &Instruction, owner| {
+            if previous != Some((insn.ip(), owner)) || boundaries.contains(&(owner, insn.ip())) {
                 reg_rdata = [None; 16];
-                return;
             }
-        }
+            previous = Some((insn.next_ip(), owner));
 
-        match insn.mnemonic() {
-            Mnemonic::Lea if insn.op0_kind() == OpKind::Register => {
-                if let Some(dst) = gpr_slot(insn.op0_register()) {
-                    if insn.is_ip_rel_memory_operand() {
-                        let target = u32::try_from(insn.ip_rel_memory_address()).ok();
-                        reg_rdata[dst] = target.filter(|&r| {
-                            r % 8 == 0
-                                && is_readonly_data(image, r)
-                                && read_code_pointer_at(image, r).is_some_and(|t| {
-                                    is_valid_vtable_slot_target(image, t, &known_starts)
-                                })
-                        });
-                    } else {
-                        reg_rdata[dst] = None;
+            let Some(from) = owner else {
+                return;
+            };
+
+            match insn.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    // Volatile registers clobbered across calls.
+                    for idx in [0usize, 1, 2, 8, 9, 10, 11] {
+                        reg_rdata[idx] = None;
+                    }
+                    return;
+                }
+                _ => {
+                    reg_rdata = [None; 16];
+                    return;
+                }
+            }
+
+            match insn.mnemonic() {
+                Mnemonic::Lea if insn.op0_kind() == OpKind::Register => {
+                    if let Some(dst) = gpr_slot(insn.op0_register()) {
+                        if insn.is_ip_rel_memory_operand() {
+                            let target = u32::try_from(insn.ip_rel_memory_address()).ok();
+                            reg_rdata[dst] = target.filter(|&r| {
+                                r % 8 == 0
+                                    && is_readonly_data(image, r)
+                                    && read_code_pointer_at(image, r).is_some_and(|t| {
+                                        is_valid_vtable_slot_target(image, t, &known_starts)
+                                    })
+                            });
+                        } else {
+                            reg_rdata[dst] = None;
+                        }
                     }
                 }
-            }
-            Mnemonic::Mov
-                if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register =>
-            {
-                if let (Some(dst), Some(src)) =
-                    (gpr_slot(insn.op0_register()), gpr_slot(insn.op1_register()))
+                Mnemonic::Mov
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Register =>
                 {
-                    reg_rdata[dst] = reg_rdata[src];
+                    if let (Some(dst), Some(src)) =
+                        (gpr_slot(insn.op0_register()), gpr_slot(insn.op1_register()))
+                    {
+                        reg_rdata[dst] = reg_rdata[src];
+                    }
                 }
-            }
-            Mnemonic::Mov
-                if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register =>
-            {
-                if let Some(src) = gpr_slot(insn.op1_register()) {
-                    if let Some(vt_rva) = reg_rdata[src] {
-                        let base = insn.memory_base().full_register();
-                        let index = insn.memory_index();
-                        if !insn.is_ip_rel_memory_operand()
-                            && base != Register::None
-                            && base != Register::RSP
-                            && index == Register::None
-                        {
-                            let disp = insn.memory_displacement64() as i64;
-                            if disp >= 0
-                                && disp <= i64::from(MAX_VTABLE_STORE_OFFSET)
-                                && disp % 8 == 0
+                Mnemonic::Mov
+                    if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register =>
+                {
+                    if let Some(src) = gpr_slot(insn.op1_register()) {
+                        if let Some(vt_rva) = reg_rdata[src] {
+                            let base = insn.memory_base().full_register();
+                            let index = insn.memory_index();
+                            if !insn.is_ip_rel_memory_operand()
+                                && base != Register::None
+                                && base != Register::RSP
+                                && index == Register::None
                             {
-                                stores.push(VtableStoreObs {
-                                    function_rva: from.0,
-                                    insn_rva: insn.ip() as u32,
-                                    base_reg: base,
-                                    offset: disp as u32,
-                                    vtable_rva: vt_rva,
-                                });
+                                let disp = insn.memory_displacement64() as i64;
+                                if disp >= 0
+                                    && disp <= i64::from(MAX_VTABLE_STORE_OFFSET)
+                                    && disp % 8 == 0
+                                {
+                                    stores.push(VtableStoreObs {
+                                        function_rva: from.0,
+                                        insn_rva: insn.ip() as u32,
+                                        base_reg: base,
+                                        offset: disp as u32,
+                                        vtable_rva: vt_rva,
+                                    });
+                                }
                             }
                         }
                     }
                 }
-            }
-            _ => {
-                // Any other write to op0 register invalidates its tracked rdata pointer.
-                if insn.op_count() > 0 && insn.op0_kind() == OpKind::Register {
-                    if let Some(dst) = gpr_slot(insn.op0_register()) {
-                        reg_rdata[dst] = None;
+                _ => {
+                    // Any other write to op0 register invalidates its tracked rdata pointer.
+                    if insn.op_count() > 0 && insn.op0_kind() == OpKind::Register {
+                        if let Some(dst) = gpr_slot(insn.op0_register()) {
+                            reg_rdata[dst] = None;
+                        }
                     }
                 }
             }
-        }
+        });
+        stores
     });
+    let stores: Vec<VtableStoreObs> = parts.into_iter().flatten().collect();
 
     // Candidate vtable starts: every rdata address stored into an object.
     let vtable_starts: BTreeSet<u32> = stores.iter().map(|s| s.vtable_rva).collect();
