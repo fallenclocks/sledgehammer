@@ -249,6 +249,11 @@ impl Cpu {
 
     /// Runs one instruction, or one round of a repeated string instruction.
     pub fn step<M: Memory>(&mut self, ins: &Instruction, mem: &mut M) -> Step {
+        // AVX-512 has registers and masks that this interpreter does not hold.
+        let encoding = ins.code().encoding();
+        if !matches!(encoding, EncodingKind::Legacy | EncodingKind::VEX) {
+            return Err(Stop::Unsupported);
+        }
         let next = ins.next_ip();
         self.rip = next;
         let m = ins.mnemonic();

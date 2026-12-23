@@ -336,7 +336,7 @@ fn vector_op(m: Mnemonic, a: u128, b: u128) -> Option<u128> {
         Mnemonic::Pmuldq => lanes(a, b, 8, |x, y| {
             sign_extend(x, 4).wrapping_mul(sign_extend(y, 4)) as u64
         }),
-        Mnemonic::Pmulhrsw => signed(2, |x, y| ((x * y >> 14) + 1) >> 1),
+        Mnemonic::Pmulhrsw => signed(2, |x, y| (((x * y) >> 14) + 1) >> 1),
         Mnemonic::Pmaddubsw => lanes(a, b, 2, |x, y| {
             let part = |s: u32| (x >> s & 0xFF) as i64 * sign_extend(y >> s, 1);
             (part(0) + part(8)).clamp(-32768, 32767) as u64

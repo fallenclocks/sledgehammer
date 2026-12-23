@@ -732,6 +732,7 @@ dependencies = [
  "sha2 0.11.3",
  "sledgehammer-abi",
  "sledgehammer-diff",
+ "sledgehammer-emu",
  "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-rt",
@@ -745,6 +746,10 @@ name = "sledgehammer-emu"
 version = "0.0.0"
 dependencies = [
  "iced-x86",
+ "sledgehammer-gate",
+ "sledgehammer-index",
+ "sledgehammer-scan",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

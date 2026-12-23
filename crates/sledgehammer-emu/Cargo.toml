@@ -12,7 +12,27 @@ publish.workspace = true
 ships = "developer"
 
 [dependencies]
+sledgehammer-index = { path = "../sledgehammer-index" }
+sledgehammer-scan = { path = "../sledgehammer-scan" }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[target.'cfg(windows)'.dependencies]
+sledgehammer-gate = { path = "../sledgehammer-gate" }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ProcessSnapshotting",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "encoder", "code_asm", "instr_info"] }
+sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 
 [lints]
 workspace = true

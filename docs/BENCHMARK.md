@@ -312,7 +312,7 @@ Limits:
 
 - The thresholds, the 16-byte minimum and the rule that half of all observations must agree were chosen while looking at the first ten pairs. The last three (marked "not used for tuning") were scored once, after the code was final.
 - No game was measured. Packed or encrypted code gives the interpreter nothing to run.
-- AVX, x87 and exceptions are not interpreted; a run stops there and only what came before counts.
+- AVX-512, x87 and exceptions are not interpreted; a run stops there and only what came before counts. AVX, AVX2 and FMA were added after these measurements. On eight of the pairs (81,300 correct, 898 wrong) they changed no count except two more pairs the public symbols cannot score, since these programs are built for processors without AVX.
 - `match-builds` takes about twice as long: 9 to 12 seconds instead of 4 to 6 on the DXC pairs (4 cores).
 
 In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally exercises the complete clean-room `Build 1 -> Build 2` release lifecycle on synthetic x64 PEs: moved functions, single-signature `FieldInsn` survival across a `disp8 (0x74) -> disp32 (0x90)` shift, fail-closed `Held` tombstone for a rewritten function, `match-builds --calibrate` (`0` exact disagreements), multi-road `patch-diff`, and `goals export --release 2 --parent` verified with `Package::open` + `Package::open_parent`.
