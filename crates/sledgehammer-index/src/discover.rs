@@ -1389,11 +1389,26 @@ pub fn find_field_disp(image: &PeImage<'_>, insn: Rva, field_offset: u32) -> Opt
 /// at byte offset `field_offset` (seen in a disassembler or in [`grep_strings`] output).
 /// The pattern wildcards the displacement and moving operands, starts at the
 /// instruction or up to 32 bytes before it, and must resolve back to `field_offset`.
+///
+/// The offsets of other fields are wildcards too, and an instruction that only they tell
+/// apart is refused. Code that does the same to one member after another (a constructor,
+/// for example) is like that: when an update inserts a member, the old offsets are found
+/// again at the member before, and the signature returns that one.
 pub fn propose_field_signature(
     image: &PeImage<'_>,
     insn: Rva,
     field_offset: u32,
 ) -> Result<Signature, String> {
+    field_signature_graded(image, insn, field_offset).map(|(sig, _)| sig)
+}
+
+/// Like [`propose_field_signature`], and says whether the pattern has a look-alike. One
+/// without is preferred.
+fn field_signature_graded(
+    image: &PeImage<'_>,
+    insn: Rva,
+    field_offset: u32,
+) -> Result<(Signature, bool), String> {
     if !image.is_code(u64::from(insn.0)) {
         return Err(format!("{insn} is not in an executable section"));
     }
@@ -1401,6 +1416,7 @@ pub fn propose_field_signature(
         format!("the instruction at {insn} has no displacement equal to 0x{field_offset:X}")
     })?;
     let mut last = String::from("no bytes at the instruction");
+    let mut fallback = None;
     for back in instructions_before(image, insn) {
         let start = insn.0 - back;
         for len in PATTERN_LENGTHS {
@@ -1412,8 +1428,12 @@ pub fn propose_field_signature(
                 .map(str::to_owned)
                 .collect();
             let first = (back + u32::from(disp_at)) as usize;
-            for p in parts.iter_mut().skip(first).take(usize::from(size)) {
-                *p = "??".to_owned();
+            let mut offsets = field_displacements(code);
+            offsets.push((first, size));
+            for (at, n) in offsets {
+                for p in parts.iter_mut().skip(at).take(usize::from(n)) {
+                    "??".clone_into(p);
+                }
             }
             while parts.last().is_some_and(|p| p == "??") {
                 parts.pop();
@@ -1437,20 +1457,153 @@ pub fn propose_field_signature(
                 }
             };
             match sig.resolve(image) {
-                Ok(v) if v.0 == field_offset => return Ok(sig),
+                Ok(v) if v.0 == field_offset => {
+                    let Signature::FieldDisp {
+                        pattern: Some(pattern),
+                        ..
+                    } = &sig
+                    else {
+                        continue;
+                    };
+                    if !has_lookalike(image, pattern, Rva(start)) {
+                        return Ok((sig, false));
+                    }
+                    fallback.get_or_insert((sig, true));
+                }
                 Ok(v) => last = format!("pattern resolved to offset {v}"),
                 Err(e) => last = e.to_string(),
             }
         }
     }
-    Err(format!("no unique field signature: {last}"))
+    fallback.ok_or_else(|| {
+        format!("no unique field signature without the offsets of other fields: {last}")
+    })
+}
+
+/// Where `code` holds the offset of a field: `(position, size)` of the displacement of every
+/// memory operand with a base register other than RSP.
+fn field_displacements(code: &[u8]) -> Vec<(usize, u8)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        let Some(insn) = decode_insn(&code[i..]) else {
+            i += 1;
+            continue;
+        };
+        if let Some(m) = insn.memory {
+            if m.disp_size > 0 && m.base_reg.is_some_and(|r| r != 4) {
+                out.push((i + usize::from(m.disp_offset), m.disp_size));
+            }
+        }
+        i += usize::from(insn.len);
+    }
+    out
+}
+
+/// Proposes two `field_disp` signatures for the field at byte offset `field_offset`, so
+/// that an update that sends one of them to another field makes the anchor refuse instead
+/// of returning the wrong offset.
+///
+/// The first is what [`propose_field_signature`] gives for `insn`. The second comes from
+/// `also`: other instructions that the caller says read the same field, best from another
+/// function. The first one that gives a working signature is used. When `also` is empty,
+/// another instruction of the same function with the same displacement and base register is
+/// looked for. That is a guess, and a wrong one can only make the anchor refuse.
+///
+/// The strings are notes for the user. Without a second signature there is one proposal and
+/// a note that asks for another instruction.
+pub fn propose_field_signatures(
+    image: &PeImage<'_>,
+    insn: Rva,
+    field_offset: u32,
+    also: &[Rva],
+) -> Result<(Vec<Proposal>, Vec<String>), String> {
+    let (first, lookalike) = field_signature_graded(image, insn, field_offset)?;
+    let taken = field_pattern_span(image, &first);
+    let mut notes = Vec::new();
+    if lookalike {
+        notes.push(LOOKALIKE_NOTE.to_owned());
+    }
+    let mut second = None;
+    for &other in also {
+        if other == insn {
+            notes.push(format!("{other} is the instruction that was already used"));
+            continue;
+        }
+        match propose_field_signature(image, other, field_offset) {
+            Ok(sig) => {
+                second = Some((sig, other));
+                break;
+            }
+            Err(e) => notes.push(format!("{other}: {e}")),
+        }
+    }
+    if also.is_empty() {
+        second = same_field_in_function(image, insn, field_offset)
+            .into_iter()
+            .filter(|at| taken.as_ref().is_none_or(|t| !t.contains(&at.0)))
+            .find_map(|at| Some((propose_field_signature(image, at, field_offset).ok()?, at)));
+    }
+    let proposal = |signature, at: Rva| Proposal {
+        signature,
+        note: format!("displacement of the instruction at {at}"),
+    };
+    let mut proposals = vec![proposal(first, insn)];
+    match second {
+        Some((sig, at)) => proposals.push(proposal(sig, at)),
+        None => notes.push(
+            "only one signature was found, so nothing checks it after a game update: name another instruction that reads the same field, best in another function"
+                .to_owned(),
+        ),
+    }
+    Ok((proposals, notes))
+}
+
+/// The code that the pattern of a `field_disp` signature covers.
+fn field_pattern_span(image: &PeImage<'_>, sig: &Signature) -> Option<std::ops::Range<u32>> {
+    let Signature::FieldDisp {
+        pattern: Some(pattern),
+        ..
+    } = sig
+    else {
+        return None;
+    };
+    let at = sig.code_anchor(image)?.ok()?.0;
+    Some(at..at + pattern.len() as u32)
+}
+
+/// Other instructions of the function around `insn` with its displacement and base register.
+fn same_field_in_function(image: &PeImage<'_>, insn: Rva, field_offset: u32) -> Vec<Rva> {
+    let operand = |at: u32| decode_insn(code_at(image, at)?)?.memory;
+    let Some(base) = operand(insn.0).and_then(|m| m.base_reg) else {
+        return Vec::new();
+    };
+    let Some(start) = image.function_start(insn.0) else {
+        return Vec::new();
+    };
+    image
+        .function_ranges(start)
+        .into_iter()
+        .flat_map(|r| {
+            instruction_starts(image, r.begin, r.end)
+                .into_iter()
+                .map(move |s| r.begin + s)
+        })
+        .filter(|&at| at != insn.0)
+        .filter(|&at| {
+            operand(at).is_some_and(|m| m.base_reg == Some(base) && m.disp as u32 == field_offset)
+        })
+        .map(Rva)
+        .collect()
 }
 
 #[cfg(test)]
 mod field_tests {
     use super::*;
+    use sledgehammer_scan::anchor::{Anchor, TargetKind};
     use sledgehammer_scan::mock_world::MockWorld;
-    use sledgehammer_scan::testing::section_rva;
+    use sledgehammer_scan::resolver::scan_anchor;
+    use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
 
     #[test]
     fn proposes_signatures_that_survive_a_field_move() {
@@ -1474,6 +1627,141 @@ mod field_tests {
             Some((2, 1))
         );
         assert!(propose_field_signature(&image, insn, 0x999).is_err());
+    }
+
+    /// `.text` with functions at 0x40, 0xC0 and so on, each with unwind data.
+    fn image_file(functions: &[Vec<u8>]) -> Vec<u8> {
+        let mut text = Blob::code(section_rva(0), 0x1000);
+        let mut rdata = Blob::data(section_rva(1), 0x100);
+        rdata.put(0, &[1, 0, 0, 0]);
+        let mut pdata = Blob::data(section_rva(2), 0x200);
+        for (k, code) in functions.iter().enumerate() {
+            let start = text.put(0x40 + k * 0x80, code);
+            pdata.put_u32(k * 12, start);
+            pdata.put_u32(k * 12 + 4, start + code.len() as u32);
+            pdata.put_u32(k * 12 + 8, section_rva(1));
+        }
+        PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .section(".pdata", SCN_RDATA, pdata.bytes)
+            .data_directory(3, section_rva(2), functions.len() as u32 * 12)
+            .build_file()
+    }
+
+    fn insn(function: u32, at: u32) -> Rva {
+        Rva(section_rva(0) + 0x40 + function * 0x80 + at)
+    }
+
+    /// `mov eax, [rcx+field]`, then code that no other test function has.
+    fn read(field: u32, mark: u32) -> Vec<u8> {
+        let mut code = vec![0x8B, 0x81];
+        code.extend(field.to_le_bytes());
+        code.push(0xBA);
+        code.extend(mark.to_le_bytes());
+        code.extend([0x0F, 0xAF, 0xC2, 0x05]);
+        code.extend((!mark).to_le_bytes());
+        code
+    }
+
+    fn anchor(proposals: &[Proposal]) -> Anchor {
+        let signatures = proposals.iter().map(|p| p.signature.clone()).collect();
+        Anchor::new(TargetKind::FieldOffset, signatures)
+    }
+
+    const RET: [u8; 1] = [0xC3];
+    const FIRST: u32 = 0x1122_3344;
+    const SECOND: u32 = 0x5566_7788;
+
+    #[test]
+    fn a_second_reader_checks_the_first() {
+        let two = |a: u32, b: u32| {
+            image_file(&[
+                [read(a, FIRST), RET.to_vec()].concat(),
+                [read(b, SECOND), RET.to_vec()].concat(),
+            ])
+        };
+        let file = two(0x130, 0x130);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        // The first `also` has no such displacement: it is reported and the next one used.
+        let also = [insn(1, 6), insn(1, 0)];
+        let (proposals, notes) =
+            propose_field_signatures(&image, insn(0, 0), 0x130, &also).unwrap();
+        assert_eq!(proposals.len(), 2, "{notes:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            proposals[0].signature,
+            propose_field_signature(&image, insn(0, 0), 0x130).unwrap()
+        );
+
+        // Both agree after the field moved.
+        let file = two(0x148, 0x148);
+        let moved = PeImage::from_file_bytes(&file).unwrap();
+        let found = scan_anchor(&moved, &anchor(&proposals)).unwrap();
+        assert_eq!(found.rva, Rva(0x148));
+
+        // It moved in only one of the two places: refuse, whichever is right.
+        for (a, b) in [(0x148, 0x130), (0x130, 0x148)] {
+            let file = two(a, b);
+            let split = PeImage::from_file_bytes(&file).unwrap();
+            assert!(scan_anchor(&split, &anchor(&proposals)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_second_reader_is_looked_for_in_the_same_function() {
+        // The second read is far enough away that the first pattern does not cover it. A
+        // read of the same offset through another register is something else.
+        let mut other_base = read(0x130, 0x0102_0304);
+        other_base[1] = 0x82;
+        let body = [
+            read(0x130, FIRST),
+            other_base,
+            read(0x130, SECOND),
+            RET.to_vec(),
+        ]
+        .concat();
+        let file = image_file(&[body, [read(0x40, 9), RET.to_vec()].concat()]);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let (proposals, notes) = propose_field_signatures(&image, insn(0, 0), 0x130, &[]).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(proposals.len(), 2);
+        let at = proposals[1].signature.code_anchor(&image).unwrap().unwrap();
+        let Signature::FieldDisp { offset, .. } = &proposals[1].signature else {
+            panic!("{proposals:?}")
+        };
+        assert_eq!(at.0 + *offset as u32, insn(0, 38).0);
+    }
+
+    #[test]
+    fn asks_for_another_instruction_when_there_is_no_second_reader() {
+        let file = image_file(&[[read(0x130, FIRST), RET.to_vec()].concat()]);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        for also in [&[][..], &[insn(0, 0)][..]] {
+            let (proposals, notes) =
+                propose_field_signatures(&image, insn(0, 0), 0x130, also).unwrap();
+            assert_eq!(proposals.len(), 1);
+            assert!(notes.last().unwrap().contains("name another instruction"));
+        }
+    }
+
+    #[test]
+    fn refuses_a_pattern_that_only_other_field_offsets_make_unique() {
+        // A constructor that clears one member after another. With a member inserted in
+        // front, the bytes that cleared one member now clear the one after it.
+        let clear = |from: u32| {
+            let mut code = vec![0x48, 0x8B, 0xD9];
+            for k in 0..32 {
+                code.extend([0x48, 0x89, 0x83]);
+                code.extend((from + k * 8).to_le_bytes());
+            }
+            code.push(0xC3);
+            code
+        };
+        let file = image_file(&[clear(0x200)]);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let err = propose_field_signature(&image, insn(0, 3 + 7 * 7), 0x238).unwrap_err();
+        assert!(err.contains("without the offsets of other fields"), "{err}");
     }
 }
 
