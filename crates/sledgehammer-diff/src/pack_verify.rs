@@ -10,7 +10,8 @@
 //!
 //! A recipe that passes the first three on one build is `single_build`. With older
 //! builds that pass too it is `backtested(n)`, `n` counting every build that passed.
-//! A failure is `rejected` with the reason.
+//! A failure is `rejected` with the reason. A program given more than once, by the hash of
+//! its file, counts once.
 //!
 //! A `loaded_image` walk is read in the running game by the live link
 //! (`live_pack_run`), which runs it twice and keeps the rows only when both reads
@@ -115,11 +116,11 @@ pub struct RecipeVerify {
     pub verdict: Verdict,
     /// Rows on this build, when it ran.
     pub rows: usize,
-    /// Controls tried.
+    /// Different controls tried.
     pub controls_run: usize,
     /// Controls that produced output (should be zero).
     pub controls_with_output: usize,
-    /// Older builds tried.
+    /// Different older builds tried.
     pub older_run: usize,
     /// Older builds where it produced output.
     pub older_passed: usize,
@@ -197,6 +198,14 @@ fn agree(old: &Rows, new: &Rows, report: &MatchReport) -> Agreement {
     out
 }
 
+/// `true` for each of `builds` whose file is not in `seen` yet, and adds it.
+fn first_seen(builds: &[Build<'_, '_>], seen: &mut BTreeSet<String>) -> Vec<bool> {
+    builds
+        .iter()
+        .map(|b| seen.insert(b.sha256.to_ascii_lowercase()))
+        .collect()
+}
+
 /// Verifies one recipe.
 ///
 /// `carried` pairs an index into `older` with the `match-builds` report from that
@@ -235,18 +244,20 @@ pub fn verify_recipe(
         Err(e) => return reject(out, format!("invariants: {e}")),
     };
     out.rows = first.rows.len();
-    out.controls_run = controls.len();
+    let mut seen = BTreeSet::from([current.sha256.to_ascii_lowercase()]);
+    let new_older = first_seen(older, &mut seen);
+    let new_controls = first_seen(controls, &mut seen);
+    out.controls_run = new_controls.iter().filter(|new| **new).count();
     out.controls_with_output = controls
         .iter()
-        .filter(|c| run_recipe(recipe, c.image, c.catalog).is_ok())
+        .zip(&new_controls)
+        .filter(|(c, new)| **new && run_recipe(recipe, c.image, c.catalog).is_ok())
         .count();
-    if controls.len() < MIN_CONTROLS {
+    if out.controls_run < MIN_CONTROLS {
+        let n = out.controls_run;
         return reject(
             out,
-            format!(
-                "controls: {} run, at least {MIN_CONTROLS} needed",
-                controls.len()
-            ),
+            format!("controls: {n} different program(s) run, at least {MIN_CONTROLS} needed"),
         );
     }
     if out.controls_with_output > 0 {
@@ -265,23 +276,18 @@ pub fn verify_recipe(
             _ => return reject(out, "repeat: a second read gave different rows".into()),
         }
     }
-    out.older_run = older.len();
+    out.older_run = new_older.iter().filter(|new| **new).count();
     let mut older_rows = Vec::with_capacity(older.len());
-    for build in older {
+    for (build, new) in older.iter().zip(&new_older) {
         let rows = build.rows(recipe).and_then(Result::ok);
-        if rows.is_some() {
-            out.older_passed += 1;
-        }
+        out.older_passed += usize::from(*new && rows.is_some());
         older_rows.push(rows);
     }
-    if out.older_passed < older.len() {
-        let failed = older.len() - out.older_passed;
+    if out.older_passed < out.older_run {
+        let (run, failed) = (out.older_run, out.older_run - out.older_passed);
         return reject(
             out,
-            format!(
-                "backtest: no output on {failed} of {} older build(s)",
-                older.len()
-            ),
+            format!("backtest: no output on {failed} of {run} older build(s)"),
         );
     }
     if let Some((i, report)) = carried {
@@ -289,9 +295,9 @@ pub fn verify_recipe(
             out.agreement = Some(agree(old, &first, report));
         }
     }
-    if !older.is_empty() {
+    if out.older_run > 0 {
         out.verdict = Verdict::Backtested {
-            builds: u32::try_from(older.len() + 1).unwrap_or(u32::MAX),
+            builds: u32::try_from(out.older_run + 1).unwrap_or(u32::MAX),
         };
     }
     out
@@ -452,6 +458,16 @@ mod tests {
         Owned { file }
     }
 
+    impl Build<'_, '_> {
+        /// The same build once more.
+        fn same(&self) -> Self {
+            Self {
+                sha256: self.sha256.clone(),
+                ..*self
+            }
+        }
+    }
+
     /// Parses and harvests each file, then calls `f` with the builds.
     fn with_builds<R>(files: &[Owned], f: impl FnOnce(&[Build<'_, '_>]) -> R) -> R {
         let images: Vec<PeImage<'_>> = files
@@ -523,7 +539,9 @@ mod tests {
     #[test]
     fn too_few_controls_and_a_failed_backtest_reject() {
         let pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
-        let (files, _, _) = fixture();
+        let (mut files, _, _) = fixture();
+        let lacking = named_build(0x40, &[0x7777_7777, 0x8888_8888], "another program").0;
+        files.push(owned(lacking));
         with_builds(&files, |b| {
             let few = verify_recipe(&pack.recipes[0], &b[0], &[], &b[2..4], None);
             assert!(
@@ -532,10 +550,37 @@ mod tests {
             let single = verify_recipe(&pack.recipes[0], &b[0], &[], &b[2..5], None);
             assert_eq!(single.verdict, Verdict::SingleBuild);
             // An "older build" that lacks the table.
-            let backtest = verify_recipe(&pack.recipes[0], &b[0], &b[3..4], &b[2..5], None);
+            let backtest = verify_recipe(&pack.recipes[0], &b[0], &b[5..6], &b[2..5], None);
             assert!(
                 matches!(&backtest.verdict, Verdict::Rejected { reason } if reason.starts_with("backtest"))
             );
+        });
+    }
+
+    #[test]
+    fn a_program_given_twice_counts_once() {
+        let pack = Pack::parse(COMMAND_PACK.as_bytes()).unwrap();
+        let recipe = &pack.recipes[0];
+        let (mut files, _, _) = fixture();
+        for again in [2, 2, 1] {
+            files.push(owned(files[again].file.clone()));
+        }
+        with_builds(&files, |b| {
+            // One control three times over, and a control that is the build itself.
+            for controls in [&[2, 5, 6][..], &[2, 3, 0], &[2, 3, 1]] {
+                let controls: Vec<Build<'_, '_>> = controls.iter().map(|&i| b[i].same()).collect();
+                let few = verify_recipe(recipe, &b[0], &b[1..2], &controls, None);
+                assert!(
+                    matches!(&few.verdict, Verdict::Rejected { reason } if reason.contains("at least 3")),
+                    "{few:?}"
+                );
+            }
+            // The build itself is not an older build, and one older build is not two.
+            let itself = verify_recipe(recipe, &b[0], &b[0..1], &b[2..5], None);
+            assert_eq!(itself.verdict, Verdict::SingleBuild);
+            let older = [b[1].same(), b[7].same()];
+            let twice = verify_recipe(recipe, &b[0], &older, &b[2..5], None);
+            assert_eq!(twice.verdict, Verdict::Backtested { builds: 2 });
         });
     }
 
