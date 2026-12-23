@@ -409,7 +409,7 @@ fn a_short_recording_has_no_background() {
 }
 
 #[test]
-fn a_trial_needs_every_whole_window_of_its_spans() {
+fn a_trial_needs_every_whole_window_after_its_trigger() {
     let p = Params::default();
     let full = trace_of(60, |_| vec![]);
     let without = |t: u64| {
@@ -418,11 +418,10 @@ fn a_trial_needs_every_whole_window_of_its_spans() {
         trial_gap(&x, 2000, &p)
     };
     assert_eq!(trial_gap(&full, 2000, &p), None);
-    // The first and last window of [1000, 2500) are needed, their neighbours are not.
+    // The first and last window of [2000, 2500) are needed, their neighbours are not.
     for (t, gap) in [
-        (900, None),
-        (1000, Some(Gap::Incomplete)),
-        (1900, Some(Gap::Incomplete)),
+        (1000, None),
+        (1900, None),
         (2000, Some(Gap::Incomplete)),
         (2400, Some(Gap::Incomplete)),
         (2500, None),
@@ -467,6 +466,15 @@ fn triggers_merge_and_overlap_at_their_exact_limits() {
     assert_eq!(run(499, false).merged_duplicates, 0);
     assert_eq!(run(1400, true).overlapping, 2);
     assert_eq!(run(1500, true).overlapping, 0);
+    // The same with the control first.
+    for (t_ms, dropped) in [(4400, 2), (4500, 0)] {
+        let labels = [
+            label(3000, Role::MatchedNegative),
+            label(t_ms, Role::Positive),
+        ];
+        let o = score(&[(ID, &t)], &labels, &Params::default());
+        assert_eq!(o.dropped.overlapping, dropped, "{t_ms}");
+    }
 }
 
 /// The same times in two recordings are different trials.
@@ -507,6 +515,13 @@ fn lag_and_the_span_before_are_told_apart() {
     assert_eq!(row(BRIEF).preceding, Some(0.0));
     assert_eq!(row(PANEL).preceding, Some(1.0));
     assert_eq!(row(PANEL).examples.len(), 3);
+    // The middle one of 0, 0, 100, 300 and 400 ms.
+    let t = trace_of(400, |i| match i {
+        20 | 50 | 81 | 113 | 144 => vec![BRIEF],
+        _ => vec![],
+    });
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.functions[0].median_lag_ms, Some(100));
 }
 
 /// Exactly the fewest positives and controls are enough to certify.
@@ -526,4 +541,45 @@ fn certification_starts_at_the_smallest_allowed_counts() {
     let o = score(&[(ID, &t)], &alternating(2), &two);
     assert_eq!(o.status, Status::Scored);
     assert!(o.can_certify);
+}
+
+/// The score never looks before the trigger, so a window missing there costs no trial. The
+/// comparison of the spans before uses the trials that have theirs whole.
+#[test]
+fn a_gap_before_the_trigger_keeps_the_trial() {
+    let (t, labels) = fixture(true);
+    let whole = score(&[(ID, &t)], &labels, &Params::default());
+    let mut cut = t.clone();
+    // One window before each of the first three positives.
+    cut.windows.retain(|w| ![1900, 4000, 7500].contains(&w.t));
+    let o = score(&[(ID, &cut)], &labels, &Params::default());
+    assert_eq!(o.trials, whole.trials);
+    assert_eq!(o.dropped, whole.dropped);
+    assert!(o.can_certify);
+    for (a, b) in o.functions.iter().zip(&whole.functions) {
+        assert_eq!((a.rva, a.score, a.preceding), (b.rva, b.score, b.preceding));
+    }
+    // No control has its span before whole: nothing to compare there.
+    cut.windows
+        .retain(|w| !(31_000..61_000).contains(&w.t) || w.t % 3000 != 1900);
+    let o = score(&[(ID, &cut)], &labels, &Params::default());
+    assert_eq!(o.trials, whole.trials);
+    assert_eq!(o.functions[0].score, whole.functions[0].score);
+    assert_eq!(o.functions[0].preceding, None);
+}
+
+/// A function that ran before three of the four whole positives, and none of the controls.
+#[test]
+fn the_span_before_is_a_rate_over_the_trials_that_have_it() {
+    let labels = alternating(5);
+    let mut t = trace_of(400, |i| match i {
+        15 | 45 | 75 => vec![BRIEF],
+        20 | 50 | 80 | 110 | 140 => vec![BRIEF],
+        _ => vec![],
+    });
+    t.windows.retain(|w| w.t != 13_500);
+    let o = score(&[(ID, &t)], &labels, &Params::default());
+    assert_eq!(o.functions[0].rva, BRIEF);
+    assert_eq!(o.functions[0].score, Some(1.0));
+    assert_eq!(o.functions[0].preceding, Some(0.75));
 }

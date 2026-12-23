@@ -128,7 +128,7 @@ The folders may belong to different projects, such as two builds of one game. A 
 | Proven | Goals whose last live check in this run confirmed them. Only checks that tool code ran and recorded count, never a model's own word, and offline checks do not count. Recipes whose held-out trials wait for your label review are listed apart, without their verdict |
 | Game time | From the live link's first answer to the session's end. After a crash it ends where the recording ends, because a crash can be noticed minutes later |
 | Time per action | From the start of one action to the start of the next, on the game's clock: the median and the mean. Two more rows give the median time to send an action and let the screen settle, and to read the screen |
-| Wasted trials | Trials nothing can be learned from: the owner touched the controls, another screen showed, the action did not finish, the game was loading or not in front, or the recorder missed part of the time around it. Actions that only move the game back to the start screen are moves, not trials |
+| Wasted trials | Trials nothing can be learned from: the owner touched the controls, another screen showed, the action did not finish, the game was loading or not in front, or the recorder missed part of the time right after it. Actions that only move the game back to the start screen are moves, not trials |
 
 The recording is checked again for every trial that was compared through it, with the action hunt's own limits (1,000 ms before the marker and 500 ms after). A run whose session counted such trials without noticing is therefore judged like a newer one. A canary's trials do not use the recording. When a recording is gone, the score says how many trials it could not check.
 

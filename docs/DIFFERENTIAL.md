@@ -88,7 +88,9 @@ sledgehammer-discover narration-align --trace <session.shtrace> --transcript <fi
 1. Check `trials`, `dropped` and `reasons`. Nearby triggers of the same
    role and cohort merge within the after span. Overlapping trials, gaps,
    loads, pauses, lost focus or uncertainty longer than the after span can
-   exclude trials. Inadequate role support, missing cohorts, unmatched
+   exclude trials. Only a gap in the after span excludes one: the score
+   does not look before the event, so a gap there leaves the trial out of
+   `preceding` alone. Inadequate role support, missing cohorts, unmatched
    sessions or stack-only recordings yield `insufficient_evidence` and no
    candidates. Invalid clocks, duplicate windows, unknown digests and
    mixed sampling modes are errors.

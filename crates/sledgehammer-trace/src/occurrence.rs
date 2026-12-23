@@ -9,7 +9,9 @@
 //!
 //! * Intervals are half-open: `[t - before_ms, t)` before and `[t, t + after_ms)`
 //!   after. A window that straddles a boundary is left out, not the trial; a trial
-//!   missing a window wholly inside its spans is incomplete.
+//!   missing a window wholly inside its span after is incomplete. One missing a window
+//!   of its span before still counts for the score, which never looks there, but not for
+//!   [`Scored::preceding`].
 //! * Incomplete, overlapping, out-of-focus and loading trials are dropped from the
 //!   comparison, with a count per reason. Duplicate triggers of one event merge.
 //! * A label from the detector itself is never independent proof and is not used.
@@ -147,7 +149,7 @@ pub enum Status {
 /// Trials left out, by reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dropped {
-    /// A window was missing.
+    /// A window after the trigger was missing.
     pub incomplete: usize,
     /// Its span overlaps another trial.
     pub overlapping: usize,
@@ -181,7 +183,8 @@ pub struct Scored {
     /// Positive rate minus the highest control rate (`None` without controls).
     pub score: Option<f64>,
     /// The same comparison over the span before the trigger: for changes that can
-    /// precede what the label marks (a visible confirmation lags its cause).
+    /// precede what the label marks (a visible confirmation lags its cause). Only trials
+    /// with every window before the trigger count; `None` when a group has none.
     pub preceding: Option<f64>,
     /// How often it runs when none of the positives did: the share of spans as long as the
     /// one after a trigger, anywhere else in the same recordings, that hold it. `None`
@@ -277,8 +280,26 @@ struct Trial<'a> {
     t: u64,
     role: Role,
     cohort: String,
-    pre: BTreeSet<u32>,
+    /// `None` when the recorder missed a window of the span before.
+    pre: Option<BTreeSet<u32>>,
     post: BTreeMap<u32, u64>,
+}
+
+/// The rate of the positives minus the highest rate of a control cohort. `None` without
+/// controls, or when a group has no rate.
+fn over_controls(
+    positives: &[&Trial],
+    cohorts: &BTreeMap<String, Vec<&Trial>>,
+    rate: impl Fn(&[&Trial]) -> Option<f64>,
+) -> Option<f64> {
+    if cohorts.is_empty() {
+        return None;
+    }
+    let mut worst = 0.0_f64;
+    for trials in cohorts.values() {
+        worst = worst.max(rate(trials)?);
+    }
+    Some(rate(positives)? - worst)
 }
 
 const fn word(role: &Role) -> &'static str {
@@ -293,7 +314,8 @@ const fn word(role: &Role) -> &'static str {
 /// Why [`score`] cannot use a trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gap {
-    /// A window wholly inside its spans is missing, or a span reaches before the trace.
+    /// A window wholly inside the span after is missing, or the span before reaches before
+    /// the trace.
     Incomplete,
     /// The game was loading or out of focus.
     Interrupted,
@@ -307,7 +329,6 @@ pub fn trial_gap(trace: &Trace, t_ms: u64, p: &Params) -> Option<Gap> {
 }
 
 fn gap(trace: &Trace, breaks: &Breaks, t_ms: u64, p: &Params) -> Option<Gap> {
-    let w = u64::from(trace.window_ms.max(1));
     let Some(lo) = t_ms.checked_sub(p.before_ms) else {
         return Some(Gap::Incomplete);
     };
@@ -315,16 +336,16 @@ fn gap(trace: &Trace, breaks: &Breaks, t_ms: u64, p: &Params) -> Option<Gap> {
     if breaks.interrupts(lo, hi) {
         return Some(Gap::Interrupted);
     }
-    // Window slots wholly inside each span on the window clock. A window that straddles a
-    // boundary is left out; the trial stays.
-    let whole = |a: u64, b: u64| {
-        let want = (b / w).saturating_sub(a.div_ceil(w));
-        let have = trace.windows.iter().filter(|x| x.t >= a && x.t + w <= b);
-        (want, u64::try_from(have.count()).unwrap_or(u64::MAX))
-    };
-    let (want_pre, pre) = whole(lo, t_ms);
-    let (want_post, post) = whole(t_ms, hi);
-    (want_post == 0 || pre != want_pre || post != want_post).then_some(Gap::Incomplete)
+    (!complete(trace, t_ms, hi)).then_some(Gap::Incomplete)
+}
+
+/// Whether the trace holds every window slot wholly inside `[a, b)` on the window clock, and
+/// there is one. A window that straddles a boundary is left out; the trial stays.
+fn complete(trace: &Trace, a: u64, b: u64) -> bool {
+    let w = u64::from(trace.window_ms.max(1));
+    let want = (b / w).saturating_sub(a.div_ceil(w));
+    let have = trace.windows.iter().filter(|x| x.t >= a && x.t + w <= b);
+    want != 0 && u64::try_from(have.count()) == Ok(want)
 }
 
 /// Scores functions by occurrence. `sessions` pairs each trace digest with its trace.
@@ -431,7 +452,7 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
             t: l.t_ms,
             role: l.role,
             cohort: l.cohort.clone(),
-            pre,
+            pre: complete(t, lo, l.t_ms).then_some(pre),
             post,
         });
     }
@@ -477,7 +498,6 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 .iter()
                 .filter(|t| t.post.contains_key(&rva))
                 .collect();
-            let pre_seen = positives.iter().filter(|t| t.pre.contains(&rva)).count();
             let controls: BTreeMap<String, (usize, usize)> = cohorts
                 .iter()
                 .map(|(k, ts)| {
@@ -490,25 +510,15 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                     )
                 })
                 .collect();
-            let worst = |pre: bool| {
-                cohorts
-                    .values()
-                    .map(|ts| {
-                        let n = ts
-                            .iter()
-                            .filter(|t| {
-                                if pre {
-                                    t.pre.contains(&rva)
-                                } else {
-                                    t.post.contains_key(&rva)
-                                }
-                            })
-                            .count();
-                        rate(n, ts.len())
-                    })
-                    .fold(0.0, f64::max)
+            let after = |ts: &[&Trial]| {
+                let n = ts.iter().filter(|t| t.post.contains_key(&rva)).count();
+                Some(rate(n, ts.len()))
             };
-            let has_controls = !cohorts.is_empty();
+            let before = |ts: &[&Trial]| {
+                let whole: Vec<_> = ts.iter().filter_map(|t| t.pre.as_ref()).collect();
+                let n = whole.iter().filter(|p| p.contains(&rva)).count();
+                (!whole.is_empty()).then(|| rate(n, whole.len()))
+            };
             let mut lags: Vec<u64> = seen.iter().map(|t| t.post[&rva]).collect();
             lags.sort_unstable();
             let sessions: BTreeSet<&str> = seen.iter().map(|t| t.trace).collect();
@@ -517,8 +527,8 @@ pub fn score(sessions: &[(&str, &Trace)], labels: &[Label], p: &Params) -> Occur
                 positive: seen.len(),
                 positive_trials: positives.len(),
                 controls,
-                score: has_controls.then(|| rate(seen.len(), positives.len()) - worst(false)),
-                preceding: has_controls.then(|| rate(pre_seen, positives.len()) - worst(true)),
+                score: over_controls(&positives, &cohorts, after),
+                preceding: over_controls(&positives, &cohorts, before),
                 background: elsewhere.as_ref().and_then(|b| b.get(&rva).copied()),
                 median_lag_ms: lags.get(lags.len() / 2).copied(),
                 sessions: sessions.len(),
