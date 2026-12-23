@@ -262,6 +262,22 @@ pub fn find(pid: u32, value: u64, size: usize, class: Option<(u64, u64)>) -> Res
     Ok(out)
 }
 
+/// Every object with this class table, and the 4-byte number `offset` bytes into it; the largest number first.
+pub fn objects(pid: u32, table: u64, offset: u64) -> Result<Vec<(u64, u32)>, String> {
+    // SAFETY: no pointers; checked by `owned`.
+    let game = process::owned(unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) }, "opening the game")?;
+    let want = (process::modules(pid)?[0].base + table).to_le_bytes(); let mut out = vec![]; let mut block = vec![0; 1 << 22];
+    for r in process::regions(&game).iter().filter(|r| r.writable && r.private) {
+        let mut at = r.start; let end = r.start + r.len;
+        while at < end {
+            let n = (end - at).min(1 << 22) as usize;
+            if process::read(&game, at, &mut block[..n]) { for (i, w) in block[..n].chunks_exact(8).enumerate() { if w == want { let a = at + i as u64 * 8 + offset; let mut b = [0; 4]; if process::read(&game, a, &mut b) { out.push((a, u32::from_le_bytes(b))) } } } }
+            at += n as u64;
+        }
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.1)); Ok(out)
+}
+
 /// The base of the program, for addresses given as offsets.
 pub fn base(pid: u32) -> Result<u64, String> { Ok(process::modules(pid)?[0].base) }
 

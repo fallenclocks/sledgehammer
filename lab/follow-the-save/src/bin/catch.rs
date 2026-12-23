@@ -1,5 +1,5 @@
 //! catch --process Game.exe --out <private folder> [--folder "saved games\cd projekt red"] [--cell HEX[:size]]...
-//!       [--entry RVA]... [--find VALUE[:CLASS RVA:OFFSET]] [--take REGISTER:NTH[:THROUGH RVA]]... [--seconds 120] [--once] [--hold]
+//!       [--entry RVA]... [--find VALUE[:CLASS RVA:OFFSET]] [--find max:CLASS RVA:OFFSET] [--take REGISTER:NTH[:THROUGH RVA]]... [--seconds 120] [--once] [--hold]
 //! Registers are counted from 0 in this order: folder, file (both only with --folder), cells, entries.
 #[cfg(not(windows))]
 fn main() { eprintln!("this part runs on Windows") }
@@ -19,6 +19,11 @@ fn main() {
     let writes_only = a.contains(&"--writes".into());
     for f in all("--find") {
         let p: Vec<&str> = f.split(':').collect(); let class = (p.len() == 3).then(|| (h(p[1]), h(p[2])));
+        if p[0] == "max" {
+            let (table, offset) = class.expect("max:CLASS RVA:OFFSET"); let all = catch::objects(pid, table, offset).unwrap();
+            println!("{} objects of that class; the largest numbers are {:?}", all.len(), all.iter().take(6).map(|x| x.1).collect::<Vec<_>>());
+            if let Some(x) = all.iter().find(|x| x.1 < 1 << 31) { stops.push(Stop::Cell { at: x.0, size: 4, writes_only }) } continue;
+        }
         let found = catch::find(pid, p[0].parse().expect("a number"), 4, class).unwrap();
         println!("{} is at {} places{}", p[0], found.len(), if class.is_some() { " of that class" } else { "" });
         for x in found.iter().take(8) { println!("  {x:x}") }
