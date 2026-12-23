@@ -1261,6 +1261,38 @@ pub fn is_candidate_function(goal: &Goal, rva: u32) -> bool {
     })
 }
 
+/// Refuses to count a watched access of an object's field, made by the function at `fn_rva`,
+/// for a goal that asks about something else. A field goal takes the field the hit found. A
+/// function goal takes a hit in its own candidate only: a hit in another function says nothing
+/// about it. No other kind of goal is about a field of an object.
+///
+/// # Errors
+/// Says which function the goal names and which one was seen.
+pub fn check_watched_function(goal: &Goal, fn_rva: u32) -> Result<(), String> {
+    if goal.kind == TargetKind::FieldOffset {
+        return Ok(());
+    }
+    let named = goal.candidate.as_ref().and_then(|c| c.rva);
+    if goal.kind == TargetKind::Function && named == Some(fn_rva) {
+        return Ok(());
+    }
+    Err(match (goal.kind, named) {
+        (TargetKind::Function, Some(rva)) => format!(
+            "the watched instruction is in another function (0x{fn_rva:X}) than the one goal '{}' names (0x{rva:X}), so the hit is no evidence for it; propose 0x{fn_rva:X} first if it is the better candidate",
+            goal.id
+        ),
+        (TargetKind::Function, None) => format!(
+            "goal '{}' has no candidate yet; propose the function that was seen (0x{fn_rva:X}) first",
+            goal.id
+        ),
+        (kind, _) => format!(
+            "a watched field of an object is no evidence for goal '{}' of kind '{}'",
+            goal.id,
+            kind.as_str()
+        ),
+    })
+}
+
 /// Whether `request` asks about `goal`'s current candidate: the same target and, when the
 /// request recorded it, the same binding. The offset of a field found in another function, or
 /// another contract, is a different question from the one a person answered.
@@ -2047,7 +2079,8 @@ fn observation_matches(goal: &Goal, ev: &EvidenceItem) -> bool {
 /// `watchpoint:fn:0x<rva>@0x<insn>`) also needs that function to be the candidate's `fn_rva`:
 /// the same offset in another function is another field. Contradictions match on the target
 /// value alone, so they keep counting.
-fn evidence_is_for_candidate(goal: &Goal, ev: &EvidenceItem) -> bool {
+#[must_use]
+pub fn evidence_is_for_candidate(goal: &Goal, ev: &EvidenceItem) -> bool {
     let Some(cand) = goal.candidate.as_ref() else {
         return true;
     };

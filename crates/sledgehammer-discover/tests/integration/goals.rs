@@ -3568,6 +3568,79 @@ fn cli_goals_trace_readiness_rank_freeze_confirm_supported_and_rejected() {
     assert_eq!(fs::read(project.join("goals.json")).unwrap(), goals_before);
     assert_eq!(fs::read(&log).ok(), log_before);
 
+    // When the goal names another function by now, the confirmed one takes nothing from it: no
+    // contract and no note about what was ruled out for it.
+    let image = sledgehammer_scan::PeImage::from_file_bytes(&pe.bytes).unwrap();
+    let rival_goal = |approved: bool| {
+        let (mut catalog, _) = open_or_init_project(&project).unwrap();
+        let mut rival = catalog
+            .get("jackpot.script_registry")
+            .unwrap()
+            .candidate
+            .clone()
+            .unwrap();
+        rival.rva = Some(pe.fn_asset);
+        rival.contract = Some("fn(this, asset) -> bool".into());
+        rival.counterevidence = Some("The script function never opens an asset file.".into());
+        rival.signatures = sledgehammer_discover::goals_ops::synthesize_candidate_signatures(
+            &image,
+            None,
+            TargetKind::Function,
+            pe.fn_asset,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let cited = EvidenceItem {
+            id: "ev-asset".into(),
+            kind: EvidenceKind::StaticAnchor,
+            stance: EvidenceStance::Supporting,
+            summary: "It opens the asset files".into(),
+            source_ref: format!("fn:0x{:08X}", pe.fn_asset),
+            build: build.clone(),
+            project_revision: None,
+            target_value: Some(pe.fn_asset),
+            stale: false,
+            attested_by: Some(Attestation::agent("test-agent").unwrap()),
+        };
+        catalog
+            .propose_lead("jackpot.script_registry", rival, vec![cited])
+            .unwrap();
+        if approved {
+            catalog
+                .approve_goal("jackpot.script_registry", "Checked", false, &image, &build)
+                .unwrap();
+        }
+        save_to_project(&project, &catalog).unwrap();
+        let moved = compare(&test_ok_plan);
+        let (catalog, _) = open_or_init_project(&project).unwrap();
+        let goal = catalog.get("jackpot.script_registry").unwrap().clone();
+        let logged = fs::read(&log).ok();
+        fs::write(project.join("goals.json"), &goals_before).unwrap();
+        match &log_before {
+            Some(bytes) => fs::write(&log, bytes).unwrap(),
+            None => drop(fs::remove_file(&log)),
+        }
+        (moved, goal, logged)
+    };
+    let (moved, goal, _) = rival_goal(false);
+    assert_eq!(moved["verdict"], "supported", "{moved}");
+    assert!(moved["replication_id"].is_string(), "{moved}");
+    let candidate = goal.candidate.unwrap();
+    assert_eq!(candidate.rva, Some(pe.fn_script));
+    assert_eq!(candidate.contract, None);
+    let note = candidate.counterevidence.unwrap();
+    assert!(note.starts_with("Held-out differential"), "{note}");
+
+    // An approved goal keeps its function and is held. The confirmation of the other function
+    // is not logged as a check of the approved one.
+    let (moved, goal, logged) = rival_goal(true);
+    assert_eq!(moved["status"], "held", "{moved}");
+    assert!(moved["replication_id"].is_null(), "{moved}");
+    assert_eq!(goal.candidate.unwrap().rva, Some(pe.fn_asset));
+    assert_eq!(logged, log_before);
+
     let confirmed = run_cli(&[
         "goals",
         "trace",

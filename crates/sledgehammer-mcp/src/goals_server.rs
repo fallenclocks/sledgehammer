@@ -25,6 +25,10 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::journal::CrashAt;
 use sledgehammer_discover::{
     activity::{Client, Scope, Tool},
+    approvals::{
+        check_watched_function, evidence_is_for_candidate, record_replication_attempt,
+        NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+    },
     attest::{tool_names, Attestation, MCP_DEFAULT_AGENT},
     goals::{
         EvidenceItem, EvidenceKind, EvidenceStance, FieldValueType, GoalCandidate, GoalFieldSpec,
@@ -692,6 +696,7 @@ impl GoalsServer {
         let goal_update = if let Some(goal_id) = target_goal_id {
             if let Some(goal) = self.workspace.catalog_mut().get(&goal_id) {
                 let goal_kind = goal.kind;
+                let watched = check_watched_function(goal, fn_rva.unwrap_or(0));
                 let width_bytes = promoted
                     .pointer("/locator/width")
                     .and_then(Value::as_u64)
@@ -762,23 +767,32 @@ impl GoalsServer {
                     ),
                     build,
                     project_revision: Some(revision),
-                    target_value: offset_bytes,
+                    target_value: if goal_kind == TargetKind::FieldOffset {
+                        offset_bytes
+                    } else {
+                        fn_rva
+                    },
                     stale: false,
                     attested_by: Some(attested_by.clone()),
                 };
-                match self.workspace.catalog_mut().record_live_observation(
-                    &goal_id,
-                    candidate_update,
-                    ev_item,
-                ) {
+                let recorded = watched.and_then(|()| {
+                    self.workspace.catalog_mut().record_live_observation(
+                        &goal_id,
+                        candidate_update,
+                        ev_item.clone(),
+                    )
+                });
+                match recorded {
                     Ok(updated) => {
                         let status_str = updated.status.as_str().to_owned();
+                        // An approved goal keeps its candidate and is held when the hit shows
+                        // another one: the log must not file this check under it.
+                        let for_candidate = evidence_is_for_candidate(updated, &ev_item);
                         self.workspace.save_goals()?;
-                        let _ = sledgehammer_discover::approvals::record_replication_attempt(
-                            self.workspace.project_dir(),
-                            sledgehammer_discover::approvals::NewReplicationAttempt {
+                        let attempt = for_candidate.then(|| {
+                            NewReplicationAttempt {
                                 goal_id: goal_id.clone(),
-                                strategy: sledgehammer_discover::approvals::ReplicationStrategy::LiveWatchpoint,
+                                strategy: ReplicationStrategy::LiveWatchpoint,
                                 hypothesis: format!(
                                     "Hardware watchpoint should trap field access at 0x{:X} (+0x{:X}).",
                                     insn_rva.unwrap_or(0),
@@ -788,7 +802,7 @@ impl GoalsServer {
                                     "live_promote_watchpoint goal_id={goal_id} insn_rva=0x{:X}",
                                     insn_rva.unwrap_or(0)
                                 ),
-                                outcome: sledgehammer_discover::approvals::ReplicationOutcome::Confirmed,
+                                outcome: ReplicationOutcome::Confirmed,
                                 summary: format!(
                                     "Promoted FieldInsn at 0x{:X} (fn 0x{:X}, +0x{:X}, {hit_count} hits).",
                                     insn_rva.unwrap_or(0),
@@ -802,8 +816,12 @@ impl GoalsServer {
                                 )],
                                 suggested_human_test: None,
                                 attested_by,
-                            },
-                        );
+                            }
+                        });
+                        if let Some(attempt) = attempt {
+                            let _ =
+                                record_replication_attempt(self.workspace.project_dir(), attempt);
+                        }
                         Some(json!({
                             "goal_id": goal_id,
                             "status": status_str,

@@ -8,8 +8,9 @@
 use std::fs;
 use std::path::PathBuf;
 
+use serde_json::json;
 use sledgehammer_goals::approvals::{
-    decide_approval_request, load_approval_queue, record_replication_attempt,
+    decide_approval_request, load_approval_queue, read_replications, record_replication_attempt,
     submit_approval_request, ApprovalDecision, ApprovalRequest, ApprovalRequestKind,
     NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy, SubmitApprovalOutcome,
     SubmitApprovalRequest, APPROVALS_DIR, REQUESTS_FILE,
@@ -17,11 +18,15 @@ use sledgehammer_goals::approvals::{
 use sledgehammer_goals::attest::Attestation;
 use sledgehammer_goals::goals::{
     open_or_init_project, save_to_project, EvidenceItem, EvidenceKind, EvidenceStance,
-    GoalCandidate, GoalStatus, StarterPackId,
+    FieldValueType, GoalCandidate, GoalFieldSpec, GoalStatus, StarterPackId,
 };
-use sledgehammer_goals::goals_ops::synthesize_candidate_signatures;
+use sledgehammer_goals::goals_ops::{
+    synthesize_candidate_signatures, GoalWorkspace, GoalWorkspaceConfig,
+};
+use sledgehammer_goals::live_watch::{WatchClient, WatchPromoteParams, WatchScanParams};
 use sledgehammer_index::naming::file_sha256;
 use sledgehammer_index::project::{self, IndexOptions};
+use sledgehammer_index::watch_promote::{WatchKind, WatchValueType};
 use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
 use sledgehammer_scan::{PeImage, Rva, Signature, TargetKind};
 
@@ -423,4 +428,162 @@ fn a_request_queued_before_the_binding_was_recorded_still_works() {
     assert_eq!(queue.counts.pending_needs_decision, 1);
     w.approve(&request.id).unwrap();
     assert_eq!(w.status(FIELD_GOAL), GoalStatus::Approved);
+}
+
+/// Where the game keeps the watched object in these tests.
+const OBJECT: u64 = 0x2_0000_2000;
+
+/// Arms a watch for a whole number, reads one hit of `insn` in `function` (its base register is
+/// `base`), and promotes it to `goal`. `between` runs before the promotion.
+fn promote_a_hit(
+    w: &World,
+    goal: &str,
+    (function, insn, base): (u32, u32, &str),
+    between: impl FnOnce(&mut WatchClient<'_>),
+) -> Result<serde_json::Value, String> {
+    let build = w.build.clone();
+    let base = base.to_owned();
+    let link = move |request: &serde_json::Value| {
+        Ok(match request["cmd"].as_str().unwrap() {
+            "status" => json!({
+                "ok": true, "exe_sha256": build, "pid": 7, "module_base": "0x140000000"
+            }),
+            "hits" => json!({
+                "ok": true,
+                "state": { "specs": [
+                    { "addr": OBJECT + u64::from(FIELD), "len": 4, "kind": "access" }
+                ] },
+                "hits": [{
+                    "slot": 0, "count": 3, "functions": [function],
+                    "old_bits": 100, "last_bits": 85,
+                    "access": {
+                        "insn_rva": insn, "text": "read", "form": "field",
+                        "base": [base, OBJECT], "scale": 1, "offset": FIELD
+                    }
+                }]
+            }),
+            _ => json!({ "ok": true, "candidates": 1 }),
+        })
+    };
+    let mut config = GoalWorkspaceConfig::offline(w.project.clone());
+    config.exe_path = Some(w._tmp.path().join("game").join("sample.exe"));
+    let mut workspace = GoalWorkspace::open(config).unwrap();
+    let mut client =
+        WatchClient::open_with_link(&mut workspace, "test-pipe".into(), Box::new(link)).unwrap();
+    client
+        .arm(
+            &[OBJECT + u64::from(FIELD)],
+            WatchKind::Access,
+            Some(WatchValueType::I32),
+        )
+        .unwrap();
+    client.hits().unwrap();
+    between(&mut client);
+    client.promote(&WatchPromoteParams {
+        goal_id: goal.into(),
+        insn_rva: insn,
+        owner_override: None,
+        value_type_override: None,
+        out_filename: None,
+    })
+}
+
+#[test]
+fn a_watch_hit_in_another_function_does_not_count_for_a_function_goal() {
+    let w = world();
+    let lead = |rva| {
+        let signatures = synthesize_candidate_signatures(
+            &w.image(),
+            None,
+            TargetKind::Function,
+            rva,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        candidate(TargetKind::Function, rva, signatures)
+    };
+    let hit = (w.player, w.player + 11, "rdx");
+    w.lead(FUNCTION_GOAL, lead(w.menu), w.menu);
+    let err = promote_a_hit(&w, FUNCTION_GOAL, hit, |_| {}).unwrap_err();
+    assert!(err.contains("another function"), "{err}");
+    assert_eq!(w.status(FUNCTION_GOAL), GoalStatus::Lead);
+    assert_eq!(read_replications(&w.project).unwrap(), Vec::new());
+
+    // In the goal's own function it does.
+    w.lead(FUNCTION_GOAL, lead(w.player), w.player);
+    promote_a_hit(&w, FUNCTION_GOAL, hit, |_| {}).unwrap();
+    assert_eq!(w.status(FUNCTION_GOAL), GoalStatus::ObservedLive);
+    assert_eq!(read_replications(&w.project).unwrap().len(), 1);
+}
+
+#[test]
+fn a_field_that_was_seen_live_is_a_lead_again_when_it_moves_to_another_function() {
+    let w = world();
+    promote_a_hit(&w, FIELD_GOAL, (w.player, w.player + 11, "rdx"), |_| {}).unwrap();
+    assert_eq!(w.status(FIELD_GOAL), GoalStatus::ObservedLive);
+
+    // One more signature for the same field changes nothing.
+    let mut same = field(&w, w.player, w.player);
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let seen = catalog.get(FIELD_GOAL).unwrap().candidate.clone().unwrap();
+    same.contract = seen.contract;
+    same.field_spec = seen.field_spec;
+    w.lead(FIELD_GOAL, same, w.player);
+    assert_eq!(w.status(FIELD_GOAL), GoalStatus::ObservedLive);
+
+    // The camera's object has a field at the same offset that nobody watched.
+    w.lead(FIELD_GOAL, field(&w, w.camera, w.camera), w.camera);
+    assert_eq!(w.status(FIELD_GOAL), GoalStatus::Lead);
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let assessment = catalog.assess(catalog.get(FIELD_GOAL).unwrap());
+    assert!(!assessment.has_live_evidence);
+}
+
+#[test]
+fn a_hit_of_another_field_is_not_logged_as_a_check_of_the_approved_one() {
+    let w = world();
+    w.lead(FIELD_GOAL, field(&w, w.camera, w.camera), w.camera);
+    let (mut catalog, _) = open_or_init_project(&w.project).unwrap();
+    catalog
+        .approve_goal(FIELD_GOAL, "Checked by hand", false, &w.image(), &w.build)
+        .unwrap();
+    save_to_project(&w.project, &catalog).unwrap();
+
+    promote_a_hit(&w, FIELD_GOAL, (w.player, w.player + 11, "rdx"), |_| {}).unwrap();
+    // The goal waits for a person, still with the candidate that was approved.
+    assert_eq!(w.status(FIELD_GOAL), GoalStatus::Held);
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let kept = catalog.get(FIELD_GOAL).unwrap().candidate.clone().unwrap();
+    assert_eq!(kept.fn_rva, Some(w.camera));
+    assert_eq!(read_replications(&w.project).unwrap(), Vec::new());
+}
+
+#[test]
+fn a_promoted_field_has_the_type_of_its_own_watch_and_no_note_about_another_field() {
+    let w = world();
+    w.lead(FIELD_GOAL, field(&w, w.camera, w.camera), w.camera);
+    // The next hunt has started with another type before the hit is promoted.
+    let next_hunt = |client: &mut WatchClient<'_>| {
+        client
+            .scan(&WatchScanParams {
+                value_type: Some(WatchValueType::F32),
+                op: "any".into(),
+                value: None,
+                range: None,
+                tolerance: None,
+            })
+            .unwrap();
+    };
+    promote_a_hit(&w, FIELD_GOAL, (w.player, w.player + 11, "rdx"), next_hunt).unwrap();
+    let (catalog, _) = open_or_init_project(&w.project).unwrap();
+    let promoted = catalog.get(FIELD_GOAL).unwrap().candidate.clone().unwrap();
+    assert_eq!(promoted.fn_rva, Some(w.player));
+    assert_eq!(
+        promoted.field_spec.map(|f: GoalFieldSpec| f.value_type),
+        Some(FieldValueType::I32)
+    );
+    let note = promoted.counterevidence.unwrap();
+    assert!(note.starts_with("Hardware watchpoint"), "{note}");
 }
