@@ -86,7 +86,7 @@ impl Held { pub fn is_copy(&self) -> bool { self.shared.is_some() } }
 
 struct Watch<'a> {
     plan: &'a Plan, game: Owned, modules: Vec<Module>, slots: Vec<(u64, u64)>, threads: HashMap<u32, Known>,
-    since: Instant, log: std::io::BufWriter<std::fs::File>, seen: BTreeMap<(usize, Vec<u64>), (u32, u64, u64)>, counts: [u32; 4], taken: usize, held: Vec<Held>, quiet: [u32; 4],
+    since: Instant, log: std::io::BufWriter<std::fs::File>, seen: BTreeMap<(usize, Vec<u64>), (u32, u64, u64)>, counts: [u32; 4], taken: usize, done: Vec<bool>, held: Vec<Held>, quiet: [u32; 4],
 }
 
 impl Watch<'_> {
@@ -124,7 +124,8 @@ impl Watch<'_> {
             if self.quiet[slot] < 40 { self.quiet[slot] += 1; println!("{}", line.chars().take(400).collect::<String>()) }
         }
         let base = self.modules[0].base;
-        self.plan.take.iter().any(|t| t.register == slot && nth >= t.nth && t.through.is_none_or(|f| frames.iter().any(|x| x.function == base + f))).then_some(what)
+        let due = self.plan.take.iter().enumerate().position(|(i, t)| !self.done[i] && t.register == slot && nth >= t.nth && t.through.is_none_or(|f| frames.iter().any(|x| x.function == base + f)))?;
+        self.done[due] = true; Some(what)
     }
 
     /// Copies the memory and every thread's registers. The game stands still in the meantime.
@@ -190,11 +191,11 @@ pub fn watch(plan: &Plan) -> Result<Vec<Held>, Refusal> {
     if unsafe { DebugActiveProcess(plan.pid) } == 0 { return Err(process::last_error("attaching to the game").into()) }
     // SAFETY: as above. The game lives on when this tool ends.
     unsafe { DebugSetProcessKillOnExit(0) };
-    let mut w = Watch { plan, game, modules, slots, threads: HashMap::new(), since: Instant::now(), log, seen: BTreeMap::new(), counts: [0; 4], taken: 0, held: vec![], quiet: [0; 4] };
+    let mut w = Watch { plan, game, modules, slots, threads: HashMap::new(), since: Instant::now(), log, seen: BTreeMap::new(), counts: [0; 4], taken: 0, done: vec![false; plan.take.len()], held: vec![], quiet: [0; 4] };
     let (mut end, mut failed, mut gone, mut ready) = (None::<Instant>, None, false, false);
     loop {
         // once enough is seen: take the stops out, let the last ones that were on their way arrive, and leave
-        if end.is_none() && (ENOUGH.load(Ordering::SeqCst) || w.since.elapsed().as_secs() >= plan.seconds || plan.out.join("stop").exists() || failed.is_some() || plan.once && w.taken > 0) {
+        if end.is_none() && (ENOUGH.load(Ordering::SeqCst) || w.since.elapsed().as_secs() >= plan.seconds || plan.out.join("stop").exists() || failed.is_some() || plan.once && w.taken >= plan.take.len().max(1)) {
             for k in w.threads.values() { unsafe { SuspendThread(k.handle) }; }
             w.disarm();
             for k in w.threads.values() { unsafe { ResumeThread(k.handle) }; }
@@ -224,7 +225,7 @@ pub fn watch(plan: &Plan) -> Result<Vec<Held>, Refusal> {
                             for i in 0..w.slots.len() { if which >> i & 1 != 0 { why = why.or(w.stopped(i, e.dwThreadId, &c.0)) } }
                             // go on past an execution stop
                             c.0.Dr6 = 0; c.0.EFlags |= 0x10000; c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64 | 0x10_0001; SetThreadContext(handle, &c.0);
-                            if let (Some(why), None) = (why, &end) { if w.taken < plan.take.len().max(1) { if let Err(e) = w.take(&why, e.dwThreadId) { println!("no copy: {e}"); failed = Some(e) } } }
+                            if let (Some(why), None) = (why, &end) { { if let Err(e) = w.take(&why, e.dwThreadId) { println!("no copy: {e}"); failed = Some(e) } } }
                             // a cell that is used all the time slows the game down
                             for i in 0..w.slots.len() { if w.counts[i] > 60_000 && w.slots[i].0 != 0 { println!("stop {i} came 60,000 times and is taken out"); w.slots[i].0 = 0; for k in w.threads.values() { arm(k.handle, &w.slots); } } }
                         } _ => if end.is_none() { answer = DBG_EXCEPTION_NOT_HANDLED } }

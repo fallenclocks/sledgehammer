@@ -52,7 +52,7 @@ fn dump(t: &Trace<'_>, w: &World<'_>, out: &str) {
     }
     let mut rank: Vec<(usize, usize)> = t.buffers.done.iter().enumerate().map(|(i, r)| { let mut seen = std::collections::HashSet::new(); for l in &r.labels { if *l == label::MANY || *l == 0 { continue } let v = ta.labels.list(*l); if v.len() <= 24 { for a in v { let a = a & !label::VIA; if w.region(a).is_some_and(|r| r.writable) && !w.is_library(a) { seen.insert(a); } } } } (seen.len(), i) }).collect();
     rank.sort_unstable(); rank.reverse();
-    for (k, i) in rank.iter().take(24) { let r = &t.buffers.done[*i]; line(&mut o, &format!("STREAM {:x} {k} {} 1 buffer", r.start, r.bytes.len()), &r.bytes, &r.labels, &r.steps); }
+    for (k, i) in rank.iter().take(std::env::args().position(|a| a == "--top").map_or(24, |i| std::env::args().nth(i + 1).unwrap().parse().unwrap())) { let r = &t.buffers.done[*i]; line(&mut o, &format!("STREAM {:x} {k} {} 1 buffer", r.start, r.bytes.len()), &r.bytes, &r.labels, &r.steps); }
     for l in &used { if *l & label::SET != 0 && *l != label::MANY { writeln!(o, "SET {l:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
     let mut a: Vec<_> = ta.access.iter().collect(); a.sort_by_key(|x| x.0);
     for (at, x) in a { writeln!(o, "A {at:x} {} {} {:x} {:x} {:x} {}", x.size, u8::from(x.float), x.base, x.pointer, x.rip, x.step).unwrap() }
@@ -116,12 +116,16 @@ fn main() {
             let mut t = Trace::new(&w, true); t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0);
             if has("--team") { let m = moment.as_ref().expect("a moment file"); let team = sledgehammer_emu::flow::team::Team::new(m, &w); for e in &team.members { eprintln!("  thread {} {:?} in {}", e.id, e.wait, e.at) } t.team = Some(team); } let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
             if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
-            let end = loop { let end = t.go(&mut c, 1_000_000, None, |_, _| {}); let now = (t.os.files.len(), t.os.files.iter().map(|f| f.written).sum::<usize>()); quiet = if now == last { quiet + 1 } else { 0 }; last = now; if end != sledgehammer_emu::frozen::End::Budget || quiet >= quiet_for || t.steps > 3_000_000_000 { break end } };
+            let max: u64 = get("--max").map_or(3000, |m| m.parse().unwrap()); let count: Vec<u64> = get("--count").map_or(vec![], |c| c.split(',').map(|x| w.base + h(x)).collect()); let mut met: std::collections::BTreeMap<(u64, u64), u32> = Default::default(); let mut functions: sledgehammer_emu::frozen::FastSet<u64> = Default::default(); let mut said = std::time::Instant::now();
+            let end = loop { let end = t.go(&mut c, 1_000_000, None, |to, c| { functions.insert(to); if count.contains(&to) { *met.entry((to, w.u64(c.gpr[1]).unwrap_or(0))).or_default() += 1; } });
+                if said.elapsed().as_secs() >= 20 { said = std::time::Instant::now(); eprintln!("  .. {} M instructions, {} functions, {} files, thread {}, {:?}", t.steps / 1_000_000, functions.len(), t.os.files.len(), t.team.as_ref().map_or(0, |x| x.members[x.now].id), t1.elapsed()) } let now = (t.os.files.len(), t.os.files.iter().map(|f| f.written).sum::<usize>()); quiet = if now == last { quiet + 1 } else { 0 }; last = now; if end != sledgehammer_emu::frozen::End::Budget || quiet >= quiet_for || t.steps > max * 1_000_000 { break end } };
             eprintln!("{end:?} {} after {} M instructions, {:?}", t.stopped, t.steps as f64 / 1e6, t1.elapsed());
             t.finish();
             if end != sledgehammer_emu::frozen::End::Budget { let b = sledgehammer_emu::flow::trace::backtrace(&w, &mut t.space, &c); eprintln!("  stack: {}", b.iter().take(16).map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(" < ")) }
             for f in &t.os.files { eprintln!("  file {} {} bytes write {}", f.path, f.data.len(), f.write) }
             for (n, k) in &t.given_up { eprintln!("  given up x{k}: {n}") }
+            eprintln!("  {} different functions ran", functions.len());
+            for ((f, class), n) in &met { eprintln!("  entered {:x} with {:x} x{n}", f - w.base, class.wrapping_sub(w.base)) }
             if let Some(team) = &t.team { eprintln!("  {} turns", team.turns); for e in &team.members { eprintln!("  thread {} ran {} now {:?}", e.id, e.ran, e.wait) } }
             if let Some(o) = get("--out") { dump(&t, &w, &o) }
         }
