@@ -53,7 +53,7 @@ use crate::attest::{
 };
 use crate::goals::{
     open_or_init_project, save_to_project, validate_counterevidence, EvidenceItem, EvidenceKind,
-    EvidenceStance, Goal, GoalCatalog, GoalStatus, Playbook,
+    EvidenceStance, Goal, GoalCandidate, GoalCatalog, GoalStatus, Playbook,
 };
 use crate::model_approval::{self, ModelApproval};
 
@@ -481,6 +481,11 @@ pub struct ApprovalRequest {
     /// Candidate RVA or field offset snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_rva: Option<u32>,
+    /// What the request asks to approve, as [`GoalCandidate::binding_digest`]. A decision on
+    /// the request counts only while the goal's candidate still has it. `None` for requests
+    /// queued before it was recorded, which are held to `candidate_rva` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_binding: Option<String>,
     /// Number of fallback signatures attached to the candidate.
     pub signatures_count: usize,
     /// `true` if signatures resolved uniquely on `build` when queued.
@@ -1256,6 +1261,18 @@ pub fn is_candidate_function(goal: &Goal, rva: u32) -> bool {
     })
 }
 
+/// Whether `request` asks about `goal`'s current candidate: the same target and, when the
+/// request recorded it, the same binding. The offset of a field found in another function, or
+/// another contract, is a different question from the one a person answered.
+pub(crate) fn request_is_for_candidate(goal: &Goal, request: &ApprovalRequest) -> bool {
+    let candidate = goal.candidate.as_ref();
+    candidate.and_then(|c| c.rva) == request.candidate_rva
+        && request
+            .candidate_binding
+            .as_ref()
+            .is_none_or(|binding| candidate.is_some_and(|c| c.binding_digest() == *binding))
+}
+
 fn record_attempt(
     project_dir: &Path,
     input: NewReplicationAttempt,
@@ -1460,7 +1477,7 @@ pub fn submit_approval_request(
         .find(|req| {
             req.goal_id == goal.id
                 && req.build == catalog.build
-                && req.candidate_rva == cand_rva
+                && request_is_for_candidate(goal, req)
                 && req.tier == judgement.tier
                 && req.kind == input.kind
         });
@@ -1487,6 +1504,7 @@ pub fn submit_approval_request(
         kind: input.kind,
         tier: judgement.tier,
         candidate_rva: cand_rva,
+        candidate_binding: goal.candidate.as_ref().map(GoalCandidate::binding_digest),
         signatures_count: goal.candidate.as_ref().map_or(0, |c| c.signatures.len()),
         verified_on_build: catalog.assess(goal).locator_verified_on_build,
         summary,
@@ -1559,7 +1577,7 @@ pub fn load_approval_queue(project_dir: &Path) -> Result<ApprovalQueueSnapshot, 
             .filter(|goal| {
                 goal.kind == req.goal_kind
                     && req.candidate_rva.is_some()
-                    && goal.candidate.as_ref().and_then(|c| c.rva) == req.candidate_rva
+                    && request_is_for_candidate(goal, &req)
             })
             .map(|goal| judge_goal(&catalog, goal, &all_replications));
         let clear = req.tier == JudgementTier::HighConfidenceReady
@@ -1673,11 +1691,10 @@ pub fn decide_approval_request(
             let (img, build) = exe_image.ok_or(
                 "approving a request requires --exe <game.exe> to re-verify every signature",
             )?;
-            let current_rva = catalog
+            if !catalog
                 .get(&req.goal_id)
-                .and_then(|g| g.candidate.as_ref())
-                .and_then(|c| c.rva);
-            if current_rva != req.candidate_rva {
+                .is_some_and(|goal| request_is_for_candidate(goal, &req))
+            {
                 return Err(format!(
                     "goal '{}' candidate changed since request '{request_id}' was queued; re-submit approval request first",
                     req.goal_id
@@ -1758,8 +1775,7 @@ pub fn batch_approve_clear(
             skipped.push((req.id, format!("goal '{}' no longer exists", req.goal_id)));
             continue;
         };
-        let current_rva = goal.candidate.as_ref().and_then(|c| c.rva);
-        if current_rva != req.candidate_rva {
+        if !request_is_for_candidate(goal, &req) {
             skipped.push((
                 req.id,
                 format!("goal '{}' candidate changed after queueing", req.goal_id),
@@ -2352,7 +2368,7 @@ pub(crate) fn append_jsonl_record<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::goals::{EvidenceItem, GoalCandidate, StarterPackId};
+    use crate::goals::{EvidenceItem, StarterPackId};
     use crate::goals_ops::synthesize_candidate_signatures;
     use sledgehammer_index::{
         naming::file_sha256,

@@ -54,6 +54,7 @@ use sledgehammer_index::{
     flow::{self, Limits},
     ghidra::{self, DecompileOptions, DecompileReport, TargetRequest, ToolchainIdentity},
     live_registry::{LiveRegistriesReport, ValueKind},
+    locator_review::{check_reach, same_function},
     module_index::ModuleIndex,
     naming::{file_sha256, is_placeholder_name},
     project::Project,
@@ -3303,7 +3304,8 @@ Start by listing the goals, pick the highest-priority unblocked `pending` goal w
 ///   global writers/readers before scanning code sections) and emits unique masked
 ///   [`Signature::Pattern`] locators with [`RipOperand`].
 /// * For [`TargetKind::FieldOffset`]: preserves verified field locators or synthesizes a unique
-///   [`Signature::FieldInsn`] from `fn_hint` / cited functions when unambiguous.
+///   [`Signature::FieldInsn`] from `fn_hint`, or from the cited functions without one, when
+///   unambiguous.
 ///
 /// Every returned signature is verified to satisfy `sig.resolve(image) == Ok(Rva(target_rva))`
 /// and `kind.check(image, Rva(target_rva)).is_ok()`.
@@ -3330,7 +3332,10 @@ pub fn synthesize_candidate_signatures(
 
     let mut out: Vec<Signature> = Vec::new();
     let push_verified = |out: &mut Vec<Signature>, sig: Signature| -> bool {
-        if sig.resolve(image) == Ok(target) && !out.contains(&sig) {
+        if sig.resolve(image) == Ok(target)
+            && check_reach(image, &sig).is_ok()
+            && !out.contains(&sig)
+        {
             out.push(sig);
             true
         } else {
@@ -3513,17 +3518,19 @@ fn repair_one_function_string_ref(
     };
     let lea_rva = sig.anchor(image)?.ok()?;
     let target = Rva(target_rva);
-    let in_function = image.function_start(lea_rva.0) == Some(target)
-        || index.is_some_and(|idx| {
+    // Any string reaches any function by some offset, so the offset only means something when
+    // the function itself uses the string.
+    let in_function = same_function(image, lea_rva, target).unwrap_or_else(|| {
+        index.is_some_and(|idx| {
             idx.harvest.catalog.strings.iter().any(|s| {
                 !s.wide
                     && s.text == *string
                     && s.uses
                         .iter()
-                        .any(|u| u.function == Some(target) || u.insn == lea_rva)
+                        .any(|u| u.function == Some(target) && u.insn == lea_rva)
             })
-        })
-        || (lea_rva.0 >= target_rva && lea_rva.0.saturating_sub(target_rva) <= 0x20_000);
+        }) || (lea_rva.0 >= target_rva && lea_rva.0 - target_rva <= 0x20_000)
+    });
     if !in_function {
         return None;
     }
@@ -3992,7 +3999,10 @@ fn synthesize_field_insn_signature(
     fn_hint: Option<u32>,
     evidence: &[EvidenceItem],
 ) -> Option<Signature> {
-    let hints = collect_hint_functions(None, 0, fn_hint, evidence);
+    // A function the evidence only mentions can use the same offset of another structure, so
+    // it stands in only while nobody says which function the field was seen in.
+    let cited = if fn_hint.is_some() { &[] } else { evidence };
+    let hints = collect_hint_functions(None, 0, fn_hint, cited);
     let target = Rva(field_offset);
     for fn_start in hints {
         let Ok((

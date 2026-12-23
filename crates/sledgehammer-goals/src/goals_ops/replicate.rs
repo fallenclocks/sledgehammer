@@ -10,7 +10,7 @@
 //! | Strategy | What the tool checks | How it fails |
 //! | --- | --- | --- |
 //! | `struct_slice` | the field's offset and width are the ones the slice of its owner (the writer function and the owner class's virtual methods) finds | no access at that offset, a different width, or another field overlapping it |
-//! | `orthogonal_signature` | at least two signature families of different kinds each resolve uniquely on this build and land on the candidate | a signature is not unique, resolves elsewhere, or only one family exists (inconclusive) |
+//! | `orthogonal_signature` | at least two signature families of different kinds each resolve uniquely on this build and land on the candidate | a signature is not unique, resolves elsewhere, crosses over from another function, or only one family exists (inconclusive) |
 //! | `rival_elimination` | each rival (listed by the caller, named in an open approval request, or found sharing a caller, callee, string or global) lacks an anchor the goal states, checked on the index | a rival has every anchor the candidate has, or no rival can be found (inconclusive) |
 //! | `ghidra_pcode` | runs `decompile` where a cached Ghidra toolchain exists | reports "not available" and records nothing without one |
 //!
@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use sledgehammer_index::{
     cfg,
     flow::{self, Limits},
+    locator_review::check_reach,
 };
 use sledgehammer_scan::{sig::Signature, PeImage, Rva, TargetKind};
 
@@ -561,9 +562,12 @@ impl GoalWorkspace {
             let family = signature_family(sig);
             refs.push(format!("signature:{family}#{idx}"));
             match sig.resolve(&img) {
-                Ok(r) if r.0 == target => {
-                    landed.insert(family);
-                }
+                Ok(r) if r.0 == target => match check_reach(&img, sig) {
+                    Ok(()) => {
+                        landed.insert(family);
+                    }
+                    Err(e) => problems.push(format!("signature #{idx} ({family}): {e}")),
+                },
                 Ok(r) => problems.push(format!(
                     "signature #{idx} ({family}) lands on 0x{:X}, not 0x{target:X}",
                     r.0
