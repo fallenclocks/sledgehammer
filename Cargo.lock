@@ -866,6 +866,7 @@ dependencies = [
  "sledgehammer-gate",
  "sledgehammer-hook",
  "sledgehammer-io",
+ "sledgehammer-proxy",
  "sledgehammer-scan",
  "sledgehammer-seh",
  "tempfile",
