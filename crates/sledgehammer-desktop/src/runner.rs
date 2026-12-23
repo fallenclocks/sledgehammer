@@ -382,6 +382,37 @@ struct Completed {
     summary: String,
     partial: bool,
 }
+
+/// Brings the project's goal catalog up to date after a run: the new build and revision,
+/// the framework, and the goals its run directions name.
+fn update_goals(o: &Options) -> Result<(), String> {
+    use sledgehammer_discover::{goals, run_directions::Directions};
+    let (mut catalog, reconciled) = goals::open_or_init_project(&o.out)?;
+    let mut changed = reconciled.build_changed
+        || reconciled.revision_changed
+        || !o.out.join(goals::GOALS_FILENAME).exists();
+    if let Some(fw) = &o.framework {
+        if catalog.framework_id.is_none() {
+            catalog.framework_id = Some(fw.framework_id.clone());
+            changed = true;
+        }
+    }
+    // The run itself has already read and reported on the directions.
+    let directions = o
+        .directions
+        .as_ref()
+        .and_then(|path| offline::read_private_input(path).ok())
+        .and_then(|bytes| Directions::parse(&bytes).ok());
+    if let Some(directions) = directions {
+        let imported = catalog.import_run_directions(&directions);
+        changed |= imported.added > 0 || imported.updated > 0;
+    }
+    if changed {
+        goals::save_to_project(&o.out, &catalog)?;
+    }
+    Ok(())
+}
+
 fn execute(
     o: &Options,
     stop: &AtomicBool,
@@ -421,35 +452,7 @@ fn execute(
         return Err("Selected executable not found.".into());
     }
     let result = offline::run(o, || stop.load(Ordering::Acquire), progress)?;
-    if let Ok((mut catalog, reconciled)) =
-        sledgehammer_discover::goals::open_or_init_project(&o.out)
-    {
-        let mut changed = reconciled.build_changed
-            || reconciled.revision_changed
-            || !o
-                .out
-                .join(sledgehammer_discover::goals::GOALS_FILENAME)
-                .exists();
-        if let Some(fw) = &o.framework {
-            if catalog.framework_id.is_none() {
-                catalog.framework_id = Some(fw.framework_id.clone());
-                changed = true;
-            }
-        }
-        if let Some(dir_path) = &o.directions {
-            if let Ok(bytes) = offline::read_private_input(dir_path) {
-                if let Ok(dirs) = sledgehammer_discover::run_directions::Directions::parse(&bytes) {
-                    let rep = catalog.import_run_directions(&dirs);
-                    if rep.added > 0 || rep.updated > 0 {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if changed {
-            let _ = sledgehammer_discover::goals::save_to_project(&o.out, &catalog);
-        }
-    }
+    let goals_problem = update_goals(o).err();
     let counts = result.run.index;
     let mode_prefix = if o.index.harvest.is_some() || o.live_registries.is_some() {
         "Hybrid (disk + harvest)   ·   "
@@ -467,6 +470,9 @@ fn execute(
     }
     if let Some(reason) = counts.trace_skipped {
         summary += &format!("\nTrace skipped. {reason}");
+    }
+    if let Some(reason) = goals_problem {
+        summary += &format!("\nGoals not updated. {reason}");
     }
     if result.report.investigation_remaining > 0 {
         summary += &format!(
@@ -1288,6 +1294,38 @@ mod tests {
             .is_some_and(|v| v.contains("declares no framework metadata"))));
         form.profile = None;
         assert_eq!(edits(&render(&mut form)), 2);
+    }
+
+    #[test]
+    fn unreadable_goals_are_reported_and_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, _) = crate::fixture::fixture(temp.path(), 0);
+        let form = Form {
+            root: temp.path().join("source").display().to_string(),
+            out: project.display().to_string(),
+            resume: true,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let mut o = form.options().unwrap();
+        setup::preflight(&form, &mut o).unwrap();
+        let healthy = execute(&o, &stop, |_| {}).unwrap();
+        assert!(!healthy.summary.contains("Goals not updated"));
+
+        let request = crate::data::Request::open(project.clone());
+        let goals = project.join(sledgehammer_discover::goals::GOALS_FILENAME);
+        assert!(crate::data::load(&request).unwrap().goals.is_some());
+        std::fs::write(&goals, b"{ cut short").unwrap();
+        let mut o = form.options().unwrap();
+        setup::preflight(&form, &mut o).unwrap();
+        let damaged = execute(&o, &stop, |_| {}).unwrap();
+        assert!(damaged.summary.contains("Goals not updated"));
+        assert_eq!(std::fs::read(&goals).unwrap(), b"{ cut short");
+        let snapshot = crate::data::load(&request).unwrap();
+        assert!(snapshot.goals.is_none() && snapshot.goals_problem.is_some());
+
+        std::fs::remove_file(&goals).unwrap();
+        assert!(crate::data::load(&request).unwrap().goals_problem.is_none());
     }
 
     #[test]

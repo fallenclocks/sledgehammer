@@ -262,6 +262,8 @@ pub struct Snapshot {
     pub activity: Option<Scope>,
     pub overview: Overview,
     pub goals: Option<sledgehammer_discover::goals::GoalCatalog>,
+    /// Why an existing `goals.json` could not be read. `None` when it is simply absent.
+    pub goals_problem: Option<String>,
     pub exe: String,
     pub build: String,
     pub revision: String,
@@ -621,18 +623,20 @@ pub fn load_cancellable(
         let candidate = PathBuf::from(&s.locator);
         (candidate.is_absolute() && candidate.is_file()).then_some(candidate)
     });
-    let goals = sledgehammer_discover::goals::load_from_project(&q.root)
-        .ok()
-        .flatten()
-        .map(|mut catalog| {
+    let (goals, goals_problem) = match sledgehammer_discover::goals::load_from_project(&q.root) {
+        Ok(Some(mut catalog)) => {
             catalog.reconcile_project(&p.main_sha256, Some(&p.revision));
-            catalog
-        });
+            (Some(catalog), None)
+        }
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e)),
+    };
     let mut result = Snapshot {
         activity: publication.activity,
         overview: publication.overview,
         exe_locator,
         goals,
+        goals_problem,
         exe: main_source
             .map(|s| {
                 s.locator
