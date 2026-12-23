@@ -542,9 +542,12 @@ impl GuidedState {
         ui.horizontal_wrapped(|ui| {
             if primary(ui, "Continue to Goals Board ->").clicked() {
                 if snapshot.goals.is_none() && !synthetic {
-                    if let Ok((cat, _)) = open_or_init_project(root) {
-                        let _ = save_to_project(root, &cat);
-                        snapshot.goals = Some(cat);
+                    match open_or_init_project(root).and_then(|(catalog, _)| {
+                        save_to_project(root, &catalog)?;
+                        Ok(catalog)
+                    }) {
+                        Ok(catalog) => snapshot.goals = Some(catalog),
+                        Err(e) => self.feedback = Some(Err(e)),
                     }
                 }
                 self.step = GuidedStep::Goals;
@@ -641,6 +644,18 @@ impl GuidedState {
 
         if snapshot.goals.is_none() {
             ui.add_space(8.);
+            if let Some(problem) = &snapshot.goals_problem {
+                ui.label(
+                    RichText::new("This project's goals.json cannot be read")
+                        .font(semibold(ui, 16.)),
+                );
+                ui.colored_label(WARNING, problem);
+                muted(
+                    ui,
+                    "Nothing was changed. Restore the file from a backup, or move it out of the project folder to start a new catalog.",
+                );
+                return action;
+            }
             Frame::new()
                 .fill(Color32::from_rgb(247, 250, 253))
                 .stroke(egui::Stroke::new(1_f32, LINE))

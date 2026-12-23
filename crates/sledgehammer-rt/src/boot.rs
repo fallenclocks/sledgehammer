@@ -693,10 +693,13 @@ impl<F: Framework> StagedBoot<F> {
             return false;
         }
         self.set_stage(BootStage::Disarmed);
-        st.framework.event(&BootEvent::Disarmed {
-            check,
-            verdict: &fresh.verdict,
-        });
+        // A handler that panics while logging must not keep the hooks from coming out.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            st.framework.event(&BootEvent::Disarmed {
+                check,
+                verdict: &fresh.verdict,
+            });
+        }));
         if catch_unwind(AssertUnwindSafe(|| st.framework.disarm(&fresh.verdict))).is_err() {
             self.fault(st, "disarm");
         }

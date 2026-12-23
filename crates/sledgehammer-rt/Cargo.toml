@@ -26,6 +26,7 @@ sha2 = "0.11"
 sledgehammer-seh = { path = "../sledgehammer-seh" }
 
 [dev-dependencies]
+sledgehammer-proxy = { path = "../sledgehammer-proxy" }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 tempfile = "3"
 

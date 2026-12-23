@@ -91,6 +91,32 @@ impl OpenAccess {
             || matches!(self.creation_disposition, CREATE_ALWAYS | TRUNCATE_EXISTING)
     }
 
+    /// Whether the open could change the file in any way: every write, delete, owner or
+    /// attribute right, or a disposition that creates or empties the file.
+    ///
+    /// Wider than [`Self::writes`], which tells a save from a load. `OPEN_ALWAYS` alone
+    /// does not count: it leaves a file that exists as it is.
+    #[must_use]
+    pub fn may_change_file(&self) -> bool {
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_WRITE_EA: u32 = 0x0010;
+        const CREATE_NEW: u32 = 1;
+        self.writes()
+            || self.desired_access
+                & (MAXIMUM_ALLOWED
+                    | WRITE_OWNER
+                    | WRITE_DAC
+                    | DELETE
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_WRITE_EA)
+                != 0
+            || self.creation_disposition == CREATE_NEW
+    }
+
     /// Whether the open may read: `GENERIC_READ`, `GENERIC_ALL` or `FILE_READ_DATA`.
     #[must_use]
     pub fn reads(&self) -> bool {

@@ -12,16 +12,25 @@ use std::fmt;
 /// Helper executables that can load a proxy DLL from the game folder but are never the
 /// game. Compared case-insensitively.
 pub const BUILTIN_DENIED_EXES: &[&str] = &[
+    // Crash reporters.
     "crashreportclient.exe",
+    "crashpad_handler.exe",
     "unitycrashhandler64.exe",
+    "werfault.exe",
     "steamerrorreporter.exe",
     "steamerrorreporter64.exe",
     "sledgehammer-crashwatch.exe",
-    "rundll32.exe",
-    "easyanticheat_eos_setup.exe",
-    "start_protected_game.exe",
-    "beservice.exe",
     "bssndrpt64.exe",
+    // Anti-cheat bootstrappers and launchers.
+    "start_protected_game.exe",
+    "easyanticheat_setup.exe",
+    "easyanticheat_eos_setup.exe",
+    "beservice.exe",
+    "beservice_x64.exe",
+    // Generic Windows hosts that can be pointed at a game folder.
+    "rundll32.exe",
+    "regsvr32.exe",
+    "dllhost.exe",
 ];
 
 /// The framework's executable rules.
@@ -124,6 +133,21 @@ mod tests {
         );
         assert!(f.check("RUNDLL32.EXE").is_err());
         assert_eq!(f.check(""), Err(ExeRefusal::Unknown));
+    }
+
+    /// The proxy and Stage 0 are two lines of defence against the same processes, so a
+    /// helper that only one of them knows gets through the other.
+    #[test]
+    fn stage_0_and_the_proxy_stay_out_of_the_same_programs() {
+        let sorted = |names: &[&'static str]| {
+            let mut names = names.to_vec();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(
+            sorted(BUILTIN_DENIED_EXES),
+            sorted(sledgehammer_proxy::chain::DENIED_HOST_EXES)
+        );
     }
 
     #[test]

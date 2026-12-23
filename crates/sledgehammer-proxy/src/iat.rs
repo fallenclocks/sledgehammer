@@ -779,37 +779,54 @@ unsafe fn patch_iat_slot(slot: &HookSlot, iat_ptr: *mut usize) {
 
 unsafe fn restore_exe_iat_hooks() {
     for slot in &HOOK_SLOTS {
-        let addr = slot.iat_addr.load(Ordering::Acquire);
-        let orig = slot.original.load(Ordering::Acquire);
-        if addr == 0 || orig == 0 {
-            continue;
-        }
-        let iat_ptr = addr as *mut usize;
-        let mut old_prot = PAGE_PROTECTION_FLAGS(0);
-        // SAFETY: Restore the original IAT slot outside Loader Lock before loading the core DLL.
-        if unsafe {
+        // SAFETY: Forwarded from the caller; the slots were recorded by `patch_iat_slot`.
+        unsafe { restore_iat_slot(slot) };
+    }
+}
+
+/// Puts one IAT slot back, if it still holds this proxy's replacement.
+///
+/// # Safety
+///
+/// A non-zero `slot.iat_addr` must be a readable IAT entry recorded by [`patch_iat_slot`].
+unsafe fn restore_iat_slot(slot: &HookSlot) {
+    let addr = slot.iat_addr.load(Ordering::Acquire);
+    let orig = slot.original.load(Ordering::Acquire);
+    if addr == 0 || orig == 0 {
+        return;
+    }
+    let iat_ptr = addr as *mut usize;
+    // Take out only what this proxy put in. Another tool (an overlay, a recorder) may
+    // have patched the slot since; it calls on through our replacement, which stays
+    // loaded, so writing the old address back would silently remove its hook.
+    // SAFETY: `iat_ptr` is the readable slot recorded by `patch_iat_slot`.
+    if unsafe { core::ptr::read_volatile(iat_ptr) } != (slot.replacement)() {
+        return;
+    }
+    let mut old_prot = PAGE_PROTECTION_FLAGS(0);
+    // SAFETY: Restore the original IAT slot outside Loader Lock before loading the core DLL.
+    if unsafe {
+        VirtualProtect(
+            iat_ptr.cast(),
+            core::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut old_prot,
+        )
+    }
+    .is_ok()
+    {
+        // SAFETY: Restoring original import address into host IAT.
+        unsafe { core::ptr::write_volatile(iat_ptr, orig) };
+        let mut unused = PAGE_PROTECTION_FLAGS(0);
+        // SAFETY: Restoring IAT page protection.
+        let _ = unsafe {
             VirtualProtect(
                 iat_ptr.cast(),
                 core::mem::size_of::<usize>(),
-                PAGE_READWRITE,
-                &mut old_prot,
+                old_prot,
+                &mut unused,
             )
-        }
-        .is_ok()
-        {
-            // SAFETY: Restoring original import address into host IAT.
-            unsafe { core::ptr::write_volatile(iat_ptr, orig) };
-            let mut unused = PAGE_PROTECTION_FLAGS(0);
-            // SAFETY: Restoring IAT page protection.
-            let _ = unsafe {
-                VirtualProtect(
-                    iat_ptr.cast(),
-                    core::mem::size_of::<usize>(),
-                    old_prot,
-                    &mut unused,
-                )
-            };
-        }
+        };
     }
 }
 
@@ -913,4 +930,46 @@ unsafe extern "system" fn hook_get_file_version_info_size_a(
         return unsafe { func(filename, handle) };
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replacement() -> usize {
+        0x1111_2222
+    }
+
+    /// Stands in for one IAT entry: heap memory, so `VirtualProtect` works on it.
+    fn patched(original: usize) -> (HookSlot, Box<usize>) {
+        let slot = HookSlot::new("Test", replacement);
+        let mut entry = Box::new(original);
+        // SAFETY: `entry` is a live, aligned, readable word.
+        unsafe { patch_iat_slot(&slot, std::ptr::from_mut(&mut *entry)) };
+        (slot, entry)
+    }
+
+    fn read(entry: &usize) -> usize {
+        // SAFETY: A plain read of a live word that was written through a raw pointer.
+        unsafe { std::ptr::read_volatile(entry) }
+    }
+
+    #[test]
+    fn a_slot_that_is_still_ours_goes_back_to_the_original() {
+        let (slot, entry) = patched(0xAAAA_BBBB);
+        assert_eq!(read(&entry), replacement());
+        // SAFETY: `entry` outlives the call.
+        unsafe { restore_iat_slot(&slot) };
+        assert_eq!(read(&entry), 0xAAAA_BBBB);
+    }
+
+    #[test]
+    fn a_hook_another_tool_put_on_top_stays() {
+        let (slot, mut entry) = patched(0xAAAA_BBBB);
+        // SAFETY: Another tool writes its own hook over ours.
+        unsafe { std::ptr::write_volatile(std::ptr::from_mut(&mut *entry), 0xCCCC_DDDD) };
+        // SAFETY: `entry` outlives the call.
+        unsafe { restore_iat_slot(&slot) };
+        assert_eq!(read(&entry), 0xCCCC_DDDD);
+    }
 }

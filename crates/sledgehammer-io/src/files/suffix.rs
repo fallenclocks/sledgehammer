@@ -253,6 +253,10 @@ impl SuffixRedirects {
 ///
 /// Readers in the detours never block: [`Self::publish`] swaps the index
 /// atomically and an open already in flight finishes on the index it loaded.
+///
+/// Only opens that leave the file as it is are redirected. An open that may write to,
+/// empty or delete the file ([`OpenAccess::may_change_file`](super::OpenAccess::may_change_file))
+/// gets the game's own path, so the game never changes a mod's file.
 #[derive(Debug, Default)]
 pub struct SwappableRedirects {
     current: ArcSwap<SuffixRedirects>,
@@ -280,6 +284,9 @@ impl SwappableRedirects {
 
 impl RedirectPolicy for SwappableRedirects {
     fn redirect(&self, request: &OpenRequest<'_>, open: &mut dyn FnMut(WidePath<'_>)) {
+        if request.access().may_change_file() {
+            return;
+        }
         let index = self.current.load();
         if let Some(target) = index.lookup(request.path()) {
             target.hits.fetch_add(1, Ordering::Relaxed);
@@ -291,7 +298,7 @@ impl RedirectPolicy for SwappableRedirects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::OpenApi;
+    use crate::files::{OpenAccess, OpenApi};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -387,5 +394,51 @@ mod tests {
             4
         );
         assert_eq!(policy.current().hit_counts().get(key), Some(&4));
+    }
+
+    #[test]
+    fn opens_that_may_change_the_file_get_the_games_own_path() {
+        let policy = SwappableRedirects::new();
+        policy.publish(SuffixRedirects::build([("data/user.ini", "/m/user")], None));
+        let raw = wide(r"C:\Game\data\user.ini");
+        let redirected = |desired_access, creation_disposition| {
+            let request = OpenRequest::new(OpenApi::CreateFileW, &raw).with_access(OpenAccess {
+                desired_access,
+                creation_disposition,
+            });
+            let mut opened = false;
+            policy.redirect(&request, &mut |_| opened = true);
+            opened
+        };
+        for (access, disposition) in [
+            (0x8000_0000, 3), // read an existing file
+            (0x8000_0000, 4), // read, OPEN_ALWAYS
+            (0x0000_0001, 3), // FILE_READ_DATA
+            (0x0000_0080, 3), // FILE_READ_ATTRIBUTES
+            (0, 3),           // does it exist?
+        ] {
+            assert!(redirected(access, disposition), "{access:#x}/{disposition}");
+        }
+        for (access, disposition) in [
+            (0x4000_0000, 2), // write, CREATE_ALWAYS: would empty the mod's file
+            (0xC000_0000, 3), // read and write
+            (0x1000_0000, 3), // GENERIC_ALL
+            (0x0200_0000, 3), // MAXIMUM_ALLOWED
+            (0x0001_0000, 3), // DELETE
+            (0x0004_0000, 3), // WRITE_DAC
+            (0x0008_0000, 3), // WRITE_OWNER
+            (0x0000_0100, 3), // FILE_WRITE_ATTRIBUTES
+            (0x0000_0010, 3), // FILE_WRITE_EA
+            (0x0000_0004, 3), // FILE_APPEND_DATA
+            (0x8000_0000, 1), // CREATE_NEW
+            (0x8000_0000, 2), // CREATE_ALWAYS
+            (0x8000_0000, 5), // TRUNCATE_EXISTING
+        ] {
+            assert!(
+                !redirected(access, disposition),
+                "{access:#x}/{disposition}"
+            );
+        }
+        assert_eq!(policy.current().hit_count("data/user.ini"), 5);
     }
 }

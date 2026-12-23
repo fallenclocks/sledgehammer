@@ -221,6 +221,8 @@ pub const DENIED_HOST_EXES: &[&str] = &[
     "werfault.exe",
     "steamerrorreporter.exe",
     "steamerrorreporter64.exe",
+    "sledgehammer-crashwatch.exe",
+    "bssndrpt64.exe",
     // Anti-cheat bootstrappers and launchers.
     "start_protected_game.exe",
     "easyanticheat_setup.exe",
