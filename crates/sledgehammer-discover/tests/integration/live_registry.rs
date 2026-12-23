@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use sledgehammer_discover::live_registry::{
     find_objects, read_registries, ModuleMap, RegistryOptions, ValueKind,
 };
-use sledgehammer_discover::reflection_live::BufferMemory;
+use sledgehammer_discover::reflection_live::{BufferMemory, GuardedMemory, MemoryReadError};
 
 const BASE: u64 = 0x1_4000_0000;
 const MODULE: usize = 0x10000;
@@ -326,4 +326,36 @@ fn the_object_scan_stops_at_its_limit_and_says_so() {
     let (objects, truncated) = find_objects(&p.memory(), &Process::regions(), &map(), &options);
     assert!(truncated);
     assert_eq!(objects.values().map(Vec::len).sum::<usize>(), 3);
+}
+
+#[test]
+fn a_page_that_went_away_hides_only_its_own_objects() {
+    struct Holed<'a>(&'a dyn GuardedMemory, usize);
+    impl GuardedMemory for Holed<'_> {
+        fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError> {
+            if va < self.1 + 0x1000 && va + out.len() > self.1 {
+                return Err(MemoryReadError::Unreadable { va, len: out.len() });
+            }
+            self.0.read(va, out)
+        }
+    }
+
+    let p = process(None);
+    let memory = p.memory();
+    let (all, _) = find_objects(
+        &memory,
+        &Process::regions(),
+        &map(),
+        &RegistryOptions::default(),
+    );
+    let last = all.values().flatten().max().copied().unwrap();
+    // The game freed a page behind the last object before the scan got there.
+    let gone = usize::try_from(last).unwrap().next_multiple_of(0x1000) + 0x1000;
+    let (found, _) = find_objects(
+        &Holed(&memory, gone),
+        &Process::regions(),
+        &map(),
+        &RegistryOptions::default(),
+    );
+    assert_eq!(found, all);
 }

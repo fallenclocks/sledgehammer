@@ -12,6 +12,8 @@
 //! block that a test host places in its own memory, so the seam is exercised end to
 //! end without any game.
 
+use std::ops::Range;
+
 use crate::reflection::{JsonLinesReflection, ReflectionField, ReflectionReader};
 
 /// The running module a live reader looks at.
@@ -70,6 +72,41 @@ pub trait GuardedMemory {
     /// # Errors
     /// [`MemoryReadError`] when the range cannot be read.
     fn read(&self, va: usize, out: &mut [u8]) -> Result<(), MemoryReadError>;
+}
+
+/// The smallest part of memory that can go away on its own.
+const PAGE: u64 = 0x1000;
+
+/// Fills `buf` from `at` with `read`, which fails when any byte of its range cannot be read,
+/// and returns the parts of `buf` that were read, in order.
+///
+/// A game frees memory all the time, so a region can lose a page between the moment it was
+/// listed and the read. The pages around it are still there: when the whole range fails, each
+/// page is read alone.
+pub fn readable_parts(
+    at: u64,
+    buf: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Vec<Range<usize>> {
+    let whole = 0..buf.len();
+    if read(at, buf) {
+        return vec![whole];
+    }
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let va = at.saturating_add(start as u64);
+        let to_page_end = usize::try_from(PAGE - va % PAGE).unwrap_or(1);
+        let end = start + to_page_end.min(buf.len() - start);
+        if read(va, &mut buf[start..end]) {
+            match parts.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => parts.push(start..end),
+            }
+        }
+        start = end;
+    }
+    parts
 }
 
 /// Decodes engine metadata from the running module's memory.
@@ -276,5 +313,38 @@ mod tests {
             })
         );
         assert!(memory.read(BASE - 1, &mut out).is_err());
+    }
+
+    #[test]
+    fn a_range_with_missing_pages_is_read_around_them() {
+        // Pages 2 and 5 of the range from 0x800 to 0x6800 are gone.
+        let mut reads = 0;
+        let mut read = |at: u64, out: &mut [u8]| {
+            reads += 1;
+            let end = at + out.len() as u64;
+            if [2u64, 5]
+                .iter()
+                .any(|p| at < (p + 1) * PAGE && end > p * PAGE)
+            {
+                return false;
+            }
+            out.fill(u8::try_from(at / PAGE + 1).unwrap());
+            true
+        };
+        let mut buf = vec![0u8; 0x6000];
+        let parts = readable_parts(0x800, &mut buf, &mut read);
+        assert_eq!(parts, vec![0..0x1800, 0x2800..0x4800, 0x5800..0x6000]);
+        assert_eq!((buf[0], buf[0x7FF], buf[0x800]), (1, 1, 2));
+        assert_eq!((buf[0x2800], buf[0x5800]), (4, 7));
+
+        // One read when nothing is missing.
+        reads = 0;
+        let mut read = |_: u64, _: &mut [u8]| {
+            reads += 1;
+            true
+        };
+        assert_eq!(readable_parts(0x800, &mut buf, &mut read), vec![0..0x6000]);
+        assert_eq!(reads, 1);
+        assert!(readable_parts(0x800, &mut buf, |_, _| false).is_empty());
     }
 }
