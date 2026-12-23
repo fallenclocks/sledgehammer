@@ -33,6 +33,7 @@ pub struct Taint<'w> {
     pub access: FastMap<u64, Access>,
     /// (step, address of the branch, label): decisions taken on values of the frozen moment.
     pub branches: Vec<(u64, u64, L)>,
+    pub decisions: bool,
     /// (address, bytes) stored by the current instruction.
     pub stores: Vec<(u64, u32)>,
     pub step: u64,
@@ -47,7 +48,7 @@ fn slot(r: Register) -> (usize, usize) {
 
 impl<'w> Taint<'w> {
     pub fn new(w: &'w World<'w>) -> Self {
-        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], flags: 0, st: [0; 8], mem: FastMap::default(), access: FastMap::default(), branches: vec![], stores: vec![], step: 0 }
+        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], flags: 0, st: [0; 8], mem: FastMap::default(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0 }
     }
     fn page(&self, p: u64, s: &Space<'_>) -> Box<[L; PAGE]> {
         let a = p * PAGE as u64;
@@ -149,7 +150,7 @@ impl<'w> Taint<'w> {
     }
     fn branch(&mut self, ins: &Instruction) {
         let l = self.labels.value(self.flags, self.w);
-        if l != 0 && self.branches.len() < 30_000_000 { self.branches.push((self.step, ins.ip(), l)) }
+        if l != 0 && self.decisions { self.branches.push((self.step, ins.ip(), l)) }
     }
 
     /// Follows `ins`, which `cpu` is about to run.

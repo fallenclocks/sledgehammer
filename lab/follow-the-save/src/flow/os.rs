@@ -12,7 +12,7 @@ pub const FROM_FILE: u64 = 0x3000_0000_0000;
 pub struct File { pub path: String, pub write: bool, pub data: Vec<u8>, pub labels: Vec<L>, pub at: usize, pub opened: u64, pub stack: Vec<u64>, pub written: usize }
 
 #[derive(Default)]
-pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, folders: Vec<String>, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
+pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, /** The game's own crash report has started. */ pub crashed: bool, folders: Vec<String>, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
 
 fn text(s: &mut Space<'_>, a: u64, wide: bool) -> String {
     let mut o = String::new();
@@ -23,7 +23,8 @@ fn text(s: &mut Space<'_>, a: u64, wide: bool) -> String {
 pub fn known(name: &str) -> bool {
     matches!(name, "CreateFileW" | "CreateFileA" | "CreateFile2" | "WriteFile" | "ReadFile" | "CloseHandle" | "NtClose" | "FlushFileBuffers" | "SetEndOfFile" | "SetFilePointer" | "SetFilePointerEx" | "GetFileSize" | "GetFileSizeEx" | "GetFileType" | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
         | "GetFileAttributesW" | "GetFileAttributesA" | "GetFileAttributesExW" | "SetFileAttributesW" | "CreateDirectoryW" | "CreateDirectoryA" | "DeleteFileW" | "DeleteFileA" | "MoveFileExW" | "MoveFileW" | "MoveFileA" | "MoveFileExA" | "CopyFileW" | "RemoveDirectoryW" | "ReplaceFileW" | "FindFirstFileW" | "FindFirstFileExW" | "FindFirstFileA" | "FindClose" | "GetConsoleMode" | "WriteConsoleW" | "LockFile" | "UnlockFile" | "LockFileEx" | "UnlockFileEx"
-        | "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" | "GetTickCount" | "GetTickCount64" | "SetFileTime" | "GetFileTime" | "NtCreateFile" | "NtOpenFile" | "NtWriteFile" | "NtReadFile" | "GetVolumeInformationW" | "GetDriveTypeW" | "CreateThread" | "GetLastError" | "SetLastError" | "MessageBoxA" | "MessageBoxW" | "GetFullPathNameW" )
+        | "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" | "GetTickCount" | "GetTickCount64" | "SetFileTime" | "GetFileTime" | "NtCreateFile" | "NtOpenFile" | "NtWriteFile" | "NtReadFile" | "GetVolumeInformationW" | "GetDriveTypeW" | "CreateThread" | "GetLastError" | "SetLastError" | "MessageBoxA" | "MessageBoxW" | "GetFullPathNameW"
+        | "VirtualAlloc" | "VirtualAllocEx" | "VirtualAllocExNuma" | "VirtualAlloc2" | "VirtualQuery" | "PeekMessageW" | "PeekMessageA" | "GetMessageW" | "GetMessageA" | "_aligned_malloc" | "MsgWaitForMultipleObjectsEx" | "MsgWaitForMultipleObjects" | "MiniDumpWriteDump" )
 }
 
 impl Os {
@@ -39,9 +40,29 @@ impl Os {
         let arg = |s: &mut Space<'_>, i: u64| { let mut v = [0; 8]; s.read(c.gpr[RSP] + i * 8, &mut v); u64::from_le_bytes(v) };
         const BAD: u64 = u64::MAX;
         let r = match name {
+            "VirtualAlloc" | "VirtualAllocEx" | "VirtualAllocExNuma" | "VirtualAlloc2" => {
+                let (at, len) = if name == "VirtualAlloc" { (a, b) } else { (b, d) };
+                if at == 0 { let r = s.allocate_at(len.next_multiple_of(0x1000), 0x1_0000); if r == 0 { self.removed.push(format!("{name} of {len:x} bytes failed")) } r } else { s.map(at & !0xFFF, len + (at & 0xFFF)); at & !0xFFF }
+            }
+            "_aligned_malloc" => s.allocate_at(a, b.max(32).next_power_of_two()),
+            "VirtualQuery" => {
+                let at = a & !0xFFF; let mut v = [0u8; 48]; let all = s.world().source().regions(); let i = all.partition_point(|r| r.start <= at);
+                let (start, len, state, protect, kind) = match i.checked_sub(1).map(|i| all[i]).filter(|r| at < r.start + r.len) {
+                    Some(r) => (r.start, r.start + r.len - at, 0x1000u32, match (r.writable, r.executable) { (true, false) => 4u32, (false, false) => 2, (false, true) => 0x20, _ => 0x40 }, if r.private { 0x2_0000u32 } else { 0x100_0000 }),
+                    None if s.is_scratch(at) => (at, 0x1_0000, 0x1000, 4, 0x2_0000),
+                    None => (0, all.get(i).map_or(0x1000, |r| r.start - at), 0x1_0000, 1, 0),
+                };
+                v[..8].copy_from_slice(&at.to_le_bytes()); v[8..16].copy_from_slice(&start.to_le_bytes()); v[16..20].copy_from_slice(&protect.to_le_bytes()); v[24..32].copy_from_slice(&len.to_le_bytes());
+                v[32..36].copy_from_slice(&state.to_le_bytes()); v[36..40].copy_from_slice(&protect.to_le_bytes()); v[40..44].copy_from_slice(&kind.to_le_bytes());
+                if s.write(b, &v) { 48 } else { 0 }
+            }
+            "PeekMessageW" | "PeekMessageA" | "GetMessageW" | "GetMessageA" => 0,
+            "MsgWaitForMultipleObjectsEx" | "MsgWaitForMultipleObjects" => 0x102,
+            "MiniDumpWriteDump" => { self.crashed = true; 0 }
             "CreateFileW" | "CreateFileA" | "CreateFile2" => {
                 let how = if name == "CreateFile2" { e as u32 } else { arg(s, 5) as u32 };
                 let path = self.path(s, a, name != "CreateFileA"); let write = b & 0x4000_0000 != 0 || b & 6 != 0 || b & 0x1000_0000 != 0;
+                if write && path.to_lowercase().contains("crash") { self.crashed = true }
                 let given = self.given.iter().find(|g| path.replace('\\', "/").to_lowercase().ends_with(&g.0.to_lowercase())).map(|g| g.1.clone());
                 let own = self.files.iter().rev().find(|f| f.write && f.path == path).map(|f| (f.data.clone(), f.labels.clone()));
                 let (data, labels) = if how == 2 || how == 1 && write || how == 5 { (vec![], vec![]) } else if let Some(o) = own { o } else if let Some(g) = given { let n = g.len(); (g, vec![0; n]) } else if write { (vec![], vec![]) } else { Self::error(s, 2); c.gpr[RAX] = BAD; return Some(()) };

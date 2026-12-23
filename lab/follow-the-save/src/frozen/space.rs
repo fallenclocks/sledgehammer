@@ -9,7 +9,7 @@ use super::FastMap;
 /// writes through a wrong pointer still finds memory there.
 const BLANK_LEN: u64 = 1 << 20;
 /// Bytes of the scratch range that hold what a run allocates.
-const HEAP_LEN: u64 = 1 << 30;
+const HEAP_LEN: u64 = 1 << 39;
 const STACK_LEN: u64 = 4 << 20;
 /// Entries of the page cache.
 const CACHED: usize = 4096;
@@ -41,6 +41,8 @@ pub struct Space<'w> {
     start: Vec<(u64, Box<Page>)>,
     /// Environment block of the thread that runs now.
     pub gs: u64,
+    /// Pages that this run asked the system for at an address of its own choice, by page number.
+    mapped: Vec<(u64, u64)>,
 }
 
 impl<'w> Space<'w> {
@@ -57,6 +59,7 @@ impl<'w> Space<'w> {
             sizes: FastMap::default(),
             start: Vec::new(),
             gs: world.source().thread(),
+            mapped: Vec::new(),
         }
     }
 
@@ -87,6 +90,7 @@ impl<'w> Space<'w> {
         self.index.clear();
         self.allocated = 0;
         self.sizes.clear();
+        self.mapped.clear();
     }
 
     /// Address of blank writable memory number `n`, 64 KiB each.
@@ -134,7 +138,11 @@ impl<'w> Space<'w> {
         } else if let Some(at) = self.start.iter().position(|s| s.0 == page) {
             Seen::Start(at as u32)
         } else {
-            self.world.page(address).map_or(Seen::Nothing, Seen::Frozen)
+            match self.world.page(address) {
+                Some(p) => Seen::Frozen(p),
+                None if self.mapped.iter().any(|m| (m.0..m.1).contains(&page)) => return Seen::Own(self.take(page, Seen::Nothing)),
+                None => Seen::Nothing,
+            }
         };
         self.cache[page as usize % CACHED] = (page, seen);
         seen
@@ -169,7 +177,7 @@ impl<'w> Space<'w> {
             let own = match self.seen(at / PAGE as u64) {
                 Seen::Own(i) => i,
                 from @ (Seen::Frozen(_) | Seen::Start(_)) => {
-                    if !self.world.region(at).is_some_and(|r| r.writable) {
+                    if !self.world.region(at).is_some_and(|r| r.writable) && !self.mapped.iter().any(|m| (m.0..m.1).contains(&page_of(at))) {
                         return false;
                     }
                     self.take(at / PAGE as u64, from)
@@ -190,14 +198,27 @@ impl<'w> Space<'w> {
 
     /// New zeroed memory, or 0 when this run has used up what there is.
     pub(crate) fn allocate(&mut self, bytes: u64) -> u64 {
-        const MAX: u64 = 1 << 26;
-        if bytes > MAX || self.allocated + bytes + 64 > HEAP_LEN {
+        self.allocate_at(bytes, 32)
+    }
+
+    /// The same at a multiple of `align`, a power of two. Pages exist once they are used.
+    pub(crate) fn allocate_at(&mut self, bytes: u64, align: u64) -> u64 {
+        const MAX: u64 = 1 << 37;
+        let align = align.max(32);
+        let start = (self.world.scratch + BLANK_LEN + self.allocated).next_multiple_of(align) - self.world.scratch - BLANK_LEN;
+        if bytes > MAX || start + bytes + 64 > HEAP_LEN {
             return 0;
         }
-        let at = self.world.scratch + BLANK_LEN + self.allocated;
-        self.allocated += (bytes + 32).next_multiple_of(32);
+        let at = self.world.scratch + BLANK_LEN + start;
+        self.allocated = start + (bytes + 32).next_multiple_of(32);
         self.sizes.insert(at, bytes);
         at
+    }
+
+    /// Makes the pages of `address..address + bytes` usable, as a commit does; what is there stays.
+    pub(crate) fn map(&mut self, address: u64, bytes: u64) {
+        self.mapped.push((page_of(address), page_of(address + bytes + PAGE as u64 - 1)));
+        self.cache.fill((u64::MAX, Seen::Nothing));
     }
 
     /// The same as `realloc`. How large a block of the frozen moment is, is not known, so

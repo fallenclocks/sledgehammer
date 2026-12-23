@@ -18,14 +18,14 @@ const DECODED: usize = 1 << 16;
 pub struct Run { pub start: u64, pub bytes: Vec<u8>, pub labels: Vec<L>, pub steps: Vec<u64> }
 /// Bytes that stand side by side in memory and were stored during the run, whichever instructions stored them. `open`: by the address after the last byte.
 #[derive(Default)]
-pub struct Buffers { open: FastMap<u64, Run>, ends: FastMap<u64, u64>, pub done: Vec<Run> }
+pub struct Buffers { /** Keep when each byte was written. */ pub steps: bool, open: FastMap<u64, Run>, ends: FastMap<u64, u64>, pub done: Vec<Run> }
 impl Buffers {
     /// Write times of the `n` bytes at `from`, when a buffer starts there: a copy keeps them.
     fn times(&self, from: u64, n: usize) -> Option<Vec<u64>> { let r = self.open.get(self.ends.get(&from)?)?; (r.steps.len() >= n).then(|| r.steps[..n].to_vec()) }
     fn set_times(&mut self, at: u64, v: &[u64]) { if let Some(r) = self.ends.get(&at).and_then(|e| self.open.get_mut(e)) { if r.steps.len() >= v.len() { r.steps[..v.len()].copy_from_slice(v) } } }
     fn stored(&mut self, at: u64, bytes: &[u8], labels: impl Iterator<Item = L>, step: u64) {
         // written over from its start: what stood there is finished
-        if let Some(e) = self.ends.remove(&at) { if let Some(r) = self.open.remove(&e) { if r.bytes.len() >= 24 { self.done.push(r) } } }
+        if let Some(e) = self.ends.remove(&at) { if let Some(r) = self.open.remove(&e) { self.keep(r) } }
         let mut r = self.open.remove(&at).unwrap_or_else(|| Run { start: at, ..Run::default() });
         r.bytes.extend_from_slice(bytes); r.labels.extend(labels); r.steps.resize(r.bytes.len(), step);
         let mut end = at + bytes.len() as u64;
@@ -33,7 +33,13 @@ impl Buffers {
         self.ends.insert(r.start, end); self.open.insert(end, r);
         if self.open.len() > 400_000 { let old = step.saturating_sub(1_000_000); let ends = &mut self.ends; self.open.retain(|_, r| { let keep = r.bytes.len() >= 24 || r.steps.last().is_some_and(|s| *s > old); if !keep { ends.remove(&r.start); } keep }) }
     }
-    fn finish(&mut self) { self.ends.clear(); self.done.extend(self.open.drain().map(|x| x.1).filter(|r| r.bytes.len() >= 24)); }
+    fn finish(&mut self) { self.ends.clear(); for (_, r) in std::mem::take(&mut self.open) { self.keep(r) } }
+    /// A finished buffer that carries at least a few bytes of the frozen moment.
+    fn keep(&mut self, mut r: Run) {
+        if r.bytes.len() < 24 || r.labels.iter().filter(|l| **l != 0 && **l != super::label::MANY).count() < 8 { return }
+        if !self.steps { r.steps = vec![] }
+        r.bytes.shrink_to_fit(); r.labels.shrink_to_fit(); self.done.push(r);
+    }
 }
 #[derive(Default)]
 pub struct Site { now: Run, pub runs: Vec<Run> }
@@ -59,12 +65,14 @@ pub struct Trace<'w> {
     pub calls: Option<Vec<(u64, u64, u64)>>,
     /// The other threads, when they take turns.
     pub team: Option<Team>,
+    /// Instructions after which a thread that has not waited lets another one go on.
+    pub turn: u64,
     away: Option<Away>,
 }
 
 impl<'w> Trace<'w> {
     pub fn new(w: &'w World<'w>, follow: bool) -> Self {
-        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, away: None }
+        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, turn: 20_000_000, away: None }
     }
     pub fn clear(&mut self) { self.space.reset(); let (given, follow_files) = (std::mem::take(&mut self.os.given), self.os.follow_files); self.os = Os::default(); self.os.given = given; self.os.follow_files = follow_files; self.fpu = Fpu::default(); self.sites.clear(); self.buffers = Buffers::default(); self.given_up.clear(); self.stopped.clear(); self.steps = 0; }
 
@@ -138,6 +146,7 @@ impl<'w> Trace<'w> {
                         let stack = || backtrace(w, unsafe { &mut *(space as *mut Space<'w>) }, &cc);
                         if self.os.call(name, c, &mut self.space, &mut self.taint, steps, &stack).is_some() {
                             steps += 1;
+                            if self.os.crashed { self.stopped = "the game reports a crash".into(); break End::GaveUp }
                             if let Some(t) = &mut self.taint { t.g[RAX] = [0; 8] }
                             if let Some(team) = &mut self.team { for h in self.os.finished.drain(..) { team.signal(h) } }
                             if self.until_open && self.os.files.last().is_some_and(|f| f.write) { break End::Returned }
@@ -167,7 +176,7 @@ impl<'w> Trace<'w> {
                 if away.is_none() { away = Some(Away { cpu: c.clone(), since: self.steps + steps, name: c.rip }) }
             }
             // a thread that spins, or that runs very long, lets the others go on
-            if self.team.as_ref().is_some_and(|t| t.pauses > 200 || self.steps + steps - t.since > 20_000_000) && !self.switch(c, &mut away, Wait::Run, self.steps + steps) { self.stopped = "nobody goes on".into(); break End::Returned }
+            if self.team.as_ref().is_some_and(|t| t.pauses > 200 || self.steps + steps - t.since > self.turn) && !self.switch(c, &mut away, Wait::Run, self.steps + steps) { self.stopped = "nobody goes on".into(); break End::Returned }
             let at = c.rip;
             let stuck = away.as_ref().is_some_and(|a| self.steps + steps - a.since > self.max_away);
             let ins = if stuck { None } else { self.fetch(at) };
@@ -229,6 +238,7 @@ impl<'w> Trace<'w> {
 fn simple(ins: &Instruction, c: &mut Cpu, s: &mut Space<'_>) -> bool {
     match ins.mnemonic() {
         Mnemonic::Emms => {}
+        Mnemonic::Pcmpistri | Mnemonic::Pcmpistrm | Mnemonic::Pcmpestri | Mnemonic::Pcmpestrm | Mnemonic::Vpcmpistri | Mnemonic::Vpcmpistrm | Mnemonic::Vpcmpestri | Mnemonic::Vpcmpestrm => { if compare_text(ins, c, s).is_none() { return false } }
         Mnemonic::Pushfq => { let f = c.flag_bits() | 0x202; if c.push(f, s).is_err() { return false } }
         Mnemonic::Popfq => { let Ok(f) = c.pop(s) else { return false }; c.set_flag_bits(f) }
         _ => return false,
@@ -256,4 +266,40 @@ pub fn backtrace(w: &World<'_>, s: &mut Space<'_>, c: &Cpu) -> Vec<u64> {
 
 pub fn nearest(w: &World<'_>, at: u64) -> String {
     w.names.iter().filter(|(a, _)| **a <= at && at - **a < 0x4000).max_by_key(|(a, _)| **a).map(|(a, n)| format!("{n}+{:x}", at - a)).unwrap_or_default()
+}
+
+/// The text comparisons of SSE4.2.
+fn compare_text(ins: &Instruction, c: &mut Cpu, s: &mut Space<'_>) -> Option<()> {
+    use iced_x86::{OpKind, Register};
+    let a = c.xmm[ins.op0_register().number()];
+    let b = if ins.op_kind(1) == OpKind::Memory {
+        let gs = s.gs; let g = &c.gpr;
+        let at = ins.virtual_address(1, 0, |r, _, _| Some(match r { Register::GS => gs, r if r.is_segment_register() => 0, r => g[r.full_register().number()] }))?;
+        let mut v = [0; 16]; if !s.read(at, &mut v) { return None } u128::from_le_bytes(v)
+    } else { c.xmm[ins.op1_register().number()] };
+    let k = ins.try_immediate(2).ok()? as u8; let (size, n) = if k & 1 == 0 { (1, 16usize) } else { (2, 8) };
+    let at = |v: u128, i: usize| -> i32 { let x = (v >> (i * size * 8)) as u16; match k & 3 { 0 => i32::from(x as u8), 1 => i32::from(x), 2 => i32::from(x as i8), _ => i32::from(x as i16) } };
+    let explicit = matches!(ins.mnemonic(), Mnemonic::Pcmpestri | Mnemonic::Pcmpestrm | Mnemonic::Vpcmpestri | Mnemonic::Vpcmpestrm);
+    let len = |v: u128, r: usize| if explicit { ((c.gpr[r] as i32).unsigned_abs() as usize).min(n) } else { (0..n).position(|i| at(v, i) == 0).unwrap_or(n) };
+    let (la, lb) = (len(a, RAX), len(b, RDX));
+    let mut r = 0u32;
+    for j in 0..n {
+        let hit = match k >> 2 & 3 {
+            0 => j < lb && (0..la).any(|i| at(a, i) == at(b, j)),
+            1 => j < lb && (0..la / 2).any(|i| at(a, i * 2) <= at(b, j) && at(b, j) <= at(a, i * 2 + 1)),
+            2 => match (j < la, j < lb) { (true, true) => at(a, j) == at(b, j), (false, false) => true, _ => false },
+            _ => (0..n - j).take_while(|i| *i < la).all(|i| j + i < lb && at(a, i) == at(b, j + i)),
+        };
+        r |= u32::from(hit) << j;
+    }
+    let all = (1u32 << n) - 1;
+    r ^= match k >> 4 & 3 { 1 => all, 3 => (1 << lb) - 1, _ => 0 };
+    if matches!(ins.mnemonic(), Mnemonic::Pcmpistri | Mnemonic::Pcmpestri | Mnemonic::Vpcmpistri | Mnemonic::Vpcmpestri) {
+        c.gpr[RCX] = if r == 0 { n as u64 } else if k & 0x40 == 0 { u64::from(r.trailing_zeros()) } else { u64::from(31 - r.leading_zeros()) };
+    } else {
+        c.xmm[0] = if k & 0x40 == 0 { u128::from(r) } else { (0..n).filter(|i| r >> i & 1 != 0).fold(0, |v, i| v | ((1u128 << (size * 8)) - 1) << (i * size * 8)) };
+    }
+    let f = c.flag_bits() & !0x8D5;
+    c.set_flag_bits(f | u64::from(r != 0) | u64::from(lb < n) << 6 | u64::from(la < n) << 7 | u64::from(r & 1) << 11);
+    Some(())
 }

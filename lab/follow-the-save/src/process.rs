@@ -687,3 +687,10 @@ mod tests {
         assert!(arguments("game.exe").is_empty());
     }
 }
+
+/// Bytes of memory that are still free on this PC.
+pub fn free_memory() -> u64 {
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` is writable and its length is set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullAvailPhys } else { u64::MAX }
+}

@@ -536,7 +536,7 @@ fn is_code(pe: &PeImage<'_>, rva: u32) -> bool {
 }
 
 /// Bytes of address space that stack and new memory take.
-pub(super) const SCRATCH_LEN: u64 = 1 << 32;
+pub(super) const SCRATCH_LEN: u64 = 1 << 40;
 
 fn free_range(regions: &[Region]) -> u64 {
     (0..0x40)
