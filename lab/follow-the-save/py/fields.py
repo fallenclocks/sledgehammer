@@ -3,6 +3,17 @@
 import sys, struct, collections, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flow import *
+def table(sn, at):
+    """the class table that stands at `at`: an address in the program whose first entry is an address in the program too"""
+    v = sn.u64(at)
+    if v is None or v % 8 or not sn.base <= v < sn.end: return None
+    f = sn.u64(v); return v if f is not None and sn.base <= f < sn.end else None
+def owner(sn, base, cell, memo={}):
+    """the object that a cell belongs to: the pointer that the code used, or, when that points into the middle of an object, the nearest class table before it"""
+    if table(sn, base): return base, table(sn, base)
+    k = cell & ~7
+    if k not in memo: memo[k] = next(((k - i, table(sn, k - i)) for i in range(0, 1024, 8) if table(sn, k - i)), None)
+    return memo[k] or (base, None)
 def main(a):
     if '--file' in a:
         import json; m = json.load(open(a[1])); sn = Snap(a[a.index('--file') + 1]); sn.base = int(m['base'], 16); b = sn.read(sn.base, 4096); e = struct.unpack_from('<I', b, 0x3c)[0]; sn.end = sn.base + struct.unpack_from('<I', b, e + 80)[0]
@@ -19,7 +30,7 @@ def main(a):
         if out:
             out.write('# %s\n' % name)
             for t in k:
-                if t['src']: s = t['src'][0]; q = T.acc.get(s[0]) or T.acc.get(T.block(s[0])) or (0,) * 6; v = sn.read(s[0], min(s[1], 8)); vt = sn.u64(q[2]) or 0; out.write('%d %d %s %x size %d %s object %x class %s at +%x read by %x value %s float %d\n' % (t['at'], t['n'], s[2], s[0], s[1], T.path(s[0]), q[2], '%x' % (vt - sn.base) if sn.base <= vt < sn.end else '-', s[0] - q[2], q[4] - sn.base if q[4] else 0, v.hex() if v else '-', q[1]))
+                if t['src']: s = t['src'][0]; q = T.acc.get(s[0]) or T.acc.get(T.block(s[0])) or (0,) * 6; v = sn.read(s[0], min(s[1], 8)); o, vt = owner(sn, q[2], s[0]); out.write('%d %d %s %x size %d %s object %x class %s at +%x read by %x value %s float %d\n' % (t['at'], t['n'], s[2], s[0], s[1], T.path(s[0]), o, '%x' % (vt - sn.base) if vt else '-', s[0] - o, q[4] - sn.base if q[4] else 0, v.hex() if v else '-', q[1]))
                 else: out.write('%d %d %s %s\n' % (t['at'], t['n'], t['kind'], d['bytes'][t['at']:t['at'] + min(t['n'], 16)].hex()))
     print('all together: %d different cells' % len(seen))
 main(sys.argv)
