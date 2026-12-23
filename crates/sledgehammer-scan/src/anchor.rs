@@ -47,6 +47,9 @@ pub enum TargetKind {
     FieldOffset,
 }
 
+/// `int3`, the filler between functions.
+const INT3: u8 = 0xCC;
+
 impl TargetKind {
     /// Name as written in tables (`function`, `field_offset`, ...).
     #[must_use]
@@ -64,7 +67,8 @@ impl TargetKind {
     /// For [`TargetKind::Function`], this verifies that `rva` lies in an executable section
     /// and, when the image's exception directory covers `rva`, that `rva` is the primary
     /// function entry (`image.function_start(rva) == Some(rva)`). Leaf functions or images
-    /// without unwind data (`function_start == None`) still pass.
+    /// without unwind data (`function_start == None`) still pass, unless `rva` holds the
+    /// `int3` that compilers fill the gaps between functions with.
     pub fn check(self, image: &PeImage<'_>, rva: Rva) -> Result<(), String> {
         let rva64 = u64::from(rva.0);
         match self {
@@ -78,6 +82,10 @@ impl TargetKind {
                             "RVA {rva} is inside function starting at {start} (not a function start)"
                         ));
                     }
+                } else if image.read(rva, 1) == Some(&[INT3]) {
+                    return Err(format!(
+                        "RVA {rva} is padding between functions (not a function start)"
+                    ));
                 }
                 Ok(())
             }

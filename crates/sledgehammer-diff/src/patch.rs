@@ -1684,16 +1684,11 @@ mod tests {
             .iter()
             .any(|c| c.target == expected(&pair, "game.delta")));
 
-        // zeta's old string_ref lands four bytes into its function; #156 rejects it
-        // in TargetKind::Function.check, so patch repair moves it cleanly to the true start.
+        // zeta's string_ref stores a distance that is now four bytes short. The new build's
+        // exception directory gives the real start, so nothing needs repair.
         let zeta = entry(&report, "game.zeta");
-        assert_eq!(zeta.status, PatchStatus::Repaired, "{zeta:#?}");
-        assert!(
-            zeta.attempts
-                .iter()
-                .any(|a| a.contains("not a function start")),
-            "expected mid-function attempt on zeta: {zeta:#?}"
-        );
+        assert_eq!(zeta.status, PatchStatus::Moved, "{zeta:#?}");
+        assert!(zeta.checks.is_empty(), "{zeta:#?}");
         assert_eq!(zeta.new_rva, Some(expected(&pair, "game.zeta")));
         assert_eq!(
             scan_id(&new, &updated, "game.zeta").unwrap().rva,
@@ -1777,8 +1772,8 @@ mod tests {
             accept: BTreeMap::from([
                 ("game.delta".to_owned(), Accept::Candidate(delta_pick)),
                 (
-                    "game.zeta".to_owned(),
-                    Accept::Function(expected(&pair, "game.zeta")),
+                    "game.beta".to_owned(),
+                    Accept::Function(expected(&pair, "game.beta")),
                 ),
             ]),
         };
@@ -1786,7 +1781,7 @@ mod tests {
             patch(&table, &build(&pair.new, 200), &new, Some(&old), &opts).unwrap();
         // delta's copies are byte-identical, so a pattern cannot tell them apart:
         // accepting it must fail loudly or produce a signature that works.
-        for id in ["game.zeta", "game.delta"] {
+        for id in ["game.beta", "game.delta"] {
             let e = entry(&report, id);
             assert_eq!(e.status, PatchStatus::Repaired, "{id}: {e:#?}");
             assert_eq!(e.applied.as_deref(), Some("accepted"));
@@ -1796,6 +1791,47 @@ mod tests {
             );
         }
         assert_eq!(report.needs_attention, 0, "{}", report.to_markdown());
+    }
+
+    #[test]
+    fn a_function_with_a_copy_on_the_old_build_is_never_a_sure_repair() {
+        use crate::repair::{Confidence, RepairContext, RepairOptions};
+
+        let pair = patch_pair();
+        let table = baseline(&pair);
+        let offsets = &table.builds[&sha(&pair.old)].offsets;
+        let body = |file: &[u8], rva: Rva| {
+            let image = PeImage::from_file_bytes(file).unwrap();
+            image.read(rva, 0x90).unwrap().to_vec()
+        };
+        let replace = |file: &[u8], rva: Rva, with: &[u8]| {
+            let was = body(file, rva);
+            let at = file.windows(was.len()).position(|w| w == was).unwrap();
+            let mut out = file.to_vec();
+            out[at..at + with.len()].copy_from_slice(with);
+            out
+        };
+        let (beta, gamma) = (expected(&pair, "game.beta"), expected(&pair, "game.gamma"));
+        // A copy of beta with one other constant. The update keeps only the copy.
+        let mut copy = body(&pair.old, offsets["game.beta"]);
+        copy[1] ^= 0x33;
+        let new_file = replace(&pair.new, gamma, &copy);
+        let new_file = replace(&new_file, beta, &[0x90; 0x90]);
+        let old_with_copy = replace(&pair.old, offsets["game.gamma"], &copy);
+
+        let new = PeImage::from_file_bytes(&new_file).unwrap();
+        for (old_file, want) in [
+            (&pair.old, Confidence::High),
+            (&old_with_copy, Confidence::Medium),
+        ] {
+            let old = PeImage::from_file_bytes(old_file).unwrap();
+            let options = RepairOptions::default();
+            let mut ctx = RepairContext::new(&table, Some(&old), offsets, &new, &[], options);
+            ctx.prepare(&["game.beta".to_owned()]);
+            let repair = ctx.repair("game.beta");
+            assert_eq!(repair.candidates[0].target, gamma, "{repair:#?}");
+            assert_eq!(repair.confidence, Some(want), "{repair:#?}");
+        }
     }
 
     #[test]
