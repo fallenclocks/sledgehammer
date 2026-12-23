@@ -59,6 +59,10 @@ const BUDGET: u64 = 200_000;
 struct Entry {
     key: AtomicU64,
     count: AtomicU64,
+    /// How many of the hits left another value than they found.
+    changes: AtomicU64,
+    /// When its first change came, counted by [`ORDER`]; 0 before that.
+    order: AtomicU64,
     slot: AtomicU32,
     frames: [AtomicU32; HIT_FRAMES],
     nframes: AtomicU32,
@@ -75,6 +79,8 @@ impl Entry {
         Self {
             key: AtomicU64::new(0),
             count: AtomicU64::new(0),
+            changes: AtomicU64::new(0),
+            order: AtomicU64::new(0),
             slot: AtomicU32::new(0),
             frames: [const { AtomicU32::new(0) }; HIT_FRAMES],
             nframes: AtomicU32::new(0),
@@ -84,6 +90,20 @@ impl Entry {
             addr: AtomicU64::new(0),
         }
     }
+
+    /// Notes what a hit did to the value. One that left it as it was replaces no change.
+    fn values(&self, old: u64, last: u64) {
+        if old != last {
+            if self.changes.fetch_add(1, Ordering::Relaxed) == 0 {
+                let order = ORDER.fetch_add(1, Ordering::Relaxed) + 1;
+                self.order.store(order, Ordering::Relaxed);
+            }
+        } else if self.changes.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.old.store(old, Ordering::Relaxed);
+        self.last.store(last, Ordering::Relaxed);
+    }
 }
 
 static HITS: [Entry; TABLE] = [const { Entry::new() }; TABLE];
@@ -91,6 +111,8 @@ static ADDR: [AtomicU64; WATCH_SLOTS] = [const { AtomicU64::new(0) }; WATCH_SLOT
 static LEN: [AtomicU32; WATCH_SLOTS] = [const { AtomicU32::new(0) }; WATCH_SLOTS];
 static TOTALS: [AtomicU64; WATCH_SLOTS] = [const { AtomicU64::new(0) }; WATCH_SLOTS];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Entries that changed something so far, to tell which was first.
+static ORDER: AtomicU64 = AtomicU64::new(0);
 /// Value at the previous hit (or when armed), per slot, to report old and new values.
 static PREV: [AtomicU64; WATCH_SLOTS] = [const { AtomicU64::new(0) }; WATCH_SLOTS];
 /// Slots this process ever armed. A stop from such a slot is always claimed, even right
@@ -313,11 +335,12 @@ fn record(slot: usize, watched: u64, len: usize, ctx: &CONTEXT) {
             break;
         }
     }
+    let last = read_value(watched, len).unwrap_or_else(|| PREV[slot].load(Ordering::Relaxed));
+    let old = PREV[slot].swap(last, Ordering::Relaxed);
+    // Only now: a change from outside the game module is not the next writer's doing.
     if n == 0 {
         return;
     }
-    let last = read_value(watched, len).unwrap_or_else(|| PREV[slot].load(Ordering::Relaxed));
-    let old = PREV[slot].swap(last, Ordering::Relaxed);
     let mut key = 0xcbf2_9ce4_8422_2325u64 ^ slot as u64;
     for f in &frames[..n] {
         key = (key ^ u64::from(*f)).wrapping_mul(0x0100_0000_01b3);
@@ -330,8 +353,7 @@ fn record(slot: usize, watched: u64, len: usize, ctx: &CONTEXT) {
         let k = e.key.load(Ordering::Acquire);
         if k == key {
             e.count.fetch_add(1, Ordering::Relaxed);
-            e.old.store(old, Ordering::Relaxed);
-            e.last.store(last, Ordering::Relaxed);
+            e.values(old, last);
             return;
         }
         if k == 0
@@ -347,14 +369,14 @@ fn record(slot: usize, watched: u64, len: usize, ctx: &CONTEXT) {
             for (dst, src) in e.frames.iter().zip(&frames[..n]) {
                 dst.store(*src, Ordering::Relaxed);
             }
-            e.old.store(old, Ordering::Relaxed);
-            e.last.store(last, Ordering::Relaxed);
+            e.values(old, last);
             e.count.fetch_add(1, Ordering::Relaxed);
             e.nframes.store(n as u32, Ordering::Release);
             return;
         }
         if e.key.load(Ordering::Acquire) == key {
             e.count.fetch_add(1, Ordering::Relaxed);
+            e.values(old, last);
             return;
         }
         i = (i + 1) % TABLE;
@@ -429,9 +451,12 @@ impl Watcher {
         for e in &HITS {
             e.nframes.store(0, Ordering::Relaxed);
             e.count.store(0, Ordering::Relaxed);
+            e.changes.store(0, Ordering::Relaxed);
+            e.order.store(0, Ordering::Relaxed);
             e.key.store(0, Ordering::Release);
         }
         DROPPED.store(0, Ordering::Relaxed);
+        ORDER.store(0, Ordering::Relaxed);
         let mut slots = [None; WATCH_SLOTS];
         for (i, s) in specs.iter().enumerate() {
             slots[i] = Some(*s);
@@ -455,6 +480,7 @@ impl Watcher {
             .spawn(move || {
                 let mut armed: HashSet<u32> = HashSet::new();
                 let mut slots = slots;
+                let mut first = true;
                 while !flag.load(Ordering::Acquire) {
                     let over = OVER.load(Ordering::Relaxed);
                     for (i, s) in slots.iter_mut().enumerate() {
@@ -464,6 +490,22 @@ impl Watcher {
                         }
                     }
                     let (threads, rearmed) = apply(Registers::of(&slots), &mut armed);
+                    if std::mem::take(&mut first) {
+                        // A change while the registers were being set is nobody's hit.
+                        for (i, s) in slots.iter().enumerate() {
+                            let now = s.and_then(|s| read_value(s.addr, usize::from(s.len)));
+                            if let Some(now) =
+                                now.filter(|_| TOTALS[i].load(Ordering::Relaxed) == 0)
+                            {
+                                let _ = PREV[i].compare_exchange(
+                                    values[i],
+                                    now,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                        }
+                    }
                     if let Ok(mut sh) = shared.lock() {
                         sh.threads = threads;
                         sh.rearmed += rearmed;
@@ -535,6 +577,8 @@ impl Watcher {
                 access,
                 slot: e.slot.load(Ordering::Relaxed) as usize,
                 count: e.count.load(Ordering::Relaxed),
+                changes: e.changes.load(Ordering::Relaxed),
+                order: e.order.load(Ordering::Relaxed),
                 frames,
                 functions,
                 last_bits: e.last.load(Ordering::Relaxed),
@@ -826,34 +870,44 @@ fn describe_access(module: &Module, insn: &Instruction, regs: &[u64; 16]) -> Opt
 }
 
 /// The decorated RTTI name of the object at `obj`, when its first pointer is a vtable of
-/// the game module: vtable[-1] points at the complete object locator, whose type
-/// descriptor holds the name 16 bytes in.
+/// the game module.
 fn class_of(module: &Module, obj: u64) -> (Option<String>, Option<u32>) {
-    let inside = |a: u64| a >= module.base && a - module.base < module.size;
     let mut q = [0u8; 8];
     if !guarded_read(obj, &mut q) {
         return (None, None);
     }
     let vptr = u64::from_le_bytes(q);
-    if !inside(vptr) || !guarded_read(vptr - 8, &mut q) {
+    let inside = vptr >= module.base && vptr - module.base < module.size;
+    if !inside || !guarded_read(vptr - 8, &mut q) {
         return (None, None);
     }
     let vtable_rva = u32::try_from(vptr - module.base).ok();
+    (class_of_table((module.base, module.size), vptr), vtable_rva)
+}
+
+/// The decorated RTTI name of the class with the vtable at `vptr`: vtable[-1] points at the
+/// complete object locator, whose type descriptor holds the name 16 bytes in.
+pub(crate) fn class_of_table((base, size): (u64, u64), vptr: u64) -> Option<String> {
+    let inside = |a: u64| a >= base && a - base < size;
+    let mut q = [0u8; 8];
+    if !inside(vptr) || !guarded_read(vptr - 8, &mut q) {
+        return None;
+    }
     let col = u64::from_le_bytes(q);
     let mut td = [0u8; 4];
     if !inside(col) || !guarded_read(col + 12, &mut td) {
-        return (None, vtable_rva);
+        return None;
     }
-    let td = module.base + u64::from(u32::from_le_bytes(td));
+    let td = base + u64::from(u32::from_le_bytes(td));
     let mut name = [0u8; 128];
     if !inside(td) || !guarded_read(td + 16, &mut name) {
-        return (None, vtable_rva);
+        return None;
     }
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-    let text = std::str::from_utf8(&name[..end])
+    std::str::from_utf8(&name[..end])
         .ok()
-        .filter(|t| t.starts_with(".?A"));
-    (text.map(str::to_owned), vtable_rva)
+        .filter(|t| t.starts_with(".?A"))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

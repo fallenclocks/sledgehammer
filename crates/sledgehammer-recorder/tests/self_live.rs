@@ -29,7 +29,8 @@ fn exchange_on(pipe: &str, req: &Value) -> Value {
             .open(&path)
         {
             Ok(f) => break f,
-            Err(e) if started.elapsed() < Duration::from_secs(10) => {
+            // The server hashes this program first, which a debug build takes seconds for.
+            Err(e) if started.elapsed() < Duration::from_secs(40) => {
                 let _ = e;
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -142,7 +143,8 @@ fn scan_then_watch_names_the_writer() {
         while !g.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        for v in 1..=3 {
+        // Three changes, then the same number again, as a game does on every frame.
+        for v in [1, 2, 3, 3, 3] {
             // SAFETY: The box outlives this thread (joined below) and nothing else writes
             // it meanwhile.
             set_value(unsafe { &mut *(target as *mut i32) }, v);
@@ -157,9 +159,12 @@ fn scan_then_watch_names_the_writer() {
     assert!(done.load(Ordering::Acquire));
 
     let h = ask(&json!({ "cmd": "hits" }));
-    assert_eq!(h["state"]["totals"][0], 3, "{h}");
+    assert_eq!(h["state"]["totals"][0], 5, "{h}");
     let hit = &h["hits"][0];
-    assert_eq!(hit["count"], 3, "{h}");
+    assert_eq!(hit["count"], 5, "{h}");
+    assert_eq!(hit["changes"], 3, "{h}");
+    assert_eq!(hit["order"], 1, "{h}");
+    // The latest change, not the writes after it that changed nothing.
     assert_eq!(hit["last_bits"], 3, "{h}");
     assert_eq!(hit["old_bits"], 2, "{h}");
     // The innermost function is set_value.
@@ -304,6 +309,86 @@ fn vt_describe() -> u32 {
 
 static COMMAND_VTABLE: [Slot; 2] = [vt_drop, vt_run];
 static FIELD_VTABLE: [Slot; 2] = [vt_describe, vt_drop];
+static ITEM_VTABLE: [Slot; 2] = [vt_run, vt_describe];
+
+/// An item of a game's inventory.
+#[repr(C)]
+struct Item {
+    vtable: *const Slot,
+    id: u64,
+    weight: f32,
+    count: i32,
+}
+
+/// The numbers of a marked save are found in the objects that hold them, the search does not
+/// find its own request, and a change names its place.
+#[test]
+fn a_marked_save_is_found_in_the_objects_that_hold_it() {
+    const MARKED_PIPE: &str = "sledgehammer-live-selftest-marked";
+    // Built at run time from halves, so that this program holds no other copy.
+    let numbers: Vec<i32> = [
+        (0x12, 0x947F),
+        (0x15, 0x4C45),
+        (0x2A, 0x9D31),
+        (0x33, 0x60D7),
+    ]
+    .iter()
+    .map(|(high, low)| (std::hint::black_box(*high) << 16) | std::hint::black_box(*low))
+    .collect();
+    let _turn = one_at_a_time();
+    let _watchdog = Watchdog::arm(
+        "a_marked_save_is_found_in_the_objects_that_hold_it",
+        Duration::from_secs(120),
+    );
+    let ask = |req: &Value| {
+        let v = exchange_on(MARKED_PIPE, req);
+        assert_eq!(v["ok"], true, "{req} -> {v}");
+        v
+    };
+    let mut server = LiveServer::start(MARKED_PIPE, std::env::current_exe().unwrap()).unwrap();
+    let mut items: Vec<Box<Item>> = (0..12)
+        .map(|i| {
+            Box::new(Item {
+                vtable: ITEM_VTABLE.as_ptr(),
+                id: 40 + i as u64,
+                weight: 1.5,
+                count: numbers.get(i).copied().unwrap_or(3),
+            })
+        })
+        .collect();
+    let names = ["money", "pistol", "rifle", "metal"];
+    let marks: Vec<Value> = names
+        .iter()
+        .zip(&numbers)
+        .map(|(name, n)| json!({ "name": name, "value": n.to_string() }))
+        .collect();
+    let search = json!({ "cmd": "marked", "marks": marks });
+    let first = ask(&search);
+    let again = ask(&search);
+    assert_eq!(
+        first["marks"], again["marks"],
+        "a search must not find itself"
+    );
+    let best = &again["groups"][0];
+    assert_eq!(best["shape"], "same_field", "{again}");
+    assert_eq!(best["offset"], 20, "{again}");
+    assert_eq!(best["marks"], json!(names), "{again}");
+    for (item, mark) in items.iter().zip(again["marks"].as_array().unwrap()) {
+        let at = std::ptr::from_ref(&item.count) as u64;
+        assert_eq!(mark["places"][0]["addr"], at, "{again}");
+        assert_eq!(mark["places"][0]["ty"], "i32", "{again}");
+    }
+
+    let moved = json!({ "cmd": "marked_moved", "mark": "rifle" });
+    assert_eq!(ask(&moved)["moved"], json!([]));
+    set_value(&mut items[2].count, numbers[2] - 1);
+    let now = ask(&moved);
+    let at = std::ptr::from_ref(&items[2].count) as u64;
+    assert_eq!(now["moved"][0]["addr"], at, "{now}");
+    assert_eq!(now["moved"][0]["now"], f64::from(numbers[2] - 1), "{now}");
+    server.stop();
+    drop(items);
+}
 
 #[inline(never)]
 fn cmd_heal() -> u32 {

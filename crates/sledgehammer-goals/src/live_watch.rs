@@ -42,6 +42,8 @@ use crate::{
     goals_ops::GoalWorkspace,
 };
 
+pub mod marked_save;
+
 /// Subdirectory inside `<project>/` holding private live watchpoint session state.
 pub const LIVE_DIR: &str = "live";
 /// Resumable watchpoint session state file inside `<project>/live/`.
@@ -293,8 +295,23 @@ impl<'a> WatchClient<'a> {
             ));
         }
         let ty = ty_override.unwrap_or(self.session.watch_type);
-        let mut specs = Vec::with_capacity(addrs.len());
-        for &addr in addrs {
+        let places: Vec<_> = addrs.iter().map(|&addr| (addr, ty)).collect();
+        let mut reply = self.arm_specs(&places, kind)?;
+        reply["watch_type"] = json!(ty.as_str());
+        reply["next"] = json!(
+            "Trigger the value change once in-game, then run `goals watch hits` to inspect the writing instruction(s)."
+        );
+        Ok(reply)
+    }
+
+    /// Arms a watchpoint for each address and type, and forgets the hits of the last ones.
+    fn arm_specs(
+        &mut self,
+        places: &[(u64, WatchValueType)],
+        kind: WatchKind,
+    ) -> Result<Value, String> {
+        let mut specs = Vec::with_capacity(places.len());
+        for &(addr, ty) in places {
             let spec = WatchSpec {
                 addr,
                 len: ty.size(),
@@ -305,16 +322,15 @@ impl<'a> WatchClient<'a> {
             }
             specs.push(spec);
         }
+        let Some(&(_, ty)) = places.first() else {
+            return Err("nothing to watch".into());
+        };
         self.session.watch_type = ty;
-        let mut reply = self.ask(&json!({ "cmd": "watch", "specs": specs }))?;
+        let reply = self.ask(&json!({ "cmd": "watch", "specs": specs }))?;
         self.session.armed_type = Some(ty);
         self.session.armed_specs = specs.into_iter().map(Some).collect();
         self.session.recorded.clear();
         self.save_session()?;
-        reply["watch_type"] = json!(ty.as_str());
-        reply["next"] = json!(
-            "Trigger the value change once in-game, then run `goals watch hits` to inspect the writing instruction(s)."
-        );
         Ok(reply)
     }
 
@@ -1062,6 +1078,24 @@ mod tests {
     use tempfile::tempdir;
 
     fn build_field_test_workspace() -> (tempfile::TempDir, PathBuf, PathBuf, String, u32, u32) {
+        // Function at fn_rva reading/writing multiple sibling fields on RCX:
+        //   sub rsp, 0x28                ; 48 83 EC 28
+        //   mov eax, [rcx + 0x130]       ; 8B 81 30 01 00 00   (offset +0x130 = health!)
+        //   mov edx, [rcx + 0x134]       ; 8B 91 34 01 00 00   (sibling +0x134 = max_health!)
+        //   mov [rcx + 0x138], eax       ; 89 81 38 01 00 00   (sibling +0x138 = last_health!)
+        //   add rsp, 0x28                ; 48 83 C4 28
+        //   ret                          ; C3
+        workspace_with_function(&[
+            0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81, 0x30, 0x01, 0x00, 0x00, 0x8B, 0x91, 0x34, 0x01,
+            0x00, 0x00, 0x89, 0x81, 0x38, 0x01, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+        ])
+    }
+
+    /// A project of a game with one function, its RVA, and the RVA of its second instruction
+    /// (the first is `sub rsp, 28h`).
+    pub(super) fn workspace_with_function(
+        code: &[u8],
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, String, u32, u32) {
         let dir = tempdir().unwrap();
         let text_rva = section_rva(0);
         let rdata_rva = section_rva(1);
@@ -1071,20 +1105,9 @@ mod tests {
         let unwind_rva = rdata.put(0x100, &[0x01, 0x04, 0x00, 0x00]);
 
         let mut text = Blob::code(text_rva, 0x1000);
-        // Function at fn_rva reading/writing multiple sibling fields on RCX:
-        //   sub rsp, 0x28                ; 48 83 EC 28
-        //   mov eax, [rcx + 0x130]       ; 8B 81 30 01 00 00   (offset +0x130 = health!)
-        //   mov edx, [rcx + 0x134]       ; 8B 91 34 01 00 00   (sibling +0x134 = max_health!)
-        //   mov [rcx + 0x138], eax       ; 89 81 38 01 00 00   (sibling +0x138 = last_health!)
-        //   add rsp, 0x28                ; 48 83 C4 28
-        //   ret                          ; C3
-        let code: [u8; 27] = [
-            0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81, 0x30, 0x01, 0x00, 0x00, 0x8B, 0x91, 0x34, 0x01,
-            0x00, 0x00, 0x89, 0x81, 0x38, 0x01, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
-        ];
         let fn_rva = text_rva + 0x100;
         let insn_rva = fn_rva + 4;
-        text.put(0x100, &code);
+        text.put(0x100, code);
 
         let mut pdata = Blob::data(pdata_rva, 0x1000);
         pdata.put_u32(0, fn_rva);

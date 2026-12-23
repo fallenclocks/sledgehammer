@@ -10,6 +10,7 @@ mod carry_cli;
 mod directions_cli;
 mod frozen_cli;
 mod guide_stream;
+mod marked_cli;
 mod pack_cli;
 mod trace_cli;
 mod trials_cli;
@@ -5305,7 +5306,7 @@ fn goals_help_text(subcmd: Option<&str>) -> &'static str {
             "Usage: sledgehammer-discover goals approval-decide --project <dir> (--request-id <id> --decision approve|hold|reject|needs_live_check | --all-clear) --reason <text> [--exe <game.exe>] [--acknowledge-hold] [--json]\n\nMaintainer command to decide one approval request (or batch-approve all Clear & Ready requests). Approving always re-verifies every signature against `--exe` before writing `goals.json` and `decisions.jsonl`."
         }
         Some("watch") => {
-            "Usage: sledgehammer-discover goals watch <status|scan|candidates|write|arm|hits|stop|promote> --project <dir> [--exe <game.exe>] [--pipe <name>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--redact] [--json]\n\nGuided live memscan, DR0-DR3 hardware watchpoints, disk-verified FieldInsn promotion (with automatic sibling struct_slice fan-out and ObservedLive update), strictly gated by engine-pack hazards. Run `goals watch --help` for full action flags."
+            "Usage: sledgehammer-discover goals watch <marked|status|scan|candidates|write|arm|hits|stop|promote> --project <dir> [--exe <game.exe>] [--pipe <name>] [--pack <pack.json>]... [--title <id>] [--install <dir>] [--redact] [--json]\n\nGuided live memscan, DR0-DR3 hardware watchpoints, disk-verified FieldInsn promotion (with automatic sibling struct_slice fan-out and ObservedLive update), strictly gated by engine-pack hazards. Run `goals watch --help` for full action flags."
         }
         Some("trace") => {
             "Usage: sledgehammer-discover goals trace <readiness|rank|freeze|attest|confirm> --project <dir> --recordings <dir> [--goal <id>] [--plan <json> | --proposal <json>] [--out <frozen.json>] [--limit N] [--attach-lead --counterevidence <text>] [--exe <game.exe> [--auto-sig]] [--redact] [--json]\n\nAfter freeze, the owner checks that held-out recordings are new and every label matches the session, then runs attest --confirm-fresh-labels with the completed plan. Without that exact local review, confirm only compares results."
@@ -5360,7 +5361,8 @@ fn run_goals(args: &[String]) -> Result<ExitCode, String> {
         println!("{}", goals_help_text(rest.first().map(String::as_str)));
         return Ok(ExitCode::SUCCESS);
     }
-    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+    // `goals watch` has a text of its own for its actions.
+    if subcmd != "watch" && rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!("{}", goals_help_text(Some(subcmd.as_str())));
         return Ok(ExitCode::SUCCESS);
     }

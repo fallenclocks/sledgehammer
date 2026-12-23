@@ -84,7 +84,7 @@ Append `--help` to any subcommand for exact usage.
 | `goals approval-request` | Queue a judged approval request into `<project>/approvals/requests.jsonl` (bounces with exit code `2` until corroborated or self-replicated; requires `--testing-suggestion` on escalation). |
 | `goals approvals` | Inspect `<project>/approvals/` queue or block with `--wait [--timeout-secs N]` until Desktop or `goals approval-decide` writes a decision. |
 | `goals approval-decide` | Maintainer-only command to decide one request or batch-approve `--all-clear` (always re-verifies every signature against `--exe`). |
-| `goals watch` | Guided live memscan, DR0–DR3 watchpoints, disk-verified `FieldInsn` + `field_spec` promotion, automatic sibling `struct_slice`, and `ObservedLive` update (`status`, `scan`, `candidates`, `write`, `arm`, `hits`, `stop`, `promote`; gated by pack hazards). |
+| `goals watch` | Guided live memscan, DR0–DR3 watchpoints, disk-verified `FieldInsn` + `field_spec` promotion, automatic sibling `struct_slice`, and `ObservedLive` update (`marked` for a save edited to hold known numbers, or step by step with `status`, `scan`, `candidates`, `write`, `arm`, `hits`, `stop`, `promote`; gated by pack hazards). |
 | `goals trace` | Use `readiness`, `rank`, `freeze` and `confirm`. The separate `attest` step belongs exclusively to the owner. See [trace review](#judging-evidence-and-trace-review). |
 | `goals plan` | Print a playbook-matched live verification recipe (respecting engine-pack hazards). |
 | `goals export-preview` | Read-only preview of `Approved` bindings vs. `Held` tombstones. |
