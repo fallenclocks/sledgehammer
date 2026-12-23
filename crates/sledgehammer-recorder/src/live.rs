@@ -1298,7 +1298,7 @@ impl State {
             }
             Request::CanaryDisarm => {
                 if let Some(bank) = self.canary.as_mut() {
-                    let _ = bank.disarm_all();
+                    bank.disarm_all().map_err(|e| e.to_string())?;
                 }
                 Ok(json!({ "armed": 0 }))
             }
@@ -2590,12 +2590,11 @@ fn serve(file: &File, state: &mut State) {
 }
 
 #[cfg(test)]
-mod guarded_end_tests {
+mod state_tests {
     use super::*;
 
-    #[test]
-    fn a_reconnected_end_cannot_touch_another_attachment() {
-        let mut state = State {
+    fn state() -> State {
+        State {
             exe_sha256: "a".repeat(64),
             launch_id: Some("b".repeat(32)),
             module: (0, 0),
@@ -2606,7 +2605,12 @@ mod guarded_end_tests {
             probe: None,
             feed: FeedRingBuffer::default(),
             shared: Arc::new(Shared::default()),
-        };
+        }
+    }
+
+    #[test]
+    fn a_reconnected_end_cannot_touch_another_attachment() {
+        let mut state = state();
         let events = EventSink::default();
         let link = SessionLink {
             events: events.clone(),
@@ -2649,5 +2653,70 @@ mod guarded_end_tests {
         );
         assert!(state.shared.has_ended());
         assert_eq!(events.drain().len(), 1);
+    }
+
+    /// MinHook, except that taking a hook off fails while `stuck` is set.
+    struct StuckDisable(Arc<AtomicBool>);
+
+    impl sledgehammer_hook::HookBackend for StuckDisable {
+        fn create(
+            &self,
+            target: usize,
+            detour: usize,
+        ) -> Result<usize, sledgehammer_hook::HookError> {
+            sledgehammer_hook::MinHookBackend.create(target, detour)
+        }
+        fn enable(&self, target: usize) -> Result<(), sledgehammer_hook::HookError> {
+            sledgehammer_hook::MinHookBackend.enable(target)
+        }
+        fn disable(&self, target: usize) -> Result<(), sledgehammer_hook::HookError> {
+            if self.0.load(Ordering::Acquire) {
+                return Err(sledgehammer_hook::HookError::new(
+                    sledgehammer_hook::HookErrorKind::MemoryProtect,
+                    "stuck",
+                ));
+            }
+            sledgehammer_hook::MinHookBackend.disable(target)
+        }
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_taken_off_is_never_reported_as_off() {
+        #[inline(never)]
+        extern "C" fn watched(x: u64) -> u64 {
+            std::hint::black_box(std::hint::black_box(x).wrapping_mul(3).wrapping_add(21))
+        }
+        #[inline(never)]
+        extern "C" fn probed(x: u64) -> u64 {
+            std::hint::black_box(std::hint::black_box(x).wrapping_mul(5).wrapping_add(22))
+        }
+        let stuck = Arc::new(AtomicBool::new(true));
+        let mut canary = CanaryBank::with_backend(Box::new(StuckDisable(Arc::clone(&stuck))));
+        canary.arm(&[watched as *const () as usize]).unwrap();
+        let mut probe = ProbeBank::with_backend(Box::new(StuckDisable(Arc::clone(&stuck))));
+        probe
+            .arm_return_u64(probed as *const () as usize, 1)
+            .unwrap();
+        let mut state = State {
+            canary: Some(canary),
+            probe: Some(probe),
+            ..state()
+        };
+
+        // The host asks three times before it stops the run, so every answer must say it.
+        for _ in 0..3 {
+            assert!(state.handle(Request::CanaryDisarm).is_err());
+            assert!(state.handle(Request::ProbeDisarm).is_err());
+        }
+        let status = state.handle(Request::Status).unwrap();
+        assert_eq!(status["canary_armed"], 1);
+        assert_eq!(status["probe_armed"], true);
+
+        stuck.store(false, Ordering::Release);
+        assert_eq!(state.handle(Request::CanaryDisarm).unwrap()["armed"], 0);
+        assert_eq!(state.handle(Request::ProbeDisarm).unwrap()["armed"], false);
+        let status = state.handle(Request::Status).unwrap();
+        assert_eq!(status["canary_armed"], 0);
+        assert_eq!(status["probe_armed"], false);
     }
 }

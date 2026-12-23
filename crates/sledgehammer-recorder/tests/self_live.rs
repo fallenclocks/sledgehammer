@@ -190,6 +190,44 @@ fn scan_then_watch_names_the_writer() {
     drop(boxed);
 }
 
+/// The function a watch on reads should name.
+#[inline(never)]
+fn get_value(slot: &i32) -> i32 {
+    // SAFETY: A plain read through a valid reference; volatile so it is not optimized out.
+    unsafe { std::ptr::read_volatile(slot) }
+}
+
+/// A watch on reads must not trip over the recorder's own look at the value.
+#[test]
+fn a_watch_on_reads_counts_each_read_once() {
+    const READ_PIPE: &str = "sledgehammer-live-selftest-read";
+    let _turn = one_at_a_time();
+    let _watchdog = Watchdog::arm(
+        "a_watch_on_reads_counts_each_read_once",
+        Duration::from_secs(60),
+    );
+    let ask = |req: &Value| {
+        let v = exchange_on(READ_PIPE, req);
+        assert_eq!(v["ok"], true, "{req} -> {v}");
+        v
+    };
+    let mut server = LiveServer::start(READ_PIPE, std::env::current_exe().unwrap()).unwrap();
+    let boxed = Box::new(41_i32);
+    let addr = std::ptr::from_ref::<i32>(&boxed) as u64;
+    ask(&json!({ "cmd": "watch", "specs": [{ "addr": addr, "len": 4, "kind": "access" }] }));
+    // The maintenance thread arms every thread on its first pass.
+    std::thread::sleep(Duration::from_millis(1500));
+    for _ in 0..5 {
+        assert_eq!(get_value(&boxed), 41);
+    }
+    let h = ask(&json!({ "cmd": "hits" }));
+    assert_eq!(h["state"]["totals"][0], 5, "{h}");
+    assert_eq!(h["hits"][0]["last_bits"], 41, "{h}");
+    ask(&json!({ "cmd": "unwatch" }));
+    server.stop();
+    drop(boxed);
+}
+
 /// Writes 0x22 to the bytes of `block` that `mask` picks, with one AVX-512 masked store.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline(never)]

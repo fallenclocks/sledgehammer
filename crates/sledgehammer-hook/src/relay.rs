@@ -88,6 +88,8 @@ pub fn block_reachable_from(call_site_va: usize, block_va: usize) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_impl::point_relay;
+#[cfg(windows)]
 pub use windows_impl::{relay_to, RelayBlock};
 
 #[cfg(windows)]
@@ -271,6 +273,20 @@ mod windows_impl {
                 "a new relay block is already full",
             )
         })
+    }
+
+    /// Points a stub handed out by [`relay_to`] at `target` ([`RelayBlock::retarget`]).
+    pub(crate) fn point_relay(stub: usize, target: usize) {
+        let blocks = BLOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let block = blocks
+            .iter()
+            .find(|b| (b.base()..b.base() + PAGE).contains(&stub));
+        debug_assert!(block.is_some(), "{stub:#x} did not come from `relay_to`");
+        if let Some(block) = block {
+            block.retarget(stub, target);
+        }
     }
 
     /// Where a stub that was never pointed anywhere lands.

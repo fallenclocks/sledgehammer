@@ -89,10 +89,11 @@ mod windows_impl {
         counter_addr, trampoline_addr, CANARY_PAGE, CANARY_SLOTS_PER_BLOCK, CANARY_STUB,
         CANARY_STUB_LEN, MAX_CANARIES,
     };
-    use crate::{HookBackend, HookError, HookErrorKind, MinHookBackend};
+    use crate::{entry, HookBackend, HookError, HookErrorKind, MinHookBackend};
 
     #[derive(Clone, Copy)]
     struct Slot {
+        stub: usize,
         counter: *const AtomicU64,
         trampoline: *const AtomicUsize,
     }
@@ -148,17 +149,17 @@ mod windows_impl {
             Ok(Self { code_va, next: 0 })
         }
 
-        fn take_slot(&mut self) -> Option<(usize, Slot)> {
+        fn take_slot(&mut self) -> Option<Slot> {
             if self.next >= CANARY_SLOTS_PER_BLOCK {
                 return None;
             }
             let stub_va = self.code_va + self.next * CANARY_STUB_LEN;
             self.next += 1;
-            let slot = Slot {
+            Some(Slot {
+                stub: stub_va,
                 counter: counter_addr(stub_va) as *const AtomicU64,
                 trampoline: trampoline_addr(stub_va) as *const AtomicUsize,
-            };
-            Some((stub_va, slot))
+            })
         }
     }
 
@@ -168,7 +169,7 @@ mod windows_impl {
     /// automatically disabled on [`Self::disarm_all`] and on [`Drop`], restoring original
     /// prologue bytes while keeping stub and trampoline memory valid for in-flight threads.
     pub struct CanaryBank {
-        backend: MinHookBackend,
+        backend: Box<dyn HookBackend>,
         blocks: Vec<CanaryBlock>,
         slots: BTreeMap<usize, Slot>,
         armed: Vec<usize>,
@@ -184,8 +185,16 @@ mod windows_impl {
         /// Creates a new empty canary bank backed by [`MinHookBackend`].
         #[must_use]
         pub fn new() -> Self {
+            Self::with_backend(Box::new(MinHookBackend))
+        }
+
+        /// Creates an empty bank on `backend`, which must end in [`MinHookBackend`]: the
+        /// jump at a function's entry belongs to the process, not to one bank. For tests
+        /// that make a step fail.
+        #[must_use]
+        pub fn with_backend(backend: Box<dyn HookBackend>) -> Self {
             Self {
-                backend: MinHookBackend,
+                backend,
                 blocks: Vec::new(),
                 slots: BTreeMap::new(),
                 armed: Vec::new(),
@@ -198,18 +207,36 @@ mod windows_impl {
             self.armed.len()
         }
 
-        fn alloc_slot(&mut self) -> Result<(usize, Slot), HookError> {
-            if let Some(block) = self.blocks.last_mut() {
-                if let Some(pair) = block.take_slot() {
-                    return Ok(pair);
-                }
+        fn alloc_slot(&mut self) -> Result<Slot, HookError> {
+            if let Some(slot) = self.blocks.last_mut().and_then(CanaryBlock::take_slot) {
+                return Ok(slot);
             }
             let mut block = CanaryBlock::alloc()?;
-            let pair = block
+            let slot = block
                 .take_slot()
                 .ok_or_else(|| HookError::new(HookErrorKind::MemoryAlloc, "empty canary block"))?;
             self.blocks.push(block);
-            Ok(pair)
+            Ok(slot)
+        }
+
+        #[allow(unsafe_code)]
+        fn arm_one(&mut self, target: usize) -> Result<(), HookError> {
+            let slot = match self.slots.get(&target) {
+                Some(&existing) => existing,
+                None => {
+                    let slot = self.alloc_slot()?;
+                    self.slots.insert(target, slot);
+                    slot
+                }
+            };
+            // SAFETY: `slot.counter` points into our permanently allocated data page.
+            unsafe { (*slot.counter).store(0, Ordering::SeqCst) };
+            entry::arm(&*self.backend, target, slot.stub, |trampoline| {
+                // SAFETY: `slot.trampoline` points into our permanently allocated data page.
+                unsafe { (*slot.trampoline).store(trampoline, Ordering::Release) };
+            })?;
+            self.armed.push(target);
+            Ok(())
         }
 
         /// Disarms any previously armed targets and arms passive execution canaries on
@@ -217,13 +244,15 @@ mod windows_impl {
         /// all hit counters to zero.
         ///
         /// If any target fails to arm, every newly armed target is rolled back immediately.
+        /// A target that a check armed before, from this bank or another, can be armed
+        /// again once that check is off.
         ///
         /// # Errors
         /// Returns [`HookError`] if `targets` is empty, exceeds [`MAX_CANARIES`], contains
-        /// duplicates, or fails MinHook creation/enabling.
-        #[allow(unsafe_code)]
+        /// duplicates, or fails MinHook creation/enabling, and if an earlier canary could
+        /// not be taken off.
         pub fn arm(&mut self, targets: &[usize]) -> Result<(), HookError> {
-            self.disarm_all();
+            self.disarm_all()?;
             if targets.is_empty() || targets.len() > MAX_CANARIES {
                 return Err(HookError::new(
                     HookErrorKind::Other,
@@ -241,41 +270,12 @@ mod windows_impl {
                     ));
                 }
             }
-
             for &target in targets {
-                let slot = if let Some(&existing) = self.slots.get(&target) {
-                    existing
-                } else {
-                    let (stub_va, slot) = match self.alloc_slot() {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            self.disarm_all();
-                            return Err(err);
-                        }
-                    };
-                    let trampoline = match self.backend.create(target, stub_va) {
-                        Ok(tr) => tr,
-                        Err(err) => {
-                            self.disarm_all();
-                            return Err(err);
-                        }
-                    };
-                    // SAFETY: `slot.trampoline` points into our permanently allocated data page.
-                    unsafe {
-                        (*slot.trampoline).store(trampoline, Ordering::Release);
-                    }
-                    self.slots.insert(target, slot);
-                    slot
-                };
-                // SAFETY: `slot.counter` points into our permanently allocated data page.
-                unsafe {
-                    (*slot.counter).store(0, Ordering::SeqCst);
-                }
-                if let Err(err) = self.backend.enable(target) {
-                    self.disarm_all();
+                if let Err(err) = self.arm_one(target) {
+                    // A canary that cannot be taken off stays in `armed`.
+                    let _ = self.disarm_all();
                     return Err(err);
                 }
-                self.armed.push(target);
             }
             Ok(())
         }
@@ -303,19 +303,24 @@ mod windows_impl {
         }
 
         /// Disables all armed canaries (restoring original prologue bytes) and returns
-        /// their final hit counts.
-        #[allow(unsafe_code)]
-        pub fn disarm_all(&mut self) -> Vec<(usize, u64)> {
-            let mut results = Vec::with_capacity(self.armed.len());
-            for target in self.armed.drain(..) {
-                let _ = self.backend.disable(target);
-                if let Some(slot) = self.slots.get(&target) {
-                    // SAFETY: `slot.counter` is permanently allocated and 8-byte aligned.
-                    let hits = unsafe { (*slot.counter).load(Ordering::SeqCst) };
-                    results.push((target, hits));
+        /// their final hit counts in arm order.
+        ///
+        /// # Errors
+        /// Returns the first [`HookError`] of the canaries whose jump could not be taken
+        /// out. Those stay armed, for [`Self::armed_count`], [`Self::read`] and another
+        /// try, but their functions already run without the canary.
+        pub fn disarm_all(&mut self) -> Result<Vec<(usize, u64)>, HookError> {
+            let mut failed = None;
+            let mut stuck = Vec::new();
+            for &target in &self.armed {
+                if let Err(e) = entry::disarm(&*self.backend, target) {
+                    failed.get_or_insert(e);
+                    stuck.push(target);
                 }
             }
-            results
+            let counts = self.read(false);
+            self.armed = stuck;
+            failed.map_or(Ok(counts), Err)
         }
     }
 
@@ -391,7 +396,7 @@ mod tests {
         assert_eq!(bank.read(false), vec![(va_a, 0), (va_b, 1)]);
 
         // Disarming restores original behavior and stops counting.
-        let final_counts = bank.disarm_all();
+        let final_counts = bank.disarm_all().unwrap();
         assert_eq!(final_counts, vec![(va_a, 0), (va_b, 1)]);
         assert_eq!(bank.armed_count(), 0);
         assert_eq!(target_a(4, 1, 2, 3), 18);
@@ -401,6 +406,6 @@ mod tests {
         bank.arm(&[va_a]).expect("re-arm target_a");
         assert_eq!(bank.read(false), vec![(va_a, 0)]);
         assert_eq!(target_a(2, 1, 1, 1), 9);
-        assert_eq!(bank.disarm_all(), vec![(va_a, 1)]);
+        assert_eq!(bank.disarm_all().unwrap(), vec![(va_a, 1)]);
     }
 }

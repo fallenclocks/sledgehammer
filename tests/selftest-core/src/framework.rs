@@ -334,8 +334,12 @@ impl TestCore {
 
     fn disarm_boot_canaries(&mut self) {
         if let Some((base, mut bank)) = self.boot_canary.take() {
+            // A canary that cannot be taken off runs the original code from here on, and
+            // dropping the bank tries again.
+            let seen = bank.read(false);
             let counts = bank
                 .disarm_all()
+                .unwrap_or(seen)
                 .into_iter()
                 .map(|(va, hits)| CanaryCount {
                     rva: u32::try_from((va as u64).saturating_sub(base)).unwrap_or(0),

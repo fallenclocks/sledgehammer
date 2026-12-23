@@ -6,7 +6,9 @@
 //! A vectored exception handler catches each stop, notes where it happened (the
 //! instruction after the access and a few return addresses, as RVAs of the game module)
 //! in a fixed table, and lets the thread go on. No code is patched, nothing is
-//! allocated and no lock is taken in the handler.
+//! allocated and no lock is taken in the handler. The handler and the arming code read the
+//! watched value through the system, never directly: a direct read would stop at the very
+//! watchpoint it reports, and the game may have freed the memory by then.
 //!
 //! Some CPUs (AMD Zen 5) also stop at an AVX-512 masked store that reaches over the
 //! watched bytes but leaves them out. Windows' own memory copy ends with such a store, so
@@ -115,6 +117,8 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: As above.
     let dr6 = unsafe { (*ctx).Dr6 };
+    // SAFETY: As above.
+    let armed_at = unsafe { [(*ctx).Dr0, (*ctx).Dr1, (*ctx).Dr2, (*ctx).Dr3] };
     let owned = OWNED.load(Ordering::Relaxed);
     let mut ours = false;
     for (slot, addr) in ADDR.iter().enumerate() {
@@ -122,10 +126,12 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             ours = true;
             let watched = addr.load(Ordering::Relaxed);
             let len = u64::from(LEN[slot].load(Ordering::Relaxed));
+            // Another address in the register: a late stop of the watch before this one.
+            let late = armed_at[slot] != 0 && armed_at[slot] != watched;
             // SAFETY: As above; this thread just ran the instruction before its `Rip`.
-            if watched != 0 && !unsafe { masked_out(&*ctx, watched, len) } {
+            if watched != 0 && !late && !unsafe { masked_out(&*ctx, watched, len) } {
                 // SAFETY: As above.
-                record(slot, unsafe { &*ctx });
+                record(slot, watched, len as usize, unsafe { &*ctx });
             }
         }
     }
@@ -243,7 +249,9 @@ unsafe fn masked_out(ctx: &CONTEXT, watched: u64, len: u64) -> bool {
     false
 }
 
-fn record(slot: usize, ctx: &CONTEXT) {
+/// Notes a stop of `slot` at the `len` watched bytes at `watched`. Both come from the
+/// caller: the watch may be taken off, and its address cleared, while this runs.
+fn record(slot: usize, watched: u64, len: usize, ctx: &CONTEXT) {
     if TOTALS[slot].fetch_add(1, Ordering::Relaxed) + 1 >= BUDGET {
         OVER.fetch_or(1 << slot, Ordering::Relaxed);
     }
@@ -308,7 +316,7 @@ fn record(slot: usize, ctx: &CONTEXT) {
     if n == 0 {
         return;
     }
-    let last = read_watched(slot);
+    let last = read_value(watched, len).unwrap_or_else(|| PREV[slot].load(Ordering::Relaxed));
     let old = PREV[slot].swap(last, Ordering::Relaxed);
     let mut key = 0xcbf2_9ce4_8422_2325u64 ^ slot as u64;
     for f in &frames[..n] {
@@ -332,8 +340,7 @@ fn record(slot: usize, ctx: &CONTEXT) {
                 .is_ok()
         {
             e.slot.store(slot as u32, Ordering::Relaxed);
-            e.addr
-                .store(ADDR[slot].load(Ordering::Relaxed), Ordering::Relaxed);
+            e.addr.store(watched, Ordering::Relaxed);
             for (dst, src) in e.regs.iter().zip(general_registers(ctx)) {
                 dst.store(src, Ordering::Relaxed);
             }
@@ -355,19 +362,11 @@ fn record(slot: usize, ctx: &CONTEXT) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
-fn read_watched(slot: usize) -> u64 {
-    let addr = ADDR[slot].load(Ordering::Relaxed);
-    // SAFETY: The address was just accessed by this thread (that is why it stopped), and
-    // the read is no wider than the watched length.
-    unsafe {
-        match LEN[slot].load(Ordering::Relaxed) {
-            1 => u64::from((addr as *const u8).read_volatile()),
-            2 => u64::from((addr as *const u16).read_volatile()),
-            4 => u64::from((addr as *const u32).read_volatile()),
-            8 => (addr as *const u64).read_volatile(),
-            _ => 0,
-        }
-    }
+/// The `len` bytes at `addr` as a number, or `None` when they are not readable. The
+/// system does the reading, so it neither faults nor sets off a watch on reads.
+fn read_value(addr: u64, len: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    guarded_read(addr, bytes.get_mut(..len)?).then(|| u64::from_le_bytes(bytes))
 }
 
 #[derive(Default)]
@@ -412,13 +411,19 @@ impl Watcher {
     }
 
     /// Arms `specs` (at most four) on every thread, replacing what was armed, and clears
-    /// the hits.
+    /// the hits. An address that is not readable, such as one the game has freed since it
+    /// was found, is refused, and what was armed stays.
     pub(crate) fn arm(&mut self, specs: &[WatchSpec]) -> Result<(), String> {
         if specs.is_empty() || specs.len() > WATCH_SLOTS {
             return Err(format!("give 1 to {WATCH_SLOTS} addresses"));
         }
         if let Some(p) = specs.iter().find_map(WatchSpec::problem) {
             return Err(p);
+        }
+        let mut values = [0u64; WATCH_SLOTS];
+        for (value, s) in values.iter_mut().zip(specs) {
+            *value = read_value(s.addr, usize::from(s.len))
+                .ok_or_else(|| format!("address {:#x} is not readable", s.addr))?;
         }
         self.disarm();
         for e in &HITS {
@@ -432,8 +437,8 @@ impl Watcher {
             slots[i] = Some(*s);
             TOTALS[i].store(0, Ordering::Relaxed);
             LEN[i].store(u32::from(s.len), Ordering::Relaxed);
+            PREV[i].store(values[i], Ordering::Relaxed);
             ADDR[i].store(s.addr, Ordering::Release);
-            PREV[i].store(read_watched(i), Ordering::Relaxed);
             OWNED.fetch_or(1 << i, Ordering::Relaxed);
         }
         OVER.store(0, Ordering::Relaxed);
@@ -612,6 +617,9 @@ fn apply(want: Registers, armed: &mut HashSet<u32>) -> (u64, u64) {
     // SAFETY: Our own snapshot handle.
     unsafe { CloseHandle(snap) };
 
+    // Room for every thread up front: a stopped thread may hold the heap's lock, and
+    // growing the set would then wait for it forever.
+    armed.reserve(tids.len());
     let (mut seen, mut rearmed) = (0u64, 0u64);
     for &tid in &tids {
         // SAFETY: Opens a thread of this process with the rights needed below.
@@ -626,7 +634,7 @@ fn apply(want: Registers, armed: &mut HashSet<u32>) -> (u64, u64) {
             continue;
         }
         // SAFETY: A thread of this process that is not this one; resumed below. Nothing
-        // here waits on a lock the stopped thread could hold.
+        // here waits on a lock the stopped thread could hold or allocates.
         if unsafe { SuspendThread(h) } != u32::MAX {
             // SAFETY: A plain C struct; all zeros is a valid value.
             let mut ctx: AlignedContext = unsafe { std::mem::zeroed() };
@@ -846,4 +854,165 @@ fn class_of(module: &Module, obj: u64) -> (Option<String>, Option<u32>) {
         .ok()
         .filter(|t| t.starts_with(".?A"));
     (text.map(str::to_owned), vtable_rva)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use windows_sys::Win32::System::Diagnostics::Debug::{RtlCaptureContext, EXCEPTION_RECORD};
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
+
+    /// The handler's tables belong to the process, so the tests take turns.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ends the process without unwinding when a test is stuck: a frozen thread may hold
+    /// the heap, so nothing here may allocate once the time is up.
+    fn abort_after(limit: Duration) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut left = limit.as_millis() / 100;
+            while left > 0 && !seen.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+                left -= 1;
+            }
+            if !seen.load(Ordering::Acquire) {
+                std::process::abort();
+            }
+        });
+        done
+    }
+
+    /// A stop at a data breakpoint of `slot` on `addr`, as the system reports it.
+    fn stop_at(slot: usize, addr: u64) -> i32 {
+        // SAFETY: Plain C structs; all zeros is a valid value. `RtlCaptureContext` fills in
+        // this thread's own registers.
+        let (mut rec, mut ctx) = unsafe {
+            let rec: EXCEPTION_RECORD = std::mem::zeroed();
+            let mut ctx: AlignedContext = std::mem::zeroed();
+            RtlCaptureContext(&raw mut ctx.0);
+            (rec, ctx)
+        };
+        rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
+        ctx.0.Dr6 = 1 << slot;
+        *[
+            &mut ctx.0.Dr0,
+            &mut ctx.0.Dr1,
+            &mut ctx.0.Dr2,
+            &mut ctx.0.Dr3,
+        ][slot] = addr;
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut rec,
+            ContextRecord: &raw mut ctx.0,
+        };
+        // SAFETY: Valid records, as the system passes them.
+        unsafe { on_exception(&raw mut info) }
+    }
+
+    #[test]
+    fn watching_freed_memory_is_refused_and_not_read() {
+        let _turn = one_at_a_time();
+        // Windows never maps the first 64 KiB: a stand-in for memory the game has freed.
+        let gone = 0x1000;
+        let alive = Box::new(7u32);
+        let spec = |addr: u64| WatchSpec {
+            addr,
+            len: 4,
+            kind: crate::protocol::WatchKind::Write,
+        };
+        let mut w = Watcher::new().unwrap();
+        let refused = w
+            .arm(&[spec(std::ptr::from_ref(&*alive) as u64), spec(gone)])
+            .unwrap_err();
+        assert!(refused.contains("not readable"), "{refused}");
+        assert!(!w.armed(), "nothing is watched when one address is bad");
+        assert!(ADDR.iter().all(|a| a.load(Ordering::Relaxed) == 0));
+    }
+
+    /// A stop may be handled on one thread while another takes the watch off.
+    #[test]
+    fn a_stop_that_meets_the_watch_being_taken_off_is_harmless() {
+        let _turn = one_at_a_time();
+        let _watcher = Watcher::new().unwrap();
+        let value = Box::new(7u32);
+        let addr = std::ptr::from_ref(&*value) as u64;
+        LEN[0].store(4, Ordering::Relaxed);
+        OWNED.fetch_or(1, Ordering::Relaxed);
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&done);
+        let toggler = std::thread::spawn(move || {
+            while !seen.load(Ordering::Acquire) {
+                ADDR[0].store(addr, Ordering::Release);
+                for _ in 0..200 {
+                    std::hint::spin_loop();
+                }
+                ADDR[0].store(0, Ordering::Release);
+            }
+        });
+        for _ in 0..20_000 {
+            assert_eq!(stop_at(0, addr), EXCEPTION_CONTINUE_EXECUTION);
+        }
+        done.store(true, Ordering::Release);
+        toggler.join().unwrap();
+        ADDR[0].store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn a_late_stop_of_the_watch_before_is_not_counted() {
+        let _turn = one_at_a_time();
+        let _watcher = Watcher::new().unwrap();
+        let (before, now) = (Box::new(7u32), Box::new(8u32));
+        let now_at = std::ptr::from_ref(&*now) as u64;
+        TOTALS[1].store(0, Ordering::Relaxed);
+        LEN[1].store(4, Ordering::Relaxed);
+        OWNED.fetch_or(2, Ordering::Relaxed);
+        ADDR[1].store(now_at, Ordering::Release);
+        // Both are this module's stops, or the process would end on them.
+        for addr in [std::ptr::from_ref(&*before) as u64, now_at] {
+            assert_eq!(stop_at(1, addr), EXCEPTION_CONTINUE_EXECUTION);
+        }
+        ADDR[1].store(0, Ordering::Release);
+        assert_eq!(TOTALS[1].load(Ordering::Relaxed), 1);
+    }
+
+    /// A stopped thread may hold the heap's lock, so nothing may allocate until it runs on.
+    #[test]
+    fn arming_does_not_wait_for_a_heap_that_a_stopped_thread_holds() {
+        let _turn = one_at_a_time();
+        let finished = abort_after(Duration::from_secs(60));
+        let done = Arc::new(AtomicBool::new(false));
+        let holders: Vec<_> = (0..8)
+            .map(|_| {
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        // SAFETY: Locks and unlocks the process heap in pairs, as every
+                        // allocation does for a moment.
+                        unsafe {
+                            HeapLock(GetProcessHeap());
+                            for _ in 0..2_000 {
+                                std::hint::spin_loop();
+                            }
+                            HeapUnlock(GetProcessHeap());
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..40 {
+            let (seen, _) = apply(Registers::default(), &mut HashSet::new());
+            assert!(seen >= 8, "{seen} threads");
+        }
+        done.store(true, Ordering::Release);
+        for h in holders {
+            h.join().unwrap();
+        }
+        finished.store(true, Ordering::Release);
+    }
 }

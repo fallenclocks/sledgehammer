@@ -69,3 +69,33 @@ fn explore_ui_discovers_reversible_menus_and_emits_valid_draft_directions() {
     assert_eq!(parsed.boot_skip, vec!["back"]);
     assert_eq!(parsed.wishes.len(), 2);
 }
+
+#[test]
+fn explore_ui_stops_the_run_when_its_canaries_cannot_be_disarmed() {
+    let opts = SimOptions {
+        boot: "hud",
+        action_trace: true,
+        ..SimOptions::default()
+    };
+    let mut w = SimWorld::start("explore-ui-stuck-canary", opts);
+    let watched = w.exe.background[0];
+    w.game.with(|g| g.canary_disarm_fails = true);
+
+    let recipe = json!({
+        "schema": "sledgehammer.live-recipe/1",
+        "goal": MAP_WISH,
+        "session": { "screen": "hud" },
+        "steps": [
+            {
+                "do": "explore_ui",
+                "keys": ["M"],
+                "settle_ms": 100,
+                "canary_rvas": [format!("{watched:#x}")]
+            }
+        ]
+    });
+    let (error, out) = run(&mut w, &recipe);
+    assert!(error, "{out}");
+    assert!(out.to_string().contains("could not be disarmed"), "{out}");
+    assert!(w.run.dir().flags().stop, "the stop flag must be latched");
+}

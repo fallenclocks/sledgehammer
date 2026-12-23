@@ -973,7 +973,7 @@ impl Runner<'_> {
     }
 
     /// Always runs through the game's own link, never the checked path.
-    fn disarm_canaries(&mut self) -> Result<(), String> {
+    pub(super) fn disarm_canaries(&mut self) -> Result<(), String> {
         let mut last = String::from("no try");
         for i in 0..DISARM_TRIES {
             if i > 0 {
@@ -993,7 +993,7 @@ impl Runner<'_> {
         Err(last)
     }
 
-    fn canary_disarm_failed(&mut self, goal: &str) -> Stop {
+    pub(super) fn canary_disarm_failed(&mut self, goal: &str) -> Stop {
         let mut errors = Vec::new();
         let note = "a canary check could not disarm its function-entry stubs: the game process may still have temporary detours installed";
         if let Some(mode) = self.server.autopilot.as_mut() {

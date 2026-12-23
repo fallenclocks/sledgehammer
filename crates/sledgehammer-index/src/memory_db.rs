@@ -356,9 +356,18 @@ fn touches(holes: &[(u32, u32)], begin: u32, end: u32) -> bool {
     holes.iter().any(|(lo, hi)| *lo < end && begin < *hi)
 }
 
-/// Whether the first instruction of a function at `rva` jumps (or calls) straight
-/// into another executable section.
-fn leaves_section(image: &PeImage<'_>, rva: u32, code: &[u8]) -> bool {
+/// Where the first instruction of a function goes when it is a direct jump or call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryJump {
+    /// Into another executable section of the module: a protector's.
+    OtherSection,
+    /// Out of the module. No compiler does that: a mod hooked the function.
+    OutOfModule,
+}
+
+/// Whether the first instruction of a function at `rva` jumps (or calls) straight out
+/// of its own section, and where to.
+fn entry_jump(image: &PeImage<'_>, rva: u32, code: &[u8]) -> Option<EntryJump> {
     let mut decoder = Decoder::with_ip(64, code, u64::from(rva), DecoderOptions::NONE);
     let insn = decoder.decode();
     if insn.is_invalid()
@@ -368,13 +377,15 @@ fn leaves_section(image: &PeImage<'_>, rva: u32, code: &[u8]) -> bool {
         )
         || insn.op0_kind() != OpKind::NearBranch64
     {
-        return false;
+        return None;
     }
     let target = insn.near_branch_target();
     let here = image.section_for(u64::from(rva)).map(|s| s.virtual_address);
-    image
-        .section_for(target)
-        .is_some_and(|s| s.is_executable() && Some(s.virtual_address) != here)
+    match image.section_for(target) {
+        Some(s) if !s.is_executable() || Some(s.virtual_address) == here => None,
+        Some(_) => Some(EntryJump::OtherSection),
+        None => Some(EntryJump::OutOfModule),
+    }
 }
 
 /// Classifies one function: `begin..end` its range, `unwind` the RVA of its
@@ -394,8 +405,10 @@ pub fn classify(
     let Some(code) = image.read(Rva(begin), len) else {
         return Plaintext::Unreadable;
     };
-    if leaves_section(image, begin, code) {
-        return Plaintext::Virtualised;
+    match entry_jump(image, begin, code) {
+        Some(EntryJump::OtherSection) => return Plaintext::Virtualised,
+        Some(EntryJump::OutOfModule) => return Plaintext::Scrambled,
+        None => {}
     }
     let check = if unwind == 0 || touches(holes, unwind, unwind.saturating_add(4)) {
         PrologueCheck::NoCodes
@@ -720,6 +733,36 @@ mod tests {
         assert_eq!(report.image_source, "memory");
         assert!(db.functions.iter().all(|f| f.prologue.is_none()));
         assert!(!serde_json::to_string(&db).unwrap().contains("\"prologue\""));
+    }
+
+    /// A small function has no unwind codes to compare with, so what is left of its body
+    /// behind a mod's hook can pass for code. No compiler jumps out of the module.
+    #[test]
+    fn a_hooked_leaf_is_not_taken_for_plaintext() {
+        let fx = fixture();
+        let leaf = fx.virtualised + 0x40;
+        // mov eax, 7; mov [rcx+8], eax; ret
+        let code = [0xB8, 0x07, 0, 0, 0, 0x89, 0x41, 0x08, 0xC3];
+        let seen = |entry: &[u8]| {
+            let mut mapped = fx.mapped.clone();
+            let at = leaf as usize;
+            mapped[at..at + code.len()].copy_from_slice(&code);
+            mapped[at..at + entry.len()].copy_from_slice(entry);
+            let image = PeImage::from_mapped(&mapped, DEFAULT_IMAGE_BASE).unwrap();
+            classify(&image, &[], leaf, leaf + 9, 0)
+        };
+        assert_eq!(seen(&[]), Plaintext::Weak);
+        // MinHook's `jmp rel32` to a stub it allocated near the module, either side of it.
+        assert_eq!(
+            seen(&[0xE9, 0x00, 0x00, 0x00, 0x01]),
+            Plaintext::Scrambled,
+            "a hook above the module"
+        );
+        assert_eq!(
+            seen(&[0xE9, 0x00, 0x00, 0x00, 0xF0]),
+            Plaintext::Scrambled,
+            "a hook below the module"
+        );
     }
 
     #[test]
