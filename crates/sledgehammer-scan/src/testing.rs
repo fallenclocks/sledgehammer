@@ -472,9 +472,14 @@ struct FnSpec {
 
 const PAIR_BODY: usize = 0x90;
 
+/// Random but real code, so that it can be decoded: `mov r8, imm8` (two bytes each), with
+/// a `ret` at the end. An odd offset is always an `imm8`.
 fn random_body(seed: u64) -> Vec<u8> {
     let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut body: Vec<u8> = (0..PAIR_BODY).map(|_| rng.byte()).collect();
+    let mut body: Vec<u8> = (0..PAIR_BODY / 2)
+        .flat_map(|_| [0xB0 | (rng.byte() & 7), rng.byte()])
+        .collect();
+    body[PAIR_BODY - 2] = 0x90;
     body[PAIR_BODY - 1] = 0xC3;
     body
 }
@@ -502,9 +507,11 @@ fn build_pair_image(fns: &[FnSpec], global_at: usize) -> (Vec<u8>, BTreeMapLite,
             let srva = rdata.put_cstr(str_at, s);
             str_at += (s.len() + 16) & !15;
             text.put_lea_rcx(at + off, srva);
+            text.put(at + off + 7, &[0x90]);
         }
         if let Some(off) = f.mov {
             text.put_mov_rax_rip(at + off, global);
+            text.put(at + off + 7, &[0x90]);
         }
         rvas.push((f.name, rva));
         pdata_entries.push((rva, rva + f.body.len() as u32));
@@ -547,8 +554,9 @@ fn hex(bytes: &[u8]) -> String {
 ///   repair cannot tell the copies apart);
 /// * `game.global` (data): the instruction before the `mov` that reads it changed,
 ///   and the global itself moved;
-/// * `game.zeta`: four bytes were added before its string `lea`, so its `string_ref`
-///   still matches but lands four bytes into the function (a silent wrong address).
+/// * `game.zeta`: four bytes were added before its string `lea`, so the distance its
+///   `string_ref` stores ends four bytes into the function. The resolver corrects it from
+///   the exception directory.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn patch_pair() -> PatchPair {
@@ -591,13 +599,13 @@ pub fn patch_pair() -> PatchPair {
     let mut alpha2 = alpha.clone();
     alpha2.lea = Some((0x2C, "AlphaRoutine v2".to_owned()));
     let mut beta2 = beta.clone();
-    beta2.body[2] ^= 0x11;
-    beta2.body[0x40] ^= 0x22;
+    beta2.body[3] ^= 0x11;
+    beta2.body[0x41] ^= 0x22;
     let mut delta_copy = delta.clone();
     delta_copy.name = "delta_copy";
     let mut epsilon2 = epsilon.clone();
-    for b in &mut epsilon2.body[0x4C..0x50] {
-        *b ^= 0x5A;
+    for at in [0x4D, 0x4F] {
+        epsilon2.body[at] ^= 0x5A;
     }
     let mut zeta2 = zeta.clone();
     let mut grown = vec![0x40, 0x55, 0x41, 0x56];

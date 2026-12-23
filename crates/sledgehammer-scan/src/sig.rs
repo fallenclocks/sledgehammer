@@ -553,6 +553,43 @@ pub fn scan_code_unique(image: &PeImage<'_>, pattern: &BytePattern) -> Result<Rv
     }
 }
 
+/// Most bytes the distance back to a function's start may have changed since the signature
+/// was made, for a short distance. A longer one may change by a quarter of itself.
+const MAX_ENTRY_DRIFT: u32 = 16;
+
+/// Corrects a signature that goes back from code inside a function to that function's start
+/// (`offset` below zero), when an update changed the code in between.
+///
+/// The stored distance then ends a few bytes away from the real start: inside the function,
+/// or in the padding before it. The exception directory of the running build knows the real
+/// start, so use it.
+fn entry_of_containing_function(image: &PeImage<'_>, anchor: Rva, offset: i32, at: Rva) -> Entry {
+    if offset >= 0 || !image.is_code(at.0.into()) || image.function_start(at.0) == Some(at) {
+        return Entry::AsStored;
+    }
+    let Some(start) = image.function_start(anchor.0) else {
+        return Entry::AsStored;
+    };
+    let drift = start.0.abs_diff(at.0);
+    if drift <= MAX_ENTRY_DRIFT.max(offset.unsigned_abs() / 4) {
+        Entry::Moved(start)
+    } else {
+        Entry::TooFar
+    }
+}
+
+/// What [`entry_of_containing_function`] makes of a stored distance.
+enum Entry {
+    /// The address is a function start in the exception directory, or `anchor` has no
+    /// exception data (a leaf function) to check it against.
+    AsStored,
+    /// The code in between changed a little: the function really starts here.
+    Moved(Rva),
+    /// The distance changed too much. The anchor may now sit in another function that the
+    /// compiler merged the old one into, so neither address can be trusted.
+    TooFar,
+}
+
 pub(crate) fn apply(
     image: &PeImage<'_>,
     what: &str,
@@ -568,7 +605,14 @@ pub(crate) fn apply(
     let at = i64::from(anchor.0) + i64::from(offset);
     let at = u32::try_from(at).map_err(|_| oob(at, "the image"))?;
     let Some(rip) = rip else {
-        return Ok(Rva(at));
+        return match entry_of_containing_function(image, anchor, offset, Rva(at)) {
+            Entry::AsStored => Ok(Rva(at)),
+            Entry::Moved(start) => Ok(start),
+            Entry::TooFar => Err(oob(
+                at.into(),
+                "the range its function start may have moved in",
+            )),
+        };
     };
     let disp_rva = at
         .checked_add(u32::from(rip.disp_at))

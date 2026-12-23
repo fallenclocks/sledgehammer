@@ -71,6 +71,9 @@ pub const HIGH_MARGIN: u8 = 10;
 /// Score (percent) for `medium` confidence.
 pub const MEDIUM_SCORE: u8 = 60;
 
+/// Body similarity from which two functions of one build count as copies of each other.
+const TWIN_SIMILARITY: f64 = 0.9;
+
 /// How sure the repair is about its best candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,6 +478,19 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                 Some(Confidence::Medium)
             }
             (c, _) => c,
+        };
+        let confidence = match &old_body {
+            Some(body)
+                if confidence == Some(Confidence::High)
+                    && self.has_twin_on_old(body, site.start) =>
+            {
+                notes.push(
+                    "the previous build has another function that is almost the same, so the body cannot tell them apart"
+                        .to_owned(),
+                );
+                Some(Confidence::Medium)
+            }
+            _ => confidence,
         };
         Repair {
             confidence,
@@ -1110,7 +1126,38 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
     }
 
     fn byte_candidates(&self, body: &Body) -> BTreeSet<u32> {
+        Self::functions_with_pieces_of(self.new, body).0
+    }
+
+    /// Whether the old build has another function that is almost the same as `body` (which
+    /// starts at `start`). Template copies and generated destructors often are. Similarity
+    /// alone then cannot tell which copy is the right one on the new build, unless `body`
+    /// uses a string that still exists and that the copy does not use.
+    fn has_twin_on_old(&self, body: &Body, start: u32) -> bool {
+        let Some(old) = self.old else { return false };
+        let (functions, too_common) = Self::functions_with_pieces_of(old, body);
+        let own: HashSet<&str> = body
+            .strings
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .filter(|s| self.new_strings.contains_key(*s))
+            .collect();
+        let is_twin = |f: u32| {
+            let (from, to) = extent(old, f);
+            let other = self.body(old, self.old_fn_index.as_ref(), from, to);
+            jaccard(&body.grams, &other.grams) >= TWIN_SIMILARITY
+                && own
+                    .iter()
+                    .all(|s| other.strings.iter().any(|(_, o)| o == s))
+        };
+        (too_common && own.is_empty()) || functions.into_iter().filter(|&f| f != start).any(is_twin)
+    }
+
+    /// Functions of `image` that contain a piece of `body`, and whether at least half of the
+    /// pieces were too common to follow.
+    fn functions_with_pieces_of(image: &PeImage<'_>, body: &Body) -> (BTreeSet<u32>, bool) {
         let mut out = BTreeSet::new();
+        let (mut searched, mut common) = (0usize, 0usize);
         for tokens in &body.chunks {
             let n = tokens.len();
             if n == 0 {
@@ -1127,8 +1174,9 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                 let Ok(pattern) = BytePattern::parse(&pattern_text(window)) else {
                     continue;
                 };
+                searched += 1;
                 let mut hits = Vec::new();
-                for (section, bytes) in self.new.code_sections() {
+                for (section, bytes) in image.code_sections() {
                     for rel in pattern.scan(bytes) {
                         hits.push(section.virtual_address + rel as u32);
                         if hits.len() > MAX_WINDOW_HITS {
@@ -1140,15 +1188,16 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
                     }
                 }
                 if hits.len() > MAX_WINDOW_HITS {
+                    common += 1;
                     continue;
                 }
                 for hit in hits {
                     let fallback = hit.saturating_sub(off as u32);
-                    out.insert(self.new.function_start(hit).map_or(fallback, |r| r.0));
+                    out.insert(image.function_start(hit).map_or(fallback, |r| r.0));
                 }
             }
         }
-        out
+        (out, common > 0 && common * 2 >= searched)
     }
 
     fn string_candidates(&self, site: &Site, body: &Body) -> BTreeSet<u32> {

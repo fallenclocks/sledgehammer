@@ -157,6 +157,8 @@ fn unique_decoy_at_old_rva_fails_in_either_order_even_with_stored_offsets() {
         let mut text = Blob::code(section_rva(0), 0x200);
         let mut data = Blob::data(section_rva(1), 0x100);
         text.put(0x20, b"PRIOR");
+        // Code, not padding, where the string leads after the move.
+        text.put(0x80, &[0x90]);
         let string = data.put_cstr(0x10, "Identity");
         text.put_lea_rcx(if moved { 0x90 } else { 0x30 }, string);
         PeBuilder::new()

@@ -24,9 +24,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use sledgehammer_scan::pattern::BytePattern;
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 use sledgehammer_scan::sig::{find_vtable, vtable_slot_target, Signature};
+use sledgehammer_scan::x64::{decode_insn, DecodedInsn, MAX_INSN_LEN};
 
 /// Shortest string considered when listing strings.
 pub const MIN_STRING_LEN: usize = 4;
@@ -254,87 +256,166 @@ pub fn find_string(image: &PeImage<'_>, text: &str) -> Option<StringHit> {
 }
 
 /// IDA-style pattern for `code`, with wildcards over operands that change whenever
-/// code or data moves: `call`/`jmp rel32`, `jcc rel32`, `call`/`jmp [rip+X]`, and the
-/// `disp32` of common RIP-relative `mov`/`lea`/arithmetic forms.
+/// code or data moves: `call`/`jmp`/`jcc rel32` and the `disp32` of every RIP-relative
+/// memory operand (`mov`, `lea`, `cmp`, SSE/AVX loads of constants, and so on).
 ///
-/// The wildcarding is a heuristic, not a disassembler: it can wildcard a byte that
-/// was not really an operand, which only makes the pattern looser. Every pattern is
-/// checked for uniqueness before it is proposed.
+/// `code` must start at an instruction. Instructions are decoded one after another, so
+/// an instruction cut off by the end of `code` is left out of the pattern: its last
+/// bytes could be a moving operand. Where decoding fails (data between instructions),
+/// one byte is kept as it is and decoding goes on after it.
 #[must_use]
 pub fn wildcard_pattern(code: &[u8]) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(code.len());
+    let mut parts: Vec<Option<u8>> = Vec::with_capacity(code.len());
     let mut i = 0;
-    let push_wild = |parts: &mut Vec<String>, n: usize| {
-        parts.extend(std::iter::repeat_n("??".to_owned(), n));
-    };
     while i < code.len() {
-        let b = code[i];
-        let rest = code.len() - i;
-        // call/jmp rel32
-        if matches!(b, 0xE8 | 0xE9) && rest >= 5 {
-            parts.push(format!("{b:02X}"));
-            push_wild(&mut parts, 4);
-            i += 5;
-            continue;
-        }
-        // jcc rel32
-        if b == 0x0F && rest >= 6 && (0x80..=0x8F).contains(&code[i + 1]) {
-            parts.push("0F".to_owned());
-            parts.push(format!("{:02X}", code[i + 1]));
-            push_wild(&mut parts, 4);
-            i += 6;
-            continue;
-        }
-        // call/jmp qword [rip+disp32]
-        if b == 0xFF && rest >= 6 && matches!(code[i + 1], 0x15 | 0x25) {
-            parts.push("FF".to_owned());
-            parts.push(format!("{:02X}", code[i + 1]));
-            push_wild(&mut parts, 4);
-            i += 6;
-            continue;
-        }
-        // [REX] op modrm(rip) disp32 for mov/lea/add/sub/cmp/movsxd/test.
-        let (rex, at) = if (0x40..=0x4F).contains(&b) {
-            (true, i + 1)
-        } else {
-            (false, i)
-        };
-        if at + 6 <= code.len()
-            && matches!(
-                code[at],
-                0x8B | 0x89 | 0x8D | 0x03 | 0x2B | 0x3B | 0x39 | 0x63 | 0x85 | 0x33 | 0x0B | 0x23
-            )
-            && code[at + 1] & 0xC7 == 0x05
-        {
-            if rex {
-                parts.push(format!("{b:02X}"));
+        let rest = &code[i..];
+        let Some(insn) = decode_insn(rest) else {
+            if rest.len() < MAX_INSN_LEN {
+                break;
             }
-            parts.push(format!("{:02X}", code[at]));
-            parts.push(format!("{:02X}", code[at + 1]));
-            push_wild(&mut parts, 4);
-            i = at + 6;
+            parts.push(Some(rest[0]));
+            i += 1;
             continue;
+        };
+        let len = usize::from(insn.len);
+        let at = parts.len();
+        parts.extend(rest[..len].iter().copied().map(Some));
+        for moving in moving_operand(&rest[..len], &insn) {
+            parts[at + moving] = None;
         }
-        parts.push(format!("{b:02X}"));
-        i += 1;
+        i += len;
     }
-    while parts.last().is_some_and(|p| p == "??") {
+    while parts.last().is_some_and(Option::is_none) {
         parts.pop();
     }
-    parts.join(" ")
+    let text: Vec<String> = parts
+        .iter()
+        .map(|p| p.map_or_else(|| "??".to_owned(), |b| format!("{b:02X}")))
+        .collect();
+    text.join(" ")
+}
+
+/// Bytes of one instruction that hold a distance to other code or data.
+fn moving_operand(bytes: &[u8], insn: &DecodedInsn) -> std::ops::Range<usize> {
+    if let Some(mem) = insn.memory.filter(|m| m.rip_relative) {
+        let from = usize::from(mem.disp_offset);
+        return from..from + usize::from(mem.disp_size);
+    }
+    let len = bytes.len();
+    // Skip prefixes (`bnd jmp`, `rex call`) to reach the opcode of a relative branch.
+    let op = bytes
+        .iter()
+        .position(|b| !matches!(b, 0xF2 | 0xF3 | 0x2E | 0x3E | 0x40..=0x4F))
+        .unwrap_or(0);
+    let rel32 = matches!(bytes[op], 0xE8 | 0xE9) && len == op + 5
+        || bytes[op] == 0x0F
+            && bytes.get(op + 1).is_some_and(|b| matches!(b, 0x80..=0x8F))
+            && len == op + 6;
+    if rel32 {
+        len - 4..len
+    } else {
+        0..0
+    }
+}
+
+/// Offsets inside `[start, end)` where an instruction begins, in order.
+fn instruction_starts(image: &PeImage<'_>, start: u32, end: u32) -> Vec<u32> {
+    let Some(code) = image.read(Rva(start), end.saturating_sub(start) as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        out.push(i as u32);
+        i += decode_insn(&code[i..]).map_or(1, |d| usize::from(d.len));
+    }
+    out
 }
 
 fn pattern_sig(pattern: &str) -> Option<Signature> {
     serde_json::from_value(serde_json::json!({ "kind": "pattern", "pattern": pattern })).ok()
 }
 
+/// Note added when a proposed byte pattern is close to another function.
+pub const LOOKALIKE_NOTE: &str = "another function is almost identical, so this pattern can slide to it after a game update: add a string anchor, or check it by hand after every update";
+
+/// Fixed bytes that may differ before a second place in the code counts as a look-alike.
+const LOOKALIKE_BYTES: usize = 2;
+
+/// Whether `pattern` nearly matches anywhere in the code besides `target`, with at most
+/// [`LOOKALIKE_BYTES`] fixed bytes different. Such a pattern is unique today only because
+/// of a field offset or a constant, which a game update can change on both sides.
+fn has_lookalike(image: &PeImage<'_>, pattern: &BytePattern, target: Rva) -> bool {
+    let fixed: Vec<(usize, u8)> = pattern
+        .bytes()
+        .iter()
+        .zip(pattern.mask())
+        .enumerate()
+        .filter(|(_, (_, &m))| m)
+        .map(|(i, (&b, _))| (i, b))
+        .collect();
+    let near = |w: &[u8]| {
+        let mut left = LOOKALIKE_BYTES + 1;
+        for &(i, b) in &fixed {
+            if w[i] != b {
+                left -= 1;
+                if left == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    // Two different bytes can touch at most two of three separate pairs, so a look-alike
+    // has at least one pair unchanged. Looking for the pairs first skips most positions.
+    let pairs = separate_pairs(&fixed);
+    image.code_sections().any(|(section, bytes)| {
+        bytes.windows(pattern.len()).enumerate().any(|(at, w)| {
+            let possible = pairs.is_none_or(|pairs| {
+                pairs
+                    .iter()
+                    .any(|&(i, pair)| u16::from_le_bytes([w[i], w[i + 1]]) == pair)
+            });
+            possible && section.virtual_address + at as u32 != target.0 && near(w)
+        })
+    })
+}
+
+/// [`LOOKALIKE_BYTES`]` + 1` pairs of neighbouring fixed bytes that share no byte.
+fn separate_pairs(fixed: &[(usize, u8)]) -> Option<[(usize, u16); LOOKALIKE_BYTES + 1]> {
+    let mut pairs = Vec::new();
+    let mut k = 0;
+    while k + 1 < fixed.len() {
+        let ((i, a), (j, b)) = (fixed[k], fixed[k + 1]);
+        // Zero and padding pairs are everywhere, so they would skip nothing.
+        if j == i + 1 && !(a == b && matches!(a, 0x00 | 0xCC | 0xFF)) {
+            pairs.push((i, u16::from_le_bytes([a, b])));
+            k += 2;
+        } else {
+            k += 1;
+        }
+    }
+    let last = pairs.len().checked_sub(LOOKALIKE_BYTES + 1)?;
+    pairs[last..].try_into().ok()
+}
+
 /// The shortest unique pattern (12 to 128 bytes) at `target` that resolves back to
-/// it, with its length.
+/// it, with its length. A longer pattern without a look-alike elsewhere in the code is
+/// preferred over a shorter one that has one.
 pub fn unique_pattern_at(image: &PeImage<'_>, target: Rva) -> Result<(Signature, usize), String> {
+    unique_pattern_graded(image, target).map(|(sig, len, _)| (sig, len))
+}
+
+/// Like [`unique_pattern_at`], and says whether the pattern has a look-alike.
+fn unique_pattern_graded(
+    image: &PeImage<'_>,
+    target: Rva,
+) -> Result<(Signature, usize, bool), String> {
     if !image.is_code(u64::from(target.0)) {
         return Err(format!("{target} is not in an executable section"));
     }
     let mut last = String::from("no bytes at the target");
+    let mut fallback = None;
     for len in PATTERN_LENGTHS {
         let Some(code) = image.read(target, len) else {
             break;
@@ -351,12 +432,20 @@ pub fn unique_pattern_at(image: &PeImage<'_>, target: Rva) -> Result<(Signature,
             continue;
         };
         match sig.resolve(image) {
-            Ok(rva) if rva == target => return Ok((sig, len)),
+            Ok(rva) if rva == target => {
+                let Signature::Pattern { pattern, .. } = &sig else {
+                    continue;
+                };
+                if !has_lookalike(image, pattern, target) {
+                    return Ok((sig, len, false));
+                }
+                fallback.get_or_insert((sig, len, true));
+            }
             Ok(other) => last = format!("{len}-byte pattern resolved to {other}"),
             Err(e) => last = e.to_string(),
         }
     }
-    Err(format!("no unique pattern up to 128 bytes: {last}"))
+    fallback.ok_or_else(|| format!("no unique pattern up to 128 bytes: {last}"))
 }
 
 /// Proposes signatures that resolve to the function starting at `function`.
@@ -416,15 +505,20 @@ pub fn propose_signatures(
             Err(e) => notes.push(e.to_string()),
         }
     }
-    match unique_pattern_in(image, function) {
-        Ok((sig, len, 0)) => proposals.push(Proposal {
-            signature: sig,
-            note: format!("{len} bytes at the function start"),
-        }),
-        Ok((sig, len, k)) => proposals.push(Proposal {
-            signature: sig,
-            note: format!("{len} bytes at +{k:#X} inside the function (the start is not unique)"),
-        }),
+    match unique_pattern_in_graded(image, function) {
+        Ok((sig, len, k, lookalike)) => {
+            proposals.push(Proposal {
+                signature: sig,
+                note: if k == 0 {
+                    format!("{len} bytes at the function start")
+                } else {
+                    format!("{len} bytes at +{k:#X} inside the function (the start is not unique)")
+                },
+            });
+            if lookalike {
+                notes.push(LOOKALIKE_NOTE.to_owned());
+            }
+        }
         Err(e) => notes.push(e),
     }
     (proposals, notes)
@@ -443,18 +537,37 @@ pub fn unique_pattern_in(
     image: &PeImage<'_>,
     function: Rva,
 ) -> Result<(Signature, usize, u32), String> {
-    let first = match unique_pattern_at(image, function) {
-        Ok((sig, len)) => return Ok((sig, len, 0)),
-        Err(e) => e,
+    unique_pattern_in_graded(image, function).map(|(sig, len, k, _)| (sig, len, k))
+}
+
+/// Like [`unique_pattern_in`], and says whether the pattern has a look-alike. Every
+/// window is tried before one with a look-alike is accepted.
+fn unique_pattern_in_graded(
+    image: &PeImage<'_>,
+    function: Rva,
+) -> Result<(Signature, usize, u32, bool), String> {
+    let first = match unique_pattern_graded(image, function) {
+        Ok((sig, len, false)) => return Ok((sig, len, 0, false)),
+        Ok((sig, len, true)) => Ok((sig, len, 0, true)),
+        Err(e) => Err(e),
     };
     let Some(end) = image.runtime_function_for(function.0).map(|f| f.end) else {
-        return Err(first);
+        return first;
     };
+    let mut fallback = first;
     let body = end.saturating_sub(function.0);
     let step = (body / (MAX_INTERIOR_WINDOWS as u32 + 1)).max(16);
-    let mut k = step;
-    while k + 12 <= body {
-        if let Ok((sig, len)) = unique_pattern_at(image, Rva(function.0 + k)) {
+    let starts = instruction_starts(image, function.0, end);
+    let mut want = step;
+    while let Some(&k) = starts.get(starts.partition_point(|&s| s < want)) {
+        if k + 12 > body {
+            break;
+        }
+        want = k + step;
+        if let Ok((sig, len, lookalike)) = unique_pattern_graded(image, Rva(function.0 + k)) {
+            if lookalike && fallback.is_ok() {
+                continue;
+            }
             let Signature::Pattern { pattern, .. } = sig else {
                 break;
             };
@@ -465,12 +578,35 @@ pub fn unique_pattern_in(
                 rip: None,
             };
             if sig.resolve(image) == Ok(function) {
-                return Ok((sig, len, k));
+                if !lookalike {
+                    return Ok((sig, len, k, false));
+                }
+                fallback = Ok((sig, len, k, true));
             }
         }
-        k += step;
     }
-    Err(first)
+    fallback
+}
+
+/// Distances to go back from the instruction at `insn` to another instruction start in the
+/// same function: 0, then the nearest one at least 8, 16 and 32 bytes before it.
+fn instructions_before(image: &PeImage<'_>, insn: Rva) -> Vec<u32> {
+    let mut out = vec![0];
+    let Some(chunk) = image.runtime_function_for(insn.0) else {
+        return out;
+    };
+    let starts = instruction_starts(image, chunk.begin, insn.0);
+    for want in [8u32, 16, 32] {
+        let near = starts
+            .iter()
+            .rev()
+            .map(|s| insn.0 - (chunk.begin + s))
+            .find(|&back| back >= want);
+        if let Some(back) = near.filter(|b| !out.contains(b)) {
+            out.push(back);
+        }
+    }
+    out
 }
 
 /// A vtable and its slot targets.
@@ -817,6 +953,63 @@ mod tests {
     }
 
     #[test]
+    fn wildcards_every_rip_relative_operand() {
+        // movsd xmm0,[rip]; movaps xmm1,[rip]; cmp byte [rip],0; mov dword [rip],1;
+        // movss xmm8,[rip]; mov eax,[rcx+130h] (a field, not a distance).
+        assert_eq!(
+            wildcard_pattern(&[
+                0xF2, 0x0F, 0x10, 0x05, 1, 2, 3, 4, 0x0F, 0x28, 0x0D, 1, 2, 3, 4, 0x80, 0x3D, 1, 2,
+                3, 4, 0x00, 0xC7, 0x05, 1, 2, 3, 4, 1, 0, 0, 0, 0xF3, 0x44, 0x0F, 0x10, 0x05, 1, 2,
+                3, 4, 0x8B, 0x81, 0x30, 1, 0, 0,
+            ]),
+            "F2 0F 10 05 ?? ?? ?? ?? 0F 28 0D ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 \
+             C7 05 ?? ?? ?? ?? 01 00 00 00 F3 44 0F 10 05 ?? ?? ?? ?? 8B 81 30 01 00 00"
+        );
+        // An operand byte that looks like a `call` opcode stays.
+        assert_eq!(
+            wildcard_pattern(&[0xB8, 0xE8, 1, 2, 3, 0xC3]),
+            "B8 E8 01 02 03 C3"
+        );
+        // An instruction that the end cuts off is left out.
+        assert_eq!(wildcard_pattern(&[0x90, 0xF2, 0x0F, 0x10, 0x05, 1]), "90");
+    }
+
+    #[test]
+    fn a_pattern_with_a_lookalike_is_a_last_resort() {
+        // Two functions that differ in one field offset at the start, and in more later on.
+        let text_rva = section_rva(0);
+        let head = |field: u8| {
+            let mut code = vec![0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20];
+            code.extend([0x48, 0x8B, 0x99, field, 0x02, 0x00, 0x00]);
+            code.extend([0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xCB, 0x48, 0x85, 0xC9]);
+            code
+        };
+        let tail = [0xB8, 0x11, 0x22, 0x33, 0x44, 0xBA, 0x55, 0x66, 0x77, 0x08];
+        let image_of = |first_tail: &[u8]| {
+            let mut text = Blob::code(text_rva, 0x400);
+            text.put(0x40, &[head(0x40), first_tail.to_vec()].concat());
+            text.put(0x100, &[head(0x48), vec![0xC3]].concat());
+            PeBuilder::new()
+                .section(".text", SCN_CODE, text.bytes)
+                .build_file()
+        };
+        let target = Rva(text_rva + 0x40);
+
+        let file = image_of(&tail);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let (_, len, lookalike) = unique_pattern_graded(&image, target).unwrap();
+        assert!(!lookalike);
+        assert!(len > 24, "{len} bytes do not reach the part that differs");
+
+        // Without that later part only the field offset tells them apart: say so.
+        let file = image_of(&[0xC3]);
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let (proposals, notes) = propose_signatures(&image, target, &[]);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(notes, [LOOKALIKE_NOTE]);
+    }
+
+    #[test]
     fn decorates_type_names() {
         assert_eq!(decorate_type_name("Player"), ".?AVPlayer@@");
         assert_eq!(decorate_type_name("game::Player"), ".?AVPlayer@game@@");
@@ -860,13 +1053,8 @@ pub fn propose_field_signature(
         format!("the instruction at {insn} has no displacement equal to 0x{field_offset:X}")
     })?;
     let mut last = String::from("no bytes at the instruction");
-    for back in [0u32, 8, 16, 32] {
-        let Some(start) = insn.0.checked_sub(back) else {
-            break;
-        };
-        if !image.is_code(u64::from(start)) {
-            continue;
-        }
+    for back in instructions_before(image, insn) {
+        let start = insn.0 - back;
         for len in PATTERN_LENGTHS {
             let Some(code) = image.read(Rva(start), len) else {
                 break;

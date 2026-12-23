@@ -161,43 +161,67 @@ fn anchor_table(signatures: Vec<Signature>) -> AnchorTable {
 // #156 tests: mid-function TargetKind::Function check
 // =========================================================================
 
-#[test]
-fn issue156_string_ref_shifted_mid_function_is_rejected_on_new_build() {
-    let (old_bytes, old_start, _) = build_function_image(0, false, true, false);
-    let (new_bytes, _new_start, _) = build_function_image(4, false, true, false);
-    let old_img = PeImage::from_file_bytes(&old_bytes).unwrap();
-    let new_img = PeImage::from_file_bytes(&new_bytes).unwrap();
-
-    // On the old build, `lea` is 10 bytes after `func_start` (offset = -10).
-    let sig = Signature::StringRef {
+fn zeta_string_ref(offset: i32) -> Signature {
+    Signature::StringRef {
         string: "ZetaCombatMarker".to_owned(),
-        offset: -10,
+        offset,
         rip: None,
-    };
-    let table = anchor_table(vec![sig]);
+    }
+}
 
-    let old_res = resolve(&table, SHA_OLD, &old_img, &ResolveOptions::default());
-    assert_eq!(old_res.rva("game.zeta"), Some(Rva(old_start)));
+#[test]
+fn a_changed_distance_to_the_function_start_is_corrected() {
+    // Made on a build where the `lea` is 10 bytes into the function.
+    let table = anchor_table(vec![zeta_string_ref(-10)]);
+    // 0: unchanged. 4 and 16: the stored distance ends inside the function.
+    for added in [0, 4, 16] {
+        let (bytes, start, _) = build_function_image(added, false, true, false);
+        let image = PeImage::from_file_bytes(&bytes).unwrap();
+        let res = resolve(&table, SHA_NEW, &image, &ResolveOptions::default());
+        assert_eq!(
+            res.rva("game.zeta"),
+            Some(Rva(start)),
+            "{added} bytes added"
+        );
+    }
+    // The code before the `lea` got shorter: the distance ends in the padding before it.
+    let table = anchor_table(vec![zeta_string_ref(-14)]);
+    let (bytes, start, _) = build_function_image(0, false, true, false);
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let res = resolve(&table, SHA_NEW, &image, &ResolveOptions::default());
+    assert_eq!(res.rva("game.zeta"), Some(Rva(start)));
+}
 
-    // On the new build, 4 bytes were added before `lea`, so `lea - 10` lands at `func_start + 4`
-    // (mid-function). TargetKind::Function must reject it instead of resolving inside the body.
-    let new_res = resolve(&table, SHA_NEW, &new_img, &ResolveOptions::default());
-    assert_eq!(new_res.rva("game.zeta"), None);
-    let summary = new_res.failed["game.zeta"].summary();
-    assert!(
-        summary.contains("not a function start"),
-        "expected mid-function refusal, got: {summary}"
-    );
+#[test]
+fn a_distance_that_changed_too_much_is_refused() {
+    // The string may now be used by another function that the old one was merged into.
+    let table = anchor_table(vec![zeta_string_ref(-10)]);
+    let (bytes, _, _) = build_function_image(17, false, true, false);
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let res = resolve(&table, SHA_NEW, &image, &ResolveOptions::default());
+    assert_eq!(res.rva("game.zeta"), None);
+    let summary = res.failed["game.zeta"].summary();
+    assert!(summary.contains("may have moved in"), "{summary}");
+}
+
+#[test]
+fn padding_between_functions_is_not_a_function() {
+    let (bytes, start, _) = build_function_image(0, false, true, false);
+    let image = PeImage::from_file_bytes(&bytes).unwrap();
+    let why = TargetKind::Function
+        .check(&image, Rva(start - 4))
+        .unwrap_err();
+    assert!(why.contains("padding"), "{why}");
 }
 
 #[test]
 fn issue156_mid_function_string_ref_falls_through_to_valid_start_pattern() {
-    let (new_bytes, new_start, _) = build_function_image(4, false, true, false);
+    let (new_bytes, new_start, _) = build_function_image(17, false, true, false);
     let new_img = PeImage::from_file_bytes(&new_bytes).unwrap();
 
-    // Signature #0 (`string_ref` with offset -10) lands at `new_start + 4` (mid-function).
-    // Signature #1 (start byte pattern) lands cleanly on `new_start`.
-    // Signature #0 must fail `kind.check` cleanly so signature #1 resolves `new_start`
+    // Signature #0 (`string_ref` with offset -10) lands at `new_start + 17` (mid-function),
+    // too far from the start to correct. Signature #1 (start byte pattern) lands cleanly on `new_start`.
+    // Signature #0 must fail cleanly so signature #1 resolves `new_start`
     // instead of failing with "signatures disagree".
     let table = anchor_table(vec![
         Signature::StringRef {
@@ -241,7 +265,7 @@ fn issue156_cache_holding_mid_function_rva_is_not_served() {
     let (new_bytes, new_start, _) = build_function_image(4, true, true, false);
     let new_img = PeImage::from_file_bytes(&new_bytes).unwrap();
 
-    // Single signature that resolves to `new_start + 4` (mid-function).
+    // The cache holds `new_start + 4`, as versions that did not check it wrote it.
     let table = anchor_table(vec![Signature::StringRef {
         string: "ZetaCombatMarker".to_owned(),
         offset: -10,
@@ -273,7 +297,7 @@ fn issue156_cache_holding_mid_function_rva_is_not_served() {
         let (res, _) = resolve_with_stats(&table, SHA_NEW, &new_img, &opts, None, policy, 1);
         assert_eq!(
             res.rva("game.zeta"),
-            None,
+            Some(Rva(new_start)),
             "mid-function cache hit leaked under {policy:?}"
         );
     }
