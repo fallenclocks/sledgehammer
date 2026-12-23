@@ -17,8 +17,8 @@
 //! 4. For the best candidates, build fresh signatures on the new build and check that
 //!    each resolves back to the candidate.
 //!
-//! A candidate is `high` confidence only when it clearly beats every other one. The
-//! patch-day tooling applies `high` repairs automatically; everything else goes to a
+//! A candidate is `high` confidence only when it clearly beats every other one and, on patch
+//! day, the build matcher puts the old function there too. The patch-day tooling applies `high` repairs automatically; everything else goes to a
 //! human or an AI agent with the evidence, and nothing merges without the owner.
 //!
 //! Output holds RVAs, scores, counts and proposed signatures (the same short
@@ -33,6 +33,7 @@ use sledgehammer_scan::pattern::BytePattern;
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
 };
+use crate::witness::{Verdict, Witness};
 use sledgehammer_index::callgraph::CallGraph;
 use sledgehammer_index::catalog::{self, Catalog};
 use sledgehammer_index::cfg::FunctionIndex;
@@ -229,6 +230,8 @@ pub struct RepairContext<'t, 'o, 'n> {
     new_graph: Option<CallGraph>,
     cached_new_catalog: Option<Catalog>,
     cached_new_synth: Option<(CatalogKey, SynthesisIndex)>,
+    /// Where the build matcher puts each function.
+    witness: Option<&'t Witness>,
 }
 
 impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
@@ -275,7 +278,36 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             new_graph: None,
             cached_new_catalog: None,
             cached_new_synth: None,
+            witness: None,
         }
+    }
+
+    /// Has every high-confidence repair checked against the build matcher.
+    pub(crate) const fn with_witness(mut self, witness: Option<&'t Witness>) -> Self {
+        self.witness = witness;
+        self
+    }
+
+    /// Lowers high confidence unless the build matcher puts the old function where the best
+    /// candidate is. The candidates were compared by their bodies, and a near-copy can have
+    /// the better one after a change to a number in both.
+    fn heed_witness(&self, id: &str, repair: &mut Repair) {
+        let (Some(witness), Some(Confidence::High), Some(best), Some(Ok(site))) = (
+            self.witness,
+            repair.confidence,
+            repair.candidates.first(),
+            self.sites.get(id),
+        ) else {
+            return;
+        };
+        let verdict = witness.verdict(site.start, best.function.0);
+        if verdict == Verdict::Agrees {
+            return;
+        }
+        repair.confidence = Some(Confidence::Medium);
+        repair.notes.push(verdict.objection().unwrap_or_else(|| {
+            "the build matcher found neither the old function nor another owner for this one, so only its body speaks for it".to_owned()
+        }));
     }
 
     fn new_synth_index(&mut self, new_catalog: Option<&Catalog>) -> &SynthesisIndex {
@@ -411,6 +443,12 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
     /// Repairs one anchor. [`Self::prepare`] must have seen it.
     #[must_use]
     pub fn repair(&self, id: &str) -> Repair {
+        let mut repair = self.repair_by_body(id);
+        self.heed_witness(id, &mut repair);
+        repair
+    }
+
+    fn repair_by_body(&self, id: &str) -> Repair {
         let site = match self.sites.get(id) {
             Some(Ok(site)) => *site,
             Some(Err(why)) => return Repair::nothing(why.clone()),
@@ -521,10 +559,22 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             let site = self.locate_old(id);
             self.sites.insert(id.to_owned(), site);
         }
-        let mut base = self.repair(id);
+        let base = self.repair(id);
         if entry.kind != TargetKind::Function {
             return base;
         }
+        let mut repair = self.follow_structure_diff(id, base, diff, new_catalog);
+        self.heed_witness(id, &mut repair);
+        repair
+    }
+
+    fn follow_structure_diff(
+        &mut self,
+        id: &str,
+        mut base: Repair,
+        diff: &StructDiffReport,
+        new_catalog: Option<&Catalog>,
+    ) -> Repair {
         let Some(old_rva) = self.old_offsets.get(id).copied() else {
             return base;
         };

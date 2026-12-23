@@ -21,6 +21,7 @@ pub mod repair;
 pub mod roads;
 pub mod struct_diff;
 pub mod use_pairs;
+mod witness;
 
 pub use patch::{
     drill, drill_table, patch, patch_with_structure_diff, triage_packets, Accept, ApplyPolicy,
