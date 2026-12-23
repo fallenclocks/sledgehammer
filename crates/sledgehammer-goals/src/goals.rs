@@ -37,6 +37,7 @@ use sledgehammer_scan::{
     Rva, TargetKind,
 };
 
+use crate::approvals::evidence_is_for_candidate;
 use crate::attest::{tool_names, Attestation, AttestationForm};
 use sledgehammer_index::run_directions::Directions;
 use sledgehammer_index::watch_observation::{validate_domain, validate_id};
@@ -2132,6 +2133,8 @@ impl GoalCatalog {
     /// Attaches a proposed candidate locator + cited evidence to a goal.
     ///
     /// * Moves `Pending` → `Lead` (never directly to `ObservedLive` or `Approved`).
+    /// * Moves `ObservedLive` → `Lead` when nothing seen live supports the new candidate, such
+    ///   as the same field offset in another function.
     /// * A different locator or contract holds an approved goal and preserves its binding.
     /// * Never silently reopens a [`GoalStatus::Held`] goal.
     /// * If a new proposal conflicts with an existing `ObservedLive` or `Approved` candidate's
@@ -2234,7 +2237,10 @@ impl GoalCatalog {
             goal.hold_reason = Some("Proposed locator or contract differs from the approved binding. Review the original candidate before reopening.".into());
         } else if goal.status != GoalStatus::Approved {
             goal.candidate = Some(candidate);
-            if goal.status == GoalStatus::Pending {
+            // The same offset in another function is another field, which nobody saw live.
+            if goal.status == GoalStatus::Pending
+                || (goal.status == GoalStatus::ObservedLive && !seen_live(goal, &build))
+            {
                 goal.status = GoalStatus::Lead;
             }
             // If `Held`, stay `Held` so a held ID is never silently reopened.
@@ -2246,7 +2252,8 @@ impl GoalCatalog {
     /// Records live runtime confirmation (or contradiction) from a watchpoint, live engine
     /// pack walk, live descriptor registry, or held-out differential comparison.
     ///
-    /// * Supporting live evidence transitions `Pending` / `Lead` → `ObservedLive`.
+    /// * Supporting live evidence for the goal's candidate transitions `Pending` / `Lead` →
+    ///   `ObservedLive`. Evidence for another target is kept and changes no status.
     /// * Contradictory live evidence stays visible and auto-holds `ObservedLive` / `Approved`.
     /// * A different locator or contract holds an approved goal and preserves its binding.
     /// * Never silently reopens a [`GoalStatus::Held`] goal.
@@ -2321,7 +2328,9 @@ impl GoalCatalog {
                         "goal '{goal_id}': supporting live observation requires an attached candidate"
                     ));
                 }
-                if matches!(goal.status, GoalStatus::Pending | GoalStatus::Lead) {
+                if matches!(goal.status, GoalStatus::Pending | GoalStatus::Lead)
+                    && seen_live(goal, &build)
+                {
                     goal.status = GoalStatus::ObservedLive;
                 }
             }
@@ -2858,12 +2867,7 @@ impl GoalCatalog {
             .evidence
             .iter()
             .any(|e| e.stance == EvidenceStance::Supporting && e.build == self.build && !e.stale);
-        let has_live_evidence = goal.evidence.iter().any(|e| {
-            e.stance == EvidenceStance::Supporting
-                && e.kind.is_live()
-                && e.build == self.build
-                && !e.stale
-        });
+        let has_live_evidence = seen_live(goal, &self.build);
         let has_contradictions = goal
             .evidence
             .iter()
@@ -3228,6 +3232,17 @@ fn check_replacement(goal: &Goal, item: &EvidenceItem) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether something was seen live on `build` that supports the goal's current candidate.
+fn seen_live(goal: &Goal, build: &str) -> bool {
+    goal.evidence.iter().any(|e| {
+        e.stance == EvidenceStance::Supporting
+            && e.kind.is_live()
+            && e.build == build
+            && !e.stale
+            && evidence_is_for_candidate(goal, e)
+    })
 }
 
 /// Adds `item` to the goal, or replaces the goal's item with the same ID when

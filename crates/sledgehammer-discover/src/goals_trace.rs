@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sledgehammer_goals::{
     approvals::{
-        record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+        is_candidate_function, record_replication_attempt, NewReplicationAttempt,
+        ReplicationOutcome, ReplicationStrategy,
     },
     attest::{tool_names, Attestation},
     goals::{
@@ -776,12 +777,9 @@ fn confirm(
                     goal.kind.as_str()
                 ));
             }
-            let existing_sigs = goal
-                .candidate
-                .as_ref()
-                .filter(|c| c.rva == Some(cand_rva))
-                .map(|c| c.signatures.clone())
-                .unwrap_or_default();
+            // What is known about another function says nothing about this one.
+            let known = goal.candidate.as_ref().filter(|c| c.rva == Some(cand_rva));
+            let existing_sigs = known.map(|c| c.signatures.clone()).unwrap_or_default();
             let signatures = if auto_sig {
                 let exe_bytes = ws
                     .exe_bytes()
@@ -800,9 +798,7 @@ fn confirm(
             } else {
                 existing_sigs
             };
-            let counterevidence = goal
-                .candidate
-                .as_ref()
+            let counterevidence = known
                 .and_then(|c| c.counterevidence.clone())
                 .unwrap_or_else(|| {
                     format!(
@@ -814,10 +810,10 @@ fn confirm(
                 rva: Some(cand_rva),
                 fn_rva: None,
                 signatures,
-                contract: goal.candidate.as_ref().and_then(|c| c.contract.clone()),
-                field_spec: goal.candidate.as_ref().and_then(|c| c.field_spec.clone()),
-                icf_shared: goal.candidate.as_ref().is_some_and(|c| c.icf_shared),
-                hook_mechanism: goal.candidate.as_ref().and_then(|c| c.hook_mechanism),
+                contract: known.and_then(|c| c.contract.clone()),
+                field_spec: known.and_then(|c| c.field_spec.clone()),
+                icf_shared: known.is_some_and(|c| c.icf_shared),
+                hook_mechanism: known.and_then(|c| c.hook_mechanism),
                 verified_build: None,
                 verification_errors: Vec::new(),
                 counterevidence: Some(counterevidence),
@@ -911,8 +907,13 @@ fn confirm(
         }
     }
 
-    let rep_id = record_replication_attempt(
-        &project_dir,
+    // The log files an attempt under the goal's candidate, so one about another function (an
+    // approved goal keeps its own) is left out.
+    let for_candidate = ws
+        .catalog_mut()
+        .get(&goal.id)
+        .is_some_and(|g| g.candidate.is_none() || is_candidate_function(g, cand_rva));
+    let attempt = for_candidate.then(|| {
         NewReplicationAttempt {
             goal_id: goal.id.clone(),
             strategy: ReplicationStrategy::LiveActionTrace,
@@ -934,10 +935,11 @@ fn confirm(
             evidence_refs: vec![source_ref],
             suggested_human_test: suggested_test,
             attested_by,
-        },
-    )
-    .ok()
-    .map(|r| r.id);
+        }
+    });
+    let rep_id = attempt
+        .and_then(|a| record_replication_attempt(&project_dir, a).ok())
+        .map(|r| r.id);
 
     Ok(json!({
         "goal_id": goal.id,

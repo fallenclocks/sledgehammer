@@ -865,6 +865,45 @@ fn live_watchpoint_promotion_updates_goal_and_fans_out_sibling_fields() {
         vec![0x130, 0x134, 0x138],
         "expected automatic sibling field fan-out: {promoted}"
     );
+
+    // 3. A goal that names another function gets nothing from the hit; one that names this
+    //    function does.
+    let promote_for_map = |server: &mut GoalsServer, rva: u32| {
+        call_ok(
+            server,
+            "propose_candidate",
+            json!({
+                "goal_id": "ui.map.open", "kind": "function", "rva": format!("0x{rva:X}"),
+                "auto_sig": true,
+                "counterevidence": "Checked fn_dup_1 and fn_dup_2; neither references the map dialog string.",
+                "evidence": [{
+                    "kind": "static_anchor", "summary": "The call chain fits the goal",
+                    "source_ref": format!("fn:0x{rva:08X}")
+                }]
+            }),
+        );
+        call_ok(
+            server,
+            "live_promote_watchpoint",
+            json!({
+                "id": "player.health", "goal_id": "ui.map.open",
+                "insn_rva": format!("0x{insn_rva:X}"), "out_path": obs_rel
+            }),
+        )
+    };
+    let log = tp.project_dir.join("approvals").join("replications.jsonl");
+    let logged = fs::read_to_string(&log).unwrap();
+    let refused = promote_for_map(&mut server, tp.fn_map_open);
+    assert_eq!(refused["goal_update"]["saved"], false, "{refused}");
+    let warning = refused["goal_update"]["warning"].as_str().unwrap();
+    assert!(warning.contains("another function"), "{warning}");
+    let live_checks = |log: &str| log.matches("live_watchpoint").count();
+    assert_eq!(
+        live_checks(&fs::read_to_string(&log).unwrap()),
+        live_checks(&logged)
+    );
+    let seen = promote_for_map(&mut server, tp.fn_player_update);
+    assert_eq!(seen["goal_update"]["status"], "observed_live", "{seen}");
 }
 
 #[test]

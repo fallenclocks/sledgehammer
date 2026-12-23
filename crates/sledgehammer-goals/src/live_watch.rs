@@ -32,7 +32,8 @@ use sledgehammer_scan::{rtti::undecorate_type_name, sig::Signature, PeImage, Tar
 
 use crate::{
     approvals::{
-        record_replication_attempt, NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
+        check_watched_function, evidence_is_for_candidate, record_replication_attempt,
+        NewReplicationAttempt, ReplicationOutcome, ReplicationStrategy,
     },
     attest::{tool_names, Attestation},
     goals::{
@@ -74,6 +75,10 @@ pub struct WatchSessionState {
     /// Observed running game session (`pid:module_base`); restarts invalidate recorded hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_session: Option<String>,
+    /// The type the last watch was armed for, which its recorded hits hold. A scan started
+    /// since then may have changed [`Self::watch_type`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_type: Option<WatchValueType>,
     /// Last armed hardware watchpoint specs (`DR0..=DR3`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub armed_specs: Vec<Option<WatchSpec>>,
@@ -90,9 +95,15 @@ impl WatchSessionState {
             pipe_name,
             watch_type: WatchValueType::I32,
             game_session: None,
+            armed_type: None,
             armed_specs: Vec::new(),
             recorded: BTreeMap::new(),
         }
+    }
+
+    /// The type of the values in [`Self::recorded`].
+    fn recorded_type(&self) -> WatchValueType {
+        self.armed_type.unwrap_or(self.watch_type)
     }
 }
 
@@ -296,6 +307,7 @@ impl<'a> WatchClient<'a> {
         }
         self.session.watch_type = ty;
         let mut reply = self.ask(&json!({ "cmd": "watch", "specs": specs }))?;
+        self.session.armed_type = Some(ty);
         self.session.armed_specs = specs.into_iter().map(Some).collect();
         self.session.recorded.clear();
         self.save_session()?;
@@ -328,7 +340,7 @@ impl<'a> WatchClient<'a> {
         self.record_hits_from_reply(&raw);
         self.save_session()?;
 
-        let ty = self.session.watch_type;
+        let ty = self.session.recorded_type();
         let redact = self.workspace.redact();
         let hits: Vec<Value> = raw
             .get("hits")
@@ -406,7 +418,8 @@ impl<'a> WatchClient<'a> {
     ///
     /// # Errors
     /// Fails closed if `--exe` was not loaded on `workspace`, `goal_id` is unknown, no hit was
-    /// recorded at `insn_rva` since the last `arm`, or disk bytes/width disagree with what ran.
+    /// recorded at `insn_rva` since the last `arm`, disk bytes/width disagree with what ran, or
+    /// the goal names another function than the one the hit was in ([`check_watched_function`]).
     pub fn promote(&mut self, params: &WatchPromoteParams) -> Result<Value, String> {
         self.workspace.reload_goals()?;
         let exe_bytes = self
@@ -458,6 +471,8 @@ impl<'a> WatchClient<'a> {
                 .unwrap_or_else(|| "no recorded hit at this instruction passed promotion".into())
         })?;
 
+        check_watched_function(&goal, obs.fn_rva)?;
+
         // Persist observation into `<project>/live/<out_filename>`.
         let out_name = params
             .out_filename
@@ -470,7 +485,7 @@ impl<'a> WatchClient<'a> {
 
         let ty_used = params
             .value_type_override
-            .unwrap_or(self.session.watch_type);
+            .unwrap_or_else(|| self.session.recorded_type());
         let owner_raw = params
             .owner_override
             .as_deref()
@@ -501,6 +516,7 @@ impl<'a> WatchClient<'a> {
         let existing_ce = goal
             .candidate
             .as_ref()
+            .filter(|c| c.rva == Some(obs.offset) && c.fn_rva == Some(obs.fn_rva))
             .and_then(|c| c.counterevidence.clone())
             .unwrap_or_else(|| {
                 format!(
@@ -589,11 +605,14 @@ impl<'a> WatchClient<'a> {
             attested_by: Some(attested_by.clone()),
         };
 
-        let updated_status = self
-            .workspace
-            .catalog_mut()
-            .record_live_observation(&goal.id, candidate_update, ev_item)?
-            .status;
+        let updated = self.workspace.catalog_mut().record_live_observation(
+            &goal.id,
+            candidate_update,
+            ev_item.clone(),
+        )?;
+        let updated_status = updated.status;
+        // An approved goal keeps its candidate and is held when the hit shows another one.
+        let for_candidate = evidence_is_for_candidate(updated, &ev_item);
 
         let verified = if self
             .workspace
@@ -612,10 +631,8 @@ impl<'a> WatchClient<'a> {
         };
         self.workspace.save_goals()?;
 
-        // Log automatic self-replication attempt so the 4-stage judge immediately sees live proof!
-        let _ = record_replication_attempt(
-            &project_dir,
-            NewReplicationAttempt {
+        // Log the check for the judge, unless the goal's candidate is not what was checked.
+        let attempt = for_candidate.then(|| NewReplicationAttempt {
                 goal_id: goal.id.clone(),
                 strategy: ReplicationStrategy::LiveWatchpoint,
                 hypothesis: format!(
@@ -634,8 +651,10 @@ impl<'a> WatchClient<'a> {
                 evidence_refs: vec![format!("watchpoint:fn:0x{:08X}@0x{:X}", obs.fn_rva, obs.insn_rva)],
                 suggested_human_test: None,
                 attested_by,
-            },
-        );
+        });
+        if let Some(attempt) = attempt {
+            let _ = record_replication_attempt(&project_dir, attempt);
+        }
 
         // Automatic static `struct_slice` fan-out to surface sibling struct fields!
         let redact = self.workspace.redact();
