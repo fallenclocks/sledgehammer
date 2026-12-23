@@ -4,3 +4,4 @@ pub mod os;
 pub mod taint;
 pub mod trace;
 pub mod x87;
+pub mod team;

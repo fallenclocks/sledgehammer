@@ -12,7 +12,7 @@ pub const FROM_FILE: u64 = 0x3000_0000_0000;
 pub struct File { pub path: String, pub write: bool, pub data: Vec<u8>, pub labels: Vec<L>, pub at: usize, pub opened: u64, pub stack: Vec<u64>, pub written: usize }
 
 #[derive(Default)]
-pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, pub follow_files: bool, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
+pub struct Os { pub files: Vec<File>, pub given: Vec<(String, Vec<u8>)>, pub calls: std::collections::BTreeMap<String, u32>, pub removed: Vec<String>, pub clock: u64, pub follow_files: bool, /** Events of finished writes. */ pub finished: Vec<u64>, adopted: std::collections::BTreeMap<u64, usize>, places: std::collections::BTreeMap<u64, usize> }
 
 fn text(s: &mut Space<'_>, a: u64, wide: bool) -> String {
     let mut o = String::new();
@@ -30,7 +30,7 @@ impl Os {
     fn path(&mut self, s: &mut Space<'_>, a: u64, wide: bool) -> String { text(s, a, wide) }
     fn adopt(&mut self, h: u64, step: u64, stack: &dyn Fn() -> Vec<u64>) { self.files.push(File { path: format!("already-open-{h:x}"), write: true, data: vec![], labels: vec![], at: self.places.get(&h).copied().unwrap_or(0), opened: step, stack: stack(), written: 0 }); self.adopted.insert(h, self.files.len() - 1); }
     fn file(&mut self, h: u64) -> Option<&mut File> { if let Some(i) = self.adopted.get(&h) { return self.files.get_mut(*i) } h.checked_sub(HANDLE).filter(|i| i % 4 == 0).and_then(|i| self.files.get_mut(i as usize / 4)) }
-    fn error(s: &mut Space<'_>, code: u32) { let t = s.world().source().thread(); s.write(t + 0x68, &code.to_le_bytes()); }
+    fn error(s: &mut Space<'_>, code: u32) { let t = s.gs; s.write(t + 0x68, &code.to_le_bytes()); }
 
     /// Answers `name` from the registers. `None` when the call has to be run as it is.
     pub fn call<'w>(&mut self, name: &str, c: &mut Cpu, s: &mut Space<'w>, t: &mut Option<Taint<'w>>, step: u64, stack: &dyn Fn() -> Vec<u64>) -> Option<()> {
@@ -55,6 +55,9 @@ impl Os {
                 if e != 0 { s.write(e, &(v.len() as u32).to_le_bytes()); }
                 // a file the game had open before: its name is not known here
                 if self.file(a).is_none() && a < HANDLE { self.adopt(a, step, stack) }
+                // a write with a place of its own, which is finished at once
+                let over = arg(s, 5); let mut o = [0; 32];
+                if over > 0x1_0000 && s.read(over, &mut o) { let n = |i: usize| u64::from_le_bytes(o[i..i + 8].try_into().unwrap()); s.write(over, &0u64.to_le_bytes()); s.write(over + 8, &(v.len() as u64).to_le_bytes()); self.finished.push(n(24) & !1); if let Some(f) = self.file(a) { f.at = n(16) as usize } }
                 if let Some(f) = self.file(a) { let end = f.at + v.len(); if f.data.len() < end { f.data.resize(end, 0); f.labels.resize(end, 0) } f.data[f.at..end].copy_from_slice(&v); f.labels[f.at..end].copy_from_slice(&ls); f.at = end; f.written += v.len(); }
                 1
             }
@@ -94,7 +97,17 @@ impl Os {
             "FindFirstFileW" | "FindFirstFileExW" | "FindFirstFileA" => { Self::error(s, 2); BAD }
             "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => { self.clock += 10_000; s.write(a, &(0x1DB_0000_0000_0000u64 + self.clock).to_le_bytes()); 0 }
             "GetTickCount" | "GetTickCount64" => { self.clock += 10_000; (1 << 28) + self.clock / 10_000 }
-            "NtCreateFile" | "NtOpenFile" | "NtWriteFile" | "NtReadFile" => 0xC000_0001,
+            "NtWriteFile" => {
+                let (status, from, n, place) = (arg(s, 5), arg(s, 6), arg(s, 7) as u32 as u64, arg(s, 8));
+                let mut v = vec![0; n.min(1 << 24) as usize]; if !s.read(from, &mut v) { c.gpr[RAX] = 0xC000_0005; return Some(()) }
+                let ls: Vec<L> = match t { Some(t) => (0..n).map(|i| t.get(from + i, s)).collect(), None => vec![0; v.len()] };
+                if self.file(a).is_none() && a < HANDLE { self.adopt(a, step, stack) }
+                let mut p = [0; 8]; let at = (place != 0 && s.read(place, &mut p)).then(|| i64::from_le_bytes(p)).filter(|p| *p >= 0);
+                if let Some(f) = self.file(a) { if let Some(p) = at { f.at = p as usize } let end = f.at + v.len(); if f.data.len() < end { f.data.resize(end, 0); f.labels.resize(end, 0) } f.data[f.at..end].copy_from_slice(&v); f.labels[f.at..end].copy_from_slice(&ls); f.at = end; f.written += v.len(); }
+                if status != 0 { s.write(status, &0u64.to_le_bytes()); s.write(status + 8, &n.to_le_bytes()); }
+                self.finished.push(b & !1); 0
+            }
+            "NtCreateFile" | "NtOpenFile" | "NtReadFile" => 0xC000_0001,
             "WriteConsoleW" | "FlushFileBuffers" | "SetFileAttributesW" | "FindClose" | "LockFile" | "UnlockFile" | "LockFileEx" | "UnlockFileEx" | "SetFileTime" | "GetFileTime" => 1,
             "MessageBoxA" | "MessageBoxW" => { let p = self.path(s, b, name.ends_with('W')); self.removed.push(format!("{name} {p}")); 1 }
             "CreateThread" => 0,

@@ -78,7 +78,7 @@ impl<'w> Taint<'w> {
 
     fn address(ins: &Instruction, cpu: &Cpu, s: &Space<'_>) -> u64 {
         ins.virtual_address((0..ins.op_count()).find(|&i| ins.op_kind(i) == OpKind::Memory).unwrap_or(0), 0, |r, _, _| match r {
-            Register::GS => Some(s.world().source().thread()),
+            Register::GS => Some(s.gs),
             r if r.is_segment_register() => Some(0),
             r => Some(cpu.gpr[r.full_register().number()] & simd::mask(r.size())),
         }).unwrap_or(0)

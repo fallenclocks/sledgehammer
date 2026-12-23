@@ -4,6 +4,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
 use super::label::L;
 use super::os::{self, Os};
 use super::taint::Taint;
+use super::team::{self, Away, Team, Wait};
 use super::x87::Fpu;
 use crate::cpu::{Cpu, Stop, R8, R9, RAX, RCX, RDX, RSP};
 use crate::frozen::library::{self, Library};
@@ -56,13 +57,14 @@ pub struct Trace<'w> {
     /// Stop as soon as a file is opened for writing.
     pub until_open: bool,
     pub calls: Option<Vec<(u64, u64, u64)>>,
+    /// The other threads, when they take turns.
+    pub team: Option<Team>,
+    away: Option<Away>,
 }
-
-struct Away { cpu: Cpu, since: u64, name: u64 }
 
 impl<'w> Trace<'w> {
     pub fn new(w: &'w World<'w>, follow: bool) -> Self {
-        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None }
+        Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, away: None }
     }
     pub fn clear(&mut self) { self.space.reset(); let (given, follow_files) = (std::mem::take(&mut self.os.given), self.os.follow_files); self.os = Os::default(); self.os.given = given; self.os.follow_files = follow_files; self.fpu = Fpu::default(); self.sites.clear(); self.buffers = Buffers::default(); self.given_up.clear(); self.stopped.clear(); self.steps = 0; }
 
@@ -89,7 +91,7 @@ impl<'w> Trace<'w> {
 
     fn stored(&mut self, site: u64, at: u64, n: usize) {
         let Some(t) = &self.taint else { return };
-        if self.space.world().source().thread() == at & !0xFFF { return }
+        if self.space.gs == at & !0xFFF { return }
         if self.by_buffer { let mut b = [0; 64]; let mut b2; let v: &mut [u8] = if n <= 64 { &mut b[..n] } else { b2 = vec![0; n]; &mut b2 }; self.space.read(at, v); self.buffers.stored(at, v, (0..n as u64).map(|i| t.get(at + i, &self.space)), t.step); return }
         let s = self.sites.entry(site).or_default();
         let next = s.now.start + s.now.bytes.len() as u64;
@@ -112,7 +114,7 @@ impl<'w> Trace<'w> {
     /// Runs from the registers in `c` until it returns to `DONE`, `until`, or for `budget` instructions.
     pub fn go(&mut self, c: &mut Cpu, budget: u64, until: Option<(u64, u64)>, mut on_call: impl FnMut(u64, &Cpu)) -> End {
         let w = self.space.world();
-        let mut away: Option<Away> = None;
+        let mut away: Option<Away> = self.away.take();
         let mut steps = 0;
         let end = loop {
             if c.rip == DONE { break End::Returned }
@@ -123,6 +125,13 @@ impl<'w> Trace<'w> {
                 away = away.filter(|a| c.gpr[RSP] != a.cpu.gpr[RSP] + 8);
             } else {
                 if let Some(name) = w.names.get(&c.rip) {
+                    if self.team.is_some() && team::known(name) {
+                        let (result, wait) = self.team.as_mut().unwrap().call(name, c, &mut self.space);
+                        steps += 1; c.gpr[RAX] = result; if let Some(t) = &mut self.taint { t.g[RAX] = [0; 8] }
+                        if self.back(c).is_none() { break End::Fault }
+                        if wait != Wait::Run && !self.switch(c, &mut away, wait, self.steps + steps) { self.stopped = "every thread waits".into(); break End::Returned }
+                        continue;
+                    }
                     if os::known(name) {
                         let (space, cc) = (&self.space as *const Space<'w>, c.clone());
                         // SAFETY: read only while the closure runs, before the space is changed.
@@ -130,6 +139,7 @@ impl<'w> Trace<'w> {
                         if self.os.call(name, c, &mut self.space, &mut self.taint, steps, &stack).is_some() {
                             steps += 1;
                             if let Some(t) = &mut self.taint { t.g[RAX] = [0; 8] }
+                            if let Some(team) = &mut self.team { for h in self.os.finished.drain(..) { team.signal(h) } }
                             if self.until_open && self.os.files.last().is_some_and(|f| f.write) { break End::Returned }
                             if self.back(c).is_none() { break End::Fault }
                             continue;
@@ -156,6 +166,8 @@ impl<'w> Trace<'w> {
                 }
                 if away.is_none() { away = Some(Away { cpu: c.clone(), since: steps, name: c.rip }) }
             }
+            // a thread that spins, or that runs very long, lets the others go on
+            if self.team.as_ref().is_some_and(|t| t.pauses > 200 || self.steps + steps - t.since > 20_000_000) && !self.switch(c, &mut away, Wait::Run, self.steps + steps) { self.stopped = "nobody goes on".into(); break End::Returned }
             let at = c.rip;
             let stuck = away.as_ref().is_some_and(|a| steps - a.since > self.max_away);
             let ins = if stuck { None } else { self.fetch(at) };
@@ -169,7 +181,7 @@ impl<'w> Trace<'w> {
                         if let Some(t) = &self.taint { if !t.stores.is_empty() { let st = t.stores.clone(); for (a, n) in st { self.stored(at, a, n as usize) } } }
                     }
                     match r {
-                        Ok(()) => None,
+                        Ok(()) => { if ins.mnemonic() == Mnemonic::Pause { if let Some(t) = &mut self.team { t.pauses += 1 } } None }
                         Err(Stop::Unsupported) if crate::frozen::system(&ins, c) || simple(&ins, c, &mut self.space) => None,
                         Err(Stop::Unsupported) => { c.rip = at; if self.fpu.step(&ins, c, &mut self.space, &mut self.taint).is_some() { None } else { Some((End::Unsupported, format!("{:?}", ins.code()))) } }
                         Err(Stop::Fault) => Some((End::Fault, format!("{:?}", ins.code()))),
@@ -190,9 +202,25 @@ impl<'w> Trace<'w> {
             let entered = match ins.map(|i| self.decoded[i].mnemonic()) { Some(Mnemonic::Call) => true, Some(Mnemonic::Jmp) => w.is_function(c.rip), _ => false };
             if entered && w.in_code(c.rip) { on_call(c.rip, c) }
         };
-        self.steps += steps; self.buffers.finish();
+        if end == End::Budget { self.away = away }
+        self.steps += steps; if end != End::Budget || self.team.is_none() { self.buffers.finish(); }
         for s in self.sites.values_mut() { if s.now.bytes.len() >= 24 { s.runs.push(std::mem::take(&mut s.now)) } }
         end
+    }
+    /// Closes the buffers that are still open, for a run that was ended from outside.
+    pub fn finish(&mut self) { self.buffers.finish() }
+    /// Puts the present thread aside and lets the next one go on.
+    fn switch(&mut self, c: &mut Cpu, away: &mut Option<Away>, wait: Wait, step: u64) -> bool {
+        let team = self.team.as_mut().unwrap(); let n = team.now; let ran = step - team.since;
+        let e = &mut team.members[n]; e.cpu = c.clone(); e.away = away.take().map(|a| Away { since: step - a.since, ..a }); e.wait = wait; e.ran += ran;
+        std::mem::swap(&mut e.fpu, &mut self.fpu);
+        if let Some(t) = &mut self.taint { e.g = t.g; e.x = t.x; e.flags = t.flags; e.st = t.st }
+        let Some(k) = team.next() else { return false };
+        team.now = k; team.since = step; team.pauses = 0; team.turns += 1;
+        let e = &mut team.members[k]; *c = e.cpu.clone(); *away = e.away.take().map(|a| Away { since: step - a.since, ..a }); self.space.gs = e.teb;
+        std::mem::swap(&mut e.fpu, &mut self.fpu);
+        if let Some(t) = &mut self.taint { t.g = e.g; t.x = e.x; t.flags = e.flags; t.st = e.st }
+        true
     }
     fn back(&mut self, c: &mut Cpu) -> Option<()> { c.rip = c.pop(&mut self.space).ok()?; Some(()) }
 }

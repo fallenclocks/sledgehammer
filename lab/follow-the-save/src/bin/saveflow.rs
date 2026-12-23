@@ -113,12 +113,16 @@ fn main() {
                 let g = regs("G "); for i in 0..16 { c.gpr[i] = h(&g[i]) } c.rip = h(&g[16]);
                 for (i, x) in regs("X ").iter().enumerate() { c.xmm[i] = u128::from_str_radix(x, 16).unwrap() }
             }
-            let mut t = Trace::new(&w, true); t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0); let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
+            let mut t = Trace::new(&w, true); t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0);
+            if has("--team") { let m = moment.as_ref().expect("a moment file"); let team = sledgehammer_emu::flow::team::Team::new(m, &w); for e in &team.members { eprintln!("  thread {} {:?} in {}", e.id, e.wait, e.at) } t.team = Some(team); } let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
             if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
             let end = loop { let end = t.go(&mut c, 1_000_000, None, |_, _| {}); let now = (t.os.files.len(), t.os.files.iter().map(|f| f.written).sum::<usize>()); quiet = if now == last { quiet + 1 } else { 0 }; last = now; if end != sledgehammer_emu::frozen::End::Budget || quiet >= quiet_for || t.steps > 3_000_000_000 { break end } };
             eprintln!("{end:?} {} after {} M instructions, {:?}", t.stopped, t.steps as f64 / 1e6, t1.elapsed());
+            t.finish();
+            if end != sledgehammer_emu::frozen::End::Budget { let b = sledgehammer_emu::flow::trace::backtrace(&w, &mut t.space, &c); eprintln!("  stack: {}", b.iter().take(16).map(|a| format!("{:x}", a - w.base)).collect::<Vec<_>>().join(" < ")) }
             for f in &t.os.files { eprintln!("  file {} {} bytes write {}", f.path, f.data.len(), f.write) }
             for (n, k) in &t.given_up { eprintln!("  given up x{k}: {n}") }
+            if let Some(team) = &t.team { eprintln!("  {} turns", team.turns); for e in &team.members { eprintln!("  thread {} ran {} now {:?}", e.id, e.ran, e.wait) } }
             if let Some(o) = get("--out") { dump(&t, &w, &o) }
         }
         "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),

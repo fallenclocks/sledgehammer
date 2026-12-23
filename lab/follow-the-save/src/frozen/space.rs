@@ -39,6 +39,8 @@ pub struct Space<'w> {
     allocated: u64,
     sizes: FastMap<u64, u64>,
     start: Vec<(u64, Box<Page>)>,
+    /// Environment block of the thread that runs now.
+    pub gs: u64,
 }
 
 impl<'w> Space<'w> {
@@ -54,6 +56,7 @@ impl<'w> Space<'w> {
             allocated: 0,
             sizes: FastMap::default(),
             start: Vec::new(),
+            gs: world.source().thread(),
         }
     }
 
@@ -270,6 +273,6 @@ impl Memory for Space<'_> {
         Space::write(self, address, &value.to_le_bytes()[..size]).then_some(())
     }
     fn gs_base(&self) -> u64 {
-        self.world.source().thread()
+        self.gs
     }
 }
