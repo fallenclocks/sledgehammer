@@ -18,6 +18,12 @@
 //! the game's runs, because some games (Cyberpunk 2077) replace the unhandled-exception
 //! filter and catch faults in their own `__try` around the render loop.
 //!
+//! Such a game may survive a fault and crash later for another reason, so the watcher
+//! stays for the next one. A dump holds the game up while it is written, so a guarded
+//! fault that comes back gets no second report, and at most four different ones get a
+//! report. A crash that reaches the unhandled-exception filter gets its own, up to eight
+//! of them.
+//!
 //! # What the framework supplies
 //!
 //! - **The watcher's file name** ([`Config::watcher_exe`]), so two frameworks in one game

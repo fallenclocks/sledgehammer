@@ -6,12 +6,13 @@
 
 //! The host side of crashwatch: the session a framework starts in its own process.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -28,7 +29,8 @@ use windows_sys::Win32::System::Memory::{
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, SetEvent,
+    WaitForSingleObject,
 };
 
 use super::{
@@ -46,6 +48,14 @@ const HANDSHAKE_GRACE_MS: u32 = 10_000;
 const POLL_MS: u32 = 50;
 /// How long the filter waits for the watcher to write the dump and report.
 const DUMP_WAIT_MS: u32 = 20_000;
+/// How many different guarded faults get a dump. A dump holds the game up for as long as
+/// it takes to write, and a game may survive the same mod fault on every frame.
+const MAX_GUARD_DUMPS: usize = 4;
+/// How many crashes that reached the unhandled-exception filter get a dump, for a game
+/// that hands the filter its exceptions and lives on.
+const MAX_FILTER_DUMPS: u32 = 8;
+/// How many crash handlers installed over ours are kept to chain to.
+const MAX_CHAINED_FILTERS: usize = 8;
 /// `CREATE_NO_WINDOW`: the watcher is a console program; no window over the game.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -54,12 +64,27 @@ static TRIGGER_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static DONE_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 /// Raw process handle of the spawned watcher (owned by the session's `Child`).
 static WATCHER_PROCESS_HANDLE: AtomicUsize = AtomicUsize::new(0);
-/// The filter installed before ours; we chain to it instead of ending the process.
-static PREVIOUS_FILTER: AtomicUsize = AtomicUsize::new(0);
+/// The filters we chain to instead of ending the process: the one installed before ours,
+/// then each one that was installed over ours, oldest first, `0` after the last. A filter
+/// is in here once.
+static CHAINED_FILTERS: [AtomicUsize; MAX_CHAINED_FILTERS] =
+    [const { AtomicUsize::new(0) }; MAX_CHAINED_FILTERS];
 /// Set by the first thread that enters the filter; later crashing threads only chain.
 static FILTER_ENTERED: AtomicU32 = AtomicU32::new(0);
-/// Set once a dump was requested for the current crash (from a guard or the filter).
+/// The thread whose current crash has its dump (from a guard or the filter), or `0`.
 static DUMP_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// The guarded faults that have a dump, by [`fault_key`]; `0` marks a free place. Only
+/// the thread in `DUMP_TAKEN` touches it.
+static GUARD_DUMPS: [AtomicU64; MAX_GUARD_DUMPS] = [const { AtomicU64::new(0) }; MAX_GUARD_DUMPS];
+/// How many dumps the filter has taken.
+static FILTER_DUMPS: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// How often this thread is inside our filter right now. A handler that was installed
+    /// over ours may call ours in turn. Const-initialised with no destructor, so access
+    /// never allocates.
+    static FILTER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
 /// The framework's `StatusLabel` and `Attributor`, as raw function addresses.
 static STATUS_LABEL: AtomicUsize = AtomicUsize::new(0);
 static ATTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
@@ -121,7 +146,7 @@ fn on_guarded_fault(rec: &FaultRecord<'_>) {
     );
     // The guard never recovers, so the fault is about to reach the game's handlers.
     if rec.is_fatal() {
-        capture_dump(shm);
+        capture_dump(shm, rec.thread_id, || new_guard_dump(fault_key(rec)));
     }
 }
 
@@ -132,12 +157,66 @@ fn on_guard_exit(thread_id: u32) {
         shm.clear_attribution_for_thread(thread_id, label(CrashStatus::AttributionCleared));
     }
     // A dump taken for a fault the game then recovered from must not stop the next one.
-    DUMP_TAKEN.store(0, Ordering::Release);
+    end_of_crash(thread_id);
 }
 
-/// Signals the watcher and waits for the dump, at most once per crash. Allocation-free.
-fn capture_dump(shm: &CrashSharedMemory) {
-    if DUMP_TAKEN.swap(1, Ordering::AcqRel) != 0 {
+/// Makes room for the next crash's dump, unless another thread has the current one.
+fn end_of_crash(thread_id: u32) {
+    let _ = DUMP_TAKEN.compare_exchange(thread_id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Tells guarded faults apart: the same owner, call and instruction give the same key
+/// (FNV-1a), never `0`. The instruction alone is not enough, because every C++ exception
+/// is raised at the same address.
+fn fault_key(rec: &FaultRecord<'_>) -> u64 {
+    let address = (rec.exception_address as u64).to_le_bytes();
+    let names = rec
+        .owner
+        .to_bytes_with_nul()
+        .iter()
+        .chain(rec.site.to_bytes());
+    address
+        .iter()
+        .chain(names)
+        .fold(0xCBF2_9CE4_8422_2325_u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+        })
+        .max(1)
+}
+
+/// `true` when the guarded fault `key` should get a dump: it has none yet, and there is
+/// a place left. If the fault ends the process after all, the filter still takes its own
+/// dump of it.
+fn new_guard_dump(key: u64) -> bool {
+    for place in &GUARD_DUMPS {
+        match place.load(Ordering::Acquire) {
+            0 => {
+                place.store(key, Ordering::Release);
+                return true;
+            }
+            taken if taken == key => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `true` when a crash that reached the filter should get a dump.
+fn new_filter_dump() -> bool {
+    FILTER_DUMPS.fetch_add(1, Ordering::AcqRel) < MAX_FILTER_DUMPS
+}
+
+/// Signals the watcher and waits for the dump, at most once per crash and only if
+/// `wanted` says so. Allocation-free.
+fn capture_dump(shm: &CrashSharedMemory, thread_id: u32, wanted: impl FnOnce() -> bool) {
+    if DUMP_TAKEN
+        .compare_exchange(0, thread_id, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if !wanted() {
+        end_of_crash(thread_id);
         return;
     }
     // Signal even while the watcher is PENDING: the trigger is manual-reset, so a
@@ -147,8 +226,12 @@ fn capture_dump(shm: &CrashSharedMemory) {
     let watcher_alive = shm.watcher_state.load(Ordering::Acquire) != WATCHER_STATE_DEAD
         && WATCHER_PROCESS_HANDLE.load(Ordering::Acquire) != 0;
     if watcher_alive && trig_raw != 0 && done_raw != 0 {
-        // SAFETY: Signalling our own event, open while the session lives.
-        unsafe { SetEvent(trig_raw as HANDLE) };
+        // SAFETY: Our own events, open while the session lives. "Done" still stands from
+        // the last dump, if there was one.
+        unsafe {
+            ResetEvent(done_raw as HANDLE);
+            SetEvent(trig_raw as HANDLE);
+        }
         wait_for_dump(shm, done_raw);
     }
 }
@@ -321,6 +404,10 @@ impl Session {
         DONE_EVENT_HANDLE.store(done_event as usize, Ordering::Release);
         FILTER_ENTERED.store(0, Ordering::Release);
         DUMP_TAKEN.store(0, Ordering::Release);
+        FILTER_DUMPS.store(0, Ordering::Release);
+        for place in &GUARD_DUMPS {
+            place.store(0, Ordering::Release);
+        }
 
         crate::install_hooks(FaultHooks {
             on_fault: on_guarded_fault,
@@ -328,7 +415,7 @@ impl Session {
         });
         // SAFETY: Installing our top-level filter; remember the previous one to chain to.
         let previous = unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_filter)) };
-        PREVIOUS_FILTER.store(filter_addr(previous), Ordering::Release);
+        chain_filter(filter_addr(previous));
 
         Ok(Self {
             shm_handle,
@@ -368,6 +455,9 @@ impl Session {
     /// chains to the game's filter from then on. Games install their own crash handler
     /// after bootstrap, so call this from the frame tick. Returns `true` when it took
     /// the slot back.
+    ///
+    /// A game's filter that chains in turn calls ours, the one it found. Ours then goes on
+    /// to the filter before the game's, so each handler sees a crash once.
     pub fn reassert_filter(&self) -> bool {
         let ours = unhandled_exception_filter as *const () as usize;
         // SAFETY: Installing our own filter; the OS returns the current one.
@@ -376,9 +466,7 @@ impl Session {
         if current == ours {
             return false;
         }
-        // Someone installed over us: chain to them. Their filter chains to whatever it
-        // replaced (ours, or the one we chained to), so nothing is lost.
-        PREVIOUS_FILTER.store(current, Ordering::Release);
+        chain_filter(current);
         true
     }
 
@@ -394,15 +482,17 @@ impl Drop for Session {
     fn drop(&mut self) {
         crate::clear_hooks();
         // Restore the previous filter, unless someone replaced ours after we installed it.
-        let previous = PREVIOUS_FILTER.load(Ordering::Acquire);
+        let previous = chained_filter(0);
         // SAFETY: Re-installing a filter pointer the OS returned earlier (or none).
         let current = unsafe { SetUnhandledExceptionFilter(filter_from_addr(previous)) };
         let ours = unhandled_exception_filter as *const () as usize;
         if filter_addr(current) == ours {
-            PREVIOUS_FILTER.store(0, Ordering::Release);
+            // The newest one is on top again. It may still chain to our (now inert)
+            // filter, which goes on to the one before it.
+            unchain_filter(previous);
         } else {
             // Someone installed over us and may still chain to our filter: put theirs
-            // back and keep PREVIOUS_FILTER so our (now inert) filter still chains on.
+            // back and keep the chain, so our (now inert) filter still chains on.
             // SAFETY: Re-installing the filter the OS just returned.
             unsafe { SetUnhandledExceptionFilter(current) };
         }
@@ -519,13 +609,49 @@ fn wait_for_other_thread_dump(done_raw: usize) {
     }
 }
 
-fn chain_previous(ep: *const EXCEPTION_POINTERS) -> i32 {
-    let prev = PREVIOUS_FILTER.load(Ordering::Acquire);
-    if prev == 0 || prev == unhandled_exception_filter as *const () as usize {
-        return EXCEPTION_CONTINUE_SEARCH;
+/// The filters in the chain, oldest first.
+fn chained_filters() -> impl DoubleEndedIterator<Item = usize> {
+    let all = CHAINED_FILTERS
+        .each_ref()
+        .map(|f| f.load(Ordering::Acquire));
+    let used = all.iter().position(|&f| f == 0).unwrap_or(all.len());
+    all.into_iter().take(used)
+}
+
+/// The filter that is `depth` places below the newest one, or `0`.
+fn chained_filter(depth: usize) -> usize {
+    chained_filters().rev().nth(depth).unwrap_or(0)
+}
+
+/// Makes `filter` the newest one in the chain, wherever it was before. With no place
+/// left, the second oldest goes: the oldest one is the one that ends the process.
+fn chain_filter(filter: usize) {
+    if filter == 0 || filter == unhandled_exception_filter as *const () as usize {
+        return;
     }
-    match filter_from_addr(prev) {
-        // SAFETY: Calling the filter installed before ours, with the same pointers.
+    let mut chain: Vec<usize> = chained_filters().filter(|&f| f != filter).collect();
+    if chain.len() == MAX_CHAINED_FILTERS {
+        chain.remove(1);
+    }
+    chain.push(filter);
+    set_chain(&chain);
+}
+
+fn unchain_filter(filter: usize) {
+    let chain: Vec<usize> = chained_filters().filter(|&f| f != filter).collect();
+    set_chain(&chain);
+}
+
+fn set_chain(chain: &[usize]) {
+    for (i, place) in CHAINED_FILTERS.iter().enumerate() {
+        place.store(chain.get(i).copied().unwrap_or(0), Ordering::Release);
+    }
+}
+
+/// Calls the filter `depth` places below the newest one in the chain, if there is one.
+fn chain_previous(ep: *const EXCEPTION_POINTERS, depth: usize) -> i32 {
+    match filter_from_addr(chained_filter(depth)) {
+        // SAFETY: Calling a filter the OS returned, with the same pointers.
         Some(f) => unsafe { f(ep) },
         None => EXCEPTION_CONTINUE_SEARCH,
     }
@@ -536,14 +662,38 @@ fn chain_previous(ep: *const EXCEPTION_POINTERS) -> i32 {
 /// Allocation-free and lock-free: records (or confirms) attribution, signals the watcher,
 /// waits for the dump, then chains to the previous filter. It never ends the process
 /// itself, so the game's own crash reporter and WER still run.
+///
+/// A handler that was installed over ours may call ours in turn, on the same thread. That
+/// call only goes on to the next older handler; starting over would never end.
 unsafe extern "system" fn unhandled_exception_filter(ep: *const EXCEPTION_POINTERS) -> i32 {
+    let depth = FILTER_DEPTH
+        .try_with(|d| d.replace(d.get() + 1))
+        .unwrap_or(0);
+    let result = if depth == 0 {
+        // SAFETY: `ep` is what the OS passed us.
+        unsafe { first_call_of_filter(ep) }
+    } else {
+        chain_previous(ep, depth)
+    };
+    let _ = FILTER_DEPTH.try_with(|d| d.set(depth));
+    result
+}
+
+/// What our filter does when the OS calls it for a crash.
+///
+/// # Safety
+///
+/// `ep` is null or what the OS passed a top-level filter.
+unsafe fn first_call_of_filter(ep: *const EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: No preconditions.
+    let tid = unsafe { GetCurrentThreadId() };
     if FILTER_ENTERED.swap(1, Ordering::AcqRel) != 0 {
         // A second thread crashed while the first is dumping: let that dump finish first.
         let done_raw = DONE_EVENT_HANDLE.load(Ordering::Acquire);
         if done_raw != 0 {
             wait_for_other_thread_dump(done_raw);
         }
-        return chain_previous(ep);
+        return chain_previous(ep, 0);
     }
 
     if let Some(shm) = active_shm() {
@@ -552,8 +702,6 @@ unsafe extern "system" fn unhandled_exception_filter(ep: *const EXCEPTION_POINTE
         if let Some(exc) = rec {
             let code = exc.ExceptionCode as u32;
             let addr = exc.ExceptionAddress as usize;
-            // SAFETY: No preconditions.
-            let tid = unsafe { GetCurrentThreadId() };
             if shm.attribution_matches(tid, code, addr as u64) {
                 shm.exception_pointers_addr
                     .store(ep as u64, Ordering::Release);
@@ -579,14 +727,14 @@ unsafe extern "system" fn unhandled_exception_filter(ep: *const EXCEPTION_POINTE
                 shm.fault_recorded.store(0, Ordering::Release);
             }
         }
-        capture_dump(shm);
+        capture_dump(shm, tid, new_filter_dump);
     }
 
-    let result = chain_previous(ep);
+    let result = chain_previous(ep, 0);
     // If the process survives (a chained filter returned CONTINUE_EXECUTION, or the game
     // called UnhandledExceptionFilter from its own handler), re-arm for the next crash.
     FILTER_ENTERED.store(0, Ordering::Release);
-    DUMP_TAKEN.store(0, Ordering::Release);
+    end_of_crash(tid);
     result
 }
 
