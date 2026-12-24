@@ -81,6 +81,18 @@ pub enum Holds {
     Block,
 }
 
+impl Holds {
+    /// In words, for a summary.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Holds::Whole => "a whole number or pointer",
+            Holds::Decimal => "a decimal number",
+            Holds::Block => "several values at once",
+        }
+    }
+}
+
 impl From<Kind> for Holds {
     fn from(kind: Kind) -> Self {
         match kind {

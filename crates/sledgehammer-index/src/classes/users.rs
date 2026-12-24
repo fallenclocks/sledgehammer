@@ -32,7 +32,7 @@ pub enum Question {
     At(u32),
     /// The one that a function reads or writes at an offset from a pointer.
     Member {
-        /// Any address of the function's first instruction.
+        /// Where the function starts.
         function: u32,
         /// The offset, as the instruction has it.
         offset: i64,
@@ -303,7 +303,10 @@ impl Classes {
     }
 
     fn in_function(&self, function: u32, at: i64) -> Result<(usize, Access), String> {
-        let n = self.spread.code.position(function);
+        let n = self
+            .spread
+            .code
+            .position(self.spread.code.resolve(function));
         let n = n.ok_or_else(|| format!("no function starts at {}", hex(function)))?;
         let f = &self.spread.code.facts[n];
         let mut objects: BTreeMap<Node, Access> = BTreeMap::new();
