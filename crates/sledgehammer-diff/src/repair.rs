@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pattern::BytePattern;
 
+use crate::confirm::{Case, Proof, Prover};
 use crate::field_moves::FieldMoves;
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
@@ -72,6 +73,8 @@ const DIFF_CONFLICT: &str = "structural diff flagged ambiguous/conflicting field
 const MAX_FIELD_READERS: usize = 8;
 /// Score (percent) a candidate needs to be `high` confidence.
 pub const HIGH_SCORE: u8 = 85;
+/// Least score of a function that the build matcher confirmed.
+const CONFIRMED_SCORE: u8 = HIGH_SCORE + 7;
 /// Lead (percentage points) a `high` candidate needs over the runner-up.
 pub const HIGH_MARGIN: u8 = 10;
 /// Score (percent) for `medium` confidence.
@@ -111,6 +114,8 @@ pub enum Source {
     FieldUse,
     /// Relocated via surviving call-graph caller/callee cluster peers that resolved on both builds.
     Cluster,
+    /// The build matcher put the function here, and everything around it agrees.
+    Matcher,
 }
 
 /// One place the anchor might be on the new build.
@@ -239,6 +244,8 @@ pub struct RepairContext<'t, 'o, 'n> {
     cached_new_synth: Option<(CatalogKey, SynthesisIndex)>,
     /// Where the build matcher puts each function.
     witness: Option<&'t Witness>,
+    /// The bodies that tell which of its pairs need no review (built by [`Self::prepare`]).
+    prover: Option<Prover>,
     /// How the fields of objects moved.
     field_moves: Option<&'t FieldMoves<'t>>,
 }
@@ -288,11 +295,13 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             cached_new_catalog: None,
             cached_new_synth: None,
             witness: None,
+            prover: None,
             field_moves: None,
         }
     }
 
-    /// Has every high-confidence repair checked against the build matcher.
+    /// Has every high-confidence repair checked against the build matcher, and lets the
+    /// matcher repair what it is sure of ([`crate::confirm`]).
     pub(crate) const fn with_witness(mut self, witness: Option<&'t Witness>) -> Self {
         self.witness = witness;
         self
@@ -376,7 +385,17 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             self.sites.insert(id.clone(), site);
         }
         if let Some(old) = self.old {
-            if !ids.is_empty() && !self.anchors.is_empty() && self.old_graph.is_none() {
+            let functions = ids.iter().any(|id| {
+                self.entry(id)
+                    .is_some_and(|e| e.kind == TargetKind::Function)
+            });
+            if let (Some(index), true, None) = (&self.old_fn_index, functions, &self.prover) {
+                self.prover = self
+                    .witness
+                    .map(|_| Prover::new((old, index), (self.new, &self.new_fn_index)));
+            }
+            let has_use = !self.anchors.is_empty() || self.prover.is_some();
+            if !ids.is_empty() && has_use && self.old_graph.is_none() {
                 self.old_graph = Some(CallGraph::build(old));
                 self.new_graph = Some(CallGraph::build(self.new));
             }
@@ -466,7 +485,54 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
         }
         let mut repair = self.repair_by_body(id);
         self.heed_witness(id, &mut repair);
+        self.confirm_by_matcher(id, &mut repair);
         repair
+    }
+
+    /// Puts the function that the build matcher names first, with high confidence, when that
+    /// pair needs no review.
+    fn confirm_by_matcher(&self, id: &str, repair: &mut Repair) {
+        let is_start = |site: &Site| {
+            let start = self.old.and_then(|old| old.function_start(site.start));
+            start == Some(Rva(site.start)) && site.anchor == site.start && site.follow.is_none()
+        };
+        let Some(Ok(site)) = self.sites.get(id) else {
+            return;
+        };
+        if repair.confidence == Some(Confidence::High) || !is_start(site) {
+            return;
+        }
+        let Some((new, proof)) = self.proven(site.start) else {
+            return;
+        };
+        let Some(mut found) = self.evaluate(id, Rva(new)) else {
+            return;
+        };
+        if found.target != Rva(new) || found.signatures.is_empty() {
+            return;
+        }
+        found.sources = BTreeSet::from([Source::Matcher]);
+        found.score = found.score.max(CONFIRMED_SCORE);
+        found.evidence.push(format!(
+            "the build matcher puts it here and {}",
+            proof.in_words()
+        ));
+        repair.candidates.retain(|c| c.function != found.function);
+        repair.candidates.insert(0, found);
+        repair.candidates.truncate(MAX_CANDIDATES);
+        repair.confidence = Some(Confidence::High);
+        repair.notes.clear();
+    }
+
+    /// Where the old function at `start` is now, if the matcher's word is enough.
+    fn proven(&self, start: u32) -> Option<(u32, Proof)> {
+        let case = Case {
+            prover: self.prover.as_ref()?,
+            old_calls: self.old_graph.as_ref()?,
+            new_calls: self.new_graph.as_ref()?,
+            witness: self.witness?,
+        };
+        case.prove(start)
     }
 
     fn repair_by_body(&self, id: &str) -> Repair {

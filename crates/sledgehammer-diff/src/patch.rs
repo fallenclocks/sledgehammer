@@ -524,7 +524,12 @@ fn patch_inner(
             (entry.kind, &field_moves, e.old_rva)
         {
             let went = moves.ask(&field_sites(entry, old_image, old.0), old.0);
-            failed.extend(went.objection(new_rva.0));
+            let objection = went.objection(new_rva.0).or_else(|| {
+                let seconded = went.others.contains_key(&new_rva.0);
+                (!seconded && lands_elsewhere(entry, old, moves, [old_image?, new_image]))
+                    .then(|| "the signature finds another instruction than the one it was made for, and no other code that uses this object has the field there".to_owned())
+            });
+            failed.extend(objection);
         }
         if let (Some(sd), Some(old_rva)) = (struct_diff, e.old_rva) {
             let before = failed.len();
@@ -896,6 +901,24 @@ fn check_against_witness(
         objection.get_or_insert(format!("the code it is read from is another: {why}"));
     }
     objection
+}
+
+/// Whether every signature of a field finds an instruction that is not where its old one went.
+fn lands_elsewhere(
+    entry: &Anchor,
+    offset: Rva,
+    moves: &FieldMoves<'_>,
+    [old, new]: [&PeImage<'_>; 2],
+) -> bool {
+    let sound = entry
+        .signatures
+        .iter()
+        .filter(|s| s.resolve(old) == Ok(offset));
+    let mut landed = sound
+        .filter(|s| s.resolve(new).is_ok())
+        .map(|s| moves.same_place(s.field_site(old)?, s.field_site(new)?))
+        .peekable();
+    landed.peek().is_some() && landed.all(|same| same == Some(false))
 }
 
 fn check_resolved_against_struct_diff(
@@ -1765,6 +1788,53 @@ mod tests {
         assert_eq!(repair.confidence, Some(Confidence::Medium), "{repair:#?}");
     }
 
+    #[test]
+    fn a_near_copy_that_its_callers_tell_apart_is_repaired() {
+        use crate::confirm::tests::getters;
+        use crate::use_pairs::tests::game;
+        // Every number changed, so the bytes say no more than that it is `size` or `kind`.
+        let (old_file, at) = game(&getters(0x100, 5), &[], 0);
+        let (new_file, to) = game(&getters(0x130, 5), &[], 0x100);
+        let old = PeImage::from_file_bytes(&old_file).unwrap();
+        let new = PeImage::from_file_bytes(&new_file).unwrap();
+        let mut table = AnchorTable::new();
+        let signature = exact(&old, Rva(at["size"]), 140);
+        table.anchors.insert(
+            "node.size".to_owned(),
+            Anchor::new(TargetKind::Function, vec![signature]),
+        );
+        let (table, _) = regenerate(&table, &build(&old_file, 100), &old).unwrap();
+        let options = PatchOptions {
+            apply: ApplyPolicy::High,
+            ..PatchOptions::default()
+        };
+        let run = |roads: &RoadInputs| {
+            let build = build(&new_file, 200);
+            let (_, report) =
+                patch_with_roads(&table, &build, &new, Some(&old), None, &options, roads).unwrap();
+            entry(&report, "node.size").clone()
+        };
+        let repaired = run(&RoadInputs::default());
+        assert_eq!(repaired.status, PatchStatus::Repaired, "{repaired:#?}");
+        assert_eq!(repaired.new_rva, Some(Rva(to["size"])));
+        let best = &repaired.repair.as_ref().unwrap().candidates[0];
+        assert_eq!(
+            best.sources,
+            std::collections::BTreeSet::from([Source::Matcher])
+        );
+
+        // The matcher's report is the same road, not a second one beside the repair.
+        let shas = (sha(&old_file), sha(&new_file));
+        let report = crate::match_builds::match_builds(&old, &shas.0, &new, &shas.1).unwrap();
+        let roads = RoadInputs {
+            matches: Some(report),
+            ..RoadInputs::default()
+        };
+        let counted = run(&roads).roads.unwrap();
+        assert_eq!(counted.independent, 1, "{counted:#?}");
+        assert_eq!(counted.claims.len(), 1);
+    }
+
     /// Patch day for the field that `get` reads. Its signature goes by a string that `get`
     /// uses on the old build; on the new build `user_of_text` uses it.
     fn patch_field(moved_to: u32, user_of_text: &str) -> PatchEntry {
@@ -1791,11 +1861,16 @@ mod tests {
         };
         let (old_file, _) = game(&functions(0x130, "get"), &[], 0);
         let (new_file, _) = game(&functions(moved_to, user_of_text), &[], 0x100);
-        let old = PeImage::from_file_bytes(&old_file).unwrap();
-        let new = PeImage::from_file_bytes(&new_file).unwrap();
+        patch_field_before_text(TEXT, &old_file, &new_file)
+    }
+
+    /// Patch day for the field that is read just before `text` is used.
+    fn patch_field_before_text(text: &str, old_file: &[u8], new_file: &[u8]) -> PatchEntry {
+        let old = PeImage::from_file_bytes(old_file).unwrap();
+        let new = PeImage::from_file_bytes(new_file).unwrap();
         let signature = Signature::FieldDisp {
             pattern: None,
-            string: Some(TEXT.to_owned()),
+            string: Some(text.to_owned()),
             offset: -7,
             disp_at: 3,
             size: 4,
@@ -1805,13 +1880,12 @@ mod tests {
             "player.health".to_owned(),
             Anchor::new(TargetKind::FieldOffset, vec![signature]),
         );
-        let (table, _) = regenerate(&table, &build(&old_file, 100), &old).unwrap();
+        let (table, _) = regenerate(&table, &build(old_file, 100), &old).unwrap();
         let options = PatchOptions {
             apply: ApplyPolicy::High,
             ..PatchOptions::default()
         };
-        let (_, report) =
-            patch(&table, &build(&new_file, 200), &new, Some(&old), &options).unwrap();
+        let (_, report) = patch(&table, &build(new_file, 200), &new, Some(&old), &options).unwrap();
         entry(&report, "player.health").clone()
     }
 
@@ -1829,6 +1903,34 @@ mod tests {
         assert_eq!(entry.status, PatchStatus::Suspect, "{entry:#?}");
         let best = &entry.repair.as_ref().unwrap().candidates[0];
         assert_eq!(best.target, Rva(0x148));
+    }
+
+    /// The setter of one member went and that of another came, further on in the function.
+    #[test]
+    fn a_signature_that_finds_another_place_in_its_function_is_suspect() {
+        use crate::confirm::tests::body;
+        use crate::use_pairs::tests::{code, game, Op};
+        const TEXT: &str = "health is set";
+        let reads = |offset| vec![Op::Field(offset), Op::Text(TEXT)];
+        let reset = |parts: &[Vec<Op>]| {
+            let calls = vec![Op::Text("the player is reset"), Op::Call("reset")];
+            vec![
+                ("main", code(&[body(2, 0x40), calls])),
+                ("reset", code(parts)),
+            ]
+        };
+        let (first, second) = (body(1, 0x40), body(3, 0x40));
+        let old = reset(&[first.clone(), reads(0x130), second.clone()]);
+        let run = |new: [Vec<Op>; 3]| {
+            let (old_file, _) = game(&old, &[], 0);
+            let (new_file, _) = game(&reset(&new), &[], 0x100);
+            patch_field_before_text(TEXT, &old_file, &new_file)
+        };
+        let entry = run([first.clone(), second.clone(), reads(0x138)]);
+        assert_eq!(entry.new_rva, Some(Rva(0x138)), "{entry:#?}");
+        assert_eq!(entry.status, PatchStatus::Suspect, "{entry:#?}");
+        let entry = run([first, reads(0x138), second]);
+        assert_eq!(entry.status, PatchStatus::Moved, "{entry:#?}");
     }
 
     #[test]

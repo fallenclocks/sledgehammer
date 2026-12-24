@@ -119,8 +119,10 @@ by callers, callees and vtables as well, and holds its answer against each addre
 
 * An ID that resolved, or was repaired, to a place where the matcher sees another
   function is `suspect`, with the reason in its note.
-* A repair is rated `high`, and so applied without review, only when the matcher puts
-  the function at the same place. Otherwise it is `medium` at most.
+* A repair by the function's body is rated `high`, and so applied without review, only when
+  the matcher puts the function at the same place. Otherwise it is `medium` at most.
+* A broken function that the body comparison is not sure of is rated `high` when the
+  matcher's own answer is beyond doubt, as described below.
 * A match the matcher did not make says nothing: an ID that resolved keeps its place.
 
 `--match-report` uses that report instead of matching again. Without the old EXE, or
@@ -129,6 +131,27 @@ so it is a little stricter than patch day.
 
 Measured with public symbols as the answer key, as in
 [BENCHMARK.md](BENCHMARK.md#signatures-and-repairs-checked-by-the-matcher).
+
+### When the matcher repairs a function by itself
+
+About one in a hundred of the matcher's pairs is wrong for functions whose signatures broke,
+so its word alone is not enough. A pair counts as proof only when both functions are matched
+by more than their place in the file or their behaviour, no matched caller or callee of one
+is missing at the other, and one of these holds:
+
+* **No other function is like it.** The two bodies are at least 50% alike, every other
+  function of either build is at least 20 points further away, and at least two matched
+  callers and callees agree, a caller among them.
+* **A caller tells it from its copies.** The bodies are at least 80% alike, the neighbours
+  agree as above, and one caller, itself proven by the first rule, calls none of the
+  functions that look like it, on either build.
+* **It is in the same slot of the same class.** The bodies are at least 50% alike and no
+  other function is more like it.
+
+A caller is asked for because most of the wrong answers that an earlier rule let through had
+only callees to speak for them. The repair names `matcher` as its source, gets new signatures and
+counts as one road, the same one as `match_builds`. An ID that is `suspect`, or whose
+signatures disagree, still waits for a person.
 
 ## Fields found again by the code that uses them
 
@@ -143,7 +166,10 @@ method table, are taken to use the same object.
   no look-alike stands near, and fewer functions name another offset that clearly.
 * Everything else goes to review as `medium` or `low`, with the offsets ranked.
 * A field that resolved to an offset that this code does not name, or that differs from the
-  one it settles on, is `suspect`.
+  one it settles on, is `suspect`. So is one that only the reading function names, with an
+  instruction that has a look-alike near it, while others clearly name another offset.
+* A field whose signatures all find another instruction than the one they were made for is
+  `suspect` too, unless a second function has the field at that offset.
 * When a structural diff names another offset, the repair is `medium` at most.
 
 Most broken fields still need a review, and a signature in a constructor can still land on a

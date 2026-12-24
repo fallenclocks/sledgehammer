@@ -8,14 +8,32 @@
 
 use std::collections::BTreeMap;
 
-use crate::match_builds::{match_builds, MatchReport};
+use crate::match_builds::{match_builds, MatchReason, MatchReport};
 use sledgehammer_scan::pe::PeImage;
 
 /// Where the matcher puts each function it could match.
 #[derive(Debug, Default)]
 pub(crate) struct Witness {
-    new_of: BTreeMap<u32, u32>,
+    new_of: BTreeMap<u32, Paired>,
     old_of: BTreeMap<u32, u32>,
+}
+
+/// Where the matcher puts one old function, and what for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Paired {
+    pub(crate) new: u32,
+    pub(crate) grounds: Grounds,
+}
+
+/// How much the matcher's reason for a pair is worth to [`crate::confirm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grounds {
+    /// Its place in the file, its behaviour alone, or a function without unwind data.
+    Weak,
+    /// The same slot of the same class.
+    Slot,
+    /// Any other: strings, a registry, the same code, or callers and callees.
+    Fair,
 }
 
 /// What the matcher says about one claim that an old function is now at some place.
@@ -48,29 +66,52 @@ impl Witness {
 
     /// The pairs of a report that was made earlier. `None` when it has none.
     pub(crate) fn of(report: &MatchReport) -> Option<Self> {
-        let pairs = || {
-            report
-                .matches
-                .iter()
-                .filter_map(|e| Some((e.old_rva, e.new_rva?)))
-        };
-        let witness = Self {
-            new_of: pairs().collect(),
-            old_of: pairs().map(|(o, n)| (n, o)).collect(),
-        };
+        let pairs = report.matches.iter().filter_map(|e| {
+            let grounds = match e.reason {
+                _ if e.leaf => Grounds::Weak,
+                MatchReason::LayoutOrder | MatchReason::Behaviour => Grounds::Weak,
+                MatchReason::ExactRttiSlot => Grounds::Slot,
+                _ => Grounds::Fair,
+            };
+            Some((e.old_rva, e.new_rva?, grounds))
+        });
+        let witness = Self::from_pairs(pairs);
         (!witness.new_of.is_empty()).then_some(witness)
+    }
+
+    /// From `(old, new)` pairs and what they rest on.
+    pub(crate) fn from_pairs(pairs: impl IntoIterator<Item = (u32, u32, Grounds)>) -> Self {
+        let mut witness = Self::default();
+        for (old, new, grounds) in pairs {
+            witness.new_of.insert(old, Paired { new, grounds });
+            witness.old_of.insert(new, old);
+        }
+        witness
     }
 
     /// Every `(old, new)` pair.
     pub(crate) fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.new_of.iter().map(|(o, n)| (*o, *n))
+        self.new_of.iter().map(|(old, at)| (*old, at.new))
+    }
+
+    /// Where the old function that starts at `old` is now.
+    pub(crate) fn pair(&self, old: u32) -> Option<Paired> {
+        self.new_of.get(&old).copied()
+    }
+
+    /// The old function that is at `new` now.
+    pub(crate) fn old_of(&self, new: u32) -> Option<u32> {
+        self.old_of.get(&new).copied()
     }
 
     /// What it says about the old function that starts at `old` being at `new` now.
     pub(crate) fn verdict(&self, old: u32, new: u32) -> Verdict {
-        match (self.new_of.get(&old), self.old_of.get(&new)) {
-            (Some(&at), _) if at == new => Verdict::Agrees,
-            (Some(&at), _) => Verdict::Elsewhere(at),
+        match (
+            self.new_of.get(&old).map(|at| at.new),
+            self.old_of.get(&new),
+        ) {
+            (Some(at), _) if at == new => Verdict::Agrees,
+            (Some(at), _) => Verdict::Elsewhere(at),
             (None, Some(&owner)) => Verdict::Taken(owner),
             (None, None) => Verdict::Silent,
         }
