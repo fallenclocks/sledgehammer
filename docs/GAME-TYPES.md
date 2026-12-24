@@ -47,7 +47,12 @@ The report holds names from the game and addresses of one build. Keep it private
 
 When a step finds nothing that fits, the command says that the game has no such list, and reports nothing.
 
-<!-- measured -->
+## Measured
+
+- **A stand-in game in C++**, built with MinGW and running under Wine, with type names as hashes, classes made by scripts, and members that only functions name. 0.3 seconds. Of 672 addresses with a known right name, 404 stand in an object, and all 404 got that name. The other 268 stand in blocks behind an object and are reported as part of none.
+- **Cyberpunk 2077** (build `d9e567071cf2`), in a copy of the game in play, on a PC with 16 logical processors: 24 seconds, and 1 GB of memory besides the copy itself. 11,100 types, 30,599 fields (one without a name), 2.6 million objects, and 37,437 functions, 14,299 of them with native code. An earlier search with separate code had found 10,631 of these types: every size, field name, field offset and kind agrees. For 1,722 types the earlier search had missed the parent.
+- **Members that functions return**, there: 669, and all of them the same in a second copy from the same session. Of 40 random ones, checked against the machine code and up to 150 live objects each, 35 look right, 1 is wrong and 4 are unclear. None of those marked `exact` is wrong. One of the members is the amount of a stacked item, which only a function names. Edited saves had led to the same offset before.
+- **Flare** and a second free program without such a list: "no list of types found", as it should be.
 
 ## Limits
 
@@ -55,6 +60,7 @@ When a step finds nothing that fits, the command says that the game has no such 
 - **Lists of pointers only.** Fields that stand in the list themselves, or hang on a chain, are not found.
 - **Script functions** are called with the object, a script frame and a place for the answer. Functions that return their answer in a register get no `returns`.
 - **Members behind pointers** are less certain than those in the object: a pointer that the function read is taken for the way to the member when the member stands closely behind it.
+- **Members marked as worked out** are the likeliest wrong ones. A function that compares two blocks of memory, or reads a number only as a limit, names one cell of these.
 - **Freed objects** still look like objects and are counted.
 - **`--address`** knows objects, and not the blocks that they point to.
 - **Encrypted or packed code** stays closed.
