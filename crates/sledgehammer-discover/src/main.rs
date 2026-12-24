@@ -1,7 +1,7 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
-//! Commands read local files and run no game code; `frozen` and `types` alone read a running
-//! game, and run its code in an interpreter, on a copy. `survey`, `self-check`
+//! Commands read local files and run no game code; `frozen` and `types --process` alone read
+//! a running game, and run its code in an interpreter, on a copy. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
@@ -293,6 +293,12 @@ Game strings and names (keep on your PC):
                                         combine in-game harvests of the same EXE build
                                         (from several recordings) into one; prints
                                         what each file added
+  types <program.exe> [--find <text>]... [--out <report.json>] [--counts | --json]
+                                        find the program's own list of types in its tables
+                                        and start-up code: names, sizes, parents, and the
+                                        fields with their places, each sure or a lead
+                                        (sledgehammer.frozen-types/1); --counts prints no
+                                        names
 
 A running single-player game (Windows; the game is only read):
   frozen --process <game.exe> --number <name>=<value>... [--copy auto|clone|pause]

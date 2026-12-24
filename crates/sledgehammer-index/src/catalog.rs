@@ -393,6 +393,7 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         &mut registries,
         crate::initializers::discover_registries(image, MIN_REGISTRY_ENTRIES),
     );
+    add_listed_functions(&mut registries, crate::type_list::read_tables(image));
     registries.sort_by_key(|r| std::cmp::Reverse(r.entries.len()));
 
     Catalog {
@@ -408,6 +409,38 @@ pub fn harvest(image: &PeImage<'_>) -> Catalog {
         registries,
         registration_sites: Some(sites),
         imports: catalog_imports,
+    }
+}
+
+/// Adds the functions that lists of a program name and that no registry names yet. These
+/// tables can have longer rows than the ones found here. A short one counts only when
+/// something in data points to it, such as the record of the type that it belongs to.
+fn add_listed_functions(registries: &mut Vec<Registry>, lists: crate::type_list::ProgramTypes) {
+    let known: HashSet<Rva> = registries
+        .iter()
+        .flat_map(|r| r.entries.iter().map(|e| e.target))
+        .collect();
+    let mut functions = lists.functions.into_iter();
+    for table in lists.function_tables {
+        let rows = functions.by_ref().take(table.rows);
+        let new = rows.filter(|f| !known.contains(&Rva(f.code)));
+        let entries: Vec<RegistryEntry> = new
+            .map(|f| RegistryEntry {
+                name: EntryName::Text(f.name),
+                target: Rva(f.code),
+            })
+            .collect();
+        if entries.len() >= MIN_REGISTRY_ENTRIES || table.pointed && !entries.is_empty() {
+            registries.push(Registry {
+                shape: RegistryShape::PointerTable {
+                    start: Rva(table.start),
+                    stride: table.step,
+                    name_offset: table.name,
+                    target_offset: table.target,
+                },
+                entries,
+            });
+        }
     }
 }
 

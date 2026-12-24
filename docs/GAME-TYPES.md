@@ -6,6 +6,8 @@ It is told nothing about the layout. Every part of the list is found by its stru
 
 Windows only, for single-player games. Developer only: nothing here ships to players.
 
+**Without starting the game**, the same command reads the lists that lie in a program file. That is a second way with its own section, [From the program file](#from-the-program-file), and it works on any system.
+
 ## Use it
 
 Start the game and load a save, so that the game has objects of its types. Then:
@@ -56,7 +58,7 @@ When a step finds nothing that fits, the command says that the game has no such 
 
 ## Limits
 
-- **No list, no names.** A game may keep no such list, or only in its tools. An engine whose objects do not tell their type through a virtual function, or whose kinds of value are no objects, is not read. Unreal Engine is one of them.
+- **No list, no names.** A game may keep no such list, or only in its tools. An engine whose objects do not tell their type through a virtual function, or whose kinds of value are no objects, is not read from a running game. Unreal Engine is one of them. Its lists lie in the program file, so try [that](#from-the-program-file).
 - **Lists of pointers only.** Fields that stand in the list themselves, or hang on a chain, are not found.
 - **Script functions** are called with the object, a script frame and a place for the answer. Functions that return their answer in a register get no `returns`.
 - **Members behind pointers** are less certain than those in the object: a pointer that the function read is taken for the way to the member when the member stands closely behind it.
@@ -64,3 +66,100 @@ When a step finds nothing that fits, the command says that the game has no such 
 - **Freed objects** still look like objects and are counted.
 - **`--address`** knows objects, and not the blocks that they point to.
 - **Encrypted or packed code** stays closed.
+
+## From the program file
+
+A game that keeps a list of its types has to build it from something in its program. There are two ways, and the command reads both:
+
+- **Tables in data** that the compiler laid down: rows of equal size, or lists of pointers to records. Every entry holds a name.
+- **Code** that hands over one member after the other when the game starts: calls of one function, each with a name (or the hash of one) and a number that rises.
+
+```powershell
+cargo run --release -p sledgehammer-discover -- types "C:\path\to\Game.exe" `
+  --find health --out .sledgehammer-local\types.json
+```
+
+The file can be a `.dll` too, and games often keep their types there. The file is only read, and none of its code runs. `--find`, `--out` and `--json` work as above. `--counts` prints how much was found and no name, for a report that others may see.
+
+### What comes out of a file
+
+The report has the same schema. There are no objects, virtual tables and `layout`, as no game runs, and `copied_by` is `file`. These come in addition:
+
+| Field | Meaning |
+| --- | --- |
+| `read_from` of a type | `from` is `data` or `code`, `rva` is the table or the function, and `record` is the type's own record |
+| `grade` of a field | `sure` or `lead`, for its place and its name |
+| `doubt` of a field | Why it is a lead |
+| `part` | The entry describes a part of the field beside it, such as the elements of a list. Its number is no place in the object. |
+| `other_names` | Other texts for the same field, such as the name in the code beside the one for the editor |
+| `bit` | The bit, for a switch that shares its byte |
+| `at` | The entry, or the call that hands the field over |
+| `functions` | Functions that a table names: name, code and row |
+| `values` | Lists of names with numbers that are no places, such as the choices of a setting |
+
+A field without `offset` is on the list, and its place is not known. A size of 0 means the same for the size. The doubts:
+
+- `outside`: the place lies outside the type.
+- `order`: it breaks the rising order of its list.
+- `shared`: another field claims the same place.
+- `unconfirmed`: only the order of the numbers says that they are places. Without a size there is no second check.
+- `name`: the name is cut, or the type's name may be that of the record beside it.
+
+`sure` means that the size of the type is known, every number of its list fits into it and rises, and most lists that are read in the same way pass too. **It is worked out, like everything here.** Look at a value in the running game before you rely on it.
+
+The functions that tables name also go into the names that `catalog`, `bind` and the AI tools use, with the grade of other registry entries. A function that a registry had already named is not named twice, and a table of fewer than eight rows counts only when something in data points to it. A function that many rows share, such as the reader of a kind of field, gets none of their names. `scan-reflection` uses the same lists for its clusters.
+
+### How a file is read
+
+1. **Lists.** Pointers in data that lead to records with a name, or rows with a name at the same distance. Lists whose entries can be of one kind are put together, and what follows is asked of all of them at once.
+2. **Kind.** The small number that tells best what else an entry holds, such as which of its words are pointers.
+3. **Place.** The number that rises within a list and starts again in the next one. Some switches have a tiny function that sets them in place of a number. Its one instruction tells the byte and the bit.
+4. **Type.** The record that holds a pointer to the list and its length. The size is the number there that is never smaller than the last place and grows with it. The name is a text that differs from record to record, and the parent is a pointer to another such record. When the record has no name or size, the row beside the function that takes the record up can have them.
+5. **Code.** In every function, the calls of one function with a number that rises from call to call and a new name each time. The type is found by walking back through what the calls hand on, up to the call that gave it its name and its size. Without such a call the numbers are taken for something else and left out. Hashes are looked up among the texts of the file.
+6. **Marks.** An entry whose number does not fit stays in the report. It is marked, or it has no place.
+
+### Measured on files
+
+These are files of free programs with lists that could be checked. The truth is read from the files with separate code that is told the layout.
+
+| Program | Fields | Sure and right | Sure and wrong | Leads right | Leads wrong | Leads that are no field | Missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python 3.12 | 222 | 98 | 0 | 140 | 0 | 6 | 2 |
+| psycopg | 72 | 57 | 0 | 15 | 0 | 0 | 0 |
+| OpenSSL `libcrypto` | 802 | 629 | 0 | 130 | 21 | 25 | 22 |
+| FFmpeg `avcodec` | 1,191 | 0 | 0 | 829 | 0 | 503 | 362 |
+| Python `cryptography` | 637 | 496 | 0 | 106 | 6 | 166 | 29 |
+| FFmpeg `avformat` | 691 | 0 | 0 | 638 | 1 | 149 | 54 |
+| FFmpeg `avfilter` | 2,873 | 0 | 0 | 1,499 | 159 | 396 | 1,219 |
+
+A field that two lists hold is counted twice. In FFmpeg, the record that owns a list does not hold the size, so nothing there is sure.
+
+**The first look at a new program was worse than this table.** The rules were made on the first four rows. On the last three the first run gave 191 wrong sure places in `avfilter`, beside 100 right ones, and found nothing in `cryptography`. Four rules were changed after that, so these rows are no longer a test. Four more files with short lists (135 fields), and a second FFmpeg build with 1,413, gave nothing at all.
+
+**Made-up programs**, with a layout, an order of columns and lists drawn at random for each one. The numbers are from programs that no rule was made on, read once with the finished code:
+
+| Made of | Programs | Fields | Sure and right | Sure and wrong | Type names wrong | Sizes wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lists of pointers to records | 60 | 64,548 | 61,791 | 4 | 0 | 0 |
+| Rows of equal size | 60 | 64,548 | 61,817 | 5 | 0 | 0 |
+| Code, built with MinGW | 40 | 12,201 | 12,094 | 0 | 0 | 0 |
+
+Another 120 programs of the first two kinds, read before the last rules were added, had 10 sure places that were wrong. In one of them, 23 types got the name of the record beside theirs. All its fields were marked as leads, as the reader saw that the names could belong to either.
+
+**Programs gathered apart from the work**, so that no rule could be made on them: eleven, among them a game, two parts of a level editor, a media player, a debugger and a large desktop program. In nine the command finds no type, which is right, and the packed one gives nothing. The desktop program holds a security library with lists of its own. There, 9 of 122 types had been given the size of the record beside theirs, with 25 of 326 sure fields. A number behind the end of a record is no longer taken, and all 113 types that now have a name and a size have the right ones.
+
+In 18 other programs, such as `x265` and `libcurl`, the command finds no type. In three it gives leads that are wrong: V8 (8 types), `dxcompiler` (59) and one free game (3). None of them is sure. In `libvmaf`, which no rule was made on either, it found 10 types with 66 fields. All 66 places are right, and 56 of them are marked sure.
+
+**Speed and memory** on 4 processors: 1.1 seconds and 122 MB for V8 (44,509 functions), 1.3 seconds and 149 MB for `dxcompiler` (41,786), and 3.7 seconds and 402 MB for OpenCV (90 MB, 147,547 functions).
+
+### Limits of reading a file
+
+- **Real games.** The rules were checked on free programs and made-up ones. An earlier version in Python was graded on two games with symbols or a list from the running game: in Unreal Engine 5 modules 15,629 places right and 14 wrong, and in a game with an engine of its own 16,511 right and 15 wrong. This version has not run on them yet.
+- **No size, no sure place.** Lists whose types have no size anywhere give leads only.
+- **Short tables.** Tables of one to three rows, one behind the other, can pass for one table of longer rows, or be missed. They are leads.
+- **Switches** that share a byte are the likeliest sure places to be wrong. Of the 9 wrong ones above, 5 have the right byte and lack the bit.
+- **Choices look like fields.** A list of names with rising numbers that has no size can be either.
+- **Kinds** are often a number of the engine's own, and its meaning is not known. Code gives a kind a name when a text belongs to it.
+- **Several types in one function** without a call of their own are not told apart. Names of one letter are not read.
+- **32-bit hashes** are only looked up when many more of them have a text than chance would give.
+- **Packed or encrypted programs** stay closed.
