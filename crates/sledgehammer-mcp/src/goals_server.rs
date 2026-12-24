@@ -1552,13 +1552,14 @@ pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
         }),
         json!({
             "name": "member_users",
-            "description": format!("Who else reads or writes this member? Give the instruction that a watchpoint or trace led to (insn_rva; the address after it works too), or a function and the offset in its instruction. Returns the member's class, the members around it, and the other functions that use the same member of the same class, best first, each graded: 'sure' is right in about 97 of 100 cases, 'likely' in about 90, 'lead' in less than half. Works without RTTI on programs built with Microsoft's compiler. The first call reads the whole program and can take a minute or two.{context_note}"),
+            "description": format!("Who else reads or writes this member? Give the instruction that a watchpoint or trace led to (insn_rva; the address after it works too), or a function and the offset in its instruction, or Type.member as the program's own list of types names it (as `sledgehammer-discover types <game.exe>` shows). Returns the member's class, the members around it, and the other functions that use the same member of the same class, best first, each graded: 'sure' is right in about 97 of 100 cases, 'likely' in about 90, 'lead' in less than half. Works without RTTI on programs built with Microsoft's compiler. The first call reads the whole program and can take a minute or two.{context_note}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "insn_rva": { "description": "Instruction RVA that reads or writes the member, or the one right after it (hex string or integer)." },
                     "function_rva": { "description": "Start of a function that uses the member. Needs offset." },
                     "offset": { "description": "Offset in the function's instruction, as hex string (0x1A8) or integer." },
+                    "member": { "type": "string", "description": "Type.member by the names of the program's own list of types. Not in --redact mode." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Most functions to return (default 40)." }
                 },
                 "additionalProperties": false

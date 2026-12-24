@@ -25,7 +25,7 @@ const AROUND: usize = 6;
 const NAMED: usize = 12;
 
 /// Which member a question is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
     /// The one that the instruction at this address reads or writes. The address after it
     /// works too, since that is what a watchpoint reports.
@@ -37,6 +37,9 @@ pub enum Question {
         /// The offset, as the instruction has it.
         offset: i64,
     },
+    /// `Type.member`, as the program's own list of types calls it. Only after
+    /// [`Classes::name_by`].
+    Named(String),
 }
 
 /// One function that uses the member.
@@ -95,6 +98,9 @@ pub struct MemberUsers {
     /// The class that the member belongs to, when it is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<Owner>,
+    /// Its name in the program's own list of types.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Offset of the member in the class. Without a class: from the function's pointer.
     pub offset: String,
     /// Its width in bytes.
@@ -162,13 +168,11 @@ impl Evidence {
         }
         match self.certain {
             (true, true) => Some((Grade::Sure, "both functions belong to the class")),
-            _ if self.alike => Some((
+            // For a class with a table this is the guess that one function handed a class of its
+            // own to another. The list of classes calls it a lead as well.
+            _ if self.alike && !self.table => Some((
                 Grade::Likely,
                 "same class, and it uses other members the same way",
-            )),
-            (true, false) | (false, true) if self.table => Some((
-                Grade::Likely,
-                "same class, which is certain for one of the two",
             )),
             _ => None,
         }
@@ -188,10 +192,11 @@ impl Classes {
     /// # Errors
     ///
     /// The reason in plain words, when the question names no member, or several.
-    pub fn member(&self, question: Question) -> Result<MemberUsers, String> {
+    pub fn member(&self, question: &Question) -> Result<MemberUsers, String> {
         let (n, access) = match question {
-            Question::At(at) => self.at(at)?,
-            Question::Member { function, offset } => self.in_function(function, offset)?,
+            Question::At(at) => self.at(*at)?,
+            Question::Member { function, offset } => self.in_function(*function, *offset)?,
+            Question::Named(name) => self.named(name)?,
         };
         let f = &self.spread.code.facts[n];
         let place = self.place(n, &access);
@@ -222,6 +227,20 @@ impl Classes {
                 why,
             });
         }
+        if let (Question::Named(_), Some(place)) = (question, place) {
+            let own = f.accesses.iter();
+            let own = own.filter(|a| a.value == access.value && a.offset == access.offset);
+            let ways: BTreeSet<Use> = own.map(|a| a.direction).collect();
+            users.push(User {
+                function: hex(f.start),
+                at: hex(access.at),
+                offset: offset(access.offset),
+                reads: ways.iter().any(|w| *w != Use::Write),
+                writes: ways.iter().any(|w| *w != Use::Read),
+                grade: self.user_grade(n, access.value, place),
+                why: "it belongs to the class",
+            });
+        }
         users.sort_by_key(|u| (u.grade, !u.writes));
         Ok(MemberUsers {
             schema: MEMBER_USERS_SCHEMA,
@@ -229,6 +248,7 @@ impl Classes {
             function: hex(f.start),
             at: hex(access.at),
             owner: place.map(|p| self.owner(n, &access, p)),
+            name: place.and_then(|p| self.member_name(p)),
             offset: offset(place.map_or(access.offset, |p| p.1)),
             width: access.width,
             holds: access.kind.into(),
@@ -304,6 +324,34 @@ impl Classes {
                     hex(at)
                 )
             })
+    }
+
+    /// The use of a named member by the function that surely works on its class, a writer before
+    /// a reader.
+    fn named(&self, name: &str) -> Result<(usize, Access), String> {
+        let places = self.list.find(name, |t| self.spread.tables.chain(t));
+        if places.is_empty() {
+            return Err(self.unknown_name(name));
+        }
+        let facts = &self.spread.code.facts;
+        let uses = places.iter().flat_map(|&(table, at)| {
+            let place = self.spread.owner((Class::Table(table), at));
+            let uses = self.uses.get(&place).into_iter().flatten();
+            uses.map(move |&(n, k)| (n as usize, facts[n as usize].accesses[k as usize], place))
+        });
+        let best = uses.min_by_key(|(n, a, place)| {
+            let grade = self.user_grade(*n, a.value, *place);
+            (grade, a.direction == Use::Read, a.at)
+        });
+        best.map(|(n, access, _)| (n, access)).ok_or_else(|| {
+            let (table, at) = places[0];
+            format!(
+                "{name} stands at offset {} of {}, but no function was found that reads or \
+                 writes it there",
+                offset(at),
+                self.label(Class::Table(table))
+            )
+        })
     }
 
     fn in_function(&self, function: u32, at: i64) -> Result<(usize, Access), String> {

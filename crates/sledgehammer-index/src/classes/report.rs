@@ -93,6 +93,9 @@ pub struct MemberReport {
     pub at: i64,
     /// Offset in the object.
     pub offset: String,
+    /// Its name in the program's own list of types.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Width in bytes of the usual access, when something reads or writes it. The member itself
     /// can be wider, and one access can cover several members.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +145,7 @@ impl MemberReport {
         MemberReport {
             at,
             offset: offset(at),
+            name: None,
             width: None,
             holds: None,
             grade: Grade::Likely,
@@ -298,6 +302,7 @@ impl Classes {
             .chain(self.spread.fields.range(range.clone()).map(|x| *x.0))
             .chain(self.spread.embedded.range(range.clone()).map(|x| *x.0))
             .chain(self.destroyed.range(range).map(|x| *x.0))
+            .chain(self.named_places(class))
             .collect();
         let members = places
             .into_iter()
@@ -341,6 +346,7 @@ impl Classes {
                 grade: grade.unwrap_or(Grade::Likely),
             });
         MemberReport {
+            name: self.member_name(place),
             width: way.map(|w| w.0),
             holds: way.map(|w| w.1.into()),
             grade: best
@@ -377,7 +383,7 @@ impl Classes {
     }
 
     /// How sure it is that a function uses this member of this class.
-    fn user_grade(&self, n: usize, value: Node, (class, at): Typed) -> Grade {
+    pub(super) fn user_grade(&self, n: usize, value: Node, (class, at): Typed) -> Grade {
         let certain = self.anchored(self.kin.id(n, value), class);
         if certain && self.reach.get(&class).is_some_and(|&end| at < end) {
             Grade::Sure

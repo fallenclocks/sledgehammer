@@ -115,12 +115,32 @@ impl Tables {
         t.find_memory_functions(code);
         t.find_sizes(code);
         t.drop_smaller_parents();
-        for &table in t.entries.keys() {
-            for above in t.chain(table) {
-                t.below.entry(above).or_default().push(table);
+        t.find_below();
+        t
+    }
+
+    fn find_below(&mut self) {
+        self.below.clear();
+        for &table in self.entries.keys() {
+            for above in self.chain(table) {
+                self.below.entry(above).or_default().push(table);
             }
         }
-        t
+    }
+
+    /// Takes over what is known from elsewhere: `(class, one above it)`, and sizes. Gives the
+    /// number of classes for which that was new.
+    pub fn learn(&mut self, above: &[(Table, Table)], sizes: &[(Table, i64)]) -> usize {
+        self.sizes.extend(sizes.iter().copied());
+        let mut learned = 0;
+        for &(table, parent) in above {
+            if !self.derives(table, parent) && !self.derives(parent, table) {
+                self.parent.insert(table, parent);
+                learned += 1;
+            }
+        }
+        self.find_below();
+        learned
     }
 
     fn read_tables(&mut self, program: &Program<'_>, code: &Code) {
