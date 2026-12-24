@@ -658,9 +658,31 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
-/// Code that hands over one field after the other. `hashed` hands over the hash of the name,
-/// and a second text beside it.
-fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program {
+/// How code hands over fields.
+#[derive(Clone, Copy, Default)]
+struct Style {
+    /// The hash of the name, and a second text beside it.
+    hashed: bool,
+    /// Types come without their size.
+    unsized_types: bool,
+    /// The size is a register that holds zero plus a number.
+    size_from_zero: bool,
+    /// The names start behind the first two letters of their text.
+    front: bool,
+    /// Each name is taken up twice, and a second text follows its call.
+    twice: bool,
+    /// The second name is too short for what the code leaves out in front, so nothing is left.
+    /// A text of another meaning stands beside it.
+    short: bool,
+    /// The type is an argument, and the function needs a lot of the stack.
+    large: bool,
+    /// The kind of a field is asked for first. A call through a class table ties a type to it.
+    kinds: bool,
+}
+
+/// Code that hands over one field after the other.
+fn from_code(seed: u64, classes: &[Class], style: Style) -> Program {
+    let sizes = !style.unsized_types;
     let dice = &mut Dice(seed);
     let mut p = Program::new();
     // Which register takes what: the type, the name and the place.
@@ -675,11 +697,38 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
     let load = lea.map(|[a, _, c]| [a, 0x8B, c]);
     let number: [&[u8]; 4] = [&[0xB9], &[0xBA], &[0x41, 0xB8], &[0x41, 0xB9]];
     let long = [[0x48, 0xB9], [0x48, 0xBA], [0x49, 0xB8], [0x49, 0xB9]];
+    let from_first = [
+        [0x48, 0x89, 0xD9],
+        [0x48, 0x89, 0xDA],
+        [0x49, 0x89, 0xD8],
+        [0x49, 0x89, 0xD9],
+    ];
+    let from_result = [
+        [0x48, 0x89, 0xC1],
+        [0x48, 0x89, 0xC2],
+        [0x49, 0x89, 0xC0],
+        [0x49, 0x89, 0xC1],
+    ];
     let hand_over = p.function(&[0x48, 0x89, 0x11, 0xC3]);
     let make_known = p.function(&[0x89, 0x51, 0x10, 0x33, 0xC0, 0xC3]);
     let nothing = p.function(&[0xC3]);
     let records: Vec<u32> = classes.iter().map(|_| p.data.put(16, &[0; 0x40])).collect();
     let globals: Vec<u32> = classes.iter().map(|_| p.data.put(8, &[0; 8])).collect();
+    // What stands for each type as a kind, and the function that gives it.
+    let kinds: Vec<(u32, u32)> = classes
+        .iter()
+        .map(|_| {
+            let global = p.data.put(8, &[0; 8]);
+            let next = p.code.next(16) + 7;
+            let load = [
+                &[0x48, 0x8B, 0x05][..],
+                &global.wrapping_sub(next).to_le_bytes(),
+                &[0xC3],
+            ];
+            (global, p.function(&load.concat()))
+        })
+        .collect();
+    let keeper = p.data.put(8, &[0; 8]);
     for (n, class) in classes.iter().enumerate() {
         // The record: its name, its size, its global and its parent's.
         let name = p.tables.text(&class.name);
@@ -692,7 +741,13 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
         };
         near(&mut code, &lea[0], records[n]);
         if sizes {
-            code.push(0xBA);
+            // `xor eax, eax; lea edx, [rax + size]`, or `mov edx, size`.
+            let op: &[u8] = if style.size_from_zero {
+                &[0x33, 0xC0, 0x8D, 0x90]
+            } else {
+                &[0xBA]
+            };
+            code.extend(op);
             code.extend(class.size.to_le_bytes());
         }
         near(&mut code, &lea[2], name);
@@ -703,6 +758,13 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
             near(&mut code, &[0x48, 0x8B, 0x0D], globals[parent]);
             code.extend([0x48, 0x89, 0x48, 0x18]);
         }
+        if style.kinds {
+            near(&mut code, &load[0], keeper);
+            code.extend([0x48, 0x8B, 0x01]);
+            near(&mut code, &lea[1], records[n]);
+            near(&mut code, &load[2], kinds[n].0);
+            code.extend([0xFF, 0x90, 0x80, 0, 0, 0]);
+        }
         code.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
         p.function(&code);
         // The fields.
@@ -710,12 +772,17 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
             .fields
             .iter()
             .map(|f| {
-                (
-                    p.tables.text(&f.name),
-                    p.tables.text(&format!("m_{}", f.name)),
-                )
+                let whole = p.tables.text(&format!("m_{}", f.name));
+                let name = if style.front {
+                    whole + 2
+                } else {
+                    p.tables.text(&f.name)
+                };
+                (name, whole)
             })
             .collect();
+        let beside = p.tables.text("elsewhere");
+        let short = p.tables.text("x") + 1;
         let at = p.code.next(16);
         let near = |code: &mut Vec<u8>, op: &[u8], to: u32| {
             code.extend(op);
@@ -723,11 +790,35 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
             code.extend(to.wrapping_sub(next).to_le_bytes());
         };
         let mut code = vec![0x48, 0x83, 0xEC, 0x28];
-        for (f, &(name, other)) in class.fields.iter().zip(&texts) {
-            near(&mut code, &load[registers[0]], globals[n]);
+        if style.large {
+            // `mov eax, 0x2028; call; sub rsp, rax; mov rbx, rcx`
+            code = vec![0xB8, 0x28, 0x20, 0, 0];
+            near(&mut code, &[0xE8], nothing);
+            code.extend([0x48, 0x2B, 0xE0, 0x48, 0x8B, 0xD9]);
+        }
+        for (k, (f, &(name, other))) in class.fields.iter().zip(&texts).enumerate() {
+            if style.kinds {
+                near(&mut code, &[0xE8], kinds[f.kind].1);
+                code.extend(from_result[registers[3]]);
+            }
+            if style.twice {
+                near(&mut code, &lea[0], name);
+                near(&mut code, &[0xE8], nothing);
+            }
+            let is_short = style.short && k == 1;
+            if is_short {
+                near(&mut code, &lea[0], beside);
+                near(&mut code, &[0xE8], nothing);
+            }
+            let name = if is_short { short } else { name };
+            if style.large {
+                code.extend(from_first[registers[0]]);
+            } else {
+                near(&mut code, &load[registers[0]], globals[n]);
+            }
             code.extend(number[registers[2]]);
             code.extend(f.offset.to_le_bytes());
-            if hashed {
+            if style.hashed {
                 near(&mut code, &lea[registers[3]], other);
                 code.extend(long[registers[1]]);
                 code.extend(fnv(&f.name).to_le_bytes());
@@ -735,9 +826,21 @@ fn from_code(seed: u64, classes: &[Class], hashed: bool, sizes: bool) -> Program
                 near(&mut code, &lea[registers[1]], name);
             }
             near(&mut code, &[0xE8], hand_over);
+            if style.twice {
+                near(&mut code, &lea[0], other);
+                near(&mut code, &[0xE8], nothing);
+            }
         }
-        code.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        p.function(&code);
+        if !style.large {
+            code.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
+            p.function(&code);
+            continue;
+        }
+        code.extend([0x48, 0x81, 0xC4, 0x28, 0x20, 0, 0, 0xC3]);
+        let fields = p.function(&code);
+        let next = p.code.next(16) + 4 + 7;
+        let load = [&load[0][..], &globals[n].wrapping_sub(next).to_le_bytes()].concat();
+        calling(&mut p, &load, fields);
     }
     p
 }
@@ -747,7 +850,15 @@ fn fields_that_code_hands_over_are_read() {
     let (mut found, mut sure, mut of, mut parents) = (0, 0, 0, 0);
     for seed in 1..=24 {
         let classes = classes(&mut Dice(seed), 30);
-        let read = from_code(seed, &classes, seed % 2 == 0, true).read();
+        let read = from_code(
+            seed,
+            &classes,
+            Style {
+                hashed: seed % 2 == 0,
+                ..Style::default()
+            },
+        )
+        .read();
         let (a, b) = right(&classes, &read);
         (found, sure, of) = (found + a, sure + b, of + all(&classes));
         for t in &read.types {
@@ -771,7 +882,15 @@ fn fields_that_code_hands_over_are_read() {
 #[test]
 fn a_hashed_name_keeps_the_text_beside_it() {
     let classes = classes(&mut Dice(2), 30);
-    let read = from_code(2, &classes, true, true).read();
+    let read = from_code(
+        2,
+        &classes,
+        Style {
+            hashed: true,
+            ..Style::default()
+        },
+    )
+    .read();
     let members = read.types.iter().flat_map(|t| &t.members);
     for m in members {
         let texts = std::iter::once(&m.name).chain(&m.other_names);
@@ -786,8 +905,101 @@ fn a_hashed_name_keeps_the_text_beside_it() {
 fn numbers_that_rise_are_no_places_without_a_size() {
     // As with line numbers: a text and a higher number in each call, and nothing else.
     let classes = classes(&mut Dice(4), 30);
-    let read = from_code(4, &classes, false, false).read();
+    let read = from_code(
+        4,
+        &classes,
+        Style {
+            unsized_types: true,
+            ..Style::default()
+        },
+    )
+    .read();
     assert_eq!(read.types, []);
+}
+
+/// Reads the same types from code of one style. Every field must have its place, as sure.
+fn all_sure(style: Style) -> (Vec<Class>, ProgramTypes) {
+    let classes = classes(&mut Dice(6), 40);
+    let read = from_code(6, &classes, style).read();
+    let of = all(&classes);
+    assert_eq!(right(&classes, &read), (of, of));
+    (classes, read)
+}
+
+#[test]
+fn a_size_can_be_zero_and_a_number() {
+    let (classes, read) = all_sure(Style {
+        size_from_zero: true,
+        ..Style::default()
+    });
+    assert_eq!(read.types.len(), classes.len());
+    assert!(read.types.iter().all(|t| t.size.is_some()));
+}
+
+#[test]
+fn names_that_all_start_behind_the_same_letters_are_whole() {
+    let (_, read) = all_sure(Style {
+        front: true,
+        ..Style::default()
+    });
+    let mut members = read.types.iter().flat_map(|t| &t.members);
+    assert!(members.all(|m| m.doubt.is_none() && !m.name.starts_with("m_")));
+}
+
+#[test]
+fn a_name_that_is_taken_up_twice_does_not_hide_whose_the_text_is() {
+    let (_, read) = all_sure(Style {
+        twice: true,
+        ..Style::default()
+    });
+    for m in read.types.iter().flat_map(|t| &t.members) {
+        assert_eq!(m.other_names, [format!("m_{}", m.name)]);
+    }
+}
+
+#[test]
+fn a_function_with_a_lot_of_stack_keeps_its_arguments() {
+    let (classes, read) = all_sure(Style {
+        large: true,
+        ..Style::default()
+    });
+    assert_eq!(read.types.len(), classes.len());
+}
+
+#[test]
+fn a_name_of_which_nothing_is_left_is_a_lead() {
+    let classes = classes(&mut Dice(8), 40);
+    let style = Style {
+        short: true,
+        ..Style::default()
+    };
+    let read = from_code(8, &classes, style).read();
+    let mut doubts = 0;
+    for t in &read.types {
+        let class = classes.iter().find(|c| Some(&c.name) == t.name.as_ref());
+        for m in &t.members {
+            let field = class.unwrap().fields.iter().find(|f| f.name == m.name);
+            // The text that was found is not the name, and the member says so.
+            let known = field.is_some_and(|f| Some(f.offset) == m.offset);
+            assert_eq!(m.grade == Grade::Sure, known, "{m:?}");
+            doubts += usize::from(m.doubt == Some(Doubt::Name));
+        }
+    }
+    assert!(doubts > 20, "{doubts}");
+}
+
+#[test]
+fn a_call_through_a_class_table_ties_a_type_to_its_kind() {
+    let (classes, read) = all_sure(Style {
+        kinds: true,
+        ..Style::default()
+    });
+    for t in &read.types {
+        let class = classes.iter().find(|c| Some(&c.name) == t.name.as_ref());
+        for (m, f) in t.members.iter().zip(&class.unwrap().fields) {
+            assert_eq!(m.kind.as_ref(), Some(&classes[f.kind].name));
+        }
+    }
 }
 
 #[test]
@@ -904,4 +1116,192 @@ fn a_function_that_many_rows_share_has_none_of_their_names() {
     let file = p.file();
     let image = PeImage::from_file_bytes(&file).unwrap();
     assert_eq!(read_tables(&image).functions, []);
+}
+
+/// Tables of a name and a function each. In some the name stands first, in others the function.
+#[test]
+fn the_function_can_stand_on_either_side_of_its_name() {
+    let mut p = Program::new();
+    let (mut tables, mut rows_of) = (Vec::new(), HashMap::new());
+    for table in 0..24_u32 {
+        let mut rows = Vec::new();
+        for n in 0..6 {
+            let text = format!("doThing{table}Of{n}");
+            let name = p.tables.text(&text);
+            let code = p.function(&[0xB8, n, table as u8, 0, 0, 0xC3]);
+            rows.extend(if table % 3 == 0 {
+                [pointer(name), pointer(code)].concat()
+            } else {
+                [pointer(code), pointer(name)].concat()
+            });
+            rows_of.insert(text, (code, 16 * u32::from(n)));
+        }
+        rows.extend([0; 16]);
+        tables.push(rows);
+    }
+    let mut starts = Vec::new();
+    for rows in tables {
+        let at = p.data.put(64, &rows);
+        p.tables.put(8, &pointer(at));
+        starts.push(at);
+    }
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions.len(), rows_of.len());
+    for f in &read.functions {
+        let (code, row) = rows_of[&f.name];
+        assert_eq!(f.code, code, "{}", f.name);
+        assert!(starts.contains(&(f.at - row)), "{}", f.name);
+    }
+    for t in &read.function_tables {
+        assert!(starts.contains(&t.start) && t.pointed);
+        assert_eq!((t.step, t.rows, t.name + t.target), (16, 6, 8));
+    }
+    assert_eq!(read.function_tables.len(), starts.len());
+}
+
+/// In most tables the function stands first. Right before one whose names stand first ends a
+/// list of functions. Something points at its last one too, so that a row could start there.
+#[test]
+fn a_function_of_the_list_beside_a_table_is_none_of_its_own() {
+    let dice = &mut Dice(3);
+    let mut p = Program::new();
+    let (mut tables, mut code_of) = (Vec::new(), HashMap::new());
+    for table in 0..36_u32 {
+        let mut rows = Vec::new();
+        let make = |p: &mut Program, n: u8| p.function(&[0xB8, n, table as u8, 0, 0, 0xC3]);
+        let beside = table % 3 == 0;
+        for n in 0..if beside { 5 } else { 0 } {
+            rows.extend(pointer(make(&mut p, 100 + n)));
+        }
+        for n in 0..5 + dice.roll(20) as u8 {
+            let text = format!("doThing{table}Of{n}");
+            let code = make(&mut p, n);
+            let name = p.tables.text(&text);
+            rows.extend(if beside {
+                [pointer(name), pointer(code)].concat()
+            } else {
+                [pointer(code), pointer(name)].concat()
+            });
+            code_of.insert(text, code);
+        }
+        rows.extend([0; 16]);
+        tables.push((beside, rows));
+    }
+    for (beside, rows) in tables {
+        let at = p.data.put(64, &rows);
+        p.tables.put(8, &pointer(at));
+        if beside {
+            p.tables.put(8, &pointer(at + 32));
+            p.tables.put(8, &pointer(at + 40));
+        }
+    }
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions.len(), code_of.len());
+    assert!(read.functions.iter().all(|f| f.code == code_of[&f.name]));
+}
+
+/// Rows of numbers, a function, an explanation and a name. Behind the last row stands another
+/// table, with a function just as far from it.
+#[test]
+fn a_function_one_row_further_belongs_to_the_next_name() {
+    let mut p = Program::new();
+    let mut code_of = HashMap::new();
+    let mut rows = Vec::new();
+    for n in 0..9_u8 {
+        let code = p.function(&[0xB8, n, 0, 0, 0, 0xC3]);
+        let text = p.tables.text(&format!("What {n} of these is good for"));
+        let name = format!("purpose{n}");
+        rows.extend(u64::from(n + 1).to_le_bytes());
+        rows.extend([0; 8]);
+        rows.extend([pointer(code), pointer(text)].concat());
+        rows.extend(pointer(p.tables.text(&name)));
+        rows.extend([0; 8]);
+        code_of.insert(name, code);
+    }
+    let other = p.tables.text("Another table begins here");
+    let code = p.function(&[0xB8, 99, 0, 0, 0, 0xC3]);
+    rows.extend([pointer(other), [0; 8], pointer(code), [0; 8]].concat());
+    // The program only looks for names, so nothing points to the start of the table.
+    let at = p.data.put(64, &rows);
+    p.tables.put(8, &pointer(at + 32));
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions.len(), code_of.len());
+    for f in &read.functions {
+        assert_eq!(f.code, code_of[&f.name], "{}", f.name);
+    }
+}
+
+/// A function stands before the first name and one behind the last, and nothing tells which
+/// of them the table has to do without.
+#[test]
+fn a_table_that_can_be_read_in_two_ways_names_nothing() {
+    let mut p = Program::new();
+    let mut rows = pointer(p.function(&[0xB8, 99, 0, 0, 0, 0xC3])).to_vec();
+    for n in 0..9_u8 {
+        rows.extend(pointer(p.tables.text(&format!("doThing{n}"))));
+        rows.extend(pointer(p.function(&[0xB8, n, 0, 0, 0, 0xC3])));
+    }
+    rows.extend([0; 16]);
+    p.data.put(8, &[0; 8]);
+    p.data.put(8, &rows);
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions, []);
+}
+
+/// Each row starts with a short text of its own and points to the next row. That pointer leads
+/// to a text, but it is the text of the next row.
+#[test]
+fn a_chain_of_rows_does_not_name_functions() {
+    let mut p = Program::new();
+    let mut rows = Vec::new();
+    for n in 0..12_u8 {
+        rows.extend([b'k', b'i', b'n', b'a' + n, 0, 0, 0, 0]);
+        rows.extend(pointer(p.function(&[0xB8, n, 0, 0, 0, 0xC3])));
+        rows.extend(pointer(p.function(&[0xB8, n, 1, 0, 0, 0xC3])));
+        rows.extend([0; 8]);
+    }
+    let start = p.data.next(64);
+    for n in 0..11_u32 {
+        let at = 32 * n as usize + 24;
+        rows[at..at + 8].copy_from_slice(&pointer(start + 32 * (n + 1)));
+    }
+    let at = p.data.put(64, &rows);
+    assert_eq!(at, start);
+    p.tables.put(8, &pointer(at));
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions, []);
+}
+
+/// Some names hold a sign that names do not have, so the table is read in parts. Around each part
+/// stands a function on both sides.
+#[test]
+fn a_table_with_unreadable_names_keeps_its_order() {
+    let mut p = Program::new();
+    let mut code_of = HashMap::new();
+    let mut rows = pointer(p.function(&[0xB8, 99, 0, 0, 0, 0xC3])).to_vec();
+    rows.extend([0; 8]);
+    for n in 0..30_u8 {
+        let name = if n % 11 == 0 {
+            format!("Black&White{n}")
+        } else {
+            format!("Effect{n}")
+        };
+        let code = p.function(&[0xB8, n, 0, 0, 0, 0xC3]);
+        rows.extend([pointer(p.tables.text(&name)), pointer(code)].concat());
+        code_of.insert(name, code);
+    }
+    rows.extend([0; 8]);
+    rows.extend(pointer(p.function(&[0xB8, 98, 0, 0, 0, 0xC3])));
+    p.data.put(16, &rows);
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions.len(), 27);
+    for f in &read.functions {
+        assert_eq!(f.code, code_of[&f.name], "{}", f.name);
+    }
 }
