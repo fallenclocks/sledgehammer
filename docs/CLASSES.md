@@ -98,7 +98,7 @@ The last kind of code in the list above was the reason for the 91%. With a rule 
 
 **The class list**, on ONNX Runtime and the shader compiler with that rule: the class of an argument is right in 99% of the `sure` statements, size and parent in nearly all of 1,820. The place of a `sure` member is right in 99%, place, width and kind together in 94%.
 
-**Time and memory**, one processor core: 0 A.D. with 12,353 functions 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB. A large game with 240,000 functions should take about two minutes. That is an estimate.
+**Time and memory.** 0 A.D. with 12,353 functions takes 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB, OpenCV with 91,257 functions 18 seconds and 535 MB. By that a large game with 240,000 functions takes one to two minutes. That is an estimate.
 
 ## Limits
 
