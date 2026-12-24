@@ -1,6 +1,10 @@
 use super::*;
 use sledgehammer_discover::goals_ops::{validate_focus_question, GoalWorkspace};
 
+/// Why no goal can be focused in a program that is packed or encrypted.
+const CODE_CLOSED: &str = "The program's code is packed or encrypted on disk, so no goal can be \
+     focused in it. The project was written. Work from data files, saves and what the game shows.";
+
 impl ReadyGame {
     /// Digest of the executable and bounded companion selection.
     #[must_use]
@@ -119,12 +123,13 @@ impl ReadyGame {
         validate_focus_question(question)?;
         self.require_active()?;
         self.check_current()?;
+        if !self.recon.opaque_ranges.is_empty() || !self.recon.identify.code.readable_on_disk {
+            return Err(CODE_CLOSED.into());
+        }
         if (!allow_local_context && !workspace.redact())
             || workspace.project_dir() != self.mission.game.project
             || workspace.build() != self.recon.exe_sha256
             || workspace.revision() != self.revision
-            || !self.recon.opaque_ranges.is_empty()
-            || !self.recon.identify.code.readable_on_disk
         {
             return Err("Focus unavailable for this workspace.".into());
         }

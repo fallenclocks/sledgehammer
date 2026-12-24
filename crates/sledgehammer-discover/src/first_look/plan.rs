@@ -70,11 +70,26 @@ pub(super) fn plan(found: &FirstLook) -> Vec<Step> {
             "docs/ARCHITECTURE.md, the safety gate".into(),
         );
     }
+    if closed(found) {
+        plan.files(
+            "Leave the code alone and work from data, saves and what the game shows",
+            "the program is packed or encrypted on disk, and Sledgehammer does not get around \
+             that"
+                .into(),
+            "No command. The steps below need no code".into(),
+        );
+    }
     data(found, &mut plan, &command);
     names(found, &mut plan, &command);
     code(found, &mut plan, &command);
     running(found, &mut plan);
     plan.0
+}
+
+fn closed(found: &FirstLook) -> bool {
+    found
+        .home_module()
+        .is_some_and(|m| m.code == Code::Scrambled)
 }
 
 /// The file with SQLite in it, best one whose functions are known.
@@ -99,19 +114,30 @@ fn data(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str) 
     let scripts: usize = found.script_files.values().sum();
     if scripts > 0 {
         plan.files(
-            "Read the open script files",
+            "Read the script files",
             format!(
                 "{} ({})",
                 some(scripts, "script file"),
                 list(&found.script_files)
             ),
-            "They say what the game's own functions are called, unless they belong to a library"
+            "They say what the game's own functions are called, unless they belong to a library. \
+             Compiled ones need a decompiler"
                 .into(),
         );
     }
 }
 
 fn names(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str) -> String) {
+    if let Some(map) = found.type_maps.first() {
+        plan.files(
+            "Read the map of its types that the game ships",
+            format!(
+                "{} for people who write mods",
+                some(found.type_maps.len(), "file")
+            ),
+            found.root.join(map).display().to_string(),
+        );
+    }
     if let Some(unity) = &found.il2cpp {
         plan.files(
             "Read the names of the Unity game",
@@ -140,7 +166,7 @@ fn names(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str)
             plan.files(
                 "Ask which code uses a field",
                 "the list of types and readable code can be joined".into(),
-                command("who-uses", &m.path, " --member <Type.field>"),
+                command("who-uses", &m.path, " --member \"<Type.field>\""),
             );
         }
     }
@@ -248,18 +274,7 @@ fn running(found: &FirstLook, plan: &mut Plan) {
             "packs/README.md. Pass your copy of the pack with --pack".into(),
         );
     }
-    let closed = found
-        .home_module()
-        .is_some_and(|m| m.code == Code::Scrambled);
-    if closed {
-        plan.game(
-            "Decide whether a person reads the code from the running game",
-            "the program is packed or encrypted on disk, so its file says nothing about its \
-             code. Autopilot never does this, and nothing here unpacks the file"
-                .into(),
-            "skills/sledgehammer/reference.md, the opt-in harvest".into(),
-        );
-    }
+    let closed = closed(found);
     let listed = found.own().any(|m| m.sure_fields >= REAL_TYPE_LIST);
     // Protected code stays closed, so no step here calls it.
     if !listed && !closed {
@@ -285,7 +300,7 @@ fn running(found: &FirstLook, plan: &mut Plan) {
             plan.game(
                 "Mark numbers in a copy of a save",
                 format!("the save is {}: {why}{named}", save.look.kind),
-                "sledgehammer-discover goals watch marked (docs/MARKED-SAVES.md)".into(),
+                "docs/MARKED-SAVES.md, the command `goals watch marked`".into(),
             );
         }
     }
@@ -293,7 +308,7 @@ fn running(found: &FirstLook, plan: &mut Plan) {
         plan.game(
             "Call the game's functions in a frozen copy",
             "it needs nothing but two or three numbers from the screen".into(),
-            format!("sledgehammer-discover frozen --process {process} --number health=<n>"),
+            format!("sledgehammer-discover frozen --process {process} --number \"health=<n>\""),
         );
     }
 }
@@ -313,14 +328,15 @@ fn some(count: usize, what: &str) -> String {
 
 /// Says that other files have the same.
 fn also(found: &FirstLook, best: &Module, has: impl Fn(&Module) -> bool) -> String {
-    match found
-        .own()
-        .filter(|m| m.path != best.path && has(m))
-        .count()
-    {
+    let more = found.own().filter(|m| m.path != best.path && has(m));
+    let mut out = match more.count() {
         0 => String::new(),
         n => format!(", and {} like it", some(n, "more file")),
+    };
+    if best.path != found.home {
+        out.push_str(". They are not in the file with the game's code, so they can be a library's");
     }
+    out
 }
 
 fn list(counts: &std::collections::BTreeMap<String, usize>) -> String {

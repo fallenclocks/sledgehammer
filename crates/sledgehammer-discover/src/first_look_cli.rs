@@ -97,7 +97,15 @@ pub(crate) fn run_first_look(args: &[String]) -> Result<ExitCode, String> {
     let found = look(&request.root, &request.options, &|line| {
         eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f32());
     })
-    .map_err(|e| format!("first-look: {e}"))?;
+    .map_err(|e| {
+        // What follows the first line are names of files.
+        let shown = if request.counts {
+            e.lines().next().unwrap_or("").trim_end_matches(':')
+        } else {
+            &e
+        };
+        format!("first-look: {shown}")
+    })?;
     if let Some(out) = &request.out {
         super::write_pretty_json_atomic(out, &found)?;
     }
@@ -143,6 +151,7 @@ fn summary(found: &FirstLook, bare: bool) -> String {
     );
     say("Database", database(found));
     say("Type list", types(found));
+    say("Type maps", some_files(found.type_maps.len()));
     say("Function names", functions(found));
     say("Scripts", scripts(found));
     say("Save", save(found, bare));
@@ -246,6 +255,13 @@ fn functions(found: &FirstLook) -> String {
     )
 }
 
+fn some_files(count: usize) -> String {
+    match count {
+        0 => "none shipped".into(),
+        n => format!("{n} shipped for people who write mods"),
+    }
+}
+
 fn scripts(found: &FirstLook) -> String {
     let mut systems: Vec<&str> = found
         .modules
@@ -260,7 +276,7 @@ fn scripts(found: &FirstLook) -> String {
         systems.join(", ")
     };
     let files = counted(&found.script_files);
-    format!("{systems}; open script files: {files}")
+    format!("{systems}; script files: {files}")
 }
 
 fn save(found: &FirstLook, bare: bool) -> String {

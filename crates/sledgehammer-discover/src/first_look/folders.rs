@@ -1,6 +1,6 @@
 //! Where a game keeps its saves, guessed from its names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,6 +10,8 @@ const DEPTH: usize = 5;
 const ENTRIES: usize = 20_000;
 /// Smaller files are settings or marks.
 const MIN_SAVE: u64 = 1024;
+/// A file this many times smaller than the largest save is none.
+const TOO_SMALL: u64 = 10;
 
 /// The folders of a user in which games keep saves, those that exist.
 #[must_use]
@@ -38,6 +40,17 @@ pub(super) fn plain(name: &str) -> String {
         .collect()
 }
 
+/// Folders of programs that keep something for many games, but no saves.
+const NO_PUBLISHERS: [&str; 7] = [
+    "vortex",
+    "modorganizer",
+    "nexusmods",
+    "crashdumps",
+    "nvidia",
+    "temp",
+    "packages",
+];
+
 /// The newest save of a game in the folders of a user: in a folder with one of `names`, at the
 /// top or inside a folder of the publisher.
 pub(super) fn newest_save(folders: &[PathBuf], names: &BTreeSet<String>) -> Option<PathBuf> {
@@ -49,24 +62,25 @@ pub(super) fn newest_save(folders: &[PathBuf], names: &BTreeSet<String>) -> Opti
     let mut roots = BTreeSet::new();
     for folder in folders {
         for one in inside(folder).filter(|p| p.is_dir()) {
+            let name = one.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if ours(&one) {
                 roots.insert(one);
-            } else {
+            } else if !NO_PUBLISHERS.contains(&plain(name).as_str()) {
                 roots.extend(inside(&one).filter(|p| ours(p) && p.is_dir()));
             }
         }
     }
     let mut left = ENTRIES;
-    let newest = roots
-        .iter()
-        .filter_map(|root| newest_below(root, &mut left))
-        .max_by_key(|(sure, time, _)| (*sure, *time));
-    newest.map(|(_, _, path)| path)
+    let mut found = Vec::new();
+    for root in &roots {
+        found.extend(files_below(root, &mut left));
+    }
+    choose(found)
 }
 
 /// The newest save in a folder or below it, whatever the folder is called.
 pub(super) fn newest_in(folder: &Path) -> Option<PathBuf> {
-    newest_below(folder, &mut { ENTRIES }).map(|(_, _, path)| path)
+    choose(files_below(folder, &mut { ENTRIES }))
 }
 
 fn inside(folder: &Path) -> impl Iterator<Item = PathBuf> {
@@ -79,14 +93,43 @@ fn inside(folder: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|e| e.path())
 }
 
-/// Whether the path says that it is a save, its time, and the path.
-fn newest_below(root: &Path, left: &mut usize) -> Option<(bool, SystemTime, PathBuf)> {
-    let mut best: Option<(bool, SystemTime, PathBuf)> = None;
+/// How well a file fits a save, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// Something that games keep beside their saves, such as settings or a list of the saves.
+    Beside,
+    Unknown,
+    /// One of several files whose paths differ only in their numbers.
+    Numbered,
+    /// Its path says that it is a save.
+    Named,
+}
+
+struct Found {
+    path: PathBuf,
+    fit: Fit,
+    size: u64,
+    time: SystemTime,
+}
+
+/// The newest among the files that fit best. A file far smaller than the largest of them is a
+/// mark or a list, however new it is.
+fn choose(mut found: Vec<Found>) -> Option<PathBuf> {
+    let best = found.iter().map(|f| f.fit).max()?;
+    found.retain(|f| f.fit == best);
+    let largest = found.iter().map(|f| f.size).max()?;
+    found.retain(|f| f.size >= largest / TOO_SMALL);
+    found.into_iter().max_by_key(|f| f.time).map(|f| f.path)
+}
+
+fn files_below(root: &Path, left: &mut usize) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut alike: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut open = vec![(root.to_path_buf(), 0)];
     while let Some((folder, depth)) = open.pop() {
         for path in inside(&folder) {
             if *left == 0 {
-                return best;
+                break;
             }
             *left -= 1;
             if path.is_dir() {
@@ -99,20 +142,66 @@ fn newest_below(root: &Path, left: &mut usize) -> Option<(bool, SystemTime, Path
             if meta.len() < MIN_SAVE || never_a_save(&path) {
                 continue;
             }
-            let says = says_save(path.strip_prefix(root).unwrap_or(&path));
-            let time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|b| (says, time) > (b.0, b.1)) {
-                best = Some((says, time, path));
+            let below = path.strip_prefix(root).unwrap_or(&path);
+            let fit = if beside_saves(&path) {
+                Fit::Beside
+            } else if says_save(below) {
+                Fit::Named
+            } else {
+                Fit::Unknown
+            };
+            let pattern = without_numbers(&below.to_string_lossy());
+            alike.entry(pattern).or_default().push(out.len());
+            out.push(Found {
+                fit,
+                size: meta.len(),
+                time: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                path,
+            });
+        }
+    }
+    for group in alike.values().filter(|g| g.len() > 1) {
+        for &one in group {
+            if out[one].fit == Fit::Unknown {
+                out[one].fit = Fit::Numbered;
             }
         }
     }
-    best
+    out
+}
+
+/// The text with each number in it as one mark.
+fn without_numbers(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('#') {
+            out.push('#');
+        }
+    }
+    out
 }
 
 fn says_save(path: &Path) -> bool {
     let text = path.to_string_lossy().to_ascii_lowercase();
     // `saved` alone is where one engine puts everything it writes.
     text.replace("saved", "").contains("sav") || text.contains("slot")
+}
+
+/// Whether the name is one that games give to what lies beside their saves.
+fn beside_saves(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_ascii_lowercase();
+    [
+        "setting", "config", "option", "cloud", "meta", "header", "index", "backup", "manifest",
+        "thumb", "input", "graphics",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+        || [".bak", ".json", ".xml", ".old", ".tmp"]
+            .iter()
+            .any(|end| name.ends_with(end))
 }
 
 fn never_a_save(path: &Path) -> bool {
@@ -138,6 +227,16 @@ fn never_a_save(path: &Path) -> bool {
         "mp4",
         "etl",
         "lnk",
+        // Scripts and archives of mods, which a mod can name after saves.
+        "lua",
+        "reds",
+        "ws",
+        "js",
+        "py",
+        "zip",
+        "7z",
+        "rar",
+        "md",
     ]
     .iter()
     .any(|e| ending.eq_ignore_ascii_case(e))
@@ -163,5 +262,52 @@ mod tests {
         assert_eq!(newest_in(&game), Some(save));
         let other = BTreeSet::from(["othergame".to_owned()]);
         assert_eq!(newest_save(&folders, &other), None);
+    }
+
+    /// Writes files, the last one newest, and gives back which one is chosen.
+    fn chosen(files: &[(&str, usize)]) -> String {
+        let user = tempfile::tempdir().unwrap();
+        for (age, (path, size)) in files.iter().rev().enumerate() {
+            let path = user.path().join("My Game").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![1; *size]).unwrap();
+            let time = SystemTime::now() - std::time::Duration::from_secs(age as u64 * 60);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        let names = BTreeSet::from(["mygame".to_owned()]);
+        let found = newest_save(&[user.path().to_path_buf()], &names).unwrap();
+        let below = found.strip_prefix(user.path().join("My Game")).unwrap();
+        below.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn what_lies_beside_the_saves_is_not_taken_for_one() {
+        // Numbered files without an ending, beside settings that say "save".
+        let numbered = [
+            ("Profiles/a1/GAME30000", 9000),
+            ("Profiles/a1/GAME30001", 9000),
+            ("Profiles/a1/notes", 9000),
+            ("Profiles/a1/cloudsavedata.dat", 9000),
+        ];
+        assert_eq!(chosen(&numbered), "Profiles/a1/GAME30001");
+        // A small list of the saves that says so, and one that does not.
+        let lists = [
+            ("Saved/SaveGames/one.sav", 90_000),
+            ("Saved/SaveGames/two.sav", 80_000),
+            ("Saved/SaveGames/saves_meta.sav", 80_000),
+            ("Saved/SaveGames/all.sav", 2000),
+        ];
+        assert_eq!(chosen(&lists), "Saved/SaveGames/two.sav");
+    }
+
+    #[test]
+    fn the_folder_of_a_mod_manager_is_no_publisher() {
+        let user = tempfile::tempdir().unwrap();
+        let mods = user.path().join("Vortex").join("mygame").join("saves");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("one.sav"), vec![1; 2000]).unwrap();
+        let names = BTreeSet::from(["mygame".to_owned()]);
+        assert_eq!(newest_save(&[user.path().to_path_buf()], &names), None);
     }
 }

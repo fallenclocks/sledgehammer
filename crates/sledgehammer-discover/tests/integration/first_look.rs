@@ -105,3 +105,46 @@ fn an_unclear_question_is_refused_in_a_few_lines() {
     assert!(text.contains("no eligible x64 EXE found"), "{text}");
     assert!(text.lines().count() < 8, "{text}");
 }
+
+#[test]
+fn the_largest_of_several_programs_is_taken_only_when_it_is_far_larger() {
+    let program = |size: usize| {
+        let mut file = PeBuilder::new()
+            .section(".text", SCN_CODE, vec![0xC3; 64])
+            .build_file();
+        file.resize(size, 0);
+        file
+    };
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "one.exe", &program(100_000));
+    put(dir.path(), "two.exe", &program(9000));
+    let clear = first_look(dir.path(), &["--no-save", "--json"]);
+    let report: Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(report["main"], "one.exe");
+
+    put(dir.path(), "two.exe", &program(90_000));
+    let unclear = first_look(dir.path(), &["--no-save", "--counts"]);
+    assert!(!unclear.status.success());
+    let text = String::from_utf8(unclear.stderr).unwrap();
+    assert!(
+        text.contains("--exe") && !text.contains("one.exe"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_map_of_types_that_the_game_ships_comes_early_and_no_command_breaks_a_shell() {
+    let dir = game_of_libraries();
+    put(dir.path(), "Hidden/mods/types.usmap", b"x");
+    let done = first_look(dir.path(), &["--no-save", "--json"]);
+    let report: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(report["type_maps"].as_array().unwrap().len(), 1);
+    let plan = report["plan"].as_array().unwrap();
+    let how = |s: &Value| s["how"].as_str().unwrap().to_owned();
+    assert!(plan.iter().any(|s| how(s).ends_with("types.usmap")));
+    for step in plan {
+        // Outside quotes, PowerShell takes `<` for an operator.
+        let outside: String = how(step).split('"').step_by(2).collect();
+        assert!(!outside.contains('<'), "{step}");
+    }
+}

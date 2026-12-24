@@ -37,6 +37,8 @@ const NO_STARTER: usize = 5_000;
 /// Fewest functions of a library that can hold a game, and how many times those of the starter.
 const GAME_LIBRARY: usize = 1_000;
 const TIMES_STARTER: usize = 5;
+/// How many times larger than the next one a program must be to be taken for the main one.
+const TIMES_NEXT: u64 = 4;
 /// Files whose first bytes are read in the search for databases.
 const HEADERS_READ: usize = 100_000;
 /// Most paths that one list of the report holds.
@@ -99,7 +101,9 @@ pub struct FirstLook {
     pub anti_cheat: Vec<PathBuf>,
     /// Files that begin like an SQLite database.
     pub databases: Vec<PathBuf>,
-    /// Script files that lie open, by their ending.
+    /// Maps of the game's types that lie in the folder, made for people who write mods.
+    pub type_maps: Vec<PathBuf>,
+    /// Script files that lie in the folder, by their ending. Some are compiled.
     pub script_files: BTreeMap<String, usize>,
     /// Data files that lie open as text, by their ending.
     pub text_files: BTreeMap<String, usize>,
@@ -162,7 +166,7 @@ pub fn look(root: &Path, options: &Options, tell: &dyn Fn(String)) -> Result<Fir
     // `scan` leaves out an output folder. Name one that does not exist.
     let entries = inventory::scan(&root, &root.join(".sledgehammer-first-look-none"))?;
     tell(format!("{} files", entries.len()));
-    let main = main_program(&root, &entries, options.exe.as_deref())?;
+    let main = main_program(&root, &entries, options.exe.as_deref(), tell)?;
     let home = home(&root, &entries, &main);
     let (modules, modules_left_out) = modules(&root, &entries, &main, &home, options.time, tell);
     if !modules.iter().any(|m| m.path == main) {
@@ -174,6 +178,7 @@ pub fn look(root: &Path, options: &Options, tell: &dyn Fn(String)) -> Result<Fir
         live_refused: None,
         anti_cheat: anti_cheat(&entries),
         databases: databases(&root, &entries),
+        type_maps: type_maps(&entries),
         script_files: endings(&entries, SCRIPTS),
         text_files: endings(&entries, TEXTS),
         archives: endings(&entries, ARCHIVES),
@@ -194,8 +199,24 @@ pub fn look(root: &Path, options: &Options, tell: &dyn Fn(String)) -> Result<Fir
     Ok(found)
 }
 
-fn main_program(root: &Path, entries: &[Entry], exe: Option<&Path>) -> Result<PathBuf, String> {
-    let choice = inventory::game_selection(root, entries, exe)?;
+fn main_program(
+    root: &Path,
+    entries: &[Entry],
+    exe: Option<&Path>,
+    tell: &dyn Fn(String),
+) -> Result<PathBuf, String> {
+    let mut choice = inventory::game_selection(root, entries, exe)?;
+    if choice.selected.is_none() {
+        // A game's program is large, and its launchers and helpers are small.
+        let mut by_size: Vec<_> = choice.candidates.iter().collect();
+        by_size.sort_by_key(|c| std::cmp::Reverse(c.size));
+        if let [largest, next, ..] = by_size.as_slice() {
+            if largest.size >= next.size.saturating_mul(TIMES_NEXT) {
+                tell("several programs, took the largest by far. --exe names another".into());
+                choice.selected = Some(largest.path.clone());
+            }
+        }
+    }
     choice.selected.ok_or_else(|| {
         let some: Vec<String> = choice
             .candidates
@@ -288,8 +309,24 @@ fn modules(
 }
 
 const SCRIPTS: &[&str] = &[
-    "lua", "luac", "nut", "as", "py", "js", "ws", "reds", "psc", "pex", "gsc", "csc", "gd", "wren",
-    "cs", "wasm", "ink",
+    "lua",
+    "luac",
+    "nut",
+    "as",
+    "py",
+    "js",
+    "ws",
+    "reds",
+    "psc",
+    "pex",
+    "gsc",
+    "csc",
+    "gd",
+    "wren",
+    "cs",
+    "wasm",
+    "ink",
+    "redscripts",
 ];
 const TEXTS: &[&str] = &[
     "json", "xml", "csv", "yaml", "yml", "toml", "ini", "cfg", "txt",
@@ -313,6 +350,19 @@ fn endings(entries: &[Entry], wanted: &[&str]) -> BTreeMap<String, usize> {
         }
     }
     out
+}
+
+fn type_maps(entries: &[Entry]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .map(|e| &e.path)
+        .filter(|p| {
+            let stem = p.file_stem().unwrap_or_default();
+            ending(p) == "usmap" || (ending(p) == "zip" && stem.eq_ignore_ascii_case("headers"))
+        })
+        .take(LISTED)
+        .cloned()
+        .collect()
 }
 
 fn anti_cheat(entries: &[Entry]) -> Vec<PathBuf> {
