@@ -127,7 +127,7 @@ fn live(w: &World<'_>, r: &Registry, tags: &[Tag], save: &[u8], holder: Option<u
 #[derive(Clone, Copy, PartialEq)]
 enum Is { Nothing, Place, Object(u64), Name(u32), ListName }
 
-pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Option<&str>, own: Option<&str>, members: &[Member], out: &str) {
+pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Option<&str>, own: Option<&str>, texts: Option<&str>, members: &[Member], out: &str) {
     let t0 = std::time::Instant::now(); let holder = holder(w, r); let mut f = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
     // the traced save: a label per byte, and the places behind each label
     let text = std::fs::read_to_string(saved).unwrap(); let mut lines = text.lines(); let mut labels: Vec<u64> = vec![0; save.len()]; let mut sets: HashMap<u64, Vec<u64>> = HashMap::new(); let hx = |s: &str| u64::from_str_radix(s, 16).unwrap();
@@ -155,6 +155,9 @@ pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Optio
     // names that the save writes itself: values with a name, or 8 bytes that are the hash of a name in the type list
     let tags = own.map(tags).unwrap_or_default(); let mut tag: Vec<u32> = vec![0; save.len()]; for (i, t) in tags.iter().enumerate() { tag[t.offset..t.offset + t.len].fill(i as u32 + 1) }
     let mut written: BTreeMap<usize, &str> = BTreeMap::new(); let mut i = 0; while i + 8 <= save.len() { let h = u64::from_le_bytes(save[i..i + 8].try_into().unwrap()); if let Some(n) = r.hashes.get(&h) { written.insert(i, n); i += 8 } else { i += 1 } }
+    // any other text whose hash stands in the save is a label too
+    let mut word = vec![false; save.len()]; let mut more: HashSet<u64> = r.hashes.keys().copied().collect(); if let Some(p) = texts { more.extend(String::from_utf8_lossy(&std::fs::read(p).unwrap()).lines().filter_map(|l| u64::from_str_radix(l.split('\t').next()?, 16).ok()).filter(|h| *h > 1 << 40)) }
+    let mut i = 0; while i + 8 <= save.len() { if more.contains(&u64::from_le_bytes(save[i..i + 8].try_into().unwrap())) { word[i..i + 8].fill(true); i += 8 } else { i += 1 } }
     let kinds: HashSet<&str> = r.kinds.values().map(|k| k.name.as_str()).collect(); let last = |n: &str| n.rsplit('.').next().unwrap().split('[').next().unwrap().to_string();
     let mut i = 0; let mut near = [0usize; 3]; let mut both = [0usize; 2]; let mut per_type: HashMap<u64, usize> = HashMap::new();
     while i < save.len() {
@@ -169,8 +172,8 @@ pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Optio
     }
     println!("{} places of the save hold the hash of a name in the type list; before a value that the live object names: {} say the same, {} another, {} have none near", written.len(), near[0], near[1], near[2]);
     if !tags.is_empty() { println!("{} values have a name in the save itself; where the live object has one too: {} the same, {} another", tags.len(), both[0], both[1]) }
-    let row = |name: &str, a: usize, n: usize| { let mut c = [0usize; 7]; for k in a..a + n { let x = match is[k].0 { Is::Name(_) => 0, _ if tag[k] != 0 => 1, Is::ListName => 2, Is::Object(_) => 3, Is::Place => 4, Is::Nothing => 5 }; c[x] += 1 } let p = |k: usize| 100.0 * c[k] as f64 / n.max(1) as f64;
-        println!("  {name:32} {n:9} bytes: live field {:5.1}%, named by the save {:5.1}%, a name itself {:5.1}%, type and offset {:5.1}%, only the place {:5.1}%, nothing {:5.1}%; {} names in it", p(0), p(1), p(2), p(3), p(4), p(5), written.range(a..a + n).count()) };
+    let row = |name: &str, a: usize, n: usize| { let mut c = [0usize; 7]; for k in a..a + n { let x = match is[k].0 { Is::Name(_) => 0, _ if tag[k] != 0 => 1, _ if word[k] => 2, Is::ListName => 2, Is::Object(_) => 3, Is::Place => 4, Is::Nothing => 5 }; c[x] += 1 } let p = |k: usize| 100.0 * c[k] as f64 / n.max(1) as f64;
+        println!("  {name:32} {n:9} bytes: live field {:5.1}%, named by the save {:5.1}%, a name written out {:5.1}%, type and offset {:5.1}%, only the place {:5.1}%, nothing {:5.1}%", p(0), p(1), p(2), p(3), p(4), p(5)) };
     row("all", 0, save.len());
     if let Some(p) = nodes { let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap(); let v = v.as_array().or_else(|| v["nodes"].as_array()).expect("a list of nodes"); let mut v: Vec<_> = v.iter().filter_map(|n| Some((n["size"].as_u64()? as usize, n["offset"].as_u64()? as usize, n["name"].as_str().unwrap_or("").to_string()))).collect(); if v.is_empty() { println!("  no nodes in that file: it needs a list of objects with name, offset, size") } v.sort_unstable(); v.reverse(); for (n, a, name) in v.iter().take(40) { row(name, *a, *n) } }
     let mut of_type: HashMap<u64, (usize, HashSet<u64>)> = HashMap::new(); for (i, x) in is.iter().enumerate() { if let (Is::Object(o), 0) = (x.0, tag[i]) { let e = of_type.entry(o).or_default(); e.0 += 1; e.1.insert(object(x.1).unwrap().1); } }

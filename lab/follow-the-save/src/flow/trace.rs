@@ -99,7 +99,7 @@ impl<'w> Trace<'w> {
     pub fn new(w: &'w World<'w>, follow: bool) -> Self {
         Self { space: Space::new(w), taint: follow.then(|| Taint::new(w)), os: Os::default(), fpu: Fpu::default(), decoded: vec![Instruction::default(); DECODED], sites: FastMap::default(), streams: false, by_buffer: false, buffers: Buffers::default(), given_up: Default::default(), max_away: 50_000_000, steps: 0, stopped: String::new(), until_open: false, calls: None, team: None, turn: 20_000_000, stack: (0, 0), away: None }
     }
-    pub fn clear(&mut self) { self.space.reset(); let (given, follow_files) = (std::mem::take(&mut self.os.given), self.os.follow_files); self.os = Os::default(); self.os.given = given; self.os.follow_files = follow_files; self.fpu = Fpu::default(); self.sites.clear(); self.buffers = Buffers::default(); self.given_up.clear(); self.stopped.clear(); self.steps = 0; }
+    pub fn clear(&mut self) { self.space.reset(); if let Some(t) = &mut self.taint { let (most, decisions) = (t.labels.most, t.decisions); *t = Taint::new(self.space.world()); t.labels.most = most; t.decisions = decisions; } let (given, follow_files) = (std::mem::take(&mut self.os.given), self.os.follow_files); self.os = Os::default(); self.os.given = given; self.os.follow_files = follow_files; self.fpu = Fpu::default(); self.sites.clear(); self.buffers = Buffers::default(); self.given_up.clear(); self.stopped.clear(); self.steps = 0; }
 
     fn fetch(&mut self, at: u64) -> Option<usize> {
         let slot = (at ^ at >> 16) as usize % DECODED;

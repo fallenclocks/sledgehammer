@@ -61,7 +61,7 @@ impl<'w> Taint<'w> {
     fn page(&self, p: u64, s: &Space<'_>) -> Box<[L; PAGE]> {
         let a = p * PAGE as u64;
         let mut b: Box<[L; PAGE]> = vec![0; PAGE].into_boxed_slice().try_into().unwrap();
-        if !s.is_scratch(a) { for (i, l) in b.iter_mut().enumerate() { *l = a + i as u64 } }
+        if !s.is_scratch(a) && a >> 47 == 0 { for (i, l) in b.iter_mut().enumerate() { *l = a + i as u64 } }
         b
     }
     fn place(&self, p: u64) -> u32 {
@@ -71,7 +71,7 @@ impl<'w> Taint<'w> {
     }
     pub fn get(&self, a: u64, s: &Space<'_>) -> L {
         match self.place(a / PAGE as u64) {
-            u32::MAX => if s.is_scratch(a) { 0 } else { a },
+            u32::MAX => if s.is_scratch(a) || a >> 47 != 0 { 0 } else { a },
             i => self.mem[i as usize].1[a as usize % PAGE],
         }
     }
