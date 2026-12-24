@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
+    Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register,
 };
 use sledgehammer_scan::{PeImage, Rva};
 
@@ -21,8 +21,6 @@ const SHADOW: i64 = 0x20;
 const STACK_ARGUMENTS: i64 = 10;
 /// Longest text read.
 const MAX_TEXT: usize = 2000;
-/// A string object keeps up to this many characters in itself.
-const SMALL_STRING: u64 = 15;
 /// Largest string object, in bytes.
 const STRING_OBJECT: i64 = 32;
 
@@ -168,10 +166,10 @@ pub(super) fn read_text(bytes: &[u8]) -> Option<String> {
         return ok.then(|| String::from_utf8_lossy(text).into_owned());
     }
     let mut out = String::new();
-    for pair in bytes.chunks_exact(2).take(MAX_TEXT / 2) {
-        match (pair[0], pair[1]) {
-            (0, 0) => return (out.len() >= 3).then_some(out),
-            (b, 0) if plain(b) => out.push(char::from(b)),
+    for &pair in bytes.as_chunks::<2>().0.iter().take(MAX_TEXT / 2) {
+        match pair {
+            [0, 0] => return (out.len() >= 3).then_some(out),
+            [b, 0] if plain(b) => out.push(char::from(b)),
             _ => return None,
         }
     }
@@ -181,8 +179,6 @@ pub(super) fn read_text(bytes: &[u8]) -> Option<String> {
 #[derive(Debug, Clone)]
 struct State {
     general: [Value; 16],
-    /// The low and the high half of each vector register.
-    vector: [(Value, Value); 16],
     /// What the function wrote to its stack: offset, value, width.
     slots: BTreeMap<i64, (Value, u8)>,
     /// String objects on the stack that were made from a known text.
@@ -200,13 +196,6 @@ fn general(r: Register) -> Option<usize> {
     (Register::RAX..=Register::R15)
         .contains(&r)
         .then(|| r as usize - Register::RAX as usize)
-}
-
-fn vector(r: Register) -> Option<usize> {
-    let r = r.full_register();
-    (Register::ZMM0..=Register::ZMM15)
-        .contains(&r)
-        .then(|| r as usize - Register::ZMM0 as usize)
 }
 
 /// Does any instruction point at a text? Most functions have none and need not be followed.
@@ -284,7 +273,6 @@ impl State {
         general[RSP] = Value::Stack(0);
         Self {
             general,
-            vector: [(Value::Unknown, Value::Unknown); 16],
             slots: BTreeMap::new(),
             strings: BTreeMap::new(),
         }
@@ -293,10 +281,7 @@ impl State {
     /// Keeps what is the same on another path. `true` when something was not.
     fn join(&mut self, new: &Self) -> bool {
         let mut changed = false;
-        let halves = self.vector.iter_mut().flat_map(|(low, high)| [low, high]);
-        let others = new.vector.iter().flat_map(|(low, high)| [low, high]);
-        let registers = self.general.iter_mut().zip(&new.general);
-        for (old, new) in registers.chain(halves.zip(others)) {
+        for (old, new) in self.general.iter_mut().zip(&new.general) {
             if old != new && *old != Value::Unknown {
                 *old = Value::Unknown;
                 changed = true;
@@ -335,20 +320,6 @@ impl State {
     fn put(&mut self, at: i64, value: Value, width: u8) {
         self.forget(at, at + i64::from(width));
         self.slots.insert(at, (value, width));
-    }
-
-    /// Characters that the code wrote to the stack as numbers.
-    fn spelled(&self, from: i64, length: i64) -> Option<String> {
-        let mut out = Vec::new();
-        while (out.len() as i64) < length {
-            let &(Value::Number(n), width) = self.slots.get(&(from + out.len() as i64))? else {
-                return None;
-            };
-            out.extend_from_slice(&n.to_le_bytes()[..usize::from(width.min(8))]);
-        }
-        out.truncate(length as usize);
-        let good = out.iter().all(|b| (0x20..0x7F).contains(b));
-        good.then(|| String::from_utf8(out).ok())?
     }
 }
 
@@ -405,96 +376,24 @@ impl Walk<'_, '_, '_> {
     fn operand(&self, state: &State, i: &Instruction, k: u32) -> Value {
         match i.op_kind(k) {
             OpKind::Register => {
-                let r = i.op_register(k);
-                match (general(r), vector(r)) {
-                    (Some(g), _) => state.general[g],
-                    (_, Some(v)) => state.vector[v].0,
-                    _ => Value::Unknown,
-                }
+                general(i.op_register(k)).map_or(Value::Unknown, |r| state.general[r])
             }
             OpKind::Memory => self.load(state, i),
             _ => i.try_immediate(k).map_or(Value::Unknown, Value::Number),
         }
     }
 
-    /// Both halves of a 16-byte operand.
-    fn halves(&self, state: &State, i: &Instruction, k: u32) -> (Value, Value) {
-        if i.op_kind(k) == OpKind::Register {
-            return vector(i.op_register(k))
-                .map_or((Value::Unknown, Value::Unknown), |v| state.vector[v]);
-        }
-        match Self::address(state, i) {
-            Value::Stack(at) => (state.slot(at), state.slot(at + 8)),
-            Value::Address(rva) => (
-                self.program.constant(rva),
-                rva.checked_add(8)
-                    .map_or(Value::Unknown, |rva| self.program.constant(rva)),
-            ),
-            _ => (Value::Unknown, Value::Unknown),
-        }
-    }
-
     fn step(&mut self, state: &mut State, i: &Instruction) {
         use Mnemonic as M;
-        let n = i.op_count();
-        let same = n >= 2
-            && i.op_kind(n - 1) == OpKind::Register
-            && i.op_kind(n - 2) == OpKind::Register
-            && i.op_register(n - 1) == i.op_register(n - 2);
-        let zero = (Value::Number(0), Value::Number(0));
+        let same = i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && i.op0_register() == i.op1_register();
         match i.mnemonic() {
             M::Mov => {
                 let value = self.operand(state, i, 1);
                 Self::set(state, i, value);
             }
-            M::Movzx if i.op1_kind() == OpKind::Memory => {
-                // Characters of a text that are copied to the stack one word at a time.
-                let value = self.characters(state, i);
-                Self::set(state, i, value);
-            }
-            M::Movups
-            | M::Movaps
-            | M::Movupd
-            | M::Movapd
-            | M::Movdqu
-            | M::Movdqa
-            | M::Vmovups
-            | M::Vmovaps
-            | M::Vmovupd
-            | M::Vmovapd
-            | M::Vmovdqu
-            | M::Vmovdqa
-                if i.memory_size().size() <= 16 =>
-            {
-                let value = self.halves(state, i, 1);
-                Self::set_vector(state, i, value);
-            }
-            M::Movq | M::Vmovq | M::Movd | M::Vmovd | M::Movsd | M::Vmovsd
-                if n == 2 && i.op0_kind() != OpKind::Memory =>
-            {
-                let value = (self.wide_enough(state, i), Value::Number(0));
-                if vector(i.op0_register()).is_some() {
-                    Self::set_vector(state, i, value);
-                } else {
-                    Self::set(state, i, value.0);
-                }
-            }
-            M::Movq | M::Vmovq | M::Movsd | M::Vmovsd | M::Movd | M::Vmovd if n == 2 => {
-                let value = self.operand(state, i, 1);
-                Self::set(state, i, value);
-            }
-            M::Punpcklqdq | M::Movlhps if n == 2 => {
-                let value = (self.operand(state, i, 0), self.halves(state, i, 1).0);
-                Self::set_vector(state, i, value);
-            }
-            M::Movhps | M::Movhpd if n == 2 && i.op0_kind() == OpKind::Register => {
-                let value = (self.operand(state, i, 0), self.load(state, i));
-                Self::set_vector(state, i, value);
-            }
-            M::Xorps | M::Pxor | M::Xorpd | M::Vxorps | M::Vpxor | M::Vxorpd if same => {
-                Self::set_vector(state, i, zero);
-            }
-            M::Xor | M::Sub if same => Self::set(state, i, zero.0),
+            M::Xor | M::Sub if same => Self::set(state, i, Value::Number(0)),
             M::Lea => {
                 let value = Self::address(state, i);
                 Self::set(state, i, value);
@@ -514,7 +413,7 @@ impl Walk<'_, '_, '_> {
                 state.general[RSP] = add(state.general[RSP], 8);
                 Self::set(state, i, value);
             }
-            M::Add | M::Sub if n == 2 => {
+            M::Add | M::Sub => {
                 let value = match (self.operand(state, i, 0), self.operand(state, i, 1)) {
                     (a, Value::Number(n)) if i.mnemonic() == M::Add => add(a, n as i64),
                     (a, Value::Number(n)) => add(a, (n as i64).wrapping_neg()),
@@ -529,34 +428,6 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    fn characters(&self, state: &State, i: &Instruction) -> Value {
-        let size = i.memory_size().size();
-        match Self::address(state, i) {
-            Value::Address(rva) if self.program.is_constant(rva) => {
-                let mut number = [0; 8];
-                match self.program.image.read(Rva(rva), size) {
-                    Some(bytes) if size <= 8 => {
-                        number[..size].copy_from_slice(bytes);
-                        Value::Number(u64::from_le_bytes(number))
-                    }
-                    _ => Value::Unknown,
-                }
-            }
-            _ => Value::Unknown,
-        }
-    }
-
-    /// Eight bytes for the low half of a vector register, or the characters in four.
-    fn wide_enough(&self, state: &State, i: &Instruction) -> Value {
-        match i.op1_kind() {
-            OpKind::Memory => match self.load(state, i) {
-                Value::Unknown | Value::Global(_) => self.characters(state, i),
-                known => known,
-            },
-            _ => self.operand(state, i, 1),
-        }
-    }
-
     fn set(state: &mut State, i: &Instruction, value: Value) {
         match i.op0_kind() {
             OpKind::Register => {
@@ -564,8 +435,6 @@ impl Walk<'_, '_, '_> {
                 if let Some(g) = general(r) {
                     // The rest of the register stays when only 1 or 2 bytes are written.
                     state.general[g] = if r.size() >= 4 { value } else { Value::Unknown };
-                } else if let Some(v) = vector(r) {
-                    state.vector[v] = (value, Value::Unknown);
                 }
             }
             OpKind::Memory => {
@@ -582,15 +451,6 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    fn set_vector(state: &mut State, i: &Instruction, (low, high): (Value, Value)) {
-        if let (OpKind::Register, Some(v)) = (i.op0_kind(), vector(i.op0_register())) {
-            state.vector[v] = (low, high);
-        } else if let Value::Stack(at) = Self::address(state, i) {
-            state.put(at, low, 8);
-            state.put(at + 8, high, 8);
-        }
-    }
-
     /// Any other instruction: what it writes is unknown.
     fn other(&mut self, state: &mut State, i: &Instruction) {
         let writes = |access| {
@@ -603,16 +463,8 @@ impl Walk<'_, '_, '_> {
         let used = self.info.info(i);
         let into_memory = i.op_count() > 0 && writes(used.op0_access());
         for r in used.used_registers().iter().filter(|u| writes(u.access())) {
-            match (general(r.register()), vector(r.register())) {
-                (Some(RSP), _) => {
-                    if !matches!(i.flow_control(), FlowControl::Next) {
-                        continue;
-                    }
-                    state.general[RSP] = Value::Unknown;
-                }
-                (Some(g), _) => state.general[g] = Value::Unknown,
-                (_, Some(v)) => state.vector[v] = (Value::Unknown, Value::Unknown),
-                _ => {}
+            if let Some(g) = general(r.register()) {
+                state.general[g] = Value::Unknown;
             }
         }
         if into_memory && i.op0_kind() == OpKind::Memory {
@@ -645,30 +497,11 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    /// The text that `value` stands for: its address, a string object on the stack, or a
-    /// pointer and a length there.
+    /// The text that `value` stands for: its address, or a string object made from it.
     fn text_of(&self, state: &State, value: Value) -> Option<String> {
-        let at = match value {
-            Value::Address(rva) => return self.program.text(rva),
-            Value::Stack(at) => at,
-            _ => return None,
-        };
-        if let Some(text) = state.strings.get(&at) {
-            return Some(text.clone());
-        }
-        // A string object with its few characters in itself, and their count.
-        if let Value::Number(n @ 1..=SMALL_STRING) = state.slot(at + 16) {
-            return state.spelled(at, n as i64);
-        }
-        let Value::Number(length @ 1..=0x400) = state.slot(at + 8) else {
-            return None;
-        };
-        match state.slot(at) {
-            Value::Address(rva) if self.program.is_data(rva) => {
-                let bytes = self.program.bytes(rva)?.get(..length as usize)?;
-                let good = bytes.iter().all(|b| (0x20..0x7F).contains(b));
-                good.then(|| String::from_utf8_lossy(bytes).into_owned())
-            }
+        match value {
+            Value::Address(rva) => self.program.text(rva),
+            Value::Stack(at) => state.strings.get(&at).cloned(),
             _ => None,
         }
     }
@@ -676,8 +509,9 @@ impl Walk<'_, '_, '_> {
     fn call(&mut self, state: &mut State, i: &Instruction) {
         let mut args: Vec<Value> = ARGUMENTS.iter().map(|&r| state.general[r]).collect();
         if let Value::Stack(top) = state.general[RSP] {
+            // They belong to the called function, so the next call does not get them, too.
             let on_stack = (0..STACK_ARGUMENTS).map(|k| top + SHADOW + 8 * k);
-            args.extend(on_stack.map_while(|at| state.slots.get(&at).map(|&(v, _)| v)));
+            args.extend(on_stack.map_while(|at| state.slots.remove(&at).map(|(v, _)| v)));
         }
         let texts: Vec<(u8, String)> = (0u8..)
             .zip(&args)
@@ -708,9 +542,6 @@ impl Walk<'_, '_, '_> {
         }
         for r in CHANGED {
             state.general[r] = Value::Unknown;
-        }
-        for v in &mut state.vector[..6] {
-            *v = (Value::Unknown, Value::Unknown);
         }
         if let Some((at, text)) = made {
             state.strings.insert(at, text);
