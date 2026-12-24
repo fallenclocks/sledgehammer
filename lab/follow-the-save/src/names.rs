@@ -8,7 +8,7 @@ use sledgehammer_emu::flow::label;
 use sledgehammer_emu::frozen::World;
 
 use crate::members::Member;
-use crate::registry::Registry;
+use crate::registry::{step8, vote, Registry};
 
 const DEEP: u32 = 8;
 const LONGEST_LIST: u64 = 200_000;
@@ -92,36 +92,50 @@ fn tags(path: &str) -> Vec<Tag> {
     std::fs::read_to_string(path).unwrap().lines().filter_map(|l| { let p: Vec<&str> = l.split('\t').collect(); (p.len() >= 7).then(|| Tag { offset: p[0].parse().unwrap(), len: p[1].parse().unwrap(), record: p[2].parse().unwrap(), id: u64::from_str_radix(p[3], 16).unwrap(), class: p[4].into(), path: p[5].into() }) }).collect()
 }
 
+const FNV: u64 = 0xCBF2_9CE4_8422_2325;
+fn fnv(from: u64, of: &[u64]) -> u64 { of.iter().flat_map(|v| v.to_le_bytes()).fold(from, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)) }
+/// One step of MurmurHash64A over `b`, going on from `a`.
+fn murmur(a: u64, b: u64) -> u64 { const M: u64 = 0xC6A4_A793_5BD1_E995; let k = b.wrapping_mul(M); (a ^ (k ^ k >> 47).wrapping_mul(M)).wrapping_mul(M) }
+
 /// Records of the save that name their class and their object: is there a live object of that class with that number in it, and
 /// do its fields hold the same values? The same is asked of another object of the class, since most values are the usual ones.
 fn live(w: &World<'_>, r: &Registry, tags: &[Tag], save: &[u8], holder: Option<u64>, out: &mut dyn Write) {
     let mut records: BTreeMap<usize, Vec<&Tag>> = BTreeMap::new(); for t in tags { records.entry(t.record).or_default().push(t); }
     let classes: HashSet<&str> = tags.iter().map(|t| t.class.as_str()).collect(); let ids: HashSet<u64> = tags.iter().map(|t| t.id).filter(|i| *i > 0xFFFF).collect();
     let mut of: HashMap<&str, Vec<u64>> = HashMap::new(); for (at, ty) in &r.objects { let n = r.kind_name(*ty); if classes.contains(n) { of.entry(n).or_default().push(*at); } }
-    let ty_of: HashMap<u64, u64> = r.objects.iter().copied().collect(); let mut by_id: HashMap<(&str, u64), Vec<u64>> = HashMap::new(); let mut stands: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut ty_of: HashMap<u64, u64> = r.objects.iter().copied().collect();
+    // objects of scripted classes hold a pointer to their type: that finds those whose class table is not on the list
+    let (n, own) = vote(step8(0x80).skip(1), |p| r.objects.iter().step_by((r.objects.len() / 200_000).max(1)).filter(|o| w.u64(o.0 + p) == Some(o.1)).count());
+    if n > 0 { let wanted: HashMap<u64, &str> = r.types.iter().filter(|t| classes.contains(t.1.name.as_str())).map(|t| (*t.0, t.1.name.as_str())).collect(); let mut b = vec![0u8; 1 << 20]; let mut more = 0;
+        for g in w.source().regions().iter().filter(|g| g.writable) { let mut at = g.start; while at < g.start + g.len { let k = (g.start + g.len - at).min(1 << 20) as usize;
+            if w.source().read(at, &mut b[..k]) { for (i, x) in b[..k].chunks_exact(8).enumerate() { let x = u64::from_le_bytes(x.try_into().unwrap()); let Some(n) = wanted.get(&x) else { continue }; let o = (at + i as u64 * 8).wrapping_sub(own); if ty_of.contains_key(&o) || !w.u64(o).and_then(|t| w.u64(t)).is_some_and(|f| w.in_code(f)) { continue } ty_of.insert(o, x); of.entry(n).or_default().push(o); more += 1; } }
+            at += k as u64; } }
+        println!("objects hold their type at +{own:x}; {more} more objects found by it"); }
+    let mut by_id: HashMap<(&str, u64), Vec<u64>> = HashMap::new(); let mut stands: BTreeMap<u64, usize> = BTreeMap::new();
     for (n, v) in &of { for at in v { let size = r.types.get(&ty_of[at]).map_or(0, |t| t.size).min(0x400); let mut b = vec![0; size as usize]; if !w.source().read(*at, &mut b) { continue }
         for (i, x) in b.chunks_exact(8).enumerate() { let x = u64::from_le_bytes(x.try_into().unwrap()); if ids.contains(&x) { let e = by_id.entry((n, x)).or_default(); if !e.contains(at) { e.push(*at) } *stands.entry(i as u64 * 8).or_default() += 1; } } } }
     println!("records of the save with named fields: {}, of {} classes; {} of the classes have live objects ({}); places where a record's number stands in one: {:x?}", records.len(), classes.len(), of.len(), of.values().map(Vec::len).sum::<usize>(), stands.iter().map(|(a, n)| (*n, *a)).rev().take(6).collect::<Vec<_>>());
-    // a table in memory may lead from the number to the object: a pointer to it near the number, always at the same distance
-    let class_of: HashMap<u64, &str> = tags.iter().map(|t| (t.id, t.class.as_str())).collect(); let mut near: BTreeMap<i64, HashMap<u64, u64>> = BTreeMap::new(); let mut b = vec![0u8; (1 << 20) + 128];
-    for g in w.source().regions().iter().filter(|g| g.writable) { let mut at = g.start; while at < g.start + g.len {
-        let n = (g.start + g.len - at).min(b.len() as u64) as usize; if w.source().read(at, &mut b[..n]) { let q = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-            for i in 0..n / 8 { let x = q(i); if x > 0xFFFF && ids.contains(&x) { for d in -8..=8i64 { let j = i as i64 + d; if d == 0 || j < 0 || j as usize >= n / 8 { continue } let p = q(j as usize); if ty_of.get(&p).is_some_and(|t| class_of.get(&x) == Some(&r.kind_name(*t))) { near.entry(d * 8).or_default().insert(x, p); } } } } }
-        at += 1 << 20;
-    } }
-    let mut best: Vec<(usize, i64)> = near.iter().map(|(d, m)| (m.len(), *d)).collect(); best.sort_unstable(); best.reverse();
-    println!("numbers with a pointer to a live object of the record's class near them (how many numbers, distance): {:?}", best.iter().take(6).collect::<Vec<_>>());
-    if let Some((_, d)) = best.first() { for (x, p) in &near[d] { by_id.entry((class_of[x], *x)).or_insert_with(|| vec![*p]); } }
+    // the number may be worked out from two members of the object: whose part it is, and the name of the part
+    let class_ids: HashMap<&str, HashSet<u64>> = tags.iter().filter(|t| t.id > 0xFFFF).fold(HashMap::new(), |mut m, t| { m.entry(t.class.as_str()).or_insert_with(HashSet::new).insert(t.id); m });
+    type Rule = (&'static str, fn(u64, u64) -> u64); let rules: [Rule; 5] = [("a", |a, _| a), ("a ^ b", |a, b| a ^ b), ("one step of MurmurHash64A over b, from a", murmur), ("FNV-1a of a, then b", |a, b| fnv(FNV, &[a, b])), ("FNV-1a of b, from a", |a, b| fnv(a, &[b]))];
+    let mut hits: HashMap<(usize, usize, usize), Vec<(u64, u64)>> = HashMap::new();
+    for (n, v) in &of { let Some(ids) = class_ids.get(n) else { continue }; for at in v { let mut b = [0; 0x80]; if !w.source().read(*at, &mut b) { continue } let q: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        for (k, r) in rules.iter().enumerate() { for i in 1..16 { if q[i] == 0 { continue } for j in 1..16 { if (k == 0) != (j == 1) && k == 0 || k > 0 && i == j { continue } let x = r.1(q[i], q[j]); if ids.contains(&x) { hits.entry((k, i, j)).or_default().push((x, *at)); } } } } } }
+    let mut best: Vec<_> = hits.iter().map(|(r, v)| (v.len(), *r)).collect(); best.sort_unstable(); best.reverse();
+    println!("how a record's number is worked out from two members of its live object (objects, rule, places): {:?}", best.iter().take(4).map(|(n, (k, i, j))| (*n, rules[*k].0, format!("a +{:x}, b +{:x}", i * 8, j * 8))).collect::<Vec<_>>());
+    // without a part name the number of the owner itself counts
+    if let Some((_, (k, i, j))) = best.first() { let mut more = hits[&(*k, *i, *j)].clone(); if *k > 0 { if let Some(v) = hits.get(&(0, *i, 1)) { more.extend(v.iter().filter(|(_, at)| w.u64(at + *j as u64 * 8) == Some(0))) } }
+        by_id.clear(); for (x, at) in more { let n = of.iter().find(|(_, v)| v.contains(&at)).map(|n| *n.0).unwrap(); let e = by_id.entry((n, x)).or_default(); if !e.contains(&at) { e.push(at) } } }
     let layout = |at: u64| -> HashMap<String, (u64, u32)> { let mut m = Map::new(w, r, None, holder, &[]); m.object(at, ty_of[&at], &HashMap::new()); (0..m.parts.len()).filter(|i| m.parts[*i].leaf).map(|i| (m.name(i as u32).1, (m.parts[i].start, m.parts[i].len))).collect() };
-    let mut c = [0usize; 4]; let mut n = [[0usize; 3]; 2]; // [its own object, another]: [same, different, no such field or another length]
+    let mut c = [0usize; 4]; let mut full = 0; let mut n = [[0usize; 3]; 2]; // [its own object, another]: [same, different, no such field or another length]
     for t in records.values() {
         let class = t[0].class.as_str(); let Some(v) = of.get(class) else { c[0] += 1; continue }; let Some(own) = by_id.get(&(class, t[0].id)) else { c[1] += 1; continue }; if own.len() > 1 { c[3] += 1 } else { c[2] += 1 }
         let other = v.iter().find(|a| !own.contains(a));
         for (k, at) in [Some(&own[0]), other].into_iter().enumerate() { let Some(at) = at else { continue }; let l = layout(*at);
-            for x in t { let mut b = vec![0; x.len]; match l.get(&x.path) { Some((a, len)) if *len as usize == x.len && w.source().read(*a, &mut b) => { let same = b == save[x.offset..x.offset + x.len]; n[k][usize::from(!same)] += 1; if k == 0 { writeln!(out, "L\t{}\t{}\t{a:x}\t{}\t{class}.{}", x.offset, x.len, u8::from(same), x.path).unwrap() } } _ => n[k][2] += 1 } } }
+            for x in t { let mut b = vec![0; x.len]; match l.get(&x.path) { Some((a, len)) if *len as usize == x.len && w.source().read(*a, &mut b) => { let same = b == save[x.offset..x.offset + x.len]; n[k][usize::from(!same)] += 1; if k == 0 { full += usize::from(same && b.iter().any(|x| *x != 0)); writeln!(out, "L\t{}\t{}\t{a:x}\t{}\t{class}.{}", x.offset, x.len, u8::from(same), x.path).unwrap() } } _ => n[k][2] += 1 } } }
     }
     println!("records without a live object of the class {}, with one but none with its number {}, with exactly one {}, with several {}", c[0], c[1], c[2], c[3]);
-    println!("fields of those with the number: {} hold the same value, {} another, {} not comparable; in another object of the class: {} the same, {} another, {} not comparable", n[0][0], n[0][1], n[0][2], n[1][0], n[1][1], n[1][2]);
+    println!("fields of those with the number: {} hold the same value ({full} of them not zero), {} another, {} not comparable; in another object of the class: {} the same, {} another, {} not comparable", n[0][0], n[0][1], n[0][2], n[1][0], n[1][1], n[1][2]);
 }
 
 #[derive(Clone, Copy, PartialEq)]
