@@ -31,7 +31,7 @@ const SCHEMA: u32 = 1;
 // analysis changes, so re-indexing refreshes facts even for unchanged modules.
 const READER: &str = "disk-v1";
 // Version of a module decode job, matching the cache key below.
-const DECODE: &str = "disk-v1-static2";
+const DECODE: &str = "disk-v1-static3";
 
 /// Largest in-memory [`Harvest`] JSON accepted for hybrid indexing (512 MiB).
 pub const MAX_HARVEST_BYTES: u64 = 512 * 1024 * 1024;

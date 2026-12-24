@@ -9,6 +9,7 @@ use sledgehammer_scan::{PeImage, Rva};
 use crate::catalog::{EntryName, RegistryShape};
 use crate::live::{harvest_image, Harvest};
 use crate::naming::{file_sha256, rule_names};
+use crate::self_names;
 
 /// Why an RVA is in the index. A single function can have several sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -220,7 +221,10 @@ impl ModuleIndex {
                 names.entry(name).or_default().insert(entry.target);
             }
         }
-        let book = rule_names(&harvest.catalog, sha256)?;
+        let mut book = rule_names(&harvest.catalog, sha256)?;
+        for record in self_names::learn(image, sha256).records() {
+            book.offer(record);
+        }
         for item in book.names.into_values() {
             names.entry(item.name).or_default().insert(item.rva);
             if let Some(alias) = item.alias {

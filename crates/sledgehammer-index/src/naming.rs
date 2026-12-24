@@ -64,6 +64,9 @@ pub enum Evidence {
     LiveTraced,
     /// Position in an RTTI vtable: the class is certain, the method's purpose is not.
     RttiSlot,
+    /// The function's own logs or assertions say this name (see [`crate::self_names`]). Now
+    /// and then it is that of a smaller function which the compiler built into this one.
+    SelfNamed,
     /// The engine's own registry pairs this function with a hashed name.
     RegistryHash,
     /// The engine's own registry pairs this function with this name.
@@ -94,6 +97,7 @@ impl Evidence {
         match self {
             Self::AiProposed => "ai_proposed",
             Self::RttiSlot => "rtti_slot",
+            Self::SelfNamed => "self_named",
             Self::RegistryHash => "registry_hash",
             Self::RegistryName => "registry_name",
             Self::ArchiveMatched => "archive_matched",
@@ -108,6 +112,7 @@ impl Evidence {
         [
             Self::AiProposed,
             Self::RttiSlot,
+            Self::SelfNamed,
             Self::RegistryHash,
             Self::RegistryName,
             Self::ArchiveMatched,

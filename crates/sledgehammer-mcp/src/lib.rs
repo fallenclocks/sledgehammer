@@ -1,7 +1,8 @@
 //! An MCP tool server over one game image: the AI handoff of the discovery pipeline.
 //!
 //! Rules name what the image states outright (see
-//! [`sledgehammer_discover::naming::rule_names`]). Everything else goes to an AI model,
+//! [`sledgehammer_discover::naming::rule_names`]), and its own assertions and logs name some
+//! functions (see [`sledgehammer_discover::self_names`]). Everything else goes to an AI model,
 //! which connects to this server over stdio and works through it:
 //!
 //! 1. `overview` says how much is named and how.
@@ -76,6 +77,7 @@ use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{
     file_sha256, rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
 };
+use sledgehammer_discover::self_names;
 use sledgehammer_scan::{PeImage, Rva};
 use sledgehammer_trace::query::{key_code, key_name, was_seen};
 use sledgehammer_trace::{
@@ -203,7 +205,10 @@ impl Session {
         let catalog = harvest(&image);
         let graph = CallGraph::build(&image);
         let index = ContextIndex::new(&catalog);
-        let rules = rule_names(&catalog, &exe_sha256)?;
+        let mut rules = rule_names(&catalog, &exe_sha256)?;
+        for record in self_names::learn(&image, &exe_sha256).records() {
+            rules.offer(record);
+        }
         let (book, names_digest) = if let Some((mut book, digest)) = saved {
             for record in rules.names.into_values() {
                 book.offer(record);

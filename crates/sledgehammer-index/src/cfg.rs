@@ -283,6 +283,14 @@ impl FunctionIndex {
         Self { by_primary }
     }
 
+    /// Every primary function start, in address order.
+    #[must_use]
+    pub fn starts(&self) -> Vec<Rva> {
+        let mut starts: Vec<Rva> = self.by_primary.keys().copied().map(Rva).collect();
+        starts.sort_unstable();
+        starts
+    }
+
     /// Returns all sorted, deduplicated `.pdata` ranges belonging to `primary`.
     #[must_use]
     pub fn ranges(&self, primary: Rva) -> &[RuntimeFunction] {

@@ -47,6 +47,7 @@ pub mod reflection_live;
 pub mod reflection_scan;
 pub mod registered;
 pub mod run_directions;
+pub mod self_names;
 pub mod shrt_writer;
 pub mod static_vtables;
 pub mod structure;
