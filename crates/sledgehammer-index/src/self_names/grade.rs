@@ -67,19 +67,32 @@ impl Candidate<'_> {
     }
 }
 
+/// What tells two functions of the same name apart: the place in the source where the name
+/// is first said. In a header it does not, since that code stands in many places.
+fn place(name: &Contained) -> Option<(&str, u32)> {
+    let file = name.file.as_deref().filter(|f| !text::is_header(f))?;
+    Some((file, name.line?))
+}
+
 /// The name of every function that says one.
 pub(super) fn names(said: &[Said]) -> Vec<SelfName> {
     let mentions: Vec<(u32, Vec<Contained>)> =
         said.iter().map(|s| (s.function, contained(s))).collect();
-    let mut speakers: HashMap<&str, usize> = HashMap::new();
+    let mut speakers: HashMap<&str, Vec<Option<(&str, u32)>>> = HashMap::new();
     for one in mentions.iter().flat_map(|(_, names)| names) {
-        *speakers.entry(&one.name).or_default() += 1;
+        speakers.entry(&one.name).or_default().push(place(one));
     }
-    // A name that no other function says, of a function that says only one such name.
+    // Is this function the only one that says the name, at least from that place?
+    let alone = |name: &Contained| {
+        let others = &speakers[name.name.as_str()];
+        let here = place(name);
+        others.len() == 1
+            || here.is_some()
+                && others.iter().all(Option::is_some)
+                && others.iter().filter(|&&p| p == here).count() == 1
+    };
     let own = |names: &[Contained]| -> Vec<usize> {
-        (0..names.len())
-            .filter(|&k| speakers[names[k].name.as_str()] == 1)
-            .collect()
+        (0..names.len()).filter(|&k| alone(&names[k])).collect()
     };
     let candidates: Vec<Candidate<'_>> = mentions
         .iter()
