@@ -159,6 +159,7 @@ const fn reason(doubt: Doubt) -> &'static str {
         Doubt::OutOfOrder => "it does not stand where its file would have it",
         Doubt::OtherClasses => "its neighbours are of other classes",
         Doubt::PlainWord => "one plain word may be a topic",
+        Doubt::FewNames => "too few names like this one",
     }
 }
 

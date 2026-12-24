@@ -58,6 +58,8 @@ pub enum Doubt {
     OtherClasses,
     /// One plain word, which may be the topic of a message.
     PlainWord,
+    /// No file and no class with it, and the program has only a few names like that.
+    FewNames,
 }
 
 /// A function's name from its own logs and assertions.
@@ -452,25 +454,34 @@ mod tests {
 
     #[test]
     fn a_log_that_gets_the_same_name_from_all_calls_of_a_function_takes_its_name() {
-        let mut game = Game::new();
-        let functions: Vec<Rva> = ["DropUnit", "FindUnit", "HealUnit", "MoveUnit"]
-            .iter()
-            .enumerate()
-            .map(|(k, name)| {
-                game.function(|g| {
-                    for part in 0..2 {
-                        g.wide_text(RCX, name);
-                        g.text(RDX, &format!("part {k}{part}: %d"));
-                        g.call(LOG);
-                    }
+        let heal = |names: &[&str]| {
+            let mut game = Game::new();
+            let functions: Vec<Rva> = names
+                .iter()
+                .enumerate()
+                .map(|(k, name)| {
+                    game.function(|g| {
+                        for part in 0..2 {
+                            g.wide_text(RCX, name);
+                            g.text(RDX, &format!("part {k}{part}: %d"));
+                            g.call(LOG);
+                        }
+                    })
                 })
-            })
-            .collect();
-        let report = game.learn();
-        assert_eq!(report.names.len(), 4);
-        let name = named(&report, functions[2]).unwrap();
+                .collect();
+            let report = game.learn();
+            assert_eq!(report.names.len(), names.len());
+            named(&report, functions[2]).unwrap().clone()
+        };
+        let names = [
+            "DropUnit", "FindUnit", "HealUnit", "MoveUnit", "PickUnit", "SaveUnit", "SellUnit",
+            "StopUnit",
+        ];
+        let name = heal(&names);
         assert_eq!((name.name.as_str(), name.grade), ("HealUnit", Grade::Sure));
         assert_eq!((&name.file, name.line), (&None, None));
+        // A few such words could be anything.
+        assert_eq!(heal(&names[..4]).doubt, Some(Doubt::FewNames));
     }
 
     #[test]

@@ -46,6 +46,7 @@ File and line are useful beyond the name. They tell which functions come from th
 | `other_classes` | The nearest named functions are all of other classes |
 | `out_of_order` | Compilers keep the functions of a file in the order of the source or sort them by name. This one fits neither |
 | `plain_word` | One plain word may be the topic of a message |
+| `few_names` | It has no file and no class, and the program has fewer than eight such names. They may be words of another kind, such as the variables of a script that the program writes |
 
 ## How it works
 
@@ -73,6 +74,8 @@ Each name was compared with the program's own symbols (PDB), which the command d
 | **Azure Kinect recorder** | MSVC | **82 of 82** | 22 of 24 |
 
 The programs in bold were only scored, and no rule was changed for them. The others were looked at while the rules were made. The public symbols of OpenCV leave out static functions: 337 more sure names could not be checked.
+
+Ten more programs were gathered apart from the work, among them a game, a media player and a debugger. Nine have no such texts and give no sure name. The tenth is a large desktop program with Qt and OpenSSL built in: 57 sure names, of which 50 are right, 3 could not be checked, 1 is an old name of the same function, and 3 name something else that the function calls or contains. In a program that writes shader code, one variable of the shader had been taken for a sure name. Since then, a few bare words are only leads.
 
 A lead was the named function or had its code in it in 97 to 100 of 100 cases, wherever the symbols record what was built in. Nearly all sure names that are wrong are of a function that was built into its only caller.
 

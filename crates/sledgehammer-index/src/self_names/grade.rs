@@ -13,6 +13,9 @@ const NEAR: u32 = 0x2_0000;
 const NEIGHBOURS: usize = 3;
 /// A shorter name may be any text.
 const MIN_NAME: usize = 3;
+/// Fewer names than this, without a file and a class, may be words of another kind, such as
+/// the variables of a script that the program writes.
+const MIN_BARE: usize = 8;
 
 /// The names that one function hands to logs and assertions, in the order of its code.
 #[derive(Debug)]
@@ -104,7 +107,7 @@ pub(super) fn names(said: &[Said]) -> Vec<SelfName> {
             _ => None,
         })
         .collect();
-    mentions
+    let mut graded: Vec<SelfName> = mentions
         .iter()
         .map(|(function, names)| {
             let own = own(names);
@@ -133,7 +136,16 @@ pub(super) fn names(said: &[Said]) -> Vec<SelfName> {
                 contains,
             }
         })
-        .collect()
+        .collect();
+    let bare =
+        |n: &&mut SelfName| n.grade == Grade::Sure && n.file.is_none() && !n.name.contains("::");
+    if graded.iter_mut().filter(bare).count() < MIN_BARE {
+        for name in graded.iter_mut().filter(bare) {
+            name.grade = Grade::Lead;
+            name.doubt = Some(Doubt::FewNames);
+        }
+    }
+    graded
 }
 
 fn doubt(candidates: &[Candidate<'_>], at: usize) -> Option<Doubt> {
@@ -296,7 +308,22 @@ mod tests {
             &[("Unit::Heal", "", 0)],
             &[("LoadAll", "", 0)],
         ]);
-        assert_eq!(d, [None, Some(Doubt::OtherClasses), None, None]);
+        let few = Some(Doubt::FewNames);
+        assert_eq!(d, [None, Some(Doubt::OtherClasses), None, few]);
+    }
+
+    #[test]
+    fn a_few_bare_words_are_leads() {
+        let bare = |count: usize| {
+            let names: Vec<String> = (0..count).map(|k| format!("_colorOut{k}")).collect();
+            let said: Vec<_> = names.iter().map(|n| [(n.as_str(), "", 0)]).collect();
+            doubts(&said.iter().map(|n| &n[..]).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            bare(MIN_BARE - 1),
+            vec![Some(Doubt::FewNames); MIN_BARE - 1]
+        );
+        assert_eq!(bare(MIN_BARE), vec![None; MIN_BARE]);
     }
 
     #[test]
