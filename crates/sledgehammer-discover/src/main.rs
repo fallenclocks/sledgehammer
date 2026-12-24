@@ -7,6 +7,7 @@
 
 mod approvals_cli;
 mod carry_cli;
+mod classes_cli;
 mod directions_cli;
 mod frozen_cli;
 mod guide_stream;
@@ -103,6 +104,13 @@ Private offline projects (share only the report's counts.json):
   shrt-dump --shrt <table.shrt> [--out <dump.json>] [--json]
                                         show a .shrt table as JSON for review and diffs
                                         (invariants appear as hashes)
+  classes <game.exe> [--find <text>] [--out <report.json>] [--json]
+                                        the classes of a program without type names:
+                                        parents, sizes, members and who uses them
+  who-uses <game.exe> (--at <rva> | --function <rva> --offset <offset>)
+        [--out <report.json>] [--json]
+                                        every function that reads or writes the same
+                                        member as one instruction
   sqlite <game.exe> [--json]            SQLite inside a game: its version and where its
                                         functions are, from the list it carries
   self-names <game.exe> [--find <text>] [--out <self-names.json>] [--book <names.json>]
@@ -549,6 +557,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "types" {
         return types_cli::run_types(rest);
+    }
+    if command == "classes" {
+        return classes_cli::run_classes(rest);
+    }
+    if command == "who-uses" {
+        return classes_cli::run_who_uses(rest);
     }
     if command == "game" {
         return Ok(run_autopilot(args));

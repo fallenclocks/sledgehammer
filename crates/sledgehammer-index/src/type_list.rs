@@ -168,7 +168,7 @@ pub fn read(program: &PeImage<'_>, tell: &dyn Fn(String)) -> ProgramTypes {
     let image = image::Image::new(program);
     tell(format!("{} pointers in data", image.pointers.len()));
     let mut found = data::read(&image, tell);
-    let functions = values::collect(&Program::new(program));
+    let functions = values::collect(&Program::new(program), false);
     tell(format!("{} functions", functions.len()));
     let (names, sizes) = beside::read(&image, &functions, &mut found.types);
     if names > 0 {

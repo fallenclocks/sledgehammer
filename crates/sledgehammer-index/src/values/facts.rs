@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
-    Mnemonic, OpAccess, OpKind, Register,
+    MemorySize, Mnemonic, OpAccess, OpKind, Register,
 };
 
 use super::program::{Function, Program};
@@ -56,6 +56,36 @@ pub(crate) enum Value {
     },
 }
 
+/// What kind of value an access moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Kind {
+    Whole,
+    Decimal,
+    /// Several values at once.
+    Block,
+}
+
+/// Whether an access reads, writes, or does both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Use {
+    Read,
+    Write,
+    Both,
+}
+
+/// One instruction that reads or writes memory behind a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Access {
+    pub value: Node,
+    pub offset: i64,
+    pub width: u8,
+    pub kind: Kind,
+    pub direction: Use,
+    pub at: u32,
+    /// Length of the instruction.
+    pub length: u8,
+}
+
 /// A pointer or number stored behind a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Store {
@@ -70,10 +100,13 @@ pub(crate) struct Store {
 pub(crate) enum Target {
     /// A known address.
     Direct(u32),
-    /// Entry `slot` (in bytes) of the class table of some object.
+    /// Entry `slot` (in bytes) of the class table that the object at `object` points to.
     Virtual {
-        slot: i32,
+        object: Place,
+        slot: i64,
     },
+    /// Whatever a pointer in memory leads to.
+    Pointer,
     Unknown,
 }
 
@@ -87,6 +120,8 @@ const NOT_KNOWN: u16 = u16::MAX;
 pub(crate) struct Call {
     pub at: u32,
     pub target: Target,
+    /// Offset of the pointer that the call goes through, in a class table or any other place.
+    pub slot: Option<i64>,
     /// Positions in [`Facts::places`].
     arguments: [u16; FOLLOWED],
     /// The call takes the place of the return.
@@ -101,6 +136,8 @@ pub(crate) struct Facts {
     pub size: u32,
     /// A value stands behind the ones it is made from.
     pub values: Vec<Value>,
+    /// Sorted. Empty unless [`collect`] was asked for them.
+    pub accesses: Vec<Access>,
     /// Sorted by address.
     pub stores: Vec<Store>,
     /// By address.
@@ -115,6 +152,16 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
+    /// The value is argument `n`, unchanged.
+    pub fn is_argument(&self, place: Option<Place>, n: u8) -> bool {
+        place.is_some_and(|(v, o)| o == 0 && self.values[v as usize] == Value::Argument(n))
+    }
+
+    /// The arguments of a call that stand in registers.
+    pub fn arguments(&self, call: &Call) -> [Option<Place>; 4] {
+        std::array::from_fn(|n| self.argument(call, n))
+    }
+
     /// Argument `n` of a call.
     pub fn argument(&self, call: &Call, n: usize) -> Option<Place> {
         self.places.get(usize::from(call.arguments[n])).copied()
@@ -130,12 +177,13 @@ impl Facts {
     }
 }
 
-/// The facts of every function, in the order of [`Program::functions`].
-pub(crate) fn collect(program: &Program<'_>) -> Vec<Facts> {
+/// The facts of every function, in the order of [`Program::functions`]. `accesses` asks for
+/// every instruction that reads or writes memory behind a value, too.
+pub(crate) fn collect(program: &Program<'_>, accesses: bool) -> Vec<Facts> {
     let next = AtomicUsize::new(0);
     let total = program.functions.len();
     let work = || {
-        let mut walker = Walker::new(program);
+        let mut walker = Walker::new(program, accesses);
         let mut done = Vec::new();
         loop {
             let from = next.fetch_add(BATCH, Ordering::Relaxed);
@@ -346,6 +394,7 @@ struct Meetings {
 struct Notes {
     values: Vec<Value>,
     index: HashMap<Term, Node>,
+    accesses: Vec<Access>,
     stores: Vec<Store>,
     calls: BTreeMap<u32, Call>,
     places: Vec<Place>,
@@ -420,11 +469,13 @@ struct Walker<'p, 'a> {
     terms: Terms,
     info: InstructionInfoFactory,
     ranges: Vec<(u32, u32)>,
+    accesses: bool,
 }
 
 impl<'p, 'a> Walker<'p, 'a> {
-    fn new(program: &'p Program<'a>) -> Self {
+    fn new(program: &'p Program<'a>, accesses: bool) -> Self {
         Walker {
+            accesses,
             program,
             terms: Terms::default(),
             info: InstructionInfoFactory::new(),
@@ -624,6 +675,9 @@ impl<'p, 'a> Walker<'p, 'a> {
         facts.taken = notes.taken;
         facts.taken.sort_unstable();
         facts.taken.dedup();
+        facts.accesses = notes.accesses;
+        facts.accesses.sort_unstable();
+        facts.accesses.dedup();
         facts.stores = notes.stores;
         facts.stores.sort_unstable();
         facts.stores.dedup();
@@ -637,7 +691,9 @@ impl<'p, 'a> Walker<'p, 'a> {
         if i.is_ip_rel_memory_operand() {
             return terms.make(Expr::Constant(i.ip_rel_memory_address() as i64));
         }
-        if matches!(i.memory_segment(), Register::GS | Register::FS) {
+        // Gather and scatter instructions take a whole vector of indexes.
+        let many = i.memory_index().is_vector_register();
+        if many || matches!(i.memory_segment(), Register::GS | Register::FS) {
             return terms.unknown();
         }
         let displacement = i.memory_displacement64() as i64;
@@ -735,7 +791,10 @@ impl<'p, 'a> Walker<'p, 'a> {
                 None => self.terms.unknown(),
             },
             OpKind::NearBranch64 => self.terms.make(Expr::Constant(i.near_branch64() as i64)),
-            _ => self.terms.make(Expr::Constant(i.immediate(n) as i64)),
+            _ => match i.try_immediate(n) {
+                Ok(number) => self.terms.make(Expr::Constant(number as i64)),
+                Err(_) => self.terms.unknown(),
+            },
         }
     }
 
@@ -797,6 +856,33 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
     }
 
+    fn access(&mut self, i: &Instruction, address: Term, width: u8, notes: &mut Notes) {
+        let (base, offset) = self.terms.split(address);
+        let offset = match self.terms.get(base) {
+            Expr::Stack(_) | Expr::Unknown(_) => return,
+            Expr::Constant(_) => 0,
+            _ => offset,
+        };
+        let Some(value) = notes.node(&self.terms, base) else {
+            return;
+        };
+        let used = self.info.info(i).used_memory().first().map(|m| m.access());
+        let direction = match used {
+            Some(OpAccess::Write | OpAccess::CondWrite) => Use::Write,
+            Some(OpAccess::ReadWrite | OpAccess::ReadCondWrite) => Use::Both,
+            _ => Use::Read,
+        };
+        notes.accesses.push(Access {
+            value,
+            offset,
+            width,
+            kind: kind(i),
+            direction,
+            at: i.ip() as u32,
+            length: i.len() as u8,
+        });
+    }
+
     fn call(
         &mut self,
         state: &mut State,
@@ -807,15 +893,19 @@ impl<'p, 'a> Walker<'p, 'a> {
     ) {
         let at = i.ip() as u32;
         if let Some(notes) = notes {
-            let target = if i.op0_kind() == OpKind::NearBranch64 {
-                Target::Direct(i.near_branch64() as u32)
+            let (target, slot) = if i.op0_kind() == OpKind::NearBranch64 {
+                (Target::Direct(i.near_branch64() as u32), None)
             } else {
                 let function = match (memory, general(i.op_register(0))) {
                     (Some(address), _) => self.load(state, address, 8),
                     (None, Some(g)) => state.general[g],
                     _ => self.terms.unknown(),
                 };
-                self.target(function)
+                let slot = match self.terms.get(function) {
+                    Expr::Load(_, slot, 8) => Some(slot),
+                    _ => None,
+                };
+                (self.target(function, notes), slot)
             };
             let arguments = std::array::from_fn(|n| {
                 let value = match (ARGUMENTS.get(n), self.terms.get(state.general[RSP])) {
@@ -834,6 +924,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 Call {
                     at,
                     target,
+                    slot,
                     arguments,
                     last,
                 },
@@ -849,15 +940,26 @@ impl<'p, 'a> Walker<'p, 'a> {
         state.vector[0] = self.terms.make(Expr::Decimal(at));
     }
 
-    fn target(&self, function: Term) -> Target {
+    fn target(&mut self, function: Term, notes: &mut Notes) -> Target {
         match self.terms.get(function) {
             Expr::Constant(c) => match u32::try_from(c) {
                 Ok(c) if c != 0 => Target::Direct(c),
                 _ => Target::Unknown,
             },
-            Expr::Load(_, slot, 8) => {
-                i32::try_from(slot).map_or(Target::Unknown, |slot| Target::Virtual { slot })
-            }
+            Expr::Load(table, slot, 8) => match self.terms.get(table) {
+                Expr::Load(object, offset, 8) => match notes.node(&self.terms, object) {
+                    Some(node) => Target::Virtual {
+                        object: (node, offset),
+                        slot,
+                    },
+                    None => Target::Unknown,
+                },
+                Expr::Constant(_) => Target::Pointer,
+                _ => match notes.node(&self.terms, table) {
+                    Some(_) => Target::Pointer,
+                    None => Target::Unknown,
+                },
+            },
             _ => Target::Unknown,
         }
     }
@@ -875,6 +977,14 @@ impl<'p, 'a> Walker<'p, 'a> {
                     | Mnemonic::Prefetchw
             ) && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
             let memory = touches.then(|| self.address(state, i));
+            if let (true, Some(address), Some(notes), FlowControl::Next) = (
+                self.accesses,
+                memory,
+                notes.as_deref_mut(),
+                i.flow_control(),
+            ) {
+                self.access(i, address, width, notes);
+            }
             match i.flow_control() {
                 FlowControl::Next => {
                     self.step(state, i, memory, width, notes.as_deref_mut());
@@ -1166,4 +1276,13 @@ fn order(blocks: &HashMap<i64, Block>, start: i64) -> Vec<i64> {
     }
     order.reverse();
     order
+}
+
+fn kind(i: &Instruction) -> Kind {
+    match i.memory_size() {
+        MemorySize::Float32 | MemorySize::Float64 => Kind::Decimal,
+        MemorySize::Packed64_Float32 => Kind::Block,
+        size if size.size() > 8 => Kind::Block,
+        _ => Kind::Whole,
+    }
 }

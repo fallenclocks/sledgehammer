@@ -280,6 +280,7 @@ Much of an engine's structure can be learned offline from a snapshot of the runn
 | --- | --- | --- |
 | Snapshot and schema mining | One in-process snapshot, then offline | Reflection and serialization registries, native registration tables, script bytecode layouts: named fields and offsets. [`types`](GAME-TYPES.md) finds them in a frozen copy or in the program file, without a given layout |
 | De-hashing and cross-indexing | Offline (`dehash`, `cfg`) | Hash values reversed from harvested strings, then matched against immediate operands in code to link data properties to functions and field offsets |
+| Classes without type names | Offline | From the program file alone: which functions work on the same class, sizes, parents and members, and [who else reads or writes a member](CLASSES.md) |
 | Emulation | Offline (`emu`) | Behaviour of functions run in isolation, or in a [frozen copy of the running game](FROZEN.md) with its real objects |
 | Live probes | Live, developer build only | Facts that only exist at run time: singleton roots, thread affinity, frame ordering |
 

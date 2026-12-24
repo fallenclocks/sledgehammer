@@ -48,6 +48,11 @@ impl Layout {
     pub fn is_constant(&self, rva: i64) -> bool {
         self.flags(rva).is_some_and(|f| f & WRITE_OR_EXECUTE == 0)
     }
+
+    /// In data that the program may write.
+    pub fn is_variable(&self, rva: i64) -> bool {
+        self.inside(rva) && !self.is_constant(rva) && !self.is_code(rva)
+    }
 }
 
 /// What a pass over the whole program needs to know about the file.
@@ -120,6 +125,15 @@ impl<'a> Program<'a> {
     /// The RVA that a pointer stored in the program leads to.
     pub fn pointed(&self, value: u64) -> i64 {
         value.wrapping_sub(self.image.image_base()) as i64
+    }
+
+    /// The code that the pointer at `place` leads to.
+    pub fn code_pointer(&self, place: u32) -> Option<u32> {
+        let at = self
+            .code_pointers
+            .binary_search_by_key(&place, |p| p.0)
+            .ok()?;
+        Some(self.code_pointers[at].1)
     }
 
     fn find_code_pointers(&self) -> Vec<(u32, u32)> {

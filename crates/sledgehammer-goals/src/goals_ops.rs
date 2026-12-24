@@ -7,6 +7,7 @@
 //! clients share identical behavior, privacy controls, and hard exclusions.
 
 mod focus;
+mod members;
 mod redaction;
 mod replicate;
 
@@ -231,6 +232,7 @@ pub struct GoalWorkspace {
     live_structures: Vec<StructureBatch>,
     catalog: GoalCatalog,
     inspection: std::sync::OnceLock<InspectionIndex>,
+    classes: std::sync::OnceLock<Result<sledgehammer_index::classes::Classes, String>>,
     neighborhood: std::sync::OnceLock<NeighborhoodIndex>,
     callers_by_rva: BTreeMap<u32, Vec<u32>>,
     callees_by_rva: BTreeMap<u32, Vec<u32>>,
@@ -442,6 +444,7 @@ impl GoalWorkspace {
             live_structures,
             catalog,
             inspection: std::sync::OnceLock::new(),
+            classes: std::sync::OnceLock::new(),
             neighborhood: std::sync::OnceLock::new(),
             callers_by_rva,
             callees_by_rva,

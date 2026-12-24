@@ -50,13 +50,14 @@ pub use sledgehammer_discover::goals_ops::{LOCAL_CONTEXT_PRIVACY_NOTICE, REDACTE
 use crate::autopilot::{self, AutopilotMode, AUTOPILOT_TOOL_NAMES};
 use crate::{ai_session, directed, live, LiveLink, Session};
 
-/// The 20 narrow Offline Discovery tools exposed in `--goals-project` mode.
+/// The 21 narrow Offline Discovery tools exposed in `--goals-project` mode.
 pub const OFFLINE_TOOL_NAMES: &[&str] = &[
     "goals_list",
     "goal_brief",
     "anchor_search",
     "function_inspect",
     "struct_slice",
+    "member_users",
     "propagate_leads",
     "decompile_target",
     "propose_candidate",
@@ -334,10 +335,9 @@ impl GoalsServer {
                 "plan_live_check" | "judge_goal" | "trace_readiness" | "trace_freeze" => {
                     Tool::NextExperiment
                 }
-                "goal_brief" | "function_inspect" | "struct_slice" | "decompile_target"
-                | "run_replication" | "check_approvals" | "trace_rank" | "trace_confirm" => {
-                    Tool::ExplainEvidence
-                }
+                "goal_brief" | "function_inspect" | "struct_slice" | "member_users"
+                | "decompile_target" | "run_replication" | "check_approvals" | "trace_rank"
+                | "trace_confirm" => Tool::ExplainEvidence,
                 _ => Tool::Research,
             })
         } else {
@@ -495,7 +495,7 @@ impl GoalsServer {
         let extra = if self.is_live_active() {
             "Live Guided Session tools are active. Promoting a watchpoint records Observed Live evidence on the matching goal and automatically returns static sibling struct fields."
         } else {
-            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (19 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> run_replication (tool-checked) / record_replication (your claim) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
+            self.workspace.probes_refused().unwrap_or("Offline Discovery Mode is active (20 tools). Start with goals_list -> goal_brief -> anchor_search -> function_inspect / struct_slice / member_users / decompile_target / trace_* -> propose_candidate -> verify_candidates -> judge_goal -> run_replication (tool-checked) / record_replication (your claim) -> request_approval -> check_approvals. What you log with propose_candidate and record_replication is recorded as your claim (agent:<client>) and never counts as a tool check. Agents cannot approve; only the maintainer approves via Desktop or CLI.")
         };
         init["instructions"] = json!(format!("{extra} {notice}"));
         if let Some(mode) = &self.autopilot {
@@ -551,6 +551,7 @@ impl GoalsServer {
             "anchor_search" => self.workspace.anchor_search(&args),
             "function_inspect" => self.workspace.function_inspect(&args),
             "struct_slice" => self.workspace.struct_slice(&args),
+            "member_users" => self.workspace.member_users(&args),
             "propagate_leads" => self.tool_propagate_leads(&args),
             "decompile_target" => self.workspace.decompile_target(&args),
             "propose_candidate" => self.workspace.propose_candidate(&args, &self.agent),
@@ -1544,6 +1545,21 @@ pub(crate) fn offline_tools(redact: bool) -> Vec<Value> {
                     "base_reg": { "type": "integer", "minimum": 0, "maximum": 15, "description": "Optional x64 register index (1=RCX, 2=RDX, 8=R8, 9=R9)." },
                     "insn_rva": { "description": "Optional instruction RVA whose base owner should be sliced." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "member_users",
+            "description": format!("Who else reads or writes this member? Give the instruction that a watchpoint or trace led to (insn_rva; the address after it works too), or a function and the offset in its instruction. Returns the member's class, the members around it, and the other functions that use the same member of the same class, best first, each graded: 'sure' is right in about 97 of 100 cases, 'likely' in about 90, 'lead' in less than half. Works without RTTI on programs built with Microsoft's compiler. The first call reads the whole program and can take a minute or two.{context_note}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "insn_rva": { "description": "Instruction RVA that reads or writes the member, or the one right after it (hex string or integer)." },
+                    "function_rva": { "description": "Start of a function that uses the member. Needs offset." },
+                    "offset": { "description": "Offset in the function's instruction, as hex string (0x1A8) or integer." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Most functions to return (default 40)." }
                 },
                 "additionalProperties": false
             },

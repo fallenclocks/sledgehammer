@@ -124,6 +124,7 @@ impl PlaybookPhase {
                 "anchor_search",
                 "function_inspect",
                 "struct_slice",
+                "member_users",
                 "propagate_leads",
                 "verify_candidates",
                 "run_replication",
