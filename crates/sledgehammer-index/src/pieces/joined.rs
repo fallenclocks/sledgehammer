@@ -52,7 +52,7 @@ impl Joined {
             ),
             Self::Unknown => Some(
                 "Nothing shows whether several source files were joined and compiled as one, as \
-                 big engines do. If they were, likely borders are wrong more often than right.",
+                 big engines do. If they were, half of the likely borders or more are wrong.",
             ),
         }
     }

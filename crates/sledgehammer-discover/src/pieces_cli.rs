@@ -146,8 +146,8 @@ fn show(request: &Request) -> Result<(), String> {
             lines.iter().for_each(|line| println!("{line}"));
         }
         eprintln!(
-            "{} of {} pieces, {} functions; {}. A piece is a good guess at one source file, not \
-             a certain one.",
+            "{} of {} pieces, {} functions; {}. A piece is a good guess at one compiled file, \
+             not a certain one.",
             lines.len(),
             pieces.pieces.len(),
             pieces.functions.len(),

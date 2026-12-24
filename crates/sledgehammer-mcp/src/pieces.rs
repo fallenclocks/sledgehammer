@@ -21,7 +21,7 @@ const NAME_FROM: f64 = 0.8;
 /// Most names in one call.
 const MAX_NAMES: usize = 500;
 
-const LIST_LEGEND: &str = "P<number> <functions>f <bytes>b <class tables>ct | rare texts | classes | names | system functions | by: pieces that call it | to: pieces it calls. A piece is a good guess at one source file, not a certain one.";
+const LIST_LEGEND: &str = "P<number> <functions>f <bytes>b <class tables>ct | rare texts | classes | names | system functions | by: pieces that call it | to: pieces it calls. A piece is a good guess at one compiled file, not a certain one.";
 const PLAIN_ORDER: &str = "Functions of one file stand sorted by decorated name: by method first, then by class, constructors and destructors before all others. 'name between A and B' says where a name should fit.";
 const PAGE_LEGEND: &str = "#<number> rva bytes name (evidence) | <- callers | -> calls | texts | system functions | slot <class table>.<slot> | reads, writes: offset/bytes behind the first argument, the object in a method. P is another piece.";
 

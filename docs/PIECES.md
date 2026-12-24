@@ -60,7 +60,7 @@ How sure each part is:
 
 **A piece is a good guess at one source file, not a certain one.** Take the runs that are surely together when it matters.
 
-**Read the warning when there is one.** Big engines paste several source files into one and compile that. The linker then knows only the joined files, and `likely` borders are wrong more often than right (see "Measured"). The report says so in `joined`:
+**Read the warning when there is one.** Big engines paste several source files into one and compile that. The linker then knows only the joined files, and half of the `likely` borders or more are wrong (see "Measured"). The report says so in `joined`:
 
 | `joined` | When | What changes |
 | --- | --- | --- |
