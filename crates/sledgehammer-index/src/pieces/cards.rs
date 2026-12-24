@@ -42,6 +42,10 @@ pub struct Contents {
     /// `(called function, caller)`.
     callers: Vec<(u32, u32)>,
     tables: Vec<Table>,
+    /// `(piece, place in tables)` for the tables that belong to a piece.
+    tables_of: Vec<(u32, u32)>,
+    /// `(function, place in tables)` for the tables that hold it.
+    held_by: Vec<(u32, u32)>,
     texts: Vec<Text>,
     imports: Vec<Text>,
     /// `(function, place in texts)`.
@@ -77,7 +81,7 @@ pub struct Line {
     /// Only what runs after C++ exceptions, see [`super::Piece::handlers`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handlers: bool,
-    /// Class tables that functions of the piece install.
+    /// Class tables that belong to it.
     pub class_tables: usize,
     /// Its texts, those that few other pieces use first.
     pub texts: Vec<String>,
@@ -100,7 +104,7 @@ pub struct Page {
     pub line: Line,
     /// Runs of functions, by number, that surely come from one source file.
     pub surely_together: Vec<Range<usize>>,
-    /// Class tables that its functions install or fill.
+    /// Class tables that belong to it.
     pub class_tables: Vec<ClassTable>,
     /// The pieces beside it, and those that call it or that it calls.
     pub neighbours: Vec<Neighbour>,
@@ -216,6 +220,8 @@ impl Contents {
             callers: calls.iter().map(|&(from, to)| (to, from)).collect(),
             calls,
             tables,
+            tables_of: Vec::new(),
+            held_by: Vec::new(),
             texts: Vec::new(),
             imports: Vec::new(),
             texts_of: Vec::new(),
@@ -226,6 +232,7 @@ impl Contents {
             pieces,
         };
         contents.callers.sort_unstable();
+        contents.place_tables();
         let strings = catalog.strings.iter().filter(|s| tells(&s.text));
         (contents.texts, contents.texts_of) =
             contents.users(strings.map(|s| (s.text.as_str(), s.uses.iter().map(|u| u.insn))));
@@ -245,6 +252,35 @@ impl Contents {
             }
         }
         Ok(contents)
+    }
+
+    fn place_tables(&mut self) {
+        let piece = |f: &u32| self.pieces.piece_of(*f as usize).map(small);
+        // How many of these functions are in each piece.
+        let count = |functions: &mut dyn Iterator<Item = &u32>| {
+            let mut pieces = BTreeMap::<u32, usize>::new();
+            functions
+                .filter_map(piece)
+                .for_each(|p| *pieces.entry(p).or_default() += 1);
+            pieces
+        };
+        for (t, table) in self.tables.iter().enumerate() {
+            let slots = count(&mut table.slots.iter().flatten());
+            let installers = count(&mut table.installed_by.iter());
+            // Classes share functions, and constructors install the tables of parents too. So
+            // a table belongs where most of its slots or of its installers are.
+            let filled = slots.iter().filter(|(_, n)| *n * 2 > table.slots.len());
+            let made = installers.iter();
+            let made = made.filter(|(_, n)| *n * 2 > table.installed_by.len());
+            self.tables_of
+                .extend(filled.chain(made).map(|(&piece, _)| (piece, small(t))));
+            let held = table.slots.iter().flatten().map(|&f| (f, small(t)));
+            self.held_by.extend(held);
+        }
+        for list in [&mut self.tables_of, &mut self.held_by] {
+            list.sort_unstable();
+            list.dedup();
+        }
     }
 
     /// The pieces themselves.
@@ -336,15 +372,12 @@ impl Contents {
     }
 
     fn speaks(&self, piece: usize, book: &NameBook) -> bool {
-        let installs = |f: usize| {
-            let by = |t: &Table| t.installed_by.contains(&small(f));
-            self.tables.iter().any(by)
-        };
-        self.range(piece).any(|f| {
-            row(&self.imports_of, f).next().is_some()
-                || row(&self.texts_of, f).any(|t| self.texts[t].pieces <= COMMON)
-                || book.get(Rva(self.pieces.functions[f].start)).is_some()
-        }) || self.range(piece).any(installs)
+        row(&self.tables_of, piece).next().is_some()
+            || self.range(piece).any(|f| {
+                row(&self.imports_of, f).next().is_some()
+                    || row(&self.texts_of, f).any(|t| self.texts[t].pieces <= COMMON)
+                    || book.get(Rva(self.pieces.functions[f].start)).is_some()
+            })
     }
 
     /// One piece in one line. Texts that `query` fits come first.
@@ -361,10 +394,6 @@ impl Contents {
             self.best(own, all, &words, ON_A_LINE, width)
         };
         let (classes, names) = names(functions, book);
-        let tables = self.tables.iter().filter(|t| {
-            let here = |f: &u32| range.contains(&(*f as usize));
-            t.installed_by.iter().any(here)
-        });
         Line {
             piece,
             start: Rva(functions[0].start),
@@ -372,7 +401,7 @@ impl Contents {
             bytes: functions.iter().map(|f| f.end - f.start).sum(),
             border: self.pieces.pieces[piece].border,
             handlers: self.pieces.pieces[piece].handlers,
-            class_tables: tables.count(),
+            class_tables: row(&self.tables_of, piece).count(),
             texts: texts(&self.texts_of, &self.texts, LINE_TEXT),
             classes,
             names,
@@ -382,7 +411,7 @@ impl Contents {
         }
     }
 
-    /// Texts for a card: those asked for, then a path of the source file, then the rare.
+    /// Texts for a card: those with most of the words asked for, then a path of the source file, then the rare.
     fn best(
         &self,
         own: impl IntoIterator<Item = usize>,
@@ -393,7 +422,10 @@ impl Contents {
     ) -> Vec<String> {
         let mut own: Vec<&Text> = own.into_iter().map(|t| &all[t]).collect();
         own.retain(|t| t.pieces <= COMMON || found(&t.text, words) != 0);
-        own.sort_by_key(|t| (found(&t.text, words) == 0, !is_source(&t.text), t.pieces));
+        own.sort_by_cached_key(|t| {
+            let asked = std::cmp::Reverse(found(&t.text, words).count_ones());
+            (asked, !is_source(&t.text), t.pieces)
+        });
         own.truncate(most);
         own.into_iter().map(|t| cut_text(&t.text, width)).collect()
     }
@@ -461,22 +493,17 @@ impl Contents {
         Some(Page {
             line: self.line(piece, "", book),
             surely_together,
-            class_tables: self.class_tables(&range, book),
+            class_tables: self.class_tables(piece, &range, book),
             neighbours,
             functions,
             offset,
         })
     }
 
-    fn class_tables(&self, range: &Range<usize>, book: &NameBook) -> Vec<ClassTable> {
+    fn class_tables(&self, piece: usize, range: &Range<usize>, book: &NameBook) -> Vec<ClassTable> {
         let here = |f: &u32| range.contains(&(*f as usize));
-        self.tables
-            .iter()
-            .filter(|t| {
-                // One function that many classes share does not make them this piece's.
-                let own = t.slots.iter().flatten().filter(|f| here(f)).count();
-                own * 2 > t.slots.len() || t.installed_by.iter().any(here)
-            })
+        row(&self.tables_of, piece)
+            .map(|t| &self.tables[t])
             .map(|t| {
                 let slots = t.slots.iter().enumerate();
                 let filled = slots.filter_map(|(slot, f)| Some((slot, f.filter(|f| here(f))?)));
@@ -519,7 +546,8 @@ impl Contents {
         let others = |list: &[(u32, u32)]| -> Vec<Other> {
             row(list, f).map(|o| self.other(o, range, book)).collect()
         };
-        let slots = self.tables.iter().flat_map(|t| {
+        let slots = row(&self.held_by, f).flat_map(|t| {
+            let t = &self.tables[t];
             let mine = move |(slot, g): (usize, &Option<u32>)| {
                 (*g == Some(small(f))).then_some((Rva(t.rva), slot))
             };

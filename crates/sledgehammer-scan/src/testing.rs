@@ -787,6 +787,10 @@ pub struct SourceFiles {
     pub stamp: bool,
     /// Whether the functions stand file by file, or were moved to other places.
     pub in_order: bool,
+    /// A file with a class: its functions 1 to 4 fill the class table, and its first function
+    /// installs the table. So does the first function of the next file, as the constructor of
+    /// a child class would.
+    pub class_in: Option<usize>,
 }
 
 impl Default for SourceFiles {
@@ -796,6 +800,7 @@ impl Default for SourceFiles {
             linked: [0; 4],
             stamp: true,
             in_order: true,
+            class_in: None,
         }
     }
 }
@@ -814,6 +819,7 @@ pub fn source_files_game(layout: SourceFiles) -> SourceFilesGame {
     let place = |i: usize| i - i % FUNCTIONS_PER_FILE + (i * 5 + 7) % FUNCTIONS_PER_FILE;
     let mut text = Blob::code(section_rva(0), count * 0x24);
     let mut rdata = Blob::data(section_rva(1), count * 0x18 + 0x100);
+    let class_table = count * 0x18 + 0xC0;
     let data = Blob::data(section_rva(2), layout.files * 24);
     let mut pdata = Blob::data(section_rva(3), count * 12);
     let f: Vec<u32> = (0..count)
@@ -828,18 +834,36 @@ pub fn source_files_game(layout: SourceFiles) -> SourceFilesGame {
             format!("text {i}")
         };
         let words = rdata.put_cstr(0x14 * place(i), &words);
+        let variable = data.rva + (file * 24 + i * 2 % 3 * 8) as u32;
         // mov eax, [rcx + 0x10]
         text.put(at, &[0x8B, 0x41, 0x10]);
-        text.put_lea_rcx(at + 3, words);
-        text.put_mov_rax_rip(at + 10, data.rva + (file * 24 + i * 2 % 3 * 8) as u32);
-        if i % FUNCTIONS_PER_FILE > 0 {
-            text.put_call(at + 17, f[i - 1]);
+        let mut next = at + 3;
+        let class = layout.class_in.filter(|c| (*c..c + 2).contains(&file));
+        if let Some(class) = class.filter(|_| i % FUNCTIONS_PER_FILE == 0) {
+            // lea rax, [rip + class table]; mov [rcx], rax
+            let table = rdata.rva + class_table as u32;
+            text.put(next, &[0x48, 0x8D, 0x05]);
+            text.put_u32(next + 3, table - (text.rva + next as u32 + 7));
+            text.put(next + 7, &[0x48, 0x89, 0x01]);
+            for slot in 0..4 {
+                let method = f[class * FUNCTIONS_PER_FILE + slot + 1];
+                rdata.put_u64(
+                    class_table + slot * 8,
+                    DEFAULT_IMAGE_BASE + u64::from(method),
+                );
+            }
+            next += 10;
         }
-        text.put(at + 22, &[0xC3]);
+        text.put_lea_rcx(next, words);
+        text.put_mov_rax_rip(next + 7, variable);
+        if i % FUNCTIONS_PER_FILE > 0 {
+            text.put_call(next + 14, f[i - 1]);
+        }
+        text.put(next + 19, &[0xC3]);
         let record = rdata.put(unwind + 4 * place(i), &[0x01, 0, 0, 0]);
         let row = 12 * function_place(i);
         pdata.put_u32(row, f[i]);
-        pdata.put_u32(row + 4, f[i] + 23);
+        pdata.put_u32(row + 4, f[i] + (next + 20 - at) as u32);
         pdata.put_u32(row + 8, record);
     }
     // The linker's record: how it linked, and its groups of sections.

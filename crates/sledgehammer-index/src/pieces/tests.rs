@@ -172,6 +172,28 @@ fn a_page_shows_all_functions_with_their_ties() {
 }
 
 #[test]
+fn a_class_table_belongs_to_the_file_of_its_functions() {
+    let game = game(SourceFiles {
+        class_in: Some(5),
+        ..SourceFiles::default()
+    });
+    let image = PeImage::from_file_bytes(&game.file).unwrap();
+    let (contents, book) = contents(&game.file);
+    let tables = |piece| contents.line(piece, "", &book).class_tables;
+    assert_eq!((tables(4), tables(5), tables(6)), (0, 1, 0));
+    let page = contents.page(&image, 5, (0, 100), &book).unwrap();
+    let table = &page.class_tables[0];
+    assert_eq!(table.here, [(0, 2), (1, 3), (2, 4), (3, 5)]);
+    let installers: Vec<_> = table.installed_by.iter().map(|o| o.piece).collect();
+    assert_eq!(installers, [5, 6]);
+    assert_eq!(page.functions[0].writes, [(0, 8)]);
+    assert_eq!(page.functions[3].slots, [(table.rva, 2)]);
+    let text = page.to_string();
+    let class = "4 slots: 0=#2 1=#3 2=#4 3=#5; installed by #1 P6";
+    assert!(text.contains(class), "{text}");
+}
+
+#[test]
 fn a_name_sorts_between_known_ones_of_the_same_file() {
     let game = game(SourceFiles::default());
     let image = PeImage::from_file_bytes(&game.file).unwrap();
