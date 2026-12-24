@@ -118,6 +118,7 @@ pub mod differential;
 pub mod experiment;
 pub mod explorer;
 pub mod export;
+pub mod first_look;
 pub mod frozen;
 pub mod frozen_types;
 pub mod goal_carry;

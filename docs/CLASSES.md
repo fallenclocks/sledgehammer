@@ -24,6 +24,7 @@ sledgehammer-discover classes Game.exe --out .sledgehammer-local\classes.json
 | Option of `classes` | Meaning |
 | --- | --- |
 | `--find <text>` | Show one class with its members, by its name or label, such as `"vtable 0x46F250"`. Repeatable |
+| `--no-names` | Leave out every name of a class or member, for a report that others may see |
 | `--out <report.json>` | Write the whole list (`sledgehammer.classes/1`) |
 | `--json` | Print the list instead of a summary |
 

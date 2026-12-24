@@ -9,6 +9,7 @@ mod approvals_cli;
 mod carry_cli;
 mod classes_cli;
 mod directions_cli;
+mod first_look_cli;
 mod frozen_cli;
 mod guide_stream;
 mod marked_cli;
@@ -32,6 +33,14 @@ use sledgehammer_scan::{enumerate_classes, PeImage};
 
 const USAGE: &str = "\
 usage: sledgehammer-discover <command> [args]
+
+A game that nobody has mapped (reads files only; start here):
+  first-look <game folder> [--exe <path>] [--save <path>] [--no-save] [--minutes N]
+        [--pack <pack.json>]... [--counts] [--out <report.json>] [--json]
+                                        what the game's files offer (readable code, database,
+                                        list of types, names, scripts, save) and what to try
+                                        first (sledgehammer.first-look/1); --counts prints
+                                        no names
 
 Private offline projects (share only the report's counts.json):
   guide-stream <exe_sha256>             summarize framed recorder bytes on stdin
@@ -105,7 +114,7 @@ Private offline projects (share only the report's counts.json):
   shrt-dump --shrt <table.shrt> [--out <dump.json>] [--json]
                                         show a .shrt table as JSON for review and diffs
                                         (invariants appear as hashes)
-  classes <game.exe> [--find <text>] [--out <report.json>] [--json]
+  classes <game.exe> [--find <text>] [--no-names] [--out <report.json>] [--json]
                                         the classes of a program without type names:
                                         parents, sizes, members and who uses them
   who-uses <game.exe> (--at <rva> | --function <rva> --offset <offset>)
@@ -387,7 +396,12 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("error: {msg}\n\n{USAGE}");
+            if args.is_empty() || msg.starts_with("unknown command") {
+                eprintln!("error: {msg}\n\n{USAGE}");
+            } else {
+                // The whole help would push the reason off the screen.
+                eprintln!("error: {msg}\n(`sledgehammer-discover help` lists all commands)");
+            }
             ExitCode::from(1)
         }
     }
@@ -688,6 +702,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "skill" {
         return run_skill(rest);
+    }
+    if command == "first-look" {
+        return first_look_cli::run_first_look(rest);
     }
     if command == "propagate" {
         return run_propagate(rest);

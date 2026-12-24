@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 sledgehammer-diff = { path = "../sledgehammer-diff" }
 sledgehammer-emu = { path = "../sledgehammer-emu" }
+sledgehammer-gate = { path = "../sledgehammer-gate" }
 sledgehammer-goals = { path = "../sledgehammer-goals" }
 sledgehammer-index = { path = "../sledgehammer-index" }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["package-signing"] }
@@ -28,6 +29,7 @@ sha2 = "0.11"
 tempfile = "3"
 ctrlc = "3.5.4"
 fs4 = "1.1.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", default-features = false }

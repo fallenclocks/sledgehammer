@@ -456,6 +456,8 @@ pub fn prepare_page_pinned(
     if relative.as_os_str().len() > 512 {
         return Err("selected path too long".into());
     }
+    let home = sledgehammer_discover::first_look::home(&root, &entries, &relative);
+    let elsewhere = (home != relative).then(|| code_elsewhere(&home));
     let build = build_digest(&root, &relative)?;
     let set =
         modules::ModuleSet::discover(&root, &relative, &build).map_err(|_| "invalid companions")?;
@@ -567,9 +569,9 @@ pub fn prepare_page_pinned(
     drop(main);
     indexed.verify_search_objects(&project)?;
     result.summary["engine_packs"] = json!(recon.identify.applies);
-    result.summary["warnings"] = json!(recon
-        .warnings
+    result.summary["warnings"] = json!(elsewhere
         .iter()
+        .chain(&recon.warnings)
         .take(8)
         .map(|s| s.chars().take(240).collect::<String>())
         .collect::<Vec<_>>());
@@ -599,6 +601,20 @@ pub fn prepare_page_pinned(
     result.local["report"] = json!(ready.run_dir.path().join(report::REPORT_MD));
     result.ready = Some(ready);
     Ok(result)
+}
+
+/// Without this, a project of a small starter program looks as ready as any other.
+fn code_elsewhere(home: &Path) -> String {
+    let shown = home.to_string_lossy();
+    let shown = if shown.len() > 120 {
+        "a library"
+    } else {
+        &shown
+    };
+    format!(
+        "The main program only starts the game. Its code seems to be in {shown}, which this \
+         project does not index. Give that file to types, classes and who-uses."
+    )
 }
 
 fn should_scan_unreal(matched_packs: &[String]) -> bool {

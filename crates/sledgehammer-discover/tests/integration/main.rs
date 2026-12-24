@@ -24,6 +24,7 @@ mod explorer;
 mod export_review;
 mod external_cli;
 mod external_match;
+mod first_look;
 mod flow;
 mod goal_carry;
 mod goals;
