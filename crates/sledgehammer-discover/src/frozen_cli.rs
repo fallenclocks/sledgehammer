@@ -205,7 +205,7 @@ fn hunt(request: &Request) -> Result<ExitCode, String> {
     let report = frozen::report(&world, &build, copied_by, &request.numbers, &found, &result);
     eprintln!(
         "{} MB of the game's memory were needed",
-        (found.bytes.max(world.bytes_read())) >> 20
+        (found.bytes.max(world.bytes_held())) >> 20
     );
     // Printed first: a bad path must not cost the result of a long search.
     if request.json {
