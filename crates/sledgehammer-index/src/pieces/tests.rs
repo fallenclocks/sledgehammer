@@ -123,6 +123,14 @@ fn programs_that_the_method_does_not_suit_are_refused() {
 }
 
 #[test]
+fn a_program_without_one_clear_border_is_refused() {
+    let (guess, likely, sure) = (Trust::Guess, Trust::Likely, Trust::Sure);
+    assert_eq!(super::any_clear(&[sure, guess, likely, guess]), Ok(()));
+    let none = super::any_clear(&[sure, guess, guess, sure]);
+    assert_eq!(none, Err(Refusal::NoBorder));
+}
+
+#[test]
 fn a_piece_is_found_by_its_words() {
     let game = game(SourceFiles::default());
     let (contents, mut book) = contents(&game.file);

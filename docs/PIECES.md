@@ -77,6 +77,7 @@ The weights are seven numbers in the source. There is no learned table.
 - Programs laid out by a profile (`/USEPROFILE`). The linker's record says so.
 - Programs under 1,000 functions, or under 5,000 when compiled at link time.
 - Programs whose functions do not follow the order of their files, such as old link-time builds, and code that is scrambled in the file.
+- Programs in which not one border is `likely`. In the one such program that was measured, a game, the score was 0.49 against 0.47 for equal windows.
 - Copies from memory, which lack the linker's record.
 
 ## Measured
@@ -93,6 +94,19 @@ The score says how well pieces and true files agree (B-cubed F, 1 is perfect), w
 | WinMerge | link-time | 18,035 | 0.70 | 0.46 |
 | ChakraCore (profile), Arx Libertatis (2010 compiler), XAudio2 (1,560 functions) | | | refused | |
 | V8 (clang), Warzone 2100 4.7 (clang), Wesnoth (gcc) | | | refused | |
+
+Seven more were gathered apart from the work and scored once with the finished command:
+
+| Program | Build | Functions | Score | Windows |
+| --- | --- | --- | --- | --- |
+| x64dbg, core | plain | 5,438 | 0.91 | 0.51 |
+| DarkRadiant, core | link-time | 12,542 | 0.77 | 0.51 |
+| DarkRadiant, main program | link-time | 11,174 | 0.76 | 0.47 |
+| qBittorrent with Qt | link-time | 69,559 | 0.74 | 0.44 |
+| Sauerbraten | link-time | 6,802 | 0.49 | 0.47 |
+| MPC-HC (constants inside the code), a renderer (profile) | | | refused | |
+
+There, 98 of 100 runs that are surely together were right (97.7 to 99.2), 82% of the `likely` borders and 23 to 79% of the guesses. Sauerbraten had no `likely` border at all, and nothing had said that its pieces were bad. Such programs are refused now.
 
 On the eleven programs that the rules were made on the score is 0.66 to 0.92, and one of them is refused.
 

@@ -83,6 +83,9 @@ pub enum Refusal {
     },
     /// What the functions use does not follow their order: something moved them.
     NoOrder,
+    /// Not one place where a file clearly ends. In the one such program that was measured,
+    /// the pieces were as bad as pieces of equal size.
+    NoBorder,
 }
 
 impl std::fmt::Display for Refusal {
@@ -109,6 +112,10 @@ impl std::fmt::Display for Refusal {
             Self::NoOrder => f.write_str(
                 "nothing shows that the functions of this program stand in the order of its \
                  source files",
+            ),
+            Self::NoBorder => f.write_str(
+                "no place in this program clearly looks like the end of a source file. Pieces \
+                 would be hardly better than cutting at random",
             ),
         }
     }
@@ -238,7 +245,8 @@ fn cut(
             Trust::Guess
         }
     };
-    let borders = starts.iter().zip(strengths).map(border);
+    let borders: Vec<Trust> = starts.iter().zip(strengths).map(border).collect();
+    any_clear(&borders)?;
     let is_handlers = |at: usize| {
         let group = record.group_at(gathered.functions[at].start);
         group.is_some_and(|name| name.starts_with(".text$x"))
@@ -258,6 +266,15 @@ fn cut(
         functions: gathered.functions,
     };
     Ok((pieces, gathered.uses))
+}
+
+/// The linker's own groups do not count: they say nothing about the files inside them.
+fn any_clear(borders: &[Trust]) -> Result<(), Refusal> {
+    if borders.contains(&Trust::Likely) {
+        Ok(())
+    } else {
+        Err(Refusal::NoBorder)
+    }
 }
 
 fn merge(starts: &mut Vec<usize>, more: &[usize]) {
