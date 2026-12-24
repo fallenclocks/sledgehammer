@@ -791,6 +791,9 @@ pub struct SourceFiles {
     /// installs the table. So does the first function of the next file, as the constructor of
     /// a child class would.
     pub class_in: Option<usize>,
+    /// Whether each file was made of two before it was compiled. The second begins in the
+    /// middle and leaves its path there, `src\other n.cpp`.
+    pub joined: bool,
 }
 
 impl Default for SourceFiles {
@@ -801,6 +804,7 @@ impl Default for SourceFiles {
             stamp: true,
             in_order: true,
             class_in: None,
+            joined: false,
         }
     }
 }
@@ -830,6 +834,8 @@ pub fn source_files_game(layout: SourceFiles) -> SourceFilesGame {
         let (file, at) = (i / FUNCTIONS_PER_FILE, 0x24 * function_place(i));
         let words = if i % FUNCTIONS_PER_FILE == 0 {
             format!("src\\file {file}.cpp")
+        } else if layout.joined && i % FUNCTIONS_PER_FILE == FUNCTIONS_PER_FILE / 2 {
+            format!("src\\other {file}.cpp")
         } else {
             format!("text {i}")
         };

@@ -44,6 +44,23 @@ fn pieces_are_printed_and_written() {
 }
 
 #[test]
+fn joined_source_files_are_said_out_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("game.exe");
+    let said = |joined| {
+        let layout = SourceFiles {
+            joined,
+            ..SourceFiles::default()
+        };
+        std::fs::write(&exe, source_files_game(layout).file).unwrap();
+        let listed = pieces(&[exe.to_str().unwrap()]);
+        String::from_utf8(listed.stderr).unwrap()
+    };
+    let warning = "Several source files were joined";
+    assert!(said(true).contains(warning) && !said(false).contains(warning));
+}
+
+#[test]
 fn a_refused_program_gives_nothing_but_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let (exe, out) = (dir.path().join("game.exe"), dir.path().join("pieces.json"));

@@ -5,7 +5,7 @@ use sledgehammer_scan::testing::{
 };
 
 use super::cards::{sort_key, Contents};
-use super::{find, LinkKind, Pieces, Refusal, Trust};
+use super::{find, Joined, LinkKind, Pieces, Refusal, Trust};
 use crate::callgraph::CallGraph;
 use crate::catalog::harvest;
 use crate::naming::{rule_names, Description, Evidence, NameBook, NameRecord};
@@ -72,6 +72,26 @@ fn only_the_linkers_own_groups_make_a_border_sure() {
     assert_eq!(likely.count(), 98);
     assert!(pieces[99].handlers);
     assert!(!pieces[..99].iter().any(|p| p.handlers));
+}
+
+#[test]
+fn no_border_is_likely_where_source_files_were_joined() {
+    let joined = |joined| {
+        let layout = SourceFiles {
+            joined,
+            ..SourceFiles::default()
+        };
+        cut(&game(layout).file).unwrap()
+    };
+    let (alone, together) = (joined(false), joined(true));
+    assert_eq!((alone.joined, together.joined), (Joined::No, Joined::Yes));
+    assert_eq!(alone.joined.warning(), None);
+    let borders = |cut: &Pieces, trust| cut.pieces.iter().filter(|p| p.border == trust).count();
+    assert_eq!(borders(&alone, Trust::Likely), 98);
+    // The linker's own groups stay sure.
+    assert_eq!(borders(&together, Trust::Likely), 0);
+    assert_eq!(borders(&together, Trust::Guess), 98);
+    assert_eq!(borders(&together, Trust::Sure), 2);
 }
 
 #[test]

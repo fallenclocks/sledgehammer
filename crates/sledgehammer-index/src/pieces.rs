@@ -24,19 +24,21 @@ use crate::catalog::Catalog;
 
 pub mod cards;
 mod gather;
+mod joined;
 mod record;
 mod split;
 #[cfg(test)]
 mod tests;
 
 pub use cards::Contents;
+pub use joined::Joined;
 pub use record::LinkKind;
 
 /// Fewer functions than this give the orders too little to compare.
 const LEAST_FUNCTIONS: usize = 1000;
 /// The same for a link-time build, whose orders tell less.
 const LEAST_LINK_TIME: usize = 5000;
-/// Borders this strong are right in about three of four cases.
+/// Borders this strong are right in about seven of ten cases, see [`Trust::Likely`].
 const LIKELY_BORDER: f64 = 16.0;
 
 /// How far an answer can be trusted.
@@ -45,7 +47,7 @@ const LIKELY_BORDER: f64 = 16.0;
 pub enum Trust {
     /// A lead: more often wrong than right.
     Guess,
-    /// Right in about three of four cases.
+    /// Right in about seven of ten cases, and within two functions in nearly eight.
     Likely,
     /// Right in at least 95 of 100 cases.
     Sure,
@@ -153,6 +155,9 @@ pub struct Piece {
 pub struct Pieces {
     /// How the program was linked.
     pub linked: LinkKind,
+    /// Whether several source files were compiled as one. If so, "source file" means such a
+    /// joined file everywhere here.
+    pub joined: Joined,
     /// All functions, in the order of the file.
     pub functions: Vec<Function>,
     /// The pieces, in the order of the file. Together they hold every function once.
@@ -245,8 +250,13 @@ fn cut(
             Trust::Guess
         }
     };
-    let borders: Vec<Trust> = starts.iter().zip(strengths).map(border).collect();
+    let mut borders: Vec<Trust> = starts.iter().zip(strengths).map(border).collect();
     any_clear(&borders)?;
+    let joined = joined::joined(record.kind, catalog, &gathered.functions, &starts);
+    if joined == Joined::Yes {
+        let likely = borders.iter_mut().filter(|b| **b == Trust::Likely);
+        likely.for_each(|b| *b = Trust::Guess);
+    }
     let is_handlers = |at: usize| {
         let group = record.group_at(gathered.functions[at].start);
         group.is_some_and(|name| name.starts_with(".text$x"))
@@ -261,6 +271,7 @@ fn cut(
         .collect();
     let pieces = Pieces {
         linked: record.kind,
+        joined,
         pieces,
         cores: ranges(&strict, functions).collect(),
         functions: gathered.functions,

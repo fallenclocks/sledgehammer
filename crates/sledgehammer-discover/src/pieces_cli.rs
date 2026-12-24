@@ -154,6 +154,9 @@ fn show(request: &Request) -> Result<(), String> {
             pieces.linked.words(),
         );
     }
+    if let Some(warning) = pieces.joined.warning() {
+        eprintln!("{warning}");
+    }
     if let Some(path) = &request.out {
         let all = 0..pieces.pieces.len();
         let report = Report {

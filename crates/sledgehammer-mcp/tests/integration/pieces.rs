@@ -56,6 +56,21 @@ fn a_model_finds_a_piece_and_reads_it() {
 }
 
 #[test]
+fn a_model_hears_that_source_files_were_joined() {
+    for joined in [false, true] {
+        let layout = SourceFiles {
+            joined,
+            ..SourceFiles::default()
+        };
+        let mut session = Session::open(&source_files_game(layout).file, None).unwrap();
+        for tool in ["list_pieces", "piece_context"] {
+            let answer = ok(&mut session, tool, &json!({ "piece": 5 }));
+            assert_eq!(answer["warning"].is_string(), joined, "{answer}");
+        }
+    }
+}
+
+#[test]
 fn names_that_a_model_is_not_sure_of_are_only_descriptions() {
     let game = source_files_game(SourceFiles::default());
     let dir = tempfile::tempdir().unwrap();

@@ -53,12 +53,22 @@ How sure each part is:
 | --- | --- | --- |
 | These functions are from one file (`surely from one file`, `cores`) | sure | 99.1 to 100% of the other functions in a run |
 | A new file begins here, between the linker's own groups | `sure` | always, by the linker's record |
-| A new file begins here, strong evidence | `likely` | 77% (55 to 97%) |
-| A new file begins here | `guess` | 32 to 81% |
+| A new file begins here, strong evidence | `likely` | 70% (46 to 89%), and 78% (55 to 97%) within two functions |
+| A new file begins here | `guess` | 27% (14 to 57%), and 45% (32 to 81%) within two functions |
 | Two functions of one piece are from one file | none | 75 to 99% |
 | `name between A and B` | none | 1,337 of 1,338 in three programs, if A and B are right |
 
 **A piece is a good guess at one source file, not a certain one.** Take the runs that are surely together when it matters.
+
+**Read the warning when there is one.** Big engines paste several source files into one and compile that. The linker then knows only the joined files, and `likely` borders are wrong more often than right (see "Measured"). The report says so in `joined`:
+
+| `joined` | When | What changes |
+| --- | --- | --- |
+| `no` | At least 40 pieces hold the path of a source file, and at most one in ten of them holds two | nothing |
+| `yes` | More than one in ten holds two or more | no border is `likely` any more, and a run that is surely together comes from one joined file |
+| `unknown` | Fewer pieces with a path, or a link-time build | a warning: if files were joined, the borders are much weaker than in the table |
+
+Link-time builds are always `unknown`. There, up to three in ten pieces hold two paths without any joining, because small files disappear inside large pieces.
 
 `name between A and B` appears where both neighbours have names. Without link-time compiling, Microsoft's compiler sorts the functions of a file by decorated name: constructors and destructors first, then by method, then by class.
 
@@ -106,7 +116,7 @@ Seven more were gathered apart from the work and scored once with the finished c
 | Sauerbraten | link-time | 6,802 | 0.49 | 0.47 |
 | MPC-HC (constants inside the code), a renderer (profile) | | | refused | |
 
-There, 98 of 100 runs that are surely together were right (97.7 to 99.2), 82% of the `likely` borders and 23 to 79% of the guesses. Sauerbraten had no `likely` border at all, and nothing had said that its pieces were bad. Such programs are refused now.
+There, 98 of 100 runs that are surely together were right (97.7 to 99.2), and within two functions 82% of the `likely` borders and 23 to 79% of the guesses. Sauerbraten had no `likely` border at all, and nothing had said that its pieces were bad. Such programs are refused now.
 
 On the eleven programs that the rules were made on the score is 0.66 to 0.92, and one of them is refused.
 
@@ -114,11 +124,23 @@ On the eleven programs that the rules were made on the score is 0.66 to 0.92, an
 
 **Time:** about 1 second for 18,000 functions and 3 seconds for 42,000 on one core, with less than 150 MB of memory.
 
+**A commercial game with joined source files.** Satisfactory comes with its symbols, so its two largest modules could be graded. Both are plain builds, and the linker saw only 1,387 and 325 borders among 82,000 functions each.
+
+| | Game module | Random | Engine module | Random |
+| --- | --- | --- | --- | --- |
+| Other functions of a run in its file | 97.7% | 97.0% | 100% | 99.2% |
+| Borders that would be `likely` | 38% | 2% | 29% | 0% |
+| Guesses | 18% | 1% | 4% | 0.4% |
+| Functions in the main file of their piece | 95.9% | 90.0% | 99.3% | 96.0% |
+| Pieces with a path that hold two or more | 25% | | 75% | |
+
+In eight free programs that were compiled file by file, 0 to 3% of the pieces with a path hold two. This is how the command notices, and why it calls every border here a guess. Two more games, Cyberpunk 2077 and Oblivion Remastered, are link-time builds without symbols. They get the warning, and nobody knows how good their borders are.
+
 ## Limits
 
 - **Link-time builds blur the borders.** The runs that are surely together are short there, three functions in WinMerge, against 60 to 130 in plain builds, and small files disappear inside large pieces.
 - **Large files fall apart** into several pieces when nothing ties their functions together.
-- **Several source files compiled as one**, as big engines do, come out as one piece.
+- **Several source files compiled as one**, as big engines do, cannot be told apart. The command notices this in plain builds only.
 - **Few texts, few hints.** Code for audio, physics and other mathematics says little about itself.
 - **The refusals for small programs and mixed orders** were set on the programs above. Between two that are close to the limit, chance decides.
 - **Members** are what the function itself does with its first argument. A free function has a first argument too, and it need not be an object.

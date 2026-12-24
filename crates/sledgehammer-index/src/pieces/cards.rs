@@ -699,7 +699,7 @@ fn tells(text: &str) -> bool {
 }
 
 /// Whether a text is the path of a source file, as checks in the code leave them.
-fn is_source(text: &str) -> bool {
+pub(super) fn is_source(text: &str) -> bool {
     let end = text.trim_end().rsplit_once('.').map_or("", |(_, end)| end);
     ["c", "cc", "cpp", "cxx"]
         .iter()

@@ -78,6 +78,7 @@ impl Session {
             "found": found.len(),
             "offset": offset,
             "linked": contents.pieces().linked.words(),
+            "warning": contents.pieces().joined.warning(),
             "legend": LIST_LEGEND,
             "lines": lines,
         }))
@@ -106,6 +107,7 @@ impl Session {
             "functions": page.line.functions,
             "offset": offset,
             "legend": PAGE_LEGEND,
+            "warning": contents.pieces().joined.warning(),
             "page": page.to_string(),
         });
         if contents.pieces().linked == LinkKind::Plain {
