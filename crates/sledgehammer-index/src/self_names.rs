@@ -539,6 +539,35 @@ mod tests {
     }
 
     #[test]
+    fn arguments_on_the_stack_reach_one_call_only() {
+        let mut game = Game::new();
+        let heal = game.function(|g| {
+            // lea rax, [name]; mov [rsp+20h], rax
+            g.text([0x48, 0x8D, 0x05], "Unit::Heal");
+            g.put(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+            g.text(RDX, "unit.cpp:12");
+            g.call(REPORT);
+            g.text(RCX, "healed");
+            g.call(LOG);
+        });
+        let bytes = game.builder().build_mapped();
+        let image = PeImage::from_mapped(&bytes, DEFAULT_IMAGE_BASE).unwrap();
+        let index = FunctionIndex::from_image(&image);
+        let calls = follow::calls(&follow::Program::new(&image, &index), heal);
+        let texts: Vec<Vec<(u8, &str)>> = calls
+            .iter()
+            .map(|c| c.texts.iter().map(|(k, t)| (*k, t.as_str())).collect())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec![(1, "unit.cpp:12"), (4, "Unit::Heal")],
+                vec![(0, "healed")]
+            ]
+        );
+    }
+
+    #[test]
     fn a_text_that_only_one_path_brings_is_not_known() {
         let game = |jump: &[u8]| {
             let mut game = Game::new().filled();
